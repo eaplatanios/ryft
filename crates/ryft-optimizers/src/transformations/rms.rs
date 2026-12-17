@@ -1047,6 +1047,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, ArrayType, Typed, differentiate_at};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{
         PARITY_GRADIENTS, assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state,
     };
@@ -1060,23 +1061,20 @@ mod tests {
         assert!(rms.epsilon_in_sqrt());
         assert!(!rms.bias_correction());
         assert_eq!(ScaleByRms::default(), rms);
-        let rms = rms
-            .with_decay(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_initial_scale(1.0)
-            .unwrap()
-            .with_epsilon_in_sqrt(false)
-            .with_bias_correction(true);
-        assert_eq!((rms.decay(), rms.epsilon(), rms.initial_scale()), (0.5, 0.0, 1.0));
-        assert!(!rms.epsilon_in_sqrt());
-        assert!(rms.bias_correction());
-        assert!(matches!(
-            ScaleByRms::new().with_initial_scale(-1.0),
+    }
+
+    check_optimizer_builders! {
+        let rms = ScaleByRms::new();
+        test_scale_by_rms_with_decay => assert_eq!(rms.with_decay(0.5).unwrap().decay(), 0.5);
+        test_scale_by_rms_with_epsilon => assert_eq!(rms.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_rms_with_initial_scale => assert_eq!(rms.with_initial_scale(1.0).unwrap().initial_scale(), 1.0);
+        test_scale_by_rms_with_initial_scale_invalid => assert!(matches!(
+            rms.with_initial_scale(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`initial_scale` must be finite and non-negative but got `-1`",
         ));
+        test_scale_by_rms_with_epsilon_in_sqrt => assert!(!rms.with_epsilon_in_sqrt(false).epsilon_in_sqrt());
+        test_scale_by_rms_with_bias_correction => assert!(rms.with_bias_correction(true).bias_correction());
     }
 
     #[test]
@@ -1170,23 +1168,21 @@ mod tests {
         assert!(stddev.epsilon_in_sqrt());
         assert!(!stddev.bias_correction());
         assert_eq!(ScaleByStddev::default(), stddev);
-        let stddev = stddev
-            .with_decay(0.5)
-            .unwrap()
-            .with_epsilon(1.0)
-            .unwrap()
-            .with_initial_scale(2.0)
-            .unwrap()
-            .with_epsilon_in_sqrt(false)
-            .with_bias_correction(true);
-        assert_eq!((stddev.decay(), stddev.epsilon(), stddev.initial_scale()), (0.5, 1.0, 2.0));
-        assert!(!stddev.epsilon_in_sqrt());
-        assert!(stddev.bias_correction());
-        assert!(matches!(
-            ScaleByStddev::new().with_decay(-0.5),
+    }
+
+    check_optimizer_builders! {
+        let stddev = ScaleByStddev::new();
+        test_scale_by_stddev_with_decay => assert_eq!(stddev.with_decay(0.5).unwrap().decay(), 0.5);
+        test_scale_by_stddev_with_decay_invalid => assert!(matches!(
+            stddev.with_decay(-0.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`decay` must be in `[0, 1)` but got `-0.5`",
         ));
+        test_scale_by_stddev_with_epsilon => assert_eq!(stddev.with_epsilon(1.0).unwrap().epsilon(), 1.0);
+        test_scale_by_stddev_with_initial_scale =>
+            assert_eq!(stddev.with_initial_scale(2.0).unwrap().initial_scale(), 2.0);
+        test_scale_by_stddev_with_epsilon_in_sqrt => assert!(!stddev.with_epsilon_in_sqrt(false).epsilon_in_sqrt());
+        test_scale_by_stddev_with_bias_correction => assert!(stddev.with_bias_correction(true).bias_correction());
     }
 
     #[test]
@@ -1317,10 +1313,15 @@ mod tests {
         let rss = ScaleByRss::new();
         assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.1, 1e-7));
         assert_eq!(ScaleByRss::default(), rss);
-        let rss = rss.with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.0, 0.0));
-        assert!(matches!(
-            ScaleByRss::new().with_epsilon(f64::INFINITY),
+    }
+
+    check_optimizer_builders! {
+        let rss = ScaleByRss::new();
+        test_scale_by_rss_with_initial_accumulator_value =>
+            assert_eq!(rss.with_initial_accumulator_value(0.0).unwrap().initial_accumulator_value(), 0.0);
+        test_scale_by_rss_with_epsilon => assert_eq!(rss.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_rss_with_epsilon_invalid => assert!(matches!(
+            rss.with_epsilon(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` must be finite and non-negative but got `inf`",
         ));
@@ -1383,12 +1384,16 @@ mod tests {
         let adadelta = ScaleByAdadelta::new();
         assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.9, 1e-6));
         assert_eq!(ScaleByAdadelta::default(), adadelta);
-        let adadelta = adadelta.with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
-        assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.5, 1.0));
-        assert!(matches!(
-            ScaleByAdadelta::new().with_rho(1.0),
+    }
+
+    check_optimizer_builders! {
+        let adadelta = ScaleByAdadelta::new();
+        test_scale_by_adadelta_with_rho => assert_eq!(adadelta.with_rho(0.5).unwrap().rho(), 0.5);
+        test_scale_by_adadelta_with_rho_invalid => assert!(matches!(
+            adadelta.with_rho(1.0),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rho` must be in `[0, 1)` but got `1`",
         ));
+        test_scale_by_adadelta_with_epsilon => assert_eq!(adadelta.with_epsilon(1.0).unwrap().epsilon(), 1.0);
     }
 
     #[test]
@@ -1482,29 +1487,26 @@ mod tests {
         );
         assert_eq!(novograd.first_moment_data_type(), None);
         assert_eq!(ScaleByNovoGrad::default(), novograd);
-        let novograd = novograd
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap();
-        assert_eq!(
-            (novograd.beta1(), novograd.beta2(), novograd.epsilon(), novograd.epsilon_root(), novograd.weight_decay()),
-            (0.5, 0.6, 0.0, 1e-3, 0.5),
-        );
-        assert_eq!(novograd.first_moment_data_type(), Some(DataType::F64));
-        assert!(matches!(
-            ScaleByNovoGrad::new().with_weight_decay(f64::NAN),
+    }
+
+    check_optimizer_builders! {
+        let novograd = ScaleByNovoGrad::new();
+        test_scale_by_novo_grad_with_beta1 => assert_eq!(novograd.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_novo_grad_with_beta2 => assert_eq!(novograd.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_novo_grad_with_epsilon => assert_eq!(novograd.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_novo_grad_with_epsilon_root =>
+            assert_eq!(novograd.with_epsilon_root(1e-3).unwrap().epsilon_root(), 1e-3);
+        test_scale_by_novo_grad_with_weight_decay =>
+            assert_eq!(novograd.with_weight_decay(0.5).unwrap().weight_decay(), 0.5);
+        test_scale_by_novo_grad_with_weight_decay_invalid => assert!(matches!(
+            novograd.with_weight_decay(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`weight_decay` must be finite but got `NaN`",
         ));
+        test_scale_by_novo_grad_with_first_moment_data_type => assert_eq!(
+            novograd.with_first_moment_data_type(DataType::F64).unwrap().first_moment_data_type(),
+            Some(DataType::F64),
+        );
     }
 
     #[test]

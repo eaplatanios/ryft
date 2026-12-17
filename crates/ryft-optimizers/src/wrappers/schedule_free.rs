@@ -551,32 +551,52 @@ mod tests {
 
     #[test]
     fn test_schedule_free_sgd() {
-        let optimizer = ScheduleFree::sgd(LinearSchedule::new(0.0, 1.0, 10).unwrap()).with_weight_decay(0.1).unwrap();
+        let schedule = LinearSchedule::new(0.0, 1.0, 10).unwrap();
+        let optimizer = ScheduleFree::sgd(schedule.clone());
+        assert_eq!(optimizer.learning_rate(), &schedule);
+        assert_eq!(optimizer.base_optimizer().second().learning_rate(), &schedule);
+        assert_eq!(optimizer.base_optimizer().first().rate(), 0.0);
+    }
+
+    #[test]
+    fn test_schedule_free_with_weight_decay_sgd() {
+        let optimizer = ScheduleFree::sgd(1.0).with_weight_decay(0.1).unwrap();
         assert_eq!(optimizer.base_optimizer().first().rate(), 0.1);
-        assert_eq!(optimizer.learning_rate(), &LinearSchedule::new(0.0, 1.0, 10).unwrap());
     }
 
     #[test]
     fn test_schedule_free_adamw() {
-        let optimizer = ScheduleFree::adamw(0.0025)
-            .with_beta2(0.99)
-            .unwrap()
-            .with_epsilon(1e-6)
-            .unwrap()
-            .with_weight_decay(0.1)
-            .unwrap();
+        let optimizer = ScheduleFree::adamw(0.0025);
         let rms = optimizer.base_optimizer().first().first();
         assert_eq!(
             (rms.decay(), rms.epsilon(), rms.epsilon_in_sqrt(), rms.bias_correction()),
-            (0.99, 1e-6, false, true),
+            (0.999, 1e-8, false, true),
         );
-        assert_eq!(optimizer.base_optimizer().first().second().rate(), 0.1);
+        assert_eq!(optimizer.base_optimizer().first().second().rate(), 0.0);
+    }
 
+    #[test]
+    fn test_schedule_free_with_beta2() {
+        let optimizer = ScheduleFree::adamw(0.0025).with_beta2(0.99).unwrap();
+        assert_eq!(optimizer.base_optimizer().first().first().decay(), 0.99);
         assert!(matches!(
             ScheduleFree::adamw(0.0025).with_beta2(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`decay` must be in `[0, 1)` but got `1`",
         ));
+    }
+
+    #[test]
+    fn test_schedule_free_with_epsilon() {
+        let optimizer = ScheduleFree::adamw(0.0025).with_epsilon(1e-6).unwrap();
+        assert_eq!(optimizer.base_optimizer().first().first().epsilon(), 1e-6);
+    }
+
+    #[test]
+    fn test_schedule_free_with_weight_decay_adamw() {
+        let optimizer = ScheduleFree::adamw(0.0025).with_beta2(0.99).unwrap().with_weight_decay(0.1).unwrap();
+        assert_eq!(optimizer.base_optimizer().first().second().rate(), 0.1);
+        assert_eq!(optimizer.base_optimizer().first().first().decay(), 0.99);
     }
 
     #[test]

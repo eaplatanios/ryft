@@ -279,7 +279,7 @@ mod tests {
     }
 
     impl FileSystem for RecordingFileSystem {
-        fn supports_atomic_rename(&self) -> bool {
+        fn supports_atomic_renames(&self) -> bool {
             true
         }
 

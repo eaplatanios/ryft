@@ -564,6 +564,12 @@ mod tests {
     }
 
     #[test]
+    fn test_prodigy_with_beta2() {
+        let optimizer = Prodigy::new(1.0).with_beta2(0.25).unwrap();
+        assert_eq!((optimizer.beta2(), optimizer.beta3()), (0.25, 0.5));
+    }
+
+    #[test]
     fn test_prodigy_with_beta3() {
         // An explicit third decay stays fixed until clearing it restores the dependence on the second decay.
         let optimizer = Prodigy::new(1.0).with_beta3(Some(0.5)).unwrap().with_beta2(0.99).unwrap();
@@ -594,10 +600,20 @@ mod tests {
     }
 
     #[test]
+    fn test_prodigy_with_weight_decay() {
+        assert_eq!(Prodigy::new(1.0).with_weight_decay(0.1).unwrap().weight_decay().rate(), 0.1);
+    }
+
+    #[test]
     fn test_prodigy_with_weight_decay_mask() {
         let optimizer = Prodigy::new(1.0).with_weight_decay_mask(|_| false).with_weight_decay(0.1).unwrap();
         assert_eq!(optimizer.weight_decay().rate(), 0.1);
         assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
+    }
+
+    #[test]
+    fn test_prodigy_with_safeguard_warmup() {
+        assert!(Prodigy::new(1.0).with_safeguard_warmup(true).safeguard_warmup());
     }
 
     #[test]

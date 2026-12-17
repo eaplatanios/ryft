@@ -597,6 +597,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, bf16};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
     use crate::transformations::tests::dynamic_matrix;
 
@@ -616,29 +617,22 @@ mod tests {
             (0.8, 0, 128, 1e-30),
         );
         assert_eq!(ScaleByFactoredRms::default(), factored);
-        let factored = factored
-            .with_factored(false)
-            .with_decay_rate(0.5)
-            .unwrap()
-            .with_step_offset(2)
-            .with_minimum_dimension_size_to_factor(4)
-            .with_epsilon(0.0)
-            .unwrap();
-        assert!(!factored.factored());
-        assert_eq!(
-            (
-                factored.decay_rate(),
-                factored.step_offset(),
-                factored.minimum_dimension_size_to_factor(),
-                factored.epsilon()
-            ),
-            (0.5, 2, 4, 0.0),
-        );
-        assert!(matches!(
-            ScaleByFactoredRms::new().with_decay_rate(-0.5),
+    }
+
+    check_optimizer_builders! {
+        let factored = ScaleByFactoredRms::new();
+        test_scale_by_factored_rms_with_factored => assert!(!factored.with_factored(false).factored());
+        test_scale_by_factored_rms_with_decay_rate =>
+            assert_eq!(factored.with_decay_rate(0.5).unwrap().decay_rate(), 0.5);
+        test_scale_by_factored_rms_with_decay_rate_invalid => assert!(matches!(
+            factored.with_decay_rate(-0.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`decay_rate` must be finite and non-negative but got `-0.5`",
         ));
+        test_scale_by_factored_rms_with_step_offset => assert_eq!(factored.with_step_offset(2).step_offset(), 2);
+        test_scale_by_factored_rms_with_minimum_dimension_size_to_factor =>
+            assert_eq!(factored.with_minimum_dimension_size_to_factor(4).minimum_dimension_size_to_factor(), 4);
+        test_scale_by_factored_rms_with_epsilon => assert_eq!(factored.with_epsilon(0.0).unwrap().epsilon(), 0.0);
     }
 
     #[test]
@@ -754,13 +748,18 @@ mod tests {
         let sm3 = ScaleBySm3::new();
         assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.9, 1.0, 1e-8));
         assert_eq!(ScaleBySm3::default(), sm3);
-        let sm3 = sm3.with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.5, 0.5, 0.0));
-        assert!(matches!(
-            ScaleBySm3::new().with_beta2(1.5),
+    }
+
+    check_optimizer_builders! {
+        let sm3 = ScaleBySm3::new();
+        test_scale_by_sm3_with_beta1 => assert_eq!(sm3.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_sm3_with_beta2 => assert_eq!(sm3.with_beta2(0.5).unwrap().beta2(), 0.5);
+        test_scale_by_sm3_with_beta2_invalid => assert!(matches!(
+            sm3.with_beta2(1.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta2` must be in `[0, 1]` but got `1.5`",
         ));
+        test_scale_by_sm3_with_epsilon => assert_eq!(sm3.with_epsilon(0.0).unwrap().epsilon(), 0.0);
     }
 
     #[test]

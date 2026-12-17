@@ -155,6 +155,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::Array;
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates_with_state};
 
     use super::*;
@@ -164,12 +165,14 @@ mod tests {
         let optimistic = ScaleByOptimisticGradient::new();
         assert_eq!((optimistic.alpha(), optimistic.beta()), (1.0, 1.0));
         assert_eq!(ScaleByOptimisticGradient::default(), optimistic);
+    }
 
-        let optimistic = optimistic.with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
-        assert_eq!((optimistic.alpha(), optimistic.beta()), (0.5, 2.0));
-
-        assert!(matches!(
-            ScaleByOptimisticGradient::new().with_beta(f64::NAN),
+    check_optimizer_builders! {
+        let optimistic = ScaleByOptimisticGradient::new();
+        test_scale_by_optimistic_gradient_with_alpha => assert_eq!(optimistic.with_alpha(0.5).unwrap().alpha(), 0.5);
+        test_scale_by_optimistic_gradient_with_beta => assert_eq!(optimistic.with_beta(2.0).unwrap().beta(), 2.0);
+        test_scale_by_optimistic_gradient_with_beta_invalid => assert!(matches!(
+            optimistic.with_beta(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`beta` must be finite but got `NaN`",
         ));
     }

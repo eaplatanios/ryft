@@ -286,15 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn test_lbfgs_with_learning_rate() {
+        assert_eq!(Lbfgs::new().with_learning_rate(0.5).learning_rate(), &0.5);
+    }
+
+    #[test]
     fn test_lbfgs_with_memory_size() {
-        let optimizer = Lbfgs::new().with_memory_size(3).unwrap().with_scale_initial_preconditioner(false);
-        assert_eq!(optimizer.lbfgs().memory_size(), 3);
-        assert!(!optimizer.lbfgs().scale_initial_preconditioner());
+        assert_eq!(Lbfgs::new().with_memory_size(3).unwrap().lbfgs().memory_size(), 3);
         assert!(matches!(
             Lbfgs::new().with_memory_size(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`memory_size` must be positive but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_lbfgs_with_scale_initial_preconditioner() {
+        assert!(!Lbfgs::new().with_scale_initial_preconditioner(false).lbfgs().scale_initial_preconditioner());
     }
 
     #[test]

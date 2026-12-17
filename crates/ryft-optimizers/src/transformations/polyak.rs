@@ -178,6 +178,7 @@ mod tests {
     use ryft_core::{Array, differentiate_at};
 
     use crate::Chain;
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_quadratic_updates};
     use crate::transformations::scaling::Scale;
 
@@ -191,25 +192,22 @@ mod tests {
             (0.0, 1.0, 0.0, PolyakVariant::Sps),
         );
         assert_eq!(ScaleByPolyak::default(), polyak);
+    }
 
-        let polyak = polyak
-            .with_minimum_value(-1.0)
-            .unwrap()
-            .with_maximum_learning_rate(0.5)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_variant(PolyakVariant::SpsPlus);
-        assert_eq!(
-            (polyak.minimum_value(), polyak.maximum_learning_rate(), polyak.epsilon(), polyak.variant()),
-            (-1.0, 0.5, 1e-3, PolyakVariant::SpsPlus),
-        );
-
-        assert!(matches!(
-            ScaleByPolyak::new().with_maximum_learning_rate(-1.0),
+    check_optimizer_builders! {
+        let polyak = ScaleByPolyak::new();
+        test_scale_by_polyak_with_minimum_value =>
+            assert_eq!(polyak.with_minimum_value(-1.0).unwrap().minimum_value(), -1.0);
+        test_scale_by_polyak_with_maximum_learning_rate =>
+            assert_eq!(polyak.with_maximum_learning_rate(0.5).unwrap().maximum_learning_rate(), 0.5);
+        test_scale_by_polyak_with_maximum_learning_rate_invalid => assert!(matches!(
+            polyak.with_maximum_learning_rate(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`maximum_learning_rate` must be finite and non-negative but got `-1`",
         ));
+        test_scale_by_polyak_with_epsilon => assert_eq!(polyak.with_epsilon(1e-3).unwrap().epsilon(), 1e-3);
+        test_scale_by_polyak_with_variant =>
+            assert_eq!(polyak.with_variant(PolyakVariant::SpsPlus).variant(), PolyakVariant::SpsPlus);
     }
 
     #[test]

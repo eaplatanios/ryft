@@ -1681,6 +1681,8 @@ mod tests {
         Add, Array, ArrayOperations, Mul, ProgramError, ReductionKind, Sub, bf16, differentiate_at, trace,
     };
 
+    use crate::macros::check_optimizer_builders;
+    use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{
         assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates, vector_updates_with_state,
     };
@@ -1999,40 +2001,33 @@ mod tests {
         assert_eq!(optimizer.adam(), &ScaleByAdam::new());
         assert!(optimizer.weight_decay().is_none());
         assert_eq!(optimizer.learning_rate(), &0.1);
+    }
 
-        let optimizer = optimizer
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_epsilon_root(1e-4)
-            .unwrap()
-            .with_first_moment_data_type(DataType::BF16)
-            .unwrap()
-            .with_nesterov(true)
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_weight_decay_mask(|path| !path.is_root());
-        assert_eq!(
-            (
-                optimizer.adam().beta1(),
-                optimizer.adam().beta2(),
-                optimizer.adam().epsilon(),
-                optimizer.adam().epsilon_root()
-            ),
-            (0.5, 0.6, 1e-3, 1e-4),
+    check_optimizer_builders! {
+        let optimizer = Adam::new(0.1f64);
+        test_adam_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().adam().beta1(), 0.5);
+        test_adam_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().adam().beta2(), 0.6);
+        test_adam_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-3).unwrap().adam().epsilon(), 1e-3);
+        test_adam_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-4).unwrap().adam().epsilon_root(), 1e-4);
+        test_adam_with_first_moment_data_type => assert_eq!(
+            optimizer.with_first_moment_data_type(DataType::BF16).unwrap().adam().first_moment_data_type(),
+            Some(DataType::BF16),
         );
-        assert!(optimizer.adam().nesterov());
-        assert_eq!(optimizer.adam().first_moment_data_type(), Some(DataType::BF16));
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
-        assert!(!optimizer.weight_decay().unwrap().decays(&ParameterPath::root()));
-
-        assert!(matches!(
-            Adam::new(0.1f64).with_weight_decay(f64::NAN),
+        test_adam_with_nesterov => assert!(optimizer.with_nesterov(true).adam().nesterov());
+        test_adam_with_weight_decay =>
+            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().unwrap().rate(), 0.5);
+        test_adam_with_weight_decay_invalid => assert!(matches!(
+            optimizer.with_weight_decay(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rate` must be finite but got `NaN`",
         ));
+    }
+
+    #[test]
+    fn test_adam_with_weight_decay_mask() {
+        let optimizer =
+            Adam::new(0.1f64).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay().unwrap());
     }
 
     #[test]
@@ -2335,24 +2330,28 @@ mod tests {
         let optimizer = Amsgrad::new(0.1f64);
         assert_eq!(optimizer.amsgrad(), &ScaleByAmsgrad::new());
         assert_eq!(optimizer.learning_rate(), &0.1);
+    }
 
-        let optimizer = optimizer
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap()
-            .with_first_moment_bias_correction(false)
-            .with_second_moment_bias_correction(false);
-        assert_eq!(optimizer.amsgrad().epsilon_root(), 1e-3);
-        assert_eq!(optimizer.amsgrad().first_moment_data_type(), Some(DataType::F64));
-        assert!(!optimizer.amsgrad().first_moment_bias_correction());
-        assert!(!optimizer.amsgrad().second_moment_bias_correction());
-
-        assert!(matches!(
-            Amsgrad::new(0.1f64).with_beta1(1.0),
+    check_optimizer_builders! {
+        let optimizer = Amsgrad::new(0.1f64);
+        test_amsgrad_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().amsgrad().beta1(), 0.5);
+        test_amsgrad_with_beta1_invalid => assert!(matches!(
+            optimizer.with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta1` must be in `[0, 1)` but got `1`",
         ));
+        test_amsgrad_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().amsgrad().beta2(), 0.6);
+        test_amsgrad_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().amsgrad().epsilon(), 1e-4);
+        test_amsgrad_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().amsgrad().epsilon_root(), 1e-3);
+        test_amsgrad_with_first_moment_data_type => assert_eq!(
+            optimizer.with_first_moment_data_type(DataType::F64).unwrap().amsgrad().first_moment_data_type(),
+            Some(DataType::F64),
+        );
+        test_amsgrad_with_first_moment_bias_correction =>
+            assert!(!optimizer.with_first_moment_bias_correction(false).amsgrad().first_moment_bias_correction());
+        test_amsgrad_with_second_moment_bias_correction =>
+            assert!(!optimizer.with_second_moment_bias_correction(false).amsgrad().second_moment_bias_correction());
     }
 
     #[test]
@@ -2480,15 +2479,27 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.adamax(), &ScaleByAdamax::new());
         assert!(optimizer.weight_decay().is_none());
+    }
 
-        let optimizer = optimizer.with_weight_decay(1e-4).unwrap();
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(1e-4));
-
-        assert!(matches!(
-            Adamax::new(0.1f64).with_epsilon(-1.0),
+    check_optimizer_builders! {
+        let optimizer = Adamax::new(0.1f64);
+        test_adamax_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().adamax().beta1(), 0.5);
+        test_adamax_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().adamax().beta2(), 0.6);
+        test_adamax_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().adamax().epsilon(), 1e-4);
+        test_adamax_with_epsilon_invalid => assert!(matches!(
+            optimizer.with_epsilon(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` must be finite and non-negative but got `-1`",
         ));
+        test_adamax_with_weight_decay =>
+            assert_eq!(optimizer.with_weight_decay(1e-4).unwrap().weight_decay().unwrap().rate(), 1e-4);
+    }
+
+    #[test]
+    fn test_adamax_with_weight_decay_mask() {
+        let optimizer =
+            Adamax::new(0.1f64).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay().unwrap());
     }
 
     #[test]
@@ -2620,18 +2631,15 @@ mod tests {
 
     #[test]
     fn test_radam_new() {
-        let optimizer =
-            Radam::new(0.1f64).with_threshold(1.5).unwrap().with_nesterov(true).with_epsilon_root(1e-3).unwrap();
+        let optimizer = Radam::new(0.1);
         assert_eq!(optimizer.learning_rate(), &0.1);
-        assert_eq!(optimizer.radam().threshold(), 1.5);
-        assert!(optimizer.radam().nesterov());
-        assert_eq!(optimizer.radam().epsilon_root(), 1e-3);
+        assert_eq!(optimizer.radam(), &ScaleByRadam::new());
+    }
 
-        assert!(matches!(
-            Radam::new(0.1f64).with_threshold(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`threshold` must be finite but got `NaN`",
-        ));
+    check_optimizer_builders! {
+        let optimizer = Radam::new(0.1);
+        test_radam_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().radam().beta1(), 0.5);
+        test_radam_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().radam().beta2(), 0.6);
     }
 
     #[test]
@@ -2643,6 +2651,19 @@ mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` must be finite and non-negative but got `-1`",
         ));
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Radam::new(0.1);
+        test_radam_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().radam().epsilon_root(), 1e-3);
+        test_radam_with_threshold => assert_eq!(optimizer.with_threshold(1.5).unwrap().radam().threshold(), 1.5);
+        test_radam_with_threshold_invalid => assert!(matches!(
+            optimizer.with_threshold(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`threshold` must be finite but got `NaN`",
+        ));
+        test_radam_with_nesterov => assert!(optimizer.with_nesterov(true).radam().nesterov());
     }
 
     #[test]
@@ -2787,15 +2808,22 @@ mod tests {
         let optimizer = Yogi::new(0.1f64);
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.yogi(), &ScaleByYogi::new());
+    }
 
-        let optimizer = optimizer.with_initial_accumulator_value(1.0).unwrap().with_epsilon_root(1e-3).unwrap();
-        assert_eq!(optimizer.yogi().initial_accumulator_value(), 1.0);
-
-        assert!(matches!(
-            Yogi::new(0.1f64).with_beta2(2.0),
+    check_optimizer_builders! {
+        let optimizer = Yogi::new(0.1f64);
+        test_yogi_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().yogi().beta1(), 0.5);
+        test_yogi_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().yogi().beta2(), 0.6);
+        test_yogi_with_beta2_invalid => assert!(matches!(
+            optimizer.with_beta2(2.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta2` must be in `[0, 1)` but got `2`",
         ));
+        test_yogi_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().yogi().epsilon(), 1e-4);
+        test_yogi_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().yogi().epsilon_root(), 1e-3);
+        test_yogi_with_initial_accumulator_value =>
+            assert_eq!(optimizer.with_initial_accumulator_value(1.0).unwrap().yogi().initial_accumulator_value(), 1.0);
     }
 
     #[test]
@@ -2880,10 +2908,27 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.belief(), &ScaleByBelief::new());
         assert!(optimizer.weight_decay().is_none());
+    }
 
-        let optimizer = optimizer.with_nesterov(true).with_weight_decay(0.5).unwrap();
-        assert!(optimizer.belief().nesterov());
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
+    check_optimizer_builders! {
+        let optimizer = AdaBelief::new(0.1f64);
+        test_ada_belief_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().belief().beta1(), 0.5);
+        test_ada_belief_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().belief().beta2(), 0.6);
+        test_ada_belief_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().belief().epsilon(), 1e-4);
+        test_ada_belief_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().belief().epsilon_root(), 1e-3);
+        test_ada_belief_with_nesterov => assert!(optimizer.with_nesterov(true).belief().nesterov());
+        test_ada_belief_with_weight_decay =>
+            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().unwrap().rate(), 0.5);
+    }
+
+    #[test]
+    fn test_ada_belief_with_weight_decay_mask() {
+        let optimizer = AdaBelief::new(0.1f64)
+            .with_weight_decay(0.5)
+            .unwrap()
+            .with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay().unwrap());
     }
 
     #[test]
@@ -3021,10 +3066,24 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.adan().epsilon_root(), 1e-8);
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
+    }
 
-        let optimizer = optimizer.with_beta3(0.5).unwrap().with_weight_decay(0.5).unwrap();
-        assert_eq!(optimizer.adan().beta3(), 0.5);
-        assert_eq!(optimizer.weight_decay().rate(), 0.5);
+    check_optimizer_builders! {
+        let optimizer = Adan::new(0.1f64);
+        test_adan_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().adan().beta1(), 0.5);
+        test_adan_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().adan().beta2(), 0.6);
+        test_adan_with_beta3 => assert_eq!(optimizer.with_beta3(0.5).unwrap().adan().beta3(), 0.5);
+        test_adan_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().adan().epsilon(), 1e-4);
+        test_adan_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().adan().epsilon_root(), 1e-3);
+        test_adan_with_weight_decay => assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().rate(), 0.5);
+    }
+
+    #[test]
+    fn test_adan_with_weight_decay_mask() {
+        let optimizer =
+            Adan::new(0.1f64).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay());
     }
 
     #[test]
@@ -3172,13 +3231,16 @@ mod tests {
     #[test]
     fn test_optimistic_adam_new() {
         let optimizer = OptimisticAdam::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert!(optimizer.adam().nesterov());
         assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (1.0, 1.0));
+    }
 
-        let optimizer = optimizer.with_alpha(0.5).unwrap().with_beta(2.0).unwrap().with_adam(ScaleByAdam::new());
-        assert!(!optimizer.adam().nesterov());
-        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
-        assert_eq!(optimizer.learning_rate(), &0.1);
+    check_optimizer_builders! {
+        let optimizer = OptimisticAdam::new(0.1f64);
+        test_optimistic_adam_with_adam => assert!(!optimizer.with_adam(ScaleByAdam::new()).adam().nesterov());
+        test_optimistic_adam_with_alpha => assert_eq!(optimizer.with_alpha(0.5).unwrap().optimistic().alpha(), 0.5);
+        test_optimistic_adam_with_beta => assert_eq!(optimizer.with_beta(2.0).unwrap().optimistic().beta(), 2.0);
     }
 
     #[test]

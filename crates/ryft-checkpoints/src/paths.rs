@@ -58,11 +58,11 @@ pub enum Atomicity {
 }
 
 impl Atomicity {
-    /// Chooses [`Atomicity::Rename`] if [`FileSystem::supports_atomic_rename`] returns `true` and
+    /// Chooses [`Atomicity::Rename`] if [`FileSystem::supports_atomic_renames`] returns `true` and
     /// [`Atomicity::CommitFile`] otherwise.
     #[inline]
     pub fn for_filesystem(filesystem: &dyn FileSystem) -> Self {
-        if filesystem.supports_atomic_rename() { Self::Rename } else { Self::CommitFile }
+        if filesystem.supports_atomic_renames() { Self::Rename } else { Self::CommitFile }
     }
 }
 

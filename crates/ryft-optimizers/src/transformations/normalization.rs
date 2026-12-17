@@ -537,6 +537,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, differentiate_at};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_updates, vector_updates};
 
     use super::*;
@@ -549,24 +550,20 @@ mod tests {
             (0.0, 1.0, 0.0),
         );
         assert_eq!(ScaleByTrustRatio::default(), trust_ratio);
+    }
 
-        let trust_ratio = trust_ratio
-            .with_minimum_norm(1.0)
-            .unwrap()
-            .with_trust_coefficient(0.5)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap();
-        assert_eq!(
-            (trust_ratio.minimum_norm(), trust_ratio.trust_coefficient(), trust_ratio.epsilon()),
-            (1.0, 0.5, 1e-3),
-        );
-
-        assert!(matches!(
-            ScaleByTrustRatio::new().with_trust_coefficient(-1.0),
+    check_optimizer_builders! {
+        let trust_ratio = ScaleByTrustRatio::new();
+        test_scale_by_trust_ratio_with_minimum_norm =>
+            assert_eq!(trust_ratio.with_minimum_norm(1.0).unwrap().minimum_norm(), 1.0);
+        test_scale_by_trust_ratio_with_trust_coefficient =>
+            assert_eq!(trust_ratio.with_trust_coefficient(0.5).unwrap().trust_coefficient(), 0.5);
+        test_scale_by_trust_ratio_with_trust_coefficient_invalid => assert!(matches!(
+            trust_ratio.with_trust_coefficient(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`trust_coefficient` must be finite and non-negative but got `-1`",
         ));
+        test_scale_by_trust_ratio_with_epsilon => assert_eq!(trust_ratio.with_epsilon(1e-3).unwrap().epsilon(), 1e-3);
     }
 
     #[test]
@@ -657,6 +654,10 @@ mod tests {
     fn test_scale_by_parameter_block_norm_new() {
         assert_eq!(ScaleByParameterBlockNorm::new().minimum_scale(), 1e-3);
         assert_eq!(ScaleByParameterBlockNorm::default(), ScaleByParameterBlockNorm::new());
+    }
+
+    #[test]
+    fn test_scale_by_parameter_block_norm_with_minimum_scale() {
         assert_eq!(ScaleByParameterBlockNorm::new().with_minimum_scale(0.5).unwrap().minimum_scale(), 0.5);
         assert!(matches!(
             ScaleByParameterBlockNorm::new().with_minimum_scale(f64::NAN),
@@ -700,6 +701,10 @@ mod tests {
     fn test_scale_by_parameter_block_rms_new() {
         assert_eq!(ScaleByParameterBlockRms::new().minimum_scale(), 1e-3);
         assert_eq!(ScaleByParameterBlockRms::default(), ScaleByParameterBlockRms::new());
+    }
+
+    #[test]
+    fn test_scale_by_parameter_block_rms_with_minimum_scale() {
         assert_eq!(ScaleByParameterBlockRms::new().with_minimum_scale(0.5).unwrap().minimum_scale(), 0.5);
     }
 
@@ -772,15 +777,18 @@ mod tests {
         let normalize = NormalizeByUpdateNorm::new();
         assert_eq!((normalize.scale_factor(), normalize.epsilon()), (1.0, 1e-6));
         assert_eq!(NormalizeByUpdateNorm::default(), normalize);
+    }
 
-        let normalize = normalize.with_scale_factor(2.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((normalize.scale_factor(), normalize.epsilon()), (2.0, 0.0));
-
-        assert!(matches!(
-            NormalizeByUpdateNorm::new().with_scale_factor(0.0),
+    check_optimizer_builders! {
+        let normalize = NormalizeByUpdateNorm::new();
+        test_normalize_by_update_norm_with_scale_factor =>
+            assert_eq!(normalize.with_scale_factor(2.0).unwrap().scale_factor(), 2.0);
+        test_normalize_by_update_norm_with_scale_factor_invalid => assert!(matches!(
+            normalize.with_scale_factor(0.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`scale_factor` must be positive and finite but got `0`",
         ));
+        test_normalize_by_update_norm_with_epsilon => assert_eq!(normalize.with_epsilon(0.0).unwrap().epsilon(), 0.0);
     }
 
     #[test]
@@ -876,6 +884,11 @@ mod tests {
 
         let normalize = NormalizeByUpdateNorm::new().with_scale_factor(0.5).unwrap().with_epsilon(1e-6).unwrap();
         assert_parity(&parity_updates(&normalize), &EXPECTED);
+    }
+
+    #[test]
+    fn test_centralize_new() {
+        assert_eq!(Centralize::new(), Centralize);
     }
 
     #[test]

@@ -1095,6 +1095,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, FillLike, Neg, Reduce, ReductionKind};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
     use crate::{Chain, Scale, apply_updates};
 
@@ -1129,58 +1130,35 @@ mod tests {
         assert_eq!(linesearch.relative_tolerance(), 0.0);
     }
 
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_slope_relative_tolerance() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_slope_relative_tolerance(0.1).unwrap();
-        assert_eq!(linesearch.slope_relative_tolerance(), 0.1);
-    }
-
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_decrease_factor() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_decrease_factor(0.5).unwrap();
-        assert_eq!(linesearch.decrease_factor(), 0.5);
-
-        assert!(matches!(
+    check_optimizer_builders! {
+        let linesearch = ScaleByBacktrackingLinesearch::new(15);
+        test_scale_by_backtracking_linesearch_with_slope_relative_tolerance =>
+            assert_eq!(linesearch.with_slope_relative_tolerance(0.1).unwrap().slope_relative_tolerance(), 0.1);
+        test_scale_by_backtracking_linesearch_with_decrease_factor =>
+            assert_eq!(linesearch.with_decrease_factor(0.5).unwrap().decrease_factor(), 0.5);
+        test_scale_by_backtracking_linesearch_with_decrease_factor_invalid => assert!(matches!(
             linesearch.with_decrease_factor(0.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`decrease_factor` must be positive and finite but got `0`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_increase_factor() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_increase_factor(f64::INFINITY).unwrap();
-        assert_eq!(linesearch.increase_factor(), f64::INFINITY);
-
-        assert!(matches!(
+        test_scale_by_backtracking_linesearch_with_increase_factor =>
+            assert_eq!(linesearch.with_increase_factor(f64::INFINITY).unwrap().increase_factor(), f64::INFINITY);
+        test_scale_by_backtracking_linesearch_with_increase_factor_invalid => assert!(matches!(
             linesearch.with_increase_factor(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`increase_factor` must be positive but got `NaN`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_maximum_learning_rate() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_maximum_learning_rate(2.0).unwrap();
-        assert_eq!(linesearch.maximum_learning_rate(), 2.0);
-    }
-
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_absolute_tolerance() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_absolute_tolerance(1e-3).unwrap();
-        assert_eq!(linesearch.absolute_tolerance(), 1e-3);
-
-        assert!(matches!(
+        test_scale_by_backtracking_linesearch_with_maximum_learning_rate =>
+            assert_eq!(linesearch.with_maximum_learning_rate(2.0).unwrap().maximum_learning_rate(), 2.0);
+        test_scale_by_backtracking_linesearch_with_absolute_tolerance =>
+            assert_eq!(linesearch.with_absolute_tolerance(1e-3).unwrap().absolute_tolerance(), 1e-3);
+        test_scale_by_backtracking_linesearch_with_absolute_tolerance_invalid => assert!(matches!(
             linesearch.with_absolute_tolerance(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`absolute_tolerance` must be finite and non-negative but got `-1`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_backtracking_linesearch_with_relative_tolerance() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15).with_relative_tolerance(1e-2).unwrap();
-        assert_eq!(linesearch.relative_tolerance(), 1e-2);
+        test_scale_by_backtracking_linesearch_with_relative_tolerance =>
+            assert_eq!(linesearch.with_relative_tolerance(1e-2).unwrap().relative_tolerance(), 1e-2);
     }
 
     #[test]
@@ -1391,71 +1369,46 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_maximum_learning_rate() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_maximum_learning_rate(Some(2.0)).unwrap();
-        assert_eq!(linesearch.maximum_learning_rate(), Some(2.0));
-
-        assert!(matches!(
+    check_optimizer_builders! {
+        let linesearch = ScaleByZoomLinesearch::new(20).unwrap();
+        test_scale_by_zoom_linesearch_with_maximum_learning_rate =>
+            assert_eq!(linesearch.with_maximum_learning_rate(Some(2.0)).unwrap().maximum_learning_rate(), Some(2.0));
+        test_scale_by_zoom_linesearch_with_maximum_learning_rate_invalid => assert!(matches!(
             linesearch.with_maximum_learning_rate(Some(0.0)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`maximum_learning_rate` must be positive and finite but got `0`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_tolerance() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_tolerance(1e-3).unwrap();
-        assert_eq!(linesearch.tolerance(), 1e-3);
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_increase_factor() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_increase_factor(3.0).unwrap();
-        assert_eq!(linesearch.increase_factor(), 3.0);
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_slope_relative_tolerance() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_slope_relative_tolerance(1e-3).unwrap();
-        assert_eq!(linesearch.slope_relative_tolerance(), 1e-3);
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_curvature_relative_tolerance() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_curvature_relative_tolerance(0.5).unwrap();
-        assert_eq!(linesearch.curvature_relative_tolerance(), 0.5);
-
-        assert!(matches!(
+        test_scale_by_zoom_linesearch_with_tolerance =>
+            assert_eq!(linesearch.with_tolerance(1e-3).unwrap().tolerance(), 1e-3);
+        test_scale_by_zoom_linesearch_with_increase_factor =>
+            assert_eq!(linesearch.with_increase_factor(3.0).unwrap().increase_factor(), 3.0);
+        test_scale_by_zoom_linesearch_with_slope_relative_tolerance =>
+            assert_eq!(linesearch.with_slope_relative_tolerance(1e-3).unwrap().slope_relative_tolerance(), 1e-3);
+        test_scale_by_zoom_linesearch_with_curvature_relative_tolerance =>
+            assert_eq!(linesearch.with_curvature_relative_tolerance(0.5).unwrap().curvature_relative_tolerance(), 0.5);
+        test_scale_by_zoom_linesearch_with_curvature_relative_tolerance_invalid => assert!(matches!(
             linesearch.with_curvature_relative_tolerance(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`curvature_relative_tolerance` must be finite and non-negative but got `NaN`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_approximate_decrease_relative_tolerance() {
-        let linesearch =
-            ScaleByZoomLinesearch::new(20).unwrap().with_approximate_decrease_relative_tolerance(None).unwrap();
-        assert_eq!(linesearch.approximate_decrease_relative_tolerance(), None);
-
-        assert!(matches!(
+        test_scale_by_zoom_linesearch_with_approximate_decrease_relative_tolerance => assert_eq!(
+            linesearch
+                .with_approximate_decrease_relative_tolerance(None)
+                .unwrap()
+                .approximate_decrease_relative_tolerance(),
+            None,
+        );
+        test_scale_by_zoom_linesearch_with_approximate_decrease_relative_tolerance_invalid => assert!(matches!(
             linesearch.with_approximate_decrease_relative_tolerance(Some(-1.0)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`approximate_decrease_relative_tolerance` must be finite and non-negative but got `-1`",
         ));
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_stepsize_precision() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_stepsize_precision(1e-4).unwrap();
-        assert_eq!(linesearch.stepsize_precision(), 1e-4);
-    }
-
-    #[test]
-    fn test_scale_by_zoom_linesearch_with_initial_guess_strategy() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap().with_initial_guess_strategy(InitialGuessStrategy::One);
-        assert_eq!(linesearch.initial_guess_strategy(), InitialGuessStrategy::One);
+        test_scale_by_zoom_linesearch_with_stepsize_precision =>
+            assert_eq!(linesearch.with_stepsize_precision(1e-4).unwrap().stepsize_precision(), 1e-4);
+        test_scale_by_zoom_linesearch_with_initial_guess_strategy => assert_eq!(
+            linesearch.with_initial_guess_strategy(InitialGuessStrategy::One).initial_guess_strategy(),
+            InitialGuessStrategy::One,
+        );
     }
 
     #[test]

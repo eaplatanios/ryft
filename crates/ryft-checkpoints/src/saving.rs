@@ -334,7 +334,7 @@ impl<H> Context<H> {
         let multiprocessing = self.multiprocessing_options();
         let primary = multiprocessing.is_primary();
         let atomicity = self.atomicity().unwrap_or_else(|| Atomicity::for_filesystem(directory.filesystem().as_ref()));
-        if atomicity == Atomicity::Rename && !directory.filesystem().supports_atomic_rename() {
+        if atomicity == Atomicity::Rename && !directory.filesystem().supports_atomic_renames() {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("the file system of `{directory}` does not support atomic renames"),
             });

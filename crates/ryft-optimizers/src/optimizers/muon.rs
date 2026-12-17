@@ -657,10 +657,15 @@ mod tests {
     }
 
     #[test]
-    fn test_muon_with_adam() {
-        let optimizer =
-            Muon::new(0.02).with_muon(ScaleByMuon::new().with_beta(0.9).unwrap()).with_adam(AdamW::new(0.01));
+    fn test_muon_with_muon() {
+        let optimizer = Muon::new(0.02).with_muon(ScaleByMuon::new().with_beta(0.9).unwrap());
         assert_eq!(optimizer.muon().beta(), 0.9);
+        assert_eq!(optimizer.adam().learning_rate(), &0.02);
+    }
+
+    #[test]
+    fn test_muon_with_adam() {
+        let optimizer = Muon::new(0.02).with_adam(AdamW::new(0.01));
         assert_eq!(optimizer.learning_rate(), &0.02);
         assert_eq!(optimizer.adam().learning_rate(), &0.01);
     }
@@ -693,6 +698,13 @@ mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`consistent_root_mean_square` must be finite and non-negative but got `-1`",
         ));
+    }
+
+    #[test]
+    fn test_muon_with_weight_decay() {
+        let optimizer = Muon::new(0.02).with_weight_decay(0.1).unwrap();
+        assert_eq!(optimizer.weight_decay().rate(), 0.1);
+        assert_eq!(optimizer.adam().weight_decay().rate(), 0.0);
     }
 
     #[test]

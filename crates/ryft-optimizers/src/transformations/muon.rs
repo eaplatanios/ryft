@@ -1034,6 +1034,7 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, ArrayType, Shape, Typed};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity_with_tolerance, state_paths};
     use crate::transformations::tests::dynamic_matrix;
 
@@ -1294,6 +1295,38 @@ pub(crate) mod tests {
         ));
     }
 
+    check_optimizer_builders! {
+        let muon = ScaleByMuon::new();
+        test_scale_by_muon_with_nesterov => assert!(!muon.with_nesterov(false).nesterov());
+        test_scale_by_muon_with_adaptive => assert!(muon.with_adaptive(true).adaptive());
+        test_scale_by_muon_with_preconditioning => assert_eq!(
+            muon.with_preconditioning(MuonPreconditioning::Aol).preconditioning(),
+            MuonPreconditioning::Aol,
+        );
+    }
+
+    #[test]
+    fn test_scale_by_muon_with_dimension_numbers() {
+        // With the leading batch axis of a rank-3 leaf, every batch item is orthogonalized separately.
+        let muon = ScaleByMuon::new().with_dimension_numbers(|_| Some(MuonDimensionNumbers::new(vec![1], vec![2])));
+        let parameters =
+            vec![Array::from_elements(ArrayType::new(DataType::F32, Shape::from([2, 2, 2])), &[0.0f32; 8]).unwrap()];
+        let gradients = vec![
+            Array::from_elements(
+                ArrayType::new(DataType::F32, Shape::from([2, 2, 2])),
+                &[3.0f32, 0.0, 0.0, 4.0, 1.0, 0.0, 0.0, 0.0],
+            )
+            .unwrap(),
+        ];
+        let state = muon.initialize(&parameters).unwrap();
+        let (updates, _) = muon.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        let standard = standard();
+        assert_close(
+            &updates[0],
+            &[iterate(0.6, &standard), 0.0, 0.0, iterate(0.8, &standard), iterate(1.0, &standard), 0.0, 0.0, 0.0],
+        );
+    }
+
     #[test]
     fn test_scale_by_muon_debug() {
         let muon = ScaleByMuon::default().with_dimension_numbers(|_| None);
@@ -1370,25 +1403,6 @@ pub(crate) mod tests {
         let state = muon.initialize(&parameters).unwrap();
         let (updates, _) = muon.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_close(&updates[0], &[1.0, 2.0, 2.0, 4.0, 2.0, 4.0].map(|element| element * scale));
-
-        // With the leading batch axis of a rank-3 leaf, every batch item is orthogonalized separately.
-        let muon = ScaleByMuon::new().with_dimension_numbers(|_| Some(MuonDimensionNumbers::new(vec![1], vec![2])));
-        let parameters =
-            vec![Array::from_elements(ArrayType::new(DataType::F32, Shape::from([2, 2, 2])), &[0.0f32; 8]).unwrap()];
-        let gradients = vec![
-            Array::from_elements(
-                ArrayType::new(DataType::F32, Shape::from([2, 2, 2])),
-                &[3.0f32, 0.0, 0.0, 4.0, 1.0, 0.0, 0.0, 0.0],
-            )
-            .unwrap(),
-        ];
-        let state = muon.initialize(&parameters).unwrap();
-        let (updates, _) = muon.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
-        let standard = standard();
-        assert_close(
-            &updates[0],
-            &[iterate(0.6, &standard), 0.0, 0.0, iterate(0.8, &standard), iterate(1.0, &standard), 0.0, 0.0, 0.0],
-        );
     }
 
     #[test]
@@ -1399,7 +1413,6 @@ pub(crate) mod tests {
         let parameters = vec![Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()];
         let gradients = vec![Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()];
         let muon = ScaleByMuon::new().with_preconditioning(MuonPreconditioning::Aol);
-        assert_eq!(muon.preconditioning(), MuonPreconditioning::Aol);
         let state = muon.initialize(&parameters).unwrap();
         let (updates, _) = muon.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
         let unit = iterate(1.0, &standard());
@@ -1462,8 +1475,6 @@ pub(crate) mod tests {
         // Without Nesterov momentum, the first estimate is the gradient `diag(3, 4)` itself, so the adaptive scale is
         // `3 · p(0.6) + 4 · p(0.8)`.
         let muon = ScaleByMuon::new().with_nesterov(false).with_adaptive(true);
-        assert!(!muon.nesterov());
-        assert!(muon.adaptive());
         let parameters = vec![Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()];
         let gradients = vec![Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()];
         let state = muon.initialize(&parameters).unwrap();

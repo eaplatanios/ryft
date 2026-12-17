@@ -16,10 +16,10 @@
 //! file. Each process must finish its own writer. Object stores require a single writer per object.
 //!
 //! After all writers finish, [`Context::save_checkpointables`](crate::Context::save_checkpointables) publishes the
-//! checkpoint. The default [`Atomicity`](crate::Atomicity) mode depends on [`FileSystem::supports_atomic_rename`]. On
-//! local disks Ryft renames a temporary directory in one step. On object stores, keys with a common prefix form a
-//! directory. Creating the directory writes nothing, and renaming it copies and deletes individual objects. Ryft writes
-//! a commit file last so readers can tell when the whole checkpoint is complete.
+//! checkpoint. The default [`Atomicity`](crate::Atomicity) mode depends on [`FileSystem::supports_atomic_renames`].
+//! On local disks Ryft renames a temporary directory in one step. On object stores, keys with a common prefix form
+//! a directory. Creating the directory writes nothing, and renaming it copies and deletes individual objects.
+//! Ryft writes a commit file last so readers can tell when the whole checkpoint is complete.
 //!
 //! # Reading Part of a File
 //!
@@ -35,14 +35,14 @@ use std::sync::{Arc, LazyLock};
 use crate::CheckpointError;
 
 pub mod local;
+
 #[cfg(feature = "object-store")]
 pub mod objects;
 
 pub use local::LocalFileSystem;
+
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
-
-// TODO(eaplatanios): Review this module.
 
 /// Provides file and directory operations for [`CheckpointPath`].
 ///
@@ -51,10 +51,11 @@ pub use objects::ObjectStoreFileSystem;
 /// both errors.
 pub trait FileSystem: Debug + Send + Sync {
     /// Returns `true` if [`Self::rename`] can publish a completed temporary directory in one atomic step.
-    fn supports_atomic_rename(&self) -> bool;
+    fn supports_atomic_renames(&self) -> bool;
 
-    /// Returns `true` if [`Self::shared_writer`] lets independent writers fill disjoint ranges of one file. The default
-    /// is `false`.
+    /// Returns `true` if [`Self::shared_writer`] lets independent writers fill disjoint ranges of one file.
+    /// The default is `false`.
+    #[inline]
     fn supports_shared_writes(&self) -> bool {
         false
     }
@@ -62,12 +63,13 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Returns `true` if a file or a directory exists at `path`.
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError>;
 
-    /// Returns `true` for a directory at `path`. On an object store, a file below a prefix makes that prefix a
-    /// directory.
+    /// Returns `true` for a directory at `path`. On an object store, a file below a prefix makes that prefix
+    /// a directory.
     fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError>;
 
-    /// Checks whether `path` itself is a symbolic link. File systems with links must override the default of `false` so
-    /// checkpoint removal can unlink the directory without first deleting markers from its target.
+    /// Checks whether `path` itself is a symbolic link. File systems with links must override the default of `false`
+    /// so checkpoint removal can unlink the directory without first deleting markers from its target.
+    #[inline]
     fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
         let _ = path;
         Ok(false)
@@ -77,15 +79,15 @@ pub trait FileSystem: Debug + Send + Sync {
     /// when joined back onto `path`.
     fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError>;
 
-    /// Creates `path` and any missing parent directories. On an object store this validates the path without writing an
-    /// object.
+    /// Creates `path` and any missing parent directories. On an object store this validates the path without writing
+    /// an object.
     fn create_directory(&self, path: &Path) -> Result<(), CheckpointError>;
 
     /// Removes a file or a directory and all its descendants. Returns an error if there is nothing to remove.
     fn remove(&self, path: &Path) -> Result<(), CheckpointError>;
 
     /// Moves a file or a directory tree from `from` to a new path `to`. The destination must be absent. If
-    /// [`Self::supports_atomic_rename`] returns `false`, readers may see a partial move.
+    /// [`Self::supports_atomic_renames`] returns `false`, readers may see a partial move.
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError>;
 
     /// Reads the whole file at `path`.
@@ -95,8 +97,8 @@ pub trait FileSystem: Debug + Send + Sync {
     /// `start <= end <= file_size`, so an empty range at the end of the file succeeds.
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
-    /// Fills `buffer` starting at byte `offset` under the same bounds as [`Self::read_range`]. Implementations can read
-    /// directly into the buffer, so a failed read may have changed part of it.
+    /// Fills `buffer` starting at byte `offset` under the same bounds as [`Self::read_range`]. Implementations
+    /// can read directly into the buffer, so a failed read may have changed part of it.
     fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         let bytes = self.read_range(path, buffer_range(path, offset, buffer.len())?)?;
         validate_read_length(path, buffer.len(), bytes.len())?;
@@ -308,6 +310,7 @@ impl CheckpointPath {
 }
 
 impl PartialEq for CheckpointPath {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.filesystem, &other.filesystem) && self.path == other.path
     }
@@ -326,36 +329,42 @@ impl Debug for CheckpointPath {
 }
 
 impl Display for CheckpointPath {
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.path.display())
     }
 }
 
 impl From<&Path> for CheckpointPath {
+    #[inline]
     fn from(path: &Path) -> Self {
         Self::local(path)
     }
 }
 
 impl From<PathBuf> for CheckpointPath {
+    #[inline]
     fn from(path: PathBuf) -> Self {
         Self::local(path)
     }
 }
 
 impl From<&PathBuf> for CheckpointPath {
+    #[inline]
     fn from(path: &PathBuf) -> Self {
         Self::local(path.as_path())
     }
 }
 
 impl From<&str> for CheckpointPath {
+    #[inline]
     fn from(path: &str) -> Self {
         Self::local(path)
     }
 }
 
 impl From<&CheckpointPath> for CheckpointPath {
+    #[inline]
     fn from(path: &CheckpointPath) -> Self {
         path.clone()
     }
@@ -387,6 +396,7 @@ impl FileReader {
     /// # Errors
     ///
     /// Propagates errors from [`FileSystem::size`] if the file system cannot determine the size.
+    #[inline]
     pub fn open(path: CheckpointPath) -> Result<Self, CheckpointError> {
         let size = path.size()?;
         Ok(Self { path, size, position: 0 })
@@ -407,8 +417,8 @@ impl FileReader {
 
 impl Read for FileReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        // Request the entire available range at once so `read_exact` can fetch an array in one range read, even on a
-        // remote store.
+        // Request the entire available range at once so `read_exact` can fetch an array in one range read,
+        // even on a remote store.
         if buffer.is_empty() || self.position >= self.size {
             return Ok(0);
         }
@@ -427,9 +437,11 @@ impl Seek for FileReader {
             SeekFrom::End(offset) => self.size.checked_add_signed(offset),
             SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
         };
+
         self.position = position.ok_or_else(|| {
             IoError::new(ErrorKind::InvalidInput, "cannot seek before the start of the file or past `u64::MAX`")
         })?;
+
         Ok(self.position)
     }
 }

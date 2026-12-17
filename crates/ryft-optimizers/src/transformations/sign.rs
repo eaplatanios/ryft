@@ -483,13 +483,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::Array;
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
     #[test]
-    fn test_scale_by_sign_update() {
+    fn test_scale_by_sign_new() {
         assert_eq!(ScaleBySign::new(), ScaleBySign);
+    }
+
+    #[test]
+    fn test_scale_by_sign_update() {
         assert_eq!(
             vector_updates(&ScaleBySign::new(), &[0.0, 0.0, 0.0], &[&[2.5, -0.5, 0.0], &[-3.0, 1.0, 4.0]]),
             vec![vec![1.0, -1.0, 0.0], vec![-1.0, 1.0, 1.0],],
@@ -515,23 +520,22 @@ mod tests {
         assert_eq!((lion.beta1(), lion.beta2(), lion.mode()), (0.9, 0.99, LionMode::Hard));
         assert_eq!(lion.first_moment_data_type(), None);
         assert_eq!(ScaleByLion::default(), lion);
+    }
 
-        let lion = lion
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_mode(LionMode::Smooth { beta: 2.0 })
-            .unwrap()
-            .with_first_moment_data_type(DataType::BF16)
-            .unwrap();
-        assert_eq!((lion.beta1(), lion.beta2(), lion.mode()), (0.5, 0.6, LionMode::Smooth { beta: 2.0 }));
-        assert_eq!(lion.first_moment_data_type(), Some(DataType::BF16));
-
-        assert!(matches!(
-            ScaleByLion::new().with_mode(LionMode::Smooth { beta: f64::NAN }),
+    check_optimizer_builders! {
+        let lion = ScaleByLion::new();
+        test_scale_by_lion_with_beta1 => assert_eq!(lion.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_lion_with_beta2 => assert_eq!(lion.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_lion_with_mode =>
+            assert_eq!(lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap().mode(), LionMode::Smooth { beta: 2.0 });
+        test_scale_by_lion_with_mode_invalid => assert!(matches!(
+            lion.with_mode(LionMode::Smooth { beta: f64::NAN }),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`beta` must be finite but got `NaN`",
         ));
+        test_scale_by_lion_with_first_moment_data_type => assert_eq!(
+            lion.with_first_moment_data_type(DataType::BF16).unwrap().first_moment_data_type(),
+            Some(DataType::BF16),
+        );
     }
 
     #[test]
@@ -643,28 +647,27 @@ mod tests {
             (0.1, 0.5, 1.2, 1e-6),
         );
         assert_eq!(rprop.maximum_step_size(), 50.0);
+    }
 
-        let rprop = rprop
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.05, 0.3)
-            .unwrap();
-        assert_eq!(
-            (rprop.eta_minus(), rprop.eta_plus(), rprop.minimum_step_size(), rprop.maximum_step_size()),
-            (0.25, 2.0, 0.05, 0.3),
-        );
+    check_optimizer_builders! {
+        let rprop = ScaleByRprop::new(0.1).unwrap();
+        test_scale_by_rprop_with_eta_minus => assert_eq!(rprop.with_eta_minus(0.25).unwrap().eta_minus(), 0.25);
+        test_scale_by_rprop_with_eta_plus => assert_eq!(rprop.with_eta_plus(2.0).unwrap().eta_plus(), 2.0);
+        test_scale_by_rprop_with_eta_plus_invalid => assert!(matches!(
+            rprop.with_eta_plus(0.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`eta_plus` must be positive and finite but got `0`",
+        ));
+    }
 
+    #[test]
+    fn test_scale_by_rprop_with_step_size_bounds() {
+        let rprop = ScaleByRprop::new(0.1).unwrap().with_step_size_bounds(0.05, 0.3).unwrap();
+        assert_eq!((rprop.minimum_step_size(), rprop.maximum_step_size()), (0.05, 0.3));
         assert!(matches!(
             ScaleByRprop::new(0.1).unwrap().with_step_size_bounds(1.0, 0.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`minimum_step_size` must not be greater than `maximum_step_size` but got `1` and `0.5`",
-        ));
-        assert!(matches!(
-            ScaleByRprop::new(0.1).unwrap().with_eta_plus(0.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`eta_plus` must be positive and finite but got `0`",
         ));
     }
 

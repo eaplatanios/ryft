@@ -464,6 +464,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::Array;
 
+    use crate::macros::check_optimizer_builders;
+    use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates_with_state};
 
     use super::*;
@@ -477,31 +479,55 @@ mod tests {
         assert!(optimizer.multiply_by_parameter_scale());
         assert_eq!(optimizer.momentum(), None);
         assert!(optimizer.weight_decay().is_none());
+    }
 
-        let optimizer = Adafactor::default()
-            .with_learning_rate(0.5f64)
-            .with_factored_rms(ScaleByFactoredRms::new().with_factored(false))
-            .with_clipping_threshold(None)
-            .unwrap()
-            .with_multiply_by_parameter_scale(false)
-            .with_momentum(0.9)
-            .unwrap()
-            .with_momentum_data_type(DataType::BF16)
-            .unwrap();
-        assert_eq!(optimizer.learning_rate(), Some(&0.5));
-        assert!(!optimizer.factored_rms().factored());
-        assert_eq!(optimizer.clipping(), None);
-        assert!(!optimizer.multiply_by_parameter_scale());
+    #[test]
+    fn test_adafactor_with_learning_rate() {
+        assert_eq!(Adafactor::new().with_learning_rate(0.5).learning_rate(), Some(&0.5));
+    }
+
+    #[test]
+    fn test_adafactor_with_factored_rms() {
+        let rms = ScaleByFactoredRms::new().with_factored(false);
+        assert_eq!(Adafactor::new().with_factored_rms(rms.clone()).factored_rms(), &rms);
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Adafactor::new();
+        test_adafactor_with_clipping_threshold =>
+            assert_eq!(optimizer.with_clipping_threshold(None).unwrap().clipping(), None);
+        test_adafactor_with_clipping_threshold_invalid => assert!(matches!(
+            optimizer.with_clipping_threshold(Some(0.0)),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`threshold` must be positive and finite but got `0`",
+        ));
+        test_adafactor_with_multiply_by_parameter_scale =>
+            assert!(!optimizer.with_multiply_by_parameter_scale(false).multiply_by_parameter_scale());
+        test_adafactor_with_momentum => assert_eq!(
+            optimizer.with_momentum(0.9).unwrap().momentum(),
+            Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::F32).unwrap()),
+        );
+    }
+
+    #[test]
+    fn test_adafactor_with_momentum_data_type() {
+        let optimizer =
+            Adafactor::default().with_momentum(0.9).unwrap().with_momentum_data_type(DataType::BF16).unwrap();
         assert_eq!(
             optimizer.momentum(),
             Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
+    }
 
-        assert!(matches!(
-            Adafactor::new().with_clipping_threshold(Some(0.0)),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`threshold` must be positive and finite but got `0`",
-        ));
+    #[test]
+    fn test_adafactor_with_weight_decay() {
+        assert_eq!(Adafactor::new().with_weight_decay(0.5).unwrap().weight_decay().unwrap().rate(), 0.5);
+    }
+
+    #[test]
+    fn test_adafactor_with_weight_decay_mask() {
+        let optimizer = Adafactor::new().with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay().unwrap());
     }
 
     #[test]
@@ -724,14 +750,17 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), 0.1);
         assert_eq!(optimizer.sm3(), &ScaleBySm3::new());
 
-        let optimizer = optimizer.with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(optimizer.sm3(), &ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap());
-
         assert!(matches!(
             Sm3::new(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`learning_rate` must be finite but got `inf`",
         ));
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Sm3::new(0.1).unwrap();
+        test_sm3_with_momentum => assert_eq!(optimizer.with_momentum(0.5).unwrap().sm3().beta1(), 0.5);
+        test_sm3_with_epsilon => assert_eq!(optimizer.with_epsilon(0.0).unwrap().sm3().epsilon(), 0.0);
     }
 
     #[test]

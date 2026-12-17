@@ -114,3 +114,26 @@ impl OptionalWeightDecay {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    /// Checks that an optimizer kept both the rate and the mask that excludes the root parameter.
+    pub(super) fn assert_non_root_decay(decay: &AddDecayedWeights) {
+        assert_eq!(decay.rate(), 0.5);
+        assert!(!decay.decays(&ParameterPath::root()));
+        assert!(decay.decays(&ParameterPath::root().field("weights")));
+    }
+
+    #[test]
+    fn test_optional_weight_decay_with_mask() {
+        // Installing a mask must not enable weight decay until a rate is set.
+        let masked = OptionalWeightDecay::new().with_mask(|path| !path.is_root());
+        assert!(masked.transformation().is_none());
+        let enabled = masked.with_rate(0.5).unwrap();
+        assert_non_root_decay(enabled.transformation().unwrap());
+    }
+}

@@ -738,6 +738,8 @@ mod tests {
     use ryft_core::Array;
 
     use crate::LinearSchedule;
+    use crate::macros::check_optimizer_builders;
+    use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
@@ -749,39 +751,30 @@ mod tests {
         assert_eq!(optimizer.rms(), &ScaleByRms::new());
         assert!(!optimizer.centered());
         assert_eq!(optimizer.momentum(), None);
+    }
 
-        let optimizer = optimizer
-            .with_decay(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_initial_scale(1.0)
-            .unwrap()
-            .with_epsilon_in_sqrt(false)
-            .with_bias_correction(true)
-            .with_centered(true)
-            .with_nesterov(true)
-            .with_momentum(0.9)
-            .unwrap();
-        assert_eq!(
-            optimizer.rms(),
-            &ScaleByRms::new()
-                .with_decay(0.5)
-                .unwrap()
-                .with_epsilon(0.0)
-                .unwrap()
-                .with_initial_scale(1.0)
-                .unwrap()
-                .with_epsilon_in_sqrt(false)
-                .with_bias_correction(true),
-        );
-        assert!(optimizer.centered());
-        assert_eq!(optimizer.momentum(), Some(Trace::new(0.9).unwrap().with_nesterov(true)));
-        assert!(matches!(
-            RmsProp::new(0.1f64).with_momentum(f64::NAN),
+    check_optimizer_builders! {
+        let optimizer = RmsProp::new(0.1f64);
+        test_rms_prop_with_decay => assert_eq!(optimizer.with_decay(0.5).unwrap().rms().decay(), 0.5);
+        test_rms_prop_with_epsilon => assert_eq!(optimizer.with_epsilon(0.0).unwrap().rms().epsilon(), 0.0);
+        test_rms_prop_with_initial_scale =>
+            assert_eq!(optimizer.with_initial_scale(1.0).unwrap().rms().initial_scale(), 1.0);
+        test_rms_prop_with_epsilon_in_sqrt => assert!(!optimizer.with_epsilon_in_sqrt(false).rms().epsilon_in_sqrt());
+        test_rms_prop_with_bias_correction => assert!(optimizer.with_bias_correction(true).rms().bias_correction());
+        test_rms_prop_with_centered => assert!(optimizer.with_centered(true).centered());
+        test_rms_prop_with_momentum =>
+            assert_eq!(optimizer.with_momentum(0.9).unwrap().momentum(), Some(Trace::new(0.9).unwrap()));
+        test_rms_prop_with_momentum_invalid => assert!(matches!(
+            optimizer.with_momentum(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`momentum` must be finite but got `NaN`",
         ));
+    }
+
+    #[test]
+    fn test_rms_prop_with_nesterov() {
+        let optimizer = RmsProp::new(0.1).with_nesterov(true).with_momentum(0.9).unwrap();
+        assert_eq!(optimizer.momentum(), Some(Trace::new(0.9).unwrap().with_nesterov(true)));
     }
 
     #[test]
@@ -1130,11 +1123,18 @@ mod tests {
         let optimizer = Adagrad::new(0.1f64);
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.rss(), &ScaleByRss::new());
-        assert!(matches!(
-            Adagrad::new(0.1f64).with_initial_accumulator_value(f64::NAN),
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Adagrad::new(0.1f64);
+        test_adagrad_with_initial_accumulator_value =>
+            assert_eq!(optimizer.with_initial_accumulator_value(0.5).unwrap().rss().initial_accumulator_value(), 0.5);
+        test_adagrad_with_initial_accumulator_value_invalid => assert!(matches!(
+            optimizer.with_initial_accumulator_value(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`initial_accumulator_value` must be finite and non-negative but got `NaN`",
         ));
+        test_adagrad_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-5).unwrap().rss().epsilon(), 1e-5);
     }
 
     #[test]
@@ -1206,9 +1206,17 @@ mod tests {
         let optimizer = NovoGrad::new(0.1f64);
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.novograd(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
+    }
 
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap().with_epsilon_root(1e-3).unwrap();
-        assert_eq!((optimizer.novograd().weight_decay(), optimizer.novograd().epsilon_root()), (0.5, 1e-3));
+    check_optimizer_builders! {
+        let optimizer = NovoGrad::new(0.1f64);
+        test_novo_grad_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().novograd().beta1(), 0.5);
+        test_novo_grad_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().novograd().beta2(), 0.6);
+        test_novo_grad_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().novograd().epsilon(), 1e-4);
+        test_novo_grad_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().novograd().epsilon_root(), 1e-3);
+        test_novo_grad_with_weight_decay =>
+            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().novograd().weight_decay(), 0.5);
     }
 
     #[test]
@@ -1334,20 +1342,24 @@ mod tests {
     #[test]
     fn test_adadelta_new() {
         let optimizer = Adadelta::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.adadelta(), &ScaleByAdadelta::new());
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
+    }
 
-        let optimizer = optimizer
-            .with_rho(0.5)
-            .unwrap()
-            .with_epsilon(1.0)
-            .unwrap()
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_weight_decay_mask(|_| true);
-        assert_eq!((optimizer.adadelta().rho(), optimizer.adadelta().epsilon()), (0.5, 1.0));
-        assert_eq!(optimizer.weight_decay().rate(), 0.5);
-        assert_eq!(optimizer.learning_rate(), &0.1);
+    check_optimizer_builders! {
+        let optimizer = Adadelta::new(0.1f64);
+        test_adadelta_with_rho => assert_eq!(optimizer.with_rho(0.5).unwrap().adadelta().rho(), 0.5);
+        test_adadelta_with_epsilon => assert_eq!(optimizer.with_epsilon(1.0).unwrap().adadelta().epsilon(), 1.0);
+        test_adadelta_with_weight_decay =>
+            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().rate(), 0.5);
+    }
+
+    #[test]
+    fn test_adadelta_with_weight_decay_mask() {
+        let optimizer =
+            Adadelta::new(0.1f64).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay());
     }
 
     #[test]

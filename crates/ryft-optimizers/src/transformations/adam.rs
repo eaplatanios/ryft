@@ -1749,6 +1749,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, ArrayType, Typed, bf16, differentiate_at};
 
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{
         assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates, vector_updates_with_state,
     };
@@ -2032,31 +2033,28 @@ mod tests {
         assert!(amsgrad.first_moment_bias_correction());
         assert!(amsgrad.second_moment_bias_correction());
         assert_eq!(ScaleByAmsgrad::default(), amsgrad);
-        let amsgrad = amsgrad
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_epsilon_root(1e-4)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap()
-            .with_first_moment_bias_correction(false)
-            .with_second_moment_bias_correction(false);
-        assert_eq!(
-            (amsgrad.beta1(), amsgrad.beta2(), amsgrad.epsilon(), amsgrad.epsilon_root()),
-            (0.5, 0.6, 1e-3, 1e-4),
-        );
-        assert_eq!(amsgrad.first_moment_data_type(), Some(DataType::F64));
-        assert!(!amsgrad.first_moment_bias_correction());
-        assert!(!amsgrad.second_moment_bias_correction());
-        assert!(matches!(
-            ScaleByAmsgrad::new().with_beta2(1.0),
+    }
+
+    check_optimizer_builders! {
+        let amsgrad = ScaleByAmsgrad::new();
+        test_scale_by_amsgrad_with_beta1 => assert_eq!(amsgrad.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_amsgrad_with_beta2 => assert_eq!(amsgrad.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_amsgrad_with_beta2_invalid => assert!(matches!(
+            amsgrad.with_beta2(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta2` must be in `[0, 1)` but got `1`",
         ));
+        test_scale_by_amsgrad_with_epsilon => assert_eq!(amsgrad.with_epsilon(1e-3).unwrap().epsilon(), 1e-3);
+        test_scale_by_amsgrad_with_epsilon_root =>
+            assert_eq!(amsgrad.with_epsilon_root(1e-4).unwrap().epsilon_root(), 1e-4);
+        test_scale_by_amsgrad_with_first_moment_data_type => assert_eq!(
+            amsgrad.with_first_moment_data_type(DataType::F64).unwrap().first_moment_data_type(),
+            Some(DataType::F64),
+        );
+        test_scale_by_amsgrad_with_first_moment_bias_correction =>
+            assert!(!amsgrad.with_first_moment_bias_correction(false).first_moment_bias_correction());
+        test_scale_by_amsgrad_with_second_moment_bias_correction =>
+            assert!(!amsgrad.with_second_moment_bias_correction(false).second_moment_bias_correction());
     }
 
     #[test]
@@ -2163,10 +2161,15 @@ mod tests {
         let adamax = ScaleByAdamax::new();
         assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.9, 0.999, 1e-8));
         assert_eq!(ScaleByAdamax::default(), adamax);
-        let adamax = adamax.with_beta1(0.5).unwrap().with_beta2(0.6).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.5, 0.6, 0.0));
-        assert!(matches!(
-            ScaleByAdamax::new().with_epsilon(f64::NAN),
+    }
+
+    check_optimizer_builders! {
+        let adamax = ScaleByAdamax::new();
+        test_scale_by_adamax_with_beta1 => assert_eq!(adamax.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_adamax_with_beta2 => assert_eq!(adamax.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_adamax_with_epsilon => assert_eq!(adamax.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_adamax_with_epsilon_invalid => assert!(matches!(
+            adamax.with_epsilon(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` must be finite and non-negative but got `NaN`",
         ));
@@ -2249,25 +2252,22 @@ mod tests {
         );
         assert!(!radam.nesterov());
         assert_eq!(ScaleByRadam::default(), radam);
-        let radam = radam
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_threshold(1.5)
-            .unwrap()
-            .with_nesterov(true);
-        assert_eq!((radam.beta1(), radam.beta2(), radam.epsilon_root(), radam.threshold()), (0.5, 0.6, 1e-3, 1.5));
-        assert!(radam.nesterov());
-        assert!(matches!(
-            ScaleByRadam::new().with_threshold(f64::INFINITY),
+    }
+
+    check_optimizer_builders! {
+        let radam = ScaleByRadam::new();
+        test_scale_by_radam_with_beta1 => assert_eq!(radam.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_radam_with_beta2 => assert_eq!(radam.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_radam_with_epsilon => assert_eq!(radam.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_radam_with_epsilon_root =>
+            assert_eq!(radam.with_epsilon_root(1e-3).unwrap().epsilon_root(), 1e-3);
+        test_scale_by_radam_with_threshold => assert_eq!(radam.with_threshold(1.5).unwrap().threshold(), 1.5);
+        test_scale_by_radam_with_threshold_invalid => assert!(matches!(
+            radam.with_threshold(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`threshold` must be finite but got `inf`",
         ));
+        test_scale_by_radam_with_nesterov => assert!(radam.with_nesterov(true).nesterov());
     }
 
     #[test]
@@ -2528,20 +2528,18 @@ mod tests {
             (0.9, 0.999, 1e-3, 0.0, 1e-6),
         );
         assert_eq!(ScaleByYogi::default(), yogi);
-        let yogi = yogi
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_initial_accumulator_value(1.0)
-            .unwrap();
-        assert_eq!((yogi.beta2(), yogi.epsilon_root(), yogi.initial_accumulator_value()), (0.6, 1e-3, 1.0));
-        assert!(matches!(
-            ScaleByYogi::new().with_initial_accumulator_value(-1.0),
+    }
+
+    check_optimizer_builders! {
+        let yogi = ScaleByYogi::new();
+        test_scale_by_yogi_with_beta1 => assert_eq!(yogi.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_yogi_with_beta2 => assert_eq!(yogi.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_yogi_with_epsilon => assert_eq!(yogi.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_yogi_with_epsilon_root => assert_eq!(yogi.with_epsilon_root(1e-3).unwrap().epsilon_root(), 1e-3);
+        test_scale_by_yogi_with_initial_accumulator_value =>
+            assert_eq!(yogi.with_initial_accumulator_value(1.0).unwrap().initial_accumulator_value(), 1.0);
+        test_scale_by_yogi_with_initial_accumulator_value_invalid => assert!(matches!(
+            yogi.with_initial_accumulator_value(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`initial_accumulator_value` must be finite and non-negative but got `-1`",
         ));
@@ -2639,18 +2637,16 @@ mod tests {
         );
         assert!(!belief.nesterov());
         assert_eq!(ScaleByBelief::default(), belief);
-        let belief = belief
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(0.0)
-            .unwrap()
-            .with_nesterov(true);
-        assert_eq!((belief.beta1(), belief.beta2(), belief.epsilon(), belief.epsilon_root()), (0.5, 0.6, 0.0, 0.0));
-        assert!(belief.nesterov());
+    }
+
+    check_optimizer_builders! {
+        let belief = ScaleByBelief::new();
+        test_scale_by_belief_with_beta1 => assert_eq!(belief.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_belief_with_beta2 => assert_eq!(belief.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_belief_with_epsilon => assert_eq!(belief.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_belief_with_epsilon_root =>
+            assert_eq!(belief.with_epsilon_root(0.0).unwrap().epsilon_root(), 0.0);
+        test_scale_by_belief_with_nesterov => assert!(belief.with_nesterov(true).nesterov());
     }
 
     #[test]
@@ -2748,23 +2744,20 @@ mod tests {
             (0.98, 0.92, 0.99, 1e-8, 0.0),
         );
         assert_eq!(ScaleByAdan::default(), adan);
-        let adan = adan
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_beta3(0.7)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap();
-        assert_eq!((adan.beta1(), adan.beta2(), adan.beta3(), adan.epsilon_root()), (0.5, 0.6, 0.7, 1e-3));
-        assert!(matches!(
-            ScaleByAdan::new().with_beta3(1.5),
+    }
+
+    check_optimizer_builders! {
+        let adan = ScaleByAdan::new();
+        test_scale_by_adan_with_beta1 => assert_eq!(adan.with_beta1(0.5).unwrap().beta1(), 0.5);
+        test_scale_by_adan_with_beta2 => assert_eq!(adan.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_adan_with_beta3 => assert_eq!(adan.with_beta3(0.7).unwrap().beta3(), 0.7);
+        test_scale_by_adan_with_beta3_invalid => assert!(matches!(
+            adan.with_beta3(1.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta3` must be in `[0, 1)` but got `1.5`",
         ));
+        test_scale_by_adan_with_epsilon => assert_eq!(adan.with_epsilon(0.0).unwrap().epsilon(), 0.0);
+        test_scale_by_adan_with_epsilon_root => assert_eq!(adan.with_epsilon_root(1e-3).unwrap().epsilon_root(), 1e-3);
     }
 
     #[test]

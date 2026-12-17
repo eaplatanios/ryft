@@ -161,8 +161,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_zero_nans_initialize() {
+    fn test_zero_nans_new() {
         assert_eq!(ZeroNans::new(), ZeroNans);
+    }
+
+    #[test]
+    fn test_zero_nans_initialize() {
         assert_eq!(state_paths(&ZeroNans::new()), vec!["$.found_nan[\"bias\"]", "$.found_nan[\"weights\"]"]);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         assert_eq!(ZeroNans::new().initialize(&parameters).unwrap().found_nan(), &vec![Array::scalar(false).unwrap()]);
@@ -213,9 +217,13 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_parameters_nonnegative_new() {
+        assert_eq!(KeepParametersNonnegative::new(), KeepParametersNonnegative);
+    }
+
+    #[test]
     fn test_keep_parameters_nonnegative_update() {
         // The parameter `1` with the update `-3` would become `-2`, so the update becomes `-1`.
-        assert_eq!(KeepParametersNonnegative::new(), KeepParametersNonnegative);
         assert_eq!(
             vector_updates(&KeepParametersNonnegative::new(), &[1.0, 2.0], &[&[-3.0, -1.0]]),
             vec![vec![-1.0, -1.0]],

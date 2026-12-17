@@ -481,6 +481,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, Typed};
 
+    use crate::macros::check_optimizer_builders;
+    use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
@@ -490,18 +492,29 @@ mod tests {
         let optimizer = SignSgd::new(0.1f64);
         assert_eq!(optimizer.momentum(), None);
         assert_eq!(optimizer.learning_rate(), &0.1);
+    }
 
-        let optimizer = optimizer.with_momentum(0.9).unwrap().with_accumulator_data_type(DataType::BF16).unwrap();
+    check_optimizer_builders! {
+        let optimizer = SignSgd::new(0.1f64);
+        test_sign_sgd_with_momentum => assert_eq!(
+            optimizer.with_momentum(0.9).unwrap().momentum(),
+            Some(Ema::new(0.9).unwrap().with_debias(false)),
+        );
+        test_sign_sgd_with_momentum_invalid => assert!(matches!(
+            optimizer.with_momentum(1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`momentum` must be in `[0, 1)` but got `1`",
+        ));
+    }
+
+    #[test]
+    fn test_sign_sgd_with_accumulator_data_type() {
+        let optimizer =
+            SignSgd::new(0.1).with_momentum(0.9).unwrap().with_accumulator_data_type(DataType::BF16).unwrap();
         assert_eq!(
             optimizer.momentum(),
             Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
-
-        assert!(matches!(
-            SignSgd::new(0.1f64).with_momentum(1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`momentum` must be in `[0, 1)` but got `1`",
-        ));
     }
 
     #[test]
@@ -578,13 +591,14 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.lion(), &ScaleByLion::new());
         assert_eq!(optimizer.weight_decay().rate(), 1e-3);
+    }
 
-        let optimizer = optimizer.with_mode(LionMode::Refined).unwrap().with_weight_decay(0.0).unwrap();
-        assert_eq!(optimizer.lion().mode(), LionMode::Refined);
-        assert_eq!(optimizer.weight_decay().rate(), 0.0);
-
-        assert!(matches!(
-            Lion::new(0.1f64).with_beta2(-1.0),
+    check_optimizer_builders! {
+        let optimizer = Lion::new(0.1f64);
+        test_lion_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().lion().beta1(), 0.5);
+        test_lion_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().lion().beta2(), 0.6);
+        test_lion_with_beta2_invalid => assert!(matches!(
+            optimizer.with_beta2(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta2` must be in `[0, 1)` but got `-1`",
         ));
@@ -596,6 +610,20 @@ mod tests {
         let parameters = Array::scalar(1f32).unwrap();
         let state = optimizer.initialize(&parameters).unwrap();
         assert_eq!(state.lion().first_moments().r#type().data_type(), DataType::BF16);
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Lion::new(0.1f64);
+        test_lion_with_mode =>
+            assert_eq!(optimizer.with_mode(LionMode::Refined).unwrap().lion().mode(), LionMode::Refined);
+        test_lion_with_weight_decay => assert_eq!(optimizer.with_weight_decay(0.0).unwrap().weight_decay().rate(), 0.0);
+    }
+
+    #[test]
+    fn test_lion_with_weight_decay_mask() {
+        let optimizer =
+            Lion::new(0.1f64).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay());
     }
 
     #[test]
@@ -692,31 +720,25 @@ mod tests {
 
     #[test]
     fn test_rprop_new() {
-        let optimizer = Rprop::new(0.5)
-            .unwrap()
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.1, 0.8)
-            .unwrap();
-        assert_eq!(
-            optimizer.rprop(),
-            &ScaleByRprop::new(0.5)
-                .unwrap()
-                .with_eta_minus(0.25)
-                .unwrap()
-                .with_eta_plus(2.0)
-                .unwrap()
-                .with_step_size_bounds(0.1, 0.8)
-                .unwrap(),
-        );
+        assert_eq!(Rprop::new(0.5).unwrap().rprop(), &ScaleByRprop::new(0.5).unwrap());
 
         assert!(matches!(
             Rprop::new(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`learning_rate` must be finite and non-negative but got `NaN`",
         ));
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Rprop::new(0.5).unwrap();
+        test_rprop_with_eta_minus => assert_eq!(optimizer.with_eta_minus(0.25).unwrap().rprop().eta_minus(), 0.25);
+        test_rprop_with_eta_plus => assert_eq!(optimizer.with_eta_plus(2.0).unwrap().rprop().eta_plus(), 2.0);
+    }
+
+    #[test]
+    fn test_rprop_with_step_size_bounds() {
+        let optimizer = Rprop::new(0.5).unwrap().with_step_size_bounds(0.1, 0.8).unwrap();
+        assert_eq!((optimizer.rprop().minimum_step_size(), optimizer.rprop().maximum_step_size()), (0.1, 0.8));
     }
 
     #[test]

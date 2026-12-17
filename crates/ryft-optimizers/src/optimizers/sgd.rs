@@ -553,6 +553,7 @@ mod tests {
     use ryft_core::Array;
 
     use crate::LinearSchedule;
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{
         assert_parity, parity_quadratic_updates, parity_updates, state_paths, vector_updates, vector_updates_with_state,
     };
@@ -565,8 +566,23 @@ mod tests {
         assert_eq!(optimizer.momentum(), None);
         assert!(!optimizer.nesterov());
         assert_eq!(optimizer.learning_rate(), &0.1);
+    }
 
-        let optimizer = optimizer
+    check_optimizer_builders! {
+        let optimizer = Sgd::new(0.1f64);
+        test_sgd_with_momentum =>
+            assert_eq!(optimizer.with_momentum(0.9).unwrap().momentum(), Some(Trace::new(0.9).unwrap()));
+        test_sgd_with_momentum_invalid => assert!(matches!(
+            optimizer.with_momentum(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`momentum` must be finite but got `inf`",
+        ));
+        test_sgd_with_nesterov => assert!(optimizer.with_nesterov(true).nesterov());
+    }
+
+    #[test]
+    fn test_sgd_with_accumulator_data_type() {
+        let optimizer = Sgd::new(0.1)
             .with_momentum(0.9)
             .unwrap()
             .with_nesterov(true)
@@ -576,12 +592,6 @@ mod tests {
             optimizer.momentum(),
             Some(Trace::new(0.9).unwrap().with_nesterov(true).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
-
-        assert!(matches!(
-            Sgd::new(0.1f64).with_momentum(f64::INFINITY),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`momentum` must be finite but got `inf`",
-        ));
     }
 
     #[test]
@@ -766,14 +776,21 @@ mod tests {
 
     #[test]
     fn test_optimistic_gradient_descent_new() {
-        let optimizer = OptimisticGradientDescent::new(0.1f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
+        let optimizer = OptimisticGradientDescent::new(0.1);
         assert_eq!(optimizer.learning_rate(), &0.1);
-        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
+        assert_eq!(optimizer.optimistic(), &ScaleByOptimisticGradient::new());
+    }
 
-        assert!(matches!(
-            OptimisticGradientDescent::new(0.1f64).with_alpha(f64::NAN),
+    check_optimizer_builders! {
+        let optimizer = OptimisticGradientDescent::new(0.1);
+        test_optimistic_gradient_descent_with_alpha =>
+            assert_eq!(optimizer.with_alpha(0.5).unwrap().optimistic().alpha(), 0.5);
+        test_optimistic_gradient_descent_with_alpha_invalid => assert!(matches!(
+            optimizer.with_alpha(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
         ));
+        test_optimistic_gradient_descent_with_beta =>
+            assert_eq!(optimizer.with_beta(2.0).unwrap().optimistic().beta(), 2.0);
     }
 
     #[test]
@@ -843,26 +860,20 @@ mod tests {
 
     #[test]
     fn test_polyak_sgd_new() {
-        let optimizer = PolyakSgd::new(1.0f64)
-            .with_maximum_learning_rate(0.5)
-            .unwrap()
-            .with_minimum_value(-1.0)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_variant(PolyakVariant::SpsPlus);
-        assert_eq!(
-            optimizer.polyak(),
-            &ScaleByPolyak::new()
-                .with_maximum_learning_rate(0.5)
-                .unwrap()
-                .with_minimum_value(-1.0)
-                .unwrap()
-                .with_epsilon(1e-3)
-                .unwrap()
-                .with_variant(PolyakVariant::SpsPlus),
-        );
+        let optimizer = PolyakSgd::new(1.0);
         assert_eq!(optimizer.scaling(), &1.0);
+        assert_eq!(optimizer.polyak(), &ScaleByPolyak::new());
+    }
+
+    check_optimizer_builders! {
+        let optimizer = PolyakSgd::new(1.0);
+        test_polyak_sgd_with_maximum_learning_rate =>
+            assert_eq!(optimizer.with_maximum_learning_rate(0.5).unwrap().polyak().maximum_learning_rate(), 0.5);
+        test_polyak_sgd_with_minimum_value =>
+            assert_eq!(optimizer.with_minimum_value(-1.0).unwrap().polyak().minimum_value(), -1.0);
+        test_polyak_sgd_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-3).unwrap().polyak().epsilon(), 1e-3);
+        test_polyak_sgd_with_variant =>
+            assert_eq!(optimizer.with_variant(PolyakVariant::SpsPlus).polyak().variant(), PolyakVariant::SpsPlus);
     }
 
     #[test]

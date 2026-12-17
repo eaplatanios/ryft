@@ -517,6 +517,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::LinearSchedule;
+    use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
@@ -527,6 +528,12 @@ mod tests {
         assert_eq!(optimizer.adam(), &ScaleByAdam::new().with_epsilon(1e-6).unwrap());
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
         assert_eq!(optimizer.learning_rate(), &0.1);
+    }
+
+    check_optimizer_builders! {
+        let optimizer = Lamb::new(0.1);
+        test_lamb_with_adam => assert_eq!(optimizer.with_adam(ScaleByAdam::new()).adam(), &ScaleByAdam::new());
+        test_lamb_with_weight_decay => assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().rate(), 0.5);
     }
 
     #[test]
@@ -688,11 +695,28 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.1);
     }
 
+    check_optimizer_builders! {
+        let optimizer = Lars::new(0.1);
+        test_lars_with_weight_decay => assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().rate(), 0.5);
+        test_lars_with_weight_decay_mask =>
+            assert!(!optimizer.with_weight_decay_mask(|_| false).weight_decay().decays(&ParameterPath::root()));
+        test_lars_with_trust_coefficient =>
+            assert_eq!(optimizer.with_trust_coefficient(0.5).unwrap().trust_ratio().trust_coefficient(), 0.5);
+        test_lars_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-3).unwrap().trust_ratio().epsilon(), 1e-3);
+        test_lars_with_trust_ratio_mask =>
+            assert!(!optimizer.with_trust_ratio_mask(|_| false).scales_by_trust_ratio(&ParameterPath::root()));
+    }
+
     #[test]
     fn test_lars_with_momentum() {
         // Replacing the momentum decay keeps the Nesterov setting.
         let optimizer = Lars::new(0.1f64).with_nesterov(true).with_momentum(0.5).unwrap();
         assert_eq!(optimizer.momentum(), &Trace::new(0.5).unwrap().with_nesterov(true));
+    }
+
+    #[test]
+    fn test_lars_with_nesterov() {
+        assert!(Lars::new(0.1).with_nesterov(true).momentum().nesterov());
     }
 
     #[test]
@@ -865,12 +889,16 @@ mod tests {
         let optimizer = Fromage::new(1.0).unwrap();
         assert_eq!(optimizer.learning_rate(), 1.0);
         assert_eq!(optimizer.trust_ratio().minimum_norm(), 1e-6);
-        assert_eq!(optimizer.with_minimum_norm(0.0).unwrap().trust_ratio().minimum_norm(), 0.0);
         assert!(matches!(
             Fromage::new(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`learning_rate` must be finite but got `NaN`",
         ));
+    }
+
+    #[test]
+    fn test_fromage_with_minimum_norm() {
+        assert_eq!(Fromage::new(1.0).unwrap().with_minimum_norm(0.0).unwrap().trust_ratio().minimum_norm(), 0.0);
     }
 
     #[test]

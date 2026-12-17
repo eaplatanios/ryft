@@ -29,7 +29,7 @@ pub struct LocalFileSystem;
 
 impl FileSystem for LocalFileSystem {
     #[inline]
-    fn supports_atomic_rename(&self) -> bool {
+    fn supports_atomic_renames(&self) -> bool {
         true
     }
 
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn test_local_file_system_rename() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(LocalFileSystem.supports_atomic_rename());
+        assert!(LocalFileSystem.supports_atomic_renames());
         check_file_system_rename(&CheckpointPath::from(directory.path()));
     }
 

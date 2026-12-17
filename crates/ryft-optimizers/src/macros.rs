@@ -307,6 +307,23 @@ macro_rules! parameterized_state {
 pub(crate) use parameterized_state;
 
 #[cfg(test)]
+macro_rules! check_optimizer_builders {
+    // Run each named assertion on a fresh optimizer so a previous setting cannot mask a missing assignment.
+    (let $optimizer:ident = $new:expr; $($test:ident => $check:expr;)+) => {
+        $(
+            #[test]
+            fn $test() {
+                let $optimizer = $new;
+                $check;
+            }
+        )+
+    };
+}
+
+#[cfg(test)]
+pub(crate) use check_optimizer_builders;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
