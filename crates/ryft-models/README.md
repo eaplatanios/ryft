@@ -13,22 +13,25 @@
 ---
 
 > [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
+> Ryft is under active development. APIs and module or crate boundaries may change.
 
-`ryft-models` hosts model definitions written over the backend-independent array capabilities of
-[`ryft-core`][ryft-core], together with the components that surround a model, namely importers of released
-checkpoints, tokenizers, and conversation renderers.
+`ryft-models` lets you [decode a batch of documents](#decoding-a-batch-with-inkling-2) with Inkling 2. You can start
+with random weights or [import a released model](#using-a-released-model). The crate also provides a tokenizer and a
+conversation renderer to turn messages into the tokens the decoder expects.
 
-This crate depends on `ryft-core` and [`ryft-checkpoints`][ryft-checkpoints] only among the Ryft crates. It has no
-XLA, PJRT, or accelerator dependency, so its models run on any backend whose values implement the array capabilities
-of `ryft-core`.
+The models run on any backend whose values support the required [`ryft-core`][ryft-core] array operations. The crate
+also uses [`ryft-checkpoints`][ryft-checkpoints] for weights and `ryft-macros` for derives. It has no dependency on XLA,
+PJRT or an accelerator.
 
 ## Decoding a Batch with Inkling 2
 
-Two documents share a batch, but only the first has a new token. The [decoder][decoder] uses an activity mask to
-advance each document independently. This example uses the reduced Inkling 2 configuration and randomly initialized
-weights, so you can check the cache update without downloading a checkpoint. Add [`ryft`][ryft] and `ryft-models`
-with `default-features = false` on both to run it on the CPU without XLA or safetensors.
+Two documents share a batch, but only the first has a new token. How can the [decoder][decoder] advance one document
+without changing the other's history? Give it one token per row and a Boolean mask that says which rows are active.
+
+This example uses the reduced Inkling 2 configuration and randomly initialized weights, so you can check the cache
+update without downloading a checkpoint. In a Cargo project, add [`ryft`][ryft] and `ryft-models` with
+`cargo add ryft ryft-models --no-default-features` to use the CPU without XLA or safetensors. Put the following in
+`src/main.rs` and run `cargo run`.
 
 ```rust
 use ryft::Array;
@@ -48,14 +51,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Each row has room for eight tokens. Set both entries of `active` to `true` and the lengths become `[1, 1]`.
-To continue decoding, pass `next` into the following step so the decoder can reuse each row's attention history.
+`Inkling2Cache::zeros` gives each of the two documents room for eight tokens. The first row accepts token 11. The second
+row ignores token 42 because its mask entry is `false`. To advance both documents on the first step, set both entries to
+`true` and change the expected lengths to `[1, 1]`.
+
+`decode_step` returns the updated cache along with a score for each possible next token. These scores are the logits.
+Pass `next` into the following step to reuse each document's attention and convolution history. An inactive row or a row
+that has reached capacity keeps its history and returns zero logits. Compare the lengths before and after a call to see
+which rows advanced.
 
 ## Using a Released Model
 
-The [Inkling 2 importer][importer] maps checkpoint arrays to decoder parameters. The [tokenizer][tokenizer]
-converts text to token identifiers, and the [conversation renderer][renderer] arranges the tokens for each turn.
-See the [Inkling 2 experiments][experiments] for examples of decoding with a resident cache.
+To load Inkling 2 Mini weights, enable the default `safetensors` feature of `ryft-models`. Use
+`Inkling2Configuration::inkling_2_mini()` with the [Inkling 2 importer][importer] to map checkpoint arrays to decoder
+parameters. Start a fresh cache with the same configuration. If you read the configuration from `config.json`, set the
+number of `NVFP4` layers with `with_nvfp4_layer_count`. The release records that count in its quantization manifest.
+
+For a conversation, the [renderer][renderer] uses the [tokenizer][tokenizer] to encode each message and adds the role
+and content markers the model expects. The resulting token identifiers take the place of 11 and 42 in the example. See
+the [Inkling 2 experiments][experiments] for examples of keeping the cache on the device between steps.
 
 [decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling2/decoder.rs
 [experiments]:

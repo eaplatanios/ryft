@@ -12,26 +12,29 @@
 
 ---
 
-Ryft is a Rust framework for numerical computing and machine learning inspired by
-[JAX](https://docs.jax.dev/en/latest/). Write a function using array operations. Ryft can run it directly,
-trace it into a reusable program, compute its derivatives, or apply it to a batch of inputs.
+Ryft is a Rust framework for numerical computing and machine learning inspired by [JAX][jax]. Write a function once
+using array operations. Ryft can run it directly, trace it into a reusable program, compute its derivatives, or apply it
+to a batch of inputs.
 
-**These transformations compose.** Given a loss function for a single input, you can compute a gradient for each
-item in a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
+**These transformations compose.** Given a loss function for a single input, you can compute a gradient for each item in
+a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
 
 ## Example
 
-The energy of a recording is the sum of its squared samples. Here we define `energy` for one recording, use its
-gradient to see how each sample affects the result, and compile a version that processes many recordings in one call.
+The energy of a sampled signal can be computed as the sum of its squared samples. We will use the same `energy` function
+to see how each sample affects the energy and to process a batch of signals in one compiled call.
 
 Run `cargo add ryft` in a Rust project, put the following in `src/main.rs`, and run `cargo run`. The default `xla`
 feature includes CPU support. The first build may [download native libraries][xla-sys-example].
+
+If the build reports that `rustc_unicode::UNICODE_VERSION` differs from `char::UNICODE_VERSION`, try the Rust toolchain
+Ryft uses. Run `rustup toolchain install 1.100.1` and then `cargo +1.100.1 run` in your project.
 
 ```rust
 use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
 use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
 
-/// Computes the energy of one recording.
+/// Computes the energy of one signal.
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
     samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
 }
@@ -47,7 +50,7 @@ fn main() -> Result<(), Error> {
     let next = Array::vector(second.to_vec())?;
     assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
 
-    // Differentiate with respect to every sample in the first recording.
+    // Differentiate with respect to every sample in the first signal.
     let gradient = differentiate_at(samples).gradient(energy)?;
     assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
 
@@ -56,13 +59,13 @@ fn main() -> Result<(), Error> {
     let options = CompilationOptions::new(session.mesh([])?);
     let rows = BatchAxis::new(0);
     let energies = jit::<_, ArrayType, ArrayType, _>(
-        |(), recordings| Ok(batch(energy, recordings, rows, rows, None)?),
+        |(), signals| Ok(batch(energy, signals, rows, rows, None)?),
         &session,
         options,
     );
 
-    let recordings = Array::matrix(2, 3, [first, second].concat())?;
-    let input = session.place(recordings, PlacementOptions::default())?;
+    let signals = Array::matrix(2, 3, [first, second].concat())?;
+    let input = session.place(signals, PlacementOptions::default())?;
     let output = energies.execute((), input)?;
     assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);
 
@@ -70,13 +73,19 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. On an array, the multiplication and sum
-run immediately. During [`trace`][core-example], Ryft passes a tracer that records the operations for a given input
-shape and element type. That's why a program traced with the first recording also works on the second.
+The first signal has energy `4 + 0 + 9 = 13`. Each sample contributes its square to the total, so the derivative with
+respect to that sample is twice its value. The gradient `[-4, 0, 6]` tells us that a small increase in the last sample
+raises the energy more than the same increase in either of the others. Increasing the first sample toward zero lowers
+the energy.
 
-`batch` applies `energy` to each row of the matrix. Because we call `batch` inside `jit`, Ryft traces the entire
-batched computation on the first call to `execute` and XLA compiles it as one program. A new batch with the same
-shape and element type on the same device can [reuse the compiled code][xla-example].
+The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. With the built-in `Array`, the product and
+sum run immediately. During [`trace`][core-example], Ryft passes a tracer that records those operations for a given
+shape and element type. The program can replay them on the second signal because both signals have three `F32` samples.
+
+In the last assertion, `[13, 9]` contains one energy per row. The first `rows` argument to `batch` identifies each row
+as a separate signal. The second stacks the scalar results into a vector. Because `batch` runs inside `jit`, the first
+call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
+element type on the same device can [reuse the compiled code][xla-example].
 
 ## Crates
 
@@ -143,16 +152,16 @@ individual crates directly or add libraries for [models and training](#models-an
 
 ## Feature Flags
 
-The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports
-the core APIs and macros at the crate root. If you only need the built-in arrays and transformations, set
-`default-features = false` to skip building XLA. The [core example][core-example] runs `energy` this way.
+The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports the core
+APIs and macros at the crate root. Set `default-features = false` to skip building XLA if you only need the built-in
+arrays and transformations. The [core example][core-example] runs `energy` this way.
 
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
-  [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
-  for device access and execution.
+  [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt] for device
+  access and execution.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
-- **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can load
-  and save device buffers directly.
+- **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can save
+  device arrays and restore them with a different sharding.
 - **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
@@ -162,27 +171,27 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
 - **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic].
 - **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
-  With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13
-  archive to compile for both target families without installing the ROCm PJRT plugin.
+  With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13 archive
+  to compile for both target families without installing the ROCm PJRT plugin.
 
-To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For
-example, `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA
-launcher, XLA and CUDA 13 PJRT plugin. Check the [platform requirements][xla-sys-dependencies] and
-[device selection rules][xla-accelerators].
+To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For example,
+`cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA launcher, XLA and
+CUDA 13 PJRT plugin. Check the [platform requirements][xla-sys-dependencies] and [device selection
+rules][xla-accelerators].
 
 ## Extending Ryft
 
-- **Define a model.** Derive [`Parameterized`][macros-parameters] on your Rust structs so Ryft can find their
-  weights and biases. Gradients have the same structure as the model, and [optimizers][ryft-optimizers] and
+- **Define a Model:** Derive [`Parameterized`][macros-parameters] on your Rust structs so Ryft can find their weights
+  and biases. Gradients have the same structure as the model, and [optimizers][ryft-optimizers] and
   [checkpoints][ryft-checkpoints] can work with those parameters directly.
-- **Add an optimizer.** Implement [`Optimizer`][optimizers-lib] to turn gradients and optimizer state into
-  parameter updates and the next state. The [experiments][experiments] combine models and optimizers with XLA.
-- **Add an operation.** Start with a [composition of existing operations][core-composites]. To control how an
-  operation translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
-- **Write a kernel.** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles.
-  Share arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can
-  [specialize the grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run.
-  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler].
+- **Add an Optimizer:** Implement [`Optimizer`][optimizers-lib] to turn gradients and optimizer state into parameter
+  updates and the next state. The [experiments][experiments] combine models and optimizers with XLA.
+- **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
+  translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
+- **Write a Kernel:** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles. Share
+  arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can [specialize the
+  grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run. Run the verified
+  kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler].
 
 ## Further Examples
 
@@ -212,6 +221,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
+[jax]: https://docs.jax.dev/en/latest/
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [kernel-grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [kernel-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper

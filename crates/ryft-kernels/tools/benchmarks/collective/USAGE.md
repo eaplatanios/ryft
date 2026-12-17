@@ -6,9 +6,14 @@
 
 ---
 
-These optional controls compare JAX/XLA with NCCL and cuBLAS. They run independently of the
-[single-GPU suite](../USAGE.md). The [Rust comparison](#run-the-ryft-provider) exercises the two-device provider in
-`ryft-cuda`. The optional [cuTile kernels](peer.rs) compare ways to gather before or during a matrix product.
+How much time can you save by computing local rows while the other GPU sends the rest of the matrix? Compare `serial`
+and `overlap` in the native NCCL and cuBLAS controls. Both split the product in two. Only `serial` waits for the
+transfer before computing the local rows.
+
+The same run measures JAX/XLA. You can reuse those results to [run the Ryft provider](#run-the-ryft-provider) in
+`ryft-cuda` and [compare the schedules](#compare-the-schedules), including optional [cuTile kernels](peer.rs). These
+controls run independently of the [single-GPU suite](../USAGE.md). To check the analyzer or [interpret saved
+results](#interpret-saved-results), you only need Python.
 
 ## Run
 
@@ -23,8 +28,9 @@ order and use the same library paths throughout. [The runner](run.sh) expects Ba
   NCCL 2.32.7, JAX and jaxlib 0.12.1 and NumPy 2.5.5.
 - For `--profile`, provide Nsight Systems (`nsys`) and the Python `nvtx` package.
 
-Run from the repository root. Choose a new output directory outside the checkout. The script builds the
-[native control](gather.cpp) there and runs each process with a 600-second timeout. It installs nothing.
+Run from the repository root. Choose a path outside the checkout that does not yet exist. The script creates the
+directory, builds the [native control](gather.cpp) there as `libgather.so` and runs each process with a 600-second
+timeout. It installs nothing.
 
 ```sh
 tools=crates/ryft-kernels/tools/benchmarks/collective
@@ -32,16 +38,19 @@ out=$(mktemp -d)/results
 bash "$tools/run.sh" "$out" --profile
 ```
 
-Omit `--profile` for host measurements alone. The runner disables XLA command buffers and allocator preallocation and
-sets `OPENBLAS_NUM_THREADS=8` for the host reference. It retains process JSON, compiled HLO, the native library, version
-information and `summary.json` in the output directory. Profiling adds NVTX-tagged runs, raw Nsight reports and SQLite
-exports. Inspect raw reports for local paths and process details before sharing them.
+Omit `--profile` to measure only the time from host dispatch through completion on both GPUs. Both modes disable XLA
+command buffers and allocator preallocation and set `OPENBLAS_NUM_THREADS=8` for the host reference.
+
+Read `$out/summary.json` first. Keep the four control records (`xla.json`, `native.json`, `xla-reverse.json` and
+`native-reverse.json`) for the comparisons below. The runner also saves compiled HLO, the native library and version
+information. Profiling adds NVTX-tagged runs, raw Nsight reports and SQLite exports. Inspect raw reports for local paths
+and process details before sharing them.
 
 ### Compare the Pallas Gather
 
-On an NVSwitch pair with multicast support, optionally replace the XLA gather with the Pallas Mosaic GPU implementation
-from JAX 0.12.1. Keep the same F32 product and return both arrays. The supplied Pallas collective matrix product only
-supports lower-precision outputs. Run both orders in the same environment as the controls.
+On an NVSwitch pair with multicast support, you can replace the XLA gather with the Pallas Mosaic GPU implementation
+from JAX 0.12.1. The comparison keeps the XLA `F32` product and returns both arrays because the supplied Pallas
+collective matrix product only supports lower-precision outputs. Keep the same environment for both orders.
 
 ```sh
 export OPENBLAS_NUM_THREADS=8 XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -60,15 +69,31 @@ jaxlib versions across the XLA and Pallas controls. Combine `--pallas` with `--p
 
 With the same two devices visible in the same order, run the Rust provider against those saved controls. Keep the Python
 environment active, make `libnccl.so.2` and `libcublas.so.13` visible to the dynamic loader and use the repository's
-Rust toolchain. The runner uses a private workspace containing the Ryft crates. It registers
-[the measurement](provider.rs) as a temporary `ryft-cuda` test. By default it enables only `collectives`.
+Rust toolchain. The runner uses a private workspace containing the Ryft crates. It registers [the
+measurement](provider.rs) as a temporary `ryft-cuda` test. By default it enables only `collectives`. To include [cuTile
+schedules](#choose-cutile-schedules), select the flags before running `provider.py`. It refuses to overwrite
+`provider.json`.
 
 ```sh
 python3 -B "$tools/provider.py" "$out" > "$out/with-provider.json"
 python3 -B "$tools/summarize.py" "$out" --provider
 ```
 
-To include cuTile on two NVLink-connected B200s, add one flag to the first command.
+[The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference hashes, NumPy
+version and XLA flags against both control runs. Two fresh processes validate both input generations before and after
+timing. Within each process six warmup pairs precede 36 alternating pairs of `ryft_serial` and `ryft_overlap`. Timings
+cover Rust submission through completion. Both schedules reuse generation zero. The controls rotate the two resident
+generations, so the cache workload differs. Setup includes device initialization and a single upload per rank. The
+report separates the first submission, teardown and resident samples. The provider retains 256 MiB per rank before
+library workspaces.
+
+The second command replays `provider.json` and the controls offline with only the Python standard library. Add
+`--profile` to `summarize.py` if the original controls included traces. Only the controls contribute traces. To repeat
+the Rust measurement, copy the four control records into a new directory and use that directory for both commands.
+
+### Choose cuTile Schedules
+
+To include cuTile on two NVLink-connected B200s, add one of these flags to the `provider.py` command above.
 
 - `--peer` adds direct reads.
 - `--staged` adds direct and staged reads.
@@ -87,10 +112,12 @@ Use `RYFT_CUTILE_TILEIRAS` to select a CUDA 13.5 or newer assembler with matchin
 runs the library provider, direct reads, staged reads and the local product. It then repeats the selected cases in
 reverse process order.
 
-To compare scheduling choices, run the three `--local` configurations below. Use the same four control records from the
-same devices. Each command writes its own `provider.json`.
+### Compare Local Product Schedules
 
-```sh
+To compare scheduling choices, run the three `--local` configurations below in Bash. Use the same four control records
+from the same devices. Each command writes its own `provider.json` and `summary.json`.
+
+```bash
 for mode in default tuned reuse; do
     mkdir "$out/$mode"
     cp "$out"/{native,xla}{,-reverse}.json "$out/$mode/"
@@ -109,6 +136,8 @@ Grouping their products increased compilation time on B200 without improving exe
 consecutive blocks can reuse the same right tile through the cache. It requests pointer loads for parameter one, the
 right matrix. The direct and staged kernels keep their tuned schedules. Compare the tuned and reuse runs to measure the
 combined effect of these choices.
+
+### Account for Gathering and Packing
 
 To measure the cost of producing A and selecting its rows, use `--gather` in a fresh results directory. The gathered
 input and the local product use the same tile sizes, row grouping, unroll factor and load settings. Both gathered input
@@ -134,6 +163,8 @@ contraction before the kernel adds its `F32` result to the running sum. As with 
 devices start with the full A and return only the product. Compare `ryft_panel_local` with `ryft_packed_local` and
 include `pack_ns` when estimating how many calls justify preparing the inputs.
 
+### Measure Overlap and Persistent Execution
+
 Use `--overlap` to isolate the effect of moving the wait for the incoming shard of A. Both schedules use
 `shared_product` with two rows per group, no loop unrolling and ordinary dense A and B. They return the complete dense A
 and the product. Neither schedule packs inputs, so neither reports `pack_ns`. Each GPU copies the other rank's 32 MiB
@@ -147,28 +178,29 @@ launches one block per tile. The persistent grid launches 148 blocks and each bl
 `ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather` to hold the copy
 schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
 
-Use `--pipeline` to compare the [coordinated kernel](../blackwell/matrix/mod.rs) against the
-[handwritten PTX](product.ptx). The kernel pairs 128-column slices of A with 128-row slices of B. The first binding
-produces a separately rounded product and the second statement adds it to the accumulator. Both input and result queues
-have depth three. The benchmark's `matrix_pipeline` generates the native instructions for this verified definition.
-Both entries use `ptxas` and can produce byte-identical cubins. To include the dense and packed Tile IR controls, use
-`--pipeline --tile-schedules group8 packed8`. These Tile IR controls use compact loops. On two B200s, `tileiras`
-13.5.79 exceeded the 120-second compiler timeout for the fully unrolled 32-step coordinated definition with 148
-workers. The short GPU tests compile that definition with both assemblers.
+Use `--pipeline` to compare the [coordinated kernel](../blackwell/matrix/mod.rs) against the [handwritten
+PTX](product.ptx). The kernel pairs 128-column slices of A with 128-row slices of B. The first binding produces a
+separately rounded product and the second statement adds it to the accumulator. Both input and result queues have depth
+three. The benchmark's `matrix_pipeline` generates the native instructions for this verified definition. Both entries
+use `ptxas` and can produce byte-identical cubins. To include the dense and packed Tile IR controls, use
+`--pipeline --tile-schedules group8 packed8`. These Tile IR controls use compact loops. On two B200s, `tileiras` 13.5.79
+exceeded the 120-second compiler timeout for the fully unrolled 32-step coordinated definition with 148 workers. The
+short GPU tests compile that definition with both assemblers.
 
 On Linux, `--panels` runs both native GPU tests before timing. They check short contractions, incomplete waves and
-bitwise agreement with the ordinary Tile IR implementation on two B200s. The generated path also checks all
-combinations of one to three input slots and one to four result slots.
+bitwise agreement with the ordinary Tile IR implementation on two B200s. The generated path also checks all combinations
+of one to three input slots and one to four result slots.
 
-Each native case explicitly binds its PTX entry to a verified definition.
-The runner restores the compiled kernel from its manifest, cubin and binding before launching it. It checks the block
-dimensions `[192, 1, 1]` to reject an ordinary Tile IR fallback. Each order records `pipeline_stages`, `block_threads`
-and the separate restoration cost `restore_ns`. For the dense gathers the runner also checks the physical grid size.
-Offline analysis checks `blocks_per_shard`, `gather_overlap` and, for the persistent grid, `persistent_workers` in both
-orders. The compiler options describe the request. In particular, `tma_stores` allows the compiler to select TMA stores
-without requiring their use.
+Each native case explicitly binds its PTX entry to a verified definition. The runner restores the compiled kernel from
+its manifest, cubin and binding before launching it. It checks the block dimensions `[192, 1, 1]` to reject an ordinary
+Tile IR fallback. Each order records `pipeline_stages`, `block_threads` and the separate restoration cost `restore_ns`.
+For the dense gathers the runner also checks the physical grid size. Offline analysis checks `blocks_per_shard`,
+`gather_overlap` and, for the persistent grid, `persistent_workers` in both orders. The compiler options describe the
+request. In particular, `tma_stores` allows the compiler to select TMA stores without requiring their use.
 
-The Tile IR comparison runs the same logical gather and ordered F32 additions. The `ordinary` and `static` modes compare
+### Compare Tile IR Schedules
+
+The Tile IR cases use the same logical gather and ordered `F32` additions. The `ordinary` and `static` modes compare
 runtime and constant view shapes. The `mixed` mode uses constant shapes and pointer loads for B. The `tuned` mode uses
 pointer loads for B with an occupancy hint of two. The `cluster2` and `cluster4` modes use constant shapes and request
 cooperating groups of two or four thread blocks. These six modes group two row tiles, use unroll factors one and two,
@@ -179,11 +211,13 @@ use one block per combined window.
 The `group8` and `packed8` modes group eight row tiles that share a weight tile. Both use constant shapes, pointer loads
 for gathered A, an occupancy hint of two, an unroll factor of two and the full grid. This leaves B eligible for TMA.
 `group8` keeps B in its original layout. `packed8` packs each rank's B into 128-column panels once on the host, then
-reuses those panels for both input generations. The resident byte count stays the same. Compare the two modes to
-isolate the effect of packing. For weights reused across N calls, add `pack_ns / N` to the per-call time.
+reuses those panels for both input generations. The resident byte count stays the same. Compare the two modes to isolate
+the effect of packing. For weights reused across N calls, add `pack_ns / N` to the per-call time.
 
-The full comparison runs 28 Tile IR programs in both serial and overlapped order. Each pair must use identical
-cubins. Replay the results with `summarize.py --provider` as above.
+The full comparison runs 28 Tile IR programs in both serial and overlapped order. Each pair must use identical cubins.
+Replay the results with `summarize.py --provider` as above.
+
+### Check Compilation and Device Storage
 
 The runner overrides inherited `RYFT_COLLECTIVE_TUNED` and `RYFT_COLLECTIVE_REUSE` values. Offline analysis checks
 `unroll`, `occupancy`, `tma_stores`, `row_group` and `pointer_loads` in both orders for each cuTile case. A row group of
@@ -197,23 +231,11 @@ flags per device. The local product and the default gathered input each retain 2
 adds 8 KiB of flags. The native dense gathers add two 128-byte tensor maps per device, one for all of A and one for the
 local shard of B. Tile IR needs no extra maps. These counts exclude allocation rounding and runtime workspaces.
 
-[The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference hashes, NumPy
-version and XLA flags against both control runs. Two fresh processes validate both input generations before and after
-timing. Within each process six warmup pairs precede 36 alternating pairs of `ryft_serial` and `ryft_overlap`. Timings
-cover Rust submission through completion. Both schedules reuse generation zero. The controls rotate the two resident
-generations. This changes the cache workload. Setup includes device initialization and a single upload per rank. The
-first submission, teardown and resident samples are reported separately. The provider retains 256 MiB per rank before
-library workspaces.
-
-The second command replays `provider.json` and the controls offline with only the Python standard library. Add
-`--profile` if the original controls included traces. Traces in that report cover the controls. Use a fresh output
-directory for a repeat. The runner refuses to overwrite `provider.json`.
-
 ## Compare the Schedules
 
 Each [gather comparison](compare.py) starts with a resident `BF16` row shard of A and a distinct `BF16` column shard of
-B on each GPU. Both shards have shape `[4096, 4096]`. Each rank returns the rank-ordered A and its `FP32` column shard
-of A × B, both with shape `[8192, 4096]`. Each rank needs 32 MiB from the peer per call. This counts only the logical
+B on each GPU. Both shards have shape `[4096, 4096]`. Each rank returns the rank-ordered A and its `F32` column shard of
+A × B, both with shape `[8192, 4096]`. Each rank needs 32 MiB from the peer per call. This counts only the logical
 payload.
 
 | Case | Schedule |
@@ -225,6 +247,8 @@ payload.
 | `whole` | One cuBLAS product after the NCCL receive event. |
 | `serial` | Two rank-sized products, local then remote, both after the receive event. |
 | `overlap` | The local product can run during the gather. The remote product waits on the receive event. |
+| `ryft_serial` | The Ryft provider waits for the gather before starting either product. |
+| `ryft_overlap` | The provider can compute the local product during the gather and waits before using remote rows. |
 | `ryft_peer` | One cuTile kernel reads the immutable peer shard directly for the gather and the product. |
 | `ryft_staged` | The same program reads a local copy when its full window is ready and otherwise reads the peer. |
 | `ryft_local` | Each GPU starts with all of A and returns only its product. |
@@ -263,18 +287,20 @@ directly, use separate communication and compute streams and write disjoint outp
 include the cost of splitting the product. The native cases reuse explicit buffers. XLA manages its own storage.
 Comparisons across runtimes include their different allocation and dispatch costs.
 
-Two generations change A on both ranks. Signed integers of magnitude at most three keep all partial sums exact in
-`FP32`. Each right shard repeats a distinct 251-column pattern to reduce host reference work. Before and after timing,
-each variant checks both generations and every product element against independent NumPy results. The gather comparisons
-also check both gathered arrays. The XLA and native controls verify that the inputs remain unchanged. Native validation
-first fills destinations with NaNs.
+Two generations change A on both ranks. Signed integers of magnitude at most three keep all partial sums exact in `F32`.
+Each right shard repeats a distinct 251-column pattern to reduce host reference work. Before and after timing, each
+variant checks both generations and every product element against independent NumPy results. The gather comparisons also
+check both gathered arrays. The XLA and native controls verify that the inputs remain unchanged. Native validation first
+fills destinations with NaNs.
 
 ## Interpret Saved Results
 
-[Offline analysis](summarize.py) and the [tests](test_collective.py) use only the Python standard library. Keep all
-process JSON and, for `--profile`, the matching SQLite exports. Replay with the same profile flag.
+[Offline analysis](summarize.py) and the [tests](test_collective.py) use only the Python standard library. From the
+repository root, set `tools` as shown below and point `out` at a directory with the process JSON files. For a profiled
+run, keep the matching SQLite exports. Omit `--profile` below if you skipped profiling.
 
 ```sh
+tools=crates/ryft-kernels/tools/benchmarks/collective
 python3 -B "$tools/test_collective.py"
 python3 -B "$tools/summarize.py" "$out" --profile
 ```

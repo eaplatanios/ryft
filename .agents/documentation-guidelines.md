@@ -1,73 +1,214 @@
 # Documentation Guidelines
 
-Read this reference when adding, changing, or reviewing documentation, including module/API rustdoc and explanatory
-code comments. Preserve the documented contract, technical rationale, and links when improving prose.
+Write for the person who needs to use or change Ryft. Start with the question they brought to the page. A crate user
+needs to know what they can build. Someone reading a function signature needs to know what a call will do. A maintainer
+may need to know why a buffer must stay alive after a call returns.
 
-- Use title case for Markdown headings, including those in plans, guides, and READMEs (e.g., "Check a Routed Kernel
-  on the Host"). Preserve the spelling and capitalization of identifiers, crate names, acronyms, and product names.
-- Keep Markdown files within 120 columns, including README and USAGE files. Reflow each edited paragraph to use the
-  available width, preserving deliberate breaks, indentation, and code examples. Use reference links for long URLs.
-- Every struct, enum, trait, module, and function should have a documentation string. Enum variants should have
-  documentation unless their name is self-explanatory. If an enum variant requires a documentation string, then you must
-  add documentation for all variants in that enum. Test functions and `tests` modules are exceptions. Omit `//!`
-  module docstrings from `tests` modules. Give test functions descriptive names and use ordinary code comments for
-  non-obvious intent rather than adding documentation strings.
-- Do not add documentation strings to the variants of error enums. The `#[error(...)]` message of each variant already
-  describes it, so document the enum itself, and the fields of a variant when their roles are not obvious (e.g., which
-  bound is inclusive). Keep an empty line between adjacent variants. Refer to `ShardingError` and `BroadcastingError` in
-  `ryft-core` for the expected form.
-- When enum variants have documentation strings, keep an empty line between adjacent documented variants even for short
-  unit variants or small enums.
-- Keep an empty line between adjacent documented struct fields, including fields of private implementation structs.
-- Do not attach rustdoc comments (i.e., `///`) to trait implementation blocks. Put reusable public contract
-  documentation on the trait or implementing type, and explain implementation mechanics and invariants with ordinary
-  code comments (i.e., `//`) at the beginning of the implementation or relevant method body.
-- Prefer descriptive documentation that explains semantics and edge cases and includes examples where appropriate.
-- In runnable examples, use code comments to teach Ryft concepts where the reader encounters them. Follow a concrete
-  value through the important steps, explaining why each step matters and what the reader can expect to observe.
-  Leave self-explanatory Rust statements uncommented.
-- Write module overviews in the explanatory style of `ryft-core`'s arrays, programs, and compilation modules. Lead
-  with the module's purpose, then explain its conceptual model, ownership relationships, lifecycle, and entry points
-  as applicable, linking to the APIs that implement them.
-- Keep function docstrings self-contained. When relevant, introduce mathematical notation naturally in each function's
-  own description rather than relying on a shared notation explanation in a trait or module docstring.
-- When simplifying existing documentation, preserve its architectural rationale, invariants, and relevant API links.
-  Improve wording without discarding useful information merely to shorten the text.
-- When documenting `ryft` behavior or defaults, state the concrete semantics directly. Explain what optional values
-  such as `None` select instead of describing them as following another system. Keep external comparisons when the
-  comparison itself is the point of the documentation.
-- Link to external official documentation when relevant (e.g., for MLIR, StableHLO, PJRT, XLA, Rustonomicon, etc.).
-- When linking external documentation, prefer the most precise relevant page/section instead of just using top-level
-  project pages.
-- In public rustdoc, describe behavior without naming private functions or methods, even as inline code.
-- On first mention of in-repo entities, use rustdoc links (e.g., ``[`Operation`]``), and use explicit paths (e.g.,
-  ``[`Operation`](crate::Operation)``) when not imported in the current scope.
-- For function/method argument documentation strings, use a dedicated `# Parameters` section with this exact bullet
-  style: ``///   - `arg_name`: description...`` and indent wrapped lines under the bullet. You may skip this section
-  entirely in cases where the arguments do not need a description or where their role is clear from the main description
-  of the function itself.
-- Do not end function or method rustdoc blocks with an empty `///` line immediately before the item or its attributes.
-  Keep empty rustdoc lines only for internal paragraph, list, table, or code-block separation.
-- Do not add documentation strings to `From` implementations or their `from` functions. Document the conversion
-  semantics, including paired conversions that form a normalizing cycle between two types, in the documentation string
-  of the more domain-specific type (for example, a transform-owned error enum rather than the core `ProgramError`).
-- For public `unsafe` APIs, include:
-  - what handle/representation is being exposed,
-  - why it is unsafe, and
-  - why it is still exposed (e.g., extensibility/interoperability).
-- Public items that other workspace crates need (e.g., backend hooks that `ryft-xla` calls on `ryft-core` types) are
-  documented public API: explain why callers need them, the invariants callers must uphold, and any caveats (e.g.,
-  locking order or reentrancy), and include `# Errors` where applicable. Do not use `#[doc(hidden)]` to avoid
-  documenting them. Reserve `#[doc(hidden)]` for macro-expansion support and for items that are public only for
-  type-system reasons (e.g., the payload of an uninhabited variant). Make items that are only used within their own
-  crate `pub(crate)` or private instead of hiding them, and never make a type public solely to name it as a `Deref`
-  target or in another public signature when the owning type can expose the needed functions directly.
-- Do not mark in-repo types `#[non_exhaustive]`. Workspace crates evolve together, and the attribute forces wildcard
-  `_` arms in other crates, which hide newly added variants that those crates should handle (e.g., a backend lowering
-  that must cover every `ArrayReferenceTransform`). Match exhaustively instead, and use the attribute only for a
-  published-API compatibility reason that the user explicitly asks for.
-- For callback- and threading-heavy code, explain the lifetime/ownership invariants in comments. You can refer to
-  documentation strings in the core traits of the `ryft-pjrt` crate for examples of this.
+Use the section for what you are writing, along with [Ryft terminology](#ryft-terminology) and
+[formatting](#formatting). For publishing and visual layout, see [links and packaging](#links-and-packaging) and [tables
+and diagrams](#tables-and-diagrams).
+
+## Writing and Revising
+
+- Lead with the result, action or constraint. Give the sentence a concrete subject and a verb that tells the reader what
+  happens. “Reading the scalar on the host waits for the device to finish” tells a caller where execution blocks.
+- Use full forms such as “we will”, “you are” and “does not” in documentation and comments. Avoid contractions.
+- Name the value or function again when “it”, “this” or “the latter” could refer to several things. Use the same
+  term for the same concept throughout. Introduce a technical term where the reader first needs it.
+- Explain a choice through its consequence. Say what `None` selects in Ryft and when that default matters. Compare
+  with JAX or another system when the comparison helps the reader answer a question.
+- Keep conditions that change the answer, including feature flags, platform limits, ownership, errors and uncertainty.
+  Distinguish what an example demonstrates from what the API guarantees.
+- When changing a sentence, reread the whole paragraph. Cut introductions that only announce the topic, repeated
+  explanations and stock transitions. Preserve the author's voice, technical rationale, invariants and useful links.
+  A shorter paragraph that loses the reason for a decision is a worse explanation.
+
+For a substantial revision, try answering the reader's question from the page alone. Could they predict the result of
+changing one input, recognize success or tell when a resource can be released? Check that answer against the current
+implementation and tests. If the answer depends on context from the authoring conversation, put the missing fact
+where the reader needs it.
+
+## README Files
+
+Show what the crate does through a task a real caller would use it for. Before the first example, explain the scope.
+For a crate with several tools, say what each takes and produces. Link to a self-contained example and explanation
+for each tool or related group, as the [macros README](../crates/ryft-macros/README.md) does for two parameter derives.
+
+Write for a Cargo project using crates.io. Prefer `ryft`, state the features the example needs and say when to disable
+defaults. Use a published subcrate directly when it fits better. Match imports to those dependencies. Keep paths into
+a local checkout for contributor instructions and test fixtures. Put commands and prerequisites for code under
+`tools/` in [USAGE files](#usage-files) beside the tools. Omit references to that code from published READMEs.
+
+Give the example a visible result or assertion. Follow the same values through the explanation. Show what the caller
+supplies, what Ryft creates and owns, and where responsibility passes to another layer. Keep setup and inspection in
+proportion to their role. Change one input so the reader can check their understanding.
+
+- The [kernel example](../crates/ryft-kernels/README.md#example) squares five samples in tiles of two. The fifth sample
+  gives the reader a reason to care about the boundary of the last tile.
+- The [XLA example](../crates/ryft-xla/README.md#example) appends a zero to a sampled signal. The energy stays at 9, but
+  the shape changes. The dispatcher needs another specialization. The example checks both the result and cache use.
+
+For links that also work on crates.io, follow [links and packaging](#links-and-packaging).
+
+### README Layout
+
+Give each README a short subtitle that describes its purpose. Put matching Markdown rules (`---`) above and below
+it, with a blank line on each side of each rule. Use separate centered paragraphs for the wordmark and subtitle,
+or a bold title and italic subtitle for text-only READMEs. GitHub gives an `h1` border different spacing and
+contrast from a Markdown rule.
+
+Match the [root README license notice](../README.md#license) exactly. Preserve the line break after `by you,` when
+reflowing the surrounding prose.
+
+## USAGE Files
+
+Write `USAGE.md` for a contributor in a checkout. Start with what the tool does and when to use it. Put the working
+directory, required versions, environment variables and hardware beside the command that needs them. Separate a
+portable check from a device run so someone without a GPU can see what they can still verify.
+
+Give a copyable command and describe the result. Name any files it creates or modifies, where to find the output and
+what success establishes. Explain optional flags through the decision they change. Where a common failure has a known
+remedy, place it beside the failing step. Keep implementation details that affect interpretation or reproducibility.
+
+For example, the [kernel benchmarks](../crates/ryft-kernels/tools/benchmarks/USAGE.md) offer both checks and timings.
+
+> You can run `--check` without a GPU. The runner type-checks the baseline and working sources with all three
+> adapters enabled. It skips the CUDA PJRT plugin and exits before collecting timings.
+
+## Guides and Runnable Examples
+
+Use a guide to carry a task across APIs. Start from a result the reader can check. Follow a concrete value through
+each consequential step, introduce the next abstraction when it solves a problem, and show how to recover from a
+likely mistake. Link to rustdoc for the complete API contract.
+
+Keep runnable examples easy to copy. Distinguish complete programs from excerpts. In code comments, teach the Ryft
+concept where the reader encounters it and explain what they should observe. Leave self-explanatory Rust statements
+uncommented. Verify examples with their stated dependencies and features. Report any environment you could not check.
+
+## Rustdoc
+
+### Modules and Functions
+
+- Link the first mention of each Ryft item (e.g., ``[`Operation`]``). For an item outside the current scope,
+  give the explicit path (e.g., ``[`Operation`](crate::Operation)``).
+- Open a module with its purpose. Explain its conceptual model, ownership, lifecycle and entry points as applicable.
+  Link to the relevant APIs. See the arrays, programs and compilation modules in `ryft-core`.
+- Make each function's description self-contained. Describe semantics and edge cases, introduce mathematical notation
+  locally and add an example when it clarifies the behavior. Explain how callers can distinguish meaningful outcomes.
+  Keep private function and method names out of public rustdoc, even as inline code.
+- For example, [`ArrayBatch::batch_size`](../crates/ryft-core/src/arrays/batching.rs) can return a size, report
+  replication or reject a dynamic extent. Make all three outcomes clear.
+
+  ```rust
+  /// Returns the number of items along the mapped axis.
+  ///
+  /// If the mapped axis has a static extent `n`, this function returns `Ok(Some(n))`. A replicated value has no
+  /// mapped axis, so the result is `Ok(None)`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`BatchingError::DynamicBatchAxis`] if the mapped axis has no static extent.
+  ```
+
+- When arguments need explanation beyond the main description, use a dedicated `# Parameters` section with bullets
+  in the exact form ``///   - `arg_name`: description...``. Indent continuation lines under the bullet. Omit the
+  section when the roles are already clear. Keep empty `///` lines only between elements within the documentation,
+  never immediately before an item or its attributes.
+- For a public `unsafe` API, explain which handle or representation it exposes, why the operation is unsafe, what
+  callers must guarantee and why Ryft exposes it (e.g., interoperability).
+
+### Where the Contract Belongs
+
+- Document every struct, enum, trait, module and function, including private ones, with the exceptions below.
+  Document the variants of an enum when their names need explanation. If one needs documentation, document all of
+  them. Leave a blank line between documented variants and between documented struct fields, including private fields.
+- For error enums, document the enum and any fields whose roles are unclear (e.g., which bound is inclusive). Let
+  `#[error(...)]` describe each variant. Omit variant docstrings and leave a blank line between adjacent variants.
+  See `ShardingError` and `BroadcastingError` in `ryft-core`.
+- Put public contracts on the trait or implementing type. Omit `///` on trait implementation blocks. For `From`,
+  also omit documentation on `from` itself. Explain conversion semantics, including any normalization on a round trip,
+  on the more domain-specific type (e.g., the transform error that converts to and from `ProgramError`).
+- Public hooks for other workspace crates are public API. Explain why callers need them, invariants, locking order,
+  reentrancy and `# Errors` where applicable. Reserve `#[doc(hidden)]` for macro support and items public solely
+  for type-system reasons, such as the payload of an uninhabited variant. Follow the
+  [API design rules](rust-conventions.md#api-design) for visibility and exhaustive matching.
+- Omit docstrings on test functions and `tests` modules, including `//!`. Use descriptive test names and ordinary
+  comments to explain non-obvious intent.
+
+## Code Comments
+
+Explain the decision a maintainer might accidentally undo. Put `//` beside the relevant step or at the start of the
+implementation. For callbacks and threaded code, name the owner, the event that ends the borrow or releases the
+resource, and what happens if setup fails. Check names against the code when editing an old comment.
+
+For example, the [PJRT execution path](../crates/ryft-pjrt/src/programs.rs) has to keep callback data alive across
+an asynchronous launch. The useful information is when the allocation can be released.
+
+```rust
+// Reclaim each callback with `Box::from_raw` so Rust drops it if setup fails. After a successful launch, the execution
+// fence keeps the callbacks alive until every participating device finishes.
+```
+
+Keep each `SAFETY:` explanation distinct and directly above the operation it justifies. Explain why that operation's
+preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.md#working-tree-and-index-safeguards).
+
+## Ryft Terminology
+
+- In documentation strings, use "function" for callable APIs, including methods, rather than distinguishing methods
+  from free functions in prose.
+- In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".
+- In prose, write array ranks with plain numerals (e.g., "rank-0" and "rank-3"), without backticks or spelled-out
+  numbers.
+- Put data type names (e.g., `F16` and `BF16`) in backticks in documentation strings, code comments, and the prose
+  and tables of `README.md` and `USAGE.md`. Leave Boolean, Token and Zero unquoted in prose, including their plurals.
+  Keep explicit references to these variants in backticks (e.g., `DataType::Boolean`, `DataType::Token`, and
+  `DataType::Zero`).
+- For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
+  "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
+  GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).
+- Follow [operation terminology](skills/add-or-review-core-operation/SKILL.md#terminology) for program and kernel
+  boundaries. Keep the established MLIR and native vocabulary for those systems.
+
+## Formatting
+
+- Use title case for Markdown headings in plans, guides, READMEs and USAGE files. Preserve the capitalization of
+  identifiers, crate names, acronyms and product names.
+- Reflow each edited paragraph in Markdown, rustdoc and code comments to 120 columns, counting indentation and comment
+  markers. Check for lines over the limit and for short lines in the middle of a paragraph. If the next word fits,
+  bring it up and reflow the rest of the paragraph. Preserve deliberate breaks, paragraph boundaries, list indentation,
+  links, examples, tables and code blocks.
+- Use American spelling throughout documentation, comments, diagnostics and identifiers (e.g., “analyze”, “behavior”,
+  “color” and “initialize”). The plural noun “analyses” stays.
+- In comments and docstrings, avoid colons and semicolons unless needed. Use a sentence break or connect the ideas
+  with “because”, “so” or “which”. Retain colons in parameter bullets, code and labels in tables and diagrams.
+- Prefer examples and explanations in the sentence itself. When using parentheses for a restatement or complete
+  enumeration, introduce it with `i.e.,` and use `e.g.,` for examples. Avoid adjacent parentheticals and name module
+  locations in the prose.
+- Do not hyphenate word pairs unnecessarily (e.g., write "structural zero tangent" and "zero leaf positions" rather
+  than "structural-zero tangent" and "zero-leaf positions"). Always write "forward mode" and "reverse mode" without
+  hyphens in documentation and code comments, including when they modify another word. Write composed and coordinated
+  forms naturally (e.g., "forward over reverse mode" and "forward and reverse mode"). Keep hyphens only where the
+  spelling requires them (e.g., "non-empty") or in established names (e.g., "Jacobian-Vector Product"). When an
+  unhyphenated pair would be ambiguous, rephrase the sentence instead (e.g., "a zero constructed from its type alone"
+  rather than "a type-only zero").
+
+## Links and Packaging
+
+- Link to the precise section of the official documentation for an external contract. In checkout-only files such as
+  `USAGE.md`, use relative links to nearby files.
+- In published READMEs, use absolute links for destinations outside the page. Across the workspace, link to other
+  crates' READMEs at `https://github.com/eaplatanios/ryft/blob/main/crates/<directory>/README.md`. For `ryft`, use
+  `https://github.com/eaplatanios/ryft/blob/main/README.md`. Keep section anchors when linking to specific examples.
+  Link to packaged source at `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo
+  archive, including the trailing slash on directory URLs.
+- For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`. Each SVG handles both light and dark themes.
+  Embed a README wordmark with one centered `<img>` and meaningful alt text.
+- For other repository-only files linked from a published README, use a verified public GitHub revision. Use `blob`
+  for files and `tree` for directories. Keep local section links as `#heading`. Prefer Markdown reference links for
+  long or repeated URLs. Check rendered links, especially when a package shares the root README.
+
+## Tables and Diagrams
+
 - When using Markdown tables in doc comments, align columns for source readability and indent the block content
   slightly so that the raw Rust file remains easy to scan.
 - When a `rustdoc` diagram would materially improve documentation clarity, prefer a box-drawing diagram in a
@@ -83,71 +224,3 @@ code comments. Preserve the documented contract, technical rationale, and links 
   `<style>` block with namespaced classes over repeating large inline styles on every cell.
 - Keep raw HTML and CSS in doc comments within the repo's 120-column limit by breaking declarations, tags, and table
   cells across multiple lines instead of leaving oversized single-line blocks.
-- When revising one sentence inside a documentation paragraph, reread and polish the whole paragraph so the final
-  wording is coherent as a unit instead of sounding locally patched.
-- Avoid colons and semicolons in comments and documentation strings unless they are genuinely necessary. Split the
-  text into separate sentences or join clauses with words such as "because", "so", "and", or "which" instead (e.g.,
-  write "The outputs must be unknown, because a known tangent would make the map affine." rather than "The outputs must
-  be unknown: a known tangent would make the map affine."). The `# Parameters` bullet format, code, and labels inside
-  tables and diagrams keep their colons.
-- Introduce parentheticals that restate or enumerate the preceding phrase with "i.e.," and parentheticals that list
-  non-exhaustive examples with "e.g.," (e.g., write "transform caching (i.e., `Transform` and `TransformCache`)" rather
-  than "transform caching (`Transform` and `TransformCache`)"). Never place parentheticals back to back. Name module
-  locations in the prose instead (e.g., "interpretation in `ryft_core::interpretation` via `Program::interpret`").
-- Do not hyphenate word pairs unnecessarily (e.g., write "structural zero tangent" and "zero leaf positions" rather
-  than "structural-zero tangent" and "zero-leaf positions"). Always write "forward mode" and "reverse mode" without
-  hyphens in documentation and code comments, including when they modify another word. Write composed and coordinated
-  forms naturally (e.g., "forward over reverse mode" and "forward and reverse mode"). Keep hyphens only where the
-  spelling requires them (e.g., "non-empty") or in established names (e.g., "Jacobian-Vector Product"). When an
-  unhyphenated pair would be ambiguous, rephrase the sentence instead (e.g., "a zero constructed from its type alone"
-  rather than "a type-only zero").
-- Use American spelling in documentation, comments, diagnostics, and identifiers (e.g., "analyze", "analyzes", and
-  "analyzed" rather than "analyse", "analyses", and "analysed", and likewise "behavior", "color", and "initialize").
-  The plural noun "analyses" (i.e., more than one analysis) is the same in both spellings and stays.
-- When writing or editing docstrings and code comments, reflow the whole paragraph to use as much of the 120-column
-  width as practical, counting indentation and comment markers. If the next word fits, usually keep it on the same
-  line. Preserve paragraph boundaries, list indentation, links, code blocks, tables, and deliberate breaks that aid
-  readability. Keep each `SAFETY:` explanation distinct and directly above the operation it justifies.
-- In documentation strings, use "function" for callable APIs, including methods, rather than distinguishing methods
-  from free functions in prose.
-- In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".
-- In prose, write array ranks with plain numerals (e.g., "rank-0" and "rank-3"), without backticks or spelled-out
-  numbers.
-- Put data type names (e.g., `F16` and `BF16`) in backticks in documentation strings, code comments, and the prose
-  and tables of `README.md` and `USAGE.md`. Leave Boolean, Token and Zero unquoted in prose, including their plurals.
-  Keep explicit references to these variants in backticks (e.g., `DataType::Boolean`, `DataType::Token`, and
-  `DataType::Zero`).
-- For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
-  "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
-  GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).
-
-## README Files
-
-- Give each README a short subtitle that describes its purpose. Put matching Markdown rules (`---`) above and below
-  it, with a blank line on each side of each rule. Use separate centered paragraphs for the wordmark and subtitle,
-  or a bold title and italic subtitle for text-only READMEs. GitHub gives an `h1` border different spacing and
-  contrast from a Markdown rule.
-- Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
-  briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
-  explanation of how it works. Group tools that solve one task together, as the
-  [macros README](../crates/ryft-macros/README.md) does with the two parameter derives.
-- Choose an example by looking at how real callers use the crate's defining abstractions. Give the reader a
-  concrete task that exercises them. Follow the same values through the design, explaining what the crate
-  creates, what it owns, and where responsibility passes to another layer. Show a small change whose outcome the
-  reader can predict from that explanation. Keep supporting tasks such as inspection or setup in proportion to their
-  role. Use the [kernel README](../crates/ryft-kernels/README.md) as a model for this progression.
-- Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
-  uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
-  imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
-- Keep references to code under `tools/` out of published READMEs. Document contributor commands and prerequisites in
-  `USAGE.md` alongside the relevant tools.
-- In published READMEs, use absolute links for destinations outside the page. Across the workspace, link to other
-  crates' READMEs at `https://github.com/eaplatanios/ryft/blob/main/crates/<directory>/README.md`. For `ryft`, use
-  `https://github.com/eaplatanios/ryft/blob/main/README.md`. Keep section anchors when linking to specific examples.
-  Link to packaged source at `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo
-  archive, including the trailing slash on directory URLs.
-- For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`. Each SVG handles both light and dark themes.
-  Embed a README wordmark with one centered `<img>` and meaningful alt text.
-- For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree` for
-  directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
-  Check the rendered links, especially when a package shares the root README.

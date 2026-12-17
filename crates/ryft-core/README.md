@@ -18,12 +18,13 @@ with the built-in CPU arrays and with device arrays from [`ryft-xla`][ryft-xla].
 
 ## Example
 
-The energy of a signal is the sum of the squares of its samples. Given a recording, which sample has the greatest effect
-on its energy? Given a whole collection, how can you compute one energy per recording? We'll use the same `energy`
-function for both questions.
+The energy of a sampled signal is the sum of its squared samples. Which sample has the greatest effect on the energy?
+Given a batch of signals, how can we compute the energy of each one? We will use the same `energy` function to answer
+both questions.
 
-The only dependency is [`ryft`][ryft]. Set `default-features = false` in its Cargo dependency entry to run the example
-with the built-in arrays and skip building XLA.
+In a Rust project, run `cargo add ryft --no-default-features`, put the example in `src/main.rs` and run `cargo run`.
+This sets `default-features = false` on the only dependency, [`ryft`][ryft]. The example uses the built-in arrays and
+skips building XLA.
 
 ```rust
 use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
@@ -36,7 +37,7 @@ fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
 fn main() -> Result<(), ProgramError> {
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
 
-    // Record the map x ↦ E(x) for any vector of three f32 samples.
+    // Record the map x ↦ E(x) for any vector of three `F32` samples.
     let (_, program) = trace(energy, samples.clone())?;
 
     // E(x) = (−2)² + 0² + 3² = 13.
@@ -49,14 +50,14 @@ fn main() -> Result<(), ProgramError> {
     let next = Array::vector(vec![1.0f32, 2.0, 2.0])?;
     assert_eq!(program.interpret(next.clone())?, energy(next)?);
 
-    let recordings = Array::matrix(2, 3, vec![-2.0f32, 0.0, 3.0, 1.0, 2.0, 2.0])?;
+    let signals = Array::matrix(2, 3, vec![-2.0f32, 0.0, 3.0, 1.0, 2.0, 2.0])?;
 
-    // Batching over rows gives one energy per recording, [E(x), E(y)] = [13, 9].
-    let energies = batch(energy, recordings.clone(), BatchAxis::new(0), BatchAxis::new(0), None)?;
+    // Batching over rows gives one energy per signal, [E(x), E(y)] = [13, 9].
+    let energies = batch(energy, signals.clone(), BatchAxis::new(0), BatchAxis::new(0), None)?;
     assert_eq!(energies.elements::<f32>()?, vec![13.0, 9.0]);
 
     // A direct call sums down each column i, giving xᵢ² + yᵢ² at each sample position.
-    assert_eq!(energy(recordings)?.elements::<f32>()?, vec![5.0, 4.0, 13.0]);
+    assert_eq!(energy(signals)?.elements::<f32>()?, vec![5.0, 4.0, 13.0]);
 
     Ok(())
 }
@@ -68,12 +69,13 @@ Both are [`Array`][array] values when you call `energy` directly.
 
 ## Architecture
 
-Ryft separates the operations a function requests from how those operations run. In Rust, a function's trait bounds
-specify which operations it needs. The values passed to the function determine how Ryft interprets them. This design
-draws on [JAX](https://docs.jax.dev/en/latest/). The [Autodidax tutorial](https://docs.jax.dev/en/latest/autodidax.html)
-shows how to build composable transformations by giving the same primitive operations different interpretations, and
-formed most of the inspiration behind building Ryft in the first place. In fact, large part of my goal when I started
-building Ryft was to better understand how JAX works and what a strongly typed variant of that design could look like.
+I started Ryft to understand how [JAX](https://docs.jax.dev/en/latest/) works and what its design might look like in a
+strongly typed language. The [Autodidax tutorial](https://docs.jax.dev/en/latest/autodidax.html) showed me how to build
+composable transformations by giving the same primitive operations different interpretations.
+
+In `energy`, the trait bounds specify which operations the function needs. The value you pass in determines how Ryft
+interprets them. That is how the same call to `samples.mul(&samples)` can square three numbers on the CPU, record a
+multiplication in a program or contribute to a derivative.
 
 ### Values and Operations
 
@@ -84,8 +86,8 @@ and declares any effects. Each operation also supplies rules for the transformat
 rule for differentiation.
 
 A [`Domain`][contexts] specifies which types, values, constants and operations can appear together. For example, the
-[array intermediate representation][arrays] lets arrays, dimensions and references flow through the same program.
-For dynamic shapes, a program can take an array's length as a separate input.
+[array intermediate representation][arrays] lets arrays, dimensions and references flow through the same program. For
+dynamic shapes, a program can take an array's length as a separate input.
 
 ### How Transformations Compose
 
@@ -144,8 +146,8 @@ instructions work for `next`.
 
 `trace` returns the inferred output type and the program. Both inputs of the multiplication refer to the same program
 input, and the sum reads the product. [`program.interpret(next)`][interpretation] replays those instructions with new
-data. Ordinary Rust code runs during tracing, so a Rust print statement in `energy` would run once during recording
-and stay silent during replay.
+data. Ordinary Rust code runs during tracing, so a Rust print statement in `energy` would run once during recording and
+stay silent during replay.
 
 ### Following the Same Operations Backward
 
@@ -155,22 +157,22 @@ that describes how small input changes affect the output. Reverse mode works bac
 with a weight of 1 on the scalar energy.
 
 1. The [sum][reductions] gives each square a weight of 1.
-2. In a [product][arithmetic], each input gets the other input's value times that weight.
-   The same sample `x` appears twice, so its two contributions add up to `2x`.
+2. In a [product][arithmetic], each input gets the other input's value times that weight. The same sample `x` appears
+   twice, so its two contributions add up to `2x`.
 
 For `[-2, 0, 3]` the gradient is `[-4, 0, 6]`. The last sample has the largest effect. Increasing it by `0.01` raises
 the energy by about `0.06`. Increasing the first sample toward zero lowers the energy.
 
 ### Which Axis Does the Sum Reduce?
 
-The two rows of `recordings` are the signals from the table. Calling `energy(recordings)` directly sums along
-axis 0 of the matrix, combining corresponding samples from _different_ recordings. That gives three numbers,
-`[4 + 1, 0 + 4, 9 + 4]`.
+Each row of the matrix `signals` holds one of the two signals from the table. Calling `energy(signals)` directly sums
+the squares along axis 0, combining samples at the same position in _different_ signals. The result has one value per
+column, `[4 + 1, 0 + 4, 9 + 4] = [5, 4, 13]`.
 
 [`batch`][batching] maps `energy` over the rows. The first `BatchAxis::new(0)` marks axis 0 as the batch axis, and
-`None` lets Ryft infer that there are two recordings. Inside `energy`, each row is a vector. Ryft's batching rule
-therefore translates axis 0 of the sum to axis 1 of the matrix. The second `BatchAxis::new(0)` stacks the two scalar
-results into `[13, 9]`.
+`None` lets Ryft infer that there are two signals. Inside `energy`, each row is a vector. Ryft's batching rule therefore
+translates axis 0 of the sum to axis 1 of the matrix. The second `BatchAxis::new(0)` stacks the two scalar results into
+`[13, 9]`.
 
 ### Tracing a Batched Function
 
@@ -180,13 +182,13 @@ operations that the inner `batch` produces.
 ```rust
 let (_, batched) = trace(
     |x| Ok(batch(energy, x, BatchAxis::new(0), BatchAxis::new(0), None)?),
-    recordings.clone(),
+    signals.clone(),
 )?;
 println!("{batched}");
-assert_eq!(batched.interpret(recordings.clone())?, energies);
+assert_eq!(batched.interpret(signals.clone())?, energies);
 ```
 
-The printed program names each value with a number. The input `%0` is the entire matrix of recordings.
+The printed program names each value with a number. The input `%0` is the matrix `signals`.
 
 ```text
 lambda %0:f32[2, 3] .
@@ -203,13 +205,13 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 
 ## Further Examples
 
-- The [XLA example][xla-example] compiles `energy` for a device and shows which recordings can share the compiled code.
+- The [XLA example][xla-example] compiles `energy` for a device and shows which signals can share the compiled code.
 - The [custom derivative examples][composites] use `composite` to give a function its own derivative rule while keeping
   the original calculation. Annotate the primal input with the tracer type to select the builder. For example,
-  `composite(|x: ArrayTracer| square(&x))` lets the primal and its rules work with projected XLA arrays while
-  keeping the native kernel in the enclosing operation family. See the [XLA kernel rules][kernel-rules].
-- The [layer example][layer] differentiates `y = wx + b` with respect to the weight and bias while holding the
-  input fixed. The gradient has the same fields as the layer.
+  `composite(|x: ArrayTracer| square(&x))` lets the primal and its rules work with projected XLA arrays while keeping
+  the native kernel in the enclosing operation family. See the [XLA kernel rules][kernel-rules].
+- The [layer example][layer] differentiates `y = wx + b` with respect to the weight and bias while holding the input
+  fixed. The gradient has the same fields as the layer.
 
 [arithmetic]: https://docs.rs/crate/ryft-core/latest/source/src/operations/arithmetic.rs
 [array]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/arrays.rs

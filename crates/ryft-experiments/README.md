@@ -13,90 +13,117 @@
 ---
 
 > [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
+> Ryft is under active development. APIs and module or crate boundaries may change.
 
-`ryft-experiments` puts the pieces of Ryft together into runnable experiments. It combines the models of
-[`ryft-models`][ryft-models] and the optimizers of [`ryft-optimizers`][ryft-optimizers] with the XLA backend of
-[`ryft-xla`][ryft-xla] to compile and run training and decode steps on the selected PJRT plugin, and saves
-and loads training state with [`ryft-checkpoints`][ryft-checkpoints].
+Use `ryft-experiments` to run a training step, measure how long a decoder takes to produce its next token or compare
+Ryft's results with JAX. Run the commands from the root of a Ryft checkout. This crate is unpublished.
+
+Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimizers`][ryft-optimizers].
+[`ryft-xla`][ryft-xla] compiles the training and decode steps and runs them on the selected PJRT plugin.
+[`ryft-checkpoints`][ryft-checkpoints] saves and restores training state.
 
 ## Feature Flags
 
-- `safetensors` (enabled by default) stores the arrays of checkpoints in the safetensors file format and builds the
+- `safetensors` (enabled by default) stores checkpoint arrays in the safetensors format and builds the
   `inkling2_checkpoint` binary.
-- `zarr` (disabled by default) stores the arrays of checkpoints as Zarr version 3 arrays.
-- `program-statistics` (disabled by default) builds the `program_statistics` binary, which reports structural
-  statistics of traced programs for the comparison with JAX under [`python`](../../python).
-- `differential-testing` (disabled by default) builds the `differential_testing` binary, which emits what Ryft
-  stages and computes for the cases that the same comparison runs through JAX.
-- `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark`
-  binaries. With `safetensors` it also builds `inkling2_decode`.
+- `zarr` (disabled by default) stores checkpoint arrays as Zarr version 3 arrays.
+- `program-statistics` (disabled by default) builds the `program_statistics` binary, which reports structural statistics
+  of traced programs for the comparison with JAX under [`python`](../../python).
+- `differential-testing` (disabled by default) builds the `differential_testing` binary, which emits what Ryft stages
+  and computes for the cases that the same comparison runs through JAX.
+- `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark` binaries.
+  With `safetensors` it also builds `inkling2_decode`.
 - `cutile` (disabled by default) enables the cuTile KV cache update and projection comparisons in `inkling2_decode`.
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 
 ## Running the Inkling 2 Decoder
 
-From a Ryft checkout, use `inkling2_decode` to [profile a step](#profiling-a-resident-inkling-2-step),
-[check greedy feedback](#checking-greedy-feedback) or [compare projections](#comparing-projections).
+Use `inkling2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [check a sequence of greedy
+predictions](#checking-greedy-feedback) or [compare projections](#comparing-projections). Keep the default `safetensors`
+feature enabled and add `performance-benchmarking`.
 
 ### Profiling a Resident Inkling 2 Step
 
-The following command uses the reduced decoder with deterministic weights and tokens. The two rows start with
-the same three tokens. Each has its own contiguous cache, so the example tests shared content without aliasing
-the rows' storage.
+Start with the reduced decoder on CPU. It generates deterministic weights and tokens, so you can run this example
+without a checkpoint. Both rows start with the same three tokens. Each row has a separate contiguous cache, so the rows
+share content without sharing storage.
 
 ```sh
 cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
   --platform cpu --batch-size 2 --capacity 16 --prefix-lengths 3,11 --shared-prefix 3 --samples 16
 ```
 
-The binary advances each row to its prefix length with the same compiled function, leaving shorter rows
-inactive until the batch is ready. It warms up once and repeatedly reads that resident state without donation.
-Each sample ends when the logits and the entire next cache are ready. The JSON report includes raw paired
-submission, additional wait and total host timings in nanoseconds, nearest-rank percentiles, and the results
-of comparing the last valid logits with a full-sequence run. The comparison reports absolute and root mean
-square errors, greedy token agreement and the largest total variation distance between corresponding vocabulary
-distributions at unit temperature. These timings exclude input uploads, compilation, prefix construction,
-result downloads and validation. They measure one invocation at a time. GPU work can overlap submission, so
-use a device trace to measure kernel execution and launch gaps. The warmup and final logits downloads bracket
-the measured calls in the trace. Both downloads transfer `final_logits_bytes` bytes.
+The decoder builds both prefixes with the same compiled function. After three tokens the first row pauses while the
+second processes eight more. The decoder warms up once, then runs the same step 16 times. Each call reads the original
+prefixes from device memory without donating their buffers. To feed each prediction back into the decoder, use
+[`--greedy-steps`](#checking-greedy-feedback).
 
-`F32` runs and `--append-kernel` comparisons request `DotInputPrecision::Highest` for ordinary `F32` dots in both
-the candidate and reference. This includes `F32` attention products in a `BF16` step. Other `BF16` runs keep the
-backend default. Override either choice with `--f32-dot-precision default`, `high` or `highest`. Check the
-reported `f32_dot_precision` before comparing results or timings. Changing `F32` products can change expert
-routing and predictions even when the cache stores `BF16`.
+#### Reading the Report
 
-Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned
-[Inkling 2 Mini release][ryft-models], pass `--mini <directory>`. The binary verifies the release configuration
-and file digest, then streams one leaf at a time. The floating projector rounds its expert weights to the
-compute type before contraction. This experiment performs that conversion during upload and retains the other
-parameters in `f32`. Use `--estimate-only` to check weight and cache storage without opening the checkpoint or
-initializing XLA. The budget counts resident weights, two caches, a third cache when comparing a kernel, and
-the host decoder for random initialization. Allow additional memory for the largest decoded leaf, transfers,
-compilation, executable scratch and the full-sequence comparison. On memory-limited Mini runs,
-`--skip-reference` omits that last comparison.
+The binary prints JSON to standard output and progress to standard error. Each sample ends when the logits and the
+entire next cache are ready. The report gives the raw times for each call in nanoseconds and nearest-rank percentiles.
 
-On CUDA, add `cuda-13,cutile` to the features, set `RYFT_CUTILE_TILEIRAS` to the trusted assembler and run
-with `--platform cuda --compute-type bf16 --append-kernel`. Disable graph capture throughout the run with
-`XLA_FLAGS=--xla_gpu_enable_command_buffer=`. The binary then also builds the same prefix independently with
-the ordinary compiled step and requires bitwise agreement on the final logits and every output cache leaf.
-The `ordinary_comparison` field records the number of differing logits and the first and largest mismatches.
-On a state mismatch, the report records the differing leaves, byte counts and first differing bytes before
-the process returns an error. The full-sequence comparison reports differences even when both incremental
-paths agree. Small changes in `BF16` reduction order can affect expert selection and the greedy token.
-The top-level samples time cuTile first. The `ordinary` field holds a second series from the ordinary step.
-Each series starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy
-size in `final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed
-order. For a separate ordinary-only control, omit `--append-kernel` and pass `--f32-dot-precision highest`
-to match the default precision of the paired run.
+- `dispatch_ns` measures how long the host takes to submit the call.
+- `wait_ns` measures the additional time the host waits for all outputs.
+- `total_ns` measures both intervals together for that call.
+
+These timings exclude input uploads, compilation, prefix construction, result downloads and validation. The benchmark
+runs one call at a time. GPU work can overlap submission, so use a device trace to measure kernel execution and launch
+gaps. Look for two downloads of `final_logits_bytes` bytes. The warmup download precedes the measured calls and the
+final logits download follows them.
+
+The benchmark also compares the last valid logits with a full-sequence run. Check the absolute and root mean square
+errors, agreement on the greedy token and the largest total variation distance between corresponding vocabulary
+distributions at unit temperature.
+
+#### Choosing Precision
+
+The decoder defaults to `--compute-type bf16`. `F32` runs and `--append-kernel` comparisons request
+`DotInputPrecision::Highest` for ordinary `F32` dots in both the candidate and reference. This includes `F32` attention
+products in a `BF16` step. Other `BF16` runs keep the backend default. To override either choice, pass
+`--f32-dot-precision default`, `high` or `highest`. Check the reported `f32_dot_precision` before comparing results or
+timings. Changing `F32` products can change expert routing and predictions even when the cache stores `BF16`.
+
+#### Loading Weights and Estimating Memory
+
+Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned [Inkling 2
+Mini release][ryft-models], set the shell variable `mini` to the directory containing `config.json` and
+`model-00001-of-00001.safetensors`. Pass `--mini "$mini"` in place of both paths. The binary verifies the release
+configuration and file digest, then streams one leaf at a time. The floating projector rounds its expert weights to the
+compute type before contraction. The experiment performs that conversion during upload and keeps the other parameters in
+`F32`.
+
+Use `--estimate-only` to check weight and cache storage before opening the checkpoint or initializing XLA. The estimate
+still needs the configuration and, for literal prompts, the tokenizer. The default `--memory-budget-mib` is 65536. For a
+timing run, the budget counts resident weights, two caches, a third cache when comparing the append kernel and the host
+decoder for random initialization. Allow extra memory for the largest decoded leaf, transfers, compilation, executable
+scratch space and the full-sequence comparison. On memory-limited Mini runs, `--skip-reference` omits that last
+comparison.
+
+#### Checking the cuTile Cache Update
+
+On CUDA, add `cuda-13,cutile` to the features, set `RYFT_CUTILE_TILEIRAS` to the trusted assembler and run with
+`--platform cuda --compute-type bf16 --append-kernel`. Disable graph capture throughout the run with
+`XLA_FLAGS=--xla_gpu_enable_command_buffer=`. The binary builds the same prefix independently with the ordinary compiled
+step and requires bitwise agreement on the final logits and every output cache leaf.
+
+The `ordinary_comparison` field records the number of differing logits and the first and largest mismatches. On a state
+mismatch, the report records the differing leaves, byte counts and first differing bytes before the process returns an
+error. The full-sequence comparison reports differences even when both incremental paths agree. Small changes in `BF16`
+reduction order can affect expert selection and the greedy token.
+
+The top-level samples time cuTile first. The `ordinary` field holds a second series from the ordinary step. Each series
+starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy size in
+`final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed order. For a separate
+ordinary-only control, omit `--append-kernel` and pass `--f32-dot-precision highest` to match the default precision of
+the paired run.
 
 ### Checking Greedy Feedback
 
-Use `--greedy-steps` to validate a sequence of resident steps instead of timing one step. For example, the
-following batch starts with one shared token. The first row generates tokens while the second is still
-reading its prompt, then becomes inactive for the final two steps.
+Use `--greedy-steps` to validate a sequence of resident steps instead of timing one step. For example, the following
+batch starts with one shared token. The first row generates tokens while the second is still reading its prompt, then
+becomes inactive for the final two steps.
 
 ```sh
 cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
@@ -104,36 +131,37 @@ cargo run --release -p ryft-experiments --features performance-benchmarking --bi
   --greedy-steps 3 --refresh-output
 ```
 
-As in the timing profile, each prompt includes the prefix and one more input token. The last input yields
-the first prediction. The final prediction has yet to enter the cache, so the example finishes with four
-and six computed tokens. One submitted call is drained and discarded before retrying the same inputs.
+The two prompts contain two and four tokens each, counting the input token after each prefix. That input produces the
+first prediction. The next two calls feed the first and second predictions back into the decoder. The third prediction
+has yet to enter the cache, so the rows finish with four and six computed tokens. The decoder also waits for one
+submitted call, discards the result and retries the same inputs.
 
-A separate device call selects the token and its log probability and chooses the next input for each row.
-This keeps the ordinary decoder executable identical across the mixed and serial runs. The extra call
-materializes logits on the device. The candidate downloads only token IDs and model log probabilities
-during generation. The report counts these bytes separately from the final cache snapshot.
+A separate device call selects the token and its log probability and chooses the next input for each row. This keeps the
+ordinary decoder executable identical across the mixed and serial runs. The extra call materializes logits on the
+device. The candidate downloads only token IDs and model log probabilities during generation. The report counts these
+bytes separately from the final cache snapshot.
 
-With `--mini`, supply one literal `--prompt` per row in place of the synthetic prefix options. The release
-tokenizer must reproduce the text without interpreting special tokens. This mode does not apply a chat
-template. The JSON includes each prompt's token IDs for independent replay. Use public test inputs.
+For literal prompts, put the release `tokenizer.json` in the [Mini directory](#loading-weights-and-estimating-memory).
+Supply one `--prompt` per row in place of the synthetic prefix options. The release tokenizer must reproduce the text
+without interpreting special tokens. The decoder reads each prompt without applying a chat template. Use public test
+inputs because the JSON includes each prompt's token IDs for independent replay.
 
 ```sh
 cargo run --release -p ryft-experiments --features performance-benchmarking,cuda-13 --bin inkling2_decode -- \
   --mini "$mini" --platform cuda --capacity 8 --greedy-steps 3 --prompt "The answer is" --prompt "The answer is four"
 ```
 
-The ordinary reference runs one active row at a time at the same compiled width. It downloads the logits,
-selects the first maximum independently and normalizes in double precision. Validation requires identical
-token IDs and cache bytes and absolute log probability error of at most `2e-5`. The optional `--refresh-output`
-negates the output projection on device and repeats both runs from the empty cache with the same executables.
-This synthetic weight change exercises replacement without training. The memory estimate counts four caches
-and any replacement projection. Use the CUDA setup above with `--append-kernel` to check the same feedback
-path with the cuTile cache update. Both profiles use contiguous per-row caches.
+The ordinary reference runs one active row at a time at the same compiled width. It downloads the logits, selects the
+first maximum independently and normalizes in double precision. Validation requires identical token IDs and cache bytes
+and absolute log probability error of at most `2e-5`. The optional `--refresh-output` negates the output projection on
+device and repeats both runs from the empty cache with the same executables. This synthetic weight change exercises
+replacement without training. The memory estimate counts four caches and any replacement projection. Use the CUDA setup
+above with `--append-kernel` to check the same feedback path with the cuTile cache update. Both profiles use contiguous
+per-row caches.
 
-To isolate the cuTile stores from the model's `BF16` arithmetic, use the same CUDA environment and run
-the following check. It compares both updated arrays against raw host bytes for the two-row, eight-slot
-test shape. Each case discards one completed call and retries from the original buffers, including paused
-and out-of-range positions.
+To isolate the cuTile stores from the model's `BF16` arithmetic, use the same CUDA environment and run the following
+check. It compares both updated arrays against raw host bytes for the two-row, eight-slot test shape. Each case discards
+one completed call and retries from the original buffers, including paused and out-of-range positions.
 
 ```sh
 RYFT_INKLING2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft-experiments \
@@ -143,9 +171,10 @@ RYFT_INKLING2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft
 
 ### Comparing Projections
 
-To measure the cost of gathering selected expert matrices, use the same CUDA setup and run both orders in
-separate processes. Set `mini` to the directory containing the pinned release. Use `--estimate-only` first
-to check the additional storage. Omit `--mini "$mini"` for the reduced model.
+To measure the cost of gathering selected expert matrices, use the [CUDA setup](#checking-the-cutile-cache-update) and
+run both orders in separate processes. Use `--reverse` only for projection comparisons and run `--append-kernel`
+separately. Set `mini` to the directory containing the pinned release. Use `--estimate-only` first to check the
+additional storage. Omit `--mini "$mini"` for the reduced model. The commands below use GNU `timeout`.
 
 ```sh
 (
@@ -163,52 +192,53 @@ to check the additional storage. Omit `--mini "$mini"` for the reduced model.
 For a single row, replace `--compare-projections` in both runs with one of the following options.
 
 - `--compare-gate-up` runs `ordinary` and `direct_shared`.
-- `--compare-down` also runs `direct_grouped`. Compare its `total_ns` with `direct_shared` to isolate
-  the cost of direct down. The `timing_screen` compares each variant with `ordinary` and therefore
-  measures the combined change for `direct_grouped`.
+- `--compare-down` also runs `direct_grouped`. Compare its `total_ns` with `direct_shared` to isolate the cost of direct
+  down. The `timing_screen` compares each variant with `ordinary` and therefore measures the combined change for
+  `direct_grouped`.
 
-Both comparisons skip vocabulary preparation. Every `F32` logit must match the ordinary step bit for bit,
-including the sign of zero. Inspect `ordinary_comparison.mismatched_logits`, `first_mismatch` and
-`largest_mismatch` in each variant. On Mini, `--skip-reference` skips the separate full-sequence
-diagnostic. The comparison to the ordinary step always runs.
+Both comparisons skip vocabulary preparation. Every `F32` logit must match the ordinary step bit for bit, including the
+sign of zero. Inspect `ordinary_comparison.mismatched_logits`, `first_mismatch` and `largest_mismatch` in each variant.
+On Mini, `--skip-reference` skips the separate full-sequence diagnostic. The comparison to the ordinary step always
+runs.
 
-Each process imports the weights once. The `projection_order` field gives the order of the measured
-series in `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the
-model's usual contractions. For eligible single rows, [`direct_shared`](src/inkling2_decode/experts.rs)
-reads the resident `BF16` gate and up matrices in the contraction. `direct_grouped` extends this through
-the down projection, where each selected slot has a separate activation vector. Both projections
-accumulate in `F32` and return `BF16`. For the measured down profiles the kernel returns its `F32` sum
-to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose from expert-first
-to token-first order. XLA can then retain the rounding for a standalone result and omit it when
-the decoder sums over experts in `F32`.
+#### Reading the Projection Results
 
-The direct kernels follow the product precision and addition order observed on the Spark. Mini gate
-and up uses 32 interleaved partial sums per row. Mini down rounds each product to `BF16` and accumulates
-four adjacent products at a time in each of 96 partial sums. It reduces three groups of 32 separately,
-then adds the first and third totals before the second. The tiny and reduced profiles also round products
-to `BF16`, with a single group per row. Other shapes, devices or compiler and library choices can change
-the reduction order and affect later routing. Packed batches keep the original dense projector.
+Each process imports the weights once. The `projection_order` field gives the order of the measured series in
+`variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the model's usual
+contractions. For eligible single rows, [`direct_shared`](src/inkling2_decode/experts.rs) reads the resident `BF16` gate
+and up matrices in the contraction. `direct_grouped` extends this through the down projection, where each selected slot
+has a separate activation vector. Both projections accumulate in `F32` and return `BF16`. For the measured down profiles
+the kernel returns its `F32` sum to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose
+from expert-first to token-first order. XLA can then retain the rounding for a standalone result and omit it when the
+decoder sums over experts in `F32`.
 
-The independent `prepared_vocabulary` control uses ordinary routing. It retains the `F32` master and stores
-only the usable rows in a separate `BF16` matrix. Refresh that matrix when replacing the decoder. Charge
-`prepared_vocabulary_bytes`, `preparation_compile_seconds` and `preparation_seconds` separately from resident
-calls. The logical expert and route sizes describe the selected data. They cannot measure memory traffic.
+The direct kernels follow the product precision and addition order observed on the DGX Spark. The Mini gate and up
+projections use 32 interleaved partial sums per row. Mini down rounds each product to `BF16` and accumulates four
+adjacent products at a time in each of 96 partial sums. It reduces three groups of 32 separately, then adds the first
+and third totals before the second. The tiny and reduced profiles also round products to `BF16`, with a single group per
+row. Other shapes, devices or compiler and library choices can change the reduction order and affect later routing.
+Packed batches keep the original dense projector.
 
-Each series compiles its own step and builds its own prefix. The benchmark compares the warmup with the
-last sample, checks the prefix and returned state byte for byte against the ordinary step, and checks
-finite outputs, lengths and greedy tokens. It also submits one more call, cancels publication, waits for
-completion and discards the result. `cancellation_drain_ns` measures that wait and release. The committed
-prefix must remain unchanged. There is no mid-kernel interrupt. A failed validation prints the report
-before returning an error. The full-sequence comparison and timing screens are diagnostic. Check both
-timing orders and the control workloads separately before accepting a speedup.
+The independent `prepared_vocabulary` control uses ordinary routing. It retains the `F32` master and stores only the
+usable rows in a separate `BF16` matrix. Refresh that matrix when replacing the decoder. Charge
+`prepared_vocabulary_bytes`, `preparation_compile_seconds` and `preparation_seconds` separately from resident calls. The
+logical expert and route sizes describe the selected data. They cannot measure memory traffic.
 
-For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same
-assembler and command buffer settings. Each case uses two runtime routes, four warmup pairs and 32
-measured pairs with alternating order. The first test checks both outputs against an exact integer
-contraction. The other two compare `BF16` bits against the ordinary projector for cancellation triples
-and dense products on the reduced and Mini shapes. The down test also compares the `F32` bits in
-two more cases, widening the results and summing the widened results over experts. All three tests
-check that weights, activations and indices remain unchanged.
+Each series compiles its own step and builds its own prefix. The benchmark compares the warmup with the last sample,
+checks the prefix and returned state byte for byte against the ordinary step, and checks finite outputs, lengths and
+greedy tokens. It also submits one more call, cancels publication, waits for completion and discards the result.
+`cancellation_drain_ns` measures that wait and release. The committed prefix must remain unchanged. There is no
+mid-kernel interrupt. A failed validation prints the report before returning an error. The full-sequence comparison and
+timing screens are diagnostic. Check both timing orders and the control workloads separately before accepting a speedup.
+
+#### Testing Projections in Isolation
+
+For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same assembler and command
+buffer settings. Each case uses two runtime routes, four warmup pairs and 32 measured pairs with alternating order. The
+first test checks both outputs against an exact integer contraction. The other two compare `BF16` bits against the
+ordinary projector for cancellation triples and dense products on the reduced and Mini shapes. The down test also
+compares the `F32` bits in two more cases, widening the results and summing the widened results over experts. All three
+tests check that weights, activations and indices remain unchanged.
 
 ```sh
 export XLA_FLAGS=--xla_gpu_enable_command_buffer=
@@ -223,13 +253,13 @@ RYFT_INKLING2_COMPARE_DOWN=1 timeout 600 cargo test --locked --release -p ryft-e
   --nocapture --test-threads=1
 ```
 
-Run on an idle device. XLA can select a different cuBLASLt algorithm on a fresh compilation, changing
-the ordinary sum even with identical inputs. To reproduce a passing comparison, add
-`--xla_gpu_dump_autotune_results_to=/absolute/path/to/profile.textproto` to `XLA_FLAGS` on the first
-run. In a fresh process on the same device and software stack, replace that flag with
+Run on an idle device. XLA can select a different cuBLASLt algorithm on a fresh compilation, changing the ordinary sum
+even with identical inputs. To reproduce a passing comparison, add
+`--xla_gpu_dump_autotune_results_to=/absolute/path/to/profile.textproto` to `XLA_FLAGS` on the first run. In a fresh
+process on the same device and software stack, replace that flag with
 `--xla_gpu_load_autotune_results_from=/absolute/path/to/profile.textproto` and
-`--xla_gpu_require_complete_aot_autotune_results=true`. Use a separate file for each workload. Keep
-command buffers disabled in both processes. A failed equality check disqualifies that profile.
+`--xla_gpu_require_complete_aot_autotune_results=true`. Use a separate file for each workload. Keep command buffers
+disabled in both processes. A failed equality check disqualifies that profile.
 
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md

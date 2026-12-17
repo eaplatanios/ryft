@@ -1,36 +1,32 @@
 ---
 name: add-mlir-dialect
 description: >-
-  Add, extend, or review MLIR dialect wrappers in ryft-mlir, including typed attributes, types, operations, passes,
-  and required native shims. Use for dialect support rather than ryft-core operation rules or an OpenXLA upgrade.
+  Add, extend or review typed MLIR dialect wrappers, registration, passes and native shims in Ryft.
+  Use for the dialect surface of an upgrade. Core operation rules have their own skill.
 ---
 
 # MLIR Dialect Support
 
-Implement the requested dialect surface under `crates/ryft-mlir/src/dialects/`, or review existing support against its
-pinned upstream contracts. This skill owns dialect-specific implementation, documentation, and coverage conventions.
-Read repository [AGENTS.md](../../../AGENTS.md) for workflow, safeguards, and shared convention routing. Read the
-[MLIR rules](../../../crates/ryft-mlir/AGENTS.md) for ownership, context borrow guards, and collection APIs, and the
-[FFI conventions](../../ffi-conventions.md) for native wrappers. Apply the shared Rust and documentation references
-linked by the root. Read the [testing guidelines](../../unit-testing-guidelines.md) before changing tests.
+Work under `crates/ryft-mlir/src/dialects/`. Follow the [MLIR rules](../../../crates/ryft-mlir/AGENTS.md) for
+ownership, context guards and collection APIs, the [FFI conventions](../../ffi-conventions.md) for native wrappers
+and the applicable [shared conventions](../../../AGENTS.md#shared-conventions).
 
-## Establish The Pinned Surface
+## Establish the Pinned Surface
 
+- For a focused extension or review, inspect the requested definitions and their dependencies. For a new dialect
+  or a claim of complete coverage, inventory all pinned attributes, types, concrete operations and passes. Expand
+  includes and exclude only abstract or base operation classes from the concrete count. Record implemented items,
+  deliberately unsupported items and concrete blockers. A working subset establishes only partial support.
 - Inspect `stable_hlo` and `gpu` for existing attribute/type wrappers, operation traits, constructors, registration,
   and tests. Use current conventions when an older example is incomplete; examples do not override the requirements.
 - Identify the actual upstream revision used by the repository and inspect that dialect's TableGen definitions,
   implementation, C API, and official documentation. Follow the dialect's owning project when it lives outside LLVM.
   Do not infer the pinned contract from current upstream documentation alone.
-- For a new dialect or a claim of complete support, inventory the full pinned attribute, type, concrete operation,
-  and pass surface. Expand included definitions and exclude only abstract/base operation classes from the concrete
-  operation count. Record implemented items, intentionally unsupported items, and each concrete technical blocker.
-  A useful core subset is not complete support. For a narrow extension, inspect the requested definitions and their
-  dependencies without turning that request into an unrelated full-dialect implementation.
-- Audit operation arguments, results, regions, attributes/properties, segment-size traits, builders, and typing
-  constraints before selecting the Rust API. Keep registration, wrapper exports, native availability, and tests in
-  the inventory so that declarations alone are not mistaken for usable support.
+- For operations, audit arguments, results, regions, attributes/properties, segment-size traits, builders and typing
+  constraints before selecting the Rust API. In a coverage inventory, include registration, wrapper exports, native
+  availability and tests. Declarations alone do not establish support.
 
-## Module And Wrapper Design
+## Module and Wrapper Design
 
 - Use a dialect directory with `mod.rs`, `attributes.rs`, `types.rs`, `operations.rs`, and `passes.rs` as applicable.
   Large operation families may use an `operations/` module like StableHLO. Do not leave a non-trivial dialect as a
@@ -68,32 +64,25 @@ arguments using the repository's `# Parameters` style. Use lists for operands/re
 Do not add boilerplate Rust constructor examples unless calling the API is non-obvious. Document dialect scope and
 concrete unsupported surfaces accurately rather than claiming support from the existence of wrapper declarations.
 
-## Tests And Verification
+## Tests and Verification
 
-Use the shared testing guidelines for assertion style, fixtures, naming, error paths, and timeout limits.
-Follow module definition order and keep each attribute, type, and operation's coverage together:
+Use the [shared wrapper checks](../../unit-testing-guidelines.md#mlir-wrappers) for construction, ownership, detached
+accessors, equality, rendering, casts and parser coverage. Follow definition order and keep each item's tests together.
 
-- Attributes: construction/accessors, equality, display/debug, and casting, following StableHLO attribute tests.
-- Types: construction/accessors, equality, display/debug, parsing, and casting, following StableHLO type tests.
-- Operations: one primary focused test per concrete operation. Put meaningful additional edge-case regressions
-  beside it. Do not replace individual operation tests with a broad scenario containing many unrelated operations.
-- Attribute/type behavior tests may be separate, as in the StableHLO and GPU modules; one test is not a total cap on
-  coverage for an attribute, type, or operation.
-- Operation tests build the smallest valid containing module programmatically with typed constructors. Assert typed
-  operands, results, attributes/properties, regions, and collection lengths before insertion where detached behavior
-  matters. Verify the module and compare its complete canonical `module.to_string()` rendering with `indoc!` and
-  `pretty_assertions::assert_eq`. Avoid parsing and walking a module unless no constructor exists or parsing is the
-  behavior under test. Inline trivial context/registry setup instead of hiding one or two lines in tiny helpers.
-- Test typed dialect namespace, registry insertion, context registration, loading, and repeated-load identity.
-  Reuse existing shared attribute/type test helpers for common wrapper contracts; also cover the dialect-owned API.
+- Group attribute and type tests by behavior as in StableHLO and GPU. Reuse shared helpers and cover the dialect's
+  own accessors. Include parsing for types. Add edge cases beside the primary coverage.
+- Give each concrete operation a focused primary test. Build the smallest valid containing module with typed
+  constructors. Verify the module and compare the complete canonical `module.to_string()` with `indoc!` and
+  `pretty_assertions::assert_eq`. Parse and walk a module only when no constructor exists or parsing itself is under
+  test. Inline trivial context and registry setup.
+- For dialect registration, check the typed namespace, registry insertion, context registration, loading and
+  repeated-load identity.
 
-Run scoped dialect tests and affected crate verification against final source, with the repository's initial
-600-second timeout per command. A new native symbol needs a real consumer link against the rebuilt native artifact;
-Rust type-checking against an older binary cannot establish its availability. Native changes also follow the shim
-reference's verification guidance. If this task upgrades OpenXLA/PJRT/MLIR, use the
-[upgrade-xla skill](../upgrade-xla/SKILL.md) and its full suite/artifact workflow; adding a wrapper alone does not
-authorize an upgrade or release.
+For behavior changes, run scoped dialect tests and the [affected suites](../../unit-testing-guidelines.md#verification)
+against final source. Apply [root verification](../../../AGENTS.md#verification) for timeouts, prose and mechanical
+edits. For a new symbol, [link a consumer](references/native-shims.md#verify-the-native-boundary) against the rebuilt
+artifact. A type check against an old binary cannot verify a new symbol. For OpenXLA, PJRT or MLIR upgrades follow
+[upgrade-xla](../upgrade-xla/SKILL.md). Adding a wrapper alone grants no upgrade or publication authority.
 
-Before finishing, compare the inventory with actual wrappers, exports, tests, and native symbols. Report implemented
-scope, verified outcomes, concrete unsupported pieces, and blocked checks. Preserve TODO annotations and unrelated
-working-tree/index changes under the repository workflow.
+Compare the requested surface against wrappers, exports, tests and native symbols. Report coverage, evidence,
+unsupported pieces and blocked checks.

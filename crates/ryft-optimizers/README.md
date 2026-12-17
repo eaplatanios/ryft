@@ -13,20 +13,23 @@
 ---
 
 > [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
+> Ryft is under active development. APIs and module or crate boundaries may change.
 
-`ryft-optimizers` provides gradient-based optimizers for [`ryft-core`][ryft-core] parameter structures. Its design is
-inspired by [Optax](https://optax.readthedocs.io/en/latest/).
-
-An optimizer takes gradients, the current state, and the parameters and returns updates and the next state. You can use
-a ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum, and apply a
+`ryft-optimizers` turns gradients into updates for [`ryft-core`][ryft-core] parameter structures. You can use a
+ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum and apply a
 learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
+
+The design takes inspiration from [Optax](https://optax.readthedocs.io/en/latest/). The optimizer defines the update
+rule and the caller keeps the state. Each step takes the gradients, the previous state and the current parameters. It
+returns the changes to apply to those parameters and the state to use on the next step.
 
 ## Example
 
-Use `AdamW` with weight decay disabled to minimize the sum of `(x - 3)²` over the elements of a vector. For this host
-example, run `cargo add ryft --no-default-features --features optimizers`, put the following in `src/main.rs`, and run
-`cargo run`.
+Start with the vector `[0, 1]` and minimize the sum of `(x - 3)²` over its elements. The loss reaches zero at `[3, 3]`.
+Disable weight decay so that `AdamW` will not pull the parameters toward zero as they approach the target.
+
+To run this example on the host without XLA, run `cargo add ryft --no-default-features --features optimizers` in a Cargo
+project. Put the following in `src/main.rs` and run `cargo run`.
 
 ```rust
 use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
@@ -53,8 +56,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Both elements approach `3`. The optimizer keeps the moment estimates and step count in `state`. Each call to `update`
-returns a new state for the next iteration, and `apply_updates` adds the updates to the parameters.
+The program prints two values close to `3`. To see how they get there, change `0..200` to `0..1`. The first gradient is
+`[-6, -4]`, yet both parameters increase by about `0.1`. On the first step, Adam's rescaling divides each gradient by
+approximately its own magnitude. The learning rate then sets the size of the change.
+
+`update` returns both the signed changes and `next_state`. Pass the changes to `apply_updates`, which adds them to the
+parameters. Pass `next_state` to the next call to `update` so AdamW can use its running estimates of the gradients and
+their squares, along with the step counts. Initializing the state inside the loop would discard that history on every
+iteration.
 
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
@@ -69,6 +78,6 @@ Licensed under either
 <br>
 
 <sub>
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as
-defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 </sub>

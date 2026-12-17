@@ -17,6 +17,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 - Order the private items of a module as the private types (each followed by its implementation blocks), then the
   private helper functions, at the end of the module and before its tests. Keep both groups in the same order of the
   areas that they serve (e.g., boundary, interpretation, partial evaluation, batching, differentiation, transposition).
+
+## API Design
+
 - Keep unsafe boundaries explicit and small.
 - Prefer explicit ownership and lifetime modeling over implicit behavior.
 - Use the narrowest visibility that reaches actual callers; keep module-internal helpers private.
@@ -42,6 +45,15 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 - Follow enum declaration order in `match` arms, variant-specific helper groups, and variant coverage tables where
   semantics permit. Keep overlapping cases in their required precedence and explain exceptions. Preserve existing
   serialization tags when reordering arms.
+- Match workspace enums exhaustively. Do not mark workspace types `#[non_exhaustive]` unless the user explicitly
+  requests it for published API compatibility. Wildcard arms can hide new variants in downstream crates (e.g., an
+  `ArrayReferenceTransform` that needs lowering).
+- Keep items used only by their own crate private or `pub(crate)`. Never expose a type solely to name it as a
+  `Deref` target or in a public signature when the owner can expose the functions directly. See the
+  [rustdoc rules](documentation-guidelines.md#rustdoc) for cross-crate hooks and `#[doc(hidden)]`.
+
+### Local Helpers
+
 - For small, one-off data-shaping logic used in only one or two nearby methods, prefer inlining the conversion at the
   call site instead of extracting a helper that adds indirection without meaningful reuse. A RustRover duplicate code
   warning alone does not warrant a new abstraction.
@@ -50,11 +62,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   direct expressions or pass a function or inline closure to the consuming API. Keep a named closure when it captures
   substantial shared logic that inlining would obscure.
 - Define bookkeeping types used only within one function at the beginning of that function.
-- When an existing `ryft` abstraction already encodes a concept (for example, mesh axis types), do not introduce a
-  parallel ad-hoc representation of the same concept in a new module. Derive semantics from the canonical abstraction
-  and keep one source of truth. For type-member classification, check `ArrayMemberType`, `DimensionMemberType`,
-  `ReferenceMemberType`, and conversion into `ArrayIrType` before adding an operation-specific enum or projection hook.
-  Do not add an always-error projection implementation for a family merely to satisfy a generic operation bound.
+
+## Generic Parameters and Bounds
+
 - Prefer putting short and simple type bounds directly in generic type declarations typically including the primary
   identifying bound for each parameter (e.g., `T: Type`, `V: Value<Type = T>`, `O: Operation<T>`, etc.). Move long or
   structurally complex bounds, especially associated type constraints and bounds that wrap poorly under `rustfmt`, into
@@ -77,14 +87,20 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   driver to `Driver` to free `D` for a domain. If `C` or `D` would collide with an existing payload, constant, or
   capture parameter, rename that payload, constant, or capture parameter to a specific name such as `Constant`,
   `Capture`, or `Payload`.
-- Order type bounds preferably as follows: `Clone`, `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`,
-  `Type`, `Value`, `Typed`, `Parameter`, `Operation`, `LinearOperation`, `DifferentiableOperation`, `SupportsZero`,
-  `SupportsOne`, `SupportsZeroLike`, `SupportsOneLike`, `SupportsNeg`, `SupportsAdd`, `SupportsSub`, `SupportsMul`,
-  `SupportsDiv`, etc.
-- Place lifetime bounds before trait bounds within a bound list (e.g., `T: 'static + Send + Sync`, not
-  `T: Send + Sync + 'static`).
+- Within a bound list put lifetimes first (e.g., `T: 'static + Send + Sync`). Prefer standard traits in the order
+  `Clone`, `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, followed by `Type`, `Value`, `Typed`,
+  `Parameter`, operation and transform traits, then capabilities. See the `PowOperation` derivative in
+  [arithmetic.rs](../crates/ryft-core/src/operations/arithmetic.rs) for `ZeroLike + OneLike + Add + Sub + Mul`.
 - `Type` requires `Clone + Debug + Display + PartialEq + Parameter`, so a `T: Type` bound already implies all of those.
   Never write `T: Parameter + PartialEq + Type` (or any subset). Just write `T: Type`.
+
+## Ryft Types and Capabilities
+
+- When an existing `ryft` abstraction already encodes a concept (for example, mesh axis types), do not introduce a
+  parallel ad-hoc representation of the same concept in a new module. Derive semantics from the canonical abstraction
+  and keep one source of truth. For type-member classification, check `ArrayMemberType`, `DimensionMemberType`,
+  `ReferenceMemberType`, and conversion into `ArrayIrType` before adding an operation-specific enum or projection hook.
+  Do not add an always-error projection implementation for a family merely to satisfy a generic operation bound.
 - Do not add inherent type accessors that duplicate `Typed::r#type` (e.g., an inherent `r#type()` or `array_type()`
   returning `&T` on a concrete `Value`): call the `Typed`-provided `r#type()` directly. It returns `Cow::Borrowed` for
   concrete values, so it is a zero-cost borrow wrap; expression-position uses work through `Deref`, and a longer-lived
@@ -113,56 +129,6 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   `State`.
 - Write numeric type suffixes without a separating underscore (e.g., `0f32`, `1.0f64`, and `2usize`, instead of `0_f32`,
   `1.0_f64`, or `2_usize`). Keep underscores used as digit separators where useful.
-- Use import grouping in this order:
-  - `std` imports
-  - third-party crate imports
-  - `crate::...` imports
-  - `super::...` imports
-- For imports from the current crate, use the first module segment after `crate` as the ownership boundary:
-  - Import items owned by a different top-level module through the shortest path that re-exports them, measured in
-    path segments. Both named and glob `pub use` re-exports in module `mod.rs` files count as intentional facades:
-    prefer `crate::arrays::ArrayType` and `crate::programs::Typed` to their deeper defining paths, and fall back to
-    the defining path only when no facade re-exports the item (e.g.,
-    `crate::programs::types::visit_type_signature_pairs`). The one exclusion is crate-root re-exports: in `ryft-core`
-    and `ryft-kernels`, never import through `crate::<Item>` (their `lib.rs` re-exports exist for downstream crates);
-    in crates whose root re-exports are the intentional named public API, such as `ryft-xla`, `use crate::{...}` root
-    imports are the shortest facade and are correct.
-  - Import items owned by the same top-level module through their full accessible defining submodule paths, even when
-    an ancestor re-exports them through a shorter facade path. For example, `crate::arrays::addressing` must import
-    `ArrayType` from `crate::arrays::types::arrays::ArrayType`, not from `crate::arrays::ArrayType`. Items defined
-    directly in the shared top-level module remain imported from that module. When the defining module is private to
-    a sibling, use its nearest accessible intentional facade instead of widening module visibility solely for imports.
-  - Keep a private sealing module's name visible in bounds and implementations outside that module. Write
-    `sealed::Sealed` or `private::Sealed` inline and omit the import of the sealing trait.
-  - Group compatible leaf imports from the same exact module path into one brace group (aliased items such as
-    `Complex as ComplexNumber` participate in the group). Keep imports that descend into nested module paths in separate
-    `use` statements, and never merge imports across different `#[cfg]`, visibility, or other attribute boundaries.
-  - Apply the same shortest-path rule to imports from other workspace crates, including their crate roots: when the
-    foreign crate re-exports an item at its root (by name or by glob), import it directly from the root (e.g.,
-    `ryft_core::Typed`, `ryft_core::ArrayType`, `ryft_pjrt::Event`); otherwise import through the shortest module
-    facade that re-exports it. The prohibition on `crate::<Item>` root imports applies only inside the defining
-    crate itself, never to downstream consumers.
-  - When two facades expose an item at the same shortest length, import from the module that owns the item (e.g.,
-    `Tag` from `crate::operations`, not through another module's incidental re-export of it).
-  - Enum-variant imports such as `use crate::arrays::DataType::{F32, F64};` keep their own statement beside the
-    owning type's group, because merging them would require nested brace groups, which are never used.
-  - Facade `pub use` statements refer to their own child modules by relative path (e.g., `pub use types::{...}`
-    inside `arrays/mod.rs`), matching the existing facade files; the rules above govern item *imports*, not the
-    re-export statements that define the facades.
-  - Public API module facades (e.g., `ryft_core::compilation` and `ryft_xla::sessions`) declare their owned API
-    submodules with `pub mod` and re-export their public items with `pub use`. Keep internal helpers and fields at
-    their narrowest visibility independently of the module's public visibility.
-  - Test modules follow the same import rules. Use `use super::*` for the owning module's items. Import other items
-    at the top of the test module and refer to them by name in the tests (e.g., `DimensionType` after
-    `use ryft_core::DimensionType;`). Use an alias when names would otherwise collide.
-  - `rustfmt.toml` sets `imports_granularity = "Module"`, which enforces the grouping rule under nightly `rustfmt`
-    but is inert on stable; it cannot choose the semantically correct facade or defining descendant path, so treat it
-    as grouping assistance only. Do not add `group_imports = "StdExternalCrate"`: it merges `crate` and `super`
-    imports into one group, which conflicts with the import group order above.
-- At in-crate declarative macro call sites, import macros from `crate::macros` (grouping related macros where useful)
-  and invoke them unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
-- For macros that generate per-type implementations, accept one type per invocation and invoke the macro separately
-  for each supported type instead of accepting a list of types.
 - Name types and functions after the values they handle or the work they do (e.g., `XlaArrayHandler`). Use `parameter`
   for a value visited by `Parameterized` and reserve `leaf` for explaining tree structures.
 - Use full words for variable names and avoid abbreviations or shortened versions of words. Canonical mathematical
@@ -190,6 +156,44 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   A code comment that explains the attribute stays directly above it.
 - Precede every non-trivial declarative-macro branch with a concise code comment explaining the accepted public form
   or the internal generation role.
+
+## Imports
+
+Group imports in this order, with a blank line between groups. Use `std`, third-party crates, `crate::...`, then
+`super::...`. The first segment after `crate` identifies the top-level module that owns an item. When
+two facades have the same shortest path length, use the owning module (e.g., `Tag` from `crate::operations`).
+
+- **Same Top-Level Module:** Use the full accessible defining path, even if a shorter facade exists. For example,
+  `crate::arrays::addressing` imports `crate::arrays::types::arrays::ArrayType`. Import items defined directly in the
+  shared module from that module. For a sibling's private submodule, use its nearest accessible intentional facade
+  instead of widening visibility.
+- **Different Top-level Module:** Use the shortest re-export path by segment count. Named and glob re-exports in
+  `mod.rs` both count. Prefer `crate::arrays::ArrayType` and `crate::programs::Typed`. Use the defining path only
+  when no facade exports the item. Inside `ryft-core` and `ryft-kernels`, exclude crate-root re-exports, which serve
+  downstream users. In crates with a named public root API such as `ryft-xla`, use `crate::{...}` where available.
+- **Other Workspace Crate:** Use root re-exports when available (e.g., `ryft_core::Typed`, `ryft_pjrt::Event`),
+  otherwise the shortest facade.
+- **Tests:** Use `use super::*` for the owning module's items. Import other items by the same rules at the top of
+  the test module and refer to them by name. Use an alias when names collide.
+- **Sealing Traits:** Keep `sealed::Sealed` or `private::Sealed` inline in bounds and implementations outside the
+  sealing module. Do not import the sealing trait.
+
+Group leaf imports from the same exact module, including aliases, in one brace group. Never nest brace groups
+or combine imports across visibility or attribute boundaries (including `#[cfg]`). Keep variant imports such as
+`use crate::arrays::DataType::{F32, F64};` separate beside the owning type's group. Nightly rustfmt enforces
+`imports_granularity = "Module"`. Stable ignores it. Neither chooses the owning path. Do not add
+`group_imports = "StdExternalCrate"` because it merges the `crate` and `super` groups.
+
+Public API facades such as `ryft_core::compilation` and `ryft_xla::sessions` declare owned API submodules with
+`pub mod` and re-export their public items through relative paths (e.g., `pub use types::{...}` in `arrays/mod.rs`).
+Keep internal helpers and fields at their narrowest visibility.
+
+### Macros
+
+- At in-crate declarative macro call sites, import macros from `crate::macros` (grouping related macros where useful)
+  and invoke them unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
+- For macros that generate per-type implementations, accept one type per invocation and invoke the macro separately
+  for each supported type instead of accepting a list of types.
 
 ## Error Handling
 

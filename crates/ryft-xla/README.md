@@ -12,15 +12,15 @@
 
 ---
 
-`ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
-A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
-a whole function to optimize and reuse.
+`ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla). A
+session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA a whole
+function to optimize and reuse.
 
 ## Example
 
-A sensor sends a stream of short recordings. We'll use the [same energy function][core-example] as in `ryft-core` to sum
-the squares of each recording. The first two recordings have three samples each. The third adds a silent sample to the
-second. Does that change the energy? Can all three use the same compiled code?
+What happens to the energy of a sampled signal when you append a zero? Can you reuse the same compiled code for the
+longer signal? We will run the [energy function][core-example] from `ryft-core` on two signals with three samples each,
+then append a zero to the second signal and run it again.
 
 The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::xla`. The first build may download the
 [native XLA library][xla-sys-example], which includes the CPU plugin.
@@ -42,7 +42,7 @@ fn main() -> Result<(), Error> {
     let compiled = jit::<_, ArrayType, ArrayType, _>(|(), samples| Ok(energy(samples)?), &session, options);
 
     let signals = [
-        // The first two recordings share a specialization for three samples.
+        // The first two signals share a specialization for three samples.
         (Array::vector(vec![-2.0f32, 0.0, 3.0])?, 13.0),
         (Array::vector(vec![1.0f32, 2.0, 2.0])?, 9.0),
         // Adding a zero preserves the energy but requires a specialization for four samples.
@@ -63,16 +63,15 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-[`jit`][dispatcher] sets up just-in-time compilation and returns a _dispatcher_. On each call to `compiled.execute`,
-it selects a version of `energy` for the input, called a _specialization_. The second recording changes every sample
-while keeping the input type, so it reuses the first version. Appending zero leaves the energy unchanged but changes
-the shape. That requires another specialization here.
+The second and third signals both have energy 9, yet they need different versions of `energy`. Each call to
+`compiled.execute` asks the _dispatcher_ returned by [`jit`][dispatcher] to select a version for the input type, called
+a _specialization_. The first two signals share one because both contain three `F32` samples. Appending zero changes the
+shape, so the dispatcher prepares another specialization for four samples.
 
-The two `ArrayType` arguments tell `jit` that the function takes one array and returns one array. The input is a
-vector and the output is a scalar. Both count as a single array. For a pair of input arrays, the input type would be
-`(ArrayType, ArrayType)`. Rust needs these structures to determine which tracers to pass to the closure and how to
-return its results. It infers the static argument type from `|(), samples|`. Passing `()` means there are no static
-parameters.
+In `jit::<_, ArrayType, ArrayType, _>`, Rust infers the first type argument from `|(), samples|`. Passing `()` means
+there are no static parameters. The next two arguments tell Rust which tracers to pass to the closure and how to return
+its results. The input vector and output scalar each count as one array, so both use `ArrayType`. For a pair of input
+arrays, use `(ArrayType, ArrayType)` for the input.
 
 ## How a Session Runs a Function
 
@@ -82,16 +81,16 @@ parameters.
 belonging to the [session][sessions]. With the defaults here, Ryft uploads the samples to the first device this process
 can use. The array is free to move if a computation needs it on another device.
 
-A _mesh_ identifies the devices a computation can use. `session.mesh([])?` gives this function one device with no
-named axes. `CompilationOptions::new` sets that mesh for the function, leaving the session's default mesh unset. Across
+A _mesh_ identifies the devices a computation can use. `session.mesh([])?` gives this function one device with no named
+axes. `CompilationOptions::new` sets that mesh for the function, leaving the session's default mesh unset. Across
 multiple devices, _sharding_ describes which slice or replica of a logical array each device holds. Ryft tracks the
 whole array and uses [PJRT buffers][pjrt-example] for its local shards.
 
 ### From a Rust Function to an Executable
 
-Calling `energy(input)` directly on a device array submits the multiplication and reduction as separate programs.
-The session caches these small programs. With `jit`, Ryft traces both operations into one [program][core-programs]
-so XLA can optimize them together. The compiled code and the input data meet at execution time:
+Calling `energy(input)` directly on a device array submits the multiplication and reduction as separate programs. The
+session caches these small programs. With `jit`, Ryft traces both operations into one [program][core-programs] so XLA
+can optimize them together. The compiled code and the input data meet at execution time:
 
 ```text
           Prepare each specialization                       Supply data on every call
@@ -115,27 +114,26 @@ so XLA can optimize them together. The compiled code and the input data meet at 
                                        `ryft::xla::Array`
 ```
 
-[Lowering][lowering] translates the recorded operations into [StableHLO](https://openxla.org/stablehlo/spec)
-using [`ryft-mlir`][mlir-example]. For partitioned computations, Ryft can also express sharding constraints with
-[Shardy](https://openxla.org/shardy). The session checks its compilation cache and asks PJRT to compile the program
-when it needs a new executable.
+[Lowering][lowering] translates the recorded operations into [StableHLO](https://openxla.org/stablehlo/spec) using
+[`ryft-mlir`][mlir-example]. For partitioned computations, Ryft can also express sharding constraints with
+[Shardy](https://openxla.org/shardy). The session checks its compilation cache and asks PJRT to compile the program when
+it needs a new executable.
 
 `compiled.execute` returns a device array while work may still be pending. Pass it directly to the next device
-computation to keep the result there. Here [`copy_to_host`][host] waits for the data and returns a `ryft::Array`
-so that Rust can check the scalar. To wait for work already submitted to the session without copying its results,
-use `session.synchronize()?`.
+computation to keep the result there. Here [`copy_to_host`][host] waits for the data and returns a `ryft::Array` so that
+Rust can check the scalar. To wait for work already submitted to the session without copying its results, use
+`session.synchronize()?`.
 
-For a single call of a compiled [`ExecutableFunction`][dispatcher], `execute_async` returns a handle even if the call
-has no outputs or Ryft fails to reconstruct them after submission. Await the handle with `.r#await()?` before reusing
-storage borrowed by the call. It waits for all input producers and devices and reports a completion failure before any
-output error. Taking the outputs early or dropping the handle leaves submitted work running.
+If you already have a compiled [`ExecutableFunction`][dispatcher], use its `execute_async` method to track a single
+call. You get a handle even if the call has no outputs or Ryft fails to reconstruct them after submission. Await the
+handle with `.r#await()?` before reusing storage borrowed by the call. It waits for all input producers and devices and
+reports a completion failure before any output error. Taking the outputs early or dropping the handle leaves submitted
+work running.
 
 ### What Gets Reused?
 
-The first type argument of `jit` describes static parameters. Here `()` means there are none. The two `ArrayType`
-arguments describe the input and output, each a single array. The dispatcher considers static values, the structure and
-types of the inputs, and relevant placement information. With the data type and placement fixed in this example, only
-the shape changes which specialization runs.
+The dispatcher considers static values, input structure and types, and relevant placement information. In this example
+only the shape affects reuse. Changing every sample in the second signal still gives a cache hit.
 
 | Samples           | Input shape | Sum of squares | Dispatcher action         |
 |-------------------|-------------|---------------:|---------------------------|
@@ -160,8 +158,8 @@ through the call, and the enclosing program can compile the transformed calculat
 
 Enable the PJRT plugin's [Cargo feature on `ryft`][ryft-manifest] and select its [platform][platforms] on the session
 builder. For example, enable `cuda-13` and replace `Platform::Cpu` with `Platform::Cuda`. The features `cuda-12`,
-`cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` forward to `ryft-pjrt`.
-Check the [plugin and runtime requirements][xla-sys-dependencies] before building.
+`cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` forward to `ryft-pjrt`. Check the [plugin and runtime
+requirements][xla-sys-dependencies] before building.
 
 `Session::new()?` uses `Platform::Auto`. It tries enabled accelerators and falls back to the CPU when none provides a
 usable device. Check `session.target()?.platform_name()` to see which platform it chose. Select a specific platform when
@@ -191,17 +189,17 @@ shared contexts during launch and module cleanup, including session teardown.
 ### Reusing Compilations Across Processes
 
 Sessions cache programs in memory by default. To reuse work after a restart, pass a `ryft::DiskCache` to
-`Session::builder().disk_cache(cache)` or call `disk_cache_from_env()` with `RYFT_COMPILATION_CACHE_DIR` set.
-Ryft first looks up the compiled Triton or cuTile kernel while lowering a managed call. It then looks up the complete
-XLA executable. A change to the surrounding program can reuse the same kernel. The default disk cache stores XLA
-executables that took at least one second to compile. Use `cache.with_write_thresholds(std::time::Duration::ZERO, 0)`
-to include fast compilations. Kernel artifacts use the separate 64 MiB auxiliary entry limit.
+`Session::builder().disk_cache(cache)` or call `disk_cache_from_env()` with `RYFT_COMPILATION_CACHE_DIR` set. Ryft first
+looks up the compiled Triton or cuTile kernel while lowering a managed call. It then looks up the complete XLA
+executable. A change to the surrounding program can reuse the same kernel. The default disk cache stores XLA executables
+that took at least one second to compile. Use `cache.with_write_thresholds(std::time::Duration::ZERO, 0)` to include
+fast compilations. Kernel artifacts use the separate 64 MiB auxiliary entry limit.
 
 On Unix, Ryft creates a private key at `~/.ryft/cache.key` outside the cache. It authenticates each native entry with
-HMAC-SHA-256 over its purpose, compilation key, and contents. Older unsigned entries, modified records, and entries
-from a different key cause a cache miss. If private key storage is unavailable, Ryft can still compile locally.
-Keep the key private and use a cache directory you control. Authentication does not encrypt code, limit the resources
-needed to read files, or cover tuning and profiling records. A peer cannot provide an executable to a private launcher.
+HMAC-SHA-256 over its purpose, compilation key, and contents. Older unsigned entries, modified records, and entries from
+a different key cause a cache miss. If private key storage is unavailable, Ryft can still compile locally. Keep the key
+private and use a cache directory you control. Authentication does not encrypt code, limit the resources needed to read
+files, or cover tuning and profiling records. A peer cannot provide an executable to a private launcher.
 
 ## Kernel Rules
 
@@ -209,8 +207,11 @@ Calling a [portable kernel][kernel-example] with XLA tracers stages its native c
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
 The ordinary forward pass still runs the kernel.
 
-In the [kernel rules example][example], `square` is a scalar kernel. The directional derivative of `x²` in direction
-`dx` is `2 × x × dx`. A Jacobian-vector product (JVP) computes both the value and the directional derivative.
+Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and [native
+libraries][xla-sys-example]. It runs on the host without a GPU and prints the differentiated program.
+
+The [example][example] defines a scalar kernel called `square`. This excerpt supplies a Jacobian-vector product (JVP)
+rule that returns both the value `x²` and the directional derivative `2 × x × dx`.
 
 ```rust
 use ryft::xla::{ArrayTracer, trace_with_context};
@@ -223,9 +224,8 @@ let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(Data
 println!("{}", program.into_flat_program().jvp()?);
 ```
 
-Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout. It needs the default `xla` feature and
-[native libraries][xla-sys-example]. The example checks the value 9 and tangent 12 for `x = 3` and `dx = 2` on the host
-and prints the differentiated program. It needs no GPU.
+Look for two inputs in the printed program, the original input `x` and the direction `dx`. At `x = 3`, the value is 9
+and the slope is 6. For `dx = 2`, the tangent is therefore 12. The example checks both outputs on the host.
 
 ### Choosing a Rule
 
@@ -248,8 +248,8 @@ let function = composite(|x: ArrayTracer| square(&x))
 ```
 
 Each rule sees the input structure you choose for the composite. A tuple or a derived structure can group inputs,
-mutable state and prefetched indices. Keep every tangent or cotangent slot, even for integer inputs. Use arguments
-and constants from the rule's own trace. Capturing a tracer from an enclosing trace is invalid.
+mutable state and prefetched indices. Keep every tangent or cotangent slot, even for integer inputs. Use arguments and
+constants from the rule's own trace. Capturing a tracer from an enclosing trace is invalid.
 
 ### Tracing a Rule Immediately
 
@@ -283,11 +283,11 @@ For reverse mode, `context.trace_projected_vjp` takes the inputs, the number of 
 Pass its programs to `context.stage_kernel_with_vjp`. Use `context.stage_kernel_with_rules` for an existing native or
 lifted rule source. Retain the registration to reuse cached specializations.
 
-For a [definition without a callable][kernel-definition], import [`ryft::kernels::KernelCallContext`][kernel-calls]
-and call `context.call_kernel(&definition, &inputs)`. For projected arrays, use `context.call_projected_kernel`. Both
-methods accept portable kernels and compiler-specific definitions. A kernel with no inputs needs an explicit context,
-as in `context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
-use the fresh context supplied by `context.trace_projected` and attach the program explicitly.
+For a [definition without a callable][kernel-definition], import [`ryft::kernels::KernelCallContext`][kernel-calls] and
+call `context.call_kernel(&definition, &inputs)`. For projected arrays, use `context.call_projected_kernel`. Both
+methods accept portable kernels and compiler-specific definitions. A kernel with no inputs needs an explicit context, as
+in `context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs, use the
+fresh context supplied by `context.trace_projected` and attach the program explicitly.
 
 Use `context.trace_projected` and `context.stage_kernel_with_fallback` to differentiate a pure computation that you
 guarantee is equivalent to the kernel. A placed signature preserves variation across manual axes. Ryft can retrace a
@@ -300,55 +300,55 @@ still fails the call.
 Verify that the selected compiler supports the kernel, including any operations in nested branches. An unsupported
 operation can identify the failing instruction and its source, including enclosing inline calls. Target or schedule
 checks can fail before the compiler has selected an instruction. During compilation or tuning,
-`KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
-source to the compiler's concrete `KernelCompilationError` to inspect the request and missing capability.
+`KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the source to the
+compiler's concrete `KernelCompilationError` to inspect the request and missing capability.
 
-XLA uses the portable `KernelEffects` classification to decide when a custom call needs an ordering token.
-Confined reference accesses need no token. An ordered assertion in the body or a window mapping requires one.
-The CUDA adapter's assertion setting must match the kernel. The ROCm adapter rejects ordered assertions.
+XLA uses the portable `KernelEffects` classification to decide when a custom call needs an ordering token. Confined
+reference accesses need no token. An ordered assertion in the body or a window mapping requires one. The CUDA adapter's
+assertion setting must match the kernel. The ROCm adapter rejects ordered assertions.
 
 `KernelCompilerBinding::report` returns a `KernelCompilerReport` describing which settings the compiler will apply.
 `KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
 compilation, `compiled.report().compiler_report()` retains the decisions for inspection after reload.
 
 To compare candidates for one definition, obtain a report with `binding.report(&definition)?` and pass it to
-`binding.code_generation_key(&report)?`. The binding checks the requested schedule and the compiler and custom
-call adapter configurations without verifying the kernel again. Pass the returned key to `report.tuning_key(key)`
-to obtain the complete `KernelTuningKey` when available. Use `KernelCompilerBinding::configuration` for artifact
-compatibility checks. It retains the full compiler and custom call adapter configurations.
+`binding.code_generation_key(&report)?`. The binding checks the requested schedule and the compiler and custom call
+adapter configurations without verifying the kernel again. Pass the returned key to `report.tuning_key(key)` to obtain
+the complete `KernelTuningKey` when available. Use `KernelCompilerBinding::configuration` for artifact compatibility
+checks. It retains the full compiler and custom call adapter configurations.
 
-During region selection, the binding verifies each portable call once and reuses the same report for diagnostics
-and code generation. `KernelCandidateReport::compiler_reports` retains the decisions in call order, including the
-report for a call that fails admission. Compilation verifies the staged body again.
+During region selection, the binding verifies each portable call once and reuses the same report for diagnostics and
+code generation. `KernelCandidateReport::compiler_reports` retains the decisions in call order, including the report for
+a call that fails admission. Compilation verifies the staged body again.
 
-Both tuners can skip a trial when two requests for the same kernel have equal tuning keys. In a region this must
-hold for every corresponding call. Different scratch limits produce distinct keys. A rejected or unreported
-setting yields no key, so the tuner checks each such request independently. Measuring overlap or instruction
-throughput requires a device trace.
+Both tuners can skip a trial when two requests for the same kernel have equal tuning keys. In a region this must hold
+for every corresponding call. Different scratch limits produce distinct keys. A rejected or unreported setting yields no
+key, so the tuner checks each such request independently. Measuring overlap or instruction throughput requires a device
+trace.
 
-`KernelExecutionFacts::execution_key` identifies the runtime, plugin and device capabilities in mesh order.
-When a program embeds kernels, `program.invocation().kernel_execution_key()` returns a reference to the
-`KernelExecutionKey` recorded during lowering. It returns `None` for ordinary programs. Loading a stored
-executable and replacing a running program's executable both require a matching execution key.
+`KernelExecutionFacts::execution_key` identifies the runtime, plugin and device capabilities in mesh order. When a
+program embeds kernels, `program.invocation().kernel_execution_key()` returns a reference to the `KernelExecutionKey`
+recorded during lowering. It returns `None` for ordinary programs. Loading a stored executable and replacing a running
+program's executable both require a matching execution key.
 
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
-The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and
-elapsed time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its
-own identity so a cached measurement for different inputs cannot win. The [schedule comparison][schedules] shows
-how to measure execution separately from transfers and readback.
+The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and elapsed
+time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its own identity
+so a cached measurement for different inputs cannot win. The [schedule comparison][schedules] shows how to measure
+execution separately from transfers and readback.
 
 ### Selecting an Implementation
 
-The [CPU example][selection-example] uses `binder.contract(...)` to give two kernel definitions and an ordinary
-implementation one `KernelContract`. Run it from the workspace with `cargo run -p ryft --example kernels_selection`.
-It shows the reason each native kernel was excluded on a session without a compiler binding. Both subsequent
-submissions use the warmed ordinary executable.
+Run `cargo run -p ryft --example kernels_selection` from the workspace. The [CPU example][selection-example] uses
+`binder.contract(...)` to give three ways of doubling a vector the same `KernelContract`. Both kernels produce
+`[-6, 0, 4]` for `[-3, 0, 2]` in the host interpreter. Why does the tuner choose ordinary XLA addition? The report shows
+that the session lacks a compiler binding for either kernel. Both subsequent submissions reuse the executable for the
+addition.
 
-For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary
-computation and all alternatives share this `KernelEnvironment`. It pairs the supplied mesh with a
-`KernelExecutionKey` that identifies the runtime and device capabilities in mesh order. The tuner checks
-both against the session before qualification. Each native kernel's compiler target implements `KernelTarget`
-to check whether the devices and plugin support it.
+For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary computation and
+all alternatives share this `KernelEnvironment`. It pairs the supplied mesh with a `KernelExecutionKey` that identifies
+the runtime and device capabilities in mesh order. The tuner checks both against the session before qualification. Each
+native kernel's compiler target implements `KernelTarget` to check whether the devices and plugin support it.
 
 Use [`KernelRegion::new`][selection] for the ordinary computation and for each alternative that combines several
 operations or kernel calls. Use `KernelRegion::kernel` for a single portable definition. Pass each alternative's
@@ -361,30 +361,30 @@ concrete seeds for every case that must be correct, including inactive rows, rou
 for bit and compares other results using the contract's numerical policy. It rejects custom policies before measurement.
 Passing this finite check is evidence for the supplied cases only. The search never retries a failed submission.
 
-Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
-Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
-includes a fresh upload of every mutable input. One cooperative deadline covers admission, preparation and timing.
-Set the combined compilation and artifact budgets, the per-executable scratch and tail limits, and the intended
-call count for short deployments. The report records all measured samples and the reason for each exclusion.
-It distinguishes reuse of measurements from executable reuse through the session compilation cache.
+Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host. Timing
+excludes these readbacks. It measures submission through completion on resident read-only inputs and includes a fresh
+upload of every mutable input. One cooperative deadline covers admission, preparation and timing. Set the combined
+compilation and artifact budgets, the per-executable scratch and tail limits, and the intended call count for short
+deployments. The report records all measured samples and the reason for each exclusion. It distinguishes reuse of
+measurements from executable reuse through the session compilation cache.
 
-Share one tuner per device. The `environment` argument to `KernelSelectionOptions::new` supplements the execution
-key. Use it to identify the workload and any driver or runtime settings the session cannot infer. The tuning key
-includes the ordered lowerings, compiler configurations and reports, so changing a binding can require new
-measurements under the same contract. The key also covers seed contents, reference version, execution environment,
-aliases, precision, bounds and timing policy. Reuse still stages and admits the candidates and rechecks the
-ordinary and selected results.
-Use `with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
+Share one tuner per device. The `environment` argument to `KernelSelectionOptions::new` supplements the execution key.
+Use it to identify the workload and any driver or runtime settings the session cannot infer. The tuning key includes the
+ordered lowerings, compiler configurations and reports, so changing a binding can require new measurements under the
+same contract. The key also covers seed contents, reference version, execution environment, aliases, precision, bounds
+and timing policy. Reuse still stages and admits the candidates and rechecks the ordinary and selected results. Use
+`with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
 
-The coordinator supports one device and uncaptured, fixed-membership execution. Successful preparation replaces
-the catalog with a new generation for that contract. Use `catalog.select(&contract, request)?` to select a warmed
-program without compilation or tuning. An outstanding submission keeps its executable until dependent work finishes.
-An execution error ends the search without retrying a write. A numerical mismatch excludes that alternative.
+The coordinator supports one device and uncaptured, fixed-membership execution. Successful preparation replaces the
+catalog with a new generation for that contract. Use `catalog.select(&contract, request)?` to select a warmed program
+without compilation or tuning. An outstanding submission keeps its executable until dependent work finishes. An
+execution error ends the search without retrying a write. A numerical mismatch excludes that alternative.
 
 ### Uploading Inputs for a Prepared Kernel
 
-For a request with fresh host arrays, pass `PreparedKernel::submit_host` to the selection. These snippets use the
-catalog, contract, input and expected output from the [CPU example][selection-example].
+For fresh host arrays, pass `PreparedKernel::submit_host` to `selected.submit`. These snippets use the catalog,
+contract, input and expected output from the [CPU example][selection-example]. Each request asks for generation 1 and
+one active work item.
 
 ```rust
 let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
@@ -393,8 +393,8 @@ assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
 ```
 
 XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
-starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the
-first error in input order.
+starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the first
+error in input order.
 
 If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
 directly to its program. Cloning these handles reuses the buffers without another host transfer.

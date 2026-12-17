@@ -26,9 +26,9 @@ and track changes to compiler sources.
 | [`#[mermaid]`](#documentation)            | A documented item | Renders Mermaid diagrams in rustdoc.               |
 | [`sources_sha256!`](#sources)             | Files and strings | Computes a SHA-256 digest at compile time.         |
 
-The only dependency is `ryft`. Run `cargo add ryft --no-default-features` in a Cargo project to try these examples
-without XLA. Each program stands on its own. Put it in `src/main.rs` and run `cargo run`. The
-[documentation example](#documentation) uses `src/lib.rs` and `cargo doc` instead.
+The only dependency is `ryft`. Run `cargo add ryft --no-default-features` in a Cargo project to try the examples without
+XLA. Each example with a `main` function stands on its own. Put it in `src/main.rs` and run `cargo run`. The
+[documentation example](#documentation) uses `src/lib.rs` and `cargo doc`.
 
 ## Parameters
 
@@ -83,8 +83,8 @@ function, so it can multiply the integer by its scale. An `Array` is also a sing
 it contains.
 
 [`#[derive(Parameterized)]`][parameterized] describes the _structure_ around the leaves. The generated
-[`Parameterized<P>`][parameters] implementation visits `weight` and `bias` in declaration order. It can also rebuild
-a `Layer` with a new leaf type. That lets `try_map_parameters` turn a `Layer<Quantized>` into a `Layer<Array>`.
+[`Parameterized<P>`][parameters] implementation visits `weight` and `bias` in declaration order. It can also rebuild a
+`Layer` with a new leaf type. That lets `try_map_parameters` turn a `Layer<Quantized>` into a `Layer<Array>`.
 
 `differentiate_at(layer)` uses the same structure to substitute tracers for the arrays and to put each derivative back
 in its field. The input `x` stays fixed because `with_captures(x)` supplies it separately.
@@ -102,8 +102,8 @@ In a model with a `layers: Vec<Layer<P>>` field, the path to the first weight is
 the whole model. Use `named_parameters()` to visit paths and values together. `parameter_structure()` keeps metadata
 such as a layer name and replaces each leaf with a placeholder. For an enum it preserves the active variant.
 
-The derive requires exactly one type parameter with the `Parameter` bound. The container must own its parameters,
-and the structure with placeholders must implement `Clone`. If you rename the `ryft` dependency to `my_ryft`, put
+The derive requires exactly one type parameter with the `Parameter` bound. The container must own its parameters, and
+the structure with placeholders must implement `Clone`. If you rename the `ryft` dependency to `my_ryft`, put
 `#[ryft(crate = "my_ryft")]` on the struct or enum to change the path used by the generated code.
 
 The [parameter documentation][parameters] covers supported containers and their bounds. For example, a field of type
@@ -112,13 +112,13 @@ The [parameter documentation][parameters] covers supported containers and their 
 
 ## Operations
 
-An operation describes an instruction in a program. A capability describes what you can ask a value to do.
-Ryft uses different macros for these two parts of its API.
+An operation describes an instruction in a program. A capability describes what you can ask a value to do. Ryft uses
+different macros for these two parts of its API.
 
 ### Operation Families
 
-A program can create a zero from an array type or a constant from a stored value. Wrap both instructions in an enum
-so you can store them in one sequence and ask each for its name.
+A program can create a zero from an array type or a constant from a stored value. Wrap both instructions in an enum so
+you can store them in one sequence and ask each for its name.
 
 ```rust
 use ryft::{Array, ArrayType, ConstantOperation, Operation, ProgramError, Typed, Value, ZeroOperation};
@@ -142,16 +142,16 @@ fn main() -> Result<(), ProgramError> {
 ```
 
 [`#[derive(Operation)]`][operation] generates a `From` conversion for each payload and forwards `name()` to the
-operation inside the active variant. Both instructions produce a scalar of type `f32` here. `ZeroOperation` needs
-only the `ArrayType` to construct it, while `ConstantOperation` keeps the value `3`.
+operation inside the active variant. Both operations describe an `F32` scalar here. `ZeroOperation` needs only the
+`ArrayType` to construct a zero, while `ConstantOperation` keeps the value `3`.
 
 The derive also generates dispatch for interpretation. The `dispatch` attribute adds partial evaluation and batching.
 Each operation supplies its own rules for these transformations.
 
 ### Capabilities
 
-An `ArrayIrValue` can hold an array, a dimension, or a reference. Implement `double` once for arrays and let
-Ryft use it when an `ArrayIrValue` holds an array.
+An `ArrayIrValue` can hold an array, a dimension, or a reference. Implement `double` once for arrays and let Ryft use it
+when an `ArrayIrValue` holds an array.
 
 ```rust
 use ryft::{Array, ArrayIrType, ArrayIrValue, ArrayType, Capability, ProgramError, capability};
@@ -179,12 +179,13 @@ trait operates on, which Ryft calls its _universe_. This lets Rust distinguish t
 the one for `ArrayIrType`.
 
 `projection(ArrayIrType => ArrayType)` generates the second implementation. It extracts the array, calls your `double`
-implementation, and wraps the result back in `ArrayIrValue::Array`. If the value holds a dimension, the projection fails
-and `double()` returns an error.
+implementation, and wraps the result back in `ArrayIrValue::Array`. If the value holds a dimension or a reference, the
+projection fails and `double()` returns an error.
 
 ## Kernels
 
-Write a kernel that squares a vector of signal samples. You can check its definition before running it on any data.
+Represent a sampled signal as a vector and write a kernel that squares each sample. You can check the kernel definition
+before running it on any data.
 
 ```rust
 use ryft::{Array, Typed, kernel};
@@ -223,38 +224,50 @@ same name.
 - `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
   for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
   success.
-- `let (definition, input, finish) = square_samples::prepare(&samples)?;` prepares a call without running it. For
-  instance, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
-  checks the result. Use [projected composites][rules] to specify differentiation or batching rules for ordinary calls
-  with XLA tracers.
-- `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. Keep the binder with its
-  definition or compiled executable.
-- `binder.contract("square", 1, environment, numerics)?` describes a versioned reference computation with the binder's
-  signature and updates. [Check each implementation][kernel-contracts] against that reference before measuring it.
-- For each new vector, `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding
-  and returns the input and result checker without tracing again.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
 
-To send several read-only arguments together, list them in the attribute (e.g., `#[kernel(batch(samples, offsets))]`).
-After specialization, `binder.batch()` describes the fields in the order listed. Ordinary calls still take separate
-arguments.
+To control how a single call runs, start with `let (definition, input, finish) = square_samples::prepare(&samples)?;`.
+For example, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
+checks the result. For ordinary calls with XLA tracers, use [projected composites][rules] to specify differentiation or
+batching rules.
+
+### Reusing a Kernel Definition
+
+If the vectors in a stream all have the same type, you can trace the kernel once and reuse it for every vector.
+
+Start with `let (definition, binder) = square_samples::specialize(&samples.r#type())?;`. Keep the binder with its
+definition or compiled executable. For each new vector, `let (input, finish) = binder.bind(&samples)?;` checks the type,
+layout, memory and sharding and returns the input and result checker without tracing again.
+
+To compare implementations, `binder.contract("square", 1, environment, numerics)?` describes a versioned reference
+computation with the binder's signature and updates. [Check each implementation][kernel-contracts] against that
+reference before measuring it.
+
+### Packing Inputs for One Transfer
+
+Suppose a second kernel takes two read-only arguments, `samples` and `offsets`. To send them together, use
+`#[kernel(batch(samples, offsets))]`. The arrays must have static shapes, whole-byte integer or real floating-point
+elements, default memory and no explicit layout or sharding. Ordinary calls still take separate arguments.
+
+After specialization, `binder.batch()` describes the fields in the order listed in `batch(...)`. Keep the binder with
+the packed bytes because the bytes alone do not tell you the types or where each array ends.
 
 When two independent requests can share an invocation, create `let group = binder.group::<2>(1)?;`. The argument sets
-the byte alignment of each field offset. Use `1` for dense packing or the device kernel's required alignment when it
-can read slices directly. Use the same layout on the host and in the staged program.
+the byte alignment of each field offset. Use `1` for dense packing or a larger power of two if the device kernel needs
+aligned slices to read them directly. Use the same layout on the host and in the staged program.
 
-For one request, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. To reuse storage,
-call `binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
+For one request, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. To reuse storage, call
+`binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
 `KernelInputBuffers` for transfers that retain the bytes. In the staged program, recover the values with
 `let (samples, offsets) = binder.unpack(&packed)?;` and pass them to `bind` in declaration order.
 
 For a group, allocate `KernelInputBuffers` for `group.batch()`. As each request arrives,
 `binder.prepare_inputs(&samples, &offsets)?` checks the arrays and borrows their bytes. When both requests are ready,
-`group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy.
-In the staged program, `binder.unpack_group(&group, &packed)?` returns an array in lane order. Each element has the
-same type as the result of `binder.unpack`. For these two fields, destructure the result directly:
+`group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy. In
+the staged program, `binder.unpack_group(&group, &packed)?` returns an array in lane order. Each element has the same
+type as the result of `binder.unpack`. You can unpack both requests in one statement.
 
 ```rust
 let [(samples_a, offsets_a), (samples_b, offsets_b)] = binder.unpack_group(&group, &packed)?;
@@ -266,15 +279,20 @@ lengths or masks in the batch if the kernel needs to suppress effects in vacant 
 to publish.
 
 For independent requests, use `binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded
-`KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results
-by key. For concurrent host dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope`
-and call `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
-[overlapping independent requests][overlap] for callback lifetimes and cancellation.
+`KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results by
+key. For concurrent host dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope`
+and call `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See [overlapping independent
+requests][overlap] for callback lifetimes and cancellation.
 
-When several devices hold equal parts of the samples, use `#[input(gather = samples, ranks = 4)]` to read the
-[combined vector][gather] from four devices in rank order. The macro generates only the definition module. Pass the type
-of one part to `definition` to build a `PeerKernel`. Every device receives the full vector followed by its squares, so
-the body only needs to store the squares. Each submission copies the remote inputs before the kernel runs.
+### Sharing Inputs and Outputs Across Devices
+
+Suppose four devices each hold a quarter of the samples. Declare the local input `samples` first, then add an input with
+`#[input(gather = samples, ranks = 4)]` to read the [combined vector][gather] in rank order. The macro generates only
+the definition module. Pass the type of one part to `definition` to build a `PeerKernel`.
+
+Every device receives the full vector followed by its squares, so the body only needs to store the squares. The backend
+must finish copying each remote shard before a program reads it. Programs that read only local rows can run while the
+backend copies remote shards.
 
 The group can have two to eight devices. For two devices, omit `ranks` and write `#[input(gather = samples)]`. In this
 case, you can add `chunk_elements = N` to stage the copy during execution when each window fits within one half.
@@ -289,9 +307,9 @@ rank order.
 
 ### Calling a Rust Helper
 
-Suppose you also need the total signal energy, the sum of the squared samples. Extract the calculation into a Rust
-function so you can use it on the host and in a kernel. The helper takes a borrowed array value and returns a pair
-of arrays, one vector and one scalar.
+Suppose you also need the energy of the signal. You can compute it by summing the squared samples. Extract the
+calculation into a Rust function so you can use it on the host and in a kernel. The helper takes a borrowed array value
+and returns a pair of arrays, one vector and one scalar.
 
 ```rust
 use ryft::{Array, Mul, ProgramError, Reduce, ReductionKind, kernel};
@@ -330,20 +348,20 @@ tracer to the same Rust function. The call records a multiplication and a reduct
 propagates the helper's errors and checks that every result belongs to the current trace.
 
 Rust resolves the helper name, so you can import a function or qualify its path. Built-in names such as `select` and
-`zeros` have their kernel meanings. Use `self::zeros(value)` to call a Rust helper named `zeros`. Keep in mind that the
-helper runs when the definition is built. A host side effect such as printing a message can occur while tracing a branch
-that will never execute.
+`zeros` have their kernel meanings. Use `self::zeros(value)` to call a Rust helper named `zeros`. The helper runs while
+Ryft builds the definition. A host side effect such as printing a message can occur while tracing a branch that will
+never execute.
 
 A helper can also borrow storage. For example, `update(&source, &mut destination, value);` passes a readable view, a
 writable view and an array. Use `KernelRead` and `KernelWrite` from `ryft::kernels` to work with those views. A helper
-called as a statement can return unit or an array in its `Result`. The macro checks the array even when discarded.
-For multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
+called as a statement can return unit or an array in its `Result`. The macro checks the array even when discarded. For
+multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
 
 ### Writing an Inline Helper
 
-For arithmetic used only inside kernels, write the helper in kernel syntax. Suppose you need just the total energy.
-The following version adds the squares individually for short signals and uses an array reduction for longer ones.
-You can run it with the same `ryft` dependency and default features disabled.
+For arithmetic used only inside kernels, write the helper in kernel syntax. Suppose you need just the total energy. The
+following version adds the squares individually for short signals and uses an array reduction for longer ones. You can
+run it with the same `ryft` dependency and default features disabled.
 
 ```rust
 use ryft::{Array, ProgramError, kernel};
@@ -382,8 +400,8 @@ fn main() -> Result<(), ProgramError> {
 }
 ```
 
-With `LIMIT = 3`, `#[specialize]` selects the first branch while tracing. `#[unroll]` visits the three indices, each
-a Rust `usize`, and `square` contributes a multiplication at each visit. With `LIMIT = 2`, only the second branch runs
+With `LIMIT = 3`, `#[specialize]` selects the first branch while tracing. `#[unroll]` visits the three indices, each a
+Rust `usize`, and `square` contributes a multiplication at each visit. With `LIMIT = 2`, only the second branch runs
 while tracing. This time `square` contributes one multiplication over the whole vector. Both programs produce 14 for
 these inputs. For other floating-point values the order of summation can affect rounding.
 
@@ -396,23 +414,28 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 
 ### Choosing What to Specialize
 
+#### Loops and Pipelines
+
 - Use `#[specialize]` and `#[unroll]` for choices determined by static extents and constants. The definition shares a
   limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
   plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
   depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
-- Use `#[unroll(2)]` on a staged `for` loop to expose pairs of consecutive iterations to the compiler. The index
-  remains an absolute `I64` scalar. For `1..6`, Ryft traces one body for the pairs and another for the last step,
-  so three steps count toward the limit. The factor can be any positive static size, including a const parameter.
+- Use `#[unroll(2)]` on a staged `for` loop to expose pairs of consecutive iterations to the compiler. The index remains
+  an absolute `I64` scalar. For `1..6`, Ryft traces one body for the pairs and another for the last step, so three steps
+  count toward the limit. The factor can be any positive static size, including a const parameter.
 - Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
-  read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
-  two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
+  read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between two
+  scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
 - Bind `for (_, (a, b)) in (left, right)` to process equally long inputs together. In a static pipeline,
   `left.chunks(1, 128)` selects complete groups of 128 columns. Add `results = 2` to buffer up to two results of the
   first immutable `let` binding. Its initializer uses the current tiles. The rest of the body consumes results in order.
 - Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
   and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
-  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.
-  The default is two buffers, including when you omit `window`.
+  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers. The
+  default is two buffers, including when you omit `window`.
+
+#### Axes and Grids
+
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product. The [attribute reference][kernel]
   lists the operations and their argument forms.
@@ -428,8 +451,8 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
   nested conditions and loops.
 
 Static expressions respect local bindings. A view called `WIDTH` hides a constant of the same name in
-`zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
-inside an inactive static branch, but a binding used only there adds no input to an enclosing staged loop.
+`zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions inside
+an inactive static branch, but a binding used only there adds no input to an enclosing staged loop.
 
 ### Using a Generic Helper in a Runtime Loop
 
@@ -484,15 +507,18 @@ fn main() -> Result<(), ProgramError> {
 }
 ```
 
+With `length = 2`, the kernel adds just the first two squares, `4 + 1 = 5`. With `length = 5`, the bound limits the loop
+to three iterations, so the result is `4 + 1 + 9 = 14`. There is no fourth predicate check. With `length = 0`, the first
+check fails and the kernel stores the initial zero. A bound must be positive, so the specialized branch omits the loop
+for an empty buffer.
+
 `inline_helpers(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option,
 use `power::<2, _, _>`. Paths match exactly, so list an alias if you call through that alias. Ordinary generic Rust
 functions keep their own argument lists. For an inline helper with `extension = E`, use
 `inline_helpers(extension(product))` on the caller. The family is fixed and only the context needs inference.
 
-The bound limits body executions. With length five, three iterations run and there is no fourth predicate check. With
-length zero, the first check fails and the kernel stores the initial zero. A bound must be positive, so the specialized
-branch omits the loop for an empty buffer. The array index comes from a staged scalar. To pass a grid coordinate to a
-helper as an array, cast it first (e.g., `i as i64`).
+Here `dynamic_index` takes its index from a staged scalar. To pass a grid coordinate to a helper as an array, cast the
+coordinate first. For example, `i as i64` produces a rank-0 array.
 
 ### Expansion and Compilation
 
@@ -509,7 +535,7 @@ of the caller's crate.
 | In a dependency       | Inline       | 11,245         | 108.00            | 88.87–128.84 |
 
 The measurements used Rust 1.100.1 on macOS arm64 with default features disabled and `debug = 0` in the development
-profile. The size is the caller's `cargo expand --offline --lib` output. Each form had 12 warm
+profile. Expanded bytes measure the size of the caller's `cargo expand --offline --lib` output. Each form had 12 warm
 `cargo check --offline --lib` runs, alternating the order within pairs. The ranges overlap.
 
 A second kernel called two generic inline helpers from another crate to compute `x + 4 × (x + 1)`. One helper had a
@@ -519,11 +545,11 @@ short form 124 ms (96–168 ms). Choose the spelling that makes the calls easier
 
 ## Documentation
 
-Show how a signal's energy is computed on the rustdoc page for `energy`. Put this example in `src/lib.rs`, run
-`cargo doc --no-deps --open`, and open the function's page.
+Add a diagram to the rustdoc page for `energy` to show how the function computes the energy of a sampled signal. Put
+this example in `src/lib.rs`, run `cargo doc --no-deps --open`, and open the function's page.
 
 ```rust
-/// Returns the energy of a signal.
+/// Returns the energy of a sampled signal.
 ///
 /// ```mermaid
 /// flowchart LR
@@ -545,8 +571,8 @@ leaves the diagram source visible as a code block.
 
 ## Sources
 
-A kernel compiler can use a digest of its source code and the version of its intermediate representation as part
-of a cache key. This example hashes `src/main.rs` itself so you can see which edits change the key.
+A kernel compiler can use a digest of its source code and the version of its intermediate representation as part of a
+cache key. This example hashes `src/main.rs` itself so you can see which edits change the key.
 
 ```rust
 use ryft::sources_sha256;
@@ -570,12 +596,13 @@ mod tests {
 Rust compiler. At compile time it produces a string of 64 lowercase hexadecimal digits. The program can use the digest
 without reading the files at runtime.
 
-Run the program twice, changing only the comment inside `mod tests` between runs. The digest stays the same.
-Change `"ir-v1"` to `"ir-v2"` and it changes.
+Run the program twice, changing only the comment inside `mod tests` between runs. The digest stays the same. Change
+`"ir-v1"` to `"ir-v2"` and it changes.
 
 The macro hashes each input in order and preserves file boundaries. It normalizes CRLF line endings to LF and stops at
-the first recognized test module in each input. Keep all production code above that module. By default, comments and
-whitespace in production code count toward the digest.
+the first recognized test module in each input. Keep all production code above that module. In the default mode, put
+`#[cfg(test)]` on its own line and start both the attribute and the module declaration at column zero, as in the
+example. Comments and whitespace in production code count toward the digest.
 
 Use `sources_sha256!(rust, include_str!("main.rs"))` to ignore comments, including documentation comments, and
 whitespace between Rust tokens. For example, `a + b` and `a+b` have the same digest. Spaces inside string literals still
