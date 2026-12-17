@@ -378,11 +378,15 @@ fn read_outer_scales(checkpoint: &dyn ArrayCheckpoint, name: &str) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(feature = "safetensors")]
+    use std::io::Cursor;
     use std::ops::Range;
 
     use pretty_assertions::assert_eq;
     use ryft_checkpoints::ArrayDescriptor;
     use ryft_checkpoints::codecs::{Nvfp4ScaleSelection, encode_mxfp8, encode_nvfp4};
+    #[cfg(feature = "safetensors")]
+    use ryft_checkpoints::{SafetensorsCheckpoint, write_safetensors};
     use ryft_core::Slice;
 
     use crate::QuantizedExpertProjector;
@@ -647,6 +651,24 @@ mod tests {
             imported.parameters().next().unwrap(),
             &arrays[0].1.converted_to(DataType::BF16).unwrap().converted_to(DataType::F32).unwrap(),
         );
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_inkling2_importer_import_borrowed_checkpoint() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let arrays = export_inkling2_decoder(&configuration, &decoder).unwrap();
+        let imported = {
+            let mut bytes = Vec::new();
+            write_safetensors(&mut bytes, &arrays, &BTreeMap::new()).unwrap();
+
+            // An owning cursor would hide a `'static` bound on the checkpoint.
+            let checkpoint = SafetensorsCheckpoint::from_reader(Cursor::new(bytes.as_slice()), "memory").unwrap();
+            Inkling2Importer::new(configuration).import(&checkpoint, |_, array| Ok(array))
+        };
+
+        assert_eq!(imported, Ok(decoder));
     }
 
     #[test]

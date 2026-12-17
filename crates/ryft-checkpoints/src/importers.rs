@@ -1,62 +1,62 @@
-//! Import a model from a checkpoint written by another system.
+//! Import a parameterized structure from a checkpoint written by another system.
 //!
-//! An [`Importer`] translates the array names, storage formats and layouts of a released [`ArrayCheckpoint`] into
-//! the parameters your model expects. You decide where to put each parameter. For example, you can upload each host
-//! [`Array`] to an accelerator and release the host copy before the importer reads the next array.
+//! An [`Importer`] finds and decodes the value for each parameter. You decide how to store it. For example, you can
+//! keep a decoded [`Array`] on the host or upload it to an accelerator and release the host copy before the importer
+//! reads the next array.
 //!
-//! To implement an importer, describe the model with one [`ArraySpecification`] per parameter. Pass that structure,
-//! your decoder and the caller's placement function to [`import_arrays`]. The decoder looks up the checkpoint name.
-//! The placement function receives the [`ParameterPath`] in the model, which can differ from that name.
+//! For an [`ArrayCheckpoint`](crate::ArrayCheckpoint), describe the result with one [`ArraySpecification`] per
+//! parameter and pass that structure to [`import_arrays`]. Your decoder looks up each array by its checkpoint name.
+//! The caller's placement function receives the [`ParameterPath`] in the result, which can differ from that name.
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
-use crate::{ArrayCheckpoint, ArraySpecification, CheckpointError};
+use crate::{ArraySpecification, CheckpointError};
 
-// TODO(eaplatanios): Can we generalize `Importer` so that it's not specific to arrays?
-// TODO(eaplatanios): All the docstrings of this module mention "model" a lot but there is nothing specific to models
-//  here, right?
+/// Builds a [`Parameterized`] structure from a checkpoint of type `Source`.
+///
+/// `Source` is a type parameter so one importer can support several source types. Each implementation fixes the decoded
+/// [`Self::Value`], while the caller chooses the final parameter type through `place`. For example, an `Importer<str>`
+/// could read one label per line and let the caller map each `String` to a numeric identifier.
+///
+/// To read from any [`ArrayCheckpoint`](crate::ArrayCheckpoint), including one that borrows its data, implement
+/// `Importer<dyn ArrayCheckpoint + '_>` with `type Value = Array`. An associated type declared as
+/// `type Source = dyn ArrayCheckpoint` would implicitly require the checkpoint to be `'static`.
+pub trait Importer<Source: ?Sized> {
+    /// Decoded value passed to the caller. Only the result of `place` needs to implement [`Parameter`].
+    type Value;
 
-/// Maps the arrays in an [`ArrayCheckpoint`] to model parameters. The importer handles decoding and the caller controls
-/// placement.
-pub trait Importer {
-    /// Model structure with each parameter represented by the caller's [`Parameter`] type.
+    /// Result of the import with each parameter represented by the caller's [`Parameter`] type.
     type Parameters<P: Parameter>: Parameterized<P>;
 
-    /// Builds the model one parameter at a time in the order of [`Parameterized::parameters`].
+    /// Imports one parameter at a time in the order of [`Parameterized::parameters`].
     ///
-    /// The importer reads a host [`Array`], decodes packed data as needed and passes ownership to `place` along with
-    /// the parameter's [`ParameterPath`]. The importer holds at most one such array at a time. Returning the array
-    /// itself from `place` keeps it in the resulting model.
-    ///
-    /// # Parameters
-    ///
-    ///   - `checkpoint`: Source of the model's arrays.
-    ///   - `place`: Converts each host array into a parameter of type `P` at the given path.
+    /// For each parameter, the importer reads a [`Self::Value`] from `checkpoint` and passes its destination
+    /// [`ParameterPath`] and the owned value to `place`. The returned parameter goes at that path in the result.
+    /// The importer waits for `place` to return before decoding the next value.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] for missing or unexpected arrays, mismatched data types or shapes, failures to
-    /// read or decode an array, or an error from `place`.
-    fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
+    /// Returns a [`CheckpointError`] if the checkpoint has an unexpected layout or a value cannot be read, decoded
+    /// or placed. Import stops at the first error without undoing the side effects of earlier calls to `place`.
+    fn import<P: Parameter, F: FnMut(&ParameterPath, Self::Value) -> Result<P, CheckpointError>>(
         &self,
-        checkpoint: &dyn ArrayCheckpoint,
+        checkpoint: &Source,
         place: F,
     ) -> Result<Self::Parameters<P>, CheckpointError>;
 }
 
-/// Replaces each [`ArraySpecification`] with a parameter of type `P`, preserving the model structure.
+/// Replaces each [`ArraySpecification`] with a parameter of type `P`, preserving the surrounding structure.
 ///
-/// For each entry in [`Parameterized::parameters`] order, `read` produces a host [`Array`]. Only after its type matches
-/// the specification does `place` receive the array and its [`ParameterPath`]. For example, if the second field of a
-/// tuple holds a vector of specifications, the first entry in that vector has path `$.1[0]` regardless of its
-/// checkpoint name.
+/// For each entry in [`Parameterized::parameters`] order, `read` produces a host [`Array`]. If its data type and shape
+/// match the specification, `place` receives the array and its [`ParameterPath`]. For example, in a tuple whose second
+/// field is a vector, the first entry in that vector has path `$.1[0]` regardless of its checkpoint name.
 ///
-/// An [`Importer`] can use this function to share the traversal and type checks while supplying its own decoder.
-/// The importer still needs to check for unexpected arrays in the checkpoint.
+/// An [`Importer`] can supply its own decoder and use this function for traversal and type checks. The importer still
+/// needs to check for unexpected arrays in the checkpoint.
 ///
 /// # Parameters
 ///
-///   - `specifications`: Model structure with a specification for each parameter.
+///   - `specifications`: Parameterized structure with a specification for each array to import.
 ///   - `read`: Reads a host array for the given specification, decoding or converting it as needed.
 ///   - `place`: Takes ownership of the decoded array and returns the parameter for its path.
 ///
@@ -98,6 +98,37 @@ mod tests {
     use ryft_core::{ArrayType, DataType};
 
     use super::*;
+
+    #[test]
+    fn test_importer_import() {
+        struct LineImporter;
+
+        impl Importer<str> for LineImporter {
+            type Value = String;
+            type Parameters<P: Parameter> = Vec<P>;
+
+            fn import<P: Parameter, F: FnMut(&ParameterPath, String) -> Result<P, CheckpointError>>(
+                &self,
+                checkpoint: &str,
+                mut place: F,
+            ) -> Result<Vec<P>, CheckpointError> {
+                checkpoint
+                    .lines()
+                    .enumerate()
+                    .map(|(index, line)| place(&ParameterPath::root().index(index), line.to_owned()))
+                    .collect()
+            }
+        }
+
+        let mut placed = Vec::new();
+        let imported = LineImporter.import("red\nblue", |path, line| {
+            placed.push(path.to_string());
+            Ok(line.len())
+        });
+
+        assert_eq!(imported, Ok(vec![3, 4]));
+        assert_eq!(placed, ["$[0]", "$[1]"]);
+    }
 
     #[test]
     fn test_import_arrays() {
