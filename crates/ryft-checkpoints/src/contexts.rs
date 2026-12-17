@@ -1,9 +1,9 @@
 //! Choose how to store parameters and which ones to restore.
 //!
-//! Pass a [`Context`] to [`save`](crate::save) and [`load`](crate::load), or let a
-//! [`training::Checkpointer`](crate::training::Checkpointer) own one for the whole run. Its [`ParameterHandler`] knows
-//! how to move each parameter to and from the backend. Its [`ArrayFormat`] determines how to read and write the stored
-//! arrays. You can keep the format and switch handlers to restore the same data on different devices.
+//! For a single checkpoint, call [`Context::save`] and [`Context::load`] on the same context or use a different one to
+//! restore the model on other devices. The [`ParameterHandler`] moves each parameter to and from the backend. The
+//! [`ArrayFormat`] determines how Ryft reads and writes the stored arrays. For a training run, give the context to a
+//! [`training::Checkpointer`](crate::training::Checkpointer).
 //!
 //! For a save, [`MultiprocessingOptions`] determines which processes write the checkpoint and [`Atomicity`] determines
 //! when readers can see it. For a load, [`ParameterizedOptions`] determines how the requested structure matches the
@@ -124,8 +124,8 @@ impl Debug for ParameterizedOptions {
     }
 }
 
-/// Settings that [`save`](crate::save) and [`load`](crate::load) use to move parameters between a backend and a
-/// checkpoint.
+/// Saves and restores parameters using the chosen backend, array format and loading options. Use [`Self::save`] and
+/// [`Self::load`] for the `state` entry or [`Self::save_checkpointables`] to publish several entries together.
 ///
 /// With the `safetensors` feature, [`Context::default`](Default::default) pairs [`HostArrayHandler`] with
 /// `SafetensorsFormat` to store host arrays in one file per parameterized structure. Use [`Self::new`] to choose a
@@ -223,9 +223,9 @@ impl<H: ParameterHandler> Context<H> {
         self.atomicity
     }
 
-    /// Builds the [`ParameterizedHandler`] that [`save`](crate::save) and [`load`](crate::load) use for `state`. It
-    /// borrows the parameter handler, array format and loading options from this context. Use it to save parameters
-    /// alongside other named values with [`save_checkpointables`](crate::save_checkpointables).
+    /// Builds the [`ParameterizedHandler`] that [`Self::save`] and [`Self::load`] use for `state`. It borrows the
+    /// parameter handler, array format and loading options from this context. Use it to save parameters alongside other
+    /// named values with [`Self::save_checkpointables`].
     #[inline]
     pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, H> {
         ParameterizedHandler::new(&self.parameter_handler, self.array_format(), &self.parameterized_options)

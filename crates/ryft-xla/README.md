@@ -16,6 +16,12 @@
 session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA a whole
 function to optimize and reuse.
 
+This document covers the following topics:
+
+- Run the [signal example](#example) and see [when the dispatcher reuses compiled code](#what-gets-reused).
+- [Use an accelerator](#running-on-an-accelerator) or [cache executables](#reusing-compilations-across-processes).
+- [Define a derivative for a kernel](#kernel-rules) or browse [more examples](#further-examples).
+
 ## Example
 
 What happens to the energy of a sampled signal when you append a zero? Can you reuse the same compiled code for the

@@ -6,7 +6,7 @@
 //! `state/_METADATA` as well. Its [`ParameterizedMetadata`] tells you which format to open and what names, shapes and
 //! data types to request.
 //!
-//! Both queries check that the checkpoint is [finalized](crate::paths::is_checkpoint_finalized) and return
+//! Both queries check that the checkpoint is [finalized](crate::CheckpointPath::is_checkpoint_finalized) and return
 //! [`CheckpointMetadata`] with the step's timestamps, metrics and custom metadata. For information that applies to the
 //! entire run, see [`training::RootMetadata`](crate::training::RootMetadata).
 
@@ -109,8 +109,9 @@ impl<M> CheckpointMetadata<M> {
     }
 }
 
-/// The record shared by all named values in a checkpoint. [`save_checkpointables`](crate::save_checkpointables) writes
-/// it to [`STEP_METADATA_FILE_NAME`] after all handlers finish writing their data.
+/// The record shared by all named values in a checkpoint.
+/// [`Context::save_checkpointables`](crate::Context::save_checkpointables) writes it to [`STEP_METADATA_FILE_NAME`]
+/// after all handlers finish writing their data.
 ///
 /// A metric can be nonfinite if training diverges. JSON has no numbers for these values, so the writer stores them as
 /// `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
@@ -194,8 +195,8 @@ impl StepMetadata {
     }
 
     /// Returns the recorded commit time in nanoseconds since the Unix epoch. A missing timestamp can mean that a commit
-    /// file marks publication. Use [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized) to check both
-    /// modes.
+    /// file marks publication. Use
+    /// [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check both modes.
     #[inline]
     pub fn commit_timestamp_nanoseconds(&self) -> Option<u64> {
         self.commit_timestamp_nanoseconds
@@ -334,7 +335,7 @@ impl ParameterizedMetadata {
     }
 
     /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a checkpoint written by
-    /// [`save`](crate::save), pass its `state` subdirectory.
+    /// [`Context::save`](crate::Context::save), pass its `state` subdirectory.
     ///
     /// # Errors
     ///

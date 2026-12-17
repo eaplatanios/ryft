@@ -2,10 +2,10 @@
 //! feature.
 //!
 //! Give your [`Context`](crate::Context) an [`XlaArrayHandler`] and the same array format you would use for host
-//! arrays. The handler borrows a [`Session`] and supports only synchronous [`save`](crate::save) and
-//! [`load`](crate::load) calls. The [`Checkpoint`] stores each parameter as one logical array, so you can choose its
-//! sharding when you load it. For example, you can save a matrix split by rows and restore it split by columns. Each
-//! process reads just the ranges its devices need from each row.
+//! arrays. The handler borrows a [`Session`] and supports only synchronous [`Context::save`](crate::Context::save) and
+//! [`Context::load`](crate::Context::load) calls. The [`Checkpoint`] stores each parameter as one logical array, so you
+//! can choose its sharding when you load it. For example, you can save a matrix split by rows and restore it split by
+//! columns. Each process reads just the ranges its devices need from each row.
 //!
 //! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
@@ -352,10 +352,9 @@ mod tests {
     use crate::formats::tests::TestFormat;
     #[cfg(all(feature = "object-store", feature = "zarr"))]
     use crate::metadata::read_json;
-    use crate::paths::temporary_path;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
-    use crate::{ArraySpecification, Context, LocalProcessBarrier, SaveOptions, load, save};
+    use crate::{ArraySpecification, Context, LocalProcessBarrier, SaveOptions};
 
     use super::*;
 
@@ -472,10 +471,10 @@ mod tests {
         let context = Context::new(handler, Arc::new(TestFormat));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
-        save(&path, &device, &SaveOptions::default(), &context).unwrap();
+        context.save(&path, &device, &SaveOptions::default()).unwrap();
 
         let structure = (ArrayType::new_static(DataType::F32, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
-        let loaded = load(&path, structure, &context).unwrap();
+        let loaded = context.load(&path, structure).unwrap();
         assert_eq!(loaded.0.copy_to_host().unwrap(), matrix);
         assert_eq!(loaded.1[0].copy_to_host().unwrap(), vector);
         assert_eq!(loaded.0.sharding(), &sharding);
@@ -552,7 +551,7 @@ mod tests {
                 let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
                     Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
-                assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
+                assert_eq!(context.save(&path, &state, &SaveOptions::default()), Ok(()));
 
                 // Direct writes need no reads to assemble shared files or chunks. Only the safetensors header length
                 // needs a read.
@@ -576,7 +575,7 @@ mod tests {
                     let host = Context::new(HostArrayHandler, format.clone());
                     let types = (matrix.clone(), weights.clone(), scalar.clone(), empty.clone());
                     assert_eq!(
-                        load(path, types, &host),
+                        host.load(path, types),
                         Ok((
                             HostArray::matrix(3, 5, (0u8..15).collect()).unwrap(),
                             HostArray::matrix(5, 2, (0u16..10).collect()).unwrap(),
@@ -591,7 +590,7 @@ mod tests {
                 #[cfg(feature = "object-store")]
                 {
                     let path = storage.join(format.name());
-                    assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
+                    assert_eq!(context.save(&path, &state, &SaveOptions::default()), Ok(()));
                     if multiprocessing.is_primary() {
                         check(&path);
                     }
@@ -614,7 +613,7 @@ mod tests {
                 let context = Context::new(handler, format.clone())
                     .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
-                assert_eq!(save(&path, &values, &SaveOptions::default(), &context), Ok(()));
+                assert_eq!(context.save(&path, &values, &SaveOptions::default()), Ok(()));
                 assert_eq!(*barrier.bytes.lock().unwrap(), Some(staged));
                 if multiprocessing.is_primary() {
                     let metadata: serde_json::Value = read_json(&path.join("state/$.0/zarr.json")).unwrap();
@@ -622,7 +621,7 @@ mod tests {
 
                     let host = Context::new(HostArrayHandler, format);
                     let types = (weights.clone(), scalar.clone(), empty.clone());
-                    let restored = load(&path, types, &host).unwrap();
+                    let restored = host.load(&path, types).unwrap();
                     assert_eq!(restored.0, HostArray::matrix(5, 2, (0u16..10).collect()).unwrap());
                     assert_eq!(restored.1, HostArray::scalar(42u8).unwrap());
                 }
@@ -635,7 +634,7 @@ mod tests {
                 let format = ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
                 let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(format))
                     .with_multiprocessing_options(multiprocessing.clone());
-                let error = save(&path, &state, &SaveOptions::default(), &context).unwrap_err();
+                let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
                     assert!(matches!(
                         error,
@@ -691,11 +690,11 @@ mod tests {
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
             let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(5);
             let context = Context::new(handler, Arc::new(ZarrFormat::new())).with_multiprocessing_options(processes);
-            assert_eq!(save(&path, &array, &SaveOptions::default(), &context), Ok(()));
+            assert_eq!(context.save(&path, &array, &SaveOptions::default()), Ok(()));
             assert_eq!(*barrier.bytes.lock().unwrap(), Some(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
 
-            let restored = load(&path, r#type, &context).unwrap();
+            let restored = context.load(&path, r#type).unwrap();
             assert_eq!(restored.sharding(), array.sharding());
             for (actual, expected) in restored.addressable_shards().zip(array.addressable_shards()) {
                 assert_eq!(actual.copy_to_host_bytes().unwrap(), expected.copy_to_host_bytes().unwrap());
@@ -731,7 +730,7 @@ mod tests {
                 .with_barrier_timeout(Some(Duration::from_secs(5)));
             let handler = XlaArrayHandler::new(&session, mesh.clone());
             let context = Context::new(handler, Arc::new(TestFormat)).with_multiprocessing_options(processes);
-            save(&path, &array, &SaveOptions::default(), &context)
+            context.save(&path, &array, &SaveOptions::default())
         };
         thread::scope(|scope| {
             let primary = scope.spawn(|| run(0, replicated, 1));
@@ -742,7 +741,7 @@ mod tests {
                     message: "distributed saving requires a single value per slice".to_string(),
                 }),
             );
-            let staging = temporary_path(&CheckpointPath::local(&path)).join("state/_shards");
+            let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
             assert_eq!(
                 primary.join().unwrap(),
                 Err(CheckpointError::InvalidArgument {

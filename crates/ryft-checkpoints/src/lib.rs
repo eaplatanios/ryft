@@ -5,23 +5,23 @@
 
 //! Save model parameters and training state, then restore them on the host or on a new device mesh.
 //!
-//! [`save()`] names each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure. Pass [`load()`]
-//! the structure you want to restore with an [`ArrayType`](ryft_core::ArrayType) in place of each array. Ryft matches
-//! the paths to the stored arrays and replaces each array type with the restored parameter. For example, you can load a
-//! model saved during distributed training as a collection of host arrays on a laptop.
+//! [`Context::save`] names each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure. Pass
+//! [`Context::load`] the structure you want to restore with an [`ArrayType`](ryft_core::ArrayType) in place of each
+//! array. Ryft matches the paths to the stored arrays and replaces each array type with the restored parameter. For
+//! example, you can load a model saved during distributed training as a collection of host arrays on a laptop.
 //!
 //! # Saving and Resuming a Run
 //!
 //! The state below pairs a vector of weights with a list of update counts, one per layer. This model has one layer. Its
-//! weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `save` and `load`, a
-//! [`training::Checkpointer`] saves three steps. We change only the counter so you can see which step
-//! [`training::Checkpointer::load`] restores.
+//! weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `context.save` and
+//! `context.load`, a [`training::Checkpointer`] saves three steps. We change only the counter so you can see which step
+//! [`training::Checkpointer::load_async`] restores.
 //!
 //! ```rust
 //! # #[cfg(feature = "safetensors")]
 //! # fn main() -> Result<(), ryft_checkpoints::CheckpointError> {
 //! use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-//! use ryft_checkpoints::{Context, SaveOptions, load, save};
+//! use ryft_checkpoints::{Context, SaveOptions};
 //! use ryft_core::{Array, ArrayType, DataType};
 //!
 //! let directory = tempfile::tempdir().unwrap();
@@ -30,8 +30,8 @@
 //! let structure = (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::scalar(DataType::U8)]);
 //!
 //! let path = directory.path().join("checkpoint");
-//! save(&path, &state, &SaveOptions::new(), &context)?;
-//! assert_eq!(load(&path, structure.clone(), &context)?, state);
+//! context.save(&path, &state, &SaveOptions::new())?;
+//! assert_eq!(context.load(&path, structure.clone())?, state);
 //!
 //! let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
 //! let mut checkpointer = Checkpointer::new(directory.path().join("run"), context, options)?;
@@ -40,8 +40,9 @@
 //!     checkpointer.save(u64::from(step), &state, &SaveOptions::new())?;
 //! }
 //!
+//! let mut response = checkpointer.load_async(None, structure)?;
 //! assert_eq!(checkpointer.checkpoints().iter().map(|checkpoint| checkpoint.step()).collect::<Vec<_>>(), [2, 3]);
-//! let restored = checkpointer.load(None, structure)?;
+//! let restored = response.result(None)?;
 //! assert_eq!(restored.1[0], Array::scalar(3u8)?);
 //! assert_eq!(restored, state);
 //! # Ok(())
@@ -50,8 +51,8 @@
 //! # fn main() {}
 //! ```
 //!
-//! Passing `None` selects the latest saved step. Passing `Some(2)` would restore the counter at 2. Step 1 is gone
-//! because [`training::LatestN`] keeps just the two most recent checkpoints here. To keep the best steps by validation
+//! Passing `None` selects the latest saved step. While the worker reads the arrays, we can check which steps
+//! [`training::LatestN`] kept. Passing `Some(2)` would restore the counter at 2. To keep the best steps by validation
 //! loss instead, record the loss with [`SaveOptions::with_metrics`] and select it by name with [`training::BestN`].
 //!
 //! [`training::CheckpointerOptions`] lets you choose [when to save](training::save_decision_policies) separately from
@@ -61,8 +62,8 @@
 //!
 //! # What a Checkpoint Contains
 //!
-//! The first call to `save` creates one named value, or *checkpointable*, called `state`. The example uses the default
-//! [`Context`], available with the `safetensors` feature. It writes three files.
+//! The call to `context.save` creates one named value, or *checkpointable*, called `state`. The example uses the
+//! default [`Context`], available with the `safetensors` feature. It writes three files.
 //!
 //! ```text
 //! checkpoint/
@@ -77,19 +78,19 @@
 //! [`ParameterMetadata`] entry for each array. [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote
 //! each named value, along with timestamps, metrics and custom metadata.
 //!
-//! Suppose you only need the weights for inference. By default, [`load()`] expects a type for every array, including
-//! the counter. Use [`ParameterizedOptions`] to request the vector alone. Set
+//! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type for every array,
+//! including the counter. Use [`ParameterizedOptions`] to request the vector alone. Set
 //! [`with_prefix`](ParameterizedOptions::with_prefix) to `"$.0"` to select the weights and enable [partial
 //! loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also [map
 //! names](ParameterizedOptions::with_names) or [convert data types](ParameterizedOptions::with_data_type_conversion).
 //! Every requested array must still exist and its shape must match exactly.
 //!
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
-//! [`Checkpointables`] and call [`save_checkpointables`]. Use the context's [`ParameterizedHandler`] for the arrays and
-//! [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can implement
-//! [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name with
-//! [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`]. See
-//! [`handlers`] for the [`CheckpointableHandler`] contract.
+//! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use the context's [`ParameterizedHandler`] for the
+//! arrays and [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can
+//! implement [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name
+//! with [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
+//! See [`handlers`] for the [`CheckpointableHandler`] contract.
 //!
 //! # When a Save Becomes Visible
 //!
@@ -106,10 +107,18 @@
 //! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
 //!
-//! To continue training while Ryft writes the checkpoint, pass ownership of the state to [`save_async`]. Keep the
-//! [`AsyncResponse`] and call [`AsyncResponse::result`] to check the outcome. A timeout leaves the save running.
-//! Dropping the response waits for the thread but discards its result. Loading, [deletion](delete) and saving several
-//! named values together are synchronous.
+//! # Saving and Loading in the Background
+//!
+//! To continue training while Ryft writes a checkpoint, pass ownership of the state to [`Context::save_async`]. To
+//! start reading a checkpoint while you prepare the rest of a run, pass the requested structure to
+//! [`Context::load_async`]. Both return an [`AsyncResponse`]. Call [`AsyncResponse::result`] to collect the restored
+//! state or check that the save succeeded. A timeout leaves the worker running. Dropping the response waits for the
+//! worker and discards its result.
+//!
+//! For a training run, [`training::Checkpointer::load_async`] returns the same kind of response. The checkpointer
+//! manages its own [background save](training::Checkpointer::save_async) so it can update the step history. Collect
+//! that save with [`training::Checkpointer::wait`]. Deleting a checkpoint and saving several named values together are
+//! synchronous.
 //!
 //! # Restoring on Different Devices
 //!
@@ -180,12 +189,12 @@ pub use handlers::{
     ParameterizedHandler, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
-pub use loading::{checkpointables_metadata, load, load_checkpointable, metadata};
+pub use loading::{checkpointables_metadata, load_checkpointable, metadata};
 pub use manifests::{ArrayRecord, FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
-pub use paths::{Atomicity, StepNameFormat, delete};
-pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions, save, save_async, save_checkpointables};
+pub use paths::{Atomicity, StepNameFormat};
+pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use synchronization::AsyncResponse;
 
 #[cfg(feature = "safetensors")]

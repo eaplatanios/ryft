@@ -1,12 +1,16 @@
-//! Wait for a background save and find out whether it succeeded.
+//! Collect the result of a background save or load.
 //!
-//! [`save_async`](crate::save_async) moves the state to a worker thread so training can resume while the worker writes
-//! the checkpoint. The state must be [`Send`] and `'static`. The worker handles any conversion to host arrays. Cloning
-//! a host array to keep a copy for training shares the underlying storage.
+//! [`Context::save_async`](crate::Context::save_async) moves the state to a worker thread so training can resume while
+//! the worker writes the checkpoint. The worker handles any conversion to host arrays. Cloning a host array to keep a
+//! copy for training shares the underlying storage.
 //!
-//! Keep the returned [`AsyncResponse`] while you work. Call [`AsyncResponse::result`] when you need to know the
-//! outcome. A timed wait lets you check back later. Dropping the response still waits for the worker and discards the
-//! outcome.
+//! [`Context::load_async`](crate::Context::load_async) and
+//! [`Checkpointer::load_async`](crate::training::Checkpointer::load_async) move the requested structure to a worker and
+//! return the restored state through an [`AsyncResponse`]. Values that cross the thread boundary must be [`Send`] and
+//! `'static`.
+//!
+//! Keep the response while you work. Call [`AsyncResponse::result`] when you need the outcome. A timed wait lets you
+//! check back later. Dropping the response waits for the worker and discards the outcome.
 
 use std::any::Any;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -19,8 +23,8 @@ use crate::CheckpointError;
 
 /// Owns the thread running a background operation until [`Self::result`] collects its result.
 ///
-/// Dropping the response joins the thread even after a timed wait expires. To catch write errors before exiting, call
-/// `result(None)` while you still have the response.
+/// Dropping the response joins the thread even after a timed wait expires. Call `result(None)` to collect the restored
+/// state or catch any read or write errors before exiting.
 #[derive(Debug)]
 pub struct AsyncResponse<T> {
     /// Signals completion to timed waits. Joining the thread retrieves the result.
@@ -95,7 +99,7 @@ impl<T> AsyncResponse<T> {
 
 impl<T> Drop for AsyncResponse<T> {
     fn drop(&mut self) {
-        // Detaching here could cut a save short at process exit. Only an explicit wait can report the outcome.
+        // Detaching here could cut the operation short at process exit. Only an explicit wait can report the outcome.
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
         }

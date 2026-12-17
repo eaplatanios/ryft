@@ -15,11 +15,11 @@
 //! If [`FileSystem::supports_shared_writes`] returns `true`, separate processes can fill disjoint byte ranges of a new
 //! file. Each process must finish its own writer. Object stores require a single writer per object.
 //!
-//! After all writers finish, [`save_checkpointables`](crate::save_checkpointables) publishes the checkpoint. The
-//! default [`Atomicity`](crate::Atomicity) mode depends on [`FileSystem::supports_atomic_rename`]. On local disks Ryft
-//! renames a temporary directory in one step. On object stores, keys with a common prefix form a directory. Creating
-//! the directory writes nothing, and renaming it copies and deletes individual objects. Ryft writes a commit file last
-//! so readers can tell when the whole checkpoint is complete.
+//! After all writers finish, [`Context::save_checkpointables`](crate::Context::save_checkpointables) publishes the
+//! checkpoint. The default [`Atomicity`](crate::Atomicity) mode depends on [`FileSystem::supports_atomic_rename`]. On
+//! local disks Ryft renames a temporary directory in one step. On object stores, keys with a common prefix form a
+//! directory. Creating the directory writes nothing, and renaming it copies and deletes individual objects. Ryft writes
+//! a commit file last so readers can tell when the whole checkpoint is complete.
 //!
 //! # Reading Part of a File
 //!
@@ -238,7 +238,7 @@ impl CheckpointPath {
     }
 
     /// [Removes](FileSystem::remove) this file or the entire directory tree. To remove checkpoint markers before
-    /// deleting arrays, use [`remove_checkpoint`](crate::paths::remove_checkpoint).
+    /// deleting arrays, use [`CheckpointPath::remove_checkpoint`](crate::CheckpointPath::remove_checkpoint).
     #[inline]
     pub fn remove(&self) -> Result<(), CheckpointError> {
         self.filesystem.remove(&self.path)

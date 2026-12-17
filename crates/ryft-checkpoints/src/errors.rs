@@ -17,8 +17,8 @@ use crate::CodecError;
 ///
 /// A save can fail after publication, for example in
 /// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize). Use
-/// [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized) to check whether readers can see the checkpoint.
-/// If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
+/// [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check whether readers
+/// can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
@@ -64,7 +64,7 @@ pub enum CheckpointError {
     #[error("missing checkpoint: {message}")]
     MissingCheckpoint { message: String },
 
-    #[error("background checkpoint save panicked: {message}")]
+    #[error("background checkpoint operation panicked: {message}")]
     Panic { message: String },
 
     #[error("checkpoint operation timed out: {message}")]

@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Release the imported arrays before allocating the restored ones.
+    // Release the imported weights before loading them again so we do not hold two copies in memory.
     drop(state);
 
     // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
@@ -81,12 +81,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|array| (array.name().to_string(), array.array_type()))
         .collect::<BTreeMap<String, ArrayType>>();
-    let loaded = checkpointer.load(None, structure)?;
-    println!("loaded {} arrays from the latest checkpoint", loaded.len());
+    let mut response = checkpointer.load_async(None, structure)?;
 
+    // The checkpointer caches the metrics, so we can inspect them while the worker reads the arrays.
     for checkpoint in checkpointer.checkpoints() {
         println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
     }
+
+    let loaded = response.result(None)?;
+    println!("loaded {} arrays from the latest checkpoint", loaded.len());
 
     Ok(())
 }

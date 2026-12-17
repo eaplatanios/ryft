@@ -16,6 +16,9 @@
 its operations as a reusable program, compute its derivatives, or apply it to a batch of inputs. The same function works
 with the built-in CPU arrays and with device arrays from [`ryft-xla`][ryft-xla].
 
+Start with the [energy of a sampled signal](#example). Explore the [architecture](#architecture), see [how Ryft
+transforms the energy function](#how-ryft-transforms-the-energy-function) or try [more examples](#further-examples).
+
 ## Example
 
 The energy of a sampled signal is the sum of its squared samples. Which sample has the greatest effect on the energy?

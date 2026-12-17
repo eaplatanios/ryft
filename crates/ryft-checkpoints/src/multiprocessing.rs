@@ -1,9 +1,10 @@
 //! Coordinate processes writing one checkpoint to shared storage.
 //!
-//! Every process calls [`save_checkpointables`](crate::save_checkpointables) for the same steps, with the same
-//! destination and checkpointables in the same order. Give each process its own index in [`MultiprocessingOptions`] and
-//! configure the same primary process and [`ProcessBarrier`] in each [`Context`](crate::Context). The primary prepares
-//! the directory and publishes the checkpoint once all writers finish.
+//! Every process calls [`Context::save_checkpointables`](crate::Context::save_checkpointables) for the same steps, with
+//! the same destination and checkpointables in the same order. Give each process its own index in
+//! [`MultiprocessingOptions`] and configure the same primary process and [`ProcessBarrier`] in each
+//! [`Context`](crate::Context). The primary prepares the directory and publishes the checkpoint once all writers
+//! finish.
 //!
 //! # What Each Process Waits For
 //!

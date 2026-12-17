@@ -17,12 +17,14 @@ that the kernel writes every output element and that parallel blocks can run wit
 kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler][compiler] such as
 cuTile, Mosaic GPU or Triton.
 
-Start with [a sampled signal](#example) to see how Ryft handles the last sample when a kernel processes
-five samples in tiles of two. From there you can [compile the kernel](#compiling-the-same-kernel),
-[compare implementations](#checking-alternative-implementations) or
-[overlap independent requests](#overlapping-independent-requests). For more ways to divide up a computation, see
-[grid specialization](#specializing-a-grid), [communication across devices](#communicating-across-devices) and
-[loops and pipelines](#loops-and-pipelines).
+Start with [a sampled signal](#example) to see how a kernel handles five samples in tiles of two and then explore the
+following sections:
+
+- See [how a kernel works](#how-a-kernel-works) and [compile the same kernel](#compiling-the-same-kernel) for a GPU.
+- [Compare implementations](#checking-alternative-implementations) and [choose a schedule](#choosing-a-schedule).
+- [Overlap requests](#overlapping-independent-requests) or [share work across devices](#communicating-across-devices).
+- [Specialize a grid](#specializing-a-grid) or [pipeline a loop](#loops-and-pipelines).
+- [Extend or debug a kernel](#extending-and-debugging-kernels) or browse [more examples](#further-examples).
 
 ## Example
 

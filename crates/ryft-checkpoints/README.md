@@ -16,9 +16,11 @@
 inspect a single parameter on your laptop and resume training on a different device mesh. The library draws on
 [Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized` trait from [`ryft-core`][ryft-core].
 
-Use `save` and `load` for one checkpoint. For a training run, [save by step](#importing-weights-and-saving-by-step) with
-`training::Checkpointer`. Its policies decide when to save and which steps to keep. Saves can run on a background thread
-or [across several processes](#saving-sharded-arrays).
+For [one checkpoint](#example), call `save` and `load` on a [`Context`](#choosing-storage-and-placement). For a training
+run, [save by step](#importing-weights-and-saving-by-step) with `training::Checkpointer`. Its policies decide when to
+save and which steps to keep. Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or
+[store several named values together](#saving-and-loading-named-values). You can also [save across several
+processes](#saving-sharded-arrays) and [restore the arrays on a different mesh](#restoring-sharded-arrays).
 
 ## Example
 
@@ -28,7 +30,7 @@ following example code in `src/main.rs` and run `cargo run`. It uses host arrays
 can run it again without overwriting any data.
 
 ```rust
-use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions, load, save};
+use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions};
 use ryft::{Array, ArrayType, DataType};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,40 +38,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = directory.path().join("layer");
     let context = Context::default();
     let layer = (Array::vector(vec![2.0f32, -1.0])?, Array::scalar(0.5f32)?);
-    save(&path, &layer, &SaveOptions::new(), &context)?;
+    context.save(&path, &layer, &SaveOptions::new())?;
 
     // Use the same pair as in `layer`, with an `ArrayType` in place of each array.
     let weights_type = ArrayType::new_static(DataType::F32, [2]);
     let bias_type = ArrayType::scalar(DataType::F32);
     let structure = (weights_type.clone(), bias_type);
-    assert_eq!(load(&path, structure, &context)?, layer);
+    assert_eq!(context.load(&path, structure)?, layer);
 
     // The first element of the saved pair has path `$.0`. Allow the bias to remain unread.
     let options = ParameterizedOptions::new().with_prefix("$.0").with_partial_load(true);
     let weights_only = context.with_parameterized_options(options);
-    assert_eq!(load(&path, weights_type, &weights_only)?, layer.0);
+    let mut response = weights_only.load_async(&path, weights_type)?;
+    assert_eq!(response.result(None)?, layer.0);
 
     Ok(())
 }
 ```
 
-`save` writes both arrays to `layer/state/parameters.safetensors`. Their names, `$.0` and `$.1`, come from their
+`context.save` writes both arrays to `layer/state/parameters.safetensors`. Their names, `$.0` and `$.1`, come from their
 positions in the pair. The checkpoint also records each array's shape and data type.
 
-The first call to `load` takes a parameterized structure of array types. In this example, the structure is a pair. Ryft
-uses `weights_type` to check the vector at `$.0` and `bias_type` to check the scalar at `$.1`. If both shapes and data
-types match, `load` returns the two arrays as a pair.
+Pass `context.load` a parameterized structure of array types. In the first call, Ryft uses `weights_type` to check the
+vector at `$.0` and `bias_type` to check the scalar at `$.1`. If both shapes and data types match, the function returns
+the two arrays as a pair.
 
-The second call passes just `weights_type`. The prefix selects `$.0` and partial loading lets Ryft skip the bias. Change
-the prefix to `$.1` and the load fails because the bias is a scalar. To read the bias instead, request
-`ArrayType::scalar(DataType::F32)` with that prefix. Shapes must always match.
+The second load runs in the background. The prefix selects `$.0` and partial loading lets Ryft skip the bias. Change the
+prefix to `$.1` and `response.result(None)` returns an error because the bias is a scalar. To read the bias instead,
+request `ArrayType::scalar(DataType::F32)` with that prefix. Shapes must always match.
+
+## Saving and Loading in the Background
+
+Use `context.load_async` when you have other work to do while Ryft reads the arrays. It takes the same path and
+structure as `context.load`. Keep the checkpoint intact until the read finishes. To keep training while Ryft writes
+a checkpoint, use `context.save_async`. The worker takes ownership of the state and the save options.
+
+Both methods return an `AsyncResponse` once the worker starts. Call `response.result(None)?` to wait for the restored
+state or for the save to finish. If `response.result(Some(timeout))` times out, the worker keeps running and you can
+try again. Dropping the response waits for the worker and discards the result, including any error.
+
+A worker can outlive its caller, so the values it owns must be `Send` and `'static`. The host array examples here meet
+those requirements. With an `XlaArrayHandler` that borrows a session, use `save` and `load`.
+
+## Saving and Loading Named Values
+
+For a model and its optimizer, `save` and `load` are usually enough. The two can share one parameterized structure,
+which Ryft saves as `state`. To attach a small JSON value such as the current epoch, use
+`SaveOptions::with_custom_metadata`.
+
+Use `save_checkpointables` when part of the run needs its own handler. For example, a data loader can use
+`StatefulHandler` to save its position alongside the model. When you resume, `load_checkpointable` can update the loader
+in place while keeping its connections open.
+
+You can also store a model configuration as a separate file. Give `state` and `config` separate entries in
+`Checkpointables`. Use `context.parameterized_handler()` for the arrays and a `JsonHandler` for the configuration.
+The call to `context.save_checkpointables` borrows both values and waits for Ryft to publish them together.
+
+On startup, use `load_checkpointable` with the JSON handler to read just `config`. Once you know which model to build,
+pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
+and result types. To see which names and handlers are available, call `checkpointables_metadata(&path)?`.
 
 ## Choosing Storage and Placement
 
 A `Context` pairs a `ParameterHandler`, which moves individual parameters to and from host arrays, with an
-`ArrayFormat`, which determines how those arrays are stored. The path selects the file system. To save other values
-alongside the parameters, give each a name and a handler with `save_checkpointables`. For example, a JSON configuration
-can share the checkpoint with `state`. Readers see the named values together once Ryft publishes the checkpoint.
+`ArrayFormat`, which determines how those arrays are stored. The path selects the file system.
 
 By default, the destination must be absent. Overwriting removes the old checkpoint before the replacement is ready.
 Use a fresh path for each step if you need to keep the previous checkpoint until the new one succeeds.
@@ -114,9 +146,9 @@ plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 
-To save one checkpoint across processes, use the same path on shared storage and call `save` on every process. This
-excerpt assumes you already have a distributed XLA runtime, a session and a mesh. The barrier supplies the process index
-and count and gives each process up to ten minutes to wait for the others at each synchronization point.
+To save one checkpoint across processes, use the same path on shared storage and call `context.save` on every process.
+This excerpt assumes you already have a distributed XLA runtime, a session and a mesh. The barrier supplies the process
+index and count and gives each process up to ten minutes to wait for the others at each synchronization point.
 
 ```rust
 let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
@@ -125,7 +157,7 @@ let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.pro
     .with_barrier_timeout(Some(Duration::from_secs(600)));
 let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
     .with_multiprocessing_options(processes);
-save(&path, &state, &SaveOptions::default(), &context)?;
+context.save(&path, &state, &SaveOptions::default())?;
 ```
 
 All processes must agree on the structure of the global state, the storage format and its options. Complete any pending
@@ -142,8 +174,8 @@ one chunk. For example, splitting a 3 × 5 matrix across a 2 × 2 mesh produces 
 edges include padding, which the reader skips. The array can be restored with a different sharding.
 
 Other layouts keep one chunk per nonempty array. For example, a split into three, two and two rows would require one
-object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence and
-splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
+object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence
+and splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
 
 If any chunk crosses a shard boundary, the processes stage just that array and divide its chunks among them. For
 safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
@@ -222,6 +254,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("saved the checkpoint of step {step}");
         }
     }
+
+    // Release the imported weights before loading them again so we do not hold two copies in memory.
     drop(state);
 
     // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
@@ -230,7 +264,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|array| (array.name().to_string(), array.array_type()))
         .collect::<BTreeMap<String, ArrayType>>();
-    let loaded = checkpointer.load(None, structure)?;
+    let mut response = checkpointer.load_async(None, structure)?;
+
+    // The checkpointer caches the metrics, so we can inspect them while the worker reads the arrays.
+    for checkpoint in checkpointer.checkpoints() {
+        println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
+    }
+
+    let loaded = response.result(None)?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
 
     Ok(())
@@ -238,9 +279,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 After step 3, the run directory contains checkpoints for steps 2 and 3. Each has a `<step>/_CHECKPOINT_METADATA` file
-and a `<step>/state/` directory. The last call restores step 3 because `None` selects the latest saved step. The loss
-changes in this example, but the weights stay fixed. In a training loop, update the weights before each save. A model
-can use a struct that derives `Parameterized` and an `Importer` that maps the released array names to its fields.
+and a `<step>/state/` directory. Passing `None` to `checkpointer.load_async` selects step 3. Pass `Some(2)` to restore
+step 2, or use `checkpointer.load` if you need the arrays immediately.
+
+If a save is in progress, `checkpointer.load_async` waits for it before selecting a step. The call reports a failed save
+or a missing step before it starts a worker. Call `response.result` to collect the restored state or a read error. The
+checkpointer waits for readers before saving or deleting a step, so its retention policy cannot remove a checkpoint
+while you are loading it.
+
+The loss changes in this example, but the weights stay fixed. In a training loop, update the weights before each save.
+A model can use a struct that derives `Parameterized` and an `Importer` that maps the released array names to its
+fields.
 
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

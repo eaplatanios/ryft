@@ -19,6 +19,15 @@ to a batch of inputs.
 **These transformations compose.** Given a loss function for a single input, you can compute a gradient for each item in
 a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
 
+This document has the following sections:
+
+- **[Example:](#example)** Trace, differentiate, and compile a function that computes the energy of a sampled signal.
+- **[Crates:](#crates)** Find the crates that handle array operations, compilation, custom kernels, and model training.
+- **[Feature Flags:](#feature-flags)** Choose which libraries and hardware backends to enable in Cargo.
+- **[Extending Ryft:](#extending-ryft)** Define your own model, optimizer, operation, or kernel.
+- **[Further Examples:](#further-examples)** Run a training loop, restore a checkpoint, or compare CPU and GPU results.
+- **[Why "Ryft"?](#why-ryft)** See how tracing inspired the name.
+
 ## Example
 
 The energy of a sampled signal can be computed as the sum of its squared samples. We will use the same `energy` function

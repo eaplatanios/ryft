@@ -13,8 +13,8 @@
 //! and [`LatestN`] set to 2, offering steps 1 through 30 leaves steps 20 and 30 available to restore.
 //!
 //! Each saved step has its own directory. [`Checkpointer::save_checkpointables`] can store several named values
-//! together, such as the model state and a training configuration. Both save functions use [`save_checkpointables`] to
-//! publish the step atomically.
+//! together, such as the model state and a training configuration. Both save functions use
+//! [`Context::save_checkpointables`] to publish the step atomically.
 //!
 //! The root [`CheckpointPath`] can use any [`FileSystem`](crate::FileSystem), including an object store. The context
 //! selects the [`Atomicity`](crate::Atomicity) mode or defaults to the mode the file system supports. On storage
@@ -25,7 +25,7 @@
 //! up changes from another process. Optional [`RootMetadata`] describes the run as a whole and survives deletion of
 //! individual steps.
 //!
-//! # Saving in the Background
+//! # Saving and Loading in the Background
 //!
 //! [`Checkpointer::save_async`] moves the state to a background thread. Only one save runs at a time. The new step
 //! appears in the history immediately, before you know whether the save succeeded. Loading, reading step metadata,
@@ -33,13 +33,18 @@
 //! yourself or [`Checkpointer::check_for_errors`] to poll. The first function to join the thread reports any error
 //! once. An error after publication can leave a finalized checkpoint in storage.
 //!
+//! [`Checkpointer::load_async`] waits for any pending save before selecting the step to read. Once the worker starts,
+//! you can inspect the cached history or start another load. Call [`AsyncResponse::result`] on each response to
+//! retrieve its state. Saving and deleting wait for readers to finish so that a checkpoint stays available throughout
+//! the load.
+//!
 //! A [`PreemptionSignal`] lets the policy know when the process may have to stop. When several processes save together,
 //! configure [`MultiprocessingOptions`](crate::MultiprocessingOptions) and make sure every process agrees on the steps
 //! to save. See [`multiprocessing`](crate::multiprocessing) for the requirements on replicated parameters and save
 //! decisions.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,13 +53,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::loading::state_metadata;
 use crate::metadata::{read_json, write_json};
-use crate::paths::{cleanup_temporary_paths, read_step_metadata, remove_checkpoint};
+use crate::paths::read_step_metadata;
 use crate::saving::timestamp_nanoseconds;
 use crate::synchronization::panic_message;
 use crate::{
-    CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
+    AsyncResponse, CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
     ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat,
-    delete, load, load_checkpointable, save, save_checkpointables,
+    load_checkpointable,
 };
 
 pub mod preservation_policies;
@@ -344,7 +349,7 @@ impl CheckpointerOptions {
     }
 
     /// Enables or disables cleanup of interrupted saves at startup. Cleanup removes temporary directories and
-    /// unfinalized step directories recognized by [`crate::paths::temporary_paths`]. Enable it only when no writer is
+    /// unfinalized step directories recognized by [`CheckpointPath::temporary_paths`]. Enable it only when no writer is
     /// using those directories.
     #[inline]
     pub fn with_cleanup_temporary_directories(mut self, cleanup_temporary_directories: bool) -> Self {
@@ -416,7 +421,8 @@ impl Default for CheckpointerOptions {
 /// save.
 ///
 /// Dropping the checkpointer waits for any pending save and discards the result. Call [`Self::wait`] or [`Self::close`]
-/// first to observe any error.
+/// first to observe any save error. Each background load belongs to its [`AsyncResponse`] and can outlive the
+/// checkpointer.
 pub struct Checkpointer<H: ParameterHandler = HostArrayHandler> {
     /// Root of the run, shared by all step directories.
     directory: CheckpointPath,
@@ -432,6 +438,9 @@ pub struct Checkpointer<H: ParameterHandler = HostArrayHandler> {
 
     /// The checkpointer owns the worker until it joins the thread, even if the thread has already finished.
     pending: Option<PendingSave>,
+
+    /// A save can prune older steps, so it must let readers finish before any process can remove their files.
+    loads: Arc<ActiveLoads>,
 }
 
 impl<H: ParameterHandler> Checkpointer<H> {
@@ -462,7 +471,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
         let multiprocessing = context.multiprocessing_options();
         if multiprocessing.is_primary() {
             if options.cleanup_temporary_directories() {
-                cleanup_temporary_paths(&directory, options.step_name_format())?;
+                directory.cleanup_temporary_paths(options.step_name_format())?;
             }
             if let Some(custom_metadata) = options.custom_metadata()
                 && !RootMetadata::path(&directory).exists()?
@@ -486,6 +495,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
             options: Arc::new(options),
             checkpoints: Vec::new(),
             pending: None,
+            loads: Arc::default(),
         };
         checkpointer.reload()?;
         Ok(checkpointer)
@@ -570,20 +580,20 @@ impl<H: ParameterHandler> Checkpointer<H> {
     }
 
     /// Saves all named values in `checkpointables` together at `step`. This waits for any pending save before deciding
-    /// whether to write.
+    /// whether to write. If the step is accepted, the checkpointer waits for background loads before writing.
     ///
     /// Returns `Ok(false)` if `step` is at or below the latest checkpoint. For a larger step, a policy rejection also
     /// returns `Ok(false)` unless [`SaveOptions::with_force`] bypasses the policy. Forcing a save never grants
     /// permission to overwrite a directory. If an interrupted save left the destination behind,
     /// [`SaveOptions::with_overwrite`] allows the writer to remove it before writing the replacement.
     ///
-    /// After [`save_checkpointables`] publishes the step, the primary process deletes older checkpoints that the
-    /// preservation policy rejects. Each process updates its history. The function returns `Ok(true)` once these
+    /// After [`Context::save_checkpointables`] publishes the step, the primary process deletes older checkpoints that
+    /// the preservation policy rejects. Each process updates its history. The function returns `Ok(true)` once these
     /// operations succeed on the calling process.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::wait`], [`save_checkpointables`] and [`StepMetadata::read`]. Returns
+    /// Propagates errors from [`Self::wait`], [`Context::save_checkpointables`] and [`StepMetadata::read`]. Returns
     /// [`CheckpointError::ExistingCheckpoint`] if the destination exists and overwrite is disabled, and
     /// [`CheckpointError::Io`] if checking the destination or deleting an older checkpoint fails.
     ///
@@ -606,11 +616,13 @@ impl<H: ParameterHandler> Checkpointer<H> {
             return Err(CheckpointError::ExistingCheckpoint { path: path.to_string() });
         }
 
+        self.loads.wait();
+
         // The final barrier or a deletion can fail after publication. Remove any new entry before reloading so a failed
         // scan leaves the previous history intact.
         let previous_count = self.checkpoints.len();
         let primary = self.context.multiprocessing_options().is_primary();
-        if let Err(error) = save_checkpointables(&path, checkpointables, options, &self.context).and_then(|()| {
+        if let Err(error) = self.context.save_checkpointables(&path, checkpointables, options).and_then(|()| {
             complete_save(&mut self.checkpoints, step, path, self.options.preservation_policy(), primary)
         }) {
             self.checkpoints.truncate(previous_count);
@@ -628,9 +640,9 @@ impl<H: ParameterHandler> Checkpointer<H> {
     /// accepts the step, the caller waits for that save to finish. Processes that synchronize at barriers wait before
     /// deciding so that differences in local completion times cannot make them disagree.
     ///
-    /// [`Self::checkpoints`] and [`Self::latest`] include a provisional entry immediately. The worker saves the state
-    /// and applies the preservation policy. Call [`Self::wait`] to collect the resulting history and any error. Even
-    /// after a failure, the new checkpoint may already be visible in storage.
+    /// [`Self::checkpoints`] and [`Self::latest`] include a provisional entry immediately. The worker waits for any
+    /// background loads, saves the state and applies the preservation policy. Call [`Self::wait`] to collect the
+    /// resulting history and any error. Even after a failure, the new checkpoint may already be visible in storage.
     ///
     /// # Errors
     ///
@@ -669,10 +681,12 @@ impl<H: ParameterHandler> Checkpointer<H> {
 
         let context = self.context.clone();
         let checkpointer_options = self.options.clone();
+        let loads = self.loads.clone();
         let thread = Builder::new()
             .name("ryft-checkpointer-save".to_string())
             .spawn(move || {
-                save(&path, &state, &options, &context)?;
+                loads.wait();
+                context.save(&path, &state, &options)?;
                 let primary = context.multiprocessing_options().is_primary();
                 complete_save(&mut checkpoints, step, path, checkpointer_options.preservation_policy(), primary)?;
                 Ok(checkpoints)
@@ -727,13 +741,13 @@ impl<H: ParameterHandler> Checkpointer<H> {
         if self.pending.as_ref().is_some_and(|pending| pending.thread.is_finished()) { self.wait() } else { Ok(()) }
     }
 
-    /// Waits for any pending save, then restores the state at `step` with [`load`]. Pass [`None`] for the latest
-    /// checkpoint. Supply a `structure` with an [`ArrayType`] in place of each parameter you want to restore.
+    /// Waits for any pending save, then restores the state at `step` with [`Context::load`]. Pass [`None`] for the
+    /// latest checkpoint. Supply a `structure` with an [`ArrayType`] in place of each parameter you want to restore.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if the requested step is absent, the history is empty or the
-    /// checkpoint lacks the state. Propagates errors from [`Self::wait`] and [`load`].
+    /// checkpoint lacks the state. Propagates errors from [`Self::wait`] and [`Context::load`].
     pub fn load<S: Parameterized<ArrayType>>(
         &mut self,
         step: Option<u64>,
@@ -743,7 +757,39 @@ impl<H: ParameterHandler> Checkpointer<H> {
         S::Family: ParameterizedFamily<H::Parameter>,
     {
         let path = self.checkpoint_path(step)?;
-        load(path, structure, &self.context)
+        self.context.load(path, structure)
+    }
+
+    /// Waits for any pending save and selects `step` before starting a background [`Context::load`]. Pass [`None`] to
+    /// select the latest checkpoint at that point. As with [`Self::load`], `structure` describes the arrays to restore.
+    ///
+    /// Call [`AsyncResponse::result`] to collect the state or a read error. [`Self::wait`] only collects saves. Loads
+    /// can run together. Before saving or deleting a step, this checkpointer waits for the workers to finish reading.
+    /// You can collect their results later.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::wait`]. Returns [`CheckpointError::MissingCheckpoint`] if the requested step is
+    /// absent or the history is empty, or [`CheckpointError::Io`] if the thread cannot start. The response reports
+    /// errors from [`Context::load`].
+    pub fn load_async<S>(
+        &mut self,
+        step: Option<u64>,
+        structure: S,
+    ) -> Result<AsyncResponse<S::To<H::Parameter>>, CheckpointError>
+    where
+        H: 'static + Send + Sync,
+        S: 'static + Send + Parameterized<ArrayType>,
+        S::Family: ParameterizedFamily<H::Parameter>,
+        S::To<H::Parameter>: 'static + Send,
+    {
+        let path = self.checkpoint_path(step)?;
+        let context = self.context.clone();
+        let load = self.loads.start();
+        AsyncResponse::spawn("ryft-checkpointer-load", &path.to_string(), move || {
+            let _load = load;
+            context.load(path, structure)
+        })
     }
 
     /// Waits for any pending save, then uses [`load_checkpointable`] to restore only `name` at `step`. Pass [`None`]
@@ -812,8 +858,8 @@ impl<H: ParameterHandler> Checkpointer<H> {
         }
     }
 
-    /// Waits for any pending save and removes `step` with [`delete`]. Processes that save together wait for one another
-    /// before deletion and before reusing the step.
+    /// Waits for any pending save and background loads, then removes `step` with [`Context::delete`]. Processes that
+    /// save together wait for one another before deletion and before reusing the step.
     ///
     /// If removal fails, the checkpointer reloads the history because the directory may already have lost its
     /// publication marker. An interrupted deletion can leave an unfinalized directory behind. See
@@ -822,10 +868,11 @@ impl<H: ParameterHandler> Checkpointer<H> {
     /// # Errors
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` is absent and propagates errors from [`Self::wait`],
-    /// [`delete`] and the barriers. If removal and the subsequent reload both fail, [`CheckpointError::Recovery`]
-    /// reports both errors.
+    /// [`Context::delete`] and the barriers. If removal and the subsequent reload both fail,
+    /// [`CheckpointError::Recovery`] reports both errors.
     pub fn delete(&mut self, step: u64) -> Result<(), CheckpointError> {
         let path = self.checkpoint_path(Some(step))?;
+        self.loads.wait();
 
         // Finish reading the previous save's metadata on every process before the primary removes it.
         let multiprocessing = self.context.multiprocessing_options();
@@ -833,7 +880,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
             multiprocessing.synchronize(&format!("delete_start:{path}"))?;
         }
 
-        if let Err(error) = delete(&path, &self.context) {
+        if let Err(error) = self.context.delete(&path) {
             return Err(error.with_recovery(self.reload()));
         }
         self.checkpoints.retain(|checkpoint| checkpoint.step() != step);
@@ -954,6 +1001,47 @@ struct PendingSave {
     thread: JoinHandle<Result<Vec<CheckpointMetadata>, CheckpointError>>,
 }
 
+/// Counts readers on this process. Each process waits before entering the save or deletion barriers so the primary
+/// cannot remove files that another process is still reading.
+#[derive(Default)]
+struct ActiveLoads {
+    /// Number of loads that may still access storage, including workers that have yet to start.
+    count: Mutex<usize>,
+
+    /// Wakes the writer when the last load finishes.
+    finished: Condvar,
+}
+
+impl ActiveLoads {
+    /// Registers a reader before spawning the worker so a subsequent save cannot overtake it.
+    fn start(self: &Arc<Self>) -> ActiveLoad {
+        *self.count.lock().expect("the active load count lock was poisoned") += 1;
+        ActiveLoad(self.clone())
+    }
+
+    /// Waits for all readers. Starting another load requires the checkpointer to join any pending save first.
+    fn wait(&self) {
+        let count = self.count.lock().expect("the active load count lock was poisoned");
+        let _guard = self
+            .finished
+            .wait_while(count, |count| *count != 0)
+            .expect("the active load count lock was poisoned");
+    }
+}
+
+/// Unregisters a reader even if spawning the worker fails or the worker panics.
+struct ActiveLoad(Arc<ActiveLoads>);
+
+impl Drop for ActiveLoad {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().expect("the active load count lock was poisoned");
+        *count -= 1;
+        if *count == 0 {
+            self.0.finished.notify_all();
+        }
+    }
+}
+
 /// Reads the newly finalized step and applies the preservation policy to the full history. Only the primary removes
 /// checkpoints from storage. Each process removes the corresponding entries from its own history.
 ///
@@ -976,7 +1064,7 @@ fn complete_save(
     if primary {
         for (checkpoint, keep) in checkpoints.iter().zip(&preserve) {
             if !keep {
-                remove_checkpoint(checkpoint.path())?;
+                checkpoint.path().remove_checkpoint()?;
             }
         }
     }
@@ -989,6 +1077,7 @@ fn complete_save(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Instant;
     use std::{fs, thread};
 
@@ -1000,10 +1089,11 @@ mod tests {
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::metadata::STEP_METADATA_FILE_NAME;
-    use crate::paths::{COMMIT_SUCCESS_FILE, is_checkpoint_finalized};
+    use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        Atomicity, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ProcessBarrier,
+        Atomicity, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ParameterizedOptions,
+        ProcessBarrier,
     };
 
     use super::*;
@@ -1162,8 +1252,8 @@ mod tests {
         // directories without removing them.
         let root = tempfile::tempdir().unwrap();
         let context = test_context();
-        save(root.path().join("4"), &number(4), &with_loss(0.5), &context).unwrap();
-        save(root.path().join("2"), &number(2), &SaveOptions::new(), &context).unwrap();
+        context.save(root.path().join("4"), &number(4), &with_loss(0.5)).unwrap();
+        context.save(root.path().join("2"), &number(2), &SaveOptions::new()).unwrap();
         fs::create_dir(root.path().join("6")).unwrap();
         fs::create_dir(root.path().join("8.ryft-checkpoint-tmp")).unwrap();
 
@@ -1271,7 +1361,7 @@ mod tests {
             .with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap());
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), options).unwrap();
         assert_eq!(checkpointer.save(2, &number(2), &SaveOptions::new()), Ok(true));
-        assert_eq!(is_checkpoint_finalized(&CheckpointPath::from(root.path().join("002"))), Ok(true));
+        assert_eq!(CheckpointPath::from(root.path().join("002")).is_checkpoint_finalized(), Ok(true));
 
         // Forcing a save can override the interval, but step numbers still have to increase.
         let force = SaveOptions::new().with_force(true);
@@ -1397,7 +1487,7 @@ mod tests {
             }
         });
 
-        assert_eq!(load(root.path().join("1"), number_type(), &test_context()), Ok(number(2)));
+        assert_eq!(test_context().load(root.path().join("1"), number_type()), Ok(number(2)));
     }
 
     #[test]
@@ -1435,9 +1525,9 @@ mod tests {
         // A second asynchronous save and a synchronous save both wait for the save in flight.
         assert_eq!(checkpointer.save_async(2, number(2), SaveOptions::new()), Ok(true));
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
-        assert_eq!(is_checkpoint_finalized(&CheckpointPath::from(root.path().join("2"))), Ok(true));
+        assert_eq!(CheckpointPath::from(root.path().join("2")).is_checkpoint_finalized(), Ok(true));
         assert_eq!(checkpointer.save(4, &number(4), &SaveOptions::new()), Ok(true));
-        assert_eq!(is_checkpoint_finalized(&CheckpointPath::from(root.path().join("3"))), Ok(true));
+        assert_eq!(CheckpointPath::from(root.path().join("3")).is_checkpoint_finalized(), Ok(true));
         assert_eq!(steps(&checkpointer), vec![1, 2, 3, 4]);
         assert_eq!(checkpointer.close(), Ok(()));
     }
@@ -1473,7 +1563,7 @@ mod tests {
         assert_eq!(checkpointer.save_async(5, number(5), SaveOptions::new()), Ok(true));
         assert_eq!(checkpointer.wait(), Err(barrier_failure(root.path(), "commit_complete", "5")));
         assert_eq!(steps(&checkpointer), vec![1, 5]);
-        assert_eq!(is_checkpoint_finalized(&CheckpointPath::from(root.path().join("5"))), Ok(true));
+        assert_eq!(CheckpointPath::from(root.path().join("5")).is_checkpoint_finalized(), Ok(true));
     }
 
     #[test]
@@ -1614,6 +1704,117 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpointer_load_async() {
+        let root = tempfile::tempdir().unwrap();
+        let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(
+            checkpointer.load_async(None, number_type()).unwrap_err(),
+            CheckpointError::MissingCheckpoint { message: format!("`{}` holds no checkpoint", root.path().display()) },
+        );
+
+        // Selecting the latest step joins the pending save before the read starts.
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+        assert_eq!(checkpointer.save_async(2, number(2), SaveOptions::new()), Ok(true));
+        let mut latest = checkpointer.load_async(None, number_type()).unwrap();
+        let mut first = checkpointer.load_async(Some(1), number_type()).unwrap();
+        assert_eq!(
+            checkpointer.load_async(Some(3), number_type()).unwrap_err(),
+            CheckpointError::MissingCheckpoint {
+                message: format!("step 3 has no checkpoint in `{}`", root.path().display()),
+            },
+        );
+
+        // The responses retain their results independently of the checkpointer and the files on disk.
+        assert_eq!(checkpointer.delete(1), Ok(()));
+        assert_eq!(checkpointer.close(), Ok(()));
+        assert_eq!(first.result(Some(Duration::from_secs(10))), Ok(number(1)));
+        assert_eq!(latest.result(Some(Duration::from_secs(10))), Ok(number(2)));
+    }
+
+    #[test]
+    fn test_checkpointer_load_async_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let context = failing_context(root.path(), &[("write_complete", "2")]);
+        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+        assert_eq!(checkpointer.save_async(2, number(2), SaveOptions::new()), Ok(true));
+        assert_eq!(
+            checkpointer.load_async(None, number_type()).unwrap_err(),
+            barrier_failure(root.path(), "write_complete", "2"),
+        );
+        assert_eq!(steps(&checkpointer), vec![1]);
+
+        // A read error belongs to the response. Waiting for saves leaves it available to the caller.
+        let mut response = checkpointer.load_async(None, ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(checkpointer.wait(), Ok(()));
+        assert_eq!(
+            response.result(None),
+            Err(CheckpointError::InvalidArray {
+                name: "$".to_string(),
+                message: "parameter `$` must have type `f32[]` but the stored array has type `i64[]`".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_checkpointer_load_async_panic() {
+        let root = tempfile::tempdir().unwrap();
+        let loading = ParameterizedOptions::new().with_names(|_| panic!("invalid mapping"));
+        let context = test_context().with_parameterized_options(loading);
+        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+
+        let mut response = checkpointer.load_async(None, number_type()).unwrap();
+        assert_eq!(
+            response.result(Some(Duration::from_secs(10))),
+            Err(CheckpointError::Panic { message: "invalid mapping".to_string() }),
+        );
+
+        // Unwinding must release the reader so deletion can proceed.
+        let (finished, completion) = sync_channel(1);
+        let writer = thread::spawn(move || finished.send(checkpointer.delete(1)).unwrap());
+        assert_eq!(completion.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        writer.join().unwrap();
+        assert!(!root.path().join("1").exists());
+    }
+
+    #[test]
+    fn test_checkpointer_load_async_preservation() {
+        let root = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let reader = barrier.clone();
+        let timeout = Some(Duration::from_secs(10));
+        let loading = ParameterizedOptions::new().with_names(move |path| {
+            reader.wait("reading", timeout).unwrap();
+            reader.wait("release", timeout).unwrap();
+            path.to_string()
+        });
+        let context = test_context().with_parameterized_options(loading);
+        let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
+        let mut checkpointer = Checkpointer::new(root.path(), context, options).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+
+        // Hold the reader between opening the checkpoint and restoring the array. Step 2 would remove step 1.
+        let mut response = checkpointer.load_async(None, number_type()).unwrap();
+        barrier.wait("reading", timeout).unwrap();
+        assert_eq!(checkpointer.save_async(2, number(2), SaveOptions::new()), Ok(true));
+        let (finished, completion) = sync_channel(1);
+        let writer = thread::spawn(move || {
+            let result = checkpointer.wait();
+            finished.send(result).unwrap();
+            checkpointer
+        });
+        let early = completion.recv_timeout(Duration::from_millis(50));
+        barrier.wait("release", timeout).unwrap();
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        assert_eq!(completion.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        let checkpointer = writer.join().unwrap();
+        assert_eq!(steps(&checkpointer), vec![2]);
+        assert!(!root.path().join("1").exists());
+        assert_eq!(response.result(timeout), Ok(number(1)));
+    }
+
+    #[test]
     fn test_checkpointer_load_checkpointable() {
         let root = tempfile::tempdir().unwrap();
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
@@ -1744,7 +1945,7 @@ mod tests {
         checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
 
         // Checkpoints that another process adds or removes appear after reloading.
-        save(root.path().join("5"), &number(5), &with_loss(0.1), &test_context()).unwrap();
+        test_context().save(root.path().join("5"), &number(5), &with_loss(0.1)).unwrap();
         fs::remove_file(root.path().join("1").join(STEP_METADATA_FILE_NAME)).unwrap();
         assert_eq!(steps(&checkpointer), vec![1]);
         assert_eq!(checkpointer.reload(), Ok(()));

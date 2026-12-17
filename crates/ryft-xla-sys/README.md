@@ -20,6 +20,12 @@ Use [`ryft-mlir`][ryft-mlir] to build an MLIR module and [`ryft-pjrt`][ryft-pjrt
 manage the lifetimes of native objects. For a Rust function written with Ryft array operations, [`ryft-xla`][ryft-xla]
 handles both steps.
 
+This document covers the following topics:
+
+- [Check that MLIR and PJRT are available](#example) and see [how the build works](#how-the-build-works).
+- Find [supported platforms](#precompiled-artifacts-and-supported-platforms) and [driver requirements](#dependencies).
+- Inspect the [archive contents](#native-archive-contract) or follow the [OpenXLA upgrade steps](#contribution).
+
 ## Example
 
 Before you [build a function in StableHLO][mlir-example] and [run it on the CPU][pjrt-example], you can check that your
