@@ -1,7 +1,7 @@
 //! Check a downloaded model against the release your code expects.
 //!
-//! A [`Manifest`] identifies a release by repository and revision. Keep its JSON alongside the model code so changes to
-//! the expected files and arrays are easy to review. [`Manifest::to_json`] puts each record on its own line.
+//! A [`Manifest`] identifies a release by repository and revision. Keep its JSON alongside the model code so changes
+//! to the expected files and arrays are easy to review. [`Manifest::to_json`] puts each record on its own line.
 //!
 //! Use [`Manifest::validate_file`] to check a local download against the recorded size and, when available, SHA-256
 //! digest. Without a digest, a change that preserves the file size can go undetected.
@@ -21,10 +21,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
 
-// TODO(eaplatanios): Review this module.
-
-/// Expected path, size and optional SHA-256 digest of a release file. [`Manifest::validate_file`] uses the path to
-/// select the record even if the local copy has a different name.
+/// Expected path, size and optional SHA-256 digest of a release file. [`Manifest::validate_file`] uses the path
+/// to select the record even if the local copy has a different name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRecord {
@@ -77,8 +75,8 @@ impl FileRecord {
 /// Identifies a release and records the files and arrays a model expects.
 ///
 /// To pin a known checkpoint, copy its array table with [`Self::from_checkpoint`] and add the release's [`FileRecord`]s
-/// with [`Self::with_files`]. To check another copy, load the saved manifest with [`Self::from_json`] and run the [file
-/// and array checks](self).
+/// with [`Self::with_files`]. To check another copy, load the saved manifest with [`Self::from_json`] and run the
+/// [file and array checks](self).
 ///
 /// You can embed a manifest in another document using Serde. Direct serialization and deserialization skip the checks
 /// for duplicate file paths, duplicate array names and invalid byte ranges. [`Self::from_json`] and [`Self::to_json`]
@@ -244,6 +242,7 @@ impl Manifest {
                 message: format!("array `{}` of the checkpoint is not recorded in the manifest", array.name()),
             });
         }
+
         Ok(())
     }
 
@@ -281,9 +280,11 @@ impl Manifest {
         if byte_count != record.byte_count() {
             return Err(CheckpointError::ManifestMismatch {
                 message: format!(
-                    "file `{release_path}` is recorded with {} bytes but `{}` holds {byte_count} bytes",
+                    "file `{}` is recorded with {} bytes but `{}` holds {} bytes",
+                    release_path,
                     record.byte_count(),
                     path.display(),
+                    byte_count,
                 ),
             });
         }
@@ -303,13 +304,16 @@ impl Manifest {
             if actual != expected {
                 return Err(CheckpointError::ManifestMismatch {
                     message: format!(
-                        "file `{release_path}` is recorded with SHA-256 digest `{expected}` but `{}` has digest \
-                         `{actual}`",
+                        "file `{}` is recorded with SHA-256 digest `{}` but `{}` has digest `{}`",
+                        release_path,
+                        expected,
                         path.display(),
+                        actual,
                     ),
                 });
             }
         }
+
         Ok(())
     }
 
@@ -324,10 +328,12 @@ impl Manifest {
                     message: format!("array `{}` is recorded more than once", array.name()),
                 });
             }
+
             array.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
-                message: format!("array `{}`: {message}", array.name()),
+                message: format!("array `{}`: {}", array.name(), message),
             })?;
         }
+
         Ok(names)
     }
 
