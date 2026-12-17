@@ -10,15 +10,13 @@ use thiserror::Error;
 
 use crate::CodecError;
 
-// TODO(eaplatanios): Review this module.
-
 /// A failure while saving, loading, validating, importing or deleting a checkpoint, including failures in a background
 /// thread or at a process barrier.
 ///
 /// A save can fail after publication, for example in
-/// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize). Use
-/// [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check whether readers
-/// can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
+/// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize).
+/// Use [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check whether
+/// readers can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
