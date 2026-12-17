@@ -25,7 +25,7 @@
 //! # Choosing When to Save
 //!
 //! Call [`Checkpointer::save`] or [`Checkpointer::save_async`] with the current step number and state. The
-//! [`SaveDecisionPolicy`] sees the proposed [`StepMetadata`], the checkpoint history and a [`DecisionContext`].
+//! [`SaveDecisionPolicy`] sees the proposed [`StepMetadata`], the checkpoint history and a [`SaveDecisionContext`].
 //! Synchronous saves wait for the previous save before consulting the policy. A single process calling
 //! [`Checkpointer::save_async`] can decide while the previous save runs. The default [`ContinuousCheckpointingPolicy`]
 //! skips that step. If the policy accepts it, the checkpointer waits for the previous save to finish.
@@ -94,84 +94,6 @@ pub const ROOT_METADATA_DIRECTORY_NAME: &str = "metadata";
 /// File that stores [`RootMetadata`] inside [`ROOT_METADATA_DIRECTORY_NAME`].
 pub const ROOT_METADATA_FILE_NAME: &str = "_ROOT_METADATA";
 
-/// A step number paired with its [`CheckpointMetadata`].
-///
-/// Call [`step()`](Self::step) to get the step number. [`Deref`] lets you call the checkpoint's accessors directly
-/// (e.g., `entry.path()` and `entry.metrics()`) or pass `&entry` to a function that takes
-/// `&ryft_checkpoints::CheckpointMetadata<M>`.
-///
-/// The history in [`Checkpointer::checkpoints`] and the policies use `M = ()`. A pending save can appear in the history
-/// before the writer creates [`PersistedCheckpointMetadata`].
-///
-/// For [`Checkpointer::state_metadata`] and [`Checkpointer::checkpointable_metadata`], the [`CheckpointableInspector`]
-/// determines `M`. [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. All
-/// three queries wait for any pending save.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StepMetadata<M = ()> {
-    /// Step number supplied by the caller or parsed from the directory name.
-    step: u64,
-
-    /// Path, timestamps, custom metadata, metrics and query result for this checkpoint.
-    checkpoint: CheckpointMetadata<M>,
-}
-
-impl StepMetadata {
-    /// Describes a save of `step` at `path` that started at `initialization_timestamp_nanoseconds` nanoseconds since
-    /// the Unix epoch. The new entry has no commit time or metrics and uses [`serde_json::Value::Null`] for custom
-    /// metadata.
-    #[inline]
-    pub fn new(step: u64, path: CheckpointPath, initialization_timestamp_nanoseconds: u64) -> Self {
-        Self { step, checkpoint: CheckpointMetadata::pending(path, initialization_timestamp_nanoseconds) }
-    }
-
-    /// Combines `step` and `path` with the timestamps, custom metadata and metrics from `persisted`.
-    fn from_persisted_metadata(step: u64, path: CheckpointPath, persisted: &PersistedCheckpointMetadata) -> Self {
-        Self { step, checkpoint: CheckpointMetadata::new(path, (), persisted) }
-    }
-}
-
-impl<M> StepMetadata<M> {
-    /// Records the commit time in nanoseconds since the Unix epoch.
-    #[inline]
-    pub fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
-        Self { checkpoint: self.checkpoint.with_commit_timestamp_nanoseconds(commit_timestamp_nanoseconds), ..self }
-    }
-
-    /// Replaces the custom JSON for this step.
-    #[inline]
-    pub fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
-        Self { checkpoint: self.checkpoint.with_custom_metadata(custom_metadata), ..self }
-    }
-
-    /// Sets the metrics for this step. Pass [`None`] to clear them.
-    #[inline]
-    pub fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
-        Self { checkpoint: self.checkpoint.with_metrics(metrics), ..self }
-    }
-
-    /// Attaches the query result `metadata`, replacing any previous result and preserving all other details of the
-    /// step.
-    #[inline]
-    pub fn with_metadata<N>(self, metadata: N) -> StepMetadata<N> {
-        StepMetadata { step: self.step, checkpoint: self.checkpoint.with_metadata(metadata) }
-    }
-
-    /// Returns the step number.
-    #[inline]
-    pub fn step(&self) -> u64 {
-        self.step
-    }
-}
-
-impl<M> Deref for StepMetadata<M> {
-    type Target = CheckpointMetadata<M>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.checkpoint
-    }
-}
-
 /// Custom JSON shared by all checkpoints in a run. The [`Checkpointer`] stores it in [`ROOT_METADATA_FILE_NAME`]
 /// under [`ROOT_METADATA_DIRECTORY_NAME`], separately from the metadata of any one step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -225,12 +147,90 @@ impl RootMetadata {
     }
 }
 
+/// A step number paired with its [`CheckpointMetadata`].
+///
+/// Call [`step()`](Self::step) to get the step number. [`Deref`] lets you call the checkpoint's accessors directly
+/// (e.g., `entry.path()` and `entry.metrics()`) or pass `&entry` to a function that takes
+/// `&ryft_checkpoints::CheckpointMetadata<M>`.
+///
+/// The history in [`Checkpointer::checkpoints`] and the policies use `M = ()`. A pending save can appear in the history
+/// before the writer creates [`PersistedCheckpointMetadata`].
+///
+/// For [`Checkpointer::state_metadata`] and [`Checkpointer::checkpointable_metadata`], the [`CheckpointableInspector`]
+/// determines `M`. [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. All
+/// three queries wait for any pending save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepMetadata<M = ()> {
+    /// Step number supplied by the caller or parsed from the directory name.
+    step: u64,
+
+    /// Path, timestamps, custom metadata, metrics and query result for this checkpoint.
+    checkpoint: CheckpointMetadata<M>,
+}
+
+impl StepMetadata {
+    /// Describes a save of `step` at `path` that started at `initialization_timestamp_nanoseconds` nanoseconds since
+    /// the Unix epoch. The new entry has no commit time or metrics and uses [`serde_json::Value::Null`] for custom
+    /// metadata.
+    #[inline]
+    pub fn new(step: u64, path: CheckpointPath, initialization_timestamp_nanoseconds: u64) -> Self {
+        Self { step, checkpoint: CheckpointMetadata::pending(path, initialization_timestamp_nanoseconds) }
+    }
+
+    /// Combines `step` and `path` with the timestamps, custom metadata and metrics from `persisted`.
+    fn from_persisted_metadata(step: u64, path: CheckpointPath, persisted: &PersistedCheckpointMetadata) -> Self {
+        Self { step, checkpoint: CheckpointMetadata::new(path, (), persisted) }
+    }
+}
+
+impl<M> StepMetadata<M> {
+    /// Attaches the query result `metadata`, replacing any previous result and preserving all other details
+    /// of the step.
+    #[inline]
+    pub fn with_metadata<N>(self, metadata: N) -> StepMetadata<N> {
+        StepMetadata { step: self.step, checkpoint: self.checkpoint.with_metadata(metadata) }
+    }
+
+    /// Sets the metrics for this step. Pass [`None`] to clear them.
+    #[inline]
+    pub fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
+        Self { checkpoint: self.checkpoint.with_metrics(metrics), ..self }
+    }
+
+    /// Records the commit time in nanoseconds since the Unix epoch.
+    #[inline]
+    pub fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
+        Self { checkpoint: self.checkpoint.with_commit_timestamp_nanoseconds(commit_timestamp_nanoseconds), ..self }
+    }
+
+    /// Replaces the custom JSON for this step.
+    #[inline]
+    pub fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
+        Self { checkpoint: self.checkpoint.with_custom_metadata(custom_metadata), ..self }
+    }
+
+    /// Returns the step number.
+    #[inline]
+    pub fn step(&self) -> u64 {
+        self.step
+    }
+}
+
+impl<M> Deref for StepMetadata<M> {
+    type Target = CheckpointMetadata<M>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.checkpoint
+    }
+}
+
 /// What a [`SaveDecisionPolicy`] knows about an ongoing save and an upcoming preemption.
 ///
 /// When several processes synchronize at barriers, [`Checkpointer`] reports no save in progress. Each process waits
 /// for the previous save before deciding on the next one, so local completion times cannot affect the decision.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DecisionContext {
+pub struct SaveDecisionContext {
     /// Step of the asynchronous save in progress, if any.
     in_progress_step: Option<u64>,
 
@@ -238,7 +238,7 @@ pub struct DecisionContext {
     reached_preemption: bool,
 }
 
-impl DecisionContext {
+impl SaveDecisionContext {
     /// Creates a context with no save in progress and no preemption notice.
     #[inline]
     pub fn new() -> Self {
@@ -280,10 +280,10 @@ impl DecisionContext {
 
 /// A flag that tells the [`Checkpointer`] about an upcoming preemption.
 ///
-/// Pass a clone to [`CheckpointerOptions::with_preemption_signal`] and keep another in the code that receives the
-/// notice. Ryft installs no signal handler. Calling [`Self::notify`] on any clone sets
-/// [`DecisionContext::reached_preemption`] for subsequent save decisions until you call [`Self::reset`]. The flag alone
-/// never starts a save.
+/// Pass a clone to [`CheckpointerOptions::with_preemption_signal`] and keep another in the code
+/// that receives the notice. Ryft installs no signal handler. Calling [`Self::notify`] on any clone sets
+/// [`SaveDecisionContext::reached_preemption`] for subsequent save decisions until you call [`Self::reset`].
+/// The flag alone never starts a save.
 #[derive(Clone, Debug, Default)]
 pub struct PreemptionSignal {
     /// All clones observe the same notification and reset.
@@ -327,11 +327,11 @@ pub trait SaveDecisionPolicy: Send + Sync {
     ///
     /// # Parameters
     ///
-    ///   - `step`: Proposed step number, destination and time of the decision. The checkpointer supplies [`None`] for
-    ///     the metrics even if the caller provided metrics to save.
+    ///   - `step`: Proposed step number, destination and time of the decision. The checkpointer supplies [`None`]
+    ///     for the metrics even if the caller provided metrics to save.
     ///   - `previous`: Checkpoints in increasing step order, including any provisional entry for a background save.
     ///   - `context`: Whether a save is in progress and whether the process has received a preemption notice.
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool;
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool;
 }
 
 /// [`SaveDecisionPolicy`] that accepts multiples of a fixed interval, including step zero.
@@ -357,7 +357,8 @@ impl FixedIntervalPolicy {
 }
 
 impl SaveDecisionPolicy for FixedIntervalPolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    #[inline]
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         let _ = (previous, context);
         step.step().is_multiple_of(self.interval)
     }
@@ -379,7 +380,8 @@ impl SpecificStepsPolicy {
 }
 
 impl SaveDecisionPolicy for SpecificStepsPolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    #[inline]
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         let _ = (previous, context);
         self.steps.contains(&step.step())
     }
@@ -391,7 +393,8 @@ impl SaveDecisionPolicy for SpecificStepsPolicy {
 pub struct InitialSavePolicy;
 
 impl SaveDecisionPolicy for InitialSavePolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    #[inline]
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         let _ = (step, context);
         previous.is_empty()
     }
@@ -399,12 +402,12 @@ impl SaveDecisionPolicy for InitialSavePolicy {
 
 /// [`SaveDecisionPolicy`] that saves as often as possible between optional target steps.
 ///
-/// By default the policy accepts a new step whenever no save is running. Use [`Self::with_target_interval_steps`] to
+/// By default, the policy accepts a new step whenever no save is running. Use [`Self::with_target_interval_steps`] to
 /// give regularly spaced steps priority. For example, with a target every 10 steps and a deferral window of 2, the
-/// policy skips steps 8 and 9 if a checkpoint already exists. It accepts step 10 even if a save is still running. The
-/// checkpointer waits for that save to finish and never cancels it.
+/// policy skips steps 8 and 9 if a checkpoint already exists. It accepts step 10 even if a save is still running.
+/// The checkpointer waits for that save to finish and never cancels it.
 ///
-/// The first matching rule decides the outcome.
+/// The first matching rule decides the outcome:
 ///
 ///   1. Accept a target step, even if the minimum time between saves has not elapsed.
 ///   2. Skip the step if a save is running.
@@ -452,11 +455,12 @@ impl ContinuousCheckpointingPolicy {
 }
 
 impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         let target = self.target_interval_steps.and_then(|interval| step.step().checked_next_multiple_of(interval));
         if target == Some(step.step()) {
             return true;
         }
+
         if context.is_saving_in_progress() {
             return false;
         }
@@ -476,20 +480,21 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that accepts each step while [`DecisionContext::reached_preemption`] is true. Saving leaves
-/// the flag set until someone calls [`PreemptionSignal::reset`].
+/// [`SaveDecisionPolicy`] that accepts each step while [`SaveDecisionContext::reached_preemption`] is true.
+/// Saving leaves the flag set until someone calls [`PreemptionSignal::reset`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PreemptionCheckpointingPolicy;
 
 impl SaveDecisionPolicy for PreemptionCheckpointingPolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    #[inline]
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         let _ = (step, previous);
         context.reached_preemption()
     }
 }
 
-/// [`SaveDecisionPolicy`] that accepts a step as soon as any of its policies accepts it. An empty list rejects every
-/// step.
+/// [`SaveDecisionPolicy`] that accepts a step as soon as any of its policies accepts it.
+/// An empty list rejects every step.
 pub struct AnySavePolicy {
     /// Policies to consult in order.
     policies: Vec<Box<dyn SaveDecisionPolicy>>,
@@ -504,10 +509,13 @@ impl AnySavePolicy {
 }
 
 impl SaveDecisionPolicy for AnySavePolicy {
-    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+    #[inline]
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &SaveDecisionContext) -> bool {
         self.policies.iter().any(|policy| policy.should_save(step, previous, context))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Selects checkpoints to keep after the [`Checkpointer`] publishes a new step.
 ///
@@ -803,9 +811,9 @@ impl CheckpointerOptions {
         self
     }
 
-    /// Reports `preemption_signal` to the save policy through [`DecisionContext::reached_preemption`]. The policy still
-    /// decides whether to save. To accept steps during preemption, combine [`PreemptionCheckpointingPolicy`] with your
-    /// usual policy in [`AnySavePolicy`].
+    /// Reports `preemption_signal` to the save policy through [`SaveDecisionContext::reached_preemption`]. The policy
+    /// still decides whether to save. To accept steps during preemption, combine [`PreemptionCheckpointingPolicy`] with
+    /// your usual policy in [`AnySavePolicy`].
     #[inline]
     pub fn with_preemption_signal(mut self, preemption_signal: PreemptionSignal) -> Self {
         self.preemption_signal = Some(preemption_signal);
@@ -1394,7 +1402,7 @@ impl<H> Checkpointer<H> {
         let path = self.directory.join(self.options.step_name_format().render_name(step));
         if !force {
             let proposed = StepMetadata::new(step, path.clone(), timestamp_nanoseconds());
-            let context = DecisionContext::new()
+            let context = SaveDecisionContext::new()
                 .with_in_progress_step(in_progress_step)
                 .with_reached_preemption(self.reached_preemption());
             if !self.options.save_decision_policy().should_save(&proposed, &self.checkpoints, &context) {
@@ -1638,27 +1646,6 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata_new() {
-        let metadata = StepMetadata::new(3, CheckpointPath::local("root/3"), 10_000_000_000)
-            .with_custom_metadata(json!("note"))
-            .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])));
-        assert_eq!(metadata.step(), 3);
-        assert_eq!(metadata.path(), &CheckpointPath::local("root/3"));
-        assert_eq!(metadata.metadata(), &());
-        assert_eq!(metadata.initialization_timestamp_nanoseconds(), 10_000_000_000);
-        assert_eq!(metadata.commit_timestamp_nanoseconds(), None);
-        assert_eq!(metadata.custom_metadata(), &json!("note"));
-        assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
-
-        let committed = metadata.with_commit_timestamp_nanoseconds(20_000_000_000).with_metadata("state");
-        assert_eq!(committed.commit_timestamp_nanoseconds(), Some(20_000_000_000));
-        assert_eq!(committed.metadata(), &"state");
-        assert_eq!(committed.step(), 3);
-        assert_eq!(committed.metric("loss"), Some(0.5));
-        assert_eq!(committed.with_metrics(None).metrics(), None);
-    }
-
-    #[test]
     fn test_root_metadata_read() {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
@@ -1688,8 +1675,52 @@ mod tests {
     }
 
     #[test]
-    fn test_decision_context_new() {
-        let context = DecisionContext::new();
+    fn test_step_metadata_new() {
+        let metadata = StepMetadata::new(3, CheckpointPath::local("root/3"), 10);
+        assert_eq!(metadata.step(), 3);
+        assert_eq!(metadata.path(), &CheckpointPath::local("root/3"));
+        assert_eq!(metadata.metadata(), &());
+        assert_eq!(metadata.metrics(), None);
+        assert_eq!(metadata.initialization_timestamp_nanoseconds(), 10);
+        assert_eq!(metadata.commit_timestamp_nanoseconds(), None);
+        assert_eq!(metadata.custom_metadata(), &json!(null));
+    }
+
+    #[test]
+    fn test_step_metadata_with_metadata() {
+        let metadata = checkpoint(3, 10, Some(0.5)).with_metadata("state");
+        assert_eq!(metadata.step(), 3);
+        assert_eq!(metadata.metadata(), &"state");
+        assert_eq!(metadata.metric("loss"), Some(0.5));
+    }
+
+    #[test]
+    fn test_step_metadata_with_metrics() {
+        let metrics = BTreeMap::from([("loss".to_string(), 0.5)]);
+        let metadata = StepMetadata::new(3, CheckpointPath::local("root/3"), 10).with_metrics(Some(metrics.clone()));
+        assert_eq!(metadata.metrics(), Some(&metrics));
+        assert_eq!(metadata.with_metrics(None).metrics(), None);
+    }
+
+    #[test]
+    fn test_step_metadata_with_commit_timestamp_nanoseconds() {
+        let metadata = StepMetadata::new(3, CheckpointPath::local("root/3"), 10);
+        let committed = metadata.with_commit_timestamp_nanoseconds(20);
+        assert_eq!(committed.step(), 3);
+        assert_eq!(committed.initialization_timestamp_nanoseconds(), 10);
+        assert_eq!(committed.commit_timestamp_nanoseconds(), Some(20));
+    }
+
+    #[test]
+    fn test_step_metadata_with_custom_metadata() {
+        let metadata = checkpoint(3, 10, None).with_custom_metadata(json!("note"));
+        assert_eq!(metadata.step(), 3);
+        assert_eq!(metadata.custom_metadata(), &json!("note"));
+    }
+
+    #[test]
+    fn test_save_decision_context_new() {
+        let context = SaveDecisionContext::new();
         assert!(!context.is_saving_in_progress());
         assert_eq!(context.in_progress_step(), None);
         assert!(!context.reached_preemption());
@@ -1725,8 +1756,9 @@ mod tests {
     #[test]
     fn test_fixed_interval_policy_should_save() {
         let policy = FixedIntervalPolicy::new(5).unwrap();
+        let context = SaveDecisionContext::new();
         assert_eq!(
-            [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &context)),
             [true, false, true, false, true],
         );
     }
@@ -1734,42 +1766,41 @@ mod tests {
     #[test]
     fn test_specific_steps_policy_should_save() {
         let policy = SpecificStepsPolicy::new([7, 2, 7]);
+        let context = SaveDecisionContext::new();
         assert_eq!(
-            [1, 2, 7, 8].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [1, 2, 7, 8].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &context)),
             [false, true, true, false],
         );
     }
 
     #[test]
     fn test_initial_save_policy_should_save() {
-        assert!(InitialSavePolicy.should_save(&checkpoint(5, 0, None), &[], &DecisionContext::new()));
-        assert!(!InitialSavePolicy.should_save(
-            &checkpoint(5, 0, None),
-            &[checkpoint(1, 0, None)],
-            &DecisionContext::new(),
-        ));
+        let context = SaveDecisionContext::new();
+        assert!(InitialSavePolicy.should_save(&checkpoint(5, 0, None), &[], &context));
+        assert!(!InitialSavePolicy.should_save(&checkpoint(5, 0, None), &[checkpoint(1, 0, None)], &context,));
     }
 
     #[test]
     fn test_continuous_checkpointing_policy_should_save() {
         let previous = [checkpoint(1, 100, None), checkpoint(2, 200, None)];
         let unlimited = ContinuousCheckpointingPolicy::new(None);
-        assert!(unlimited.should_save(&checkpoint(3, 200, None), &previous, &DecisionContext::new()));
+        let context = SaveDecisionContext::new();
+        assert!(unlimited.should_save(&checkpoint(3, 200, None), &previous, &context));
 
         // The latest checkpoint is at 200 seconds. The next save qualifies at 260 seconds, and a clock that runs
         // backward must never satisfy the minimum interval.
         let limited = ContinuousCheckpointingPolicy::new(Some(Duration::from_secs(60)));
-        assert!(limited.should_save(&checkpoint(3, 0, None), &[], &DecisionContext::new()));
-        assert!(!limited.should_save(&checkpoint(3, 259, None), &previous, &DecisionContext::new()));
-        assert!(limited.should_save(&checkpoint(3, 260, None), &previous, &DecisionContext::new()));
-        assert!(!limited.should_save(&checkpoint(3, 150, None), &previous, &DecisionContext::new()));
+        assert!(limited.should_save(&checkpoint(3, 0, None), &[], &context));
+        assert!(!limited.should_save(&checkpoint(3, 259, None), &previous, &context));
+        assert!(limited.should_save(&checkpoint(3, 260, None), &previous, &context));
+        assert!(!limited.should_save(&checkpoint(3, 150, None), &previous, &context));
     }
 
     #[test]
     fn test_continuous_checkpointing_policy_should_save_target_interval() {
         let previous = [checkpoint(1, 100, None)];
-        let idle = DecisionContext::new();
-        let busy = DecisionContext::new().with_in_progress_step(Some(1));
+        let idle = SaveDecisionContext::new();
+        let busy = SaveDecisionContext::new().with_in_progress_step(Some(1));
         let policy = ContinuousCheckpointingPolicy::new(Some(Duration::from_secs(60)))
             .with_target_interval_steps(Some(10))
             .with_deferral_window_steps(Some(2));
@@ -1799,7 +1830,7 @@ mod tests {
 
     #[test]
     fn test_preemption_checkpointing_policy_should_save() {
-        let context = DecisionContext::new();
+        let context = SaveDecisionContext::new();
         assert!(!PreemptionCheckpointingPolicy.should_save(&checkpoint(3, 0, None), &[], &context));
         assert!(PreemptionCheckpointingPolicy.should_save(
             &checkpoint(3, 0, None),
@@ -1814,11 +1845,12 @@ mod tests {
             Box::new(FixedIntervalPolicy::new(10).unwrap()),
             Box::new(SpecificStepsPolicy::new([3])),
         ]);
+        let context = SaveDecisionContext::new();
         assert_eq!(
-            [3, 4, 10].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [3, 4, 10].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &context)),
             [true, false, true],
         );
-        assert!(!AnySavePolicy::new(Vec::new()).should_save(&checkpoint(0, 0, None), &[], &DecisionContext::new()));
+        assert!(!AnySavePolicy::new(Vec::new()).should_save(&checkpoint(0, 0, None), &[], &context));
     }
 
     #[test]
@@ -1947,7 +1979,7 @@ mod tests {
         assert_eq!(options.custom_metadata(), None);
         assert!(options.preemption_signal().is_none());
 
-        let (step, context) = (checkpoint(3, 0, None), DecisionContext::new());
+        let (step, context) = (checkpoint(3, 0, None), SaveDecisionContext::new());
         assert!(options.save_decision_policy().should_save(&step, &[], &context));
         assert_eq!(options.preservation_policy().should_preserve(&[checkpoint(1, 0, None)]), vec![true]);
 

@@ -211,9 +211,9 @@ pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata};
 pub use management::{
     AnyPreservationPolicy, AnySavePolicy, BestN, Checkpointer, CheckpointerOptions, ContinuousCheckpointingPolicy,
-    DecisionContext, EveryNSeconds, EveryNSteps, FixedIntervalPolicy, InitialSavePolicy, LatestN, MetricMode,
-    PreemptionCheckpointingPolicy, PreemptionSignal, PreservationPolicy, PreserveAll, RootMetadata, SaveDecisionPolicy,
-    SpecificStepsPolicy, StepMetadata,
+    EveryNSeconds, EveryNSteps, FixedIntervalPolicy, InitialSavePolicy, LatestN, MetricMode,
+    PreemptionCheckpointingPolicy, PreemptionSignal, PreservationPolicy, PreserveAll, RootMetadata,
+    SaveDecisionContext, SaveDecisionPolicy, SpecificStepsPolicy, StepMetadata,
 };
 pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
