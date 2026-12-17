@@ -164,6 +164,14 @@ The `ryft` crate enables `checkpoints` and `xla` by default. Together they expos
 support, the XLA array handler and the process barrier. Enable `object-store` or `zarr` for the corresponding storage
 options.
 
+When you delete a checkpoint, Ryft removes its commit marker and step metadata before deleting the arrays. On an
+object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
+directory copies several objects at once and deletes the originals only after every copy succeeds.
+
+When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
+batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into`
+also accepts iterators that borrow data local to the calling thread.
+
 ## Restoring Sharded Arrays
 
 Pass `XlaArrayHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the

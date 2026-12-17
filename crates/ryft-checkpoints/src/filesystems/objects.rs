@@ -8,10 +8,16 @@
 //! such as `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
 //! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
 //!
-//! Creating a directory only checks the path. A directory appears when an object exists below its prefix. The store
-//! root always exists. Removing a directory deletes all objects below it, including keys that listings skip. Renaming
-//! copies each object before deleting the originals. A failed copy can leave a partial destination, and a failed
-//! deletion can leave part of the source behind.
+//! Creating a directory only checks the path. The store root always exists. For other paths, [`FileSystem::is_directory`]
+//! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children.
+//!
+//! Before removing or renaming a path, Ryft checks for an object at that exact key and collects all descendant keys,
+//! including those that listings skip. A failed listing leaves the store untouched. Ryft passes the keys to the store
+//! together so it can delete them in batches.
+//!
+//! A rename copies several objects concurrently and deletes the originals only after every copy succeeds. A failed
+//! copy can leave a partial destination, and a failed deletion can leave part of the source behind. The copy limit is
+//! independent of [`ObjectStoreFileSystem::with_read_concurrency`].
 //!
 //! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish
 //! a checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
@@ -31,19 +37,18 @@
 //! # Calling From Async Code
 //!
 //! [`FileSystem`] calls are synchronous. The file system drives the asynchronous object store on a private
-//! single-threaded [Tokio](https://tokio.rs) runtime shared with its writers. Inside another Tokio runtime it uses a
-//! scoped helper thread to avoid nesting blocking runtime calls, which could panic. The caller still waits for that
-//! thread. In async code, move checkpointing to a blocking task so other tasks can keep running.
+//! single-threaded [Tokio](https://tokio.rs) runtime shared with its writers. Each operation enters that runtime at
+//! most once, even when it needs several requests. Inside another Tokio runtime, one scoped helper thread runs the
+//! whole operation to avoid nesting blocking runtime calls, which could panic. The caller waits for that thread. In
+//! async code, move checkpointing to a blocking task so other tasks can keep running.
 
 use std::fmt::{Debug, Formatter};
-use std::future::poll_fn;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 
+use futures_util::{StreamExt, TryStreamExt, future, stream};
 use object_store::path::{Path as ObjectPath, PathPart};
 use object_store::{
     Error as ObjectStoreError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutPayloadMut,
@@ -72,6 +77,9 @@ pub struct ObjectStoreFileSystem {
 }
 
 impl ObjectStoreFileSystem {
+    /// Bounds the number of server-side copies in a rename independently of range reads.
+    const COPY_CONCURRENCY: usize = 8;
+
     /// Creates an [`ObjectStoreFileSystem`] rooted at `store` with a private runtime and no key prefix.
     ///
     /// # Errors
@@ -143,6 +151,60 @@ impl ObjectStoreFileSystem {
         Ok(key)
     }
 
+    /// Checks the exact key. The store root is a directory and cannot hold an object.
+    async fn object_exists(&self, key: &ObjectPath) -> Result<bool, ObjectStoreError> {
+        if key.is_root() {
+            return Ok(false);
+        }
+        match self.store.head(key).await {
+            Ok(_) => Ok(true),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One descendant proves the directory exists, even if its name cannot be decoded by [`FileSystem::list`].
+    async fn directory_exists(&self, key: &ObjectPath) -> Result<bool, ObjectStoreError> {
+        Ok(key.is_root() || self.store.list(Some(key)).try_next().await?.is_some())
+    }
+
+    /// Checks for a file first so an exact match needs no listing.
+    async fn path_exists(&self, key: &ObjectPath) -> Result<bool, ObjectStoreError> {
+        Ok(self.object_exists(key).await? || self.directory_exists(key).await?)
+    }
+
+    /// Collects raw keys before removal or rename so a listing error leaves the store untouched. An object such as
+    /// `run` can coexist with `run/state`, but the recursive listing only returns descendants.
+    async fn keys_for_path(&self, path: &Path, key: &ObjectPath) -> Result<Vec<ObjectPath>, CheckpointError> {
+        let prefix = (!key.is_root()).then_some(key);
+        let descendants = self.store.list(prefix).map_ok(|object| object.location).try_collect::<Vec<_>>();
+
+        let (exists, mut keys) = future::try_join(self.object_exists(key), descendants)
+            .await
+            .map_err(|error| self.error(path, error))?;
+
+        if exists {
+            keys.push(key.clone());
+        }
+
+        if keys.is_empty() {
+            return Err(self.error(path, "no such file or directory"));
+        }
+
+        Ok(keys)
+    }
+
+    /// Lets the store batch deletes and checks every result without collecting the returned keys.
+    async fn delete_keys(&self, path: &Path, keys: Vec<ObjectPath>) -> Result<(), CheckpointError> {
+        let keys = stream::iter(keys.into_iter().map(Ok)).boxed();
+        self.store
+            .delete_stream(keys)
+            .map_ok(drop)
+            .try_collect()
+            .await
+            .map_err(|error| self.error(path, error))
+    }
+
     /// The store rejects empty requests, so check their offset with a size query.
     async fn validate_empty_range(&self, path: &Path, key: &ObjectPath, offset: u64) -> Result<(), CheckpointError> {
         let size = self.store.head(key).await.map_err(|error| self.error(path, error))?.size;
@@ -170,8 +232,7 @@ impl ObjectStoreFileSystem {
         let response = self.store.get_opts(key, options).await.map_err(|error| self.error(path, error))?;
         let mut stream = response.into_stream();
         let mut written = 0;
-        while let Some(part) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
-            let part = part.map_err(|error| self.error(path, error))?;
+        while let Some(part) = stream.try_next().await.map_err(|error| self.error(path, error))? {
             let end = written + part.len();
             if end > buffer.len() {
                 return validate_read_length(path, buffer.len(), end);
@@ -182,45 +243,6 @@ impl ObjectStoreFileSystem {
         }
 
         validate_read_length(path, buffer.len(), written)
-    }
-
-    /// Keeps up to [`Self::read_concurrency`] requests in flight. The range iterator stays on the calling thread,
-    /// so only the reads themselves need to be [`Send`].
-    fn read_concurrently<'a, F: Send + Future<Output = Result<(), CheckpointError>>>(
-        &self,
-        path: &Path,
-        ranges: &mut dyn Iterator<Item = Range<u64>>,
-        buffer: &'a mut [u8],
-        mut read: impl FnMut(Range<u64>, &'a mut [u8]) -> F,
-    ) -> Result<(), CheckpointError> {
-        let mut pending = Vec::new();
-        read_ranges(path, ranges, buffer, |range, bytes| {
-            pending.push(Box::pin(read(range, bytes)));
-            if pending.len() == self.read_concurrency {
-                self.block_on(wait_for_reads(&mut pending, self.read_concurrency - 1))?;
-            }
-            Ok(())
-        })?;
-
-        if !pending.is_empty() {
-            self.block_on(wait_for_reads(&mut pending, 0))?;
-        }
-
-        Ok(())
-    }
-
-    /// Walks the directory tree to collect every key strictly below `key`. Removal and rename need even the keys that
-    /// cannot be decoded as checkpoint names.
-    fn keys_below(&self, key: &ObjectPath) -> Result<Vec<ObjectPath>, ObjectStoreError> {
-        let mut keys = Vec::new();
-        let mut pending = vec![key.clone()];
-        while let Some(directory) = pending.pop() {
-            let prefix = (!directory.is_root()).then_some(&directory);
-            let listing = self.block_on(self.store.list_with_delimiter(prefix))?;
-            keys.extend(listing.objects.into_iter().map(|object| object.location));
-            pending.extend(listing.common_prefixes);
-        }
-        Ok(keys)
     }
 
     /// Runs `future` to completion. If the caller already has a Tokio runtime, a scoped thread drives our runtime so
@@ -271,25 +293,12 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
         let key = self.key(path)?;
-        if key.is_root() {
-            return Ok(true);
-        }
-
-        match self.block_on(self.store.head(&key)) {
-            Ok(_) => Ok(true),
-            Err(ObjectStoreError::NotFound { .. }) => self.is_directory(path),
-            Err(error) => Err(self.error(path, error)),
-        }
+        self.block_on(self.path_exists(&key)).map_err(|error| self.error(path, error))
     }
 
     fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError> {
         let key = self.key(path)?;
-        if key.is_root() {
-            return Ok(true);
-        }
-        let listing =
-            self.block_on(self.store.list_with_delimiter(Some(&key))).map_err(|error| self.error(path, error))?;
-        Ok(!listing.objects.is_empty() || !listing.common_prefixes.is_empty())
+        self.block_on(self.directory_exists(&key)).map_err(|error| self.error(path, error))
     }
 
     fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
@@ -314,61 +323,32 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
-        let mut keys = self.keys_below(&key).map_err(|error| self.error(path, error))?;
-
-        // Keys such as `run` and `run/state` can coexist. The listing only covers descendants.
-        if !key.is_root() {
-            match self.block_on(self.store.head(&key)) {
-                Ok(_) => keys.push(key),
-                Err(ObjectStoreError::NotFound { .. }) => {}
-                Err(error) => return Err(self.error(path, error)),
-            }
-        }
-
-        if keys.is_empty() {
-            return Err(self.error(path, "no such file or directory"));
-        }
-
-        for key in keys {
-            self.block_on(self.store.delete(&key)).map_err(|error| self.error(path, error))?;
-        }
-
-        Ok(())
+        self.block_on(async {
+            let keys = self.keys_for_path(path, &key).await?;
+            self.delete_keys(path, keys).await
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
         let from_key = self.key(from)?;
         let to_key = self.key(to)?;
-        if self.exists(to)? {
-            return Err(self.error(to, "the destination already exists"));
-        }
+        self.block_on(async {
+            if self.path_exists(&to_key).await.map_err(|error| self.error(to, error))? {
+                return Err(self.error(to, "the destination already exists"));
+            }
 
-        let mut moves = Vec::new();
-        match self.block_on(self.store.head(&from_key)) {
-            Ok(_) => moves.push((from_key.clone(), to_key.clone())),
-            Err(ObjectStoreError::NotFound { .. }) => {}
-            Err(error) => return Err(self.error(from, error)),
-        }
+            // A failed copy must leave the source complete. Defer all deletes until the last copy succeeds.
+            let keys = self.keys_for_path(from, &from_key).await?;
+            stream::iter(keys.iter().map(Ok))
+                .try_for_each_concurrent(Self::COPY_CONCURRENCY, |source| {
+                    let destination = source.prefix_match(&from_key).unwrap().fold(to_key.clone(), ObjectPath::join);
+                    async move { self.store.copy(source, &destination).await }
+                })
+                .await
+                .map_err(|error| self.error(to, error))?;
 
-        for key in self.keys_below(&from_key).map_err(|error| self.error(from, error))? {
-            let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), ObjectPath::join);
-            moves.push((key, destination));
-        }
-
-        if moves.is_empty() {
-            return Err(self.error(from, "no such file or directory"));
-        }
-
-        // A failed copy must leave the source complete. Defer all deletes until the last copy succeeds.
-        for (source, destination) in &moves {
-            self.block_on(self.store.copy(source, destination)).map_err(|error| self.error(to, error))?;
-        }
-
-        for (source, _) in &moves {
-            self.block_on(self.store.delete(source)).map_err(|error| self.error(from, error))?;
-        }
-
-        Ok(())
+            self.delete_keys(from, keys).await
+        })
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
@@ -402,11 +382,13 @@ impl FileSystem for ObjectStoreFileSystem {
     fn read_ranges_into(
         &self,
         path: &Path,
-        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
-        self.read_concurrently(path, ranges, buffer, |range, bytes| self.read_into(path, &key, range, bytes))
+        let requests = stream::iter(read_ranges(path, ranges, buffer))
+            .try_for_each_concurrent(self.read_concurrency, |(range, bytes)| self.read_into(path, &key, range, bytes));
+        self.block_on(requests)
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -415,29 +397,29 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
-        if bytes.len() > ObjectWriter::PART_BYTE_SIZE {
-            let mut writer = self.writer(path)?;
-            writer.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
-            return writer.finish();
-        }
-
         let key = self.key(path)?;
-        self.block_on(self.store.put(&key, PutPayload::from(bytes.to_vec())))
-            .map_err(|error| self.error(path, error))?;
+        self.block_on(async {
+            if bytes.len() <= ObjectWriter::PART_BYTE_SIZE {
+                return self
+                    .store
+                    .put(&key, bytes.to_vec().into())
+                    .await
+                    .map(drop)
+                    .map_err(|error| self.error(path, error));
+            }
 
-        Ok(())
+            let mut writer = ObjectWriter::new(self, path, key);
+            let mut parts = bytes.chunks(ObjectWriter::PART_BYTE_SIZE);
+            while let Some(part) = parts.next() {
+                writer.upload_part(part.to_vec().into(), parts.len() == 0).await?;
+            }
+
+            Ok(())
+        })
     }
 
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        let key = self.key(path)?;
-        Ok(Box::new(ObjectWriter {
-            filesystem: self.clone(),
-            path: path.to_path_buf(),
-            key,
-            bytes: PutPayloadMut::new(),
-            upload: None,
-            failure: None,
-        }))
+        Ok(Box::new(ObjectWriter::new(self, path, self.key(path)?)))
     }
 }
 
@@ -467,12 +449,45 @@ impl ObjectWriter {
     /// Size of each nonfinal part. This exceeds the 5 MiB minimum that many stores impose.
     const PART_BYTE_SIZE: usize = 64 << 20;
 
-    /// Requests cleanup of uploaded parts after a write failure or an unfinished drop. Taking the upload first prevents
-    /// a second abort attempt during drop if the request fails.
-    fn abort(&mut self) -> Result<(), CheckpointError> {
-        if let Some(mut upload) = self.upload.take() {
-            self.filesystem.block_on(upload.abort()).map_err(|error| self.filesystem.error(&self.path, error))?;
+    /// Keeps the original path for diagnostics and the encoded key for requests.
+    fn new(filesystem: &ObjectStoreFileSystem, path: &Path, key: ObjectPath) -> Self {
+        Self {
+            filesystem: filesystem.clone(),
+            path: path.to_path_buf(),
+            key,
+            bytes: PutPayloadMut::new(),
+            upload: None,
+            failure: None,
         }
+    }
+
+    /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
+    /// aborting it so dropping the writer cannot attempt a second abort.
+    async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
+        let store = self.filesystem.store();
+        let error = |error| self.filesystem.error(&self.path, error);
+        if self.upload.is_none() {
+            if last {
+                return store.put(&self.key, part).await.map(drop).map_err(error);
+            }
+            self.upload = Some(store.put_multipart(&self.key).await.map_err(error)?);
+        }
+
+        let upload = self.upload.as_mut().unwrap();
+        let result = match upload.put_part(part).await {
+            Ok(()) if last => upload.complete().await.map(drop),
+            result => result,
+        };
+
+        if let Err(source) = result {
+            let recovery = self.upload.take().unwrap().abort().await.map_err(error);
+            return Err(error(source).with_recovery(recovery));
+        }
+
+        if last {
+            self.upload = None;
+        }
+
         Ok(())
     }
 }
@@ -486,14 +501,8 @@ impl Write for ObjectWriter {
         // Wait for the full part to upload before buffering the next byte. Even a large `write_all`
         // then needs only one part in the writer's buffer.
         if !bytes.is_empty() && self.bytes.content_length() == Self::PART_BYTE_SIZE {
-            let result = self.filesystem.block_on(async {
-                if self.upload.is_none() {
-                    self.upload = Some(self.filesystem.store.put_multipart(&self.key).await?);
-                }
-                self.upload.as_mut().unwrap().put_part(std::mem::take(&mut self.bytes).into()).await
-            });
-            if let Err(error) = result {
-                let error = self.filesystem.error(&self.path, error).with_recovery(self.abort());
+            let part = std::mem::take(&mut self.bytes).freeze();
+            if let Err(error) = self.filesystem.clone().block_on(self.upload_part(part, false)) {
                 self.failure = Some(error.clone());
                 return Err(std::io::Error::other(error));
             }
@@ -516,54 +525,21 @@ impl FileWriter for ObjectWriter {
             return Err(error);
         }
 
-        let bytes = std::mem::take(&mut self.bytes).freeze();
-        let result = match &mut self.upload {
-            None => self.filesystem.block_on(self.filesystem.store.put(&self.key, bytes)),
-            Some(upload) => self.filesystem.block_on(async {
-                upload.put_part(bytes).await?;
-                upload.complete().await
-            }),
-        };
-
-        if let Err(error) = result {
-            return Err(self.filesystem.error(&self.path, error).with_recovery(self.abort()));
-        }
-
-        self.upload = None;
-
-        Ok(())
+        let part = std::mem::take(&mut self.bytes).freeze();
+        self.filesystem.clone().block_on(self.upload_part(part, true))
     }
 }
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
         // A writer can be dropped while unwinding, so report a cleanup failure without panicking.
-        if let Err(error) = self.abort() {
+        if let Some(mut upload) = self.upload.take()
+            && let Err(error) = self.filesystem.block_on(upload.abort())
+        {
+            let error = self.filesystem.error(&self.path, error);
             eprintln!("failed to abort a multipart upload: {error}");
         }
     }
-}
-
-/// Polls all outstanding reads until at most `max_pending` remain. The caller can then replace every completed read.
-/// On failure it drops the remaining requests before returning the borrowed buffer.
-async fn wait_for_reads<F: Future<Output = Result<(), CheckpointError>>>(
-    pending: &mut Vec<Pin<Box<F>>>,
-    max_pending: usize,
-) -> Result<(), CheckpointError> {
-    poll_fn(|context| {
-        let mut index = 0;
-        while index < pending.len() {
-            match pending[index].as_mut().poll(context) {
-                Poll::Pending => index += 1,
-                Poll::Ready(result) => {
-                    result?;
-                    drop(pending.swap_remove(index));
-                }
-            }
-        }
-        if pending.len() <= max_pending { Poll::Ready(Ok(())) } else { Poll::Pending }
-    })
-    .await
 }
 
 /// Decodes a [`PathPart`] only if the result is one child name that encodes back to exactly `segment`.
@@ -583,11 +559,10 @@ fn decode_name(segment: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::thread;
 
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
-    use tokio::task::yield_now;
 
     use crate::filesystems::CheckpointPath;
     use crate::filesystems::tests::{
@@ -661,8 +636,17 @@ pub(crate) mod tests {
         filesystem.block_on(filesystem.store().put(&parent, PutPayload::default())).unwrap();
         assert_eq!(filesystem.is_directory(directory), Ok(true));
         assert_eq!(filesystem.list(directory), Ok(Vec::new()));
-        assert_eq!(filesystem.remove(directory), Ok(()));
+
+        // Recursive operations use the original keys even when a listing hides both names.
+        let moved = Path::new("moved");
+        assert_eq!(filesystem.rename(directory, moved), Ok(()));
         assert_eq!(filesystem.exists(directory), Ok(false));
+        let listing = filesystem.store().list(None).map_ok(|object| object.location.to_string());
+        let mut keys = filesystem.block_on(listing.try_collect::<Vec<_>>()).unwrap();
+        keys.sort();
+        assert_eq!(keys, ["moved/%2E%2E", "moved/a%2Fb"]);
+        assert_eq!(filesystem.remove(moved), Ok(()));
+        assert_eq!(filesystem.exists(moved), Ok(false));
     }
 
     #[test]
@@ -695,6 +679,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_object_store_file_system_remove_root() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let root = Path::new("");
+        let prefixed = filesystem.clone().with_prefix("run").unwrap();
+        prefixed.write(Path::new("step/model/weights"), b"weights").unwrap();
+        filesystem.write(Path::new("other"), b"keep").unwrap();
+
+        assert_eq!(prefixed.remove(root), Ok(()));
+        assert_eq!(prefixed.exists(root), Ok(false));
+        assert_eq!(filesystem.list(root), Ok(vec!["other".to_string()]));
+        assert_eq!(filesystem.remove(root), Ok(()));
+        assert_eq!(filesystem.list(root), Ok(Vec::new()));
+        assert_eq!(filesystem.is_directory(root), Ok(true));
+    }
+
+    #[test]
     fn test_object_store_file_system_rename() {
         let root = test_object_store_root();
         check_file_system_rename(&root);
@@ -704,6 +704,40 @@ pub(crate) mod tests {
             missing.rename(&root.join("new")),
             Err(CheckpointError::Io { path: missing.to_string(), message: "no such file or directory".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_object_store_file_system_rename_overlapping_names() {
+        let root = test_object_store_root();
+        let source = root.join("step");
+        let destination = root.join("saved");
+        source.write(b"metadata").unwrap();
+        root.join("step2").write(b"other").unwrap();
+        destination.join("nested/file").write(b"occupied").unwrap();
+
+        // A descendant alone makes the destination unavailable.
+        assert_eq!(
+            source.rename(&destination),
+            Err(CheckpointError::Io {
+                path: destination.to_string(),
+                message: "the destination already exists".to_string()
+            }),
+        );
+        assert_eq!(source.read(), Ok(b"metadata".to_vec()));
+        assert_eq!(destination.join("nested/file").read(), Ok(b"occupied".to_vec()));
+        destination.remove().unwrap();
+
+        // Move the exact key and more descendants than can be copied at once.
+        for index in 0..=ObjectStoreFileSystem::COPY_CONCURRENCY {
+            source.join(format!("weights/{index}")).write(&index.to_le_bytes()).unwrap();
+        }
+        assert_eq!(source.rename(&destination), Ok(()));
+        assert_eq!(source.exists(), Ok(false));
+        assert_eq!(root.join("step2").read(), Ok(b"other".to_vec()));
+        assert_eq!(destination.read(), Ok(b"metadata".to_vec()));
+        for index in 0..=ObjectStoreFileSystem::COPY_CONCURRENCY {
+            assert_eq!(destination.join(format!("weights/{index}")).read(), Ok(index.to_le_bytes().to_vec()));
+        }
     }
 
     #[test]
@@ -778,53 +812,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_object_store_file_system_read_concurrently() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-        for (limit, expected_peak) in [(1, 1), (2, 2), (usize::MAX, 3)] {
-            let filesystem = filesystem.clone().with_read_concurrency(limit);
+    fn test_object_store_file_system_read_ranges_into_inside_tokio() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
+        let path = CheckpointPath::new(Arc::new(filesystem), "file");
+        path.write(b"01234567").unwrap();
 
-            // Pairing either small read with the middle one exceeds 8 MiB. Only the request count limits concurrency.
-            let length = 8 << 20;
-            let mut bytes = vec![0; length + 2];
-            let mut ranges = [1..2, 5..5 + length as u64, 3..4].into_iter();
-            let active = &AtomicUsize::new(0);
-            let peak = &AtomicUsize::new(0);
-            filesystem
-                .read_concurrently(Path::new("file"), &mut ranges, &mut bytes, |range, buffer| async move {
-                    let current = active.fetch_add(1, Ordering::Relaxed) + 1;
-                    peak.fetch_max(current, Ordering::Relaxed);
-
-                    // Keep each request active long enough to measure how many can overlap.
-                    yield_now().await;
-                    buffer[0] = range.start as u8;
-                    active.fetch_sub(1, Ordering::Relaxed);
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(peak.load(Ordering::Relaxed), expected_peak);
-            assert_eq!(active.load(Ordering::Relaxed), 0);
-            assert_eq!([bytes[0], bytes[1], bytes[length + 1]], [1, 5, 3]);
-        }
+        // An outer runtime requires a helper thread. Refilling the window must keep using the same one.
+        let mut worker = None;
+        let mut ranges = [0..1, 2..3, 4..5, 6..7].into_iter().inspect(|_| {
+            let current = thread::current().id();
+            assert_eq!(*worker.get_or_insert(current), current);
+        });
+        let mut bytes = [0; 4];
+        let runtime = Builder::new_current_thread().build().unwrap();
+        assert_eq!(runtime.block_on(async { path.read_ranges_into(&mut ranges, &mut bytes) }), Ok(()));
+        assert_ne!(worker.unwrap(), thread::current().id());
+        assert_eq!(&bytes, b"0246");
     }
 
     #[test]
-    fn test_object_store_file_system_read_concurrently_refills_window() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
-        let mut ranges = [0..1, 2..3, 4..5].into_iter();
-        let mut bytes = [0; 3];
-        let completion = &AtomicU8::new(1);
-        filesystem
-            .read_concurrently(Path::new("file"), &mut ranges, &mut bytes, |range, buffer| async move {
-                // Keep the first read pending while the second finishes and the third takes its place.
-                if range.start == 0 {
-                    yield_now().await;
-                    yield_now().await;
-                }
-                buffer[0] = completion.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(bytes, [3, 1, 2]);
+    fn test_object_store_file_system_write() {
+        let file = test_object_store_root().join("model");
+        assert_eq!(file.write(b""), Ok(()));
+        assert_eq!(file.read(), Ok(Vec::new()));
+
+        // A whole-file write must finish the short final part before returning to the outer runtime.
+        let mut bytes = vec![0; ObjectWriter::PART_BYTE_SIZE + 1];
+        bytes[ObjectWriter::PART_BYTE_SIZE - 1..].copy_from_slice(b"ab");
+        let runtime = Builder::new_current_thread().build().unwrap();
+        assert_eq!(runtime.block_on(async { file.write(&bytes) }), Ok(()));
+        let end = bytes.len() as u64;
+        assert_eq!(file.size(), Ok(end));
+        assert_eq!(file.read_range(end - 2..end), Ok(b"ab".to_vec()));
     }
 
     #[test]

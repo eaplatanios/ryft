@@ -341,17 +341,15 @@ activation or peer reads, do not implement Mini's packed routed experts. Use the
 
 ### Constraints on a Serving Executor
 
-- **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) skips the vision tower. It can
-  expand expert weights into `F32` masters for training or keep their packed bytes and scales for inference. The
-  [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight experts per token. For a single token it passes
-  sorted expert IDs to [`ExpertProjector`][projector]. With `--quantized`, `inkling2_decode` gathers the selected
-  weights and scales before splitting `NVFP4` bytes. Only activations need quantization on each call. The training
-  projector quantizes both activations and masters. The
-  [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident `BF16` weights by ID
-  for one token. Full sequences and multi-row decode still evaluate all 128 experts.
-  Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages a dense product. Its native
-  path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate provider or verified
-  emulation for that arithmetic and must also cover the `MXFP8` visits.
+- **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) skips the vision tower. It can expand
+  expert weights into `F32` masters for training or keep packed weights and scales for inference. The block-scaled
+  training projector quantizes both activations and masters. With `--quantized`, `inkling2_decode` quantizes only
+  activations. The [decoder](crates/ryft-models/src/inkling2/decoder.rs) currently passes sorted expert IDs to
+  [`ExpertProjector`][projector] only for a single cached row. The [Mini plan][selected-experts] covers batched decode
+  and full sequences. The [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident
+  `BF16` weights by ID for one token. Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages
+  a dense product. Its native path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate
+  provider or verified emulation for that arithmetic and must also cover the `MXFP8` visits.
 - **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy
   and requests parameter donation. Tests must also exercise a learner that consumes behavior scores and publishes
   a consistent snapshot while the next update waits or uses independent storage.
@@ -458,11 +456,11 @@ uses differentiable operations. A serving context binds contiguous, paged or rec
 operations. Only the state service allocates pages. A provider used exclusively for inference needs no backward
 kernel when the model has a differentiable implementation of the operation.
 
-Mini needs a choice of expert implementation **above both projections**. The model supplies active rows, compact
-top-eight IDs, unbiased route weights normalized to sum to eight, and the activation and rounding rules.
-Preserve the gate/up interleave, apply the route weight before W2 input quantization and combine in FP32.
-The provider owns packing, dispatch, grouped products and reduction. Reuse packed weights across visits to a
-physical layer. Pack once on load or publication. Retain the dense implementation for differential tests.
+For Mini, choose how to [evaluate the selected experts][selected-experts] for each decode and prefill profile. Bind the
+provider **above both projections**. The model supplies active rows, compact expert IDs, normalized route weights and
+the activation and rounding rules. The provider owns packing, dispatch, both projections and reduction. Pack weights
+once on load or publication and reuse them across visits to a physical layer. Keep the dense path for differential tests
+and as a fallback. Only routed execution qualifies for M1.
 
 The same extension of a sequence by one or more tokens supports prompt chunks, decode and teacher forcing.
 Select the rows requiring predictions before the vocabulary projection. Verify score alignment and state against
@@ -1432,11 +1430,11 @@ ownership until quiescence or worker recovery.
 
 ### MoE topology and expert placement
 
-Mini requires top-8 routing and grouped expert computation on the first worker. Evaluate attention data parallelism
-with expert parallelism and phase-specific layouts once observed capacity, expert skew or throughput justifies another rank.
-Sweep group size within the actual fabric; a larger expert group can improve expert batches while increasing dispatch,
-synchronization, and failure-domain costs. Compare specialized fused dispatch/compute/combine providers with unfused
-paths, including graph compatibility and simultaneous communication/workspace memory. Reuse semantic provider contracts.
+Qualify Mini's routed experts on one worker. Evaluate attention data parallelism with expert parallelism and
+phase-specific layouts once observed capacity, expert skew or throughput justifies another rank. Sweep group size within
+the actual fabric. Larger groups can improve expert batches while increasing dispatch and synchronization costs and
+widening the failure domain. Compare fused dispatch, compute and combine with separate operations under the same
+provider contract. Check graph compatibility and measure peak memory when communication and computation overlap.
 
 Measure per-expert demand and slowest-rank/mean step time. Add redundant hot-expert placement and periodic rebalancing
 only when skew justifies the extra weight memory and transfer cost. Version placement maps; fence weight moves and
@@ -1582,7 +1580,7 @@ independently on the selected backend. An uncaptured or serialized profile can q
       rank-consistent recovery; callbacks and completion-safe cancellation are already P0 prerequisites.
 - [ ] Complete multi-slice execution configuration and rank-consistent error propagation.
 - [ ] Build sharded hot weight replacement and adapter updates without recompiling unchanged executable profiles.
-- [ ] Optimize Mini’s mixed NVFP4/MXFP8 grouped expert path, then evaluate quantized KV, fused sampling and collectives.
+- [ ] Tune Mini's `NVFP4` and `MXFP8` experts by profile, then evaluate quantized KV, fused sampling and collectives.
 - [ ] Add a transport provider for whole-bundle state handoff with device-to-device transfer, registered buffers and
       epoch-checked cancellation. Evaluate layerwise streaming with compute/communication overlap afterwards, using
       the per-visit readiness fences and a single ownership decision.
@@ -1635,14 +1633,11 @@ in floating paths. Freeze container digests, settings and fixtures. [Model refer
       in fresh processes with caching disabled, empty, each tier warm alone and both warm. Verify hits and
       results. Report binding, admission, artifact load, XLA compilation or restore and first execution separately.
       Change the enclosing program and then the kernel to check which work repeats.
-- [ ] Run one real expert layer of each format on one and four decode rows, prefill and mixed lengths. Reuse the
-      [routed test][routed] for ordering, cancellation and generation checks. Its floating projections supply a
-      control. For the release path bind above both projections, exercise empty and concentrated routes and compare
-      packed tiles, scales, IDs, weighted activations and outputs with the T4 oracle. Trace actual grouped work,
-      packed bytes, scratch and cold compilation. The
-      [default ragged dot lowering](crates/ryft-xla/src/lowering/mod.rs) expands to masked dense work.
-      Compare instruction lowering with a specialized provider. Keep all-expert dequantization and dense
-      token-by-expert cubes out of the serving path.
+- [ ] Run the Mini plan's [selected expert benchmarks][selected-experts] for decode and prefill. Record which provider
+      qualifies for each profile, its cold compilation cost and its peak memory use. Verify that packed weights stay
+      resident across layer visits. Compare packed tiles, scales, weighted activations and outputs with the T4 fixtures.
+      Exclude all-expert dequantization and dense execution from M1 qualification. Reuse the [routed test][routed] for
+      ordering, cancellation and generation checks. Its floating projections serve only as a control.
 - [ ] Benchmark selected prediction rows and tiled scoring against the dense head. Trace temporary logits, peak
       memory, score alignment, normalization error and elapsed time. Verify that intermediate prefill chunks
       without prediction rows can skip the head.
@@ -1817,11 +1812,11 @@ to every candidate. Require the [service comparison][service-comparison] before 
   Stress extreme logits, empty splits, uneven tails, masked invalid pages and NaN padding. Check all four
   `BF16`/`F16` pairs with `F32` accumulation against declared tolerances. Require [S4][service-comparison] before
   enabling the specialization for a release profile.
-- **Blackwell products.** If projections dominate, test `BF16` and `F16` local products with `F32` accumulation
-  and only the epilogues the caller uses. Gate tensor-memory instructions on `sm_100a` support. Compare ordinary
-  cuTile, XLA and tuned library paths including any casts and packing. For an expert bottleneck, optimize the
-  Phase 0 packed provider at observed route counts and skew. Measure both projections and the weighted reduction
-  together. Revisit gathered products only for a measured communication bottleneck.
+- **Blackwell products.** If projections dominate, test `BF16` and `F16` local products with `F32` accumulation and only
+  the epilogues the caller uses. Gate tensor-memory instructions on `sm_100a` support. Compare ordinary cuTile, XLA and
+  tuned library paths including any casts and packing. For an expert bottleneck, optimize the Phase 0 packed provider at
+  observed route counts and skew. Measure both projections and the weighted reduction together. Revisit cross-device
+  gathers only for a measured communication bottleneck.
 - **Blackwell hardware coverage.** On an RTX PRO 6000 Blackwell (`sm_120`), assemble, reload and execute the
   typed attention cases in both timing orders. Check results against the interpreter, compare against ordinary
   cuTile and confirm that unsupported matrix instructions stay disabled. Record the actual path for each shape
@@ -2678,6 +2673,7 @@ parameters depend on implementation evidence.
 [vllm-metrics]: https://docs.vllm.ai/en/stable/benchmarking/cli/
 [sglang-metrics]: https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling
 [projector]: crates/ryft-models/src/experts.rs
+[selected-experts]: plan-inkling-2-mini.md#evaluating-only-the-selected-experts
 [contracts]: crates/ryft-kernels/src/contracts.rs
 [inputs]: crates/ryft-kernels/src/inputs.rs
 [pages]: crates/ryft-kernels/src/pages.rs

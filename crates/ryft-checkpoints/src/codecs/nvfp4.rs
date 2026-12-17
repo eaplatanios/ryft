@@ -1,7 +1,7 @@
 //! Encode and decode [block-scaled](super) `NVFP4` arrays on the host.
 //!
-//! Each block packs 16 [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) elements into eight bytes, with the first element in
-//! the low nibble of each byte. Bit 3 of each code gives the sign. The other three bits select a magnitude from
+//! Each block packs 16 [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) elements into eight bytes, with the first element
+//! in the low nibble of each byte. Bit 3 of each code gives the sign. The other three bits select a magnitude from
 //! `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`. Each block has one [`F8E4M3FN`](ryft_core::DataType::F8E4M3FN) scale. Several blocks
 //! can share an additional `f32` outer scale, typically one per expert for weights or one per token for activations.
 //!
@@ -15,8 +15,7 @@
 //! including the sign of zero. You can upload the packed array first and split the pairs on the device.
 //!
 //! ```rust
-//! use ryft_core::{Array, ConvertElementType, DataType};
-//!
+//! # use ryft_core::{Array, ConvertElementType, DataType};
 //! # fn main() -> Result<(), ryft_core::ProgramError> {
 //! let packed = Array::vector(vec![0xbau8, 0x80])?;
 //! let pairs = packed.bitcast_element_type(DataType::F4E2M1FN)?;
@@ -32,13 +31,11 @@ use ryft_core::{f4e2m1fn, f8e4m3fn};
 
 use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 
-// TODO(eaplatanios): Review this module.
-
 /// Number of values that share one block scale in the `NVFP4` format.
 pub const NVFP4_BLOCK_SIZE: usize = 16;
 
-/// Chooses how [`encode_nvfp4`] fits the largest magnitude of each block to the available element range. The target is
-/// approximate because the block scale itself rounds to `F8E4M3FN`.
+/// Chooses how [`encode_nvfp4`] fits the largest magnitude of each block to the available element range.
+/// The target is approximate because the block scale itself rounds to `F8E4M3FN`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nvfp4ScaleSelection {
     /// Target `6`, the largest element magnitude. The released Inkling 2 Mini weights use this rule.
@@ -97,6 +94,7 @@ impl Nvfp4OuterScale {
                 message: "NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
             });
         }
+
         Ok(Self { scale, encoder_scale, decoder_scale })
     }
 
@@ -117,57 +115,6 @@ impl Nvfp4OuterScale {
     pub fn scale(&self) -> f32 {
         self.scale
     }
-}
-
-/// Decodes one group of `NVFP4` blocks, returning the `f32` values in element order.
-///
-/// Each value is `(element · block_scale) · outer_scale`. Performing both multiplications in this order in `f32`
-/// reproduces the reference checkpoint adapter's results bit for bit.
-///
-/// # Parameters
-///
-///   - `packed`: Two elements per byte, with the first in the low nibble.
-///   - `block_scales`: One `F8E4M3FN` scale byte per 16 elements (eight packed bytes).
-///   - `outer_scale`: Factor shared by all blocks in `packed`, as returned by [`Nvfp4OuterScale::scale`].
-///
-/// # Errors
-///
-/// Returns [`CodecError::InvalidLayout`] unless each scale has exactly eight packed bytes.
-/// [`CodecError::InvalidEncoding`] indicates a nonfinite block scale or one with the sign bit set, including negative
-/// zero. [`CodecError::InvalidValue`] indicates a negative or nonfinite outer scale. Both signs of zero are valid for
-/// the outer scale.
-pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Result<Vec<f32>, CodecError> {
-    if block_scales.len().checked_mul(NVFP4_BLOCK_SIZE / 2) != Some(packed.len()) {
-        return Err(CodecError::InvalidLayout {
-            message: format!(
-                "{} packed NVFP4 bytes hold {} values, which do not match {} block scales of {NVFP4_BLOCK_SIZE} values",
-                packed.len(),
-                packed.len() * 2,
-                block_scales.len(),
-            ),
-        });
-    }
-    if !outer_scale.is_finite() || outer_scale < 0.0 {
-        return Err(CodecError::InvalidValue {
-            message: format!("NVFP4 outer scale must be finite and non-negative but got {outer_scale}"),
-        });
-    }
-
-    let mut values = Vec::with_capacity(packed.len() * 2);
-    for (block, &scale_byte) in packed.as_chunks::<{ NVFP4_BLOCK_SIZE / 2 }>().0.iter().zip(block_scales) {
-        let scale = E4M3_VALUES[scale_byte as usize];
-        if !scale.is_finite() || scale.is_sign_negative() {
-            return Err(CodecError::InvalidEncoding {
-                message: format!("NVFP4 block scale byte {scale_byte:#04x} is negative or not finite"),
-            });
-        }
-
-        for &byte in block {
-            values.push(E2M1_VALUES[(byte & 0x0f) as usize] * scale * outer_scale);
-            values.push(E2M1_VALUES[(byte >> 4) as usize] * scale * outer_scale);
-        }
-    }
-    Ok(values)
 }
 
 /// Quantizes one group of `f32` values into `NVFP4` blocks. Returns the packed element bytes and the block scale bytes
@@ -194,9 +141,10 @@ pub fn encode_nvfp4(
 ) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     if !values.len().is_multiple_of(NVFP4_BLOCK_SIZE) {
         return Err(CodecError::InvalidLayout {
-            message: format!("{} values do not form NVFP4 blocks of {NVFP4_BLOCK_SIZE} values", values.len()),
+            message: format!("{} values do not form NVFP4 blocks of {} values", values.len(), NVFP4_BLOCK_SIZE),
         });
     }
+
     if !outer_scale.scale.is_finite() {
         return Err(CodecError::InvalidValue { message: "NVFP4 outer scale must be finite".to_string() });
     }
@@ -231,6 +179,7 @@ pub fn encode_nvfp4(
                 }
             }
         }
+
         Ok((scale.to_bits(), codes, errors[0]))
     };
 
@@ -249,7 +198,62 @@ pub fn encode_nvfp4(
         block_scales.push(scale);
         packed.extend(codes.as_chunks::<2>().0.iter().map(|pair| pair[0] | (pair[1] << 4)));
     }
+
     Ok((packed, block_scales))
+}
+
+/// Decodes one group of `NVFP4` blocks, returning the `f32` values in element order.
+///
+/// Each value is `(element · block_scale) · outer_scale`. Performing both multiplications in this order in `f32`
+/// reproduces the reference checkpoint adapter's results bit for bit.
+///
+/// # Parameters
+///
+///   - `packed`: Two elements per byte, with the first in the low nibble.
+///   - `block_scales`: One `F8E4M3FN` scale byte per 16 elements (eight packed bytes).
+///   - `outer_scale`: Factor shared by all blocks in `packed`, as returned by [`Nvfp4OuterScale::scale`].
+///
+/// # Errors
+///
+/// Returns [`CodecError::InvalidLayout`] unless each scale has exactly eight packed bytes.
+/// [`CodecError::InvalidEncoding`] indicates a nonfinite block scale or one with the sign bit set, including negative
+/// zero. [`CodecError::InvalidValue`] indicates a negative or nonfinite outer scale. Both signs of zero are valid for
+/// the outer scale.
+pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Result<Vec<f32>, CodecError> {
+    if block_scales.len().checked_mul(NVFP4_BLOCK_SIZE / 2) != Some(packed.len()) {
+        return Err(CodecError::InvalidLayout {
+            message: format!(
+                "{} packed NVFP4 bytes hold {} values, which do not match {} block scales of {} values",
+                packed.len(),
+                packed.len() * 2,
+                block_scales.len(),
+                NVFP4_BLOCK_SIZE,
+            ),
+        });
+    }
+
+    if !outer_scale.is_finite() || outer_scale < 0.0 {
+        return Err(CodecError::InvalidValue {
+            message: format!("NVFP4 outer scale must be finite and non-negative but got {outer_scale}"),
+        });
+    }
+
+    let mut values = Vec::with_capacity(packed.len() * 2);
+    for (block, &scale_byte) in packed.as_chunks::<{ NVFP4_BLOCK_SIZE / 2 }>().0.iter().zip(block_scales) {
+        let scale = E4M3_VALUES[scale_byte as usize];
+        if !scale.is_finite() || scale.is_sign_negative() {
+            return Err(CodecError::InvalidEncoding {
+                message: format!("NVFP4 block scale byte {scale_byte:#04x} is negative or not finite"),
+            });
+        }
+
+        for &byte in block {
+            values.push(E2M1_VALUES[(byte & 0x0f) as usize] * scale * outer_scale);
+            values.push(E2M1_VALUES[(byte >> 4) as usize] * scale * outer_scale);
+        }
+    }
+
+    Ok(values)
 }
 
 /// Maps all 16 `F4E2M1FN` codes to their `f32` values, including both signs of zero.
@@ -325,58 +329,6 @@ mod tests {
             Nvfp4OuterScale::for_activations(&[0.0, -0.0]),
             Nvfp4OuterScale { scale: 0.0, encoder_scale: f32::MAX, decoder_scale: 1.0 / f32::MAX },
         );
-    }
-
-    #[test]
-    fn test_decode_nvfp4() {
-        // Read low nibbles first. The codes `a, b, 2, 0, e, 7, 8` give -1, -1.5, 1, 0, -4, 6 and negative zero. The
-        // block scale `0x38` is 1, so the outer scale of 0.5 halves each value and preserves the sign of zero.
-        let packed = [0xba, 0x02, 0x7e, 0x08, 0x00, 0x00, 0x00, 0x00];
-        let values = decode_nvfp4(&packed, &[0x38], 0.5).unwrap();
-        assert_eq!(values, [-0.5, -0.75, 0.5, 0.0, -2.0, 3.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(values[6].to_bits(), (-0f32).to_bits());
-
-        assert_eq!(
-            decode_nvfp4(&packed, &[0x38, 0x38], 0.5),
-            Err(CodecError::InvalidLayout {
-                message: "8 packed NVFP4 bytes hold 16 values, which do not match 2 block scales of 16 values"
-                    .to_string(),
-            }),
-        );
-
-        // Reject both a negative scale (`0xb8`) and a NaN scale (`0x7f`).
-        assert_eq!(
-            decode_nvfp4(&packed, &[0xb8], 0.5),
-            Err(CodecError::InvalidEncoding {
-                message: "NVFP4 block scale byte 0xb8 is negative or not finite".to_string(),
-            }),
-        );
-        assert_eq!(
-            decode_nvfp4(&packed, &[0x7f], 0.5),
-            Err(CodecError::InvalidEncoding {
-                message: "NVFP4 block scale byte 0x7f is negative or not finite".to_string(),
-            }),
-        );
-
-        assert_eq!(
-            decode_nvfp4(&packed, &[0x38], f32::INFINITY),
-            Err(CodecError::InvalidValue {
-                message: "NVFP4 outer scale must be finite and non-negative but got inf".to_string(),
-            }),
-        );
-    }
-
-    #[test]
-    fn test_decode_nvfp4_released_weights() {
-        let outer_scale = Nvfp4OuterScale::for_weights(NVFP4_W13_AMAX, NVFP4_DENOMINATOR).unwrap();
-        let values = decode_nvfp4(NVFP4_W13_ROW, NVFP4_W13_ROW_SCALES, outer_scale.scale()).unwrap();
-        assert_eq!(values.len(), 32);
-
-        // The first byte `0xba` gives -1 and -1.5 in that order. The scale `0x72` multiplies both by 160 before the
-        // decoder applies the expert's outer scale.
-        assert_eq!(values[0], -160.0 * (NVFP4_W13_AMAX / 2688.0));
-        assert_eq!(values[1], -1.5 * 160.0 * (NVFP4_W13_AMAX / 2688.0));
-        assert!(values.iter().all(|value| value.abs() <= NVFP4_W13_AMAX));
     }
 
     #[test]
@@ -464,5 +416,57 @@ mod tests {
                 Ok((packed.to_vec(), scales.to_vec())),
             );
         }
+    }
+
+    #[test]
+    fn test_decode_nvfp4() {
+        // Read low nibbles first. The codes `a, b, 2, 0, e, 7, 8` give -1, -1.5, 1, 0, -4, 6 and negative zero. The
+        // block scale `0x38` is 1, so the outer scale of 0.5 halves each value and preserves the sign of zero.
+        let packed = [0xba, 0x02, 0x7e, 0x08, 0x00, 0x00, 0x00, 0x00];
+        let values = decode_nvfp4(&packed, &[0x38], 0.5).unwrap();
+        assert_eq!(values, [-0.5, -0.75, 0.5, 0.0, -2.0, 3.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(values[6].to_bits(), (-0f32).to_bits());
+
+        assert_eq!(
+            decode_nvfp4(&packed, &[0x38, 0x38], 0.5),
+            Err(CodecError::InvalidLayout {
+                message: "8 packed NVFP4 bytes hold 16 values, which do not match 2 block scales of 16 values"
+                    .to_string(),
+            }),
+        );
+
+        // Reject both a negative scale (`0xb8`) and a NaN scale (`0x7f`).
+        assert_eq!(
+            decode_nvfp4(&packed, &[0xb8], 0.5),
+            Err(CodecError::InvalidEncoding {
+                message: "NVFP4 block scale byte 0xb8 is negative or not finite".to_string(),
+            }),
+        );
+        assert_eq!(
+            decode_nvfp4(&packed, &[0x7f], 0.5),
+            Err(CodecError::InvalidEncoding {
+                message: "NVFP4 block scale byte 0x7f is negative or not finite".to_string(),
+            }),
+        );
+
+        assert_eq!(
+            decode_nvfp4(&packed, &[0x38], f32::INFINITY),
+            Err(CodecError::InvalidValue {
+                message: "NVFP4 outer scale must be finite and non-negative but got inf".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_decode_nvfp4_released_weights() {
+        let outer_scale = Nvfp4OuterScale::for_weights(NVFP4_W13_AMAX, NVFP4_DENOMINATOR).unwrap();
+        let values = decode_nvfp4(NVFP4_W13_ROW, NVFP4_W13_ROW_SCALES, outer_scale.scale()).unwrap();
+        assert_eq!(values.len(), 32);
+
+        // The first byte `0xba` gives -1 and -1.5 in that order. The scale `0x72` multiplies both by 160 before the
+        // decoder applies the expert's outer scale.
+        assert_eq!(values[0], -160.0 * (NVFP4_W13_AMAX / 2688.0));
+        assert_eq!(values[1], -1.5 * 160.0 * (NVFP4_W13_AMAX / 2688.0));
+        assert!(values.iter().all(|value| value.abs() <= NVFP4_W13_AMAX));
     }
 }

@@ -121,18 +121,20 @@ impl FileSystem for LocalFileSystem {
     fn read_ranges_into(
         &self,
         path: &Path,
-        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
         let mut file = None;
-        read_ranges(path, ranges, buffer, |range, bytes| {
+        for request in read_ranges(path, ranges, buffer) {
+            let (range, bytes) = request?;
             let (file, size) = match &mut file {
                 Some(open) => open,
                 None => file.insert(open_file(path)?),
             };
             seek_range(path, file, *size, range)?;
-            file.read_exact(bytes).map_err(|error| CheckpointError::from_io_error(path, error))
-        })
+            file.read_exact(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        }
+        Ok(())
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {

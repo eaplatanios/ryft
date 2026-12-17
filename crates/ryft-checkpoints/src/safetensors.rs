@@ -94,7 +94,8 @@ impl SafetensorsCheckpoint<File> {
 impl SafetensorsCheckpoint<FileReader> {
     /// Opens a safetensors file with [`CheckpointPath::reader`] and validates its header and layout. Each subsequent
     /// read of a nonempty array uses one range request. For a strided slice, [`ArrayCheckpoint::read_ranges_into`]
-    /// passes the file offsets to [`CheckpointPath::read_ranges_into`] so the file system can batch the reads.
+    /// passes batches of offsets to [`CheckpointPath::read_ranges_into`]. The file system can process them on another
+    /// thread while the original array iterator stays on the calling thread.
     ///
     /// # Errors
     ///
@@ -245,12 +246,13 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
             SafetensorsReader::Path(path) => path.read_ranges_into(&mut offsets, bytes),
             SafetensorsReader::Cursor(reader) => {
                 let mut reader = reader.lock().expect("the checkpoint reader lock was poisoned");
-                read_ranges(Path::new(&self.source), &mut offsets, bytes, |range, buffer| {
-                    reader
-                        .seek(SeekFrom::Start(range.start))
-                        .and_then(|_| reader.read_exact(buffer))
-                        .map_err(|error| CheckpointError::Io { path: self.source.clone(), message: error.to_string() })
-                })
+                for request in read_ranges(Path::new(&self.source), &mut offsets, bytes) {
+                    let (range, buffer) = request?;
+                    reader.seek(SeekFrom::Start(range.start)).and_then(|_| reader.read_exact(buffer)).map_err(
+                        |error| CheckpointError::Io { path: self.source.clone(), message: error.to_string() },
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -913,8 +915,9 @@ mod tests {
 
         let start = checkpoint.data_offset() + 1;
         let mut bytes = [0; 5];
-        let mut ranges = [3..4, 4..5, 6..6, 0..2, 1..2].into_iter();
-        assert_eq!(checkpoint.read_ranges_into("b", &mut ranges, &mut bytes), Ok(()));
+        // Only the file offsets need to be `Send`. Erase that bound from the array iterator.
+        let ranges: &mut dyn Iterator<Item = Range<u64>> = &mut [3..4, 4..5, 6..6, 0..2, 1..2].into_iter();
+        assert_eq!(checkpoint.read_ranges_into("b", ranges, &mut bytes), Ok(()));
         assert_eq!(&bytes, b"45122");
         assert_eq!(
             filesystem.take_reads(),

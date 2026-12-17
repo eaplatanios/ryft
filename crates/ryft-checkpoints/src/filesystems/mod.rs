@@ -114,7 +114,8 @@ pub trait FileSystem: Debug + Send + Sync {
     /// overlap. For example, reading `[2..4, 0..3]` from `abcd` yields `cdabc`.
     ///
     /// The default combines adjacent ranges and calls [`Self::read_range_into`] for each resulting range. A file system
-    /// can reuse an open file or issue independent requests concurrently.
+    /// can reuse an open file or issue independent requests concurrently. The iterator must be [`Send`] because a
+    /// worker thread may advance it.
     ///
     /// # Errors
     ///
@@ -123,10 +124,14 @@ pub trait FileSystem: Debug + Send + Sync {
     fn read_ranges_into(
         &self,
         path: &Path,
-        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
-        read_ranges(path, ranges, buffer, |range, bytes| self.read_range_into(path, range.start, bytes))
+        for request in read_ranges(path, ranges, buffer) {
+            let (range, bytes) = request?;
+            self.read_range_into(path, range.start, bytes)?;
+        }
+        Ok(())
     }
 
     /// Returns the size of the file at `path` in bytes.
@@ -350,11 +355,12 @@ impl CheckpointPath {
     }
 
     /// [Gathers the requested ranges](FileSystem::read_ranges_into) into `buffer` in iterator order. Their lengths must
-    /// add up to exactly `buffer.len()`. An error can leave the buffer partially filled.
+    /// add up to exactly `buffer.len()`. The file system may advance `ranges` on a worker thread. An error can leave
+    /// the buffer partially filled.
     #[inline]
     pub fn read_ranges_into(
         &self,
-        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
         self.filesystem.read_ranges_into(&self.path, ranges, buffer)
@@ -488,39 +494,37 @@ impl From<&CheckpointPath> for CheckpointPath {
 /// compare equal and participate in the same rename.
 static LOCAL_FILE_SYSTEM: LazyLock<Arc<dyn FileSystem>> = LazyLock::new(|| Arc::new(LocalFileSystem));
 
-/// Pairs consecutive file ranges with disjoint slices of the destination. Merge adjacent ranges as they arrive so a
-/// strided shard can have arbitrarily many rows without needing a list of them. Even an empty range must be in bounds.
+/// Pairs file ranges with disjoint slices of the destination. Merging adjacent ranges as they arrive lets a reader
+/// process a strided shard without collecting all its rows. The iterator stops after the first error.
 pub(crate) fn read_ranges<'a>(
     path: &Path,
-    ranges: &mut dyn Iterator<Item = Range<u64>>,
-    mut buffer: &'a mut [u8],
-    mut read: impl FnMut(Range<u64>, &'a mut [u8]) -> Result<(), CheckpointError>,
-) -> Result<(), CheckpointError> {
+    ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
+    buffer: &'a mut [u8],
+) -> impl Iterator<Item = Result<(Range<u64>, &'a mut [u8]), CheckpointError>> {
     let mismatch = || CheckpointError::InvalidArgument {
         message: "the byte ranges must exactly fill the destination".to_string(),
     };
 
     let mut ranges = ranges.peekable();
-    while let Some(mut range) = ranges.next() {
+    let mut remaining = Some(buffer);
+    std::iter::from_fn(move || {
+        let buffer = remaining.take()?;
+        let Some(mut range) = ranges.next() else {
+            return (!buffer.is_empty()).then(|| Err(mismatch()));
+        };
+
         while range.start <= range.end
             && let Some(next) = ranges.next_if(|next| range.end == next.start && next.start <= next.end)
         {
             range.end = next.end;
         }
 
-        let count = validate_range(path, &range)?;
-        let (bytes, rest) = buffer.split_at_mut_checked(count).ok_or_else(mismatch)?;
-
-        read(range, bytes)?;
-
-        buffer = rest;
-    }
-
-    if !buffer.is_empty() {
-        return Err(mismatch());
-    }
-
-    Ok(())
+        Some(validate_range(path, &range).and_then(|count| {
+            let (bytes, rest) = buffer.split_at_mut_checked(count).ok_or_else(mismatch)?;
+            remaining = Some(rest);
+            Ok((range, bytes))
+        }))
+    })
 }
 
 /// Allocates a zeroed buffer for a range read. Reports the source and requested byte count if allocation fails.

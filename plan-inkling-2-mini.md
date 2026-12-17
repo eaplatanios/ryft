@@ -247,12 +247,12 @@ identical text and distinct expected scores. The forward path feeds I3 in the in
 
 ### T4. Qualify release precision and trainable exports
 
-- **Native forward.** Run this probe in inference Phase 0. Test a real layer of each format with one and four
-  decode rows, prefill, mixed lengths, empty experts and skewed routing. Bind the implementation above W13 and
-  W2 so it receives active rows, top-eight IDs and normalized route weights. Check activation scaling, interleave,
-  capped gate, weighting before W2 input quantization and FP32 combination. Include zeros and outliers. Record
-  actual grouped work, rounding, packed bytes, scratch, padding and device traces. Keep a quantize/dequantize
-  oracle for unsupported devices.
+- **Native forward.** Run the [selected expert benchmarks](#evaluating-only-the-selected-experts) in inference Phase 0.
+  Test a real layer of each format with one and four decode rows, prefill, mixed lengths, empty experts and skewed
+  routing. Bind the implementation above W13 and W2 so it receives active rows, top-eight IDs and normalized route
+  weights. Check activation scaling, interleave, capped gate, weighting before W2 input quantization and `F32`
+  combination. Include zeros and outliers. Record actual grouped work, rounding, packed bytes, scratch, padding and
+  device traces. Keep a quantize/dequantize oracle for unsupported devices.
 - **Native training.** Implement quantizer and contraction VJPs with an explicit surrogate-gradient policy and
   cross-axis scale/requantization rules for input and weight gradients. Keep frozen metadata out of the optimizer.
   Derive stochastic-rounding draws from step, microbatch, physical tensor, logical visit and element coordinates.
@@ -269,6 +269,29 @@ identical text and distinct expected scores. The forward path feeds I3 in the in
   and verify coverage and digests for all changed weights, scales and adapters.
   Confirm one-step scores under the exported policy on both trainer and serving worker. Preserve the last good
   snapshot across a failed conversion. [Thinking Machines' low-precision training recipe](https://thinkingmachines.ai/blog/end-to-end-4-bit-training/)
+
+#### Evaluating Only the Selected Experts
+
+The [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight of 128 experts per token. Only a cached step
+with one row skips the other 120 experts. Keep dense execution as a reference and fallback for quantized inference.
+Leave training unchanged.
+
+- [ ] **Single tokens and small decode batches.** Reuse the single-row expert projections when evaluating a sequence of
+      one token. For small batches, pass `[tokens, 8]` expert IDs to the [quantized
+      projector](crates/ryft-models/src/experts.rs). Gather each row's weights and scales together before unpacking and
+      use batched `ScaledDot` for both projections. Measure latency and peak temporary memory against dense execution
+      before choosing a cutoff. At 16 tokens, gathering eight matrices per token already produces 128 matrices, even
+      when several tokens select the same expert.
+- [ ] **Larger batches and full sequences.** Group the eight assignments per valid token by expert. Share the T2 routing
+      map to move activations, keeping packed weights resident. Run grouped W13 and W2 products, restore token order and
+      sum in `F32`. `RaggedDot` accepts group sizes but lacks block scales, and `ScaledDot` lacks variable group sizes.
+      Evaluate a grouped block-scaled product. If profiling warrants it, compare a kernel that reads selected weight
+      tiles directly.
+
+Compare expert IDs, routing weights, logits and cache updates with the dense reference for `NVFP4` and `MXFP8`. Include
+inactive rows, padding, ties and a batch where every token selects the same eight experts. Verify in device traces that
+work follows the assignments. The default [ragged dot lowering](crates/ryft-xla/src/lowering/mod.rs) expands to masked
+dense products.
 
 ### T5. Close the post-training loop
 
