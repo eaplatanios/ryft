@@ -2,6 +2,9 @@
 //! into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can fill
 //! disjoint regions of the same file through [`FileSystem::shared_writer`].
 //!
+//! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
+//! separated by gaps. Each read goes directly into its part of the destination buffer.
+//!
 //! [`FileSystem::write`] and [`FileWriter::finish`] synchronize each file before returning success. This puts file
 //! synchronization before publication. Ryft does not synchronize the containing directory, so a power failure can still
 //! lose the rename.
@@ -13,14 +16,15 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-#[cfg(target_vendor = "apple")]
-use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use crate::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter, SeekableFileWriter, buffer_range, read_buffer, validate_range};
+#[cfg(target_vendor = "apple")]
+use std::os::fd::AsRawFd;
 
-// TODO(eaplatanios): Review this module.
+use crate::CheckpointError;
+use crate::filesystems::{
+    FileSystem, FileWriter, SeekableFileWriter, buffer_range, read_buffer, read_ranges, validate_range,
+};
 
 /// A [`FileSystem`] with real directories, atomic renames and shared writes. See the [synchronization guarantees](self)
 /// for what can survive a power failure.
@@ -84,8 +88,8 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
-        // A local rename can replace the destination. Check links separately because `exists` returns false for a
-        // dangling link. Callers still need to exclude concurrent creation between the checks and the rename.
+        // A local rename can replace the destination. Check links separately because `exists` returns false for
+        // a dangling link. Callers still need to exclude concurrent creation between the checks and the rename.
         if self.exists(to)? || self.is_symlink(to)? {
             return Err(CheckpointError::Io {
                 path: to.display().to_string(),
@@ -101,7 +105,8 @@ impl FileSystem for LocalFileSystem {
 
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
         let length = validate_range(path, &range)?;
-        let mut file = open_range(path, range)?;
+        let (mut file, size) = open_file(path)?;
+        seek_range(path, &mut file, size, range)?;
 
         let mut bytes = read_buffer(path.display(), length)?;
         file.read_exact(&mut bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
@@ -110,9 +115,24 @@ impl FileSystem for LocalFileSystem {
 
     fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         let range = buffer_range(path, offset, buffer.len())?;
-        open_range(path, range)?
-            .read_exact(buffer)
-            .map_err(|error| CheckpointError::from_io_error(path, error))
+        self.read_ranges_into(path, &mut std::iter::once(range), buffer)
+    }
+
+    fn read_ranges_into(
+        &self,
+        path: &Path,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let mut file = None;
+        read_ranges(path, ranges, buffer, |range, bytes| {
+            let (file, size) = match &mut file {
+                Some(open) => open,
+                None => file.insert(open_file(path)?),
+            };
+            seek_range(path, file, *size, range)?;
+            file.read_exact(bytes).map_err(|error| CheckpointError::from_io_error(path, error))
+        })
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -175,11 +195,16 @@ impl FileWriter for LocalFileWriter {
     }
 }
 
-/// Checks the range against the file size before the caller allocates a buffer, then seeks to its start. A seek alone
-/// can succeed past the end of the file, where even an empty range must fail.
-fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
-    let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+/// Reads the size from the same handle that will supply the file contents.
+fn open_file(path: &Path) -> Result<(File, u64), CheckpointError> {
+    let file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
     let size = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?.len();
+    Ok((file, size))
+}
+
+/// Checks the range before allocating or reading. A seek alone can succeed past the end of the file, where even an
+/// empty range must fail.
+fn seek_range(path: &Path, file: &mut File, size: u64, range: Range<u64>) -> Result<(), CheckpointError> {
     if range.end > size {
         return Err(CheckpointError::Io {
             path: path.display().to_string(),
@@ -189,7 +214,7 @@ fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
 
     file.seek(SeekFrom::Start(range.start))
         .map_err(|error| CheckpointError::from_io_error(path, error))?;
-    Ok(file)
+    Ok(())
 }
 
 /// Synchronizes file contents and metadata with [`File::sync_all`]. The [containing directory](self) can still lose a
@@ -227,7 +252,7 @@ mod tests {
     use crate::filesystems::CheckpointPath;
     use crate::filesystems::tests::{
         check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
-        check_file_system_rename,
+        check_file_system_read_ranges_into, check_file_system_rename,
     };
 
     use super::*;
@@ -313,6 +338,31 @@ mod tests {
     fn test_local_file_system_read_range_into() {
         let directory = tempfile::tempdir().unwrap();
         check_file_system_read_range_into(&CheckpointPath::from(directory.path()).join("file"));
+    }
+
+    #[test]
+    fn test_local_file_system_read_ranges_into() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path().join("file"));
+        check_file_system_read_ranges_into(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_read_ranges_into_reuses_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path().join("file"));
+        path.write(b"01234").unwrap();
+
+        // The reader looks ahead one range. Unlink the file after the first read to catch any attempt to reopen it.
+        let mut ranges = [0..1, 2..3, 4..5].into_iter().inspect(|range| {
+            if range.start == 4 {
+                fs::remove_file(path.path()).unwrap();
+            }
+        });
+        let mut bytes = [0; 3];
+        assert_eq!(path.read_ranges_into(&mut ranges, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"024");
     }
 
     #[test]

@@ -26,6 +26,9 @@
 //!
 //! Use [`CheckpointPath::reader`] to seek to an array in a large file and read its bytes on demand. Opening the reader
 //! queries the file size. Seeking changes the cursor, and only a read requests data from storage.
+//!
+//! If you know the ranges up front, [`CheckpointPath::read_ranges_into`] gathers them into one buffer. For example, you
+//! can read the first few columns of each row of a matrix without fetching the intervening columns.
 
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -105,6 +108,25 @@ pub trait FileSystem: Debug + Send + Sync {
         validate_read_length(path, buffer.len(), bytes.len())?;
         buffer.copy_from_slice(&bytes);
         Ok(())
+    }
+
+    /// Fills `buffer` in iterator order. Each range follows the bounds of [`Self::read_range`]. Ranges may repeat or
+    /// overlap. For example, reading `[2..4, 0..3]` from `abcd` yields `cdabc`.
+    ///
+    /// The default combines adjacent ranges and calls [`Self::read_range_into`] for each resulting range. A file system
+    /// can reuse an open file or issue independent requests concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] if the ranges do not exactly fill `buffer`. Invalid ranges and
+    /// failed reads return [`CheckpointError::Io`]. An error can leave the buffer partially filled.
+    fn read_ranges_into(
+        &self,
+        path: &Path,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        read_ranges(path, ranges, buffer, |range, bytes| self.read_range_into(path, range.start, bytes))
     }
 
     /// Returns the size of the file at `path` in bytes.
@@ -327,6 +349,17 @@ impl CheckpointPath {
         self.filesystem.read_range_into(&self.path, offset, buffer)
     }
 
+    /// [Gathers the requested ranges](FileSystem::read_ranges_into) into `buffer` in iterator order. Their lengths must
+    /// add up to exactly `buffer.len()`. An error can leave the buffer partially filled.
+    #[inline]
+    pub fn read_ranges_into(
+        &self,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        self.filesystem.read_ranges_into(&self.path, ranges, buffer)
+    }
+
     /// Opens a seekable [`FileReader`] at byte zero. Each call queries the file size and creates an independent cursor.
     /// The reader fetches bytes only when you read from it.
     ///
@@ -454,6 +487,41 @@ impl From<&CheckpointPath> for CheckpointPath {
 /// Shared instance for local [`CheckpointPath`] conversions. Using one instance lets paths from different conversions
 /// compare equal and participate in the same rename.
 static LOCAL_FILE_SYSTEM: LazyLock<Arc<dyn FileSystem>> = LazyLock::new(|| Arc::new(LocalFileSystem));
+
+/// Pairs consecutive file ranges with disjoint slices of the destination. Merge adjacent ranges as they arrive so a
+/// strided shard can have arbitrarily many rows without needing a list of them. Even an empty range must be in bounds.
+pub(crate) fn read_ranges<'a>(
+    path: &Path,
+    ranges: &mut dyn Iterator<Item = Range<u64>>,
+    mut buffer: &'a mut [u8],
+    mut read: impl FnMut(Range<u64>, &'a mut [u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    let mismatch = || CheckpointError::InvalidArgument {
+        message: "the byte ranges must exactly fill the destination".to_string(),
+    };
+
+    let mut ranges = ranges.peekable();
+    while let Some(mut range) = ranges.next() {
+        while range.start <= range.end
+            && let Some(next) = ranges.next_if(|next| range.end == next.start && next.start <= next.end)
+        {
+            range.end = next.end;
+        }
+
+        let count = validate_range(path, &range)?;
+        let (bytes, rest) = buffer.split_at_mut_checked(count).ok_or_else(mismatch)?;
+
+        read(range, bytes)?;
+
+        buffer = rest;
+    }
+
+    if !buffer.is_empty() {
+        return Err(mismatch());
+    }
+
+    Ok(())
+}
 
 /// Allocates a zeroed buffer for a range read. Reports the source and requested byte count if allocation fails.
 pub(crate) fn read_buffer(source: impl Display, length: usize) -> Result<Vec<u8>, CheckpointError> {
@@ -589,6 +657,29 @@ mod tests {
         );
     }
 
+    /// Checks that a batch preserves the requested order, including repeated, overlapping and empty ranges.
+    pub(super) fn check_file_system_read_ranges_into(path: &CheckpointPath) {
+        path.write(b"012345").unwrap();
+        let mut bytes = [0; 8];
+        let mut ranges = [3..5, 6..6, 0..1, 1..3, 2..3, 3..5].into_iter();
+        assert_eq!(path.read_ranges_into(&mut ranges, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"34012234");
+        assert_eq!(path.read_ranges_into(&mut std::iter::empty(), &mut []), Ok(()));
+        assert!(matches!(path.read_ranges_into(&mut std::iter::once(7..7), &mut []), Err(CheckpointError::Io { .. })));
+
+        // Joining two ranges must never hide a reversed one.
+        let mut reversed = [Range { start: 4, end: 1 }, 1..5].into_iter();
+        assert_eq!(
+            path.read_ranges_into(&mut reversed, &mut [0]),
+            Err(CheckpointError::Io { path: path.to_string(), message: "invalid byte range 4..1".to_string() }),
+        );
+        let mismatch = Err(CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        });
+        assert_eq!(path.read_ranges_into(&mut [1..3, 4..5].into_iter(), &mut [0; 2]), mismatch);
+        assert_eq!(path.read_ranges_into(&mut [1..3, 4..5].into_iter(), &mut [0; 4]), mismatch);
+    }
+
     #[test]
     fn test_file_reader_read() {
         let directory = tempfile::tempdir().unwrap();
@@ -697,6 +788,21 @@ mod tests {
         assert_eq!(path.size(), Ok(2));
         path.write(b"").unwrap();
         assert_eq!(path.size(), Ok(0));
+    }
+
+    #[test]
+    fn test_checkpoint_path_read_ranges_into() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let file = directory.path().join("file");
+        let path = CheckpointPath::new(filesystem.clone(), &file);
+        path.write(b"012345").unwrap();
+
+        // The default implementation joins adjacent ranges without fetching the gap.
+        let mut bytes = [0; 5];
+        assert_eq!(path.read_ranges_into(&mut [0..1, 1..3, 4..6].into_iter(), &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"01245");
+        assert_eq!(filesystem.take_reads(), vec![(file.clone(), 0..3), (file, 4..6)]);
     }
 
     #[test]
