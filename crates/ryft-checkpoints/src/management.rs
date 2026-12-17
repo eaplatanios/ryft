@@ -515,8 +515,6 @@ impl SaveDecisionPolicy for AnySavePolicy {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Selects checkpoints to keep after the [`Checkpointer`] publishes a new step.
 ///
 /// When processes save together, they must agree on which steps to keep. Each process updates its own history and only
@@ -535,6 +533,7 @@ pub trait PreservationPolicy: Send + Sync {
 pub struct PreserveAll;
 
 impl PreservationPolicy for PreserveAll {
+    #[inline]
     fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         vec![true; checkpoints.len()]
     }
@@ -557,6 +556,7 @@ impl LatestN {
 }
 
 impl PreservationPolicy for LatestN {
+    #[inline]
     fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         let first_kept = checkpoints.len().saturating_sub(self.count);
         (0..checkpoints.len()).map(|index| index >= first_kept).collect()
@@ -587,6 +587,7 @@ impl EveryNSteps {
 }
 
 impl PreservationPolicy for EveryNSteps {
+    #[inline]
     fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         checkpoints.iter().map(|checkpoint| checkpoint.step().is_multiple_of(self.interval)).collect()
     }
@@ -594,9 +595,9 @@ impl PreservationPolicy for EveryNSteps {
 
 /// [`PreservationPolicy`] that keeps checkpoints at least a given time apart.
 ///
-/// The policy starts with the lowest step. For each subsequent step, it compares the [checkpoint
-/// time](CheckpointMetadata::time) with the time of the last checkpoint it selected. A checkpoint with an earlier
-/// timestamp never qualifies, even if the interval is zero.
+/// The policy starts with the lowest step. For each subsequent step, it compares the
+/// [checkpoint time](CheckpointMetadata::time) with the time of the last checkpoint it selected.
+/// A checkpoint with an earlier timestamp never qualifies, even if the interval is zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EveryNSeconds {
     /// Minimum time between kept checkpoints.
@@ -642,6 +643,7 @@ pub enum MetricMode {
 
 impl MetricMode {
     /// Orders better values first. All nonfinite values tie for last place in either mode.
+    #[inline]
     fn compare(self, left: f64, right: f64) -> Ordering {
         match (left.is_finite(), right.is_finite(), self) {
             (true, true, Self::Maximize) => right.partial_cmp(&left).unwrap(),
@@ -707,15 +709,17 @@ impl PreservationPolicy for BestN {
         ranked.sort_unstable_by(|(left_index, left), (right_index, right)| {
             self.mode.compare(*left, *right).then(right_index.cmp(left_index))
         });
+
         for (index, _) in ranked.into_iter().take(self.count) {
             preserve[index] = true;
         }
+
         preserve
     }
 }
 
-/// [`PreservationPolicy`] that keeps a checkpoint if any of its policies selects it. An empty list selects none, so the
-/// checkpointer keeps only the newest checkpoint.
+/// [`PreservationPolicy`] that keeps a checkpoint if any of its policies selects it. An empty list selects none,
+/// so the checkpointer keeps only the newest checkpoint.
 pub struct AnyPreservationPolicy {
     /// Policies that each see the full checkpoint history.
     policies: Vec<Box<dyn PreservationPolicy>>,
@@ -859,6 +863,7 @@ impl CheckpointerOptions {
 }
 
 impl Default for CheckpointerOptions {
+    #[inline]
     fn default() -> Self {
         Self {
             step_name_format: StepNameFormat::new(),
@@ -870,6 +875,8 @@ impl Default for CheckpointerOptions {
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Manages a sequence of numbered checkpoints in one root directory. The [default handler](Context::handler) determines
 /// how to save, load and inspect `state`. With [`Context::without_handler`], you can still save, restore and inspect
