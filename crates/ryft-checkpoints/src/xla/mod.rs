@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,24 +34,22 @@ use crate::{
 
 pub mod shards;
 
-// TODO(eaplatanios): Review this module.
-
 /// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
 ///
 /// The handler keeps a clone of the [`Session`] handle. You can use [`Context::save_async`](crate::Context::save_async)
 /// and [`Context::load_async`](crate::Context::load_async) or their counterparts on
 /// [`Checkpointer`](crate::training::Checkpointer) even after dropping the original handle.
 ///
-/// When you pass a clone of the training state to a background save, the worker shares the arrays' device buffers. Ryft
-/// skips [buffer donation](ryft_xla::CompilationOptions::with_donation_flags) for any array whose buffers are still
-/// shared. The next step may need fresh buffers for its outputs, increasing peak device memory usage. If memory is
-/// tight, wait for the save before starting that step or save synchronously.
+/// When you pass a clone of the training state to a background save, the worker shares the arrays' device buffers.
+/// Ryft skips [buffer donation](ryft_xla::CompilationOptions::with_donation_flags) for any array whose buffers are
+/// still shared. The next step may need fresh buffers for its outputs, increasing peak device memory usage. If memory
+/// is tight, wait for the save before starting that step or save synchronously.
 ///
 /// # Restoring Arrays
 ///
 /// By default, XLA uses the sharding in the requested type or replicates the array if the type has none. Use
-/// [`Self::with_shardings`] to choose a runtime sharding for each parameter. Any layout in the requested type is a
-/// device layout that the backend must support.
+/// [`Self::with_shardings`] to choose a runtime sharding for each parameter. Any layout in the requested type
+/// is a device layout that the backend must support.
 ///
 /// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA finishes
 /// uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one. When data
@@ -63,14 +61,14 @@ pub mod shards;
 /// # Saving Arrays
 ///
 /// An independent save uses [`Array::copy_to_host`] for one complete array at a time. The process must have a local
-/// copy of every contribution to that array. When several processes share a primary, each distinct rectangular slice (a
-/// tile) has one writer. The sharding must describe [one value per slice](Sharding::holds_one_value_per_slice).
+/// copy of every contribution to that array. When several processes share a primary, each distinct rectangular slice
+/// (a tile) has one writer. The sharding must describe [one value per slice](Sharding::holds_one_value_per_slice).
 ///
 /// With [`ArrayFormat::shard_writer`] and [shared writes](crate::FileSystem::supports_shared_writes), each process
-/// writes directly to disjoint ranges of the safetensors file or Zarr chunks. On object stores, processes can write an
-/// array directly if each tile spans whole Zarr chunks. The default Zarr grid follows regular sharding along any
-/// combination of dimensions, including smaller tiles at the edges. Other arrays need space for one temporary copy on
-/// shared storage. Both save paths produce the same dense logical arrays for any mesh or backend.
+/// writes directly to disjoint ranges of the safetensors file or Zarr chunks. On object stores, processes can write
+/// an array directly if each tile spans whole Zarr chunks. The default Zarr grid follows regular sharding along any
+/// combination of dimensions, including smaller tiles at the edges. Other arrays need space for one temporary copy
+/// on shared storage. Both save paths produce the same dense logical arrays for any mesh or backend.
 #[derive(Clone)]
 pub struct XlaArrayHandler {
     /// Session whose devices hold the arrays.
@@ -98,8 +96,8 @@ impl XlaArrayHandler {
     /// For example, you can split large projection matrices across devices and replicate the biases. Clones of the
     /// handler share the callback and may call it concurrently. Use a `move` closure to capture an owned sharding.
     ///
-    /// Return [`None`] to let [`Array::from_host_reader`] use the type's sharding or replicate an unsharded array. A
-    /// selected sharding must match any sharding in the type after [removing auto axes](Sharding::without_auto_axes)
+    /// Return [`None`] to let [`Array::from_host_reader`] use the type's sharding or replicate an unsharded array.
+    /// A selected sharding must match any sharding in the type after [removing auto axes](Sharding::without_auto_axes)
     /// from the selection. A conflict fails the restore.
     #[inline]
     pub fn with_shardings<F>(mut self, shardings: F) -> Self
@@ -110,8 +108,8 @@ impl XlaArrayHandler {
         self
     }
 
-    /// Limits each transfer during a distributed save or restore to `chunk_byte_size` bytes (64 MiB by default). The
-    /// transfer fails if one element in either the stored or requested data type exceeds the limit. For example,
+    /// Limits each transfer during a distributed save or restore to `chunk_byte_size` bytes (64 MiB by default).
+    /// The transfer fails if one element in either the stored or requested data type exceeds the limit. For example,
     /// restoring `F64` as `F32` with a limit of 24 bytes transfers at most three elements at a time.
     ///
     /// A shard larger than the limit in either representation requires dense row-major device storage and a backend
@@ -152,9 +150,12 @@ impl ParameterHandler for XlaArrayHandler {
         Ok(ArrayType::new(array.data_type(), array.shape().into()))
     }
 
+    #[inline]
     fn serialize<'o>(&self, path: &ParameterPath, array: &'o Array) -> Result<Cow<'o, HostArray>, CheckpointError> {
-        let host = array.copy_to_host().map_err(|error| conversion_error(path, error))?;
-        Ok(Cow::Owned(host))
+        array.copy_to_host().map(Cow::Owned).map_err(|error| CheckpointError::ParameterConversion {
+            path: path.to_string(),
+            message: error.to_string(),
+        })
     }
 
     fn deserialize(&self, path: &ParameterPath, array: HostArray) -> Result<Array, CheckpointError> {
@@ -167,10 +168,13 @@ impl ParameterHandler for XlaArrayHandler {
         } else {
             Cow::Owned(decode_logical_bytes(&host_type, array.storage_bytes())?)
         };
-        Array::from_host_buffer(&self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes)
-            .map_err(|error| conversion_error(path, error))
+
+        Array::from_host_buffer(&self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes).map_err(
+            |error| CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() },
+        )
     }
 
+    #[inline]
     fn save_shards(
         &self,
         directory: &CheckpointPath,
@@ -198,17 +202,17 @@ impl ParameterHandler for XlaArrayHandler {
         // XLA limits uploads in target bytes. Use the wider element to keep reads within budget when narrowing.
         let width = stored_width.max(target_width).max(1);
         if self.chunk_byte_size < width {
-            return Err(conversion_error(
-                path,
-                format!("restoring `{stored}` as `{target}` requires at least {width} bytes per chunk"),
-            ));
+            return Err(CheckpointError::ParameterConversion {
+                path: path.to_string(),
+                message: format!("restoring `{stored}` as `{target}` requires at least {width} bytes per chunk"),
+            });
         }
 
         let limit = self.chunk_byte_size / width * target_width;
         let element_bytes = stored_width as u64;
         if stored == target {
-            // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format so it
-            // can combine adjacent reads in storage and gather directly into the upload buffer.
+            // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format
+            // so it can combine adjacent reads in storage and gather directly into the upload buffer.
             Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
                 let mut ranges =
                     ranges.map(|range| range.start as u64 * element_bytes..range.end as u64 * element_bytes).peekable();
@@ -238,9 +242,11 @@ impl ParameterHandler for XlaArrayHandler {
                     .map_err(XlaError::custom)
             })
         }
-        // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
         .map_err(|error| {
-            error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| conversion_error(path, error))
+            // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
+            error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| {
+                CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
+            })
         })
     }
 }
@@ -315,7 +321,7 @@ impl ProcessBarrier for XlaProcessBarrier {
         let store = self.runtime.key_value_store();
         let prefix = format!("ryft-checkpoints/barrier/{key}/{round}");
         store
-            .put(format!("{prefix}/{}", self.process_index()).as_bytes(), b"reached")
+            .put(format!("{}/{}", prefix, self.process_index()).as_bytes(), b"reached")
             .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
 
         // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
@@ -331,11 +337,13 @@ impl ProcessBarrier for XlaProcessBarrier {
             } else {
                 store.get(peer.as_bytes(), remaining)
             };
+
             result.map_err(|error| CheckpointError::Barrier {
                 key: key.to_string(),
                 message: format!("process {process_index} did not reach the barrier: {error}"),
             })?;
         }
+
         Ok(())
     }
 }
@@ -344,36 +352,35 @@ impl ProcessBarrier for XlaProcessBarrier {
 /// [`Array::from_host_reader`].
 type ShardingSelector = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + Send + Sync;
 
-/// Reports a conversion or device transfer failure at `path` as a [`CheckpointError`].
-fn conversion_error<E: Display>(path: &ParameterPath, error: E) -> CheckpointError {
-    CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
     use std::thread;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{DataType, Layout, MeshAxis, MeshAxisType, Parameterized, ShardingDimension, TiledLayout};
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
     use ryft_xla::Platform;
+
+    use crate::formats::tests::TestFormat;
+    use crate::training::{Checkpointer, CheckpointerOptions};
+    use crate::{ArraySpecification, Context, LocalProcessBarrier, ParameterizedHandler, SaveOptions};
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::HostArrayHandler;
     #[cfg(feature = "safetensors")]
     use crate::SafetensorsFormat;
-    #[cfg(feature = "zarr")]
-    use crate::ZarrFormat;
-    #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
-    use crate::filesystems::objects::tests::test_object_store_root;
-    use crate::formats::tests::TestFormat;
-    #[cfg(all(feature = "object-store", feature = "zarr"))]
-    use crate::metadata::read_json;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
-    use crate::training::{Checkpointer, CheckpointerOptions};
-    use crate::{ArraySpecification, Context, LocalProcessBarrier, ParameterizedHandler, SaveOptions};
+
+    #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
+    use crate::filesystems::objects::tests::test_object_store_root;
+    #[cfg(all(feature = "object-store", feature = "zarr"))]
+    use crate::metadata::read_json;
+
+    #[cfg(feature = "zarr")]
+    use crate::ZarrFormat;
 
     use super::*;
 
