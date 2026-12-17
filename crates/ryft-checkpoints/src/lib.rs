@@ -12,10 +12,10 @@
 //!
 //! # Saving and Resuming a Run
 //!
-//! The state below pairs a vector of weights with a list of update counts, one per layer. This model has one layer. Its
-//! weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `context.save` and
-//! `context.load`, a [`training::Checkpointer`] saves three steps. We change only the counter so you can see which step
-//! [`training::Checkpointer::load_async`] restores.
+//! The state below pairs a vector of weights with a list of update counts, one per layer. This model has one layer.
+//! Its weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `context.save` and
+//! `context.load`, a [`training::Checkpointer`] saves three steps. We change only the counter so you can see
+//! which step [`training::Checkpointer::load_async`] restores.
 //!
 //! ```rust
 //! # #[cfg(feature = "safetensors")]
@@ -62,8 +62,8 @@
 //!
 //! # What a Checkpoint Contains
 //!
-//! The call to `context.save` creates one named value, or *checkpointable*, called `state`. The example uses the
-//! default [`Context`], available with the `safetensors` feature. It writes three files.
+//! The call to `context.save` creates one named value, or _checkpointable_, called `state`. The example uses the
+//! default [`Context`], available with the `safetensors` feature. It writes three files with the following structure:
 //!
 //! ```text
 //! checkpoint/
@@ -78,16 +78,17 @@
 //! [`ParameterMetadata`] entry for each array. [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote
 //! each named value, along with timestamps, metrics and custom metadata.
 //!
-//! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type for every array,
-//! including the counter. Use [`ParameterizedOptions`] to request the vector alone. Set
-//! [`with_prefix`](ParameterizedOptions::with_prefix) to `"$.0"` to select the weights and enable [partial
-//! loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also [map
-//! names](ParameterizedOptions::with_names) or [convert data types](ParameterizedOptions::with_data_type_conversion).
+//! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type
+//! for every array, including the counter. Use [`ParameterizedOptions`] to request the vector alone.
+//! Set [`with_prefix`](ParameterizedOptions::with_prefix) to `"$.0"` to select the weights and enable
+//! [partial loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also
+//! [map names](ParameterizedOptions::with_names) or
+//! [convert data types](ParameterizedOptions::with_data_type_conversion).
 //! Every requested array must still exist and its shape must match exactly.
 //!
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
-//! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use the context's [`ParameterizedHandler`] for the
-//! arrays and [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can
+//! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use the context's [`ParameterizedHandler`] for
+//! the arrays and [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can
 //! implement [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name
 //! with [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
 //! See [`handlers`] for the [`CheckpointableHandler`] contract.
@@ -97,7 +98,7 @@
 //! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
 //! [`PathBuf`](std::path::PathBuf) or string selects [`LocalFileSystem`]. It synchronizes each file before publication.
 //! On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is
-//! complete ([`Atomicity::Rename`]).
+//! complete (i.e., [`Atomicity::Rename`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
@@ -109,16 +110,16 @@
 //!
 //! # Saving and Loading in the Background
 //!
-//! To continue training while Ryft writes a checkpoint, pass ownership of the state to [`Context::save_async`]. To
-//! start reading a checkpoint while you prepare the rest of a run, pass the requested structure to
+//! To continue training while Ryft writes a checkpoint, pass ownership of the state to [`Context::save_async`].
+//! To start reading a checkpoint while you prepare the rest of a run, pass the requested structure to
 //! [`Context::load_async`]. Both return an [`AsyncResponse`]. Call [`AsyncResponse::result`] to collect the restored
 //! state or check that the save succeeded. A timeout leaves the worker running. Dropping the response waits for the
 //! worker and discards its result.
 //!
-//! For a training run, [`training::Checkpointer::load_async`] returns the same kind of response. The checkpointer
-//! manages its own [background save](training::Checkpointer::save_async) so it can update the step history. Collect
-//! that save with [`training::Checkpointer::wait`]. Deleting a checkpoint and saving several named values together are
-//! synchronous.
+//! For a training run, [`Checkpointer::load_async`](training::Checkpointer::load_async) returns the same kind of
+//! response. The checkpointer manages its own [background save](training::Checkpointer::save_async) so it can update
+//! the step history. Collect that save with [`Checkpointer::wait`](training::Checkpointer::wait). Deleting a checkpoint
+//! and saving several named values together are synchronous.
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase
@@ -130,8 +131,8 @@
 //! [`HostArrayHandler`] restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler`
 //! reads the ranges needed by the local devices according to the requested sharding. Even a shard larger than host
 //! memory can pass through bounded buffers if the device supports partial uploads into dense row-major storage.
-//! Enabling `xla` adds `ryft-xla`. Its platform features (e.g., `cuda-13` and `mps`) are available under the same names
-//! and enable `xla`.
+//! Enabling `xla` adds `ryft-xla`. Its platform features (e.g., `cuda-13` and `mps`) are available under the
+//! same names and enable `xla`.
 //!
 //! The same [`ArrayFormat`] works with either handler. `SafetensorsFormat` writes one file per structure. With the
 //! `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
@@ -146,15 +147,13 @@
 //! # Importing Released Weights
 //!
 //! When a release provides just a safetensors file or a Zarr group, open it with `SafetensorsCheckpoint` or
-//! `ZarrCheckpoint`. Both implement [`Checkpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's step
-//! metadata. A [`Manifest`] can check the files and arrays against a specific release.
+//! `ZarrCheckpoint`. Both implement [`Checkpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
+//! step metadata. A [`Manifest`] can check the files and arrays against a specific release.
 //!
 //! If the released names differ from those in your model, an [`Importer`] can map each parameter to an
-//! [`ArraySpecification`] and use [`import_arrays`] to place each array as it is read. The [`codecs`] module handles
-//! packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors` or
-//! `stream_safetensors`.
-
-// TODO(eaplatanios): Review the docstring of this module.
+//! [`ArraySpecification`] and use [`import_arrays`] to place each array as it is read. The [`codecs`] module
+//! handles packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors`
+//! or `stream_safetensors`.
 
 pub mod arrays;
 pub mod codecs;
