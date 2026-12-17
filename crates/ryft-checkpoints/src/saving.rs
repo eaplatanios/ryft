@@ -886,8 +886,7 @@ mod tests {
         assert_eq!(
             save_json(root.path().join("1"), &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
-                message: "2 processes that share a primary process need a barrier to save a checkpoint together"
-                    .to_string(),
+                message: "2 processes that share a primary process need a barrier".to_string(),
             }),
         );
         assert!(!root.path().join("1").exists());

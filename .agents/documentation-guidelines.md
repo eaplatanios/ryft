@@ -175,8 +175,8 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
 
 ## Formatting
 
-- Use title case for Markdown headings in plans, guides, READMEs and USAGE files. Preserve the capitalization of
-  identifiers, crate names, acronyms and product names.
+- Use title case for Markdown headings in plans, guides, READMEs, USAGE files, skills and their references. Preserve the
+  capitalization of identifiers, crate names, acronyms and product names.
 - Reflow each edited paragraph in Markdown, rustdoc and code comments to 120 columns, counting indentation and comment
   markers. Check for lines over the limit and for short lines in the middle of a paragraph. If the next word fits,
   bring it up and reflow the rest of the paragraph. Preserve deliberate breaks, paragraph boundaries, list indentation,

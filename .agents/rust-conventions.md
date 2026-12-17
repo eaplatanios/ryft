@@ -169,9 +169,9 @@ two facades have the same shortest path length, use the owning module (e.g., `Ta
   `crate::arrays::addressing` imports `crate::arrays::types::arrays::ArrayType`. Import items defined directly in the
   shared module from that module. For a sibling's private submodule, use its nearest accessible intentional facade
   instead of widening visibility.
-- **Different Top-level Module:** Use the shortest re-export path by segment count. Named and glob re-exports in
-  `mod.rs` both count. Prefer `crate::arrays::ArrayType` and `crate::programs::Typed`. Use the defining path only
-  when no facade exports the item. Inside `ryft-core` and `ryft-kernels`, exclude crate-root re-exports, which serve
+- **Different Top-Level Module:** Use the shortest re-export path by segment count. Named and glob re-exports in
+  `mod.rs` both count. Prefer `crate::arrays::ArrayType` and `crate::programs::Typed`. Use the defining path only when
+  no facade exports the item. Inside `ryft-core` and `ryft-kernels`, exclude crate-root re-exports, which serve
   downstream users. In crates with a named public root API such as `ryft-xla`, use `crate::{...}` where available.
 - **Other Workspace Crate:** Use root re-exports when available (e.g., `ryft_core::Typed`, `ryft_pjrt::Event`),
   otherwise the shortest facade.

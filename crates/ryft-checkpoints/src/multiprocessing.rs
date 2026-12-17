@@ -265,6 +265,16 @@ impl MultiprocessingOptions {
         self.primary_process.is_none_or(|primary_process| primary_process == self.process_index)
     }
 
+    /// Checks that processes sharing a primary can synchronize before any of them modifies shared storage.
+    pub(crate) fn validate_barrier(&self) -> Result<(), CheckpointError> {
+        if self.process_count > 1 && self.primary_process.is_some() && self.barrier.is_none() {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("{} processes that share a primary process need a barrier", self.process_count),
+            });
+        }
+        Ok(())
+    }
+
     /// Waits on `key` using the configured barrier and timeout. A single process or processes with independent
     /// checkpoints can proceed immediately if no barrier is configured.
     ///
@@ -273,16 +283,11 @@ impl MultiprocessingOptions {
     /// Propagates errors from [`ProcessBarrier::wait`]. Returns [`CheckpointError::InvalidArgument`] if multiple
     /// processes share a primary without a barrier. Peers would have no way to tell when the checkpoint was published.
     pub(crate) fn synchronize(&self, key: &str) -> Result<(), CheckpointError> {
-        match &self.barrier {
-            Some(barrier) => barrier.wait(key, self.barrier_timeout),
-            None if self.process_count > 1 && self.primary_process.is_some() => Err(CheckpointError::InvalidArgument {
-                message: format!(
-                    "{} processes that share a primary process need a barrier to save a checkpoint together",
-                    self.process_count,
-                ),
-            }),
-            None => Ok(()),
+        self.validate_barrier()?;
+        if let Some(barrier) = &self.barrier {
+            barrier.wait(key, self.barrier_timeout)?;
         }
+        Ok(())
     }
 }
 
@@ -415,8 +420,7 @@ mod tests {
         assert_eq!(
             options.synchronize("key"),
             Err(CheckpointError::InvalidArgument {
-                message: "3 processes that share a primary process need a barrier to save a checkpoint together"
-                    .to_string(),
+                message: "3 processes that share a primary process need a barrier".to_string(),
             }),
         );
         let independent = options.with_primary_process(None).unwrap();
