@@ -11,10 +11,10 @@
 //! after every writer finishes and the primary records [`StepMetadata`]. The file system determines the default
 //! [`PublicationMode`]. The [publication rules](crate::paths#publication-modes) let readers recognize both modes.
 //!
-//! - [`PublicationMode::AtomicRename`] writes to `<path>.ryft-checkpoint-tmp`, records a commit timestamp and renames
-//!   the directory to `path`.
-//! - [`PublicationMode::CommitFile`] writes directly to `path` and creates `commit_success.txt` last. The step metadata
-//!   omits the commit timestamp so readers wait for the file.
+//!   - [`PublicationMode::AtomicRename`] writes to `<path>.ryft-checkpoint-tmp`, records a commit timestamp and
+//!     renames the directory to `path`.
+//!   - [`PublicationMode::CommitFile`] writes directly to `path` and creates `commit_success.txt` last. The step
+//!     metadata omits the commit timestamp so readers wait for the file.
 //!
 //! The primary then calls [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) for each entry.
 //! An error from a hook leaves the published checkpoint in place. Overwriting removes the previous checkpoint before
@@ -22,10 +22,9 @@
 //!
 //! # Saving While Training Continues
 //!
-//! [`Context::save_async`] runs [`Context::save`] on a background thread. Each call starts an independent worker. Wait
-//! for its [`AsyncResponse`] before loading the checkpoint or starting another save at the same path. A
-//! [`training::Checkpointer`](crate::training::Checkpointer) manages this wait for you and keeps at most one save in
-//! flight.
+//! [`Context::save_async`] runs [`Context::save`] on a background thread. Each call starts an independent worker.
+//! Wait for its [`AsyncResponse`] before loading the checkpoint or starting another save at the same path.
+//! A [`Checkpointer`](crate::training::Checkpointer) manages this wait for you and keeps at most one save in flight.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -39,8 +38,6 @@ use crate::{
     AsyncResponse, CheckpointError, CheckpointPath, CheckpointableSaver, Context, MultiprocessingOptions,
     ParameterHandler, PublicationMode, StepMetadata,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Name of the parameterized structure written by [`Context::save`] and restored by [`Context::load`].
 pub const STATE_CHECKPOINTABLE_NAME: &str = "state";
@@ -129,11 +126,11 @@ impl SaveOptions {
     }
 }
 
-/// A collection of values to publish together. Each entry borrows a value and its [`CheckpointableSaver`]. Handlers can
-/// differ between entries, so the same checkpoint can hold both model parameters and JSON.
+/// A collection of values to publish together. Each entry borrows a value and its [`CheckpointableSaver`].
+/// Handlers can differ between entries, so the same checkpoint can hold both model parameters and JSON.
 ///
-/// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
-/// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`STEP_METADATA_FILE_NAME`] and
+/// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path
+/// component other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`STEP_METADATA_FILE_NAME`] and
 /// [`COMMIT_SUCCESS_FILE`] are invalid. Reserved names ignore ASCII case. Names must also be unique after lowercasing,
 /// so `Config` and `config` cannot collide when moving a checkpoint between file systems.
 #[derive(Default)]
@@ -163,6 +160,7 @@ impl<'o> Checkpointables<'o> {
     }
 
     /// Returns the names of the checkpointables, in insertion order.
+    #[inline]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|(name, _)| name.as_str())
     }
@@ -191,6 +189,7 @@ impl<'o> Checkpointables<'o> {
 }
 
 impl Debug for Checkpointables<'_> {
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.debug_map().entries(self.handlers()).finish()
     }
@@ -208,6 +207,7 @@ impl<H: ParameterHandler> Context<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::save_checkpointables`], including failures to convert or write parameters.
+    #[inline]
     pub fn save<P: Into<CheckpointPath>, S: Parameterized<H::Parameter>>(
         &self,
         path: P,
@@ -234,8 +234,9 @@ impl<H: ParameterHandler> Context<H> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the thread cannot start. Once started, the worker reports save errors through
-    /// the response.
+    /// Returns [`CheckpointError::Io`] if the thread cannot start. Once started, the worker reports save errors
+    /// through the response.
+    #[inline]
     pub fn save_async<P: Into<CheckpointPath>, S>(
         &self,
         path: P,
@@ -272,17 +273,6 @@ impl<H> Context<H> {
     /// primary runs every finalization hook in insertion order and returns the first error, including any error from
     /// the final barrier.
     ///
-    /// # Errors
-    ///
-    /// - [`CheckpointError::InvalidArgument`] indicates an invalid [entry name](Checkpointables), a path without a
-    ///   directory name or one ending in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case. It also covers requesting atomic
-    ///   renames on a file system that lacks them or sharing a primary without a barrier.
-    /// - [`CheckpointError::ExistingCheckpoint`] indicates an existing destination with [`SaveOptions::overwrite`]
-    ///   disabled or a collision at the temporary path.
-    /// - [`CheckpointError::Io`] reports file system failures and [`CheckpointError::Barrier`] reports synchronization
-    ///   failures. Errors from handlers also propagate.
-    /// - [`CheckpointError::Recovery`] preserves both the original error and a subsequent cleanup failure.
-    ///
     /// # Example
     ///
     /// Save the weights and configuration together, then read the configuration without loading the weights.
@@ -314,6 +304,17 @@ impl<H> Context<H> {
     /// # #[cfg(not(feature = "safetensors"))]
     /// # fn main() {}
     /// ```
+    ///
+    /// # Errors
+    ///
+    ///   - [`CheckpointError::InvalidArgument`] indicates an invalid [entry name](Checkpointables), a path without
+    ///     a directory name or one ending in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case. It also covers requesting
+    ///     atomic renames on a file system that lacks them or sharing a primary without a barrier.
+    ///   - [`CheckpointError::ExistingCheckpoint`] indicates an existing destination with [`SaveOptions::overwrite`]
+    ///     disabled or a collision at the temporary path.
+    ///   - [`CheckpointError::Io`] reports file system failures and [`CheckpointError::Barrier`] reports
+    ///     synchronization failures. Errors from handlers also propagate.
+    ///   - [`CheckpointError::Recovery`] preserves both the original error and a subsequent cleanup failure.
     pub fn save_checkpointables<P: Into<CheckpointPath>>(
         &self,
         path: P,
@@ -349,6 +350,7 @@ impl<H> Context<H> {
         };
 
         multiprocessing.synchronize(&format!("save_start:{directory}"))?;
+
         if primary {
             let exists = directory.exists()?;
             if exists && !options.overwrite() {
@@ -426,8 +428,8 @@ impl<H> Context<H> {
     }
 }
 
-/// Erases the concrete types of a borrowed value and its saver so [`Checkpointables`] can mix different kinds of
-/// entries.
+/// Erases the concrete types of a borrowed value and its saver so that [`Checkpointables`] can mix different kinds
+/// of entries.
 trait BoundCheckpointable {
     /// Returns the name [`CheckpointableHandler::name`](crate::CheckpointableHandler::name) supplies for step metadata.
     fn handler_name(&self) -> String;
@@ -450,10 +452,12 @@ struct HandledCheckpointable<'o, H, T: ?Sized> {
 }
 
 impl<H: CheckpointableSaver<T>, T: ?Sized> BoundCheckpointable for HandledCheckpointable<'_, H, T> {
+    #[inline]
     fn handler_name(&self) -> String {
         self.handler.name()
     }
 
+    #[inline]
     fn save(
         &self,
         directory: &CheckpointPath,
@@ -462,6 +466,7 @@ impl<H: CheckpointableSaver<T>, T: ?Sized> BoundCheckpointable for HandledCheckp
         self.handler.save(directory, self.checkpointable, multiprocessing)
     }
 
+    #[inline]
     fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         self.handler.finalize(directory)
     }
@@ -474,11 +479,13 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
             message: format!("`{name}` is not a valid checkpointable name, which must be a single path component"),
         });
     }
+
     if name.eq_ignore_ascii_case(STEP_METADATA_FILE_NAME) || name.eq_ignore_ascii_case(COMMIT_SUCCESS_FILE) {
         return Err(CheckpointError::InvalidArgument {
             message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
         });
     }
+
     Ok(())
 }
 
@@ -492,21 +499,24 @@ pub(crate) fn timestamp_nanoseconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, DataType};
     use serde_json::json;
 
+    use ryft_core::{Array, ArrayType, DataType};
+
     use crate::contexts::tests::test_context;
-    #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
     use crate::tests::RecordingFileSystem;
     use crate::{CheckpointableHandler, JsonHandler, LocalProcessBarrier, ProcessBarrier, load_checkpointable};
+
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::objects::tests::test_object_store_root;
 
     use super::*;
 
