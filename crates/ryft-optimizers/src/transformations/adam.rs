@@ -1,13 +1,20 @@
-//! Adaptive rescaling by moment estimates of the gradients, which is the core of the Adam family of optimizers.
+//! Adam and its variants use a history of gradients to choose a separate scale for each parameter element.
 //!
-//! [`ScaleByAdam`] implements the rescaling of Adam and, with Nesterov momentum, NAdam. [`ScaleByAmsgrad`] uses a
-//! running maximum of the second moment estimates, and [`ScaleByAdamax`] uses an exponentially weighted infinity norm.
-//! [`ScaleByRadam`] rectifies the variance of the adaptive learning rate. [`ScaleByYogi`] updates the second moments
-//! additively, [`ScaleByBelief`] tracks the deviation of the gradients from their first moments, and [`ScaleByAdan`]
-//! adds a moment of the gradient differences.
+//! [`ScaleByAdam`] divides a moving average of the gradients by an estimate of their root mean square. Enable Nesterov
+//! momentum for NAdam. If the denominator shrinks too quickly, [`ScaleByAmsgrad`] keeps its largest estimate so far,
+//! while [`ScaleByYogi`] limits how much the second moment can change in one step. [`ScaleByRadam`] delays the division
+//! until enough gradients have contributed to the estimate.
 //!
-//! For a gradient `g`, the exponential moving average is `m = (1 - β) · g + β · m` with decay rate `β`. Bias correction
-//! divides the average by `1 - βᵗ`, where `t` counts the updates including the current one.
+//! The other variants change what the optimizer measures. [`ScaleByAdamax`] tracks an exponentially weighted infinity
+//! norm, [`ScaleByBelief`] measures how closely the moving average predicts each gradient, and [`ScaleByAdan`] uses
+//! differences between consecutive gradients to correct the direction and scale of the update.
+//!
+//! For a gradient `g` and decay rate `β`, the moving average follows `m = β · m + (1 - β) · g`. Starting at zero biases
+//! the first few averages toward zero. Bias correction divides `m` by `1 - βᵗ`, where `t` counts updates through the
+//! current step.
+//!
+//! Each transformation returns updates in the data type of the corresponding gradient. Follow it with
+//! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) to apply the learning rate and its sign.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
@@ -21,79 +28,84 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByAdam`], which holds the number of updates applied so far and exponential moving averages of
-    /// the gradients and of their squares. The moments have the structure `S` of the parameters that the state was
-    /// initialized for, so their leaves are named by the paths of the parameters (e.g., `$.first_moments.weights`), and
-    /// they are stored in `f32`, or in `f64` for `f64` leaves (unless [`ScaleByAdam::with_first_moment_data_type`]
-    /// selects another data type for the first moments). [`ScaleByAdamax`], [`ScaleByRadam`], and [`ScaleByYogi`] also
-    /// use this state. For [`ScaleByAdamax`], the second moments store exponentially weighted infinity norms of the
-    /// gradients.
+    /// Step count and per-element statistics for [`ScaleByAdam`], [`ScaleByRadam`], [`ScaleByYogi`] and
+    /// [`ScaleByAdamax`]. Each set of statistics has the same structure `S` and leaf shapes as the parameters. For
+    /// example, the first moment of `$.weights` has the path `$.first_moments.weights`.
+    ///
+    /// The state stores `f64` statistics for `f64` parameters and `f32` statistics otherwise.
+    /// [`ScaleByAdam::with_first_moment_data_type`] overrides this choice for the first moments. Adamax uses the second
+    /// moment field for its exponentially weighted infinity norms.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAdamState<P, S> with family ScaleByAdamStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Exponential moving averages of the squared gradients, with the structure of the parameters.
+        /// Second moments before bias correction, or exponentially weighted infinity norms for Adamax.
         second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByAdamState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the gradients before bias correction.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared gradients, with the structure of the parameters.
+    /// Returns the second moments before bias correction. For [`ScaleByAdamax`], these are the exponentially weighted
+    /// infinity norms of the gradients.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that rescales gradients by bias corrected estimates of their first and second moments. It implements
-/// the adaptive rescaling of Adam by [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980).
+/// Divides the moving average of each gradient by its estimated root mean square, as in Adam by [Kingma and Ba
+/// (2015)](https://arxiv.org/abs/1412.6980).
 ///
-/// For a gradient `g` at the step count `t` (i.e., the number of updates including the current one), it updates the
-/// moments as `m = β₁ · m + (1 - β₁) · g` and `v = β₂ · v + (1 - β₂) · g²`, corrects their initialization bias as `m̂ =
-/// m / (1 - β₁ᵗ)` and `v̂ = v / (1 - β₂ᵗ)`, and returns the update `m̂ / (√(v̂ + ε̄) + ε)`. With Nesterov momentum,
-/// which is the NAdam rescaling of Dozat (2016), the first moment estimate is `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g
-/// / (1 - β₁ᵗ)` instead. The update does not include the learning rate or its sign, which a following transformation
-/// applies (e.g., [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate)).
+/// At step `t`, starting at `1`, the gradient `g` contributes to two moving averages. The first tracks the gradient, `m
+/// = β₁ · m + (1 - β₁) · g`, and the second tracks its square, `v = β₂ · v + (1 - β₂) · g²`. Both start at zero. Adam
+/// corrects this initial bias with `m̂ = m / (1 - β₁ᵗ)` and `v̂ = v / (1 - β₂ᵗ)`. The update is `m̂ / (√(v̂ + ε̄) +
+/// ε)`.
+///
+/// With [`Self::with_nesterov`] enabled, the numerator also includes the current gradient directly. This gives the
+/// NAdam estimate `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)` from Dozat (2016). The stored moments are
+/// unchanged by this choice.
+///
+/// Apply the learning rate and its sign in a later transformation such as
+/// [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdam {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moment estimates.
+    /// Decay rate `β₂` for the moving average of the squared gradients.
     beta2: f64,
 
-    /// Term `ε` that is added to the square root of the second moment estimates for numerical stability.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moment estimates inside the square root for numerical stability.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 
-    /// Whether the first moment estimates use Nesterov momentum.
+    /// Whether to use Nesterov momentum in the numerator.
     nesterov: bool,
 
-    /// Data type in which the first moments are stored, or [`None`] for the statistic data type of each leaf.
+    /// Storage type for the first moments, or [`None`] to use the default for each parameter.
     first_moment_data_type: Option<DataType>,
 }
 
 impl ScaleByAdam {
-    /// Creates a new [`ScaleByAdam`] with the default hyperparameters of Adam, which are `β₁ = 0.9`, `β₂ = 0.999`, `ε =
-    /// 1e-8`, and `ε̄ = 0`, without Nesterov momentum.
+    /// Creates a [`ScaleByAdam`] with `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0` and Nesterov momentum disabled.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -106,7 +118,7 @@ impl ScaleByAdam {
         }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -117,7 +129,8 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay rate for the average squared gradient. A larger `beta2` makes the denominator respond more slowly
+    /// to changes in gradient magnitude.
     ///
     /// # Errors
     ///
@@ -128,8 +141,7 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -140,9 +152,8 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` added to the second moment estimates inside the square root. A
-    /// positive value keeps the derivative of the square root finite at zero when differentiating through an update
-    /// (e.g., in meta-learning).
+    /// Sets the term `ε̄` in `√(v̂ + ε̄)`, where `v̂` estimates the second moment. A positive `epsilon_root` keeps the
+    /// derivative of the square root finite at zero when differentiating through an update (e.g., in meta-learning).
     ///
     /// # Errors
     ///
@@ -153,16 +164,16 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns this transformation with Nesterov momentum in its first moment estimates when `nesterov` is `true`,
-    /// which turns Adam into NAdam.
+    /// Enables NAdam when `nesterov` is `true`. The numerator then combines the current gradient with the moving
+    /// average. Set `nesterov` to `false` to use the Adam estimate.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
     }
 
-    /// Returns this transformation with its first moments stored in `data_type`. It computes the moments in the
-    /// statistic data type of each leaf and converts them to `data_type` for storage.
+    /// Stores the first moments in `data_type` between updates. A narrower type saves memory but rounds the values used
+    /// on the next step. Adam still computes the moments in `f64` for `f64` gradients and in `f32` otherwise.
     ///
     /// # Errors
     ///
@@ -173,38 +184,37 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moment estimates of this transformation.
+    /// Returns the decay rate `β₂` for the average squared gradient.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the second moment estimates inside the square root.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns whether the first moment estimates of this transformation use Nesterov momentum.
+    /// Returns whether the numerator uses Nesterov momentum.
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
     }
 
-    /// Returns the data type in which this transformation stores its first moments, or [`None`] if it stores them in
-    /// the statistic data type of each leaf.
+    /// Returns the storage type for first moments, or [`None`] to use `f64` for `f64` parameters and `f32` otherwise.
     #[inline]
     pub fn first_moment_data_type(&self) -> Option<DataType> {
         self.first_moment_data_type
@@ -290,84 +300,87 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByAmsgrad`], which holds the state of [`ScaleByAdam`] together with the running maxima of the
-    /// (bias corrected) second moments, with the structure `S` of the parameters.
+    /// Step count, moving averages and running maxima for [`ScaleByAmsgrad`]. The two averages follow the same
+    /// recurrences as in [`ScaleByAdam`]. The maxima track the second moment estimates after any bias correction. All
+    /// three have the same structure `S` and leaf shapes as the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAmsgradState<P, S> with family ScaleByAmsgradStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Exponential moving averages of the squared gradients, with the structure of the parameters.
+        /// Moving average of each squared gradient before bias correction.
         second_moments: S,
 
-        /// Running maxima of the second moment estimates, with the structure of the parameters.
+        /// Largest second moment estimate seen at each element, after any bias correction.
         maximum_second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByAmsgradState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the gradients before bias correction.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the squared gradients before bias correction.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 
-    /// Returns the running maxima of the second moment estimates, with the structure of the parameters.
+    /// Returns the largest second moment estimate seen at each element, after any bias correction.
     #[inline]
     pub fn maximum_second_moments(&self) -> &S {
         &self.maximum_second_moments
     }
 }
 
-/// Transformation that implements the AMSGrad rescaling of [Reddi et al.
-/// (2018)](https://openreview.net/forum?id=ryQu7f-RZ). It modifies [`ScaleByAdam`] by keeping the running maximum of
-/// the second moment estimates.
+/// Keeps the denominator of [`ScaleByAdam`] from decreasing, as in AMSGrad by [Reddi et al.
+/// (2018)](https://openreview.net/forum?id=ryQu7f-RZ).
 ///
-/// With the moments `m` and `v` of [`ScaleByAdam`] and the step count `t`, it computes `m̂ = m / (1 - β₁ᵗ)` and `v̂ = v
-/// / (1 - β₂ᵗ)` (where either bias correction can be disabled), updates the running maximum as `v̂ₘₐₓ = max(v̂ₘₐₓ,
-/// v̂)`, and returns the update `m̂ / (√(v̂ₘₐₓ + ε̄) + ε)`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and
-/// `ε̄ = 0`, with both bias corrections.
+/// At step `t`, AMSGrad corrects the moving averages `m` and `v` for their initial bias with `m̂ = m / (1 - β₁ᵗ)` and
+/// `v̂ = v / (1 - β₂ᵗ)`. It keeps the largest estimate at each element, `v̂ₘₐₓ = max(v̂ₘₐₓ, v̂)`, and returns `m̂ /
+/// (√(v̂ₘₐₓ + ε̄) + ε)`. A drop in the current estimate `v̂` therefore leaves the denominator unchanged.
+///
+/// You can disable either correction independently. The first affects the numerator. The second determines which values
+/// enter the running maximum.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAmsgrad {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moment estimates.
+    /// Decay rate `β₂` for the moving average of the squared gradients.
     beta2: f64,
 
-    /// Term `ε` that is added to the square root of the maximum second moment estimates.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the maximum second moment estimates inside the square root.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 
-    /// Data type in which the first moments are stored, or [`None`] for the statistic data type of each leaf.
+    /// Storage type for the first moments, or [`None`] to use the default for each parameter.
     first_moment_data_type: Option<DataType>,
 
-    /// Whether the first moments are corrected for their initialization bias.
+    /// Whether to correct the first moment for its initial bias before computing the numerator.
     first_moment_bias_correction: bool,
 
-    /// Whether the second moments are corrected for their initialization bias before their maximum is taken.
+    /// Whether to correct the second moment for its initial bias before taking the running maximum.
     second_moment_bias_correction: bool,
 }
 
 impl ScaleByAmsgrad {
-    /// Creates a new [`ScaleByAmsgrad`] with the default hyperparameters.
+    /// Creates a [`ScaleByAmsgrad`] with `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0` and both bias corrections
+    /// enabled.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -381,7 +394,7 @@ impl ScaleByAmsgrad {
         }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -392,7 +405,8 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay rate for the average squared gradient. A larger `beta2` makes the denominator respond more slowly
+    /// to changes in gradient magnitude.
     ///
     /// # Errors
     ///
@@ -403,8 +417,7 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the maximum second
-    /// moment estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -415,8 +428,8 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the maximum second moment estimates
-    /// inside the square root.
+    /// Adds `epsilon_root` inside the square root in the denominator. A positive value keeps the derivative of the
+    /// square root finite at zero.
     ///
     /// # Errors
     ///
@@ -427,8 +440,9 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with its first moments stored in `data_type` (refer to
-    /// [`ScaleByAdam::with_first_moment_data_type`]).
+    /// Stores the first moments in `data_type` between updates, with the same effect on precision as
+    /// [`ScaleByAdam::with_first_moment_data_type`]. The second moments and their maxima retain their original
+    /// precision.
     ///
     /// # Errors
     ///
@@ -439,59 +453,59 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with the bias correction of its first moments enabled when `enabled` is `true`.
+    /// When `enabled`, divides the first moment by `1 - β₁ᵗ` at step `t`. Otherwise, the numerator is the moving
+    /// average itself.
     #[inline]
     pub fn with_first_moment_bias_correction(mut self, enabled: bool) -> Self {
         self.first_moment_bias_correction = enabled;
         self
     }
 
-    /// Returns this transformation with the bias correction of its second moments enabled when `enabled` is `true`.
+    /// When `enabled`, divides the second moment by `1 - β₂ᵗ` at step `t` before taking the running maximum. Otherwise,
+    /// the maximum tracks the uncorrected moving average.
     #[inline]
     pub fn with_second_moment_bias_correction(mut self, enabled: bool) -> Self {
         self.second_moment_bias_correction = enabled;
         self
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moment estimates of this transformation.
+    /// Returns the decay rate `β₂` for the average squared gradient.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the maximum second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the maximum second moment estimates inside the square
-    /// root.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns the data type in which this transformation stores its first moments, or [`None`] if it stores them in
-    /// the statistic data type of each leaf.
+    /// Returns the storage type for first moments, or [`None`] to use `f64` for `f64` parameters and `f32` otherwise.
     #[inline]
     pub fn first_moment_data_type(&self) -> Option<DataType> {
         self.first_moment_data_type
     }
 
-    /// Returns whether this transformation corrects the initialization bias of its first moments.
+    /// Returns whether AMSGrad corrects the first moment for its initial bias.
     #[inline]
     pub fn first_moment_bias_correction(&self) -> bool {
         self.first_moment_bias_correction
     }
 
-    /// Returns whether this transformation corrects the initialization bias of its second moments.
+    /// Returns whether AMSGrad corrects the second moment for its initial bias before taking the maximum.
     #[inline]
     pub fn second_moment_bias_correction(&self) -> bool {
         self.second_moment_bias_correction
@@ -592,32 +606,32 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
     }
 }
 
-/// Transformation that implements the Adamax rescaling of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). It
-/// divides the bias corrected first moment estimate by an exponentially weighted infinity norm of the gradients.
+/// Divides the average gradient by an exponentially weighted infinity norm, as in Adamax by [Kingma and Ba
+/// (2015)](https://arxiv.org/abs/1412.6980).
 ///
-/// For a gradient `g` at the step count `t`, it updates `m = β₁ · m + (1 - β₁) · g` and `u = max(|g| + ε, β₂ · u)` and
-/// returns the update `(m / (1 - β₁ᵗ)) / u`. Its state is a [`ScaleByAdamState`] whose second moments are the norms
-/// `u`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = 1e-8`.
+/// For each gradient element `g`, Adamax updates the moving average `m = β₁ · m + (1 - β₁) · g` and the norm `u =
+/// max(|g| + ε, β₂ · u)`. A large gradient sets the scale until the norm decays below a later gradient magnitude plus
+/// `ε`. At step `t`, the update is `(m / (1 - β₁ᵗ)) / u`. [`ScaleByAdamState`] stores `u` in its second moment field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdamax {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the infinity norm estimates.
+    /// Decay rate `β₂` of the exponentially weighted infinity norm.
     beta2: f64,
 
-    /// Term `ε` that is added to the absolute values of the gradients before their maximum is taken.
+    /// Offset `ε` added to each gradient magnitude before taking the maximum.
     epsilon: f64,
 }
 
 impl ScaleByAdamax {
-    /// Creates a new [`ScaleByAdamax`] with the default hyperparameters.
+    /// Creates a [`ScaleByAdamax`] with `β₁ = 0.9`, `β₂ = 0.999` and `ε = 1e-8`.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 0.999, epsilon: 1e-8 }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -628,7 +642,7 @@ impl ScaleByAdamax {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the infinity norm estimates.
+    /// Sets the decay rate of the infinity norm. A larger `beta2` lets a large gradient set the scale for longer.
     ///
     /// # Errors
     ///
@@ -639,7 +653,7 @@ impl ScaleByAdamax {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the absolute values of the gradients.
+    /// Adds `epsilon` to the current gradient magnitude before comparing it with the decayed infinity norm.
     ///
     /// # Errors
     ///
@@ -650,19 +664,19 @@ impl ScaleByAdamax {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the infinity norm estimates of this transformation.
+    /// Returns the decay rate `β₂` of the infinity norm.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the absolute values of the gradients.
+    /// Returns the offset `ε` added to each gradient magnitude before taking the maximum.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
@@ -732,44 +746,46 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
     }
 }
 
-/// Transformation that implements the RAdam rescaling of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265). It
-/// rectifies the adaptive learning rate of [`ScaleByAdam`].
+/// Delays adaptive scaling until the second moment estimate is reliable enough to use. RAdam by [Liu et al.
+/// (2020)](https://arxiv.org/abs/1908.03265) then rectifies the variance of the adaptive learning rate.
 ///
-/// With the moments `m` and `v` and the estimates `m̂` and `v̂` of [`ScaleByAdam`] (including its optional Nesterov
-/// momentum) at the step count `t`, it computes the length of the approximated simple moving average `ρ = ρ∞ - 2 · t ·
-/// β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ > 4` and `ρ` reaches the threshold, the update is `r · m̂ /
-/// (√(v̂ + ε̄) + ε)` with `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`, and otherwise it is `m̂`. The
-/// defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and a threshold of `5`, without Nesterov momentum. Its
-/// state is a [`ScaleByAdamState`].
+/// RAdam uses the same [`ScaleByAdamState`] and estimates `m̂` and `v̂` as [`ScaleByAdam`], including its optional
+/// Nesterov momentum. At step `t`, it estimates how many gradients contribute to `v̂` by approximating it with a simple
+/// moving average of length `ρ = ρ∞ - 2 · t · β₂ᵗ / (1 - β₂ᵗ)`, where `ρ∞ = 2 / (1 - β₂) - 1`.
+///
+/// Until `ρ` exceeds four and reaches the configured threshold, the update is just `m̂`. Once both conditions hold, the
+/// update is `r · m̂ / (√(v̂ + ε̄) + ε)` with `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`. If `ρ∞` is
+/// too small, RAdam keeps using `m̂` for every step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRadam {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moment estimates.
+    /// Decay rate `β₂` for the moving average of the squared gradients.
     beta2: f64,
 
-    /// Term `ε` that is added to the square root of the second moment estimates.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moment estimates inside the square root.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 
-    /// Length threshold for enabling rectification, which also requires a length greater than four.
+    /// Minimum effective length `ρ` for rectification. The length must also exceed four.
     threshold: f64,
 
-    /// Whether the first moment estimates use Nesterov momentum.
+    /// Whether to use Nesterov momentum in the numerator.
     nesterov: bool,
 }
 
 impl ScaleByRadam {
-    /// Creates a new [`ScaleByRadam`] with the default hyperparameters.
+    /// Creates a [`ScaleByRadam`] with `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, a threshold of `5` and Nesterov
+    /// momentum disabled.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 0.999, epsilon: 1e-8, epsilon_root: 0.0, threshold: 5.0, nesterov: false }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -780,7 +796,8 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay rate for the average squared gradient. A larger `beta2` makes the denominator respond more slowly
+    /// to changes in gradient magnitude.
     ///
     /// # Errors
     ///
@@ -791,8 +808,7 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -803,8 +819,8 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the second moment estimates inside
-    /// the square root.
+    /// Adds `epsilon_root` inside the square root in the denominator. A positive value keeps the derivative of the
+    /// square root finite at zero.
     ///
     /// # Errors
     ///
@@ -815,8 +831,9 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with `threshold` as the minimum length of the approximated simple moving average
-    /// required for rectification. The length must also exceed four for the variance to exist.
+    /// Sets the minimum effective length of the moving average for rectification. The length must also exceed four for
+    /// the variance to exist. Raising `threshold` delays the first adaptive update and can prevent rectification
+    /// entirely.
     ///
     /// # Errors
     ///
@@ -827,50 +844,52 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with Nesterov momentum in its first moment estimates when `nesterov` is `true`.
+    /// Uses the NAdam estimate for the numerator when `nesterov` is `true`. This also changes the updates before
+    /// rectification starts.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moment estimates of this transformation.
+    /// Returns the decay rate `β₂` for the average squared gradient.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the second moment estimates inside the square root.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns the configured length threshold for rectification (refer to [`Self::with_threshold`]).
+    /// Returns the minimum effective length set by [`Self::with_threshold`].
     #[inline]
     pub fn threshold(&self) -> f64 {
         self.threshold
     }
 
-    /// Returns whether the first moment estimates of this transformation use Nesterov momentum.
+    /// Returns whether the numerator uses Nesterov momentum.
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
     }
 
-    /// Returns whether to rectify this update and the corresponding scale, given the step `t` and `1 - β₂ᵗ`.
+    /// Returns whether step `t` uses rectification and the scale to apply. The `correction` is `1 - β₂ᵗ`. When
+    /// rectification is inactive, the scale is one.
     fn rectification<P: OptimizerValue>(&self, step: &P, correction: &P) -> Result<(P, P), OptimizerError> {
         let one = step.fill_like(1f64)?;
         let two = step.fill_like(2f64)?;
@@ -880,8 +899,9 @@ impl ScaleByRadam {
         let tail = Div::div(&Mul::mul(&Mul::mul(&two, step)?, &power)?, correction)?;
         let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
 
-        // When β₂ is close to one, both terms in ρ are close to 2 / (1 - β₂). Expand their difference around a =
-        // -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below `f32` precision.
+        // When `β₂` is close to one, both terms in `ρ` are near `2 / (1 - β₂)` and subtraction loses precision. Expand
+        // their difference around `a = -ln(β₂) = 0`. For `t · a ≤ 1/4`, the omitted term is at most `t · (1/4)⁵ /
+        // 15120`, below `f32` precision.
         if self.beta2 >= (-0.25f64).exp() {
             let a = -self.beta2.ln();
             let squared = Mul::mul(step, step)?;
@@ -891,14 +911,16 @@ impl ScaleByRadam {
             length = early.select(&Sub::sub(step, &gap)?, &length)?;
         }
 
-        // For t > 1 the length is strictly less than t, even if it rounds up to t in `f32`.
+        // For `t > 1`, `ρ` is strictly less than `t`. Check `t` separately so rounding `ρ` up to `t` in `f32` cannot
+        // enable rectification one step too early.
         let threshold = step.fill_like(self.threshold)?;
         let rectified = length
             .compare(&four, ComparisonDirection::GreaterThan)?
             .and(&length.compare(&threshold, ComparisonDirection::GreaterThanOrEqual)?)?
             .and(&step.compare(&threshold, ComparisonDirection::GreaterThan)?)?;
 
-        // Guard both operands before division and the square root. In particular, ρ∞ can itself be two or four.
+        // The denominator can vanish when `ρ∞` is two or four. Select safe operands before the division and square root
+        // so the inactive branch stays finite.
         let numerator = Mul::mul(&Sub::sub(&length, &four)?, &Sub::sub(&length, &two)?)?;
         let denominator = Mul::mul(&length, &step.fill_like((limit - 4.0) * (limit - 2.0) / limit)?)?;
         let scale = Div::div(&rectified.select(&numerator, &one)?, &rectified.select(&denominator, &one)?)?.sqrt()?;
@@ -970,7 +992,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
             )?;
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
 
-            // The inactive branch must be differentiable even with zero gradients and both epsilons set to zero.
+            // Use a positive second moment in the inactive branch so its derivative stays finite even when the gradient
+            // and both epsilons are zero.
             let second_estimate = rectified.select(&second_estimate, &second_estimate.fill_like(1f64)?)?;
             let adaptive = Div::div(
                 &Mul::mul(&convert_to(&rectification, statistic_type)?, &first_estimate)?,
@@ -991,26 +1014,27 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
     }
 }
 
-/// Transformation that implements the Yogi rescaling of [Zaheer et al. (2018)](
-/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html). It updates the
-/// second moments additively.
+/// Limits how far a single gradient can move the second moment, as in Yogi by [Zaheer et al. (2018)](
+/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html).
 ///
-/// For a gradient `g`, it updates the second moments as `v = v - (1 - β₂) · sign(v - g²) · g²`, so that they change by
-/// at most `(1 - β₂) · g²` per step, and otherwise computes the update `m̂ / (√(v̂ + ε̄) + ε)` of [`ScaleByAdam`]. The
-/// second moments start at an initial accumulator value. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`, `ε̄ =
-/// 0`, and an initial accumulator value of `1e-6`. Its state is a [`ScaleByAdamState`].
+/// For a gradient `g`, Yogi updates `v = v - (1 - β₂) · sign(v - g²) · g²`. The sign of `v - g²` determines the
+/// direction of the change, and its magnitude is at most `(1 - β₂) · g²`. In particular, a zero gradient leaves `v`
+/// unchanged.
+///
+/// Yogi stores both moments in [`ScaleByAdamState`] and uses the same bias corrections and update `m̂ / (√(v̂ + ε̄) +
+/// ε)` as [`ScaleByAdam`]. The second moment starts at a configurable value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByYogi {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moment estimates.
+    /// Coefficient `β₂` that limits changes to the second moment.
     beta2: f64,
 
-    /// Term `ε` that is added to the square root of the second moment estimates.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moment estimates inside the square root.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 
     /// Initial value of the second moments.
@@ -1018,13 +1042,14 @@ pub struct ScaleByYogi {
 }
 
 impl ScaleByYogi {
-    /// Creates a new [`ScaleByYogi`] with the default hyperparameters.
+    /// Creates a [`ScaleByYogi`] with `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`, `ε̄ = 0` and an initial second moment of
+    /// `1e-6`.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 0.999, epsilon: 1e-3, epsilon_root: 0.0, initial_accumulator_value: 1e-6 }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -1035,7 +1060,8 @@ impl ScaleByYogi {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the second moment estimates.
+    /// Sets `β₂` in the bound `(1 - β₂) · g²` on the change in the second moment for a gradient `g`. A larger `beta2`
+    /// reduces the size of each change.
     ///
     /// # Errors
     ///
@@ -1046,8 +1072,7 @@ impl ScaleByYogi {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -1058,8 +1083,8 @@ impl ScaleByYogi {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the second moment estimates inside
-    /// the square root.
+    /// Adds `epsilon_root` inside the square root in the denominator. A positive value keeps the derivative of the
+    /// square root finite at zero.
     ///
     /// # Errors
     ///
@@ -1070,7 +1095,8 @@ impl ScaleByYogi {
         Ok(self)
     }
 
-    /// Returns this transformation with `initial_accumulator_value` as the initial value of its second moments.
+    /// Starts every second moment at `initial_accumulator_value`. This sets the scale against which Yogi compares the
+    /// first squared gradient.
     ///
     /// # Errors
     ///
@@ -1081,31 +1107,31 @@ impl ScaleByYogi {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moment estimates of this transformation.
+    /// Returns the coefficient `β₂` that limits changes to the second moment.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the second moment estimates inside the square root.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns the initial value of the second moments of this transformation.
+    /// Returns the initial value of every second moment.
     #[inline]
     pub fn initial_accumulator_value(&self) -> f64 {
         self.initial_accumulator_value
@@ -1185,76 +1211,79 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByBelief`], which holds the number of updates applied so far, exponential moving averages of the
-    /// gradients, and exponential moving averages of the squared differences between the gradients and those averages,
-    /// with the structure `S` of the parameters.
+    /// Step count, gradient averages and squared prediction errors for [`ScaleByBelief`]. Both sets of moments have the
+    /// same structure `S` and leaf shapes as the parameters. Each prediction uses the average after incorporating the
+    /// current gradient.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByBeliefState<P, S> with family ScaleByBeliefStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Exponential moving averages of the squared prediction errors (plus `ε̄`), with the structure of the
-        /// parameters.
+        /// Moving averages of the squared prediction errors, with `ε̄` added at every step.
         second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByBeliefState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the gradients before bias correction.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared prediction errors, with the structure of the parameters.
+    /// Returns the moving averages of the squared prediction errors before bias correction. These include the `ε̄`
+    /// added at each step.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that implements the AdaBelief rescaling of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468).
-/// It divides the first moment estimates by a measure of how far the gradients deviate from their moving averages.
+/// Scales an update by how closely the moving average predicts the gradient, as in AdaBelief by [Zhuang et al.
+/// (2020)](https://arxiv.org/abs/2010.07468). Smaller prediction errors give a smaller denominator.
 ///
-/// For a gradient `g`, it updates `m = β₁ · m + (1 - β₁) · g` and `s = β₂ · s + (1 - β₂) · (g - m)² + ε̄`, computes the
-/// estimates `m̂` (including the optional Nesterov momentum of [`ScaleByAdam`]) and `ŝ = s / (1 - β₂ᵗ)`, and returns
-/// the update `m̂ / (√ŝ + ε)`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without
-/// Nesterov momentum.
+/// For each gradient `g`, AdaBelief first updates the average `m = β₁ · m + (1 - β₁) · g`. It then uses the new `m` to
+/// compute the squared prediction error in `s = β₂ · s + (1 - β₂) · (g - m)² + ε̄`. The offset `ε̄` becomes part of the
+/// stored moment and contributes to later updates.
+///
+/// At step `t`, the update is `m̂ / (√ŝ + ε)`, where `ŝ = s / (1 - β₂ᵗ)`. The numerator `m̂` uses the same bias
+/// correction and optional Nesterov momentum as [`ScaleByAdam`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByBelief {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moment estimates.
+    /// Decay rate `β₂` for the squared prediction errors.
     beta2: f64,
 
-    /// Term `ε` that is added to the square root of the second moment estimates.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moments after every update.
+    /// Offset `ε̄` added to each stored second moment on every step.
     epsilon_root: f64,
 
-    /// Whether the first moment estimates use Nesterov momentum.
+    /// Whether to use Nesterov momentum in the numerator.
     nesterov: bool,
 }
 
 impl ScaleByBelief {
-    /// Creates a new [`ScaleByBelief`] with the default hyperparameters.
+    /// Creates a [`ScaleByBelief`] with `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, `ε̄ = 1e-16` and Nesterov momentum
+    /// disabled.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 0.999, epsilon: 1e-16, epsilon_root: 1e-16, nesterov: false }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -1265,7 +1294,7 @@ impl ScaleByBelief {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay rate for the squared prediction errors. A larger `beta2` gives past errors more weight.
     ///
     /// # Errors
     ///
@@ -1276,8 +1305,7 @@ impl ScaleByBelief {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -1288,8 +1316,8 @@ impl ScaleByBelief {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the second moments after every
-    /// update.
+    /// Adds `epsilon_root` to the second moment at every step before bias correction. The state retains this offset, so
+    /// it also affects later updates.
     ///
     /// # Errors
     ///
@@ -1300,38 +1328,39 @@ impl ScaleByBelief {
         Ok(self)
     }
 
-    /// Returns this transformation with Nesterov momentum in its first moment estimates when `nesterov` is `true`.
+    /// Uses the NAdam estimate for the numerator when `nesterov` is `true`. The prediction error still uses the moving
+    /// average of the gradients.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moment estimates of this transformation.
+    /// Returns the decay rate `β₂` for the squared prediction errors.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the second moments after every update.
+    /// Returns the offset `ε̄` added to each stored second moment on every step.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns whether the first moment estimates of this transformation use Nesterov momentum.
+    /// Returns whether the numerator uses Nesterov momentum.
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
@@ -1418,36 +1447,36 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByAdan`], which holds the number of updates applied so far, the three moments of Adan, and the
-    /// gradients of the previous update, all but the count with the structure `S` of the parameters.
+    /// Step count, three moving averages and the last gradients for [`ScaleByAdan`]. Each average and the saved
+    /// gradients have the same structure `S` and leaf shapes as the parameters. Saving the gradients lets the next step
+    /// measure how much each one changed.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAdanState<P, S> with family ScaleByAdanStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Exponential moving averages of the differences between consecutive gradients, with the structure of the
-        /// parameters.
+        /// Exponential moving averages of the changes between consecutive gradients.
         difference_moments: S,
 
-        /// Exponential moving averages of the squared corrected gradients, with the structure of the parameters.
+        /// Exponential moving averages of the squared gradients after Nesterov correction.
         second_moments: S,
 
-        /// Gradients of the previous update, with the structure of the parameters.
+        /// Gradients from the most recent step, initially zero.
         previous_gradients: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByAdanState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the gradients before bias correction.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
@@ -1459,52 +1488,54 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
         &self.difference_moments
     }
 
-    /// Returns the exponential moving averages of the squared corrected gradients.
+    /// Returns the exponential moving averages of the squared gradients after Nesterov correction.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 
-    /// Returns the gradients of the previous update, with the structure of the parameters.
+    /// Returns the gradients from the most recent step, or zeros before the first update.
     #[inline]
     pub fn previous_gradients(&self) -> &S {
         &self.previous_gradients
     }
 }
 
-/// Transformation that implements the Adan rescaling of [Xie et al. (2022)](https://arxiv.org/abs/2208.06677) using
-/// Nesterov-corrected moment estimates.
+/// Uses changes between consecutive gradients to correct both the direction and scale of an update, as in Adan by [Xie
+/// et al. (2022)](https://arxiv.org/abs/2208.06677).
 ///
-/// For a gradient `g`, the gradient difference `d = g - g₋₁` (which is zero at the first update), and the step count
-/// `t`, it updates `m = β₁ · m + (1 - β₁) · g`, `v = β₂ · v + (1 - β₂) · d`, and `n = β₃ · n + (1 - β₃) · (g + (1 - β₂)
-/// · d)²`, and returns the update `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)` with the bias corrected estimates `m̂`,
-/// `v̂`, and `n̂`. The defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8`, and `ε̄ = 0`.
+/// For a gradient `g`, let `d = g - g₋₁` be the change since the preceding step. The first step uses `d = 0`. Adan
+/// tracks the gradient with `m = β₁ · m + (1 - β₁) · g` and the change with `v = β₂ · v + (1 - β₂) · d`.
+///
+/// The Nesterov correction adds `(1 - β₂) · d` to `g` before squaring it for the second moment, `n = β₃ · n + (1 - β₃)
+/// · (g + (1 - β₂) · d)²`. At step `t`, Adan divides each average by `1 - βᵗ` using its own decay rate. The resulting
+/// estimates `m̂`, `v̂` and `n̂` give the update `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdan {
-    /// Decay rate `β₁` of the first moment estimates.
+    /// Decay rate `β₁` for the moving average of the gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the gradient difference estimates.
+    /// Decay rate `β₂` for gradient differences. Its complement also weights the Nesterov correction.
     beta2: f64,
 
-    /// Decay rate `β₃` of the second moment estimates.
+    /// Decay rate `β₃` for squared gradients after Nesterov correction.
     beta3: f64,
 
-    /// Term `ε` that is added to the square root of the second moment estimates.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moment estimates inside the square root.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 }
 
 impl ScaleByAdan {
-    /// Creates a new [`ScaleByAdan`] with the default hyperparameters.
+    /// Creates a [`ScaleByAdan`] with `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8` and `ε̄ = 0`.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.98, beta2: 0.92, beta3: 0.99, epsilon: 1e-8, epsilon_root: 0.0 }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay rate for the average gradient. A larger `beta1` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -1515,7 +1546,8 @@ impl ScaleByAdan {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the gradient difference estimates.
+    /// Sets the decay rate for gradient differences. A larger `beta2` gives past differences more weight and reduces
+    /// the factor `1 - β₂` in the Nesterov correction.
     ///
     /// # Errors
     ///
@@ -1526,7 +1558,8 @@ impl ScaleByAdan {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta3` as the decay rate of the second moment estimates.
+    /// Sets the decay rate for the squared gradients after Nesterov correction. A larger `beta3` gives past values more
+    /// weight in the denominator.
     ///
     /// # Errors
     ///
@@ -1537,8 +1570,7 @@ impl ScaleByAdan {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -1549,8 +1581,8 @@ impl ScaleByAdan {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the second moment estimates inside
-    /// the square root.
+    /// Adds `epsilon_root` inside the square root in the denominator. A positive value keeps the derivative of the
+    /// square root finite at zero.
     ///
     /// # Errors
     ///
@@ -1561,31 +1593,31 @@ impl ScaleByAdan {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the first moment estimates of this transformation.
+    /// Returns the decay rate `β₁` for the average gradient.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the gradient difference estimates of this transformation.
+    /// Returns the decay rate `β₂` for gradient differences.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the decay rate `β₃` of the second moment estimates of this transformation.
+    /// Returns the decay rate `β₃` for squared gradients after Nesterov correction.
     #[inline]
     pub fn beta3(&self) -> f64 {
         self.beta3
     }
 
-    /// Returns the term `ε` that this transformation adds to the square root of the second moment estimates.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to the second moment estimates inside the square root.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
@@ -1692,8 +1724,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
     }
 }
 
-/// Returns the bias corrections of both moments at `step` and, for Nesterov momentum, the correction of the first
-/// moment at the following step.
+/// Returns `1 - β₁ᵗ` and `1 - β₂ᵗ` at step `t`. Nesterov momentum also needs `1 - β₁ᵗ⁺¹` for the first moment.
 fn moment_corrections<P: OptimizerValue>(
     step: &P,
     beta1: f64,
@@ -1707,10 +1738,11 @@ fn moment_corrections<P: OptimizerValue>(
     Ok((first, second, next_first))
 }
 
-/// Returns the bias corrected first moment estimate of the Adam family for the first moment `first_moment` and the
-/// gradient `gradient`, given the rank-0 bias `correction` at the current step count `t`. With the correction
-/// `next_correction` at step `t + 1`, it uses Nesterov momentum and returns `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 -
-/// β₁ᵗ)`. Otherwise, it returns `m / (1 - β₁ᵗ)`.
+/// Corrects the first moment `m` for its initial bias using the rank-0 factor `correction = 1 - β₁ᵗ` at step `t`. With
+/// no `next_correction`, the result is `m / (1 - β₁ᵗ)`.
+///
+/// Passing the factor `1 - β₁ᵗ⁺¹` for the next step selects Nesterov momentum. The current gradient `g` still uses the
+/// current correction, giving `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)`.
 fn first_moment_estimate<P: OptimizerValue>(
     first_moment: &P,
     gradient: &P,
@@ -1727,8 +1759,8 @@ fn first_moment_estimate<P: OptimizerValue>(
     }
 }
 
-/// Returns the denominator `√(v + ε̄) + ε` of the Adam family for the second moment estimate `second_estimate`. A zero
-/// `epsilon_root` is not added, which leaves the result unchanged.
+/// Computes `√(v + ε̄) + ε` for the second moment estimate `v`. Skipping the inner addition when `epsilon_root` is zero
+/// avoids staging a redundant operation.
 fn root_denominator<P: OptimizerValue>(
     second_estimate: &P,
     epsilon_root: f64,
@@ -1810,8 +1842,8 @@ mod tests {
                 if message == "`epsilon_root` must be finite and non-negative but got `-1`",
         ));
 
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m̂ = 2` and `v̂ = 4`, so it is `2
-        // / √(4 + 5) = 2 / 3`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first gradient `2` gives `m̂ = 2` and `v̂ = 4`. Adding `5` inside the
+        // square root gives `2 / √(4 + 5) = 2 / 3`.
         let adam = ScaleByAdam::new()
             .with_beta1(0.5)
             .unwrap()
@@ -1829,9 +1861,9 @@ mod tests {
         assert!(!ScaleByAdam::new().nesterov());
         assert!(ScaleByAdam::new().with_nesterov(true).nesterov());
 
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m = 1`, `v = 2`, and `m̂ = 0.5 ·
-        // 1 / (1 - 0.5²) + 0.5 · 2 / (1 - 0.5)`, and `v̂ = 2 / 0.5 = 4`. The second update of the gradient `1` has `m =
-        // 1`, `v = 1.5`, `m̂ = 0.5 · 1 / (1 - 0.5³) + 0.5 · 1 / (1 - 0.5²)`, and `v̂ = 1.5 / 0.75`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first gradient `2` gives `m = 1`, `v = 2` and `v̂ = 2 / 0.5 = 4`. NAdam
+        // uses the next step for the first term of `m̂ = 0.5 · 1 / (1 - 0.5²) + 0.5 · 2 / (1 - 0.5)`. The next gradient
+        // `1` gives `m = 1`, `v = 1.5`, `v̂ = 1.5 / 0.75` and `m̂ = 0.5 · 1 / (1 - 0.5³) + 0.5 · 1 / (1 - 0.5²)`.
         let adam = ScaleByAdam::new()
             .with_beta1(0.5)
             .unwrap()
@@ -1856,7 +1888,7 @@ mod tests {
                 if message == "`first_moment_data_type` must be a floating-point data type but got `i32`",
         ));
 
-        // The first moments are stored in `bf16`, while the second moments keep the statistic data type.
+        // Only the first moments use `bf16` storage. The second moments keep their default `f32` precision.
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let state = adam.initialize(&parameters).unwrap();
         assert_eq!(state.first_moments()[0].r#type().data_type(), DataType::BF16);
@@ -1867,7 +1899,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_adam_initialize() {
-        // Moments are stored in `f32`, or in `f64` for `f64` leaves, and the step count is a rank-0 `i32` zero.
+        // The `bf16` leaf needs `f32` moments, while the `f64` leaf keeps its precision. All leaves share a rank-0
+        // `i32` count that starts at zero.
         let parameters = (
             Array::vector(vec![1.0f32, 2.0]).unwrap(),
             Array::scalar(bf16::from_f32(3.0)).unwrap(),
@@ -1892,14 +1925,15 @@ mod tests {
 
     #[test]
     fn test_scale_by_adam_update() {
-        // Three steps on an `f32` vector leaf and a `bf16` leaf, whose moments are accumulated in `f32` and whose
-        // updates are returned in `bf16`.
+        // Both leaves accumulate moments in `f32`. On each of the three steps, the scalar update must round back to
+        // `bf16` while the vector update stays in `f32`.
         let adam = ScaleByAdam::new().with_beta1(0.8).unwrap().with_beta2(0.9).unwrap().with_epsilon(1e-3).unwrap();
         let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
         let gradients = [[1.0f32, -2.0, 0.5], [0.5, 4.0, -0.25], [-1.5, 0.0, 2.0]];
         let mut state = adam.initialize(&parameters).unwrap();
 
-        // Independent scalar recurrence in double precision, rounded to the update type of each leaf.
+        // An independent scalar recurrence in double precision gives these values after rounding to the update type of
+        // each leaf.
         let expected = [
             [0.999001f32, -0.9995003, 0.998004],
             [0.92713046, 0.415004, 0.21367888],
@@ -1931,7 +1965,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_adam_update_structure_mismatch() {
-        // A state for more leaves than the gradients is rejected.
+        // The state has one extra leaf. Pairing leaves by position alone would silently drop it.
         let adam = ScaleByAdam::new();
         let state = adam.initialize(&vec![Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap()]).unwrap();
         let parameters = vec![Array::scalar(1f32).unwrap()];
@@ -1941,7 +1975,7 @@ mod tests {
                 if message == "expected the leaf count of `first_moments` to be 1 but got 2",
         ));
 
-        // So is a state whose structure has the same number of leaves at other paths.
+        // Matching leaf counts are insufficient when the paths differ.
         let state = adam.initialize(&BTreeMap::from([("a", Array::scalar(1f32).unwrap())])).unwrap();
         let parameters = BTreeMap::from([("b", Array::scalar(1f32).unwrap())]);
         assert!(matches!(
@@ -1950,7 +1984,7 @@ mod tests {
                 if message == "expected leaf 0 of `first_moments` to have the path `$[\"b\"]` but got `$[\"a\"]`",
         ));
 
-        // And so are parameters whose structure differs from that of the gradients.
+        // Here the state matches the gradients, but the parameters have different paths.
         let gradients = BTreeMap::from([("a", Array::scalar(1f32).unwrap())]);
         let state = adam.initialize(&gradients).unwrap();
         assert!(matches!(
@@ -2075,9 +2109,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_amsgrad_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `2` gives `m̂ = 1 / 0.5 = 2` and `v̂ = 2 / 0.5 = 4`, so the
-        // first update is `2 / √4 = 1`. The gradient `1` then gives `m̂ = 1 / 0.75` and `v̂ = 1.5 / 0.75 = 2`, but the
-        // maximum `4` is kept, so the second update is `(1 / 0.75) / √4`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first gradient `2` gives `m̂ = 1 / 0.5 = 2`, `v̂ = 2 / 0.5 = 4` and an
+        // update of `2 / √4 = 1`. The next gradient `1` gives `m̂ = 1 / 0.75` and `v̂ = 1.5 / 0.75 = 2`. The maximum
+        // stays at `4`, so the second update is `(1 / 0.75) / √4`.
         let amsgrad =
             ScaleByAmsgrad::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&amsgrad, &[0.0], &[&[2.0], &[1.0]]);
@@ -2177,10 +2211,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_adamax_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `2` gives `m = 1` and `u = max(2, 0) = 2`, so the first update
-        // is `(1 / 0.5) / 2 = 1`. The gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so the second update
-        // is `(0 / 0.75) / 1 = 0`. For the second element, the gradients `4` and `1` give `m = 2` and `u = 4` and then
-        // `m = 1.5` and `u = max(1, 0.5 · 4) = 2`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first element has `m = 1` and `u = max(2, 0) = 2`, giving `(1 / 0.5) /
+        // 2 = 1`. The next gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so `(0 / 0.75) / 1 = 0`. For the
+        // second element, gradients `4` and `1` give `m = 2` and `u = 4`, then `m = 1.5` and `u = max(1, 0.5 · 4) = 2`.
+        // Here the decayed norm exceeds the current gradient magnitude.
         let adamax = ScaleByAdamax::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         assert_eq!(
             vector_updates(&adamax, &[0.0, 0.0], &[&[2.0, 4.0], &[-1.0, 1.0]]),
@@ -2272,8 +2306,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_radam_update() {
-        // With β₂ = 0.75 the length first exceeds four at step six (ρ ≈ 4.40184). A lower threshold must not enable
-        // rectification before the variance exists. For unit gradients both corrected moments are one.
+        // With `β₂ = 0.75`, the length first exceeds four at step six, where `ρ ≈ 4.40184`. A lower threshold must
+        // still wait for the variance to exist. Unit gradients keep both corrected moments at one.
         let radam = ScaleByRadam::new().with_beta2(0.75).unwrap().with_threshold(1.5).unwrap();
         let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
         assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.31987897]]);
@@ -2281,7 +2315,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_radam_update_with_slow_decay() {
-        // The two terms in ρ are close to 200,000, but their difference is just below five on step five.
+        // Both terms in `ρ` are close to 200,000. Their difference is just below five at step five, so rounding up to
+        // five would enable rectification too early.
         let radam = ScaleByRadam::new().with_beta2(0.99999).unwrap();
         let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
         assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.00258199]]);
@@ -2289,7 +2324,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_radam_update_derivative_before_rectification() {
-        // At step three only the first moment contributes. Reusing the same gradient at every step gives m̂ = g.
+        // At step three only the first moment contributes. Repeating the same gradient gives `m̂ = g`.
         let radam = ScaleByRadam::new();
         let derivative = differentiate_at(Array::scalar(0.0f32).unwrap())
             .gradient(|gradient| {
@@ -2555,9 +2590,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_yogi_update() {
-        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and `v = 1 - 0.5 ·
-        // sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives `m = 1` and `v
-        // = 3 - 0.5 · sign(3 - 1) · 1 = 2.5`, so the second update is `(1 / 0.75) / √(2.5 / 0.75)`.
+        // With `β₁ = β₂ = 0.5`, `ε = 0` and an initial `v = 1`, the first gradient `2` gives `m = 1` and `v = 1 - 0.5 ·
+        // sign(1 - 4) · 4 = 3`. The update is `(1 / 0.5) / √(3 / 0.5)`. The next gradient `1` leaves `m = 1` but
+        // reverses the sign of the change in `v`, giving `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5` and an update of `(1 /
+        // 0.75) / √(2.5 / 0.75)`.
         let yogi = ScaleByYogi::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2665,9 +2701,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_belief_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = ε̄ = 0`, the gradient `2` gives `m = 1` and `s = 0.5 · (2 - 1)² = 0.5`, so the
-        // first update is `(1 / 0.5) / √(0.5 / 0.5) = 2`. The gradient `1` gives `m = 1` and `s = 0.5 · 0.5 = 0.25`, so
-        // the second update is `(1 / 0.75) / √(0.25 / 0.75)`.
+        // With `β₁ = β₂ = 0.5` and `ε = ε̄ = 0`, the first gradient `2` gives `m = 1` and `s = 0.5 · (2 - 1)² = 0.5`.
+        // The update is `(1 / 0.5) / √(0.5 / 0.5) = 2`. The next gradient `1` matches `m = 1` exactly, so `s` decays to
+        // `0.5 · 0.5 = 0.25` and the update is `(1 / 0.75) / √(0.25 / 0.75)`.
         let belief = ScaleByBelief::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2780,10 +2816,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_adan_update() {
-        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` has no difference, so `m = 1`, `v = 0`, and `n
-        // = 0.5 · 2² = 2`, and the first update is `(1 / 0.5) / √(2 / 0.5) = 1`. The gradient `1` then has the
-        // difference `-1`, so `m = 1`, `v = -0.5`, and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`, and the second update
-        // is `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
+        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` uses a difference of zero. This gives `m = 1`,
+        // `v = 0`, `n = 0.5 · 2² = 2` and an update of `(1 / 0.5) / √(2 / 0.5) = 1`. The next gradient `1` gives a
+        // difference of `-1`, so `m = 1`, `v = -0.5` and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`. The update is `(1 /
+        // 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
         let adan = ScaleByAdan::new()
             .with_beta1(0.5)
             .unwrap()

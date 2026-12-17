@@ -81,8 +81,8 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 }
 
 /// Scales incoming updates by a common factor that decreases when a scalar objective stops improving. Use
-/// [`Chain`](crate::Chain) to put this transformation after an optimizer. Supply the value to minimize through
-/// [`UpdateArguments::with_value`] on every call.
+/// [`Chain`](crate::Chain) to put this transformation after an optimizer. On each call, supply the rank-0
+/// floating-point value to minimize in [`UpdateArguments`].
 ///
 /// The transformation averages consecutive, nonoverlapping groups of `A` values. Only a complete group can change the
 /// scale. A reduction applies immediately to the update that completes the group. For example, with `A = 2` and
@@ -661,9 +661,9 @@ mod tests {
 
     #[test]
     fn test_reduce_on_plateau_update_reference_trajectory() {
-        // Optax 9ecde04b produced these updates with `optax.contrib.reduce_on_plateau(factor=0.5, patience=1,
-        // rtol=1e-4, atol=0.0)` and values `[1.0, 1.0, 0.5, 0.6]`. Each state row gives the scale, best mean, plateau
-        // count, cooldown count, and running mean after that step.
+        // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=1e-4, atol=0.0)` with values
+        // `[1.0, 1.0, 0.5, 0.6]`. Each state row gives the scale, best mean, plateau count, cooldown count, and running
+        // mean after that step.
         const DEFAULT: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
             [-0.025, 0.125, 0.05, 0.1, 0.15, -0.2, 0.05, -0.1, 0.175],
@@ -688,7 +688,7 @@ mod tests {
         assert_parity(&updates, &DEFAULT);
         assert_parity(&states, &DEFAULT_STATES);
 
-        // Optax 9ecde04b used `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=0.0, atol=0.1, cooldown=1,
+        // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=0.0, atol=0.1, cooldown=1,
         // accumulation_size=2, min_scale=0.6)` with values `[1.0, 1.0, 1.0, 0.98]`. The final mean of `0.99` misses the
         // threshold of `0.9`, so the fourth update uses the minimum scale of `0.6`.
         const VARIANT: [[f32; 9]; 4] = [

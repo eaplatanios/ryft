@@ -1,9 +1,12 @@
-//! Memory-efficient rescalings that store second moment statistics per axis rather than per element, which are the
-//! cores of Adafactor and SM3.
+//! Adafactor and SM3 reduce the memory needed to rescale gradients by sharing statistics across elements.
 //!
-//! [`ScaleByFactoredRms`] factors the second moments of large matrices into row and column statistics, and
-//! [`ScaleBySm3`] keeps one accumulator per index of every axis and bounds the second moment of every element by the
-//! smallest accumulator of its indices.
+//! For an `m × n` matrix, both methods can estimate second moments from `m + n` values instead of `m · n`.
+//! [`ScaleByFactoredRms`] combines row and column averages for large matrices and keeps a full estimate for smaller
+//! leaves. [`ScaleBySm3`] uses the smaller of the row and column maxima for each element and stores a separate momentum
+//! value for every element.
+//!
+//! For higher ranks, Adafactor factors along the two largest dimensions, while SM3 uses every axis. Both store
+//! statistics in `f64` for `f64` parameters and in `f32` otherwise. Each update has the data type of its gradient.
 
 use std::marker::PhantomData;
 
@@ -22,95 +25,107 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByFactoredRms`], which holds the number of updates applied so far and, with the structure `S` of
-    /// the parameters, the row and column statistics of factored leaves and the full statistics of the other leaves.
-    /// The statistics that a leaf does not use are vectors containing a single zero.
+    /// Step count and second moments for [`ScaleByFactoredRms`]. Each of the three sets of statistics has the same
+    /// structure `S` as the parameters. A factored leaf uses the row and column statistics, while every other leaf uses
+    /// the full second moments. Unused entries contain a vector with a single zero so the paths stay the same in all
+    /// three structures.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByFactoredRmsState<P, S> with family ScaleByFactoredRmsStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Moving averages of the squared gradients averaged over the largest axis of factored leaves.
+        /// Row statistics for factored leaves, with the largest dimension removed.
         row_second_moments: S,
 
-        /// Moving averages of the squared gradients averaged over the second largest axis of factored leaves.
+        /// Column statistics for factored leaves, with the second largest dimension removed.
         column_second_moments: S,
 
-        /// Moving averages of the squared gradients of leaves that are not factored.
+        /// Full second moments for leaves that do not use factoring.
         second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the moving averages of the squared gradients averaged over the largest axis of factored leaves.
+    /// Returns the moving averages of squared gradients plus `ε`, reduced along the axis of greatest extent. Each
+    /// unfactored leaf contributes a vector with a single zero.
     #[inline]
     pub fn row_second_moments(&self) -> &S {
         &self.row_second_moments
     }
 
-    /// Returns the moving averages of the squared gradients averaged over the second largest axis of factored leaves.
+    /// Returns the moving averages of squared gradients plus `ε`, reduced along the axis of second greatest extent.
+    /// Each unfactored leaf contributes a vector with a single zero.
     #[inline]
     pub fn column_second_moments(&self) -> &S {
         &self.column_second_moments
     }
 
-    /// Returns the moving averages of the squared gradients of leaves that are not factored.
+    /// Returns the full moving averages of squared gradients plus `ε` for unfactored leaves. Each factored leaf
+    /// contributes a vector with a single zero.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that divides gradients by the square root of factored estimates of their second moments. It
-/// implements the Adafactor rescaling of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
+/// Divides each gradient by an estimate of its root mean square, using row and column statistics for large leaves as in
+/// Adafactor by [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
 ///
-/// At the step count `t` (i.e., the number of updates before the current one) with the step offset `o`, the decay is `β
-/// = 1 - (max(t - o, 0) + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is
-/// factored over its largest axis `a₀` and second largest axis `a₁` if the extent of `a₁` meets the minimum. For its
-/// gradient `g`, the row and column statistics are updated as `r = β · r + (1 - β) · mean(g² + ε, a₀)` and `c = β · c +
-/// (1 - β) · mean(g² + ε, a₁)`, and the update is `g · (r / mean(r))^(-1/2) · c^(-1/2)` with `r` and `c` broadcast back
-/// along the axes that they were averaged over. Every other leaf keeps full statistics `v = β · v + (1 - β) · (g² + ε)`
-/// and is updated as `g · v^(-1/2)`. The defaults are factoring enabled, `d = 0.8`, `o = 0`, a minimum extent to factor
-/// of `128`, and `ε = 1e-30`. The exponent `d` is fixed for the entire schedule.
+/// With factoring enabled, leaves of rank 2 or higher must have static shapes. A leaf qualifies if at least two
+/// dimensions meet the minimum extent. Let `a₀` and `a₁` be the axes with the largest and second largest extents.
+/// Higher axis indices win ties. For a `256 × 512` matrix, `a₀ = 1` and `a₁ = 0`, so the state stores 256 row averages
+/// and 512 column averages.
+///
+/// For a gradient `g`, the row and column statistics follow `r = β · r + (1 - β) · mean(g² + ε, a₀)` and `c = β · c +
+/// (1 - β) · mean(g² + ε, a₁)`. The update is `g · (r / mean(r))^(-1/2) · c^(-1/2)`. The mean of `r` runs along the
+/// remaining axis of the pair. Both factors broadcast back across the axes removed by averaging, leaving any other
+/// dimensions independent.
+///
+/// All other leaves use `v = β · v + (1 - β) · (g² + ε)` and return `g · v^(-1/2)`. The decay is the same in both
+/// cases. After `t` completed updates, `β = 1 - (max(t - o, 0) + 1)^(-d)`, where `o` delays the schedule and `d` is a
+/// fixed exponent. The first update uses only the current gradient.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByFactoredRms {
-    /// Whether large leaves are factored.
+    /// Whether to factor the second moments of eligible leaves.
     factored: bool,
 
-    /// Decay rate `d` of the decay schedule.
+    /// Fixed exponent `d` in the decay schedule.
     decay_rate: f64,
 
-    /// Step offset `o` of the decay schedule.
+    /// Number of updates `o` by which to delay the decay schedule.
     step_offset: usize,
 
-    /// Smallest second largest extent of a leaf that is factored.
+    /// Minimum extent that both dimensions must reach to use factoring.
     minimum_dimension_size_to_factor: usize,
 
-    /// Term `ε` that is added to the squared gradients.
+    /// Offset `ε` added to each squared gradient before averaging.
     epsilon: f64,
 }
 
 impl ScaleByFactoredRms {
-    /// Creates a new [`ScaleByFactoredRms`] with the default hyperparameters.
+    /// Creates a [`ScaleByFactoredRms`] with factoring enabled, a minimum extent of `128`, exponent `d = 0.8`, no delay
+    /// and `ε = 1e-30`.
     #[inline]
     pub fn new() -> Self {
         Self { factored: true, decay_rate: 0.8, step_offset: 0, minimum_dimension_size_to_factor: 128, epsilon: 1e-30 }
     }
 
-    /// Returns this transformation with factoring enabled when `factored` is `true`.
+    /// Enables factoring for eligible leaves when `factored` is `true`. Disabling it keeps one second moment per
+    /// element, regardless of shape.
     #[inline]
     pub fn with_factored(mut self, factored: bool) -> Self {
         self.factored = factored;
         self
     }
 
-    /// Returns this transformation with `decay_rate` as the decay rate of its decay schedule.
+    /// Sets the fixed exponent `d` of the decay schedule. A larger `decay_rate` gives past gradients more weight. A
+    /// value of zero keeps the decay at zero on every step.
     ///
     /// # Errors
     ///
@@ -121,23 +136,24 @@ impl ScaleByFactoredRms {
         Ok(self)
     }
 
-    /// Returns this transformation with its decay schedule delayed by `step_offset` updates. During the delay the decay
-    /// stays at zero, so only the current gradient contributes to the second moments.
+    /// Delays the decay schedule by `step_offset` updates. The decay stays at zero during the delay and on the first
+    /// step after it, so only the current gradient contributes to those estimates.
     #[inline]
     pub fn with_step_offset(mut self, step_offset: usize) -> Self {
         self.step_offset = step_offset;
         self
     }
 
-    /// Returns this transformation with `minimum_dimension_size_to_factor` as the smallest second largest extent of a
-    /// leaf that it factors.
+    /// Requires at least two dimensions with extent `minimum_dimension_size_to_factor` or greater to factor a leaf.
+    /// Lowering the threshold lets smaller arrays use row and column statistics.
     #[inline]
     pub fn with_minimum_dimension_size_to_factor(mut self, minimum_dimension_size_to_factor: usize) -> Self {
         self.minimum_dimension_size_to_factor = minimum_dimension_size_to_factor;
         self
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the squared gradients.
+    /// Adds `epsilon` to each squared gradient before computing the full or factored averages. A positive value keeps
+    /// the denominator nonzero for all-zero gradients.
     ///
     /// # Errors
     ///
@@ -148,38 +164,39 @@ impl ScaleByFactoredRms {
         Ok(self)
     }
 
-    /// Returns whether this transformation factors large leaves.
+    /// Returns whether to factor the second moments of eligible leaves.
     #[inline]
     pub fn factored(&self) -> bool {
         self.factored
     }
 
-    /// Returns the decay rate `d` of the decay schedule of this transformation.
+    /// Returns the fixed exponent `d` in the decay schedule.
     #[inline]
     pub fn decay_rate(&self) -> f64 {
         self.decay_rate
     }
 
-    /// Returns the step offset `o` of the decay schedule of this transformation.
+    /// Returns the number of updates `o` by which the decay schedule is delayed.
     #[inline]
     pub fn step_offset(&self) -> usize {
         self.step_offset
     }
 
-    /// Returns the smallest second largest extent of a leaf that this transformation factors.
+    /// Returns the minimum extent each of the two largest dimensions must reach for factoring.
     #[inline]
     pub fn minimum_dimension_size_to_factor(&self) -> usize {
         self.minimum_dimension_size_to_factor
     }
 
-    /// Returns the term `ε` that this transformation adds to the squared gradients.
+    /// Returns the offset `ε` added to each squared gradient before averaging.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the axes `(a₁, a₀)` over which `value` is factored (i.e., its second largest and largest axes), or
-    /// [`None`] if it is not factored. A stable sort by extent places the higher axis index last in a tie.
+    /// Returns the axes of second largest and largest extent, in that order. A stable sort places the higher axis index
+    /// last in a tie. Returns [`None`] if factoring is disabled, the rank is below 2 or the second largest extent is
+    /// below the minimum. Selecting axes for a leaf of rank 2 or higher requires a static shape.
     fn factored_axes<P: OptimizerValue>(&self, value: &P) -> Result<Option<(usize, usize)>, OptimizerError> {
         if !self.factored || value.r#type().rank() < 2 {
             return Ok(None);
@@ -250,7 +267,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         validate_structure("column_second_moments", &paths, &state.column_second_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
 
-        // Subtract the delay in integer precision so that even a large offset starts the schedule at step one.
+        // Subtract the offset before converting to `f32`. A large offset could otherwise round away the first few steps
+        // of the delayed schedule.
         let count = increment_count(&state.count)?;
         let step = if self.step_offset == 0 {
             convert_to(&count, DataType::F32)?
@@ -297,7 +315,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                         &Mul::mul(&remaining, &squared.reduce(&[second_largest], ReductionKind::Mean)?)?,
                     )?;
 
-                    // The reduction over the largest axis shifts all later axis indices down by one.
+                    // Averaging over the largest dimension removed that axis. Adjust the index of the other axis if it
+                    // followed the one we removed.
                     let reduced_axis = if second_largest > largest { second_largest - 1 } else { second_largest };
                     let row_axes = (0..rank - 1).filter(|&axis| axis != reduced_axis).collect::<Vec<_>>();
                     let row_mean = row.reduce(&[reduced_axis], ReductionKind::Mean)?.broadcast_like(&row, &row_axes)?;
@@ -340,62 +359,68 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
 }
 
 parameterized_state! {
-    /// State of [`ScaleBySm3`], which holds, with the structure `S` of the parameters, the accumulators of every leaf
-    /// (concatenated over the axes of the leaf into one vector whose length is the sum of the extents of the leaf) and
-    /// the momenta of the updates.
+    /// Accumulators and momentum for [`ScaleBySm3`], both with the same structure `S` as the parameters. Each leaf
+    /// stores its accumulators in a vector whose length is the sum of its extents. The momentum keeps the full shape of
+    /// the leaf.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleBySm3State<P, S> with family ScaleBySm3StateFamily and marker leaf {
-        /// Accumulators of every axis of every leaf, concatenated into one vector per leaf.
+        /// One vector per leaf, containing the accumulators in axis order.
         accumulators: S,
 
-        /// Momenta of the updates, with the structure of the parameters.
+        /// Moving averages of the rescaled gradients, one value per element.
         momenta: S,
     }
 }
 
 impl<P: Parameter, S> ScaleBySm3State<P, S> {
-    /// Returns the accumulators of every axis of every leaf, concatenated into one vector per leaf.
+    /// Returns the accumulators of each leaf concatenated in axis order. For an `m × n` matrix, the first `m` values
+    /// are row maxima and the next `n` are column maxima.
     #[inline]
     pub fn accumulators(&self) -> &S {
         &self.accumulators
     }
 
-    /// Returns the momenta of the updates, with the structure of the parameters.
+    /// Returns the moving averages of the rescaled gradients, with the same shapes as the parameters.
     #[inline]
     pub fn momenta(&self) -> &S {
         &self.momenta
     }
 }
 
-/// Transformation that implements the SM3 rescaling of [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). It keeps
-/// one second moment accumulator per index of each axis and concatenates the accumulators of a leaf into one vector.
-/// Rank-0 leaves are rejected.
+/// Rescales each gradient using one accumulator per index of each axis, as in SM3 by [Anil et al.
+/// (2019)](https://arxiv.org/abs/1901.11150). Leaves must have static shapes and rank 1 or higher.
 ///
-/// For a gradient `g` of a leaf of rank 1 or higher with the accumulators `aᵢ` of its axes `i`, it computes the
-/// estimate `v = c · g² + β₂ · minᵢ aᵢ` (where every `aᵢ` is broadcast along the other axes and `c = 1 - β₂`, or `c =
-/// 1` when `β₂ = 1`), the update `u = g / √(v + ε)` where `v > 0` and `0` elsewhere, and the momentum `m = (1 - β₁) · u
-/// + β₁ · m`, which it returns. The new accumulator of every axis is the maximum of `v` over the other axes (or `v`
-/// itself for vectors). The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε = 1e-8`.
+/// Each accumulator holds the maximum second moment estimate in a slice. For a matrix element, both its row and column
+/// maxima bound the previous estimate from above. SM3 takes the smaller of the two. For higher ranks, the minimum runs
+/// over all the slices containing the element.
+///
+/// For a gradient element `g` and its accumulators `aᵢ`, the new estimate is `v = c · g² + β₂ · minᵢ aᵢ`. By default
+/// `β₂ = 1` and `c = 1`, so the squared gradient adds to the previous bound. For `β₂ < 1`, `c = 1 - β₂` gives an
+/// exponential moving average. Each axis keeps the maximum of `v` over the other axes for the next step. A vector keeps
+/// `v` itself.
+///
+/// SM3 computes `u = g / √(v + ε)` when `v > 0` and uses zero otherwise. It returns the momentum `m = (1 - β₁) · u + β₁
+/// · m`, so previous updates can still contribute when `u` is zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySm3 {
-    /// Decay rate `β₁` of the momenta.
+    /// Decay rate `β₁` for the rescaled gradients.
     beta1: f64,
 
-    /// Decay rate `β₂` of the accumulators.
+    /// Decay rate `β₂` for the accumulators, with `1` selecting accumulation without decay.
     beta2: f64,
 
-    /// Term `ε` that is added to the second moment estimates inside the square root.
+    /// Offset `ε` added to the estimate inside the square root.
     epsilon: f64,
 }
 
 impl ScaleBySm3 {
-    /// Creates a new [`ScaleBySm3`] with the default hyperparameters.
+    /// Creates a [`ScaleBySm3`] with `β₁ = 0.9`, `β₂ = 1` and `ε = 1e-8`.
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 1.0, epsilon: 1e-8 }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of its momenta.
+    /// Sets the momentum decay rate. Set `beta1` to zero to return the rescaled gradient directly.
     ///
     /// # Errors
     ///
@@ -406,7 +431,8 @@ impl ScaleBySm3 {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of its accumulators.
+    /// Sets the accumulator decay rate. At `beta2 = 1`, each squared gradient adds to the previous bound. Below one,
+    /// the squared gradient receives weight `1 - β₂` and the previous bound receives weight `β₂`.
     ///
     /// # Errors
     ///
@@ -421,8 +447,8 @@ impl ScaleBySm3 {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the second moment estimates inside the
-    /// square root.
+    /// Adds `epsilon` inside the square root when rescaling the gradient. This leaves the stored accumulators
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -433,19 +459,19 @@ impl ScaleBySm3 {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the momenta of this transformation.
+    /// Returns the momentum decay rate `β₁`.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the accumulators of this transformation.
+    /// Returns the accumulator decay rate `β₂`. A value of one selects accumulation without decay.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the second moment estimates inside the square root.
+    /// Returns the offset `ε` added inside the square root when rescaling the gradient.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
@@ -518,8 +544,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
             let gradient = convert_to(&gradient, statistic_type)?;
             let accumulator = convert_to(&accumulator, statistic_type)?;
 
-            // The state packs the per-axis accumulators into one vector in axis order. Each gradient element uses the
-            // smallest accumulator among the slices that contain it.
+            // The state stores one vector per leaf in axis order. Broadcasting each segment along its own axis gives
+            // every element the upper bound from each slice that contains it.
             let dimensions = static_dimensions("ScaleBySm3", &gradient)?;
             let rank = dimensions.len();
             let mut offset = 0;
@@ -573,8 +599,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
     }
 }
 
-/// Creates a zero statistic with the shape, memory and sharding of the sum over `axes` of `parameter`. Inferring the
-/// type avoids reading the whole parameter for each axis during initialization.
+/// Creates a zero statistic with the shape, memory space and sharding of a sum over `axes` of `parameter`. Inferring
+/// the output type avoids reading the whole parameter once per axis during initialization.
 fn zero_reduction<P: OptimizerValue>(parameter: &P, axes: Vec<usize>) -> Result<P, OptimizerError> {
     let input = parameter.r#type().into_owned();
     let data_type = statistic_data_type(input.data_type());
@@ -584,8 +610,8 @@ fn zero_reduction<P: OptimizerValue>(parameter: &P, axes: Vec<usize>) -> Result<
     Ok(parameter.domain().fill(&outputs[0], 0i32)?)
 }
 
-/// Returns the static extents of `value`, or an error naming `optimizer` when its shape is dynamic, which the
-/// transformations of this module need to choose their per-axis statistics.
+/// Returns the static extents of `value` so the optimizer can choose axes and size its statistics. A dynamic shape
+/// produces a structure mismatch naming `optimizer`.
 fn static_dimensions<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Vec<usize>, OptimizerError> {
     value.r#type().static_shape().map(|shape| shape.dimensions().to_vec()).ok_or_else(|| {
         OptimizerError::StructureMismatch { message: format!("`{optimizer}` requires leaves with static shapes") }
@@ -650,7 +676,8 @@ mod tests {
             ],
         );
 
-        // A `2 × 3` matrix is factored over its rows and columns once the minimum extent to factor is `2`.
+        // The shorter dimension of this `2 × 3` matrix just meets the minimum. Its factors need two row entries and
+        // three column entries, while the unused full statistic holds one zero.
         let parameters = vec![Array::matrix(2, 3, vec![bf16::from_f32(1.0); 6]).unwrap()];
         let state = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2).initialize(&parameters).unwrap();
         assert_eq!(state.row_second_moments(), &vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
@@ -669,8 +696,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_factored_rms_update() {
-        // A vector is not factored. The decay at the first step is `1 - 1^(-0.8) = 0`, so `v = 2² = 4` and the update
-        // is `2 · 4^(-1/2)`. The decay at the second step is `β = 1 - 2^(-0.8)`, so `v = β · 4 + (1 - β) · 1`.
+        // A vector needs full second moments. The first decay is `1 - 1^(-0.8) = 0`, so `v = 2² = 4` and the update is
+        // `2 · 4^(-1/2)`. At the second step, `β = 1 - 2^(-0.8)` gives `v = β · 4 + (1 - β) · 1`.
         let factored = ScaleByFactoredRms::new();
         let decay = 1.0f32 - 2.0f32.powf(-0.8);
         let second_moment = decay * 4.0 + (1.0 - decay) * 1.0;
@@ -679,8 +706,8 @@ mod tests {
             vec![vec![1.0], vec![second_moment.sqrt().recip()]],
         );
 
-        // The `2 × 3` matrix `[[1, 1, 1], [2, 2, 2]]` has the row statistics `[1, 4]` (whose mean is `2.5`) and the
-        // column statistics `[2.5, 2.5, 2.5]` at the first step.
+        // On the first step, squaring `[[1, 1, 1], [2, 2, 2]]` gives row means `[1, 4]` and column means `[2.5, 2.5,
+        // 2.5]`. The row means average to `2.5`, which cancels the column factor.
         let factored = factored.with_minimum_dimension_size_to_factor(2);
         let gradients = vec![Array::matrix(2, 3, vec![1.0f32, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap()];
         let state = factored.initialize(&gradients).unwrap();
@@ -694,7 +721,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_factored_rms_update_with_step_offset() {
-        // A two-step delay keeps the decay zero through step three. At step four the decay is one half.
+        // A delay of two steps keeps the decay at zero through step three. Step four is the first to use the previous
+        // estimate, with weight `0.5`.
         let factored = ScaleByFactoredRms::new().with_decay_rate(1.0).unwrap().with_step_offset(2);
         assert_eq!(
             vector_updates(&factored, &[0.0], &[&[3.0], &[1.0], &[2.0], &[1.0]]),
@@ -780,8 +808,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_sm3_update() {
-        // With `β₁ = 0.5`, `β₂ = 1`, and `ε = 0`, the gradient `[2, 0]` of a vector gives `v = [4, 0]` and `u = [1,
-        // 0]`, so the momentum is `[0.5, 0]`. The gradient `[1, 3]` gives `v = [5, 9]` and `u = [1 / √5, 3 / √9]`.
+        // With `β₁ = 0.5`, `β₂ = 1` and `ε = 0`, the gradient `[2, 0]` gives `v = [4, 0]` and `u = [1, 0]`. The zero
+        // estimate contributes zero even without an offset, so momentum starts at `[0.5, 0]`. The next gradient `[1,
+        // 3]` gives `v = [5, 9]` and `u = [1 / √5, 3 / √9]`.
         let sm3 = ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
         assert_eq!(
@@ -789,7 +818,8 @@ mod tests {
             vec![vec![0.5, 0.0], vec![0.5 * second[0] + 0.5 * 0.5, 0.5 * second[1] + 0.5 * 0.0],],
         );
 
-        // For a matrix, the new accumulators are the maxima of `v = g²` over the rows and over the columns.
+        // For this matrix, the accumulator vector holds the row maxima `[4, 16]` of `v = g²` followed by the column
+        // maxima `[9, 16]`.
         let gradients = vec![Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap()];
         let state = sm3.initialize(&gradients).unwrap();
         let (updates, state) = sm3.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
@@ -799,7 +829,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_sm3_update_scalar() {
-        // The leaf path still matches if a vector is replaced by a scalar between steps.
+        // Replacing a vector with a scalar preserves the leaf path. The update must still reject a leaf with no axes.
         let sm3 = ScaleBySm3::new();
         let state = sm3.initialize(&Array::vector(vec![1.0f32]).unwrap()).unwrap();
         let scalar = Array::scalar(1.0f32).unwrap();

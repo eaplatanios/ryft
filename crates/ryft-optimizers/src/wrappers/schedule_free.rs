@@ -1,5 +1,13 @@
-//! Schedule-free optimization of [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682), which replaces learning
-//! rate schedules with an interpolation between an averaged sequence of iterates and the iterates of a base optimizer.
+//! Train without a learning rate decay schedule by averaging the iterates of a base optimizer.
+//!
+//! [`ScheduleFree`] implements the algorithm of [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682). Start with
+//! [`ScheduleFree::sgd`] or [`ScheduleFree::adamw`] and a constant learning rate, optionally with a warmup. To use
+//! another optimizer, wrap it with [`ScheduleFree::new`].
+//!
+//! Compute gradients at the training parameters and apply each update to those parameters as usual. The wrapper keeps a
+//! separate copy of the base optimizer's parameters in the state. Training uses a blend of those values and their
+//! running average. For evaluation, call [`ScheduleFreeState::evaluation_parameters`] with the training parameters from
+//! the same step to recover the average. Keep the training parameters for the next update.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
@@ -13,53 +21,56 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScheduleFree`]. It holds the interpolation coefficient, the sum of the weights, the maximum learning
-    /// rate so far, the step count, the state `I` of the base optimizer, and its iterates `z` with the structure `S` of
-    /// the parameters. The leaf paths of `I` start with `$.base_optimizer_state`. The scalar statistics use the
-    /// statistic data type of the first parameter.
+    /// Keeps the current base iterate `z` and the statistics needed to recover its weighted average from the training
+    /// parameters. [`ScheduleFree`] stores `z` with the same structure `S` as the parameters. Paths in the base
+    /// optimizer state `I` start with `$.base_optimizer_state`.
+    ///
+    /// The first parameter determines the [statistic data type](crate#numerics) for the interpolation coefficient,
+    /// weight sum and maximum learning rate.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
-        /// Rank-0 array that holds the interpolation coefficient `β₁`. Its checkpoint path is `$.b1`.
+        /// Weight `β₁` of the average in the training parameters, stored as a rank-0 array at `$.b1`.
         b1: P,
 
-        /// Rank-0 array that holds the sum of the weights of the iterates so far.
+        /// Sum of the weights of all base iterates so far as a rank-0 array.
         weight_sum: P,
 
-        /// Rank-0 `i32` array that holds the number of updates applied so far plus one, at which the learning rate
-        /// schedule is evaluated.
+        /// Index of the next update, starting at one, as a rank-0 `i32` array.
         step_count: P,
 
-        /// Rank-0 array that holds the maximum learning rate so far.
+        /// Running maximum of the learning rates used for weighting as a rank-0 array, initially zero.
         maximum_learning_rate: P,
 
         /// State of the base optimizer.
         base_optimizer_state: I,
 
-        /// Iterates `z` of the base optimizer, with the structure of the parameters.
+        /// Current base iterate `z` with the same structure as the training parameters.
         z: S,
     }
 }
 
 impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
-    /// Returns the rank-0 array that holds the interpolation coefficient `β₁`.
+    /// Returns the weight `β₁` of the average in the training parameters as a rank-0 array.
     #[inline]
     pub fn beta1(&self) -> &P {
         &self.b1
     }
 
-    /// Returns the rank-0 array that holds the sum of the weights of the iterates so far.
+    /// Returns the sum of the weights assigned to the base iterates so far as a rank-0 array.
     #[inline]
     pub fn weight_sum(&self) -> &P {
         &self.weight_sum
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far plus one.
+    /// Returns the index of the next update as a rank-0 `i32` array. The wrapper uses this index to compute the next
+    /// weight. It starts at one and saturates at `i32::MAX`.
     #[inline]
     pub fn step_count(&self) -> &P {
         &self.step_count
     }
 
-    /// Returns the rank-0 array that holds the maximum learning rate so far.
+    /// Returns the running maximum of the learning rates used for weighting as a rank-0 array. The maximum starts at
+    /// zero.
     #[inline]
     pub fn maximum_learning_rate(&self) -> &P {
         &self.maximum_learning_rate
@@ -71,7 +82,7 @@ impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
         &self.base_optimizer_state
     }
 
-    /// Returns the iterates `z` of the base optimizer, with the structure of the parameters.
+    /// Returns the current base iterate `z`. Use [`Self::evaluation_parameters`] to recover the weighted average.
     #[inline]
     pub fn z(&self) -> &S {
         &self.z
@@ -79,15 +90,19 @@ impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
 }
 
 impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
-    /// Returns the averaged iterates `x` at which to evaluate the model trained with [`ScheduleFree`]. Given the
-    /// training parameters `y` in `parameters`, the base iterates `z` and interpolation coefficient `β₁` in this state
-    /// determine `x = (y - (1 - β₁) · z) / β₁`. Each leaf is computed in the statistic data type of the corresponding
-    /// training parameter and returned in its data type.
+    /// Returns the weighted average `x` for evaluating a model trained with [`ScheduleFree`]. Pass the training
+    /// parameters `y` from the same step as this state. For a newly returned state, first apply the corresponding
+    /// updates to `y`.
+    ///
+    /// The function recovers `x = (y − (1 − β₁) · z) / β₁` from the stored base iterate `z` and interpolation
+    /// coefficient `β₁`. It computes each result in the [statistic data type](crate#numerics) of the corresponding
+    /// training parameter and returns it in that parameter's data type.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::StructureMismatch`] when `parameters` does not have the structure of the iterates of
-    /// this state, and other [`OptimizerError`]s when the array operations fail.
+    /// Returns [`OptimizerError::StructureMismatch`] if `parameters` and the stored base iterate differ in paths or
+    /// shapes, or [`OptimizerError::InvalidConfiguration`] for a non-floating-point array. Errors from array operations
+    /// also propagate.
     pub fn evaluation_parameters(&self, parameters: &S) -> Result<S, OptimizerError> {
         validate_parameters(&self.z, parameters)?;
         let leaves = parameters
@@ -106,9 +121,16 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
     }
 }
 
-/// Schedule-free wrapper of [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682). It replaces a decaying learning
-/// rate schedule with an interpolation between the iterates of a base optimizer (e.g., SGD or Adam with a constant
-/// learning rate) and their weighted average. Its update is
+/// Combines each base optimizer iterate with its weighted average to obtain the next training parameters, following
+/// [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682). This allows training with a constant learning rate in
+/// place of a decay schedule.
+///
+/// At step `t ≥ 1`, compute the gradient `gₜ` at the training parameters `yₜ₋₁`. The base optimizer uses `gₜ` and
+/// `yₜ₋₁` to produce an update `Δₜ`. The wrapper adds that update to a separate iterate `zₜ₋₁`, updates the average
+/// `xₜ` and returns the change `uₜ` to apply to the training parameters.
+///
+/// All three sequences start at the initial parameters, so `x₀ = y₀ = z₀`. The learning rate [`Schedule`] `η` sets the
+/// weight `wₜ` of the new iterate. The equations apply elementwise.
 ///
 /// ```text
 /// γₜ    = η(t)
@@ -121,34 +143,31 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
 /// uₜ    = yₜ − yₜ₋₁
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one. The base optimizer computes `Δₜ` from the gradient `gₜ`
-/// at the training parameters `yₜ₋₁`. The wrapper applies `Δₜ` to the base iterates `zₜ₋₁`, computes their weighted
-/// average `xₜ`, and returns the update `uₜ` to add to `yₜ₋₁`. All three sequences start at the initial parameters
-/// (i.e., `x₀ = y₀ = z₀`). [`ScheduleFreeState::evaluation_parameters`] recovers the averaged iterates for evaluation
-/// as `xₜ = (yₜ − (1 − β₁) · zₜ) / β₁`.
+/// The running maximum `γₜᵐᵃˣ` starts at zero and stays fixed when the learning rate falls. The exponent `r` determines
+/// how that maximum weights each new iterate. While the total weight is zero, `cₜ = 0` and the average stays fixed.
 ///
-/// The weight `wₜ` of each iterate is the maximum `γₜᵐᵃˣ` of the learning rate [`Schedule`] `η` so far, raised to the
-/// power `r`. The maximum starts at zero and `cₜ = 0` while all weights are zero. All operations are elementwise. The
-/// defaults are `β₁ = 0.9` and `r = 2`. [`Self::with_beta1`] sets `β₁`, [`Self::with_weight_learning_rate_power`] sets
-/// `r`, and [`Self::with_state_data_type`] only changes the data type in which `zₜ` is stored.
+/// The interpolation coefficient `β₁` sets the contribution of the average to the next training parameters. The
+/// defaults are `β₁ = 0.9` and `r = 2`. Set them with [`Self::with_beta1`] and
+/// [`Self::with_weight_learning_rate_power`].
 ///
-/// The wrapper evaluates the schedule at `t` to compute the weight, while the base optimizers that [`Self::sgd`] and
-/// [`Self::adamw`] create evaluate the same schedule at `t − 1` to compute the step. For a linear warmup, pass
-/// [`LinearSchedule::new(0.0, learning_rate, warmup_steps)`](crate::LinearSchedule::new) as the learning rate.
+/// The state stores `zₜ`, so [`ScheduleFreeState::evaluation_parameters`] can recover `xₜ = (yₜ − (1 − β₁) · zₜ) / β₁`
+/// without keeping another copy of the parameters. [`Self::with_state_data_type`] changes only the storage type of
+/// `zₜ`.
 ///
-/// [`Self::sgd`] creates schedule-free SGD, whose base update is `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)` with the weight
-/// decay `λ`, and [`Self::adamw`] creates schedule-free AdamW, whose base update is
+/// The wrapper uses `η(t)` for the weight. The base optimizers in [`Self::sgd`] and [`Self::adamw`] use `η(t − 1)` for
+/// the update. For a linear warmup, pass [`LinearSchedule::new`](crate::LinearSchedule::new) the arguments `0.0`,
+/// `learning_rate` and `warmup_steps` and use the resulting schedule as the learning rate.
+///
+/// For SGD, [`AddDecayedWeights`] followed by [`Sgd`] gives `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)`, where `λ` is the weight
+/// decay. For AdamW, the base optimizer chains [`ScaleByRms`], [`AddDecayedWeights`] and
+/// [`ScaleBySchedule::learning_rate`] to compute the second moment estimate `vₜ` and update `Δₜ`.
 ///
 /// ```text
 /// vₜ = β₂ · vₜ₋₁ + (1 − β₂) · gₜ²
 /// Δₜ = −η(t − 1) · (gₜ / (√(vₜ / (1 − β₂ᵗ)) + ε) + λ · yₜ₋₁)
 /// ```
 ///
-/// with `v₀ = 0` and the defaults `β₂ = 0.999`, `ε = 1e-8`, and `λ = 0`.
-///
-/// This optimizer wraps its base optimizer rather than chaining transformations, and the base optimizers of
-/// [`Self::sgd`] and [`Self::adamw`] are the chains of [`AddDecayedWeights`] and [`Sgd`] and of [`ScaleByRms`],
-/// [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`].
+/// AdamW starts with `v₀ = 0` and defaults to `β₂ = 0.999` and `ε = 1e-8`. Both base optimizers default to `λ = 0`.
 ///
 /// # References
 ///
@@ -161,25 +180,26 @@ pub struct ScheduleFree<O, Sc: Schedule = f64> {
     /// Learning rate [`Schedule`] that determines the weights of the iterates.
     learning_rate: Sc,
 
-    /// Interpolation coefficient `β₁` between the averaged iterates and the iterates of the base optimizer.
+    /// Weight `β₁` of the average when forming the training parameters.
     beta1: f64,
 
-    /// Power of the maximum learning rate that weights every iterate.
+    /// Exponent `r` applied to the running maximum learning rate to weight each iterate.
     weight_learning_rate_power: f64,
 
-    /// Data type in which the iterates `z` are stored, or [`None`] for the data type of each parameter.
+    /// Storage type of `z`, or [`None`] to use each parameter's data type.
     state_data_type: Option<DataType>,
 }
 
 impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
-    /// Creates a new [`ScheduleFree`] that averages the iterates of `base_optimizer` with weights derived from the
-    /// learning rate schedule `learning_rate`, which should be the learning rate of `base_optimizer`.
+    /// Wraps `base_optimizer` and weights each iterate using `learning_rate`. Supply the same schedule the base
+    /// optimizer uses to compute its updates. The wrapper uses it for averaging only.
     #[inline]
     pub fn new(base_optimizer: O, learning_rate: Sc) -> Self {
         Self { base_optimizer, learning_rate, beta1: 0.9, weight_learning_rate_power: 2.0, state_data_type: None }
     }
 
-    /// Returns this optimizer with `beta1` as its interpolation coefficient `β₁`.
+    /// Sets the weight `β₁` of the average in the training parameters. At `1`, training uses the average directly.
+    /// Recovering the average for evaluation requires dividing by `β₁`, so the weight must be positive.
     ///
     /// # Errors
     ///
@@ -194,8 +214,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_learning_rate_power` as the power of the maximum learning rate that weights
-    /// every iterate.
+    /// Sets the exponent applied to the running maximum learning rate to weight each iterate. The default of `2`
+    /// weights each iterate by the square of that maximum.
     ///
     /// # Errors
     ///
@@ -206,7 +226,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the iterates `z` stored in `data_type`.
+    /// Stores the base iterate `z` in `data_type`. The training parameters and base optimizer state keep their own data
+    /// types.
     ///
     /// # Errors
     ///
@@ -217,7 +238,7 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         Ok(self)
     }
 
-    /// Returns the optimizer whose iterates this optimizer averages.
+    /// Returns the base optimizer whose iterates contribute to the average.
     #[inline]
     pub fn base_optimizer(&self) -> &O {
         &self.base_optimizer
@@ -229,20 +250,19 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         &self.learning_rate
     }
 
-    /// Returns the interpolation coefficient `β₁` of this optimizer.
+    /// Returns the weight `β₁` of the average in the training parameters.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the power of the maximum learning rate that weights every iterate.
+    /// Returns the exponent applied to the running maximum learning rate to weight each iterate.
     #[inline]
     pub fn weight_learning_rate_power(&self) -> f64 {
         self.weight_learning_rate_power
     }
 
-    /// Returns the data type in which this optimizer stores the iterates `z`, or [`None`] if it stores them in the data
-    /// type of each parameter.
+    /// Returns the storage type of the base iterate `z`, or [`None`] when each parameter keeps its own data type.
     #[inline]
     pub fn state_data_type(&self) -> Option<DataType> {
         self.state_data_type
@@ -250,15 +270,17 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
 }
 
 impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
-    /// Creates a new [`ScheduleFreeSgd`] with learning rate schedule `learning_rate` (e.g., `1.0`) and no weight decay.
-    /// Its base optimizer applies [`AddDecayedWeights`] followed by [`Sgd`]. Given the gradient `gₜ` at the training
-    /// parameters `yₜ₋₁`, learning rate schedule `η`, and weight decay `λ`, the base update at step `t ≥ 1` is `Δₜ =
-    /// −η(t − 1) · (gₜ + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
+    /// Creates [`ScheduleFreeSgd`] with the supplied `learning_rate`, such as `1.0`, and no weight decay by default.
+    /// The base optimizer applies [`AddDecayedWeights`] followed by [`Sgd`].
+    ///
+    /// At step `t ≥ 1`, the gradient `gₜ` at the training parameters `yₜ₋₁`, learning rate schedule `η` and weight
+    /// decay `λ` give the base update `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)`. [`ScheduleFree`] uses `η(t)` to weight the
+    /// new iterate.
     pub fn sgd(learning_rate: Sc) -> Self {
         Self::new(Chain::new(AddDecayedWeights::new(0.0).unwrap(), Sgd::new(learning_rate.clone())), learning_rate)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of the weight decay of its base optimizer.
+    /// Sets the weight decay applied to the training parameters before the SGD step.
     ///
     /// # Errors
     ///
@@ -272,13 +294,13 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
 }
 
 impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc> {
-    /// Creates a new [`ScheduleFreeAdamW`] with learning rate schedule `learning_rate` (e.g., `0.0025`). Its base
-    /// optimizer applies [`ScaleByRms`] with decay `β₂ = 0.999`, bias correction, and `ε = 1e-8` outside the square
-    /// root, followed by [`AddDecayedWeights`] with no weight decay by default and [`ScaleBySchedule::learning_rate`].
+    /// Creates [`ScheduleFreeAdamW`] with the supplied `learning_rate`, such as `0.0025`. The base optimizer applies
+    /// [`ScaleByRms`] with decay `β₂ = 0.999`, bias correction and `ε = 1e-8` outside the square root, followed by
+    /// [`AddDecayedWeights`] and [`ScaleBySchedule::learning_rate`]. Weight decay defaults to zero.
     ///
-    /// Given the gradient `gₜ` at the training parameters `yₜ₋₁`, the bias corrected moving average `v̂ₜ` of squared
-    /// gradients, the learning rate schedule `η`, and the weight decay `λ`, the base update at step `t ≥ 1` is `Δₜ =
-    /// −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
+    /// At step `t ≥ 1`, let `gₜ` be the gradient at the training parameters `yₜ₋₁` and `v̂ₜ` the moving average of
+    /// squared gradients after bias correction. With learning rate schedule `η` and weight decay `λ`, the base update
+    /// is `Δₜ = −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. [`ScheduleFree`] uses `η(t)` to weight the new iterate.
     pub fn adamw(learning_rate: Sc) -> Self {
         let rms = ScaleByRms::new()
             .with_decay(0.999)
@@ -292,7 +314,7 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
         Self::new(base_optimizer, learning_rate)
     }
 
-    /// Returns this optimizer with `beta2` as the decay `β₂` of the second moment estimates of its base optimizer.
+    /// Sets the decay `β₂` of the moving average of squared gradients in the base optimizer.
     ///
     /// # Errors
     ///
@@ -304,7 +326,7 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that its base optimizer adds to the root mean squares.
+    /// Sets the term `ε` that the base optimizer adds after taking the square root of the second moment estimate.
     ///
     /// # Errors
     ///
@@ -316,7 +338,7 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of the weight decay of its base optimizer.
+    /// Sets the weight decay applied to the training parameters after normalizing the gradients.
     ///
     /// # Errors
     ///
@@ -373,11 +395,12 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         let weight = maximum_learning_rate.pow(&maximum_learning_rate.fill_like(self.weight_learning_rate_power)?)?;
         let next_weight_sum = Add::add(&weight_sum, &weight)?;
 
-        // At the start of warmup all weights can be zero. Use a finite denominator even for the derivative.
+        // Warmup can start with zero total weight. Avoid division by zero even when differentiating the update.
         let empty = next_weight_sum.compare(&next_weight_sum.fill_like(0f64)?, ComparisonDirection::Equal)?;
         let denominator = empty.select(&next_weight_sum.fill_like(1f64)?, &next_weight_sum)?;
         let ratio = Div::div(&weight, &denominator)?;
         let nan = weight.fill_like(f64::NAN)?;
+        // An indeterminate ratio such as infinity divided by infinity gets zero weight. Preserve NaNs in the inputs.
         let ratio = is_nan(&ratio)?.select(&ratio.fill_like(0f64)?, &ratio)?;
         let coefficient = is_nan(&weight)?.or(&is_nan(&next_weight_sum)?)?.select(&nan, &ratio)?;
 
@@ -431,14 +454,14 @@ pub type ScheduleFreeSgd<Sc = f64> = ScheduleFree<Chain<AddDecayedWeights, Sgd<S
 pub type ScheduleFreeAdamW<Sc = f64> =
     ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc>;
 
-/// Returns the averaged iterate `(y - (1 - β₁) · z) / β₁` of the training parameter `y` and the iterate `z` of the base
-/// optimizer, for the rank-0 coefficient `beta1`.
+/// Recovers the weighted average `(y − (1 − β₁) · z) / β₁` from the training parameter `y`, base iterate `z` and rank-0
+/// interpolation coefficient `beta1`.
 fn interpolate_back<P: OptimizerValue>(y: &P, z: &P, beta1: &P) -> Result<P, OptimizerError> {
     let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, beta1)?;
     Ok(Div::div(&Sub::sub(y, &Mul::mul(&one_minus_beta1, z)?)?, beta1)?)
 }
 
-/// Returns whether the elements of `value` are NaN.
+/// Returns a Boolean array indicating which elements of `value` are NaN.
 fn is_nan<P: OptimizerValue>(value: &P) -> Result<P, OptimizerError> {
     Ok(value.compare(value, ComparisonDirection::NotEqual)?)
 }
@@ -484,7 +507,7 @@ mod tests {
 
     #[test]
     fn test_schedule_free_state_evaluation_parameters() {
-        // With `β₁ = 0.9`, `x = (y - 0.1 · z) / 0.9` (refer to `test_schedule_free_update`).
+        // After the two steps in `test_schedule_free_update`, the average is `(-1.55 − 0.1 · -2) / 0.9 = -1.5`.
         let optimizer = ScheduleFree::sgd(1.0);
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = optimizer.initialize(&parameters).unwrap();
@@ -620,11 +643,11 @@ mod tests {
 
     #[test]
     fn test_schedule_free_update() {
-        // Schedule-free SGD with `η = 1` from `y = z = 1`. The first gradient `2` gives `z = -1`, the weight `1² = 1`
-        // with the coefficient `c = 1 / 1`, `x = (1 - 0.1 · 1) / 0.9 = 1` before and `x = -1` after the interpolation,
-        // and `y = 0.9 · -1 + 0.1 · -1 = -1`, so the update is `-2`. The second gradient `1` gives `z = -2` and `c = 1
-        // / 2`, `x = (-1 + 0.1) / 0.9 = -1` before and `x = 0.5 · -1 + 0.5 · -2 = -1.5` after the interpolation, and `y
-        // = 0.9 · -1.5 + 0.1 · -2 = -1.55`, so the update is `-0.55`.
+        // Starting at `y = z = 1`, SGD with `η = 1` gives both iterates weight `1² = 1`. The first gradient `2` moves
+        // `z` to `-1`. Since `c = 1`, both `x` and `y` become `-1` and the update is `-2`.
+        //
+        // The second gradient `1` moves `z` to `-2`. Recover `x = (-1 + 0.1) / 0.9 = -1`, then average with `-2` using
+        // `c = 1 / 2` to get `-1.5`. Now `y = 0.9 · -1.5 + 0.1 · -2 = -1.55`, so the update is `-0.55`.
         let optimizer = ScheduleFree::sgd(1.0);
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let arguments = UpdateArguments::new();
@@ -644,8 +667,8 @@ mod tests {
 
     #[test]
     fn test_schedule_free_update_zero_weight() {
-        // SGD uses the rate at step 0 and moves from 1 to −1. The wrapper uses the rate at step 1, so the new
-        // iterate has zero weight and the average stays at 1.
+        // SGD uses the rate at step `0` and moves from `1` to `−1`. The wrapper uses the rate at step `1`, so the new
+        // iterate has zero weight and the average stays at `1`.
         let schedule = LinearSchedule::new(1.0, 0.0, 1).unwrap();
         let optimizer = ScheduleFree::sgd(schedule).with_beta1(0.5).unwrap();
         let parameter = Array::scalar(1f32).unwrap();

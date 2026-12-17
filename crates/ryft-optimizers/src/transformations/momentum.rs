@@ -1,8 +1,7 @@
-//! Momentum accumulators, which replace the updates with a running sum or a running average of the updates.
-//!
-//! [`Trace`] accumulates a decaying sum of the updates, which is the momentum of SGD (optionally with Nesterov
-//! momentum), and [`Ema`] accumulates an exponential moving average of the updates, which can be corrected for its
-//! initialization bias.
+//! Combine successive updates before applying the learning rate. [`Trace`] keeps a decaying sum for SGD with momentum,
+//! while [`Ema`] keeps an exponential moving average. In a [`Chain`](crate::Chain), placing either one before the
+//! learning rate lets the current rate scale the whole history. Placing it afterward preserves the rate that scaled
+//! each past update.
 
 use std::marker::PhantomData;
 
@@ -18,40 +17,45 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Trace`], which holds the accumulated updates with the structure `S` of the parameters (e.g.,
-    /// `$.trace.weights` for the parameter at `$.weights`).
+    /// Stores one running sum per parameter for [`Trace`]. For example, the accumulator for `$.weights` appears at
+    /// `$.trace.weights`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct TraceState<P, S> with family TraceStateFamily and marker leaf {
-        /// Decaying sums of the updates, with the structure of the parameters.
+        /// Decaying sums with the same nesting and shapes as the parameters.
         trace: S,
     }
 }
 
 impl<P: Parameter, S> TraceState<P, S> {
-    /// Returns the decaying sums of the updates, with the structure of the parameters.
+    /// Returns the running sums, initially zero. With Nesterov momentum these sums differ from the updates sent to the
+    /// next stage.
     #[inline]
     pub fn trace(&self) -> &S {
         &self.trace
     }
 }
 
-/// Transformation that accumulates a decaying sum of updates for SGD with momentum. Given an update `g` and decay `μ`,
-/// it replaces the trace `t` with `t′ = g + μ · t`. It returns `t′` by default or `g + μ · t′` with Nesterov momentum
-/// ([Sutskever et al., 2013](http://proceedings.mlr.press/v28/sutskever13.html)).
+/// Accumulates a decaying sum for SGD with momentum. For an input `g`, decay `μ` and previous trace `t`, the new trace
+/// is `t′ = g + μ · t`. Each trace starts at zero.
+///
+/// By default the update is `t′`. With [`Self::with_nesterov`] enabled, the update is `g + μ · t′`, following
+/// [Sutskever et al. (2013)](http://proceedings.mlr.press/v28/sutskever13.html). The stored trace is the same in both
+/// cases.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
-    /// Decay `μ` of the trace.
+    /// Weight `μ` on the previous trace.
     decay: f64,
 
-    /// Whether the updates use Nesterov momentum.
+    /// Whether to compute the output using Nesterov momentum.
     nesterov: bool,
 
-    /// Data type in which the trace is stored, or [`None`] for the statistic data type of each leaf.
+    /// Storage type for all traces, or [`None`] to infer it from each parameter.
     accumulator_data_type: Option<DataType>,
 }
 
 impl Trace {
-    /// Creates a new [`Trace`] with the decay `decay` and without Nesterov momentum.
+    /// Creates a [`Trace`] that multiplies the previous sum by `decay` before adding the current update. Nesterov
+    /// momentum starts disabled. Any finite decay is allowed.
     ///
     /// # Errors
     ///
@@ -61,39 +65,41 @@ impl Trace {
         Ok(Self { decay, nesterov: false, accumulator_data_type: None })
     }
 
-    /// Returns this transformation with Nesterov momentum when `nesterov` is `true`.
+    /// Enables Nesterov momentum when `nesterov` is `true`. The first update then multiplies the input by one plus the
+    /// decay.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
     }
 
-    /// Returns this transformation with its trace stored in `data_type`. It computes the trace in the statistic data
-    /// type of each leaf and converts it to `data_type` for storage.
+    /// Stores each trace in `data_type`. The computation uses `f64` for `f64` inputs and `f32` otherwise. A lower
+    /// precision storage type saves space but rounds the trace carried into the next step. The output keeps the input
+    /// data type.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point type.
     pub fn with_accumulator_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         validate_floating_point("accumulator_data_type", data_type)?;
         self.accumulator_data_type = Some(data_type);
         Ok(self)
     }
 
-    /// Returns the decay `μ` of the trace of this transformation.
+    /// Returns the weight on the previous trace.
     #[inline]
     pub fn decay(&self) -> f64 {
         self.decay
     }
 
-    /// Returns whether the updates of this transformation use Nesterov momentum.
+    /// Returns whether the output uses Nesterov momentum.
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
     }
 
-    /// Returns the data type in which this transformation stores its trace, or [`None`] if it stores it in the
-    /// statistic data type of each leaf.
+    /// Returns the explicit trace storage type, or [`None`] for the default of `f64` for `f64` parameters and `f32`
+    /// otherwise.
     #[inline]
     pub fn accumulator_data_type(&self) -> Option<DataType> {
         self.accumulator_data_type
@@ -142,91 +148,101 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
 }
 
 parameterized_state! {
-    /// State of [`Ema`], which holds the number of updates applied so far and the exponential moving averages of the
-    /// updates, with the structure `S` of the parameters.
+    /// Stores the uncorrected moving averages for [`Ema`] and the number of updates used to compute the bias
+    /// correction.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct EmaState<P, S> with family EmaStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the updates, with the structure of the parameters.
+        /// Moving averages with the same nesting and shapes as the parameters.
         ema: S,
     }
 }
 
 impl<P: Parameter, S> EmaState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count starts at zero and saturates at
+    /// `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the updates, with the structure of the parameters.
+    /// Returns the moving averages before bias correction. Each average starts at zero, even when the output uses bias
+    /// correction.
     #[inline]
     pub fn ema(&self) -> &S {
         &self.ema
     }
 }
 
-/// Transformation that replaces updates with their exponential moving average. Given an update `g` and decay `β`, it
-/// updates the average as `m = (1 - β) · g + β · m`. After `t` updates, including the current one, it returns `m / (1 -
-/// βᵗ)` or `m` itself when debiasing is disabled.
+/// Replaces each update with an exponential moving average. For an input `g`, decay `β` and previous average `m`, the
+/// new average is `m′ = (1 − β) · g + β · m`.
+///
+/// The average starts at zero, which biases early updates toward zero. By default, step `t` returns `m′ / (1 − βᵗ)`,
+/// counting the current step from `1`. This makes the first output equal to the first input. Disable correction with
+/// [`Self::with_debias`] to return `m′` directly. Both modes store the uncorrected average.
+///
+/// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
+/// create the step counter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ema {
-    /// Decay `β` of the moving average.
+    /// Weight `β` on the previous average.
     decay: f64,
 
-    /// Whether the moving average is corrected for its initialization bias.
+    /// Whether to correct the output for the initial zero average.
     debias: bool,
 
-    /// Data type in which the moving average is stored, or [`None`] for the statistic data type of each leaf.
+    /// Storage type for all averages, or [`None`] to infer it from each parameter.
     accumulator_data_type: Option<DataType>,
 }
 
 impl Ema {
-    /// Creates a new [`Ema`] with the decay `decay` that corrects its moving average for its initialization bias.
+    /// Creates an [`Ema`] that gives weight `decay` to the previous average and corrects the output for initialization
+    /// bias.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is outside `[0, 1)` or NaN.
     pub fn new(decay: f64) -> Result<Self, OptimizerError> {
         validate_decay_rate("decay", decay)?;
         Ok(Self { decay, debias: true, accumulator_data_type: None })
     }
 
-    /// Returns this transformation with the bias correction of its moving average enabled when `debias` is `true`.
+    /// Controls bias correction of the output. Set `debias` to `false` to return the uncorrected moving average.
     #[inline]
     pub fn with_debias(mut self, debias: bool) -> Self {
         self.debias = debias;
         self
     }
 
-    /// Returns this transformation with its moving average stored in `data_type` (refer to
-    /// [`Trace::with_accumulator_data_type`]).
+    /// Stores each average in `data_type`. As with [`Trace::with_accumulator_data_type`], the computation uses `f64`
+    /// for `f64` inputs and `f32` otherwise. Lower precision storage rounds the average carried into the next step. The
+    /// output keeps the input data type.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point type.
     pub fn with_accumulator_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         validate_floating_point("accumulator_data_type", data_type)?;
         self.accumulator_data_type = Some(data_type);
         Ok(self)
     }
 
-    /// Returns the decay `β` of the moving average of this transformation.
+    /// Returns the weight on the previous average.
     #[inline]
     pub fn decay(&self) -> f64 {
         self.decay
     }
 
-    /// Returns whether this transformation corrects its moving average for its initialization bias.
+    /// Returns whether the output includes the correction for initialization bias.
     #[inline]
     pub fn debias(&self) -> bool {
         self.debias
     }
 
-    /// Returns the data type in which this transformation stores its moving average, or [`None`] if it stores it in the
-    /// statistic data type of each leaf.
+    /// Returns the explicit storage type, or [`None`] for the default of `f64` for `f64` parameters and `f32`
+    /// otherwise.
     #[inline]
     pub fn accumulator_data_type(&self) -> Option<DataType> {
         self.accumulator_data_type
@@ -329,8 +345,8 @@ mod tests {
 
     #[test]
     fn test_trace_update() {
-        // With `μ = 0.5`, the gradients `2` and `1` give the traces `2` and `1 + 0.5 · 2 = 2`, and with Nesterov
-        // momentum the updates are `2 + 0.5 · 2 = 3` and `1 + 0.5 · 2 = 2`.
+        // With `μ = 0.5`, the gradients `2` and `1` give traces `2` and `1 + 0.5 · 2 = 2`. Nesterov momentum uses each
+        // new trace, giving updates `2 + 0.5 · 2 = 3` and `1 + 0.5 · 2 = 2`.
         let trace = Trace::new(0.5).unwrap();
         assert_eq!(vector_updates(&trace, &[0.0], &[&[2.0], &[1.0]]), vec![vec![2.0], vec![2.0]]);
         assert_eq!(vector_updates(&trace.with_nesterov(true), &[0.0], &[&[2.0], &[1.0]]), vec![vec![3.0], vec![2.0]]);
@@ -393,8 +409,8 @@ mod tests {
 
     #[test]
     fn test_ema_update() {
-        // With `β = 0.5`, the gradients `2` and `1` give the averages `1` and `0.5 + 0.5 = 1`, which are debiased to `1
-        // / 0.5 = 2` and `1 / 0.75`.
+        // With `β = 0.5`, gradients `2` and `1` give averages `1` and `0.5 + 0.5 = 1`. The bias correction changes the
+        // outputs to `1 / 0.5 = 2` and `1 / 0.75`.
         let ema = Ema::new(0.5).unwrap();
         let (updates, state) = vector_updates_with_state(&ema, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![2.0], vec![1.0f32 / 0.75]]);

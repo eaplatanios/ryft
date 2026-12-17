@@ -91,8 +91,8 @@ impl SafetensorsCheckpoint<File> {
 }
 
 impl SafetensorsCheckpoint<FileReader> {
-    /// Opens a safetensors file through the file system of `path` and validates its header and layout. After opening,
-    /// each nonempty array read uses a single range request. This lets you read one array from an object store without
+    /// Opens a safetensors file with [`CheckpointPath::reader`] and validates its header and layout. Each subsequent
+    /// read of a nonempty array uses one range request, so you can load one array from an object store without
     /// downloading the whole file.
     ///
     /// # Errors
@@ -100,7 +100,7 @@ impl SafetensorsCheckpoint<FileReader> {
     /// Returns [`CheckpointError::Io`] if the file cannot be accessed. Propagates read and validation errors from
     /// [`Self::from_reader`].
     pub fn from_checkpoint_path(path: &CheckpointPath) -> Result<Self, CheckpointError> {
-        Self::from_reader(FileReader::open(path.clone())?, path.to_string())
+        Self::from_reader(path.reader()?, path.to_string())
     }
 }
 

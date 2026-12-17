@@ -64,10 +64,10 @@
 //! # Building Optimizers
 //!
 //! To change the update rule, start with a [named optimizer](optimizers) such as [`Sgd`] or [`Lbfgs`], or combine
-//! [transformations](transformations) with [`Chain`]. For example, [`ClipByGlobalNorm`] can bound the gradients before
-//! [`ScaleByAdam`] updates its moments. Finish with [`ScaleBySchedule::learning_rate`] to turn the result into a
-//! descent step. You can pass a constant `f64` or a [`Schedule`] from [`schedules`]. [`JoinedSchedule`] switches
-//! between schedules at step boundaries.
+//! [`transformations`] with [`Chain`]. For example, [`ClipByGlobalNorm`] can bound the gradients before [`ScaleByAdam`]
+//! updates its moments. Finish with [`ScaleBySchedule::learning_rate`] to turn the result into a descent step. You can
+//! pass a constant `f64` or a [`Schedule`] from [`schedules`]. [`JoinedSchedule`] switches between schedules at step
+//! boundaries.
 //!
 //! Use [`combinators`] to choose which leaves a rule sees and [`wrappers`] to control when it runs. For example,
 //! [`MultiSteps`] can accumulate several batches of gradients before advancing the inner optimizer. [`ApplyIfFinite`]
@@ -387,9 +387,11 @@ impl<P, S> Default for UpdateArguments<'_, P, S> {
     }
 }
 
-/// Adds `updates` to `parameters` leaf by leaf in their [common data type](DataType::promoted) and rounds each sum to
-/// the original parameter data type. For example, an `f32` update to a `bf16` parameter is added in `f32` before
-/// rounding the sum to `bf16`.
+/// Adds the signed `updates` to `parameters` and returns the new parameters. Each update must match its parameter in
+/// path and shape. For example, if [`Sgd`] returns `−0.2` for a parameter whose value is 1, the new value is 0.8.
+///
+/// Each addition uses the [common data type](DataType::promoted) of the two leaves. For example, Ryft adds an `f32`
+/// update to a `bf16` parameter in `f32` and rounds only the sum back to `bf16`.
 ///
 /// # Errors
 ///
@@ -407,10 +409,13 @@ pub fn apply_updates<P: OptimizerValue, S: Parameterized<P>>(parameters: S, upda
     Ok(S::from_parameters(structure, parameters)?)
 }
 
-/// Returns the moving average `α · new + (1 − α) · old` of `new_parameters` and `old_parameters` with step size `α`
-/// given by `step_size`. Each leaf uses the wider [statistic data type](crate#numerics) of the two parameters for the
-/// computation and the data type of the old parameter for the result. This supports Polyak averaging for evaluation or
-/// for a target network in temporal difference learning.
+/// Blends `new_parameters` into `old_parameters` with weight `α = step_size`. Each result is `α · new + (1 − α) · old`.
+/// For example, `0.25` gives the new value a quarter of the weight. The function accepts any finite weight, so values
+/// outside `[0, 1]` extrapolate.
+///
+/// Use this for Polyak averaging at evaluation time or to update a target network in temporal difference learning. Each
+/// pair of leaves uses the [statistic data type](crate#numerics) of their promoted type for the calculation. The result
+/// keeps the data type of the old parameter.
 ///
 /// # Errors
 ///
@@ -445,9 +450,11 @@ pub fn incremental_update<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(structure, averages)?)
 }
 
-/// Returns `new_parameters` when the rank-0 integer step count `steps` is a multiple of `update_period` and
-/// `old_parameters` otherwise. This can refresh a target network every `update_period` steps. The comparison uses array
-/// operations so it can run inside a compiled training step.
+/// Replaces `old_parameters` with `new_parameters` when `steps` is a multiple of `update_period`. At every other step
+/// it returns `old_parameters`. For example, a period of 2 refreshes a target network at steps 0, 2, 4 and so on.
+///
+/// Pass `steps` as a rank-0 integer array. The comparison and selection use array operations so a compiled training
+/// step can choose the parameters without reading the counter back to the host.
 ///
 /// # Errors
 ///
@@ -474,7 +481,7 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
         });
     }
 
-    // Widen small counts to represent the period without narrowing large counters.
+    // A period of 257 would wrap to 1 in `u8`. Widen small counters but preserve counts that exceed the `i32` range.
     let steps = match step_type.data_type() {
         DataType::U32 | DataType::I64 | DataType::U64 => steps.clone(),
         _ => convert_to(steps, DataType::I32)?,
@@ -494,14 +501,16 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(structure, parameters)?)
 }
 
-/// Applies a single update using the same arithmetic for a line search trial and the step that the caller takes.
+/// Adds one update to one parameter. Line searches use this same calculation so the trial point rounds exactly as it
+/// will in [`apply_updates`].
 pub(crate) fn apply_update<P: OptimizerValue>(parameter: &P, update: &P) -> Result<P, OptimizerError> {
     let data_type = update_data_type(parameter, update)?;
     let sum = Add::add(&convert_to(parameter, data_type)?, &convert_to(update, data_type)?)?;
     Ok(convert_to(&sum, parameter.r#type().data_type())?)
 }
 
-/// Returns the common data type of a parameter and its update, rejecting implicit broadcasting and non-real inputs.
+/// Returns the common data type of a parameter and its update. Both must be real floating-point arrays with identical
+/// shapes, even when broadcasting would be possible.
 pub(crate) fn update_data_type<P: OptimizerValue>(parameter: &P, update: &P) -> Result<DataType, OptimizerError> {
     validate_shape(parameter, update)?;
     validate_real(parameter)?;
@@ -510,25 +519,23 @@ pub(crate) fn update_data_type<P: OptimizerValue>(parameter: &P, update: &P) -> 
         .map_err(|error| OptimizerError::InvalidConfiguration { message: error.to_string() })
 }
 
-/// Returns the data type in which optimizers compute and store statistics of leaves of `data_type`, which is `f64` for
-/// `f64` leaves and `f32` for all other leaves.
+/// Returns the default precision for statistics. A leaf of type `f64` uses `f64`. All other leaves use `f32`.
 pub(crate) fn statistic_data_type(data_type: DataType) -> DataType {
     if data_type == DataType::F64 { DataType::F64 } else { DataType::F32 }
 }
 
-/// Returns `value` converted to `data_type`, or a clone of `value` when it already has that data type, so that no
-/// redundant conversion is staged.
+/// Converts `value` to `data_type`. If the types already match, cloning avoids staging a redundant conversion.
 pub(crate) fn convert_to<P: OptimizerValue>(value: &P, data_type: DataType) -> Result<P, ProgramError> {
     if value.r#type().data_type() == data_type { Ok(value.clone()) } else { value.convert_element_type(data_type) }
 }
 
-/// Returns the axes of `value` in increasing order, which reductions use to reduce `value` to a rank-0 array.
+/// Lists all axes in increasing order for reductions to a rank-0 array.
 pub(crate) fn all_axes<P: OptimizerValue>(value: &P) -> Vec<usize> {
     (0..value.r#type().rank()).collect()
 }
 
-/// Returns a rank-0 `i32` zero step count in the domain of the first leaf of `parameters`, with the memory space and
-/// mesh of that leaf. `optimizer` names the optimizer in the error that is returned when `parameters` has no leaves.
+/// Creates a rank-0 `i32` counter at zero using the domain, memory space and mesh of the first leaf. If `parameters`
+/// has no leaves, the error names `optimizer`.
 pub(crate) fn initial_count<P: OptimizerValue, S: Parameterized<P>>(
     optimizer: &str,
     parameters: &S,
@@ -548,7 +555,7 @@ pub(crate) fn increment_count<P: OptimizerValue>(count: &P) -> Result<P, Optimiz
     Ok(count.compare(&maximum, ComparisonDirection::LessThan)?.select(&incremented, &maximum)?)
 }
 
-/// Checks a scalar input before arithmetic could broadcast it across a parameter or a statistic.
+/// Requires a rank-0 floating-point value so a vector cannot silently broadcast across a parameter or statistic.
 pub(crate) fn validate_scalar<P: Typed<Type = ArrayType>>(name: &str, value: &P) -> Result<(), OptimizerError> {
     let r#type = value.r#type();
     if r#type.rank() != 0 || !r#type.data_type().is_floating_point() {
@@ -559,7 +566,7 @@ pub(crate) fn validate_scalar<P: Typed<Type = ArrayType>>(name: &str, value: &P)
     Ok(())
 }
 
-/// Checks that a leaf can be converted to a real statistic without discarding an imaginary component.
+/// Requires real floating-point leaves so conversion to the statistic type cannot discard an imaginary component.
 fn validate_real<P: OptimizerValue>(value: &P) -> Result<(), OptimizerError> {
     let r#type = value.r#type();
     if !r#type.data_type().is_floating_point() {
@@ -570,7 +577,7 @@ fn validate_real<P: OptimizerValue>(value: &P) -> Result<(), OptimizerError> {
     Ok(())
 }
 
-/// Checks corresponding leaf shapes before an element-wise operation could broadcast them.
+/// Rejects shape mismatches before an elementwise operation can broadcast either leaf.
 fn validate_shape<P: OptimizerValue>(parameter: &P, update: &P) -> Result<(), OptimizerError> {
     let parameter = parameter.r#type();
     let update = update.r#type();
@@ -602,8 +609,7 @@ pub(crate) fn validate_parameters<P: OptimizerValue, S: Parameterized<P>>(
     Ok(paths)
 }
 
-/// Validates that `value`, which the error names `name`, has the leaf paths `expected_paths` in that order, which is
-/// how optimizers check that gradients, parameters, and per-leaf statistics have the same structure.
+/// Checks that `value` visits exactly the paths in `expected_paths`, in order. Errors identify the input by `name`.
 pub(crate) fn validate_structure<P: Parameter, S: Parameterized<P>>(
     name: &str,
     expected_paths: &[ParameterPath],
@@ -616,7 +622,7 @@ pub(crate) fn validate_structure<P: Parameter, S: Parameterized<P>>(
     Ok(())
 }
 
-/// Checks the path of a single leaf in the traversal order of `name`.
+/// Reports the position and both paths if a leaf of `name` occurs out of order or under a different path.
 fn validate_path(
     name: &str,
     index: usize,
@@ -631,8 +637,7 @@ fn validate_path(
     Ok(())
 }
 
-/// Validates that the structure that `name` describes has the `expected` number of leaves, given that it has `actual`
-/// leaves.
+/// Checks the leaf count before pairing leaves, since zipping iterators would silently drop any extra leaves.
 pub(crate) fn validate_leaf_count(name: &str, expected: usize, actual: usize) -> Result<(), OptimizerError> {
     if expected != actual {
         return Err(OptimizerError::StructureMismatch {
@@ -672,7 +677,7 @@ pub(crate) fn validate_positive(name: &str, value: f64) -> Result<(), OptimizerE
     Ok(())
 }
 
-/// Validates that the decay rate hyperparameter `name` has a `value` in `[0, 1)`.
+/// Checks that the decay rate `value` lies in `[0, 1)`. Errors identify the setting by `name`.
 pub(crate) fn validate_decay_rate(name: &str, value: f64) -> Result<(), OptimizerError> {
     if !(0.0..1.0).contains(&value) {
         return Err(OptimizerError::InvalidConfiguration {
@@ -682,7 +687,7 @@ pub(crate) fn validate_decay_rate(name: &str, value: f64) -> Result<(), Optimize
     Ok(())
 }
 
-/// Validates that the data type hyperparameter `name`, in which a statistic is stored, is a floating-point `data_type`.
+/// Checks that the storage type chosen for the statistic named by `name` is a floating-point type.
 pub(crate) fn validate_floating_point(name: &str, data_type: DataType) -> Result<(), OptimizerError> {
     if !data_type.is_floating_point() {
         return Err(OptimizerError::InvalidConfiguration {
@@ -692,9 +697,8 @@ pub(crate) fn validate_floating_point(name: &str, data_type: DataType) -> Result
     Ok(())
 }
 
-/// Returns a structure with the structure of `parameters` whose leaves have the shapes of the parameters and hold
-/// `value`, in the data type `data_type` or, when it is [`None`], in the statistic data type of each parameter (refer
-/// to [`statistic_data_type`]). Optimizers create their per-leaf statistics with it.
+/// Initializes each statistic to `value` with the path and shape of its parameter. An explicit `data_type` applies to
+/// every leaf. With `None`, [`statistic_data_type`] chooses the storage type separately for each parameter.
 pub(crate) fn filled_statistics<P: OptimizerValue, S: Parameterized<P>>(
     parameters: &S,
     value: f64,
@@ -717,14 +721,17 @@ pub(crate) fn update_moment<P: OptimizerValue>(value: &P, moment: &P, decay: f64
     Ok(Add::add(&Mul::mul(&value.fill_like(1.0 - decay)?, value)?, &Mul::mul(&value.fill_like(decay)?, moment)?)?)
 }
 
-/// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average after `t` updates. The step count
-/// `step` is a rank-0 `f32` array.
+/// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average. The rank-0 `f32` array `step`
+/// holds the number of updates `t`. With zero decay, the factor is always one.
 pub(crate) fn bias_correction<P: OptimizerValue>(step: &P, decay: f64) -> Result<P, OptimizerError> {
-    // Take the logarithm before narrowing so that a decay close to one cannot round to one in `f32`. The step is
-    // positive, so zero decay always gives a correction of one.
+    // With zero decay, only the current sample contributes. Handle it separately to avoid `0 · ln(0)` when
+    // `ScaleByStddev` asks for the previous step's correction on the first update.
     if decay == 0.0 {
         return Ok(step.fill_like(1f64)?);
     }
+
+    // Take the logarithm before narrowing so that a decay close to one cannot round to one in `f32`. Using `exp_m1`
+    // preserves small corrections that would otherwise be lost when subtracting from one.
     Ok(Neg::neg(&Mul::mul(step, &step.fill_like(decay.ln())?)?.exp_m1()?)?)
 }
 
@@ -762,14 +769,14 @@ pub(crate) fn inner_product<P: OptimizerValue>(name: &str, left: &[P], right: &[
     product.ok_or_else(|| OptimizerError::StructureMismatch { message: format!("`{name}` requires at least one leaf") })
 }
 
-/// Returns a rank-0 `i32` zero in the domain of `exemplar`, with its memory space and mesh, which optimizers compare
-/// with itself to create rank-0 boolean flags without another bound on the leaf values.
+/// Creates a rank-0 `i32` zero in the domain of `exemplar`, preserving its memory space and mesh. Comparing this zero
+/// with itself also gives optimizers a way to create scalar Boolean flags without an extra trait bound.
 pub(crate) fn zero_count_like<P: OptimizerValue>(exemplar: &P) -> Result<P, OptimizerError> {
     let r#type = exemplar.r#type().scalar_like().map_err(ProgramError::from)?.with_data_type(DataType::I32);
     Ok(exemplar.domain().fill(&r#type, 0i32)?)
 }
 
-/// Returns the [`OptimizerError::MissingArgument`] error for the update argument `argument` that `optimizer` requires.
+/// Identifies both the missing `argument` and the `optimizer` that requested it.
 fn missing_argument(optimizer: &str, argument: &str) -> OptimizerError {
     OptimizerError::MissingArgument {
         message: format!("`{optimizer}` requires the `{argument}` update argument, which was not provided"),
@@ -828,9 +835,9 @@ mod tests {
         (updates, state)
     }
 
-    /// Returns the data types of the leaves of the state that `optimizer` creates for the single `f64` vector leaf `[1,
-    /// 2]`, and those of the state after one update with the `f32` gradients `[0.5, -0.25]`. Tests use it to check that
-    /// states keep their data types across updates, which compiled training steps require.
+    /// Returns the types of the state leaves before and after one update. The parameters are a single `f64` vector `[1,
+    /// 2]` and the gradients are `[0.5, -0.25]` in `f32`. A compiled step must be able to accept the state it just
+    /// returned.
     pub(super) fn state_data_types<O: Optimizer<Array>>(optimizer: &O) -> (Vec<DataType>, Vec<DataType>) {
         let parameters = vec![Array::vector(vec![1.0f64, 2.0]).unwrap()];
         let gradients = vec![Array::vector(vec![0.5f32, -0.25]).unwrap()];
@@ -840,9 +847,8 @@ mod tests {
         (initial, state.parameters().map(|leaf| leaf.r#type().data_type()).collect())
     }
 
-    /// Returns the leaf paths of the state that `optimizer` creates for parameters with the leaves `bias` (a scalar)
-    /// and `weights` (a vector of two elements), so that tests can check that statistics are named by the paths of the
-    /// parameters.
+    /// Returns the initial state paths for a model with a scalar `bias` and a vector `weights` of length 2. Each
+    /// statistic should retain the path of its parameter within the state.
     pub(super) fn state_paths<O: Optimizer<Array>>(optimizer: &O) -> Vec<String> {
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(1.0f32).unwrap()),
@@ -907,12 +913,11 @@ mod tests {
     /// of [`PARITY_PARAMETERS`].
     pub(super) const PARITY_CURVATURES: [f32; 9] = [1.0, 2.0, 3.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-    /// Parameter structure shared by the reference tests. The map visits the vector `bias` before the matrix `weights`,
-    /// matching the order of the reference values.
+    /// Parameters for the reference tests. The map visits the vector `bias` before the matrix `weights`, matching the
+    /// order of the reference values.
     pub(super) type ParityParameters = BTreeMap<&'static str, Array>;
 
-    /// Returns the parity parameter structure whose nine leaf elements are `elements`, in the order of
-    /// [`PARITY_PARAMETERS`].
+    /// Builds the two leaves from nine elements in the order of [`PARITY_PARAMETERS`].
     pub(super) fn parity_parameters(elements: &[f32]) -> ParityParameters {
         assert_eq!(elements.len(), 9);
         BTreeMap::from([
@@ -921,8 +926,7 @@ mod tests {
         ])
     }
 
-    /// Returns the `f32` elements of the leaves of `parameters` (a parity parameter structure), in the order of
-    /// [`PARITY_PARAMETERS`].
+    /// Flattens `parameters` into `f32` elements in the order of [`PARITY_PARAMETERS`].
     pub(super) fn parity_elements(parameters: &ParityParameters) -> Vec<f32> {
         parameters.values().flat_map(|leaf| leaf.elements::<f32>().unwrap()).collect()
     }
@@ -964,10 +968,9 @@ mod tests {
         Ok((value, ParityParameters::from_parameters(parameters.parameter_structure(), gradients)?))
     }
 
-    /// Returns the updates of `steps` steps of `optimizer` on the quadratic objective of [`parity_quadratic`] from the
-    /// [`PARITY_PARAMETERS`], where every step passes the gradients at the current parameters, together with the value,
-    /// the gradients, the objective, and the objective with gradients as [`UpdateArguments`], and applies the updates
-    /// with [`apply_updates`].
+    /// Runs `optimizer` for `steps` steps on [`parity_quadratic`] starting from [`PARITY_PARAMETERS`]. Each step
+    /// supplies the current value and gradients and both trial functions in [`UpdateArguments`]. We record the signed
+    /// updates before [`apply_updates`] moves the parameters to the next point.
     pub(super) fn parity_quadratic_updates<O: Optimizer<Array>>(optimizer: &O, steps: usize) -> Vec<Vec<f32>> {
         let objective =
             |parameters: &ParityParameters| -> Result<Array, OptimizerError> { Ok(parity_quadratic(parameters)?.0) };
@@ -992,8 +995,8 @@ mod tests {
         updates
     }
 
-    /// Relative tolerance for differences in the association of `f32` operations between the reference computation and
-    /// the eager implementation over several steps.
+    /// Relative tolerance for rounding differences that accumulate when two implementations group `f32` operations
+    /// differently.
     pub(super) const PARITY_RELATIVE_TOLERANCE: f32 = 1e-5;
 
     /// Absolute tolerance for reference values near zero.
@@ -1196,8 +1199,8 @@ mod tests {
 
     #[test]
     fn test_incremental_update() {
-        // With `α = 0.25`, the averages are `0.25 · 4 + 0.75 · 0 = 1` and then `0.25 · 4 + 0.75 · 1 = 1.75`, and the
-        // average of a `bf16` leaf stays `bf16`.
+        // With `α = 0.25`, the average moves from 0 to `0.25 · 4 + 0.75 · 0 = 1`, then to `0.25 · 4 + 0.75 · 1 = 1.75`.
+        // The `bf16` leaf keeps its data type throughout.
         let new = (Array::vector(vec![4.0f32, 8.0]).unwrap(), Array::scalar(bf16::from_f32(4.0)).unwrap());
         let old = (Array::vector(vec![0.0f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(0.0)).unwrap());
         let average = incremental_update(&new, old, 0.25).unwrap();
@@ -1233,7 +1236,7 @@ mod tests {
 
     #[test]
     fn test_periodic_update() {
-        // The new parameters replace the old ones at the steps `0` and `2` of the period `2` only.
+        // Step 0 counts as a multiple of 2, so the first call already replaces the parameters.
         let new = vec![Array::scalar(1.0f32).unwrap()];
         let old = vec![Array::scalar(0.0f32).unwrap()];
         assert_eq!(periodic_update(new.clone(), old.clone(), &Array::scalar(0i32).unwrap(), 2), Ok(new.clone()));
@@ -1309,7 +1312,8 @@ mod tests {
 
     #[test]
     fn test_inner_product() {
-        // The last leaf requires the entire reduction to use `f64`. Adding the first two products in `f32` loses 1.
+        // The final `f64` leaf determines the precision of the whole reduction. Adding the first two products in `f32`
+        // would lose 1 before cancellation.
         let large = Array::scalar(16_777_216f32).unwrap();
         let one = Array::scalar(1f32).unwrap();
         let left = [large, one.clone(), Array::scalar(-16_777_216f64).unwrap()];

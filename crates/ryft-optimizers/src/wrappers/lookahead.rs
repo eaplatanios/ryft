@@ -233,8 +233,9 @@ impl<O> Lookahead<O> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::StructureMismatch`] if the gradient paths differ from those of either set of
-    /// parameters. Errors from the fast optimizer, including reinitialization when enabled, and from array operations
-    /// also propagate.
+    /// parameters or an update has the wrong shape. The updates and both sets of parameters must be real floating-point
+    /// arrays. Errors from the fast optimizer, including reinitialization when enabled, and from array operations also
+    /// propagate.
     #[allow(clippy::type_complexity)]
     pub fn update<P: OptimizerValue, S: Parameterized<P>>(
         &self,

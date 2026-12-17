@@ -1,17 +1,22 @@
-//! The Adam family of optimizers, which rescale gradients by estimates of their moments.
+//! [`Adam`] averages each gradient element and its square over time. The first average gives a direction and the second
+//! sets the scale. [`ScaleByAdam`] corrects both averages for their initial zeros before dividing the first by the
+//! square root of the second. The learning rate then scales the result.
 //!
-//! [`Adam`] supports Nesterov momentum and decoupled weight decay, so it can implement Adam, NAdam, AdamW, or NAdamW.
-//! [`AdamW`] uses the same chain with a default weight decay of `1e-4`. [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`],
-//! [`AdaBelief`], and [`Adan`] combine a variant of [`ScaleByAdam`] from the [`adam`](crate::transformations::adam)
-//! module with a learning rate. [`OptimisticAdam`] adds an optimistic gradient step for min-max problems.
+//! [`AdamW`] adds decoupled weight decay between normalization and learning rate scaling. With L2 regularization, the
+//! penalty enters the gradient and changes both averages. [Decoupled weight decay](https://arxiv.org/abs/1711.05101)
+//! leaves the averages alone, so the decay term shrinks each selected parameter by the same fraction. Both optimizers
+//! support Nesterov momentum for NAdam and NAdamW.
 //!
-//! Each optimizer stores the states of its components in a named struct. This gives checkpoints stable paths that
-//! follow the parameter structure (e.g., `$.adam.first_moments.weights` for the parameter at `$.weights`).
+//! The other variants change which gradients influence a step. [`Amsgrad`] keeps the largest second moment estimate so
+//! far, [`Adamax`] tracks a decaying maximum of gradient magnitudes, and [`Yogi`] limits how much the second moment can
+//! change. [`Radam`] waits for enough observations before using the second moment to scale updates.
 //!
-//! AdamW is Adam with decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
-//! Unlike L2 regularization, which adds the decay to the gradients before the adaptive rescaling of Adam, decoupled
-//! weight decay adds it to the rescaled updates, so that every decaying parameter shrinks at the same relative rate
-//! regardless of its gradient statistics.
+//! [`AdaBelief`] measures how closely the gradient follows its moving average. [`Adan`] tracks the change between
+//! consecutive gradients. For min-max problems, [`OptimisticAdam`] extrapolates from successive Adam directions.
+//!
+//! Each optimizer combines a rescaling from [`adam`](crate::transformations::adam) with a learning rate [`Schedule`].
+//! The state keeps the statistics and schedule count under separate checkpoint paths. For example, the first moment for
+//! `$.weights` in [`AdamState`] has the path `$.adam.first_moments.weights`.
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
@@ -27,43 +32,45 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`AdamW`] for the parameter structure `S`, which holds the state of its Adam moment estimates and the
-    /// step count of its learning rate schedule. Weight decay is stateless.
+    /// [`AdamW`] stores two moments per parameter element and separate step counts for bias correction and scheduling.
+    /// Decoupled weight decay needs no additional state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdamWState<P, S> with family AdamWStateFamily {
-        /// State of the [`ScaleByAdam`] transformation of the optimizer.
+        /// Uncorrected moments and step count for [`ScaleByAdam`].
         adam: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AdamWState<P, S> {
-    /// Returns the state of the [`ScaleByAdam`] transformation of the optimizer.
+    /// Returns the uncorrected moments and step count tracked by [`ScaleByAdam`].
     #[inline]
     pub fn adam(&self) -> &ScaleByAdamState<P, S> {
         &self.adam
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// [`Adam`] with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101). With
-/// learning rate `ηₜ`, weight decay rate `λ`, parameters `θₜ₋₁`, and the bias corrected moment estimates `m̂ₜ` and
-/// `v̂ₜ` of [`Adam`], the update is
+/// [`Adam`] with decoupled weight decay. The decay term bypasses the moment estimates, so it shrinks each selected
+/// parameter by the same fraction even when their gradients differ in scale.
+///
+/// At step `t ≥ 1`, [`ScaleByAdam`] computes the bias-corrected moments `m̂ₜ` and `v̂ₜ`. [`AddDecayedWeights`] adds `λ`
+/// times the parameters `θₜ₋₁` to the normalized direction. [`ScaleBySchedule::learning_rate`] scales both terms by
+/// `−ηₜ`, where `ηₜ` is the value of the [`Schedule`] at `t − 1`. The update gives `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// uₜ = −ηₜ · (m̂ₜ / (√(v̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// This optimizer chains [`ScaleByAdam`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`]. Its default
-/// weight decay rate is `λ = 1e-4` for all leaves. [`Self::with_weight_decay_mask`] restricts the decay to selected
-/// leaves. All other defaults match [`Adam`], including `ε = 1e-8` outside the square root and `ε̄ = 0` inside.
+/// The default decay rate is `λ = 1e-4` for every leaf. [`Self::with_weight_decay_mask`] restricts decay to selected
+/// leaves. All other defaults match Adam, including `ε = 1e-8` outside the square root and `ε̄ = 0` inside.
 /// [`Self::with_nesterov`] selects the Nesterov estimate of `m̂ₜ` for NAdamW. [`Self::with_first_moment_data_type`]
 /// changes only the storage type of the first moment.
 ///
@@ -71,22 +78,22 @@ impl<P: Parameter, S> AdamWState<P, S> {
 ///
 ///   - Loshchilov and Hutter (2019). [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101).
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
-///   - Dozat (2016). Incorporating Nesterov Momentum into Adam.
+///   - Dozat (2016). [Incorporating Nesterov Momentum into Adam](https://openreview.net/pdf?id=OM0jvwB8jIp57ZJjtNEZ).
 #[derive(Clone, Debug)]
 pub struct AdamW<Sc: Schedule> {
-    /// Transformation that rescales the gradients by their moment estimates.
+    /// Computes the direction from the bias-corrected gradient moments.
     adam: ScaleByAdam,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: AddDecayedWeights,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> AdamW<Sc> {
-    /// Creates a new [`AdamW`] with the learning rate schedule `learning_rate` and default values for all other
-    /// hyperparameters. A constant learning rate is passed as an `f64` (e.g., `AdamW::new(1e-3)`).
+    /// Creates [`AdamW`] with the given learning rate [`Schedule`] and weight decay of `1e-4`. Pass an `f64` for a
+    /// constant learning rate, as in `AdamW::new(1e-3)`.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adam: ScaleByAdam::new(),
@@ -95,77 +102,78 @@ impl<Sc: Schedule> AdamW<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
+    /// gradients for longer.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added to the second moment estimates inside the
-    /// square root.
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with its first moments stored in `data_type`.
+    /// Stores first moments in `data_type` between steps. By default, `f64` parameters use `f64` storage and others use
+    /// `f32`. The second moments and the precision of the current calculation stay unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a floating-point data type.
     pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_first_moment_data_type(data_type)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`, which turns it into NAdamW.
+    /// Enables NAdamW when `nesterov` is `true`. Only the first moment estimate changes.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.adam = self.adam.with_nesterov(nesterov);
         self
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -174,19 +182,19 @@ impl<Sc: Schedule> AdamW<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByAdam`] transformation of this optimizer, which holds its moment hyperparameters.
+    /// Returns the [`ScaleByAdam`] configuration for the moments and normalization.
     #[inline]
     pub fn adam(&self) -> &ScaleByAdam {
         &self.adam
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, which holds its weight decay rate and mask.
+    /// Returns the [`AddDecayedWeights`] configuration, including the rate and mask.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -218,34 +226,38 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for AdamW<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Adam`] for the parameter structure `S`, which holds the state of its Adam moment estimates and the
-    /// step count of its learning rate schedule. Weight decay is stateless.
+    /// [`Adam`] stores two moments per parameter element and separate step counts for bias correction and scheduling.
+    /// Enabling decoupled weight decay leaves the state unchanged.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdamState<P, S> with family AdamStateFamily {
-        /// State of the [`ScaleByAdam`] transformation of the optimizer.
+        /// Uncorrected moments and step count for [`ScaleByAdam`].
         adam: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AdamState<P, S> {
-    /// Returns the state of the [`ScaleByAdam`] transformation of the optimizer.
+    /// Returns the uncorrected moments and step count tracked by [`ScaleByAdam`].
     #[inline]
     pub fn adam(&self) -> &ScaleByAdamState<P, S> {
         &self.adam
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Adam optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). It rescales gradients using bias
-/// corrected estimates of their first and second moments. Its update is
+/// Adam divides a moving average of each gradient element by the root mean square of its recent values. The averages
+/// start at zero, so [`ScaleByAdam`] corrects their initial bias before dividing. The corrections affect the current
+/// update while the state carries the uncorrected averages forward.
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The first and second moments `mₜ` and `vₜ` decay at rates `β₁`
+/// and `β₂`. Their corrected estimates are `m̂ₜ` and `v̂ₜ`. Add `uₜ` to the parameters to obtain `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -255,47 +267,42 @@ impl<P: Parameter, S> AdamState<P, S> {
 /// uₜ = −ηₜ · (m̂ₜ / (√(v̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// With Nesterov momentum, the first moment estimate is instead
+/// By default, `β₁ = 0.9`, `β₂ = 0.999`, and `λ = 0`, so weight decay is off. The stability terms are `ε = 1e-8`
+/// outside the square root and `ε̄ = 0` inside. [`Self::with_first_moment_data_type`] selects the storage precision of
+/// `mₜ`.
+///
+/// [`Self::with_nesterov`] enables NAdam by replacing the corrected first moment with a combination of the moving
+/// average and the current gradient.
 ///
 /// ```text
 /// m̂ₜ = β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
-/// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the
-/// square root for numerical stability, and `λ` is the rate of the decoupled weight decay. All operations, including
-/// the squares and the square root, are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and `ε̄ =
-/// 0`, without Nesterov momentum and without weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] selects the Nesterov
-/// estimate of the second block, which is the NAdam of Dozat (2016). [`Self::with_weight_decay`] sets `λ`, which turns
-/// Adam into AdamW (or NAdam into NAdamW), and [`Self::with_weight_decay_mask`] restricts the weight decay to the
-/// leaves that the mask selects. [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is
-/// stored.
-///
-/// This optimizer chains [`ScaleByAdam`], [`AddDecayedWeights`] when weight decay is enabled, and
-/// [`ScaleBySchedule::learning_rate`]. [`AdamW`] uses the same chain with a default weight decay of `1e-4`.
+/// [`Self::with_weight_decay`] enables decoupled weight decay at rate `λ`, giving AdamW or NAdamW.
+/// [`AddDecayedWeights`] adds the decay term after normalization on leaves selected by
+/// [`Self::with_weight_decay_mask`]. [`ScaleBySchedule::learning_rate`] then multiplies the result by `−ηₜ`, where `ηₜ`
+/// is the value of the [`Schedule`] at `t − 1`. [`AdamW`] defaults to a decay rate of `1e-4`.
 ///
 /// # References
 ///
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
-///   - Dozat (2016). Incorporating Nesterov Momentum into Adam.
+///   - Dozat (2016). [Incorporating Nesterov Momentum into Adam](https://openreview.net/pdf?id=OM0jvwB8jIp57ZJjtNEZ).
 ///   - Loshchilov and Hutter (2019). [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101).
 #[derive(Clone, Debug)]
 pub struct Adam<Sc: Schedule> {
-    /// Transformation that rescales the gradients by their moment estimates.
+    /// Computes the direction from the bias-corrected gradient moments.
     adam: ScaleByAdam,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients, if the optimizer decays its weights.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: OptionalWeightDecay,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Adam<Sc> {
-    /// Creates a new [`Adam`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Adam`] without Nesterov momentum or weight decay. Pass a learning rate [`Schedule`] or an `f64` for a
+    /// constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adam: ScaleByAdam::new(),
@@ -304,78 +311,79 @@ impl<Sc: Schedule> Adam<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates.
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates.
+    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
+    /// gradients for longer.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added to the square root of the second moment
-    /// estimates.
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added to the second moment estimates inside the
-    /// square root.
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with its first moments stored in `data_type`.
+    /// Stores first moments in `data_type` between steps. By default, `f64` parameters use `f64` storage and others use
+    /// `f32`. The second moments and the precision of the current calculation stay unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a floating-point data type.
     pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         self.adam = self.adam.with_first_moment_data_type(data_type)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`, which turns it into NAdam (or NAdamW).
+    /// Enables Nesterov momentum when `nesterov` is `true`, giving NAdam or, with decoupled weight decay, NAdamW.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.adam = self.adam.with_nesterov(nesterov);
         self
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]). It applies once a weight decay is set, whether
-    /// before or after this mask.
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`]. You can set the mask before or after
+    /// [`Self::with_weight_decay`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -384,19 +392,19 @@ impl<Sc: Schedule> Adam<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByAdam`] transformation of this optimizer, which holds its moment hyperparameters.
+    /// Returns the [`ScaleByAdam`] configuration for the moments and normalization.
     #[inline]
     pub fn adam(&self) -> &ScaleByAdam {
         &self.adam
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, if it decays its weights.
+    /// Returns the [`AddDecayedWeights`] configuration, or [`None`] until [`Self::with_weight_decay`] sets a rate.
     #[inline]
     pub fn weight_decay(&self) -> Option<&AddDecayedWeights> {
         self.weight_decay.transformation()
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -428,34 +436,38 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adam<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Amsgrad`] for the parameter structure `S`, which holds the state of its [`ScaleByAmsgrad`]
-    /// transformation and the step count of its learning rate schedule.
+    /// [`Amsgrad`] keeps two moments and a running maximum per parameter element, along with the step counts for bias
+    /// correction and scheduling.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AmsgradState<P, S> with family AmsgradStateFamily {
-        /// State of the [`ScaleByAmsgrad`] transformation of the optimizer.
+        /// Gradient moments, running maxima, and step count for [`ScaleByAmsgrad`].
         amsgrad: ScaleByAmsgradState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AmsgradState<P, S> {
-    /// Returns the state of the [`ScaleByAmsgrad`] transformation of the optimizer.
+    /// Returns the gradient moments, running maxima, and step count tracked by [`ScaleByAmsgrad`].
     #[inline]
     pub fn amsgrad(&self) -> &ScaleByAmsgradState<P, S> {
         &self.amsgrad
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// AMSGrad optimizer of [Reddi et al. (2018)](https://arxiv.org/abs/1904.09237). This variant of [`Adam`] keeps a
-/// running maximum of the second moment estimates so the denominator never decreases. Its update is
+/// AMSGrad keeps the largest second moment estimate seen for each gradient element, so the denominator never decreases.
+/// Storing the running maximum takes one more array per parameter leaf than [`Adam`] uses.
+///
+/// At step `t ≥ 1`, [`ScaleByAmsgrad`] updates the first and second moments `mₜ` and `vₜ` of the gradient `gₜ` at
+/// `θₜ₋₁`. Both moments and the maximum start at zero. The decay rates default to `β₁ = 0.9` and `β₂ = 0.999`. The
+/// stability terms default to `ε = 1e-8` outside the square root and `ε̄ = 0` inside.
 ///
 /// ```text
 /// mₜ    = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -466,18 +478,13 @@ impl<P: Parameter, S> AmsgradState<P, S> {
 /// uₜ    = −ηₜ · m̂ₜ / (√(v̂ₜᵐᵃˣ + ε̄) + ε)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` and the running maximum `v̂ₜᵐᵃˣ` start
-/// at zero, `β₁` and `β₂` are the decay rates of the moments, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, and
-/// `ε` and `ε̄` are added outside and inside the square root for numerical stability. All operations are element-wise.
-/// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and `ε̄ = 0`, with both bias corrections.
-/// [`Self::with_first_moment_bias_correction`] and [`Self::with_second_moment_bias_correction`] disable the corrections
-/// (i.e., `m̂ₜ = mₜ` or `v̂ₜ = vₜ`). Note that the running maximum is taken over the bias corrected estimates by
-/// default, while Reddi et al. (2018) take it over the uncorrected `vₜ` without bias corrections, which disabling both
-/// corrections reproduces.
+/// By default, AMSGrad corrects both moments for initialization bias and takes the maximum over the corrected estimates
+/// `v̂ₜ`. Pass `false` to [`Self::with_first_moment_bias_correction`] to use `m̂ₜ = mₜ` and to
+/// [`Self::with_second_moment_bias_correction`] to use `v̂ₜ = vₜ`. Disabling both reproduces the uncorrected moments
+/// used by Reddi et al. (2018).
 ///
-/// It is the chain of [`ScaleByAmsgrad`] and [`ScaleBySchedule::learning_rate`].
+/// [`ScaleBySchedule::learning_rate`] uses the value `ηₜ` of the [`Schedule`] at `t − 1` to produce the update `uₜ` in
+/// `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -485,98 +492,98 @@ impl<P: Parameter, S> AmsgradState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
 pub struct Amsgrad<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Uses the largest second moment estimate seen for each element.
     amsgrad: ScaleByAmsgrad,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Amsgrad<Sc> {
-    /// Creates a new [`Amsgrad`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant
-    /// learning rate) and default values for all other hyperparameters.
+    /// Creates [`Amsgrad`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self { amsgrad: ScaleByAmsgrad::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByAmsgrad::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByAmsgrad::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.amsgrad = self.amsgrad.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByAmsgrad::with_beta2`]).
+    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
+    /// gradients for longer. See [`ScaleByAmsgrad::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.amsgrad = self.amsgrad.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByAmsgrad::with_epsilon`]).
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero. See
+    /// [`ScaleByAmsgrad::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.amsgrad = self.amsgrad.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByAmsgrad::with_epsilon_root`]).
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment. See [`ScaleByAmsgrad::with_epsilon_root`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.amsgrad = self.amsgrad.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with its first moments stored in `data_type` (refer to
-    /// [`ScaleByAmsgrad::with_first_moment_data_type`]).
+    /// Stores first moments in `data_type` between steps. By default, `f64` parameters use `f64` storage and others use
+    /// `f32`. The second moments and the precision of the current calculation stay unchanged. See
+    /// [`ScaleByAmsgrad::with_first_moment_data_type`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a floating-point data type.
     pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         self.amsgrad = self.amsgrad.with_first_moment_data_type(data_type)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with the bias correction of its first moments enabled when `enabled` is `true` (refer to
-    /// [`ScaleByAmsgrad::with_first_moment_bias_correction`]).
+    /// Controls whether the numerator corrects for the initial zero first moment. The default is `true`. See
+    /// [`ScaleByAmsgrad::with_first_moment_bias_correction`].
     #[inline]
     pub fn with_first_moment_bias_correction(mut self, enabled: bool) -> Self {
         self.amsgrad = self.amsgrad.with_first_moment_bias_correction(enabled);
         self
     }
 
-    /// Returns this optimizer with the bias correction of its second moments enabled when `enabled` is `true` (refer to
-    /// [`ScaleByAmsgrad::with_second_moment_bias_correction`]).
+    /// Controls whether to correct the second moment before taking the running maximum. The default is `true`. See
+    /// [`ScaleByAmsgrad::with_second_moment_bias_correction`].
     #[inline]
     pub fn with_second_moment_bias_correction(mut self, enabled: bool) -> Self {
         self.amsgrad = self.amsgrad.with_second_moment_bias_correction(enabled);
         self
     }
 
-    /// Returns the [`ScaleByAmsgrad`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByAmsgrad`] configuration used to rescale gradients.
     #[inline]
     pub fn amsgrad(&self) -> &ScaleByAmsgrad {
         &self.amsgrad
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -607,34 +614,38 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Amsgrad<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Adamax`] for the parameter structure `S`, which holds the state of its [`ScaleByAdamax`]
-    /// transformation and the step count of its learning rate schedule. Weight decay is stateless.
+    /// [`Adamax`] stores the first moment and infinity norm estimate for each parameter element. The norm occupies the
+    /// second moment field of [`ScaleByAdamState`]. Weight decay needs no additional state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdamaxState<P, S> with family AdamaxStateFamily {
-        /// State of the [`ScaleByAdamax`] transformation of the optimizer.
+        /// First moments, infinity norm estimates, and step count for [`ScaleByAdamax`].
         adamax: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AdamaxState<P, S> {
-    /// Returns the state of the [`ScaleByAdamax`] transformation of the optimizer.
+    /// Returns the first moments, infinity norm estimates, and step count tracked by [`ScaleByAdamax`].
     #[inline]
     pub fn adamax(&self) -> &ScaleByAdamState<P, S> {
         &self.adamax
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Adamax optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). This variant of [`Adam`] divides by an
-/// exponentially weighted infinity norm of the gradients. Its update is
+/// Adamax replaces the root mean square in [`Adam`] with an exponentially weighted infinity norm. Each denominator is
+/// the larger of the gradient magnitude plus `ε` and the previous denominator times `β₂`.
+///
+/// At step `t ≥ 1`, [`ScaleByAdamax`] updates the first moment `mₜ` and the norm estimate `vₜ` from the gradient `gₜ`
+/// at `θₜ₋₁`. Both start at zero. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = 1e-8`. Kingma and Ba (2015) omit
+/// `ε` from the maximum. Including it keeps the denominator positive even when all gradients so far have been zero.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -642,17 +653,10 @@ impl<P: Parameter, S> AdamaxState<P, S> {
 /// uₜ = −ηₜ · ((mₜ / (1 − β₁ᵗ)) / vₜ + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The first moment `mₜ` and the infinity norm estimate `vₜ` start
-/// at zero, `β₁` and `β₂` are their decay rates, `ε` keeps the denominator positive, and `λ` is the rate of the
-/// decoupled weight decay. All operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = 1e-8`,
-/// without weight decay (i.e., `λ = 0`). [`Self::with_weight_decay`] sets `λ` for AdamaxW (e.g., `1e-4`).
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. Note that Kingma
-/// and Ba (2015) take the maximum of `|gₜ|` and `β₂ · vₜ₋₁` without adding `ε`.
-///
-/// It is the chain of [`ScaleByAdamax`], [`AddDecayedWeights`] (only when a weight decay is set), and
-/// [`ScaleBySchedule::learning_rate`].
+/// Decoupled weight decay is off by default, so `λ = 0`. Set a rate such as `1e-4` with [`Self::with_weight_decay`] for
+/// AdamaxW. [`AddDecayedWeights`] then adds the decay term on leaves selected by [`Self::with_weight_decay_mask`].
+/// [`ScaleBySchedule::learning_rate`] uses the value `ηₜ` of the [`Schedule`] at `t − 1` to produce the update `uₜ` in
+/// `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -660,19 +664,18 @@ impl<P: Parameter, S> AdamaxState<P, S> {
 ///   - Loshchilov and Hutter (2019). [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101).
 #[derive(Clone, Debug)]
 pub struct Adamax<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Divides the corrected first moment by the decaying infinity norm estimate.
     adamax: ScaleByAdamax,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients, if the optimizer decays its weights.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: OptionalWeightDecay,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Adamax<Sc> {
-    /// Creates a new [`Adamax`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Adamax`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adamax: ScaleByAdamax::new(),
@@ -681,52 +684,51 @@ impl<Sc: Schedule> Adamax<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByAdamax::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByAdamax::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.adamax = self.adamax.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByAdamax::with_beta2`]).
+    /// Sets the factor applied to the previous infinity norm estimate before comparing it with the new gradient
+    /// magnitude. See [`ScaleByAdamax::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.adamax = self.adamax.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByAdamax::with_epsilon`]).
+    /// Adds `epsilon` to the absolute gradient before taking the maximum. See [`ScaleByAdamax::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.adamax = self.adamax.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]). It applies once a weight decay is set, whether
-    /// before or after this mask.
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`]. You can set the mask before or after
+    /// [`Self::with_weight_decay`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -735,19 +737,19 @@ impl<Sc: Schedule> Adamax<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByAdamax`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByAdamax`] configuration used to rescale gradients.
     #[inline]
     pub fn adamax(&self) -> &ScaleByAdamax {
         &self.adamax
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, if it decays its weights.
+    /// Returns the [`AddDecayedWeights`] configuration, or [`None`] until [`Self::with_weight_decay`] sets a rate.
     #[inline]
     pub fn weight_decay(&self) -> Option<&AddDecayedWeights> {
         self.weight_decay.transformation()
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -779,34 +781,40 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adamax<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Radam`] for the parameter structure `S`, which holds the state of its [`ScaleByRadam`] transformation
-    /// and the step count of its learning rate schedule.
+    /// [`Radam`] stores both moments from the first step onward, including the initial steps that use only the first
+    /// moment. The step count determines when adaptive scaling starts.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct RadamState<P, S> with family RadamStateFamily {
-        /// State of the [`ScaleByRadam`] transformation of the optimizer.
+        /// Gradient moments and step count for [`ScaleByRadam`].
         radam: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> RadamState<P, S> {
-    /// Returns the state of the [`ScaleByRadam`] transformation of the optimizer.
+    /// Returns the gradient moments and step count tracked by [`ScaleByRadam`].
     #[inline]
     pub fn radam(&self) -> &ScaleByAdamState<P, S> {
         &self.radam
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// RAdam optimizer of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265). This variant of [`Adam`] rectifies the
-/// variance of the adaptive learning rate and falls back to momentum SGD in the first steps. Its update is
+/// RAdam starts with momentum steps while it collects gradient statistics. As the second moment estimate becomes more
+/// reliable, [`ScaleByRadam`] starts dividing by its square root and applies a factor `rₜ` to reduce the variance of
+/// the adaptive learning rate.
+///
+/// At step `t ≥ 1`, `gₜ` is the gradient at `θₜ₋₁`. As in [`Adam`], each element has two moments `mₜ` and `vₜ` that
+/// start at zero and decay at rates `β₁` and `β₂`. The estimates `m̂ₜ` and `v̂ₜ` correct for that initialization.
+/// [`ScaleBySchedule::learning_rate`] applies the learning rate `ηₜ` from the [`Schedule`] at `t − 1`, to obtain the
+/// update `uₜ` in `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -820,17 +828,13 @@ impl<P: Parameter, S> RadamState<P, S> {
 /// uₜ = −ηₜ · m̂ₜ                          otherwise
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
-/// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ρₜ` is the length of the approximated simple
-/// moving average with its limit `ρ∞`, and `ε` and `ε̄` are added outside and inside the square root for numerical
-/// stability. The variance rectification `rₜ` requires `ρₜ > 4` even if the threshold `ρ₀` is lower. All operations on
-/// `mₜ`, `vₜ`, and `gₜ` are element-wise, while `ρₜ` and `rₜ` are scalars. The defaults are `β₁ = 0.9`, `β₂ = 0.999`,
-/// `ε = 1e-8`, `ε̄ = 0`, and `ρ₀ = 5`, without Nesterov momentum. [`Self::with_nesterov`] replaces `m̂ₜ` with the
-/// Nesterov estimate `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)` in both cases.
+/// The scalar `ρₜ` estimates the length of an equivalent simple moving average and approaches `ρ∞`. All elements switch
+/// to adaptive scaling together when `ρₜ` reaches the threshold `ρ₀` and exceeds `4`. The second condition keeps `rₜ`
+/// well defined even if you lower the threshold.
 ///
-/// It is the chain of [`ScaleByRadam`] and [`ScaleBySchedule::learning_rate`].
+/// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ρ₀ = 5`, `ε = 1e-8` outside the square root, and `ε̄ = 0` inside.
+/// Nesterov momentum is off by default. [`Self::with_nesterov`] replaces `m̂ₜ` with `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) ·
+/// gₜ / (1 − β₁ᵗ)` in both branches.
 ///
 /// # References
 ///
@@ -838,90 +842,89 @@ impl<P: Parameter, S> RadamState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
 pub struct Radam<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Switches from momentum to adaptive scaling once the variance estimate is reliable.
     radam: ScaleByRadam,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Radam<Sc> {
-    /// Creates a new [`Radam`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Radam`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self { radam: ScaleByRadam::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByRadam::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByRadam::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.radam = self.radam.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByRadam::with_beta2`]).
+    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
+    /// gradients for longer. See [`ScaleByRadam::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.radam = self.radam.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByRadam::with_epsilon`]).
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero. See
+    /// [`ScaleByRadam::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.radam = self.radam.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByRadam::with_epsilon_root`]).
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment. See [`ScaleByRadam::with_epsilon_root`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.radam = self.radam.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with the adaptive learning rate enabled when the approximated simple moving average has
-    /// length at least `threshold` and greater than `4` (refer to [`ScaleByRadam::with_threshold`]).
+    /// Sets the minimum effective moving average length for adaptive scaling. [`ScaleByRadam::with_threshold`] still
+    /// requires that length to exceed `4`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `threshold` is not finite.
     pub fn with_threshold(mut self, threshold: f64) -> Result<Self, OptimizerError> {
         self.radam = self.radam.with_threshold(threshold)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true` (refer to
-    /// [`ScaleByRadam::with_nesterov`]).
+    /// Enables the Nesterov first moment estimate both before and after rectification. See
+    /// [`ScaleByRadam::with_nesterov`].
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.radam = self.radam.with_nesterov(nesterov);
         self
     }
 
-    /// Returns the [`ScaleByRadam`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByRadam`] configuration used to rescale gradients.
     #[inline]
     pub fn radam(&self) -> &ScaleByRadam {
         &self.radam
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -952,35 +955,37 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Radam<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Yogi`] for the parameter structure `S`, which holds the state of its [`ScaleByYogi`] transformation
-    /// and the step count of its learning rate schedule.
+    /// [`Yogi`] keeps two moments per parameter element and separate step counts for bias correction and scheduling.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct YogiState<P, S> with family YogiStateFamily {
-        /// State of the [`ScaleByYogi`] transformation of the optimizer.
+        /// Gradient moments and step count for [`ScaleByYogi`].
         yogi: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> YogiState<P, S> {
-    /// Returns the state of the [`ScaleByYogi`] transformation of the optimizer.
+    /// Returns the gradient moments and step count tracked by [`ScaleByYogi`].
     #[inline]
     pub fn yogi(&self) -> &ScaleByAdamState<P, S> {
         &self.yogi
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Yogi optimizer of [Zaheer et al. (2018)](
-/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html). This variant of
-/// [`Adam`] updates the second moments additively, changing them by at most `(1 − β₂) · gₜ²` per step. Its update is
+/// Yogi limits how much each second moment can change in a single step. The sign of the difference between the previous
+/// estimate and the current squared gradient determines whether to increase or decrease it. The change is at most `(1 −
+/// β₂) · gₜ²`, so a zero gradient leaves the stored second moment unchanged.
+///
+/// At step `t ≥ 1`, [`ScaleByYogi`] uses the gradient `gₜ` at `θₜ₋₁` to update the first moment `mₜ` and the second
+/// moment `vₜ` element by element. As in [`Adam`], `m̂ₜ` and `v̂ₜ` correct for initialization bias.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -990,14 +995,11 @@ impl<P: Parameter, S> YogiState<P, S> {
 /// uₜ = −ηₜ · m̂ₜ / (√(v̂ₜ + ε̄) + ε)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The first moment `mₜ` starts at zero and the second moment `vₜ`
-/// starts at the initial accumulator value `v₀`, `β₁` and `β₂` are their decay rates, `m̂ₜ` and `v̂ₜ` are their bias
-/// corrected estimates, and `ε` and `ε̄` are added outside and inside the square root for numerical stability. All
-/// operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`, `ε̄ = 0`, and `v₀ = 1e-6`.
+/// The first moment starts at zero and decays at rate `β₁ = 0.9` by default. The second starts at `v₀ = 1e-6` and uses
+/// `β₂ = 0.999`. The stability terms default to `ε = 1e-3` outside the square root and `ε̄ = 0` inside.
 ///
-/// It is the chain of [`ScaleByYogi`] and [`ScaleBySchedule::learning_rate`].
+/// [`ScaleBySchedule::learning_rate`] uses the value `ηₜ` of the [`Schedule`] at `t − 1` to produce the update `uₜ` in
+/// `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -1005,82 +1007,81 @@ impl<P: Parameter, S> YogiState<P, S> {
 ///     Optimization](https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html).
 #[derive(Clone, Debug)]
 pub struct Yogi<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Limits changes to the second moment before normalizing the first moment.
     yogi: ScaleByYogi,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Yogi<Sc> {
-    /// Creates a new [`Yogi`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Yogi`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self { yogi: ScaleByYogi::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByYogi::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByYogi::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.yogi = self.yogi.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByYogi::with_beta2`]).
+    /// Sets the size of each additive change to the second moment. A larger `beta2` reduces the change. See
+    /// [`ScaleByYogi::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.yogi = self.yogi.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByYogi::with_epsilon`]).
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero. See
+    /// [`ScaleByYogi::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.yogi = self.yogi.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByYogi::with_epsilon_root`]).
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment. See [`ScaleByYogi::with_epsilon_root`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.yogi = self.yogi.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `initial_accumulator_value` as the initial value of its accumulators (refer to
-    /// [`ScaleByYogi::with_initial_accumulator_value`]).
+    /// Sets the starting value of every second moment. The first moments still start at zero. See
+    /// [`ScaleByYogi::with_initial_accumulator_value`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `initial_accumulator_value` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_accumulator_value` is negative or not finite.
     pub fn with_initial_accumulator_value(mut self, initial_accumulator_value: f64) -> Result<Self, OptimizerError> {
         self.yogi = self.yogi.with_initial_accumulator_value(initial_accumulator_value)?;
         Ok(self)
     }
 
-    /// Returns the [`ScaleByYogi`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByYogi`] configuration used to rescale gradients.
     #[inline]
     pub fn yogi(&self) -> &ScaleByYogi {
         &self.yogi
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -1111,34 +1112,38 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Yogi<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`AdaBelief`] for the parameter structure `S`, which holds the state of its [`ScaleByBelief`]
-    /// transformation and the step count of its learning rate schedule. Weight decay is stateless.
+    /// [`AdaBelief`] keeps the gradient mean and mean squared prediction error for each parameter element. Weight decay
+    /// needs no additional state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdaBeliefState<P, S> with family AdaBeliefStateFamily {
-        /// State of the [`ScaleByBelief`] transformation of the optimizer.
+        /// Gradient means, mean squared errors, and step count for [`ScaleByBelief`].
         belief: ScaleByBeliefState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AdaBeliefState<P, S> {
-    /// Returns the state of the [`ScaleByBelief`] transformation of the optimizer.
+    /// Returns the gradient means, mean squared prediction errors, and step count tracked by [`ScaleByBelief`].
     #[inline]
     pub fn belief(&self) -> &ScaleByBeliefState<P, S> {
         &self.belief
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// AdaBelief optimizer of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468). This variant of [`Adam`] uses the
-/// deviation of the gradients from their moving average to measure confidence in the observed gradients. Its update is
+/// AdaBelief measures how closely each gradient follows its moving average. A gradient near that average contributes
+/// little to the denominator, so a consistent direction can produce a larger step than it would with [`Adam`].
+///
+/// At step `t ≥ 1`, [`ScaleByBelief`] first updates the mean `mₜ` with the gradient `gₜ` at `θₜ₋₁`. It then updates the
+/// mean squared prediction error `sₜ` using the new mean. Both averages start at zero and decay at rates `β₁` and `β₂`.
+/// The estimates `m̂ₜ` and `ŝₜ` correct for initialization bias.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1148,21 +1153,16 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
 /// uₜ = −ηₜ · (m̂ₜ / (√ŝₜ + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The first moment `mₜ` and the second moment of the prediction
-/// errors `sₜ` start at zero and decay with the rates `β₁` and `β₂`, `m̂ₜ` and `ŝₜ` are their bias corrected estimates,
-/// `ε̄` is added to `sₜ` (and so accumulates in the state) and `ε` is added outside the square root for numerical
-/// stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise.
+/// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = ε̄ = 1e-16`. The stability term `ε̄` accumulates in the stored
+/// `sₜ`. Only `ε` goes outside the square root. To stabilize just the denominator, set `ε̄ = 0` and use a positive `ε`
+/// such as `1e-8`.
 ///
-/// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without Nesterov momentum and without
-/// weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] replaces `m̂ₜ` with the Nesterov estimate `β₁ · mₜ / (1 −
-/// β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)`, [`Self::with_weight_decay`] sets `λ`, and [`Self::with_weight_decay_mask`]
-/// restricts the weight decay to the leaves that the mask selects. For example, setting `ε = 1e-8` and `ε̄ = 0` adds a
-/// stability term only outside the square root.
+/// Nesterov momentum and weight decay are off by default, so `λ = 0`. [`Self::with_nesterov`] replaces `m̂ₜ` with `β₁ ·
+/// mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)`. [`Self::with_weight_decay`] enables [`AddDecayedWeights`] at rate `λ`
+/// on leaves selected by [`Self::with_weight_decay_mask`].
 ///
-/// It is the chain of [`ScaleByBelief`], [`AddDecayedWeights`] (only when a weight decay is set), and
-/// [`ScaleBySchedule::learning_rate`].
+/// [`ScaleBySchedule::learning_rate`] multiplies both terms by `−ηₜ`, where `ηₜ` is the value of the [`Schedule`] at `t
+/// − 1`. The resulting update gives `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -1170,19 +1170,18 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
 ///     Gradients](https://arxiv.org/abs/2010.07468).
 #[derive(Clone, Debug)]
 pub struct AdaBelief<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Normalizes the gradient mean using the size of recent prediction errors.
     belief: ScaleByBelief,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients, if the optimizer decays its weights.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: OptionalWeightDecay,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> AdaBelief<Sc> {
-    /// Creates a new [`AdaBelief`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant
-    /// learning rate) and default values for all other hyperparameters.
+    /// Creates [`AdaBelief`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             belief: ScaleByBelief::new(),
@@ -1191,71 +1190,70 @@ impl<Sc: Schedule> AdaBelief<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByBelief::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByBelief::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.belief = self.belief.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByBelief::with_beta2`]).
+    /// Sets the decay of the moving average of squared prediction errors. See [`ScaleByBelief::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.belief = self.belief.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByBelief::with_epsilon`]).
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero. See
+    /// [`ScaleByBelief::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.belief = self.belief.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByBelief::with_epsilon_root`]).
+    /// Adds `epsilon_root` to the moving average of squared prediction errors at every step. The term accumulates in
+    /// the state before bias correction. See [`ScaleByBelief::with_epsilon_root`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.belief = self.belief.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true` (refer to
-    /// [`ScaleByBelief::with_nesterov`]).
+    /// Uses the Nesterov estimate in the numerator when `nesterov` is `true`. The prediction error still uses the
+    /// ordinary moving average. See [`ScaleByBelief::with_nesterov`].
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.belief = self.belief.with_nesterov(nesterov);
         self
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]). It applies once a weight decay is set, whether
-    /// before or after this mask.
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`]. You can set the mask before or after
+    /// [`Self::with_weight_decay`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -1264,19 +1262,19 @@ impl<Sc: Schedule> AdaBelief<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByBelief`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByBelief`] configuration used to rescale gradients.
     #[inline]
     pub fn belief(&self) -> &ScaleByBelief {
         &self.belief
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, if it decays its weights.
+    /// Returns the [`AddDecayedWeights`] configuration, or [`None`] until [`Self::with_weight_decay`] sets a rate.
     #[inline]
     pub fn weight_decay(&self) -> Option<&AddDecayedWeights> {
         self.weight_decay.transformation()
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -1308,35 +1306,39 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for AdaBelief<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Adan`] for the parameter structure `S`, which holds the state of its [`ScaleByAdan`] transformation
-    /// and the step count of its learning rate schedule. Weight decay is stateless.
+    /// [`Adan`] stores the previous gradient alongside three moving averages for each parameter element. Weight decay
+    /// needs no additional state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdanState<P, S> with family AdanStateFamily {
-        /// State of the [`ScaleByAdan`] transformation of the optimizer.
+        /// Gradient history, moving averages, and step count for [`ScaleByAdan`].
         adan: ScaleByAdanState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> AdanState<P, S> {
-    /// Returns the state of the [`ScaleByAdan`] transformation of the optimizer.
+    /// Returns the previous gradients, moving averages, and step count tracked by [`ScaleByAdan`].
     #[inline]
     pub fn adan(&self) -> &ScaleByAdanState<P, S> {
         &self.adan
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Adan optimizer of [Xie et al. (2022)](https://arxiv.org/abs/2208.06677). It combines moments of the gradients and of
-/// the differences between consecutive gradients to estimate Nesterov momentum without evaluating the gradient at an
-/// extrapolated point. Its update is
+/// Adan uses changes between successive gradients to estimate Nesterov momentum without evaluating a gradient at an
+/// extrapolated point. It keeps the previous gradient and three moving averages for each parameter element.
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. [`ScaleByAdan`] averages the gradient in `mₜ`, the gradient
+/// difference `dₜ` in `vₜ`, and the squared corrected gradient in `nₜ`. The first difference is `d₁ = 0`. The averages
+/// start at zero and decay at rates `β₁`, `β₂`, and `β₃`, respectively. The estimates `m̂ₜ`, `v̂ₜ`, and `n̂ₜ` correct
+/// for initialization bias.
 ///
 /// ```text
 /// dₜ = gₜ − gₜ₋₁
@@ -1349,20 +1351,13 @@ impl<P: Parameter, S> AdanState<P, S> {
 /// uₜ = −ηₜ · ((m̂ₜ + (1 − β₂) · v̂ₜ) / (√(n̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The gradient difference `dₜ` is zero at the first update (i.e.,
-/// `d₁ = 0`), the moments `mₜ`, `vₜ`, and `nₜ` start at zero and decay with the rates `β₁`, `β₂`, and `β₃`, `m̂ₜ`,
-/// `v̂ₜ`, and `n̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the square root for
-/// numerical stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise. The
-/// defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8`, `ε̄ = 1e-8`, and `λ = 0`, and
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects.
+/// The defaults are `β₁ = 0.98`, `β₂ = 0.92`, and `β₃ = 0.99`. Both stability terms default to `1e-8`, with `ε̄` inside
+/// the square root and `ε` outside. The standalone [`ScaleByAdan::new`] defaults to `ε̄ = 0`.
 ///
-/// This implementation starts the moments at zero, corrects their initialization bias, and adds `λ · θₜ₋₁` to the
-/// rescaled update. The variant that initializes the moments from the first gradient and applies proximal weight decay
-/// by dividing by `1 + λ · ηₜ` is not supported.
-///
-/// It is the chain of [`ScaleByAdan`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`].
+/// [`AddDecayedWeights`] adds decoupled weight decay at rate `λ` on leaves selected by
+/// [`Self::with_weight_decay_mask`]. The default is `λ = 0`. [`ScaleBySchedule::learning_rate`] applies the learning
+/// rate `ηₜ` from the [`Schedule`] at `t − 1`, giving `θₜ = θₜ₋₁ + uₜ`. Ryft does not support the variant that
+/// initializes the moments from the first gradient and applies proximal weight decay by dividing by `1 + λ · ηₜ`.
 ///
 /// # References
 ///
@@ -1370,19 +1365,18 @@ impl<P: Parameter, S> AdanState<P, S> {
 ///     Models](https://arxiv.org/abs/2208.06677).
 #[derive(Clone, Debug)]
 pub struct Adan<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Combines the gradient and its change since the previous step.
     adan: ScaleByAdan,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: AddDecayedWeights,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Adan<Sc> {
-    /// Creates a new [`Adan`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Adan`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adan: ScaleByAdan::new().with_epsilon_root(1e-8).unwrap(),
@@ -1391,73 +1385,73 @@ impl<Sc: Schedule> Adan<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByAdan::with_beta1`]).
+    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence. See
+    /// [`ScaleByAdan::with_beta1`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.adan = self.adan.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByAdan::with_beta2`]).
+    /// Sets the decay of the moving average of gradient differences. The factor `1 − beta2` also weights the difference
+    /// in the corrected gradient and update. See [`ScaleByAdan::with_beta2`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.adan = self.adan.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta3` as the decay rate of the second moment estimates of Adan (refer to
-    /// [`ScaleByAdan::with_beta3`]).
+    /// Sets the decay of the moving average of squared corrected gradients used in the denominator. See
+    /// [`ScaleByAdan::with_beta3`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta3` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta3` is not in `[0, 1)`.
     pub fn with_beta3(mut self, beta3: f64) -> Result<Self, OptimizerError> {
         self.adan = self.adan.with_beta3(beta3)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByAdan::with_epsilon`]).
+    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero. See
+    /// [`ScaleByAdan::with_epsilon`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.adan = self.adan.with_epsilon(epsilon)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByAdan::with_epsilon_root`]).
+    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
+    /// finite at a zero second moment. See [`ScaleByAdan::with_epsilon_root`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon_root` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
         self.adan = self.adan.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -1466,19 +1460,19 @@ impl<Sc: Schedule> Adan<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByAdan`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByAdan`] configuration used to rescale gradients.
     #[inline]
     pub fn adan(&self) -> &ScaleByAdan {
         &self.adan
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, which holds its weight decay rate and mask.
+    /// Returns the [`AddDecayedWeights`] configuration, including the rate and mask.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -1510,43 +1504,48 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adan<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`OptimisticAdam`] for the parameter structure `S`, which holds the states of its Adam moment
-    /// estimates, of its optimistic gradient step, and of its learning rate schedule.
+    /// [`OptimisticAdam`] keeps the previous Adam direction for extrapolation alongside the moments and the step counts
+    /// for bias correction and scheduling.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct OptimisticAdamState<P, S> with family OptimisticAdamStateFamily {
-        /// State of the [`ScaleByAdam`] transformation of the optimizer.
+        /// Uncorrected moments and step count for [`ScaleByAdam`].
         adam: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleByOptimisticGradient`] transformation of the optimizer.
+        /// Previous Adam direction and first-step flag for [`ScaleByOptimisticGradient`].
         optimistic: ScaleByOptimisticGradientState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> OptimisticAdamState<P, S> {
-    /// Returns the state of the [`ScaleByAdam`] transformation of the optimizer.
+    /// Returns the uncorrected moments and step count tracked by [`ScaleByAdam`].
     #[inline]
     pub fn adam(&self) -> &ScaleByAdamState<P, S> {
         &self.adam
     }
 
-    /// Returns the state of the [`ScaleByOptimisticGradient`] transformation of the optimizer.
+    /// Returns the [`ScaleByOptimisticGradient`] state with the previous unscaled Adam direction.
     #[inline]
     pub fn optimistic(&self) -> &ScaleByOptimisticGradientState<P, S> {
         &self.optimistic
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Optimistic Adam optimizer of [Daskalakis et al. (2017)](https://arxiv.org/abs/1711.00141) for min-max problems
-/// (e.g., training generative adversarial networks). It extrapolates from the previous Adam update. Its update is
+/// Optimistic Adam extrapolates from successive Adam directions for min-max problems such as training generative
+/// adversarial networks. [`ScaleByOptimisticGradient`] adds a multiple `β` of the change in direction to `α` times the
+/// current direction. The first step uses `a₀ = a₁`, so the extrapolation term starts at zero.
+///
+/// At step `t ≥ 1`, [`ScaleByAdam`] updates the first and second moments `mₜ` and `vₜ` of the gradient `gₜ` at `θₜ₋₁`.
+/// Both start at zero and decay at rates `β₁` and `β₂`. By default, the direction `aₜ` uses the Nesterov estimate `m̂ₜ`
+/// and the bias-corrected second moment `v̂ₜ`.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1557,19 +1556,12 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 /// uₜ = −ηₜ · ((α + β) · aₜ − β · aₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
-/// `β₁` and `β₂`, `m̂ₜ` is the Nesterov estimate of the first moment and `v̂ₜ` is the bias corrected estimate of the
-/// second moment, `ε` and `ε̄` are added outside and inside the square root for numerical stability, `aₜ` is the Adam
-/// update, `α` is the coefficient of the current Adam update, and `β` is the coefficient of the optimism. The previous
-/// Adam update is the current one at the first update (i.e., `a₀ = a₁`). All operations are element-wise. The defaults
-/// are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and `α = β = 1`. [`Self::with_adam`] replaces the Adam rescaling
-/// (e.g., to change its decay rates or to use the bias corrected estimate `m̂ₜ = mₜ / (1 − β₁ᵗ)` without Nesterov
-/// momentum). The optimism coefficient `β` is independent of the learning rate.
+/// [`ScaleBySchedule::learning_rate`] applies the learning rate `ηₜ` from the [`Schedule`] at `t − 1` after
+/// extrapolation, giving `θₜ = θₜ₋₁ + uₜ`. A change in learning rate therefore scales both directions together and
+/// leaves the optimism coefficient `β` unchanged.
 ///
-/// It is the chain of [`ScaleByAdam`] (with Nesterov momentum by default), [`ScaleByOptimisticGradient`], and
-/// [`ScaleBySchedule::learning_rate`].
+/// The defaults are `α = β = 1`, `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8` outside the square root, and `ε̄ = 0` inside.
+/// [`Self::with_adam`] lets you change the decay rates or disable Nesterov momentum to use `m̂ₜ = mₜ / (1 − β₁ᵗ)`.
 ///
 /// # References
 ///
@@ -1579,19 +1571,18 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
 pub struct OptimisticAdam<Sc: Schedule> {
-    /// Transformation that rescales the gradients by their moment estimates.
+    /// Computes the direction to extrapolate before learning rate scaling.
     adam: ScaleByAdam,
 
-    /// Transformation that extrapolates from the previous Adam update.
+    /// Extrapolates from the difference between successive Adam directions.
     optimistic: ScaleByOptimisticGradient,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> OptimisticAdam<Sc> {
-    /// Creates a new [`OptimisticAdam`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant
-    /// learning rate) and default values for all other hyperparameters.
+    /// Creates [`OptimisticAdam`] with Nesterov momentum. Pass a [`Schedule`] or an `f64` for a constant learning rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adam: ScaleByAdam::new().with_nesterov(true),
@@ -1600,47 +1591,46 @@ impl<Sc: Schedule> OptimisticAdam<Sc> {
         }
     }
 
-    /// Returns this optimizer with `adam` as its Adam rescaling (e.g., to change its decay rates or to disable its
-    /// Nesterov momentum).
+    /// Replaces the Adam configuration. Use [`ScaleByAdam::new`] to disable Nesterov momentum.
     #[inline]
     pub fn with_adam(mut self, adam: ScaleByAdam) -> Self {
         self.adam = adam;
         self
     }
 
-    /// Returns this optimizer with `alpha` as the coefficient of the current Adam update.
+    /// Sets the weight of the current Adam direction. On the first step this is the only term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `alpha` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is not finite.
     pub fn with_alpha(mut self, alpha: f64) -> Result<Self, OptimizerError> {
         self.optimistic = self.optimistic.with_alpha(alpha)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta` as the coefficient of the optimism.
+    /// Weights the change in Adam direction by `beta`. Zero disables extrapolation.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta` is not finite.
     pub fn with_beta(mut self, beta: f64) -> Result<Self, OptimizerError> {
         self.optimistic = self.optimistic.with_beta(beta)?;
         Ok(self)
     }
 
-    /// Returns the [`ScaleByAdam`] transformation of this optimizer.
+    /// Returns the [`ScaleByAdam`] configuration used before extrapolation.
     #[inline]
     pub fn adam(&self) -> &ScaleByAdam {
         &self.adam
     }
 
-    /// Returns the [`ScaleByOptimisticGradient`] transformation of this optimizer.
+    /// Returns the [`ScaleByOptimisticGradient`] settings for extrapolation.
     #[inline]
     pub fn optimistic(&self) -> &ScaleByOptimisticGradient {
         &self.optimistic
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -1690,8 +1680,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the quadratic loss `Σ (w - 1.5)² + (b + 0.5)²` of the vector `weights` (i.e., `w`) and the scalar `bias`
-    /// (i.e., `b`), whose minimum is `0`.
+    /// Returns the quadratic loss `Σ (wᵢ − 1.5)² + (b + 0.5)²` for the vector `weights` and scalar `bias`. Its minimum
+    /// is zero at `wᵢ = 1.5` for every element and `b = −0.5`.
     fn quadratic_loss<V: ArrayOperations>(weights: &V, bias: &V) -> Result<V, ProgramError> {
         let weights = Sub::sub(weights, &weights.fill_like(1.5f32)?)?;
         let bias = Sub::sub(bias, &bias.fill_like(-0.5f32)?)?;
@@ -1755,7 +1745,7 @@ mod tests {
 
     #[test]
     fn test_adamw_with_weight_decay() {
-        // Changing the rate keeps a mask that was set before.
+        // Changing the rate must preserve the existing mask.
         let optimizer =
             AdamW::new(0.1f64).with_weight_decay_mask(|path| !path.is_root()).with_weight_decay(0.5).unwrap();
         assert_eq!(optimizer.weight_decay().rate(), 0.5);
@@ -1776,7 +1766,7 @@ mod tests {
 
     #[test]
     fn test_adamw_initialize() {
-        // The leaf paths of the state follow those of the parameters.
+        // Both sets of moments retain the parameter paths beneath their respective checkpoint prefixes.
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(bf16::from_f32(3.0)).unwrap()),
             ("weights", Array::vector(vec![1.0f32, 2.0]).unwrap()),
@@ -1799,7 +1789,7 @@ mod tests {
 
     #[test]
     fn test_adamw_update() {
-        // AdamW computes the same updates as the explicit chain of its transformations.
+        // An explicit chain checks that decay follows normalization and precedes learning rate scaling.
         let optimizer = AdamW::new(0.1f64).with_weight_decay(0.5).unwrap();
         let chain = Chain::new(ScaleByAdam::new(), AddDecayedWeights::new(0.5).unwrap())
             .then(ScaleBySchedule::learning_rate(0.1f64));
@@ -1832,7 +1822,7 @@ mod tests {
 
     #[test]
     fn test_adamw_update_minimizes_quadratic() {
-        // Minimizes the quadratic loss eagerly from `w = [0, 3]` and `b = 2`, where it is `10.75`.
+        // The initial loss is `10.75`. Repeated eager updates should bring it close to the minimum of zero.
         let optimizer = AdamW::new(0.05f64);
         let mut parameters = (Array::vector(vec![0.0f32, 3.0]).unwrap(), Array::scalar(2.0f32).unwrap());
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -1855,7 +1845,7 @@ mod tests {
 
     #[test]
     fn test_adamw_update_staged() {
-        // Tracing the update into a program and interpreting that program reproduces the eager update exactly.
+        // Interpreting the traced program must reproduce the eager update exactly.
         let optimizer = AdamW::new(0.1f64).with_weight_decay(0.5).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, -2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap()];
         let gradients = vec![Array::vector(vec![0.5f32, -1.0]).unwrap(), Array::scalar(bf16::from_f32(2.0)).unwrap()];
@@ -2047,8 +2037,8 @@ mod tests {
 
     #[test]
     fn test_adam_update() {
-        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `η = 0.5`, the gradient `2` gives the Adam update `2 / √4 = 1`, and the
-        // gradient `1` gives `(1 / 0.75) / √(1.5 / 0.75)`, both scaled by `-0.5`.
+        // The first normalized direction is `2 / √4 = 1`. On the second step both bias corrections use `0.75`, giving
+        // `(1 / 0.75) / √(1.5 / 0.75)` before scaling by `-0.5`.
         let optimizer = Adam::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = (1.0f32 / 0.75) / (1.5f32 / 0.75).sqrt();
         let (updates, state) = vector_updates_with_state(&optimizer, &[2.0], &[&[2.0], &[1.0]]);
@@ -2056,7 +2046,7 @@ mod tests {
         assert_eq!(state.adam().count(), state.learning_rate().count());
         assert_eq!(state.adam().second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
 
-        // The weight decay `0.5` adds `0.5 · 2` to the Adam update before the learning rate.
+        // Decay adds `0.5 · 2` to each normalized direction before scaling by the learning rate.
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(
             vector_updates(&optimizer, &[2.0], &[&[2.0], &[1.0]]),
@@ -2356,7 +2346,7 @@ mod tests {
 
     #[test]
     fn test_amsgrad_update() {
-        // The AMSGrad updates `1` and `(1 / 0.75) / √4` of the transformation tests are scaled by `-0.5`.
+        // The corrected second moment falls from `4` to `2`, but the running maximum keeps both denominators at `√4`.
         let optimizer =
             Amsgrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         assert_eq!(state_paths(&optimizer).len(), 8);
@@ -2504,8 +2494,8 @@ mod tests {
 
     #[test]
     fn test_adamax_update() {
-        // The Adamax updates `[1, 1]` and `[0, (1.5 / 0.75) / 2]` of the transformation tests are scaled by `-0.5`, and
-        // the weight decay `0.5` of AdamaxW adds `0.5 · [2, 2]` before the learning rate.
+        // The first direction is `[1, 1]`. The second gradient cancels the first component and the second norm decays
+        // from `4` to `2`, giving `[0, (1.5 / 0.75) / 2]`. AdamaxW adds `0.5 · [2, 2]` before scaling.
         let optimizer =
             Adamax::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, 4.0], &[-1.0, 1.0]];
@@ -2668,7 +2658,7 @@ mod tests {
 
     #[test]
     fn test_radam_update() {
-        // Before rectification the learning rate scales the bias corrected first moment.
+        // Before rectification the learning rate scales the bias-corrected first moment directly.
         let optimizer = Radam::new(0.5).with_beta1(0.5).unwrap();
         let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![-1.0], vec![-0.5 * (1.0f32 / 0.75)]]);
@@ -2828,7 +2818,7 @@ mod tests {
 
     #[test]
     fn test_yogi_update() {
-        // The Yogi updates of the transformation tests are scaled by `-0.5`.
+        // The first squared gradient raises the accumulator from `1` to `3`. The next lowers it by `0.5`.
         let optimizer = Yogi::new(0.5f64)
             .with_beta1(0.5)
             .unwrap()
@@ -2933,7 +2923,8 @@ mod tests {
 
     #[test]
     fn test_ada_belief_update() {
-        // The AdaBelief updates `2` and `(1 / 0.75) / √(0.25 / 0.75)` of the transformation tests are scaled by `-0.5`.
+        // The second gradient matches the updated mean, so the squared error average decays from `0.5` to `0.25`. The
+        // directions are `2` and `(1 / 0.75) / √(0.25 / 0.75)` before scaling by `-0.5`.
         let optimizer = AdaBelief::new(0.5f64)
             .with_beta1(0.5)
             .unwrap()
@@ -3088,8 +3079,8 @@ mod tests {
 
     #[test]
     fn test_adan_update() {
-        // The Adan updates `1` and `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)` of the transformation tests are
-        // scaled by `-0.5`.
+        // Adan treats the first difference as zero. The second is `-1`, so its average becomes `-0.5` and the corrected
+        // gradient is `0.5`. The resulting direction is `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
         let optimizer = Adan::new(0.5f64)
             .with_beta1(0.5)
             .unwrap()
@@ -3119,7 +3110,7 @@ mod tests {
         let parameters = (Array::scalar(2f32).unwrap(), Array::scalar(4f32).unwrap());
         let state = optimizer.initialize(&parameters).unwrap();
 
-        // With zero gradients, only the selected parameter changes, by -0.5 · 0.25 · 4.
+        // Zero gradients isolate the decay term. Only the selected parameter receives the update `-0.5 · 0.25 · 4`.
         let zero = Array::scalar(0f32).unwrap();
         let gradients = (zero.clone(), zero.clone());
         let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
@@ -3245,8 +3236,8 @@ mod tests {
 
     #[test]
     fn test_optimistic_adam_update() {
-        // Without Nesterov momentum, the Adam updates are `u₁ = 1` and `u₂ = (1 / 0.75) / √2`, so the optimistic steps
-        // are `2 · 1 - 1 = 1` and `2 · u₂ - 1`, both scaled by `-0.5`.
+        // Without Nesterov momentum, the Adam directions are `a₁ = 1` and `a₂ = (1 / 0.75) / √2`. Extrapolation leaves
+        // the first direction unchanged and gives `2 · a₂ − 1` on the second step, before scaling by `-0.5`.
         let adam = ScaleByAdam::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let optimizer = OptimisticAdam::new(0.5f64).with_adam(adam);
         assert_eq!(state_paths(&optimizer)[5], "$.optimistic.initial_step");

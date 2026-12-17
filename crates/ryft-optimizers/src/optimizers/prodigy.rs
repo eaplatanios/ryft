@@ -24,8 +24,8 @@ use crate::{
 parameterized_state! {
     /// State of [`Prodigy`] for parameters of structure `S`.
     ///
-    /// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `F64` for
-    /// an `F64` parameter and `F32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
+    /// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `f64` for
+    /// an `f64` parameter and `f32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
     /// statistic type of the first parameter. Initialization therefore needs at least one leaf.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ProdigyState<P, S> with family ProdigyStateFamily {
@@ -47,7 +47,7 @@ parameterized_state! {
         /// Rank-0 weighted sum `ρₜ` of inner products between gradients and displacement.
         weighted_numerator: P,
 
-        /// Rank-0 `I32` count of completed updates.
+        /// Rank-0 `i32` count of completed updates.
         count: P,
     }
 }
@@ -89,7 +89,7 @@ impl<P: Parameter, S> ProdigyState<P, S> {
         &self.weighted_numerator
     }
 
-    /// Returns the rank-0 `I32` count used to evaluate the schedule for the next update.
+    /// Returns the rank-0 `i32` count used to evaluate the schedule for the next update.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
@@ -120,14 +120,14 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 /// `β₁ = 0.9` and `β₂ = 0.999`. A schedule value of zero still advances the count and updates both moments.
 ///
 /// The sums `sₜ` and `ρₜ` also start at zero and share a decay rate `β₃`, which defaults to `√β₂`. The numerator uses
-/// the inner product of the gradient and the displacement `θ₀ − θₜ₋₁` from the starting parameters. The denominator
-/// `‖sₜ‖₁` sums the absolute values of `sₜ` across every leaf. Because all leaves contribute to one estimate, Prodigy
-/// computes the moments and estimate in a single transformation.
+/// the inner product of the gradient and the vector `θ₀ − θₜ₋₁` pointing back to the starting parameters. The
+/// denominator `‖sₜ‖₁` sums the absolute values of `sₜ` across every leaf. Because all leaves contribute to one
+/// estimate, Prodigy computes the moments and estimate in a single transformation.
 ///
-/// The estimate starts at `d₀ = 1e-6` by default and never decreases. The coefficient `κ` defaults to one. When
-/// `‖sₜ‖₁ = 0`, the previous estimate carries over. To reduce the risk of overestimating the distance during warmup,
-/// enable [`Self::with_safeguard_warmup`]. This replaces `γₜ` with `dₜ₋₁` only in the equation for `sₜ`, so gradients
-/// can contribute to the denominator even when the schedule starts at zero.
+/// The estimate starts at `d₀ = 1e-6` by default and never decreases. The coefficient `κ` defaults to one. When `‖sₜ‖₁
+/// = 0`, the previous estimate carries over. To reduce the risk of overestimating the distance during warmup, enable
+/// [`Self::with_safeguard_warmup`]. This replaces `γₜ` with `dₜ₋₁` only in the equation for `sₜ`, so gradients can
+/// contribute to the denominator even when the schedule starts at zero.
 ///
 /// The new estimate `dₜ` scales the stabilizer `ε`, which defaults to `1e-8`. [`AddDecayedWeights`] adds decoupled
 /// weight decay after normalization and before multiplication by `−γₜ`. The decay rate `λ` defaults to zero. Use
@@ -168,8 +168,8 @@ pub struct Prodigy<Sc: Schedule = f64> {
 }
 
 impl<Sc: Schedule> Prodigy<Sc> {
-    /// Creates [`Prodigy`] with a learning rate multiplier and the default initial estimate `1e-6`. Pass `1.0` for
-    /// `ηₜ = 1` at every step.
+    /// Creates [`Prodigy`] with a learning rate multiplier and the default initial estimate `1e-6`. Pass `1.0` for `ηₜ
+    /// = 1` at every step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             learning_rate,
@@ -532,7 +532,7 @@ mod tests {
 
     use super::*;
 
-    /// Reads the first `F32` element from a scalar or single-element array.
+    /// Reads the first `f32` element from a scalar or single-element array.
     fn element(value: &Array) -> f32 {
         value.elements::<f32>().unwrap()[0]
     }
@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn test_prodigy_with_beta3() {
-        // An explicit third decay stays fixed until clearing it restores the dependence on the second decay.
+        // An explicit `β₃` stays fixed when `β₂` changes. Clearing the override restores `β₃ = √β₂`.
         let optimizer = Prodigy::new(1.0).with_beta3(Some(0.5)).unwrap().with_beta2(0.99).unwrap();
         assert_eq!((optimizer.beta2(), optimizer.beta3()), (0.99, 0.5));
         assert_eq!(optimizer.with_beta3(None).unwrap().beta3(), 0.99f64.sqrt());
@@ -655,8 +655,8 @@ mod tests {
     #[test]
     fn test_prodigy_update() {
         // At `θ₀ = 0`, a gradient of `1` with `η = 1` and `d = 1e-6` gives `b = √0.001 / 0.1` and a corrected step size
-        // `dη = 3.16228e-7`. The moments are `m = 1e-7` and `v = 1e-15`, and `s = dη`. The numerator is zero because
-        // `θ = θ₀`, so `d` stays at `1e-6` and the update is `-dη · m / (√v + 1e-14) = -1e-6`.
+        // `dη = 3.16228e-7`. The moments are `m = 1e-7` and `v = 1e-15`, and `s = dη`. The numerator is zero because `θ
+        // = θ₀`, so `d` stays at `1e-6` and the update is `-dη · m / (√v + 1e-14) = -1e-6`.
         let optimizer = Prodigy::new(1.0);
         let arguments = UpdateArguments::new();
         let initial = vec![Array::scalar(0.0f32).unwrap()];
@@ -670,11 +670,10 @@ mod tests {
         assert_eq!(state.learning_rate_estimate(), &Array::scalar(1e-6f32).unwrap());
         assert!((element(&state.gradient_sum()[0]) - 3.16228e-7).abs() < 1e-11);
 
-        // Move to `θ = -10` to force the estimate to grow. The second step uses `b = √0.001999 / 0.19` and
-        // `dη = 2.35317e-7`. The numerator `r = dη · 1 · 10 = 2.35317e-6` and denominator
-        // `Σ|s| = 0.9995 · 3.16228e-7 + 2.35317e-7 = 5.51387e-7` give `d = 4.26774`. With `m = 1.9e-7` and
-        // `v = 1.999e-15`, the update uses the old step size and the new stabilizer, giving
-        // `-dη · m / (√v + 4.26774e-8) = -5.1163e-7`.
+        // Move to `θ = -10` to force the estimate to grow. The second step uses `b = √0.001999 / 0.19` and `dη =
+        // 2.35317e-7`. The numerator `r = dη · 1 · 10 = 2.35317e-6` and denominator `Σ|s| = 0.9995 · 3.16228e-7 +
+        // 2.35317e-7 = 5.51387e-7` give `d = 4.26774`. With `m = 1.9e-7` and `v = 1.999e-15`, the update uses the old
+        // step size and the new stabilizer, giving `-dη · m / (√v + 4.26774e-8) = -5.1163e-7`.
         let parameters = vec![Array::scalar(-10.0f32).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert!((element(state.weighted_numerator()) - 2.35317e-6).abs() < 1e-10);
@@ -683,7 +682,7 @@ mod tests {
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.initial_parameters(), &initial);
 
-        // With `F64` parameters and `F32` gradients, the stored statistics must stay in `F64`.
+        // With `f64` parameters and `f32` gradients, the stored statistics must stay in `f64`.
         let (initial_data_types, updated_data_types) = state_data_types(&optimizer);
         assert_eq!(updated_data_types, initial_data_types);
     }

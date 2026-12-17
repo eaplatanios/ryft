@@ -1,57 +1,84 @@
-//! Gradient transformations that can be combined into optimizers.
+//! Build an optimizer by deciding what each transformation should see. A transformation implements
+//! [`Optimizer`](crate::Optimizer), so you can run it alone or as part of a [`Chain`](crate::Chain). In a chain, the
+//! first transformation receives gradients. Each subsequent transformation receives the updates from the one before it.
+//! They all see the same parameters.
 //!
-//! Each transformation implements [`Optimizer`](crate::Optimizer) and has its own state. In a [`Chain`](crate::Chain),
-//! the first transformation receives gradients and each subsequent transformation receives the updates of its
-//! predecessor. Each submodule covers one family of transformations.
+//! # Where to Clip
 //!
-//!   - **Adam family:** [`ScaleByAdam`] in [`adam`] rescales gradients by bias corrected estimates of their first and
-//!     second moments, and [`ScaleByAmsgrad`], [`ScaleByAdamax`], [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByBelief`],
-//!     and [`ScaleByAdan`] are its variants.
-//!   - **Root mean squares:** [`ScaleByRms`], [`ScaleByStddev`], [`ScaleByRss`], [`ScaleByAdadelta`], and
-//!     [`ScaleByNovoGrad`] in [`rms`] divide gradients by running averages or sums of their squares.
-//!   - **Factored statistics:** [`ScaleByFactoredRms`] and [`ScaleBySm3`] in [`factorized`] keep second moment
-//!     statistics per axis rather than per element.
-//!   - **Momentum:** [`Trace`] and [`Ema`] in [`momentum`] accumulate decaying sums or averages of the updates.
-//!   - **Signs:** [`ScaleBySign`], [`ScaleByLion`], and [`ScaleByRprop`] in [`sign`] keep only the signs of the
-//!     gradients or of their moments.
-//!   - **Norms:** [`ScaleByTrustRatio`], [`ScaleByParameterBlockNorm`], [`ScaleByParameterBlockRms`],
-//!     [`NormalizeByUpdateNorm`], and [`Centralize`] in [`normalization`] rescale or center the updates by norms.
-//!   - **Clipping:** [`ClipByGlobalNorm`], [`Clip`], [`ClipByBlockRms`], and [`AdaptiveGradientClip`] in [`clipping`]
-//!     bound the magnitude of the updates.
-//!   - **Constraints:** [`ZeroNans`] and [`KeepParametersNonnegative`] in [`constraining`] replace NaNs and keep
-//!     parameters non-negative.
-//!   - **Matrix orthogonalization:** [`ScaleByMuon`] in [`muon`] orthogonalizes the momentum of parameter matrices with
-//!     Newton–Schulz iterations, and [`ScaleByDimuon`] orthogonalizes the row and column conditioned momentum of LoRA
-//!     factors, which is an unofficial reconstruction of the optimizer of Thinking Machines, whose formulation is
-//!     unpublished.
-//!   - **Plateaus:** [`ReduceOnPlateau`] in [`plateau`] scales the updates down when the value of the objective, which
-//!     it reads from the [`UpdateArguments`](crate::UpdateArguments), stops improving.
-//!   - **Step sizes:** [`ScaleByOptimisticGradient`] in [`optimistic`] extrapolates from the previous gradient, and
-//!     [`ScaleByPolyak`] in [`polyak`] scales the updates by the Polyak step size, which needs the value of the
-//!     objective.
-//!   - **Scaling:** [`Scale`] in [`scaling`] multiplies updates by a constant. [`ScaleBySchedule`] uses the value of a
-//!     [`Schedule`](crate::Schedule) at the current step, and [`ScaleBySchedule::learning_rate`] negates that value.
-//!     [`SetToZero`] replaces updates with zeros.
-//!   - **Line searches:** [`ScaleByBacktrackingLinesearch`] and [`ScaleByZoomLinesearch`] in [`linesearch`] evaluate
-//!     the objective at trial parameters to choose a step size. [`ScaleByLbfgs`] in [`lbfgs`] uses a history of
-//!     parameter and gradient differences to precondition the search direction.
-//!   - **Additions:** [`AddDecayedWeights`] in [`adding`] adds a multiple of the parameters to the updates, which is
-//!     the decoupled weight decay of AdamW, and [`AddNoise`] in [`noise`] adds annealed Gaussian noise.
+//! Suppose one batch produces a much larger gradient than usual. To limit how much that batch can affect future steps,
+//! clip the gradient before [`ScaleByAdam`] updates its running moments. To bound the size of the step you take, put
+//! [`ClipByGlobalNorm`] last.
 //!
-//! For example, the following chain clips the gradients, rescales them with Adam, and applies a negative learning rate.
-//! See [`combinators`](crate::combinators) for ways to apply transformations to selected parameters.
+//! Here the gradient `[−3, 4]` has norm 5. The first transformation clips it to `[−0.6, 0.8]`. On the first step, Adam
+//! divides each component by approximately its magnitude. [`Scale`] applies the negative learning rate, so the two
+//! updates have opposite signs and nearly equal magnitudes.
 //!
 //! ```rust
-//! use ryft_optimizers::{Chain, ClipByGlobalNorm, Scale, ScaleByAdam};
+//! use ryft_core::Array;
+//! use ryft_optimizers::{Chain, ClipByGlobalNorm, Optimizer, Scale, ScaleByAdam, UpdateArguments};
 //!
 //! # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
 //! let optimizer = Chain::new(ClipByGlobalNorm::new(1.0)?, ScaleByAdam::new()).then(Scale::new(-1e-3)?);
+//! let parameters = Array::vector(vec![0.0f32, 0.0])?;
+//! let gradients = Array::vector(vec![-3.0f32, 4.0])?;
+//! let state = optimizer.initialize(&parameters)?;
+//! let (updates, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
+//!
+//! let changes = updates.elements::<f32>()?;
+//! assert!((changes[0] - 0.001).abs() < 1e-6);
+//! assert!((changes[1] + 0.001).abs() < 1e-6);
+//! let (((), adam), ()) = state;
+//! assert_eq!(adam.count(), &Array::scalar(1i32)?);
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Stateless transformations use `()` as their state. Stateful transformations can store a step count, per-leaf
-//! statistics, or both. See the [crate documentation](crate#numerics) for their data types.
+//! The state follows the order of the transformations. Clipping and constant scaling each use `()`. Adam keeps a count
+//! and two sets of moments. Pass the whole state back on the next step. See [Numerics](crate#numerics) for the data
+//! types of the statistics.
+//!
+//! # Choosing a Direction
+//!
+//! The [`momentum`] rules combine the current gradient with earlier ones. [`Trace`] keeps a decaying sum and [`Ema`]
+//! keeps a moving average. [`ScaleByOptimisticGradient`] in [`optimistic`] extrapolates from the previous gradient. To
+//! use signs, see [`ScaleBySign`], [`ScaleByLion`] and [`ScaleByRprop`] in [`sign`].
+//!
+//! The [`adam`] family adjusts each component using running statistics. Compare [`ScaleByAmsgrad`], [`ScaleByAdamax`],
+//! [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByBelief`] and [`ScaleByAdan`] to see how they estimate the scale. The
+//! [`rms`] family includes [`ScaleByRms`], [`ScaleByStddev`], [`ScaleByRss`], [`ScaleByAdadelta`] and
+//! [`ScaleByNovoGrad`]. If the statistics would take too much memory, [`ScaleByFactoredRms`] and [`ScaleBySm3`] in
+//! [`factorized`] can store statistics by axis.
+//!
+//! For matrices, [`ScaleByMuon`] in [`muon`] orthogonalizes momentum with Newton–Schulz iterations. [`ScaleByDimuon`]
+//! also conditions the rows and columns of low-rank adaptation (LoRA) factors. It is an unofficial reconstruction of
+//! the unpublished Thinking Machines rule.
+//!
+//! # Choosing a Step Size
+//!
+//! For a rate that changes over time, replace the constant scale in the example with
+//! [`ScaleBySchedule::learning_rate`]. It negates the value of a [`Schedule`](crate::Schedule) at the current count.
+//! [`ScaleBySchedule`] itself can also apply the value directly. See [`scaling`] for both options.
+//!
+//! To adapt to the objective, pass its current value in [`UpdateArguments`](crate::UpdateArguments).
+//! [`ReduceOnPlateau`] in [`plateau`] reduces the scale when improvement stalls. [`ScaleByPolyak`] in [`polyak`] uses
+//! the gap to a target value. To try several step sizes along one direction, pair a rule such as [`ScaleByLbfgs`] in
+//! [`lbfgs`] with [`ScaleByBacktrackingLinesearch`] or [`ScaleByZoomLinesearch`] in [`linesearch`]. A line search also
+//! needs the original gradients and a function to evaluate trial parameters.
+//!
+//! # Controlling Which Values Change
+//!
+//! The [`clipping`] rules can bound individual elements ([`Clip`]), whole leaves ([`ClipByBlockRms`]) or units such as
+//! output channels ([`AdaptiveGradientClip`]). The [`normalization`] rules can relate an update to the size of a
+//! parameter with [`ScaleByTrustRatio`], [`ScaleByParameterBlockNorm`] or [`ScaleByParameterBlockRms`]. Use
+//! [`NormalizeByUpdateNorm`] to scale by the update's own norm or [`Centralize`] to subtract a mean.
+//!
+//! For decoupled weight decay as in [`AdamW`](crate::AdamW), insert [`AddDecayedWeights`] from [`adding`] between Adam
+//! and the negative learning rate. This keeps weight decay out of the moment estimates. [`AddNoise`] in [`noise`] adds
+//! Gaussian noise whose scale changes with the step count.
+//!
+//! Apply [`ZeroNans`] before a stateful rule to keep NaNs out of its statistics. Put [`KeepParametersNonnegative`] last
+//! to enforce the constraint on the resulting parameters. Both are in [`constraining`]. To zero only selected updates
+//! with [`SetToZero`], see [`combinators`](crate::combinators).
 
 pub mod adam;
 pub mod adding;

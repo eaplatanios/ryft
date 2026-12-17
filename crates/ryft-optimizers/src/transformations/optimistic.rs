@@ -1,4 +1,6 @@
-//! Optimistic gradient steps, which extrapolate from the previous gradient and are used for min-max problems.
+//! Use [`ScaleByOptimisticGradient`] to extrapolate from the two most recent gradients in a min-max problem. Place it
+//! before the learning rate in a [`Chain`](crate::Chain) so a change in the rate cannot by itself create a difference
+//! between consecutive inputs.
 
 use ryft_core::{ComparisonDirection, Mul, Parameter, Parameterized, Sub};
 
@@ -11,52 +13,57 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByOptimisticGradient`], which holds whether no update has been applied yet and the gradients of
-    /// the previous update, with the structure `S` of the parameters.
+    /// Keeps the latest input to [`ScaleByOptimisticGradient`] and records whether a previous gradient is available.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByOptimisticGradientState<P, S> with family ScaleByOptimisticGradientStateFamily {
-        /// Rank-0 boolean array that holds whether no update has been applied yet.
+        /// Rank-0 Boolean flag that is `true` until the first update completes.
         initial_step: P,
 
-        /// Gradients of the previous update, with the structure of the parameters.
+        /// Most recent input gradients, with the same nesting and shapes as the parameters.
         previous_gradients: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
-    /// Returns the rank-0 boolean array that holds whether no update has been applied yet.
+    /// Returns a rank-0 Boolean that is `true` only while the first update is pending.
     #[inline]
     pub fn initial_step(&self) -> &P {
         &self.initial_step
     }
 
-    /// Returns the gradients of the previous update, with the structure of the parameters.
+    /// Returns the inputs to the most recent step, before extrapolation. These leaves start at zero and have the same
+    /// paths and shapes as the parameters.
     #[inline]
     pub fn previous_gradients(&self) -> &S {
         &self.previous_gradients
     }
 }
 
-/// Transformation that extrapolates from the previous gradient using the optimistic gradient method of [Mokhtari et al.
-/// (2019)](https://arxiv.org/abs/1901.08511). Given the current gradient `g` and the previous gradient `g₋₁`, it
-/// returns `(α + β) · g - β · g₋₁`. The first update uses `g₋₁ = g`. The defaults are `α = 1` and `β = 1`.
+/// Extrapolates from the change in the gradient, following [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511).
+/// The current gradient `g` contributes `α · g`, and the change since the previous gradient `g₋₁` contributes `β · (g −
+/// g₋₁)`. Together these give `(α + β) · g − β · g₋₁`.
+///
+/// The first step uses `g₋₁ = g`, so its result is `α · g`. Both coefficients default to `1`. Each step saves the
+/// incoming gradient for the next comparison. [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`]
+/// if the parameters have no leaves from which to create the first step flag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByOptimisticGradient {
-    /// Coefficient `α` of the current gradient.
+    /// Weight `α` on the current gradient.
     alpha: f64,
 
-    /// Coefficient `β` of the optimism, which is the difference between the current and the previous gradients.
+    /// Weight `β` on the difference between consecutive gradients.
     beta: f64,
 }
 
 impl ScaleByOptimisticGradient {
-    /// Creates a new [`ScaleByOptimisticGradient`] with the default coefficients.
+    /// Creates a [`ScaleByOptimisticGradient`] with both coefficients set to `1`. The first gradient passes through
+    /// unchanged.
     #[inline]
     pub fn new() -> Self {
         Self { alpha: 1.0, beta: 1.0 }
     }
 
-    /// Returns this transformation with `alpha` as the coefficient of the current gradient.
+    /// Weights the current gradient by `alpha` before adding the extrapolation term.
     ///
     /// # Errors
     ///
@@ -67,7 +74,7 @@ impl ScaleByOptimisticGradient {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta` as the coefficient of the optimism.
+    /// Weights the difference between consecutive gradients by `beta`. Set it to zero to disable extrapolation.
     ///
     /// # Errors
     ///
@@ -78,13 +85,13 @@ impl ScaleByOptimisticGradient {
         Ok(self)
     }
 
-    /// Returns the coefficient `α` of the current gradient of this transformation.
+    /// Returns the weight on the current gradient before extrapolation.
     #[inline]
     pub fn alpha(&self) -> f64 {
         self.alpha
     }
 
-    /// Returns the coefficient `β` of the optimism of this transformation.
+    /// Returns the weight on the difference between consecutive gradients.
     #[inline]
     pub fn beta(&self) -> f64 {
         self.beta
@@ -101,7 +108,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
     type State<S: Parameterized<P>> = ScaleByOptimisticGradientState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        // Comparing a zero with itself for equality creates the rank-0 boolean `true` without another bound.
+        // Comparing zero with itself creates a rank-0 Boolean `true` in the parameter domain without an extra trait
+        // bound.
         let zero = initial_count("ScaleByOptimisticGradient", parameters)?;
         Ok(ScaleByOptimisticGradientState {
             initial_step: zero.compare(&zero, ComparisonDirection::Equal)?,
@@ -190,8 +198,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_optimistic_gradient_update() {
-        // With `α = 0.5` and `β = 2`, the first gradient `2` is its own previous gradient, so the update is `2.5 · 2 -
-        // 2 · 2 = 1`, and the second gradient `1` gives `2.5 · 1 - 2 · 2 = -1.5`.
+        // With `α = 0.5` and `β = 2`, the first gradient `2` gives `2.5 · 2 − 2 · 2 = 1`. The next gradient `1` gives
+        // `2.5 · 1 − 2 · 2 = −1.5` because the saved input is `2`.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![1.0], vec![-1.5]]);

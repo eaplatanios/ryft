@@ -1,8 +1,11 @@
-//! Application of an optimizer to the subset of the leaves that a predicate on their paths selects.
+//! Apply an optimizer to part of a model and pass the remaining updates through unchanged.
 //!
-//! [`Masked`] hands the optimizer that it wraps a [`SelectedLeaves`] map from the [`LeafPath`]s of the selected leaves
-//! to the leaves, so the state of that optimizer holds statistics for the selected leaves only, named by their paths.
-//! [`Freeze`] is the [`Masked`] [`SetToZero`] transformation, which freezes the selected leaves.
+//! [`Masked`] selects parameters by path and collects them in a [`SelectedLeaves`] map. The wrapped optimizer sees only
+//! that map, so it keeps statistics only for the selected leaves. Each [`LeafPath`] key records where the result
+//! belongs in the original model.
+//!
+//! [`Freeze`] wraps [`SetToZero`] to zero the selected updates. Place it last in a chain if later transformations such
+//! as weight decay could change a zero update.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -17,10 +20,9 @@ use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments, validate_stru
 
 // TODO(eaplatanios): Review this module.
 
-/// Path of a leaf of the structure that a [`Masked`] optimizer receives, which keys the [`SelectedLeaves`] that it
-/// hands to the optimizer that it wraps. Its [`Debug`] rendering is the [`Display`] rendering of the path (e.g.,
-/// `$.weights`), so that the leaves of the state of the wrapped optimizer have paths such as
-/// `$.inner_state.trace[$.weights]`, which name the original parameters.
+/// The original [`ParameterPath`] of a leaf in a [`SelectedLeaves`] map. [`Masked`] uses the path as the key so that a
+/// statistic can be traced back to its parameter. Both [`Debug`] and [`Display`] print the path as it appears in the
+/// model, for example `$.weights` in `$.inner_state.trace[$.weights]`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LeafPath(ParameterPath);
 
@@ -40,7 +42,8 @@ impl LeafPath {
 
 impl Debug for LeafPath {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Map keys are rendered with `Debug` in parameter paths, so the path is rendered as it would be on its own.
+        // Parameter paths format map keys with `Debug`. Use `Display` here to keep the original path readable inside
+        // brackets.
         write!(formatter, "{}", self.0)
     }
 }
@@ -51,14 +54,14 @@ impl Display for LeafPath {
     }
 }
 
-/// Map from the [`LeafPath`]s of the leaves that a [`Masked`] or [`Partition`](crate::Partition) optimizer selects to
-/// those leaves, which is the structure that the optimizers that they wrap are initialized for and updated with.
+/// Parameters or gradients that [`Masked`] or [`Partition`](crate::Partition) passes to one optimizer. The map visits
+/// leaves in [`LeafPath`] order, which can differ from their order in the original model.
 pub type SelectedLeaves<P> = BTreeMap<LeafPath, P>;
 
 parameterized_state! {
-    /// State of [`Masked`]. The wrapped optimizer initializes its state `S` from the [`SelectedLeaves`] of the
-    /// parameters. State paths start with `$.inner_state` and identify the selected parameters by their original paths
-    /// (e.g., `$.inner_state.trace[$.weights]`).
+    /// State of the optimizer inside [`Masked`], initialized from the [`SelectedLeaves`] map. The prefix
+    /// `$.inner_state` identifies the wrapped state. For example, `$.inner_state.trace[$.weights]` holds the trace for
+    /// `$.weights`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MaskedState<P, S> with family MaskedStateFamily and marker leaf {
         /// State of the wrapped optimizer for the selected leaves.
@@ -74,25 +77,26 @@ impl<P: Parameter, S> MaskedState<P, S> {
     }
 }
 
-/// Optimizer that applies a wrapped optimizer to selected leaves and passes all other updates through unchanged. The
-/// mask is a predicate on the [`ParameterPath`]s returned by [`Parameterized::named_parameters`]. It must give the same
-/// answer for a given path throughout initialization and subsequent updates. If two selected leaves share a path,
-/// [`Masked`] returns [`ParameterError::DuplicateParameterPaths`] because it cannot distinguish their statistics.
+/// Applies `inner` only to leaves whose [`ParameterPath`] satisfies the mask. All other leaves keep their incoming
+/// updates. To freeze a leaf, send it to [`SetToZero`] with [`Self::freeze`].
 ///
-/// The inner optimizer receives the selected parameters and gradients as [`SelectedLeaves`] maps. [`MaskedState`] holds
-/// statistics only for those leaves. A nested [`Masked`] optimizer sees paths in the outer map (e.g., `$[$.weights]`
-/// for the original field `$.weights`). Initialization fails if the mask selects no leaves and the wrapped optimizer
-/// needs at least one (e.g., to create a step count).
+/// The mask sees the paths from [`Parameterized::named_parameters`]. It must make the same choice for each path at
+/// initialization and on every update. If two selected leaves share a path, [`OptimizerError::Parameter`] wraps
+/// [`ParameterError::DuplicateParameterPaths`] because their statistics would share one key.
 ///
-/// [`Masked`] restricts any gradients in [`UpdateArguments`] to the selected leaves and adapts each supplied objective
-/// function to accept candidate values for those leaves. The objective runs on the full parameters with the remaining
-/// leaves held fixed. If it also computes gradients, the wrapped optimizer receives only the selected gradients.
+/// The inner optimizer receives [`SelectedLeaves`] maps of parameters and gradients. [`MaskedState`] stores statistics
+/// only for these leaves. A nested [`Masked`] sees paths in the outer map, so `$.weights` becomes `$[$.weights]`. An
+/// empty selection fails at initialization if the inner optimizer needs a leaf to create a step count.
+///
+/// If [`UpdateArguments`] includes gradients, the inner optimizer receives only the selected ones. A trial objective
+/// still evaluates the whole model. It changes only the selected parameters and holds the others fixed. If it returns
+/// gradients, the inner optimizer again receives only the selected ones.
 #[derive(Clone)]
 pub struct Masked<O> {
-    /// Optimizer that is applied to the selected leaves.
+    /// Optimizer for the selected leaves.
     inner: O,
 
-    /// Predicate that selects the leaves to which the wrapped optimizer is applied, by their paths.
+    /// Chooses which parameter paths to pass to the inner optimizer.
     mask: Arc<dyn Fn(&ParameterPath) -> bool + Send + Sync>,
 }
 
@@ -103,13 +107,13 @@ impl<O> Masked<O> {
         Self { inner, mask: Arc::new(mask) }
     }
 
-    /// Returns the optimizer that this optimizer applies to the selected leaves.
+    /// Returns the optimizer for the selected leaves.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns whether this optimizer applies its wrapped optimizer to the leaf at `path`.
+    /// Returns whether the mask selects `path`.
     #[inline]
     pub fn selects(&self, path: &ParameterPath) -> bool {
         (self.mask)(path)
@@ -175,7 +179,8 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
         validate_structure("parameters", &paths, parameters)?;
         let selected_parameters = Self::select(parameters, |path| self.selects(path.path()))?;
 
-        // Reuse the selection for gradients and remember where the updates go. The unselected leaves stay in place.
+        // The map sorts leaves by path. Save the original destinations so we can put each update back in the right
+        // place and leave unselected gradients untouched.
         let mut selected_gradients = SelectedLeaves::new();
         let mut destinations = Vec::with_capacity(selected_parameters.len());
         for (path, gradient) in paths.into_iter().map(LeafPath).zip(gradients.parameters_mut()) {
@@ -185,7 +190,7 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
             }
         }
 
-        // A trial point replaces only the selected leaves of the current parameters.
+        // The objective expects the full model. Rebuild it for each trial with the unselected leaves held fixed.
         let candidate = |selected: &SelectedLeaves<P>| -> Result<S, OptimizerError> {
             let leaves = parameters.named_parameters().map(|(path, leaf)| {
                 let path = LeafPath(path);
@@ -215,6 +220,8 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
             .gradients()
             .map(|gradients| Self::select(gradients, |path| selected_parameters.contains_key(path)))
             .transpose()?;
+        // Forward only the callbacks the caller supplied. Otherwise a line search could mistake a missing callback for
+        // one it can evaluate at a trial point.
         let mut selected_arguments = UpdateArguments::new();
         if let Some(value) = arguments.value() {
             selected_arguments = selected_arguments.with_value(value);
@@ -343,8 +350,8 @@ mod tests {
 
     #[test]
     fn test_masked_update() {
-        // With `μ = 0.5`, the selected leaf `$.1` gets the traces `2` and `1 + 0.5 · 2 = 2` of its gradients `2` and
-        // `1`, while the gradients of `$.0` pass through unchanged.
+        // Only `$.1` accumulates momentum. Gradients 2 and 1 give traces 2 and `1 + 0.5 · 2 = 2`, while the gradients
+        // of `$.0` pass through unchanged.
         let masked = Masked::new(Trace::new(0.5).unwrap(), |path| path.to_string() == "$.1");
         let parameters = (Array::vector(vec![0.0f32, 0.0]).unwrap(), Array::scalar(0.0f32).unwrap());
         let arguments = UpdateArguments::new();
@@ -362,7 +369,7 @@ mod tests {
         let (updates, _) = masked.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::vector(vec![3.0f32, 4.0]).unwrap(), Array::scalar(2.0f32).unwrap()));
 
-        // A state whose selected leaves differ from those of the gradients is rejected by the wrapped optimizer.
+        // The wrapped optimizer must reject state initialized for a different set of paths.
         let state = masked.initialize(&parameters).unwrap();
         let gradients = (Array::vector(vec![1.0f32, -1.0]).unwrap(), (Array::scalar(2.0f32).unwrap(),));
         let parameters = (Array::vector(vec![0.0f32, 0.0]).unwrap(), (Array::scalar(0.0f32).unwrap(),));
@@ -375,8 +382,8 @@ mod tests {
 
     #[test]
     fn test_masked_update_arguments() {
-        // The probe sees the argument gradient `20` of the selected leaf `$.1`, the value `0.5`, and the objective `1 +
-        // 2` at the full parameters, so its update is `23.5`, and the gradient of `$.0` passes through.
+        // The probe sees only the original gradient 20 for `$.1`, but the objective still sees both parameters. The
+        // probe returns `20 + 0.5 + (1 + 2) = 23.5` and the gradient for `$.0` passes through.
         let masked = Masked::new(ArgumentProbe, |path| path.to_string() == "$.1");
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let gradients = (Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap());
@@ -423,9 +430,9 @@ mod tests {
 
     #[test]
     fn test_masked_update_value_and_gradient_function() {
-        // The zoom line search sees the objective `f(x) = x₀² + x₁₁² + x₁₂²` as a function of the selected leaf `$.1`,
-        // with the selected gradients, so it finds the step size `0.5` along `-∇f = (-2, -4)` (refer to the tests of
-        // `ScaleByZoomLinesearch`), while the update of `$.0` passes through.
+        // The objective `f(x) = x₀² + x₁₁² + x₁₂²` includes the fixed scalar `$.0`. Only the vector `$.1` varies during
+        // the search. A step of 0.5 along `−∇f = (−2, −4)` takes that vector to zero. The update for `$.0` passes
+        // through unchanged.
         let masked = Masked::new(ScaleByZoomLinesearch::new(20).unwrap(), |path| path.to_string() == "$.1");
         let parameters = (Array::scalar(3.0f32).unwrap(), Array::vector(vec![1.0f32, 2.0]).unwrap());
 

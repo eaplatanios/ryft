@@ -1,14 +1,25 @@
-//! Line searches, which scale the updates by a step size that decreases the objective sufficiently.
+//! Choose a step size along a proposed descent direction.
 //!
-//! [`ScaleByBacktrackingLinesearch`] tries decreasing step sizes until the objective decreases sufficiently (i.e., the
-//! Armijo criterion). [`ScaleByZoomLinesearch`] brackets and then narrows an interval of step sizes to find one that
-//! also satisfies the curvature condition. Together these are the strong Wolfe conditions. Both searches compare
-//! objective values and slopes in `f64` when any parameter is `f64` and in `f32` otherwise.
+//! In a [`Chain`](crate::Chain), each search takes the incoming updates as the direction `u`. For example, negating the
+//! gradients gives the steepest descent direction. Supply the objective value and its original gradients at the current
+//! parameters `w` in [`UpdateArguments`]. The search evaluates trial points `w + η · u` and returns the scaled updates
+//! `η · u` for [`apply_updates`](crate::apply_updates).
 //!
-//! The objective in [`UpdateArguments`] accepts parameters with leaves of type `P`. It cannot accept the tracers that
-//! `ryft-core` uses for the body of a staged loop, so both searches unroll their loops to the maximum number of
-//! iterations. Every iteration evaluates the objective, even after the search has finished. Array selections preserve
-//! the result of the completed search through the remaining iterations.
+//! [`ScaleByBacktrackingLinesearch`] checks for sufficient decrease using just the objective value at each trial.
+//! [`ScaleByZoomLinesearch`] also evaluates gradients to check the slope along `u`. Both searches can return a step
+//! that misses a condition when they run out of trials. Inspect [`BacktrackingLinesearchInfo`] or
+//! [`ZoomLinesearchInfo`] to see which conditions the step met.
+//!
+//! Both searches compare values and slopes in `f64` if any parameter uses `f64` and in `f32` otherwise. A trial rounds
+//! each scaled update to the incoming data type before adding it to the parameter, just as the caller will.
+//!
+//! # Objective Evaluations
+//!
+//! The objective accepts leaves of type `P`. It cannot accept the different tracer type that `ryft-core` uses inside a
+//! staged loop. Both searches therefore unroll their loops to the configured limit. After the search finishes,
+//! remaining iterations evaluate the selected point again and array selections preserve the result. The reported step
+//! count excludes these extra calls. Callback errors still propagate, so use a deterministic objective that can
+//! evaluate the same point repeatedly.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Neg, Not, Parameter, Parameterized, Sub};
 
@@ -21,111 +32,120 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Information about the last search of [`ScaleByBacktrackingLinesearch`].
+/// Diagnostics for the last [`ScaleByBacktrackingLinesearch`]. Compare [`Self::decrease_error`] with the configured
+/// absolute tolerance to check whether the step met the decrease condition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct BacktrackingLinesearchInfo<P: Parameter> {
-    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried.
+    /// Number of active trials as a rank-0 `i32` array.
     linesearch_step_count: P,
 
-    /// Rank-0 array that holds the error of the sufficient decrease criterion at the step size that the last search
-    /// tried. The search succeeds when this error is at most the absolute tolerance.
+    /// Rank-0 decrease error for the last active trial, initially positive infinity.
     decrease_error: P,
 }
 
 impl<P: Parameter> BacktrackingLinesearchInfo<P> {
-    /// Returns the rank-0 `i32` array that holds the number of step sizes that the last search tried.
+    /// Returns the number of trials up to acceptance or exhaustion, including the first guess. This rank-0 `i32` count
+    /// excludes repeated evaluations after acceptance.
     #[inline]
     pub fn linesearch_step_count(&self) -> &P {
         &self.linesearch_step_count
     }
 
-    /// Returns the rank-0 array that holds the error of the sufficient decrease criterion at the end of the last
-    /// search.
+    /// Returns the amount by which the last trial exceeded the Armijo bound before absolute tolerance, clamped to zero.
+    /// A non-finite residual gives positive infinity even when the returned step is zero.
     #[inline]
     pub fn decrease_error(&self) -> &P {
         &self.decrease_error
     }
 }
 
-/// State of [`ScaleByBacktrackingLinesearch`]. Except for the step count, its rank-0 arrays use `f64` if any parameter
-/// uses `f64` and `f32` otherwise.
+/// Result of [`ScaleByBacktrackingLinesearch`] and starting point for its next guess. All statistics are rank-0 arrays.
+/// The trial count uses `i32`. The other statistics use `f64` if any parameter uses `f64` and `f32` otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ScaleByBacktrackingLinesearchState<P: Parameter> {
-    /// Rank-0 array that holds the learning rate that the last search found, which is `1` initially.
+    /// Step size returned by the last search, initially `1`.
     learning_rate: P,
 
-    /// Rank-0 array that holds the value of the objective at the step size that the last search ended with, which is
-    /// infinite initially.
+    /// Objective value at the returned step, initially positive infinity.
     value: P,
 
-    /// Information about the last search.
+    /// Trial count and decrease error for the last search.
     info: BacktrackingLinesearchInfo<P>,
 }
 
 impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
-    /// Returns the rank-0 array that holds the learning rate that the last search found.
+    /// Returns the step size that multiplied the incoming updates. A zero step leaves the parameters unchanged.
     #[inline]
     pub fn learning_rate(&self) -> &P {
         &self.learning_rate
     }
 
-    /// Returns the rank-0 array that holds the value of the objective at the step size that the last search ended with.
+    /// Returns the objective value at the selected point, or the current value when the search discards a non-finite
+    /// trial.
     #[inline]
     pub fn value(&self) -> &P {
         &self.value
     }
 
-    /// Returns the information about the last search.
+    /// Returns the trial count and decrease error for the last search.
     #[inline]
     pub fn info(&self) -> &BacktrackingLinesearchInfo<P> {
         &self.info
     }
 }
 
-/// Transformation that scales the updates `u` by a learning rate `η` chosen by backtracking. At the parameters `w`, the
-/// search tests the Armijo criterion `f(w + η · u) ≤ (1 + δ) · f(w) + η · c · ⟨u, ∇f(w)⟩ + ε`, where `c` is the slope
-/// relative tolerance, `δ` is the relative tolerance, and `ε` is the absolute tolerance. The updates should give a
-/// descent direction (i.e., `⟨u, ∇f(w)⟩ < 0`), such as the negated gradients.
+/// Scales a proposed direction `u` by a step size `η` found by backtracking. Supply a descent direction, such as the
+/// negated gradient, so the initial slope `s = ⟨u, ∇f(w)⟩` at the current parameters `w` is negative. The search
+/// accepts the first trial that satisfies the Armijo condition with the configured tolerances.
 ///
-/// The search multiplies the previous learning rate by the increase factor and clips it at the maximum learning rate.
-/// It then multiplies the learning rate by the decrease factor until the criterion holds or it has tried `1 +
-/// maximum_backtracking_steps` learning rates. If the last trial has a non-finite value or decrease error, the search
-/// returns a zero step, retains the current objective value, and starts the next search from the initial guess.
+/// ```text
+/// f(w + η · u) ≤ (1 + δ) · f(w) + η · c · s + ε
+/// ```
 ///
-/// The update requires the `value`, `gradients`, and `objective` arguments of [`UpdateArguments`]. It uses the value
-/// and gradients at the current parameters and evaluates only the objective at each trial point, so the state stores no
-/// gradient for reuse in the next update. The search is unrolled (refer to the [module documentation](self)), so every
-/// update evaluates the objective `1 + maximum_backtracking_steps` times.
+/// Here `c` sets how much of the predicted decrease the search requires, `δ` scales the current value, and `ε` is the
+/// absolute tolerance. The first guess is the previous step multiplied by the increase factor and capped at the maximum
+/// learning rate. The previous step starts at `1` and resets to `1` for this calculation after a zero step. Each
+/// rejection multiplies `η` by the decrease factor.
+///
+/// If no trial passes and the last decrease error is finite, the search returns the last step. If the final value or
+/// residual is non-finite, the search returns zero updates and keeps the current objective value. Compare
+/// [`BacktrackingLinesearchInfo::decrease_error`] with [`Self::absolute_tolerance`] to distinguish acceptance from a
+/// fallback.
+///
+/// Use [`UpdateArguments`] to supply `value` and `gradients` at `w` and an `objective` callback returning a rank-0
+/// floating-point value. The search evaluates only values at trial points, so it has no trial gradients to reuse. Each
+/// update makes `1 + maximum_backtracking_steps` calls to the objective, even on early acceptance. See the [module
+/// documentation](self) for why the search is unrolled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByBacktrackingLinesearch {
-    /// Maximum number of times that the learning rate is decreased.
+    /// Number of retries allowed after the first trial.
     maximum_backtracking_steps: usize,
 
-    /// Relative tolerance `c` with respect to the slope `⟨u, ∇f(w)⟩`.
+    /// Fraction `c` of the predicted decrease required by the Armijo condition.
     slope_relative_tolerance: f64,
 
-    /// Factor by which the learning rate is decreased.
+    /// Step multiplier after a rejected trial.
     decrease_factor: f64,
 
-    /// Factor by which the learning rate of the previous search is increased to start the next one.
+    /// Multiplier applied to the previous step before capping the next initial guess.
     increase_factor: f64,
 
-    /// Maximum learning rate from which a search starts.
+    /// Upper bound on the first trial of each search.
     maximum_learning_rate: f64,
 
-    /// Absolute tolerance `ε` of the criterion.
+    /// Absolute allowance `ε` in the Armijo bound.
     absolute_tolerance: f64,
 
-    /// Relative tolerance `δ` of the criterion.
+    /// Coefficient `δ` of the additional term `δ · f(w)` in the Armijo bound.
     relative_tolerance: f64,
 }
 
 impl ScaleByBacktrackingLinesearch {
-    /// Creates a new [`ScaleByBacktrackingLinesearch`] that decreases the learning rate at most
-    /// `maximum_backtracking_steps` times, with the slope relative tolerance `c = 1e-4`, the decrease factor `0.8`, the
-    /// increase factor `1.5`, the maximum learning rate `1`, and no absolute or relative tolerance.
+    /// Allows `maximum_backtracking_steps` retries after the first trial. Zero tests only the initial guess. By
+    /// default, the search multiplies the previous step by `1.5`, caps the guess at `1`, and multiplies by `0.8` after
+    /// a rejection. The slope coefficient is `1e-4` and the absolute and relative tolerances are both zero.
     #[inline]
     pub fn new(maximum_backtracking_steps: usize) -> Self {
         Self {
@@ -139,8 +159,8 @@ impl ScaleByBacktrackingLinesearch {
         }
     }
 
-    /// Returns this transformation with `slope_relative_tolerance` as the relative tolerance `c` with respect to the
-    /// slope.
+    /// Sets the fraction `c` of the predicted decrease required for acceptance. A larger fraction requires a larger
+    /// decrease along a descent direction.
     ///
     /// # Errors
     ///
@@ -151,7 +171,8 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `decrease_factor` as the factor by which it decreases the learning rate.
+    /// Sets the multiplier applied to a rejected step. Choose a value between zero and one to shorten each successive
+    /// trial. The default is `0.8`.
     ///
     /// # Errors
     ///
@@ -162,9 +183,8 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `increase_factor` as the factor by which it increases the learning rate of the
-    /// previous search to start the next one. `1` starts every search from the previous learning rate, and infinity
-    /// starts every search from the maximum learning rate.
+    /// Sets the multiplier applied to the previous positive step to form the first guess. Use `1` to reuse the previous
+    /// step or positive infinity to start at [`Self::maximum_learning_rate`] every time.
     ///
     /// # Errors
     ///
@@ -179,8 +199,7 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `maximum_learning_rate` as the maximum learning rate from which it starts a
-    /// search.
+    /// Caps the first step size of each search. The default cap is `1`.
     ///
     /// # Errors
     ///
@@ -191,7 +210,7 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `absolute_tolerance` as the absolute tolerance `ε` of its criterion.
+    /// Allows the trial objective to exceed the Armijo bound by up to `absolute_tolerance`. The default is zero.
     ///
     /// # Errors
     ///
@@ -202,7 +221,8 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `relative_tolerance` as the relative tolerance `δ` of its criterion.
+    /// Adds `relative_tolerance · f(w)` to the Armijo bound. This relaxes the test for a positive objective and
+    /// tightens it for a negative one. The default is zero.
     ///
     /// # Errors
     ///
@@ -213,51 +233,50 @@ impl ScaleByBacktrackingLinesearch {
         Ok(self)
     }
 
-    /// Returns the maximum number of times that this transformation decreases the learning rate in one search.
+    /// Returns the maximum number of retries after the first trial.
     #[inline]
     pub fn maximum_backtracking_steps(&self) -> usize {
         self.maximum_backtracking_steps
     }
 
-    /// Returns the relative tolerance `c` of this transformation with respect to the slope.
+    /// Returns the fraction of the predicted decrease required by the Armijo condition.
     #[inline]
     pub fn slope_relative_tolerance(&self) -> f64 {
         self.slope_relative_tolerance
     }
 
-    /// Returns the factor by which this transformation decreases the learning rate.
+    /// Returns the step multiplier used after a rejection.
     #[inline]
     pub fn decrease_factor(&self) -> f64 {
         self.decrease_factor
     }
 
-    /// Returns the factor by which this transformation increases the learning rate of the previous search.
+    /// Returns the multiplier applied to the previous positive step to form the initial guess.
     #[inline]
     pub fn increase_factor(&self) -> f64 {
         self.increase_factor
     }
 
-    /// Returns the maximum learning rate from which this transformation starts a search.
+    /// Returns the upper bound on the first step size of each search.
     #[inline]
     pub fn maximum_learning_rate(&self) -> f64 {
         self.maximum_learning_rate
     }
 
-    /// Returns the absolute tolerance `ε` of the criterion of this transformation.
+    /// Returns the absolute allowance in the Armijo bound.
     #[inline]
     pub fn absolute_tolerance(&self) -> f64 {
         self.absolute_tolerance
     }
 
-    /// Returns the relative tolerance `δ` of the criterion of this transformation.
+    /// Returns the coefficient of the current objective value added to the Armijo bound.
     #[inline]
     pub fn relative_tolerance(&self) -> f64 {
         self.relative_tolerance
     }
 
-    /// Returns the error `max(f(w + η · u) - (1 + δ) · f(w) - η · c · s, 0)` of the sufficient decrease criterion for
-    /// the learning rate `η`, the slope `s`, the value `f(w)`, and the new value `f(w + η · u)`. Non-finite differences
-    /// give an infinite error.
+    /// Returns `max(f(w + η · u) − (1 + δ) · f(w) − η · c · s, 0)` for step size `η` and initial slope `s`. The search
+    /// compares this error against the absolute tolerance. A non-finite residual gives positive infinity.
     fn decrease_error<P: OptimizerValue>(
         &self,
         learning_rate: &P,
@@ -309,7 +328,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBacktrackingLinesearch {
         let slope = convert_to(&inner_product("slope", &updates, &objective_gradients)?, data_type)?;
         let value = convert_to(value, data_type)?;
 
-        // A domain error returns a zero step. Reusing that zero would prevent any subsequent search from moving.
+        // Restart from a positive guess after a zero step. Multiplying zero by a finite factor would keep the search at
+        // the current parameters forever.
         let maximum = state.learning_rate.fill_like(self.maximum_learning_rate)?;
         let previous = positive_guess(&state.learning_rate)?;
         let mut learning_rate = Mul::mul(&previous.fill_like(self.increase_factor)?, &previous)?.min(&maximum)?;
@@ -349,46 +369,48 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBacktrackingLinesearch {
     }
 }
 
-/// Strategy for choosing the first step size that [`ScaleByZoomLinesearch`] tries.
+/// Chooses the first step size of [`ScaleByZoomLinesearch`] before the configured maximum applies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InitialGuessStrategy {
-    /// Starts every search from the step size `1`, which suits quasi-Newton directions (e.g., those of L-BFGS).
+    /// Tries `1` on each update. [`Lbfgs`](crate::Lbfgs) uses this strategy to try the full quasi-Newton step first.
     One,
 
-    /// Starts from the previous step size, or `1` after a zero step.
+    /// Reuses the previous positive step size. The first search and searches after a zero step start at `1`.
     Keep,
 }
 
-/// Information about the last search of [`ScaleByZoomLinesearch`].
+/// Diagnostics for [`ScaleByZoomLinesearch`]. The errors describe the selected point, which can precede the last trial.
+/// Both errors must be within [`ScaleByZoomLinesearch::tolerance`] for the conditions to hold.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ZoomLinesearchInfo<P: Parameter> {
-    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried.
+    /// Number of active trials as a rank-0 `i32` array.
     linesearch_step_count: P,
 
-    /// Rank-0 array that holds the error of the sufficient decrease criterion at the step size that the last search
-    /// ended with.
+    /// Rank-0 decrease error at the selected point, initially positive infinity.
     decrease_error: P,
 
-    /// Rank-0 array that holds the error of the curvature criterion at the step size that the last search ended with.
+    /// Rank-0 curvature error at the selected point, initially positive infinity.
     curvature_error: P,
 }
 
 impl<P: Parameter> ZoomLinesearchInfo<P> {
-    /// Returns the rank-0 `i32` array that holds the number of step sizes that the last search tried.
+    /// Returns the number of active trials across both phases as a rank-0 `i32` array. This excludes repeated
+    /// evaluations after the search finishes.
     #[inline]
     pub fn linesearch_step_count(&self) -> &P {
         &self.linesearch_step_count
     }
 
-    /// Returns the rank-0 array that holds the error of the sufficient decrease criterion at the end of the last
-    /// search.
+    /// Returns the non-negative decrease error at the selected point. With approximate decrease enabled, this is the
+    /// smaller of the usual and approximate errors. A fallback to the original point records zero.
     #[inline]
     pub fn decrease_error(&self) -> &P {
         &self.decrease_error
     }
 
-    /// Returns the rank-0 array that holds the error of the curvature criterion at the end of the last search.
+    /// Returns the amount by which the absolute slope exceeds the curvature bound at the selected point, clamped to
+    /// zero. A non-finite residual gives positive infinity.
     #[inline]
     pub fn curvature_error(&self) -> &P {
         &self.curvature_error
@@ -396,105 +418,136 @@ impl<P: Parameter> ZoomLinesearchInfo<P> {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByZoomLinesearch`]. Except for the step count, its rank-0 statistics use `f64` if any parameter
-    /// uses `f64` and `f32` otherwise. Its gradients have the structure `S` of the parameters.
+    /// Result of [`ScaleByZoomLinesearch`]. The step size, objective value, and errors are rank-0 arrays that use `f64`
+    /// if any parameter uses `f64` and `f32` otherwise. The rank-0 trial count uses `i32`.
+    ///
+    /// The stored gradients have the same structure `S` as the parameters. Each gradient uses `f64` for an `f64`
+    /// parameter and `f32` otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByZoomLinesearchState<P, S> with family ScaleByZoomLinesearchStateFamily {
-        /// Rank-0 array that holds the learning rate that the last search found, which is `1` initially.
+        /// Step size applied to the incoming direction, initially `1`.
         learning_rate: P,
 
-        /// Rank-0 array that holds the value of the objective at the learning rate that the last search found, which is
-        /// infinite initially.
+        /// Objective value at the selected point, initially positive infinity.
         value: P,
 
-        /// Gradients of the objective at the learning rate that the last search found, which are zero initially.
+        /// Gradients at the selected point, initially zero.
         gradients: S,
 
-        /// Information about the last search.
+        /// Trial count and errors for the last search.
         info: ZoomLinesearchInfo<P>,
     }
 }
 
 impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
-    /// Returns the rank-0 array that holds the learning rate that the last search found.
+    /// Returns the step size that multiplied the incoming direction. A zero step leaves the parameters unchanged.
     #[inline]
     pub fn learning_rate(&self) -> &P {
         &self.learning_rate
     }
 
-    /// Returns the rank-0 array that holds the value of the objective at the learning rate that the last search found.
+    /// Returns the objective value at the selected point, or the current value when the search returns a zero step.
     #[inline]
     pub fn value(&self) -> &P {
         &self.value
     }
 
-    /// Returns the gradients of the objective at the step size that the last search found. For a deterministic
-    /// objective, callers can reuse these gradients and [`Self::value`] when the next parameters match the evaluated
-    /// trial point.
+    /// Returns the gradients at the selected point. For a deterministic objective, you can reuse these gradients and
+    /// [`Self::value`] if the next parameters match that point. A later transformation that changes the update can
+    /// invalidate this assumption.
     #[inline]
     pub fn gradients(&self) -> &S {
         &self.gradients
     }
 
-    /// Returns the information about the last search.
+    /// Returns the number of trials and the decrease and curvature errors at the selected point.
     #[inline]
     pub fn info(&self) -> &ZoomLinesearchInfo<P> {
         &self.info
     }
 }
 
-/// Transformation that scales the updates `u` by a learning rate `η` chosen with the zoom line search in Algorithms 3.5
-/// and 3.6 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The search increases the step
-/// size until it brackets an interval containing an acceptable step size. It then narrows that interval with
-/// safeguarded cubic or quadratic interpolation or with bisection.
+/// Scales a proposed descent direction `u` by a step size `η` selected with the zoom search in Algorithms 3.5 and 3.6
+/// of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). Use this search when you can evaluate
+/// both the objective and its gradients at trial points.
 ///
-/// At parameters `w`, let `s(η) = ⟨∇f(w + η · u), u⟩` be the slope along the updates. The strong Wolfe conditions
-/// require sufficient decrease `f(w + η · u) ≤ f(w) + c₁ · η · s(0)` and bounded curvature `|s(η)| ≤ c₂ · |s(0)|`, up
-/// to the configured tolerance. The search also accepts the approximate decrease condition of [Hager and Zhang
-/// (2006)](https://doi.org/10.1145/1132973.1132979) to allow for rounding near the minimum, with a relative tolerance
-/// of `1e-6` by default. If the search fails, it falls back to the best step size that decreased the objective
-/// sufficiently. If no such step exists, it uses the last trial unless its value or slope is non-finite, in which case
-/// it keeps the current parameters. The defaults are `c₁ = 1e-4`, `c₂ = 0.9`, the increase factor `2`, no maximum
-/// learning rate, the tolerance `0`, the interval precision `1e-5`, and [`InitialGuessStrategy::Keep`].
+/// Supply the current `value` and `gradients` at parameters `w` and a `value_and_gradient_function` in
+/// [`UpdateArguments`]. The function must return a rank-0 floating-point objective and gradients with the structure of
+/// the parameters. Each update evaluates the function `maximum_linesearch_steps` times, even after acceptance. See the
+/// [module documentation](self) for why the search is unrolled.
 ///
-/// The update requires `value`, `gradients`, and `value_and_gradient_function` in [`UpdateArguments`]. The state
-/// records the value and gradients at the chosen step size (refer to [`ScaleByZoomLinesearchState::gradients`]). The
-/// search is unrolled (refer to the [module documentation](self)), so every update evaluates the objective and its
-/// gradients `maximum_linesearch_steps` times. Each iteration evaluates one step size, computes both the bracketing and
-/// zooming updates from that evaluation, and selects the one for the current phase.
+/// # Acceptance Conditions
+///
+/// Let `φ(η) = f(w + η · u)` and `s(η) = ⟨∇f(w + η · u), u⟩`. The search tests the strong Wolfe conditions for
+/// sufficient decrease and curvature, with an absolute tolerance `ε` on each residual.
+///
+/// ```text
+/// φ(η) ≤ φ(0) + c₁ · η · s(0) + ε
+/// |s(η)| ≤ c₂ · |s(0)| + ε
+/// ```
+///
+/// Near a minimum, rounding can hide small differences in objective values. The approximate decrease test of [Hager and
+/// Zhang (2006)](https://doi.org/10.1145/1132973.1132979) lets the following two bounds replace the first inequality.
+/// The curvature condition still applies. To require the usual decrease test, pass [`None`] to
+/// [`Self::with_approximate_decrease_relative_tolerance`].
+///
+/// ```text
+/// φ(η) ≤ φ(0) + δ · |φ(0)| + ε
+/// s(η) ≤ (2 · c₁ − 1) · s(0) + ε
+/// ```
+///
+/// The defaults are `c₁ = 1e-4`, `c₂ = 0.9`, `ε = 0`, and `δ = 1e-6`.
+///
+/// # Step Selection
+///
+/// By default [`InitialGuessStrategy::Keep`] reuses the previous positive step, starting at `1`. The search doubles the
+/// step until a trial passes or a pair of trials brackets a candidate. There is no default maximum step size. Inside a
+/// bracket the search tries cubic interpolation, then quadratic interpolation, then bisection if neither estimate lies
+/// far enough from the endpoints.
+///
+/// The search selects the first trial that satisfies both conditions. If no trial does, the search prefers the lowest
+/// objective among finite trials that met the decrease condition. The search stops expanding at the maximum step unless
+/// it finds a bracket. Once a step meets the decrease condition, the search can stop refining a bracket of width at
+/// most [`Self::stepsize_precision`] (default `1e-5`).
+///
+/// If no trial met the decrease condition before the budget ran out, the search uses the final trial if both residuals
+/// are finite. A non-finite final residual in this case gives zero updates and preserves the current value and
+/// gradients. [`ZoomLinesearchInfo`] reports errors at the selected point. [`ScaleByZoomLinesearchState::gradients`]
+/// explains when you can reuse the stored gradients.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByZoomLinesearch {
-    /// Maximum number of step sizes that a search tries.
+    /// Maximum number of trials across bracketing and zooming.
     maximum_linesearch_steps: usize,
 
-    /// Maximum learning rate, or [`None`] if the step size is not bounded.
+    /// Upper bound on trial step sizes, or [`None`] for no bound.
     maximum_learning_rate: Option<f64>,
 
-    /// Tolerance of the errors of the conditions.
+    /// Absolute allowance `ε` for both decrease and curvature errors.
     tolerance: f64,
 
-    /// Factor by which the step size is increased while the interval is searched for.
+    /// Multiplier for successive step sizes before the search brackets an interval.
     increase_factor: f64,
 
-    /// Relative tolerance `c₁` with respect to the slope in the sufficient decrease condition.
+    /// Fraction `c₁` of the predicted decrease required by the usual decrease test.
     slope_relative_tolerance: f64,
 
-    /// Relative tolerance `c₂` with respect to the slope in the curvature condition.
+    /// Fraction `c₂` of the initial slope magnitude allowed by the curvature test.
     curvature_relative_tolerance: f64,
 
-    /// Relative tolerance of the approximate sufficient decrease condition, or [`None`] if it is not used.
+    /// Relative allowance `δ` for approximate decrease, or [`None`] to require the usual decrease test.
     approximate_decrease_relative_tolerance: Option<f64>,
 
-    /// Length of the interval below which the search is considered to have failed.
+    /// Bracket width at which refinement can stop if a step has met the decrease condition.
     stepsize_precision: f64,
 
-    /// Strategy for the first step size of every search.
+    /// How each search chooses its first trial before applying any upper bound.
     initial_guess_strategy: InitialGuessStrategy,
 }
 
 impl ScaleByZoomLinesearch {
-    /// Creates a new [`ScaleByZoomLinesearch`] that tries at most `maximum_linesearch_steps` step sizes per search,
-    /// with default values for all other hyperparameters.
+    /// Sets a budget of `maximum_linesearch_steps` evaluations across both phases. The search starts with
+    /// [`InitialGuessStrategy::Keep`] and doubles the step while looking for a bracket. See [`ScaleByZoomLinesearch`]
+    /// for the default tolerances.
     ///
     /// # Errors
     ///
@@ -518,12 +571,11 @@ impl ScaleByZoomLinesearch {
         })
     }
 
-    /// Returns this transformation with `maximum_learning_rate` as its maximum learning rate, or without one when it is
-    /// [`None`].
+    /// Caps trial step sizes, including the first guess. Pass [`None`] to remove the cap.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_learning_rate` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the supplied bound is nonpositive or non-finite.
     pub fn with_maximum_learning_rate(mut self, maximum_learning_rate: Option<f64>) -> Result<Self, OptimizerError> {
         if let Some(maximum_learning_rate) = maximum_learning_rate {
             validate_positive("maximum_learning_rate", maximum_learning_rate)?;
@@ -532,7 +584,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `tolerance` as the tolerance of the errors of its conditions.
+    /// Sets the absolute allowance `ε` for both the decrease and curvature conditions. Zero, the default, requires both
+    /// errors to vanish.
     ///
     /// # Errors
     ///
@@ -543,8 +596,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `increase_factor` as the factor by which it increases the step size while it
-    /// searches for an interval.
+    /// Multiplies the previous trial step by `increase_factor` when expanding the search. Choose a value greater than
+    /// `1` to try larger steps. The default is `2`.
     ///
     /// # Errors
     ///
@@ -555,8 +608,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `slope_relative_tolerance` as the relative tolerance `c₁` of its sufficient
-    /// decrease condition.
+    /// Sets the fraction `c₁` of the predicted decrease required by the usual decrease test. This also determines the
+    /// slope bound for approximate decrease. The default is `1e-4`.
     ///
     /// # Errors
     ///
@@ -567,8 +620,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `curvature_relative_tolerance` as the relative tolerance `c₂` of its curvature
-    /// condition.
+    /// Sets the fraction `c₂` of the initial slope magnitude allowed at the trial point, before adding the absolute
+    /// tolerance. Smaller values require a flatter slope. The default is `0.9`.
     ///
     /// # Errors
     ///
@@ -582,8 +635,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `approximate_decrease_relative_tolerance` as the relative tolerance of its
-    /// approximate sufficient decrease condition, or without that condition when it is [`None`].
+    /// Enables approximate decrease with relative allowance `δ` on the magnitude of the initial objective. The default
+    /// is `Some(1e-6)`. Pass [`None`] to require the usual decrease condition. The curvature test applies either way.
     ///
     /// # Errors
     ///
@@ -599,8 +652,8 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `stepsize_precision` as the length of the interval below which a search is
-    /// considered to have failed.
+    /// Sets the bracket width at which the search can stop refining a step that meets the decrease condition. Without
+    /// such a step, reaching this width alone does not end the search. The default is `1e-5`.
     ///
     /// # Errors
     ///
@@ -611,70 +664,71 @@ impl ScaleByZoomLinesearch {
         Ok(self)
     }
 
-    /// Returns this transformation with `initial_guess_strategy` as the strategy for the first step size of every
-    /// search.
+    /// Chooses the first trial before the maximum step size applies. The default [`InitialGuessStrategy::Keep`] reuses
+    /// the previous positive step.
     #[inline]
     pub fn with_initial_guess_strategy(mut self, initial_guess_strategy: InitialGuessStrategy) -> Self {
         self.initial_guess_strategy = initial_guess_strategy;
         self
     }
 
-    /// Returns the maximum number of step sizes that a search of this transformation tries.
+    /// Returns the number of objective and gradient evaluations per update across both phases.
     #[inline]
     pub fn maximum_linesearch_steps(&self) -> usize {
         self.maximum_linesearch_steps
     }
 
-    /// Returns the maximum learning rate of this transformation, if any.
+    /// Returns the upper bound on trial step sizes, or [`None`] for an unbounded search.
     #[inline]
     pub fn maximum_learning_rate(&self) -> Option<f64> {
         self.maximum_learning_rate
     }
 
-    /// Returns the tolerance of the errors of the conditions of this transformation.
+    /// Returns the absolute tolerance for both decrease and curvature errors.
     #[inline]
     pub fn tolerance(&self) -> f64 {
         self.tolerance
     }
 
-    /// Returns the factor by which this transformation increases the step size while it searches for an interval.
+    /// Returns the step multiplier used while looking for a bracket.
     #[inline]
     pub fn increase_factor(&self) -> f64 {
         self.increase_factor
     }
 
-    /// Returns the relative tolerance `c₁` of the sufficient decrease condition of this transformation.
+    /// Returns the fraction `c₁` of the predicted decrease required by the usual decrease test.
     #[inline]
     pub fn slope_relative_tolerance(&self) -> f64 {
         self.slope_relative_tolerance
     }
 
-    /// Returns the relative tolerance `c₂` of the curvature condition of this transformation.
+    /// Returns the fraction `c₂` of the initial slope magnitude allowed by the curvature test.
     #[inline]
     pub fn curvature_relative_tolerance(&self) -> f64 {
         self.curvature_relative_tolerance
     }
 
-    /// Returns the relative tolerance of the approximate sufficient decrease condition of this transformation, if any.
+    /// Returns the relative allowance for approximate decrease, or [`None`] if the search requires the usual decrease
+    /// test.
     #[inline]
     pub fn approximate_decrease_relative_tolerance(&self) -> Option<f64> {
         self.approximate_decrease_relative_tolerance
     }
 
-    /// Returns the length of the interval below which a search of this transformation is considered to have failed.
+    /// Returns the bracket width at which refinement can stop once a step meets the decrease condition.
     #[inline]
     pub fn stepsize_precision(&self) -> f64 {
         self.stepsize_precision
     }
 
-    /// Returns the strategy for the first step size of every search of this transformation.
+    /// Returns the strategy for choosing the first step size of each search.
     #[inline]
     pub fn initial_guess_strategy(&self) -> InitialGuessStrategy {
         self.initial_guess_strategy
     }
 
-    /// Returns the error of the sufficient decrease condition at `stepsize` using the objective `value` and `slope`
-    /// there and the corresponding `initial_value` and `initial_slope` at step size `0`.
+    /// Returns the non-negative decrease error for the trial `value` and `slope` at `stepsize`, relative to
+    /// `initial_value` and `initial_slope` at zero.
     fn decrease_error<P: OptimizerValue>(
         &self,
         stepsize: &P,
@@ -687,8 +741,8 @@ impl ScaleByZoomLinesearch {
             Mul::mul(&Mul::mul(&stepsize.fill_like(self.slope_relative_tolerance)?, stepsize)?, initial_slope)?;
         let mut error = Sub::sub(&Sub::sub(value, initial_value)?, &slope_term)?;
 
-        // The approximate test can replace the usual decrease test only if both the slope and the value satisfy their
-        // bounds.
+        // Both approximate bounds must hold, so use their larger residual. Either decrease test suffices, so compare
+        // the smaller of the two test errors with the tolerance.
         if let Some(tolerance) = self.approximate_decrease_relative_tolerance {
             let approximate_error = Sub::sub(
                 slope,
@@ -703,7 +757,7 @@ impl ScaleByZoomLinesearch {
         search_error(&error)
     }
 
-    /// Returns the error of the curvature condition for the trial `slope` and the `initial_slope` at step size `0`.
+    /// Returns the excess of `|slope|` over `c₂ · |initial_slope|`, clamped to zero for finite slopes.
     fn curvature_error<P: OptimizerValue>(&self, slope: &P, initial_slope: &P) -> Result<P, OptimizerError> {
         let error = Sub::sub(
             &slope.abs()?,
@@ -763,8 +817,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
             InitialGuessStrategy::Keep => positive_guess(&state.learning_rate)?,
         };
 
-        // Only the interval and the previous trial determine the next step. Keep the best result separately so that
-        // each iteration needs just one selection over the full gradient structure.
+        // Only scalar information from the bracket and previous trial determines the next step size. Tracking the best
+        // result separately lets both phases share one selection over the full gradient structure per iteration.
         let mut previous_stepsize = zero.clone();
         let mut previous_value = initial_value.clone();
         let mut previous_slope = initial_slope.clone();
@@ -785,7 +839,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
         };
 
         for iteration in 0..self.maximum_linesearch_steps {
-            // Increase the trial step until the interval brackets an acceptable step.
+            // Cap the initial guess and each expansion. Reaching the cap can still produce a bracket to refine.
             let mut search_stepsize = if iteration == 0 {
                 stepsize_guess.clone()
             } else {
@@ -800,7 +854,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
                 None
             };
 
-            // Once bracketed, interpolate within the interval. Inactive iterations reevaluate the chosen point.
+            // Once bracketed, interpolate inside the interval. Inactive iterations reevaluate the selected point so the
+            // unrolled loop preserves a fixed callback count.
             let trial = if iteration == 0 {
                 search_stepsize
             } else {
@@ -823,8 +878,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
             let satisfied =
                 sufficient.and(&curvature_error.compare(&tolerance, ComparisonDirection::LessThanOrEqual)?)?;
 
-            // Both phases keep the lowest objective that satisfies sufficient decrease. A successful trial takes
-            // precedence. If no trial was safe, keep the last finite trial or the initial point on a domain error.
+            // Among trials with sufficient decrease, keep the lowest value unless the current trial meets both
+            // conditions. If none had sufficient decrease, take the final trial only if both errors are finite.
             let no_safe_step = result.learning_rate.compare(&zero, ComparisonDirection::Equal)?;
             let better = new_value.compare(&result.value, ComparisonDirection::LessThan)?;
             let improve = sufficient.and(&no_safe_step.or(&better)?)?;
@@ -849,7 +904,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
                 break;
             }
 
-            // A failed decrease or a change of slope brackets an interval between the previous and current trials.
+            // During expansion, bracket the step when a trial misses sufficient decrease, stops improving on the
+            // previous trial, or has a non-negative slope.
             let rejected = Not::not(&sufficient)?;
             let high_is_trial = if iteration == 0 {
                 rejected.clone()
@@ -872,7 +928,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
                 value_high: low_is_trial.select(&previous_value, &new_value)?,
             };
 
-            // Stop zooming once a safe step is available and further refinement cannot improve the precision.
+            // A narrow bracket alone cannot end the search. Wait until a step meets the decrease condition. At the
+            // maximum step, continue if a bracket permits refinement.
             let width = Sub::sub(&interval.high, &interval.low)?;
             let narrow = width
                 .abs()?
@@ -884,8 +941,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
             }
             active = active.and(&Not::not(&done)?)?;
 
-            // During zoom, move the high end to an unsuccessful trial. Otherwise move the low end to the trial and
-            // retain the opposite end on the side indicated by the slope.
+            // In the zoom phase, a rejection replaces the high endpoint. An improvement replaces the low endpoint. Use
+            // the slope to choose the opposite endpoint and save the displaced point for cubic interpolation.
             let replace_high =
                 rejected.or(&new_value.compare(&interval.value_low, ComparisonDirection::GreaterThanOrEqual)?)?;
             let exchange = Mul::mul(&new_slope, &width)?.compare(&zero, ComparisonDirection::GreaterThanOrEqual)?;
@@ -920,8 +977,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
     }
 }
 
-/// Scalar data for interpolating the next step of [`ScaleByZoomLinesearch`]. The low end is the current reference point
-/// for sufficient decrease and need not be the numerically smaller step.
+/// Scalar data for interpolating the next step of [`ScaleByZoomLinesearch`]. The low endpoint provides the reference
+/// value and slope. Its step size can exceed that of the high endpoint.
 struct ZoomInterval<P> {
     /// Step size at the low end of the interval.
     low: P,
@@ -938,10 +995,10 @@ struct ZoomInterval<P> {
     /// Value of the objective at the high end of the interval.
     value_high: P,
 
-    /// Third step size of the cubic interpolation.
+    /// Third step size for cubic interpolation, initially equal to the low endpoint.
     cubic_reference: P,
 
-    /// Value of the objective at the third step size of the cubic interpolation.
+    /// Objective value at the third point used for cubic interpolation.
     value_cubic_reference: P,
 }
 
@@ -959,7 +1016,8 @@ impl<P: OptimizerValue> ZoomInterval<P> {
         }
     }
 
-    /// Returns an interior point using cubic interpolation, quadratic interpolation, or bisection in that order.
+    /// Estimates an interior minimum. Prefer a cubic estimate, then a quadratic estimate, and bisect when neither
+    /// clears the endpoint margins.
     fn middle(&self) -> Result<P, OptimizerError> {
         let delta = Sub::sub(&self.high, &self.low)?.abs()?;
         let left = self.high.min(&self.low)?;
@@ -976,13 +1034,14 @@ impl<P: OptimizerValue> ZoomInterval<P> {
         let quadratic = quadratic_minimum(&self.low, &self.value_low, &self.slope_low, &self.high, &self.value_high)?;
         let bisection = Div::div(&Add::add(&self.low, &self.high)?, &delta.fill_like(2f64)?)?;
 
-        // Require a margin at either end of the interval to ensure that each iteration makes progress.
+        // A cubic estimate must clear 20% of the interval at each end and a quadratic estimate must clear 10%. These
+        // margins keep successive trials from crowding an endpoint.
         let use_cubic = within(&cubic, &left, &right, &Mul::mul(&delta.fill_like(0.2)?, &delta)?)?;
         let use_quadratic = within(&quadratic, &left, &right, &Mul::mul(&delta.fill_like(0.1)?, &delta)?)?;
         Ok(use_cubic.select(&cubic, &use_quadratic.select(&quadratic, &bisection)?)?)
     }
 
-    /// Selects the next interval according to whether the search is already zooming.
+    /// Keeps the refined interval if zooming has already begun and the new bracket otherwise.
     fn select(bracketed: &P, zoom: Self, bracket: Self) -> Result<Self, OptimizerError> {
         Ok(Self {
             low: bracketed.select(&zoom.low, &bracket.low)?,
@@ -996,7 +1055,7 @@ impl<P: OptimizerValue> ZoomInterval<P> {
     }
 }
 
-/// Returns the initial step count and a scalar zero in the widest statistic data type of `parameters`.
+/// Creates a rank-0 `i32` trial count and a scalar zero in the widest statistic data type of `parameters`.
 fn initial_scalars<P: OptimizerValue, S: Parameterized<P>>(
     name: &str,
     parameters: &S,
@@ -1007,13 +1066,13 @@ fn initial_scalars<P: OptimizerValue, S: Parameterized<P>>(
     Ok((count, scalar))
 }
 
-/// Returns the previous step or the initial guess of one after a search that could not move.
+/// Reuses a positive step size and substitutes `1` when the previous search could not move.
 fn positive_guess<P: OptimizerValue>(previous: &P) -> Result<P, OptimizerError> {
     let positive = previous.compare(&previous.fill_like(0f64)?, ComparisonDirection::GreaterThan)?;
     Ok(positive.select(previous, &previous.fill_like(1f64)?)?)
 }
 
-/// Scales an update in its statistic data type and rounds it to the data type returned to the caller.
+/// Multiplies one update by `stepsize` in its statistic data type, then rounds back to the incoming data type.
 fn scale_update<P: OptimizerValue>(update: &P, stepsize: &P) -> Result<P, OptimizerError> {
     let data_type = update.r#type().data_type();
     let precision = statistic_data_type(data_type);
@@ -1021,8 +1080,8 @@ fn scale_update<P: OptimizerValue>(update: &P, stepsize: &P) -> Result<P, Optimi
     Ok(convert_to(&scaled, data_type)?)
 }
 
-/// Scales the updates by the chosen step size. A failed search returns explicit zeros because multiplying a non-finite
-/// direction by zero would still give NaN.
+/// Scales all incoming updates by the selected step size. For a zero step, select explicit zeros because multiplying a
+/// non-finite direction by zero would still produce NaN.
 fn scale_updates<P: OptimizerValue>(mut updates: Vec<P>, stepsize: &P) -> Result<Vec<P>, OptimizerError> {
     let zero = stepsize.compare(&stepsize.fill_like(0f64)?, ComparisonDirection::Equal)?;
     for update in &mut updates {
@@ -1031,7 +1090,7 @@ fn scale_updates<P: OptimizerValue>(mut updates: Vec<P>, stepsize: &P) -> Result
     Ok(updates)
 }
 
-/// Applies exactly the rounded updates that the caller would receive if this trial were selected.
+/// Builds a trial point using the same rounding as [`apply_updates`](crate::apply_updates) on the returned updates.
 fn trial_parameters<P: OptimizerValue, S: Parameterized<P>>(
     parameters: &S,
     updates: &[P],
@@ -1045,21 +1104,22 @@ fn trial_parameters<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(parameters.parameter_structure(), candidate)?)
 }
 
-/// Returns the positive part of a criterion residual, treating either infinity and NaN as failed trials.
+/// Returns `max(residual, 0)` for a finite residual. NaN and either sign of infinity give positive infinity so they
+/// cannot pass a finite tolerance.
 fn search_error<P: OptimizerValue>(residual: &P) -> Result<P, OptimizerError> {
     let infinity = residual.fill_like(f64::INFINITY)?;
     let finite = residual.abs()?.compare(&infinity, ComparisonDirection::LessThan)?;
     Ok(finite.select(&residual.max(&residual.fill_like(0f64)?)?, &infinity)?)
 }
 
-/// Returns whether `point` lies strictly inside `[left + margin, right - margin]`.
+/// Returns whether `left + margin < point < right − margin`.
 fn within<P: OptimizerValue>(point: &P, left: &P, right: &P, margin: &P) -> Result<P, OptimizerError> {
     let above = point.compare(&Add::add(left, margin)?, ComparisonDirection::GreaterThan)?;
     Ok(above.and(&point.compare(&Sub::sub(right, margin)?, ComparisonDirection::LessThan)?)?)
 }
 
-/// Returns the local minimizer of the cubic that interpolates the value `fa` and slope `fpa` at `a` and the values `fb`
-/// at `b` and `fc` at `c`. The result can be NaN or infinite when there is no such minimizer.
+/// Returns the local minimizer of the cubic with value `fa` and slope `fpa` at `a` and values `fb` at `b` and `fc` at
+/// `c`. A degenerate fit can give NaN or infinity, which fails the interior point test.
 fn cubic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P, c: &P, fc: &P) -> Result<P, OptimizerError> {
     let db = Sub::sub(b, a)?;
     let dc = Sub::sub(c, a)?;
@@ -1083,7 +1143,8 @@ fn cubic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P, c: &P
     Ok(Add::add(a, &Div::div(&numerator, &Mul::mul(&a.fill_like(3f64)?, &cubic)?)?)?)
 }
 
-/// Returns the minimizer of the quadratic with value `fa` and slope `fpa` at `a` and value `fb` at `b`.
+/// Returns the stationary point of the quadratic with value `fa` and slope `fpa` at `a` and value `fb` at `b`. A
+/// vanishing curvature can give a non-finite estimate, so the caller checks the result before using it.
 fn quadratic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P) -> Result<P, OptimizerError> {
     let db = Sub::sub(b, a)?;
     let curvature = Div::div(&Sub::sub(&Sub::sub(fb, fa)?, &Mul::mul(fpa, &db)?)?, &Mul::mul(&db, &db)?)?;
@@ -1102,7 +1163,7 @@ mod tests {
     use super::*;
 
     /// Returns the value of the quadratic objective `Σᵢ xᵢ²` at the single vector leaf of `parameters`.
-    // Objectives take the parameter structure itself (i.e., `&Vec<Array>`), so the reference cannot be a slice.
+    // The objective must accept the same type as the parameters, so it borrows a `Vec<Array>` here.
     #[allow(clippy::ptr_arg)]
     fn quadratic(parameters: &Vec<Array>) -> Result<Array, OptimizerError> {
         Ok(Mul::mul(&parameters[0], &parameters[0])?.reduce(&[0], ReductionKind::Sum)?)
@@ -1113,7 +1174,7 @@ mod tests {
         vec![Mul::mul(&parameters[0].fill_like(2f64).unwrap(), &parameters[0]).unwrap()]
     }
 
-    /// Returns the value and the gradients of [`quadratic`] at `parameters`.
+    /// Returns the value and gradient of [`quadratic`] at `parameters`.
     fn quadratic_with_gradients(parameters: &Vec<Array>) -> Result<(Array, Vec<Array>), OptimizerError> {
         Ok((quadratic(parameters)?, quadratic_gradients(parameters)))
     }
@@ -1168,7 +1229,7 @@ mod tests {
             vec!["$.learning_rate", "$.value", "$.info.linesearch_step_count", "$.info.decrease_error"],
         );
 
-        // A later `f64` leaf also determines the precision of the search.
+        // A later `f64` parameter sets the search precision even when the first leaf uses `f32`.
         let parameters = (Array::scalar(0f32).unwrap(), Array::scalar(1f64).unwrap());
         let state = ScaleByBacktrackingLinesearch::new(15).initialize(&parameters).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(1.0f64).unwrap());
@@ -1177,9 +1238,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_backtracking_linesearch_update() {
-        // On `f(x) = x₁² + x₂²` at `x = (1, 2)` with the direction `u = -∇f(x) = (-2, -4)`, the slope is `-20`. The
-        // first learning rate is `min(1.5 · 1, 1) = 1`, at which `f(x + u) = 5` is not less than `5 - 1 · 1e-4 · 20`,
-        // so the search tries `0.8`, at which `f = 0.6² + 1.2² = 1.8` is accepted.
+        // For `f(x) = x₁² + x₂²` at `x = (1, 2)`, the direction `u = −∇f(x) = (−2, −4)` gives a slope of `−20`. The
+        // first guess `min(1.5 · 1, 1) = 1` leaves the value at `5`, above the bound `5 − 1 · 1e-4 · 20`. The next
+        // trial `0.8` passes with `f = 0.6² + 1.2² = 1.8`.
         let linesearch = ScaleByBacktrackingLinesearch::new(15);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
@@ -1198,8 +1259,8 @@ mod tests {
         assert_eq!(state.info().decrease_error(), &Array::scalar(0.0f32).unwrap());
         assert!((state.value().elements::<f32>().unwrap()[0] - 1.8).abs() < 1e-5);
 
-        // The next search starts from `min(1.5 · 0.8, 1) = 1` at `x = (-0.6, -1.2)`, where `x - ∇f(x) = (0.6, 1.2)` has
-        // the same value, so it backtracks once more to `0.8`.
+        // The next guess is `min(1.5 · 0.8, 1) = 1`. From `x = (−0.6, −1.2)` this reaches `(0.6, 1.2)` with the same
+        // value, so the search backtracks once more to `0.8`.
         let parameters = apply_updates(parameters, updates).unwrap();
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -1215,8 +1276,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_backtracking_linesearch_update_failure() {
-        // An ascent direction never decreases the objective, so the search tries all `1 + 2` learning rates `1`, `0.8`,
-        // and `0.64` and keeps the last one with a positive decrease error.
+        // On this quadratic the ascent direction fails the test at all three step sizes, `1`, `0.8`, and `0.64`. The
+        // search returns the last one with a positive decrease error.
         let linesearch = ScaleByBacktrackingLinesearch::new(2);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
@@ -1241,7 +1302,7 @@ mod tests {
         let gradient = Array::scalar(2f64).unwrap();
         let mut state = search.initialize(&parameter).unwrap();
 
-        // Neither sign of infinity nor NaN represents a decrease. Keep the value at the retained point.
+        // NaN and either sign of infinity fail the decrease test. The reported value must match the retained point.
         for invalid in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
             let (update, next_state) = search
                 .update(
@@ -1271,7 +1332,7 @@ mod tests {
         assert_eq!(update, Array::scalar(0f64).unwrap());
         assert_eq!(state.value(), &parameter);
 
-        // The next search starts from a positive step and reaches the minimizer of x².
+        // The next search restarts with a positive step and reaches the minimizer of `x²`.
         let (update, state) = search.update(direction.clone(), state, &parameter, &arguments).unwrap();
         assert_eq!(update, direction);
         assert_eq!(state.value(), &Array::scalar(0f64).unwrap());
@@ -1337,7 +1398,7 @@ mod tests {
     #[test]
     fn test_scale_by_backtracking_linesearch_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.chain(optax.scale(-1.0),
-        // optax.scale_by_backtracking_linesearch(max_backtracking_steps=15))`, on the parity quadratic.
+        // optax.scale_by_backtracking_linesearch(max_backtracking_steps=15))` on the parity quadratic.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.4, 3.2, -2.4, -0.0, 1.2, 0.90000004, 4.8, -1.0, 0.6],
             [0.08000002, -1.9200001, 3.3600004, -0.0, 0.23999996, -0.18000011, -2.8800004, 1.0, -0.8400001],
@@ -1434,11 +1495,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_zoom_linesearch_update() {
-        // On `f(x) = x₁² + x₂²` at `x = (1, 2)` with `u = -∇f(x) = (-2, -4)`, the slope is `-20`. The first step size
-        // `1` reaches `(-1, -2)`, where `f = 5` does not decrease enough, so it closes the interval `[0, 1]`. The cubic
-        // interpolation is degenerate (its third point is `0` again), and the quadratic one through `f(0) = 5`, `f'(0)
-        // = -20`, and `f(1) = 5` has its minimum at `0.5`, which reaches the minimizer `(0, 0)`, where both conditions
-        // hold.
+        // For `f(x) = x₁² + x₂²` at `x = (1, 2)`, the direction `u = −∇f(x) = (−2, −4)` gives a slope of `−20`. A step
+        // of `1` reaches `(−1, −2)` with unchanged value `5`, giving the bracket `[0, 1]`. The cubic repeats the point
+        // `0`, so the quadratic determines the next trial. With values `5` at both ends and initial slope `−20`, its
+        // minimum is at `0.5`. This step reaches `(0, 0)` and satisfies both conditions.
         let linesearch = ScaleByZoomLinesearch::new(20).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
@@ -1459,8 +1519,8 @@ mod tests {
         assert_eq!(state.info().decrease_error(), &Array::scalar(0.0f32).unwrap());
         assert_eq!(state.info().curvature_error(), &Array::scalar(0.0f32).unwrap());
 
-        // With the initial guess `Keep`, the next search starts from `0.5`, which is accepted at once from the same
-        // parameters, while `One` starts from `1` again.
+        // Repeat from the same parameters to isolate the initial guess. `Keep` succeeds at `0.5` immediately, while
+        // `One` needs another interpolation.
         let (_, kept) = linesearch.update(direction.clone(), state.clone(), &parameters, &arguments).unwrap();
         assert_eq!(kept.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
         let linesearch = linesearch.with_initial_guess_strategy(InitialGuessStrategy::One);
@@ -1470,10 +1530,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_zoom_linesearch_update_failure() {
-        // With the ascent direction `u = ∇f(x) = (2, 4)`, the step size `1` (where `f = 45`) closes the interval `[0,
-        // 1]`, whose quadratic interpolation has its minimum at `-0.5`, outside of the interval, so the search bisects
-        // it to `0.5` (where `f = 20`) and then to `0.25` (where `f = 11.25`). It fails after its three step sizes
-        // without a safe step size and so makes the unsafe step `0.25`.
+        // Along the ascent direction `u = ∇f(x) = (2, 4)`, a step of `1` gives `f = 45` and brackets `[0, 1]`. The
+        // quadratic has its minimum at `−0.5` outside that interval. Bisection tries `0.5` with `f = 20` and `0.25`
+        // with `f = 11.25`. All three trials miss sufficient decrease, so the search returns the last finite trial at
+        // `0.25`.
         let linesearch = ScaleByZoomLinesearch::new(3).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
@@ -1490,7 +1550,7 @@ mod tests {
         assert_eq!(state.value(), &Array::scalar(11.25f32).unwrap());
         assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
 
-        // An objective that is NaN everywhere is outside of its domain, so the search falls back to the step size `0`.
+        // Every trial returns NaN. A zero step must retain the original value and gradients.
         let objective = |parameters: &Vec<Array>| -> Result<(Array, Vec<Array>), OptimizerError> {
             Ok((quadratic(parameters)?.fill_like(f64::NAN)?, quadratic_gradients(parameters)))
         };
@@ -1506,7 +1566,7 @@ mod tests {
         assert_eq!(state.value(), &Array::scalar(5.0f32).unwrap());
         assert_eq!(state.gradients(), &objective_gradients);
 
-        // A zero step does not trap the next search at zero when reusing the previous step size.
+        // After a zero step, `Keep` restarts from `1` so that the next search can move.
         let arguments = arguments.with_value_and_gradient_function(&quadratic_with_gradients);
         let (_, state) = linesearch.update(direction, state, &parameters, &arguments).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(0.5f32).unwrap());
@@ -1527,8 +1587,9 @@ mod tests {
             .with_value_and_gradient_function(&objective);
         let (expected_value, expected_gradient) = objective(&direction).unwrap();
 
-        // Both searches exhaust their two trials. Step two has sufficient decrease but is worse than step one. Step
-        // three fails sufficient decrease. All diagnostics must describe step one in both cases.
+        // Each search has two trials. A second step size of `2` passes the decrease test with a worse value than the
+        // first. A step size of `3` fails the test. In both cases the value, gradient, and errors must describe the
+        // first step, and the count must include both trials.
         for factor in [2.0, 3.0] {
             let search = ScaleByZoomLinesearch::new(2)
                 .unwrap()
@@ -1560,7 +1621,7 @@ mod tests {
             .with_value_and_gradient_function(&objective);
         let state = search.initialize(&parameter).unwrap();
 
-        // The step is rounded to `f32` before it is added to the `f64` parameter.
+        // The trial point must include the rounding of the `f32` update before addition to the `f64` parameter.
         let (update, state) = search.update(Array::scalar(-3f32).unwrap(), state, &parameter, &arguments).unwrap();
         let (applied_value, applied_gradient) = objective(&apply_updates(parameter, update).unwrap()).unwrap();
         assert_eq!(state.value(), &applied_value);
@@ -1595,7 +1656,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_zoom_linesearch_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.chain(optax.scale(-1.0), optax.scale_by_zoom_linesearch(max_linesearch_steps=15))`, on
+        // Optax 9ecde04b: `optax.chain(optax.scale(-1.0), optax.scale_by_zoom_linesearch(max_linesearch_steps=15))` on
         // the parity quadratic.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.23721394, 1.8977115, -1.4232836, -0.0, 0.7116418, 0.53373134, 2.8465672, -0.59303486, 0.3558209],

@@ -107,8 +107,8 @@ impl<Sc: Schedule> SignSgd<Sc> {
         Ok(self)
     }
 
-    /// Stores the gradient average in `data_type` between steps. By default, `F64` parameters use `F64` storage and all
-    /// others use `F32`. This setting takes effect only when [`Self::with_momentum`] enables Signum. See
+    /// Stores the gradient average in `data_type` between steps. By default, `f64` parameters use `f64` storage and all
+    /// others use `f32`. This setting takes effect only when [`Self::with_momentum`] enables Signum. See
     /// [`Ema::with_accumulator_data_type`].
     ///
     /// # Errors

@@ -1,8 +1,8 @@
 //! Choose a stochastic gradient descent rule based on the information available at each step.
 //!
 //! [`Sgd`] follows the current gradient and can carry a running trace of past gradients. [`OptimisticGradientDescent`]
-//! uses just the previous gradient to extrapolate the next direction. [`NoisySgd`] adds Gaussian noise before applying
-//! the learning rate, so its leaves need the [`Random`] capability.
+//! extrapolates from the current and previous gradients. [`NoisySgd`] adds Gaussian noise before applying the learning
+//! rate, so its leaves need the [`Random`] capability.
 //!
 //! If you also know the current objective value, [`PolyakSgd`] can choose a step size from the gap to a target minimum.
 //! Pass that value to [`UpdateArguments::with_value`] on each step. All four rules take a [`Schedule`], which can be an
@@ -22,8 +22,8 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Sgd`] for parameter structure `S`. The schedule always has a step count. Only optimizers with
-    /// momentum keep a trace of past gradients.
+    /// State of [`Sgd`] for parameters of type `S`. The schedule always has a step count. Only optimizers with momentum
+    /// keep a trace of past gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SgdState<P, S> with family SgdStateFamily {
         /// One [`Trace`] state when momentum is enabled, otherwise empty.
@@ -48,9 +48,9 @@ impl<P: Parameter, S> SgdState<P, S> {
     }
 }
 
-/// Stochastic gradient descent with optional heavy ball momentum from
-/// [Polyak (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or Nesterov momentum from
-/// [Sutskever et al. (2013)](https://proceedings.mlr.press/v28/sutskever13.html).
+/// Stochastic gradient descent with optional heavy ball momentum from [Polyak
+/// (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or Nesterov momentum from [Sutskever et al.
+/// (2013)](https://proceedings.mlr.press/v28/sutskever13.html).
 ///
 /// At step `t ≥ 1`, supply the gradient `gₜ` at `θₜ₋₁` and add the returned update `uₜ` to get `θₜ = θₜ₋₁ + uₜ`.
 /// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1`. Without momentum this gives
@@ -69,8 +69,8 @@ impl<P: Parameter, S> SgdState<P, S> {
 /// to the update. [`Self::with_accumulator_data_type`] changes only the storage type of `mₜ`.
 ///
 /// The learning rate scales the trace after it accumulates the current gradient. Changing the rate therefore rescales
-/// the contributions of past gradients too. Use a state initialized with the same momentum setting. If only one of the
-/// optimizer and its state has momentum, the update returns [`OptimizerError::StructureMismatch`].
+/// the contributions of past gradients too. If you enable or disable momentum, initialize a matching state. Reusing the
+/// old state returns [`OptimizerError::StructureMismatch`].
 ///
 /// # References
 ///
@@ -198,7 +198,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Sgd<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`NoisySgd`] for parameter structure `S`. To resume the noise sequence, restore the generator state as
+    /// State of [`NoisySgd`] for parameters of type `S`. To resume the noise sequence, restore the generator state as
     /// well as both step counts.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct NoisySgdState<P, S> with family NoisySgdStateFamily and marker leaf {
@@ -224,9 +224,8 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
     }
 }
 
-/// Noisy SGD adds Gaussian noise to the gradient before scaling it by the learning rate, following
-/// [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807). Consequently, changing the rate scales both the
-/// gradient and the noise.
+/// Noisy SGD adds Gaussian noise to the gradient before scaling it by the learning rate, following [Neelakantan et al.
+/// (2015)](https://arxiv.org/abs/1511.06807). Consequently, changing the rate scales both the gradient and the noise.
 ///
 /// At step `t ≥ 1`, each leaf receives independent standard normal samples `ξₜ` with the shape of its gradient `gₜ` at
 /// `θₜ₋₁`. The standard deviation `σₜ` depends on the variance scale `ν` and decay exponent `γ`.
@@ -299,7 +298,7 @@ impl<P: OptimizerValue + Random, Sc: Schedule> Optimizer<P> for NoisySgd<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`OptimisticGradientDescent`] for parameter structure `S`. The first step has no previous gradient, so
+    /// State of [`OptimisticGradientDescent`] for parameters of type `S`. The first step has no previous gradient, so
     /// it needs a separate flag.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct OptimisticGradientDescentState<P, S> with family OptimisticGradientDescentStateFamily {
@@ -325,9 +324,9 @@ impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
     }
 }
 
-/// Optimistic gradient descent for min-max problems, following
-/// [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511). [`ScaleByOptimisticGradient`] combines the current
-/// gradient with its change since the previous step.
+/// Optimistic gradient descent for min-max problems, following [Mokhtari et al.
+/// (2019)](https://arxiv.org/abs/1901.08511). [`ScaleByOptimisticGradient`] combines the current gradient with its
+/// change since the previous step.
 ///
 /// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The coefficient `α` weights that gradient and `β` weights the
 /// difference `gₜ − gₜ₋₁`. [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and
@@ -423,7 +422,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for OptimisticGradientDescent
 }
 
 parameterized_state! {
-    /// State of [`PolyakSgd`] for parameter structure `S`. Only the scaling schedule needs a step count. Each update
+    /// State of [`PolyakSgd`] for parameters of type `S`. Only the scaling schedule needs a step count. Each update
     /// recomputes the Polyak step size from the objective and gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PolyakSgdState<P, S> with family PolyakSgdStateFamily and marker leaf {

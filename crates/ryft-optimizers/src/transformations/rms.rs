@@ -1,11 +1,16 @@
-//! Rescaling by running averages or sums of the squared gradients, which is the core of RMSProp, Adagrad, Adadelta, and
-//! NovoGrad.
+//! Scale gradients by their recent magnitude, their variation around the mean or their full history of squared values.
 //!
-//! [`ScaleByRms`] divides the gradients by the root mean square of their recent values and [`ScaleByStddev`] by their
-//! recent standard deviation, which are the plain and the centered rescalings of RMSProp. [`ScaleByRss`] divides them
-//! by the root of the sum of all their squares, which is the rescaling of Adagrad. [`ScaleByAdadelta`] scales them by
-//! the ratio of the root mean squares of the recent updates and gradients, and [`ScaleByNovoGrad`] normalizes them by a
-//! running average of their squared norms per leaf.
+//! For RMSProp, [`ScaleByRms`] divides each gradient by its recent root mean square. [`ScaleByStddev`] uses the
+//! standard deviation instead. The difference matters for a nearly constant gradient, which can have a large magnitude
+//! but very little variation.
+//!
+//! [`ScaleByRss`] accumulates every squared gradient as in Adagrad. [`ScaleByAdadelta`] also tracks the size of recent
+//! updates to set the scale of the next one. These rules keep separate statistics for each element. [`ScaleByNovoGrad`]
+//! uses one squared norm per leaf to normalize the gradient before applying momentum.
+//!
+//! By default, the state stores statistics in `f64` for `f64` parameters and `f32` otherwise. The transformations
+//! compute statistics in `f64` for `f64` gradients and `f32` otherwise, then return each update in the data type of its
+//! gradient.
 
 use std::marker::PhantomData;
 
@@ -22,65 +27,67 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByRms`], which holds the number of updates applied so far and the exponential moving averages of
-    /// the squared gradients, with the structure `S` of the parameters.
+    /// Step count and moving averages of squared gradients for [`ScaleByRms`]. The averages have the same structure `S`
+    /// and leaf shapes as the parameters. The count advances even when bias correction is disabled.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByRmsState<P, S> with family ScaleByRmsStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the squared gradients, with the structure of the parameters.
+        /// Exponential moving averages of the squared gradients before bias correction.
         second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByRmsState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the squared gradients, with the structure of the parameters.
+    /// Returns the moving averages of the squared gradients before bias correction.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that divides gradients by the root mean square of their recent values. It implements the RMSProp
-/// rescaling of [Hinton (2012)](https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf).
+/// Divides each gradient by its recent root mean square, as in RMSProp by [Hinton
+/// (2012)](https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf).
 ///
-/// For a gradient `g`, it updates `v = (1 - β) · g² + β · v` (from the initial scale `v₀`) and returns `g / √(v̂ + ε)`,
-/// or `g / (√v̂ + ε)` when `ε` is added outside the square root, where `v̂` is `v` or, with bias correction at the step
-/// count `t`, `v / (1 - βᵗ)`. The defaults are `β = 0.9`, `ε = 1e-8`, and `v₀ = 0`, with `ε` inside the square root and
-/// without bias correction. Note that the state always holds a step count, even without bias correction.
+/// For a gradient element `g`, the moving average starts at `v₀` and follows `v = (1 - β) · g² + β · v`. By default,
+/// the estimate `v̂` is `v` itself. With bias correction, `v̂ = v / (1 - βᵗ)` at step `t`, starting at `1`.
+///
+/// The update is `g / √(v̂ + ε)`. Moving `ε` outside the square root gives `g / (√v̂ + ε)`. For small estimates the
+/// placement matters. At `v̂ = 0` and `ε = 1e-8`, the two denominators are `1e-4` and `1e-8`, respectively.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRms {
-    /// Decay rate `β` of the moving averages.
+    /// Decay rate `β` for the moving average of the squared gradients.
     decay: f64,
 
-    /// Term `ε` that is added for numerical stability.
+    /// Offset `ε` in the denominator.
     epsilon: f64,
 
-    /// Initial value `v₀` of the moving averages.
+    /// Initial value `v₀` of each second moment.
     initial_scale: f64,
 
-    /// Whether `ε` is added inside the square root rather than to it.
+    /// Whether to add `ε` before taking the square root.
     epsilon_in_sqrt: bool,
 
-    /// Whether the moving averages are corrected for their initialization bias.
+    /// Whether to correct the second moment for its initial bias.
     bias_correction: bool,
 }
 
 impl ScaleByRms {
-    /// Creates a new [`ScaleByRms`] with the default hyperparameters.
+    /// Creates a [`ScaleByRms`] with `β = 0.9`, `v₀ = 0` and `ε = 1e-8` inside the square root. Bias correction starts
+    /// disabled.
     #[inline]
     pub fn new() -> Self {
         Self { decay: 0.9, epsilon: 1e-8, initial_scale: 0.0, epsilon_in_sqrt: true, bias_correction: false }
     }
 
-    /// Returns this transformation with `decay` as the decay rate of its moving averages.
+    /// Sets the decay rate for the squared gradients. A larger `decay` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -91,7 +98,8 @@ impl ScaleByRms {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added for numerical stability.
+    /// Sets the offset in the denominator. A positive `epsilon` prevents division by zero.
+    /// [`Self::with_epsilon_in_sqrt`] controls where to add it.
     ///
     /// # Errors
     ///
@@ -102,7 +110,8 @@ impl ScaleByRms {
         Ok(self)
     }
 
-    /// Returns this transformation with `initial_scale` as the initial value of its moving averages.
+    /// Starts each second moment at `initial_scale`. A larger initial value reduces the magnitude of the first few
+    /// updates.
     ///
     /// # Errors
     ///
@@ -113,47 +122,47 @@ impl ScaleByRms {
         Ok(self)
     }
 
-    /// Returns this transformation with `ε` added inside the square root when `epsilon_in_sqrt` is `true` and to the
-    /// square root otherwise.
+    /// Adds `ε` inside the square root when `epsilon_in_sqrt` is `true`. For a second moment estimate `v̂`, the
+    /// denominator is then `√(v̂ + ε)`. Otherwise it is `√v̂ + ε`.
     #[inline]
     pub fn with_epsilon_in_sqrt(mut self, epsilon_in_sqrt: bool) -> Self {
         self.epsilon_in_sqrt = epsilon_in_sqrt;
         self
     }
 
-    /// Returns this transformation with the bias correction of its moving averages enabled when `bias_correction` is
-    /// `true`.
+    /// When `bias_correction` is enabled, divides the second moment by `1 - βᵗ` at step `t`. The stored average stays
+    /// uncorrected. The division also scales any contribution from a nonzero initial value.
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
         self.bias_correction = bias_correction;
         self
     }
 
-    /// Returns the decay rate `β` of the moving averages of this transformation.
+    /// Returns the decay rate `β` for the squared gradients.
     #[inline]
     pub fn decay(&self) -> f64 {
         self.decay
     }
 
-    /// Returns the term `ε` that this transformation adds for numerical stability.
+    /// Returns the offset `ε` used in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the initial value `v₀` of the moving averages of this transformation.
+    /// Returns the initial value `v₀` of each second moment.
     #[inline]
     pub fn initial_scale(&self) -> f64 {
         self.initial_scale
     }
 
-    /// Returns whether this transformation adds `ε` inside the square root.
+    /// Returns whether to add `ε` before taking the square root.
     #[inline]
     pub fn epsilon_in_sqrt(&self) -> bool {
         self.epsilon_in_sqrt
     }
 
-    /// Returns whether this transformation corrects its moving averages for their initialization bias.
+    /// Returns whether to correct the second moment for its initial bias.
     #[inline]
     pub fn bias_correction(&self) -> bool {
         self.bias_correction
@@ -225,14 +234,15 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByStddev`], which holds the update count, the running means of the gradients, and their centered
-    /// second moments, with the structure `S` of the parameters.
+    /// Step count, means and centered second moments for [`ScaleByStddev`]. Both sets of statistics have the same
+    /// structure `S` and leaf shapes as the parameters. With bias correction enabled, the state stores the corrected
+    /// mean and keeps the centered second moment before correction.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByStddevState<P, S> with family ScaleByStddevStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Running means of the gradients, including bias correction when enabled.
+        /// Running gradient means, including bias correction when enabled.
         first_moments: S,
 
         /// Centered second moments before bias correction.
@@ -241,58 +251,65 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> ScaleByStddevState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the running means of the gradients, including bias correction when enabled.
+    /// Returns the running gradient means, including bias correction when enabled.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the centered second moments. With bias correction, divide these by `1 − βᵗ` to get the variances.
+    /// Returns the centered second moments. With bias correction enabled, divide by `1 - βᵗ` at step `t` to obtain the
+    /// variances, where `β` is the decay rate. Otherwise the stored values are already the variances.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that divides gradients by their recent standard deviation. It implements the centered RMSProp
-/// rescaling of [Graves (2013)](https://arxiv.org/abs/1308.0850).
+/// Divides each gradient by its recent standard deviation, as in centered RMSProp by [Graves
+/// (2013)](https://arxiv.org/abs/1308.0850).
 ///
-/// For a gradient `g`, it updates `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v` and returns `g / √(v̂ - m̂²
-/// + ε)`, or `g / (√(v̂ - m̂²) + ε)` when `ε` is added outside the square root, where the estimates are the moving
-/// averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. To preserve small variances,
-/// the state tracks the mean and the centered second moment directly. The defaults are those of [`ScaleByRms`].
+/// For a gradient element `g`, consider the moving averages `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v`.
+/// With bias correction enabled, divide each average by `1 - βᵗ` at step `t` to get `m̂` and `v̂`. Otherwise the
+/// estimates are the averages themselves.
+///
+/// The variance is `v̂ - m̂²`. For nearly constant gradients these terms can round to the same value. To preserve small
+/// variances, the state tracks the mean and the centered second moment directly.
+///
+/// Only the denominator changes from [`ScaleByRms`]. The update is `g / √(v̂ - m̂² + ε)` by default, or `g / (√(v̂ -
+/// m̂²) + ε)` with `ε` outside the square root. The numerator remains the original gradient.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByStddev {
-    /// Decay rate `β` of the moving averages.
+    /// Decay rate `β` for both moving averages.
     decay: f64,
 
-    /// Term `ε` that is added for numerical stability.
+    /// Offset `ε` in the denominator.
     epsilon: f64,
 
-    /// Initial value of the moving averages of the squared gradients.
+    /// Initial centered second moment. The mean starts at zero.
     initial_scale: f64,
 
-    /// Whether `ε` is added inside the square root rather than to it.
+    /// Whether to add `ε` before taking the square root.
     epsilon_in_sqrt: bool,
 
-    /// Whether the moving averages are corrected for their initialization bias.
+    /// Whether to correct both estimates for their initial bias.
     bias_correction: bool,
 }
 
 impl ScaleByStddev {
-    /// Creates a new [`ScaleByStddev`] with the default hyperparameters.
+    /// Creates a [`ScaleByStddev`] with the same defaults as [`ScaleByRms`]. The decay is `0.9`, both moments start at
+    /// zero, `ε = 1e-8` goes inside the square root and bias correction starts disabled.
     #[inline]
     pub fn new() -> Self {
         Self { decay: 0.9, epsilon: 1e-8, initial_scale: 0.0, epsilon_in_sqrt: true, bias_correction: false }
     }
 
-    /// Returns this transformation with `decay` as the decay rate of its moving averages.
+    /// Sets the decay rate for the mean and centered second moment. A larger `decay` gives past gradients more weight.
     ///
     /// # Errors
     ///
@@ -303,7 +320,8 @@ impl ScaleByStddev {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added for numerical stability.
+    /// Sets the offset in the denominator. A positive `epsilon` prevents division by zero when the gradient has no
+    /// variation. [`Self::with_epsilon_in_sqrt`] controls where to add it.
     ///
     /// # Errors
     ///
@@ -314,8 +332,8 @@ impl ScaleByStddev {
         Ok(self)
     }
 
-    /// Returns this transformation with `initial_scale` as the initial value of its moving averages of the squared
-    /// gradients.
+    /// Starts each centered second moment at `initial_scale`. The mean still starts at zero. A positive initial value
+    /// contributes to the first variance estimate even with bias correction enabled.
     ///
     /// # Errors
     ///
@@ -326,47 +344,47 @@ impl ScaleByStddev {
         Ok(self)
     }
 
-    /// Returns this transformation with `ε` added inside the square root when `epsilon_in_sqrt` is `true` and to the
-    /// square root otherwise.
+    /// Adds `ε` inside the square root when `epsilon_in_sqrt` is `true`. For variance `v`, the denominator is then `√(v
+    /// + ε)`. Otherwise it is `√v + ε`.
     #[inline]
     pub fn with_epsilon_in_sqrt(mut self, epsilon_in_sqrt: bool) -> Self {
         self.epsilon_in_sqrt = epsilon_in_sqrt;
         self
     }
 
-    /// Returns this transformation with the bias correction of its moving averages enabled when `bias_correction` is
-    /// `true`.
+    /// Enables bias correction of the mean and variance when `bias_correction` is `true`. With a zero initial scale,
+    /// the first corrected mean equals the first gradient and the first variance is zero.
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
         self.bias_correction = bias_correction;
         self
     }
 
-    /// Returns the decay rate `β` of the moving averages of this transformation.
+    /// Returns the decay rate `β` for the mean and centered second moment.
     #[inline]
     pub fn decay(&self) -> f64 {
         self.decay
     }
 
-    /// Returns the term `ε` that this transformation adds for numerical stability.
+    /// Returns the offset `ε` used in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the initial value of the moving averages of the squared gradients of this transformation.
+    /// Returns the initial value of each centered second moment.
     #[inline]
     pub fn initial_scale(&self) -> f64 {
         self.initial_scale
     }
 
-    /// Returns whether this transformation adds `ε` inside the square root.
+    /// Returns whether to add `ε` before taking the square root.
     #[inline]
     pub fn epsilon_in_sqrt(&self) -> bool {
         self.epsilon_in_sqrt
     }
 
-    /// Returns whether this transformation corrects its moving averages for their initialization bias.
+    /// Returns whether to correct the mean and variance for their initial bias.
     #[inline]
     pub fn bias_correction(&self) -> bool {
         self.bias_correction
@@ -402,8 +420,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
 
-        // The previous samples have total weight β · (1 − βᵗ⁻¹). Adding the current sample's weight gives 1 − βᵗ and
-        // makes the first sample's share exactly one, even with a decay close to one.
+        // Earlier samples carry total weight `β · (1 - βᵗ⁻¹)`. Adding the current weight `1 - β` gives `1 - βᵗ` and
+        // makes the first sample's share exactly one, even when `β` is close to one.
         let count = increment_count(&state.count)?;
         let weights = if self.bias_correction {
             let previous = bias_correction(&convert_to(&state.count, DataType::F32)?, self.decay)?;
@@ -437,8 +455,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
                 None => (gradient.fill_like(1.0 - self.decay)?, gradient.fill_like(self.decay)?),
             };
 
-            // Update the centered moment with the squared distance from the old mean. Subtracting the squared mean from
-            // the raw second moment would lose the variance of nearly constant gradients.
+            // Using the squared distance from the old mean preserves small variances. Subtracting the squared mean from
+            // the raw second moment can lose them when gradients are nearly constant.
             let first_moment = Add::add(&mean, &Mul::mul(&current, &delta)?)?;
             let deviation = Mul::mul(&Mul::mul(&previous, &delta)?, &delta)?;
             let second_moment = update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.decay)?;
@@ -462,45 +480,47 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByRss`], which holds the sums of the squared gradients with the structure `S` of the parameters.
+    /// Cumulative sums of squared gradients for [`ScaleByRss`], with the same structure `S` and leaf shapes as the
+    /// parameters. Each sum includes its initial accumulator value.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByRssState<P, S> with family ScaleByRssStateFamily and marker leaf {
-        /// Sums of the squared gradients (starting at the initial accumulator value), with the structure of the
-        /// parameters.
+        /// One running sum of squared gradients per element.
         sum_of_squares: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByRssState<P, S> {
-    /// Returns the sums of the squared gradients, with the structure of the parameters.
+    /// Returns the sums of squared gradients, including the initial accumulator value.
     #[inline]
     pub fn sum_of_squares(&self) -> &S {
         &self.sum_of_squares
     }
 }
 
-/// Transformation that divides gradients by the square root of the sum of their squares. It implements the Adagrad
-/// rescaling of [Duchi et al. (2011)](https://jmlr.org/papers/v12/duchi11a.html).
+/// Divides each gradient by the square root of its cumulative sum of squares, as in Adagrad by [Duchi et al.
+/// (2011)](https://jmlr.org/papers/v12/duchi11a.html).
 ///
-/// For a gradient `g`, it updates `s = g² + s` (from the initial accumulator value) and returns `g / √(s + ε)` where
-/// `s` is positive and `0` elsewhere. The defaults are an initial accumulator value of `0.1` and `ε = 1e-7`.
+/// For a gradient element `g`, the sum starts at the configured accumulator value and grows by `s = s + g²`. Earlier
+/// gradients retain their full weight, so the denominator never decreases. The update is `g / √(s + ε)` when `s > 0`
+/// and zero otherwise, even when `ε` is zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRss {
-    /// Initial value of the sums of squares.
+    /// Initial value of each sum of squares.
     initial_accumulator_value: f64,
 
-    /// Term `ε` that is added to the sums of squares inside the square root.
+    /// Offset `ε` added inside the square root.
     epsilon: f64,
 }
 
 impl ScaleByRss {
-    /// Creates a new [`ScaleByRss`] with the default hyperparameters.
+    /// Creates a [`ScaleByRss`] with an initial accumulator value of `0.1` and `ε = 1e-7`.
     #[inline]
     pub fn new() -> Self {
         Self { initial_accumulator_value: 0.1, epsilon: 1e-7 }
     }
 
-    /// Returns this transformation with `initial_accumulator_value` as the initial value of its sums of squares.
+    /// Starts every sum of squares at `initial_accumulator_value`. A positive value contributes to the denominator from
+    /// the first update onward.
     ///
     /// # Errors
     ///
@@ -511,8 +531,7 @@ impl ScaleByRss {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the sums of squares inside the square
-    /// root.
+    /// Adds `epsilon` inside the square root. The stored sum of squares excludes this offset.
     ///
     /// # Errors
     ///
@@ -523,13 +542,13 @@ impl ScaleByRss {
         Ok(self)
     }
 
-    /// Returns the initial value of the sums of squares of this transformation.
+    /// Returns the initial value of each sum of squares.
     #[inline]
     pub fn initial_accumulator_value(&self) -> f64 {
         self.initial_accumulator_value
     }
 
-    /// Returns the term `ε` that this transformation adds to the sums of squares inside the square root.
+    /// Returns the offset `ε` added inside the square root.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
@@ -592,55 +611,59 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByAdadelta`], which holds the exponential moving averages of the squared gradients and of the
-    /// squared updates, with the structure `S` of the parameters.
+    /// Moving averages of squared gradients and squared updates for [`ScaleByAdadelta`]. Both start at zero and have
+    /// the same structure `S` and leaf shapes as the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAdadeltaState<P, S> with family ScaleByAdadeltaStateFamily and marker leaf {
-        /// Exponential moving averages of the squared gradients, with the structure of the parameters.
+        /// Moving averages of the squared gradients.
         squared_gradient_averages: S,
 
-        /// Exponential moving averages of the squared updates, with the structure of the parameters.
+        /// Moving averages of the squared updates before any later transformations.
         squared_update_averages: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByAdadeltaState<P, S> {
-    /// Returns the exponential moving averages of the squared gradients, with the structure of the parameters.
+    /// Returns the exponential moving averages of the squared gradients.
     #[inline]
     pub fn squared_gradient_averages(&self) -> &S {
         &self.squared_gradient_averages
     }
 
-    /// Returns the exponential moving averages of the squared updates, with the structure of the parameters.
+    /// Returns the exponential moving averages of the squared updates as computed by [`ScaleByAdadelta`], before any
+    /// later transformations.
     #[inline]
     pub fn squared_update_averages(&self) -> &S {
         &self.squared_update_averages
     }
 }
 
-/// Transformation that scales gradients by the ratio of the root mean squares of recent updates and gradients. It
-/// implements the Adadelta rescaling of [Zeiler (2012)](https://arxiv.org/abs/1212.5701).
+/// Scales gradients by the ratio of the root mean squares of recent updates and gradients, as in Adadelta by [Zeiler
+/// (2012)](https://arxiv.org/abs/1212.5701).
 ///
-/// For a gradient `g`, it updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`, returns the update `u = (√(E[Δ²] + ε) / √(E[g²] +
-/// ε)) · g` with the average `E[Δ²]` of the previous squared updates, and then updates `E[Δ²] = (1 - ρ) · u² + ρ ·
-/// E[Δ²]`. The defaults are `ρ = 0.9` and `ε = 1e-6`.
+/// For a gradient element `g`, Adadelta first updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`. The denominator therefore
+/// includes the current gradient, while the numerator uses only previous updates. The result is `u = (√(E[Δ²] + ε) /
+/// √(E[g²] + ε)) · g`.
+///
+/// Adadelta then records `E[Δ²] = (1 - ρ) · u² + ρ · E[Δ²]` for the next step. Any later scaling of `u`, such as
+/// applying a learning rate, leaves this average unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdadelta {
-    /// Decay rate `ρ` of the moving averages.
+    /// Decay rate `ρ` shared by both moving averages.
     rho: f64,
 
-    /// Term `ε` that is added inside the square roots.
+    /// Offset `ε` added inside both square roots.
     epsilon: f64,
 }
 
 impl ScaleByAdadelta {
-    /// Creates a new [`ScaleByAdadelta`] with the default hyperparameters.
+    /// Creates a [`ScaleByAdadelta`] with `ρ = 0.9` and `ε = 1e-6`.
     #[inline]
     pub fn new() -> Self {
         Self { rho: 0.9, epsilon: 1e-6 }
     }
 
-    /// Returns this transformation with `rho` as the decay rate of its moving averages.
+    /// Sets the decay rate for both averages. A larger `rho` gives past gradients and updates more weight.
     ///
     /// # Errors
     ///
@@ -651,7 +674,8 @@ impl ScaleByAdadelta {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added inside the square roots.
+    /// Adds `epsilon` inside both square roots. A positive value keeps the initial numerator nonzero before any squared
+    /// updates have accumulated.
     ///
     /// # Errors
     ///
@@ -662,13 +686,13 @@ impl ScaleByAdadelta {
         Ok(self)
     }
 
-    /// Returns the decay rate `ρ` of the moving averages of this transformation.
+    /// Returns the decay rate `ρ` shared by both moving averages.
     #[inline]
     pub fn rho(&self) -> f64 {
         self.rho
     }
 
-    /// Returns the term `ε` that this transformation adds inside the square roots.
+    /// Returns the offset `ε` added inside both square roots.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
@@ -750,74 +774,74 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByNovoGrad`], which holds the number of updates applied so far, the first moments with the
-    /// structure `S` of the parameters, and the moving averages of the squared norms of the gradients, which have the
-    /// structure of the parameters but rank-0 leaves.
+    /// Step count, momentum and squared norm estimates for [`ScaleByNovoGrad`]. Both sets of statistics have the same
+    /// structure `S` as the parameters. Momentum keeps the full shape of each leaf, while each squared norm estimate is
+    /// a rank-0 array.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByNovoGradState<P, S> with family ScaleByNovoGradStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Momenta of the normalized gradients, with the structure of the parameters.
+        /// Momentum of the normalized gradients, including any weight decay.
         first_moments: S,
 
-        /// Exponential moving averages of the squared norms of the gradient leaves, with the structure of the
-        /// parameters and rank-0 leaves.
+        /// One moving average of the squared gradient norm per leaf.
         second_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByNovoGradState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the momenta of the normalized gradients, with the structure of the parameters.
+    /// Returns the momentum of the normalized gradients, including any weight decay.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared norms of the gradient leaves, which are rank-0.
+    /// Returns the moving averages of the squared gradient norms. Each leaf is a rank-0 array.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 }
 
-/// Transformation that normalizes each gradient leaf using a moving average of its squared norm and accumulates the
-/// normalized gradients with momentum. It implements the NovoGrad rescaling of [Ginsburg et al.
+/// Normalizes each gradient leaf by a single scale before accumulating momentum, as in NovoGrad by [Ginsburg et al.
 /// (2019)](https://arxiv.org/abs/1905.11286).
 ///
-/// For a gradient leaf `g` with the norm `‖g‖` and the parameter `θ`, it updates the rank-0 second moment as `v = ‖g‖²`
-/// at the first update and `v = (1 - β₂) · ‖g‖² + β₂ · v` afterwards, and the first moment as `m = g / (√(v + ε̄) + ε)
-/// + λ · θ` at the first update and `m = β₁ · m + g / (√(v + ε̄) + ε) + λ · θ` afterwards, and returns `m`. The
-/// defaults are `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-8`, `ε̄ = 0`, and a weight decay `λ = 0`.
+/// For a gradient leaf `g`, the first step sets `v = ‖g‖²`, the sum of squares over every axis. Later steps use `v = (1
+/// - β₂) · ‖g‖² + β₂ · v`. Every element of the leaf shares the denominator `√(v + ε̄) + ε`.
+///
+/// NovoGrad adds weight decay after normalization. For parameter `θ`, the contribution to momentum is `a = g / (√(v +
+/// ε̄) + ε) + λ · θ`. The first update sets `m = a`. Subsequent updates accumulate `m = β₁ · m + a`, giving the new
+/// contribution its full weight. The returned update is the stored momentum converted to the gradient data type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByNovoGrad {
-    /// Decay rate `β₁` of the first moments.
+    /// Decay rate `β₁` for momentum.
     beta1: f64,
 
-    /// Decay rate `β₂` of the second moments.
+    /// Decay rate `β₂` for the squared norm of each gradient leaf.
     beta2: f64,
 
-    /// Term `ε` that is added to the square roots of the second moments.
+    /// Offset `ε` added after taking the square root in the denominator.
     epsilon: f64,
 
-    /// Term `ε̄` that is added to the second moments inside the square roots.
+    /// Offset `ε̄` added inside the square root in the denominator.
     epsilon_root: f64,
 
-    /// Weight decay `λ` that is added to the normalized gradients.
+    /// Coefficient `λ` of the parameter added to the normalized gradient.
     weight_decay: f64,
 
-    /// Data type in which the first moments are stored, or [`None`] for the statistic data type of each leaf.
+    /// Momentum storage type, or [`None`] to use the default for each parameter.
     first_moment_data_type: Option<DataType>,
 }
 
 impl ScaleByNovoGrad {
-    /// Creates a new [`ScaleByNovoGrad`] with the default hyperparameters.
+    /// Creates a [`ScaleByNovoGrad`] with `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-8`, `ε̄ = 0` and no weight decay.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -830,7 +854,8 @@ impl ScaleByNovoGrad {
         }
     }
 
-    /// Returns this transformation with `beta1` as the decay rate of its first moments.
+    /// Sets the fraction of the previous momentum to retain. The new contribution keeps its full weight regardless of
+    /// `beta1`.
     ///
     /// # Errors
     ///
@@ -841,7 +866,8 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of its second moments.
+    /// Sets the decay rate for the average squared norm of each gradient leaf. A larger `beta2` gives previous norms
+    /// more weight after the first update.
     ///
     /// # Errors
     ///
@@ -852,7 +878,7 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the square roots of its second moments.
+    /// Adds `epsilon` after taking the square root in the denominator. A positive value prevents division by zero.
     ///
     /// # Errors
     ///
@@ -863,8 +889,8 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to its second moments inside the
-    /// square roots.
+    /// Adds `epsilon_root` inside the square root in the denominator. A positive value keeps the derivative of the
+    /// square root finite at zero.
     ///
     /// # Errors
     ///
@@ -875,8 +901,8 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `weight_decay` as the multiple of the parameters that is added to the
-    /// normalized gradients.
+    /// Adds `weight_decay` times the parameter to the normalized gradient before accumulating momentum. With zero
+    /// weight decay the update does not need the parameter values.
     ///
     /// # Errors
     ///
@@ -887,8 +913,9 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with its first moments stored in `data_type`. The update is the stored first moment
-    /// converted back to the gradient data type.
+    /// Stores momentum in `data_type` between updates. NovoGrad converts the stored momentum to the gradient data type
+    /// to produce the update. Choosing a narrower storage type can therefore round the current update as well as the
+    /// momentum used on the next step.
     ///
     /// # Errors
     ///
@@ -899,38 +926,37 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns the decay rate `β₁` of the first moments of this transformation.
+    /// Returns the momentum decay rate `β₁`.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the second moments of this transformation.
+    /// Returns the decay rate `β₂` for the average squared norm of each gradient leaf.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the term `ε` that this transformation adds to the square roots of its second moments.
+    /// Returns the offset `ε` added after taking the square root in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the term `ε̄` that this transformation adds to its second moments inside the square roots.
+    /// Returns the offset `ε̄` added inside the square root in the denominator.
     #[inline]
     pub fn epsilon_root(&self) -> f64 {
         self.epsilon_root
     }
 
-    /// Returns the weight decay `λ` that this transformation adds to the normalized gradients.
+    /// Returns the coefficient `λ` of the parameter added to the normalized gradient.
     #[inline]
     pub fn weight_decay(&self) -> f64 {
         self.weight_decay
     }
 
-    /// Returns the data type in which this transformation stores its first moments, or [`None`] if it stores them in
-    /// the statistic data type of each leaf.
+    /// Returns the momentum storage type, or [`None`] to use `f64` for `f64` parameters and `f32` otherwise.
     #[inline]
     pub fn first_moment_data_type(&self) -> Option<DataType> {
         self.first_moment_data_type
@@ -991,7 +1017,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
 
             let gradient = convert_to(&gradient, statistic_type)?;
 
-            // Computing the squared norm directly keeps its derivative finite at a zero gradient.
+            // Sum the squares directly. Taking a norm and squaring it would introduce a square root with a singular
+            // derivative at zero.
             let squared_norm = Mul::mul(&gradient, &gradient)?.reduce(&all_axes(&gradient), ReductionKind::Sum)?;
             let second_moment = first_update.select(
                 &squared_norm,
@@ -1015,7 +1042,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
             let accumulated = Add::add(&Mul::mul(&first_moment.fill_like(self.beta1)?, &first_moment)?, &addition)?;
             let first_moment = first_update.select(&addition, &accumulated)?;
 
-            // The updates are the stored first moments, which are converted to their storage data type first.
+            // Round to the storage type before returning the update so it agrees with the momentum kept for the next
+            // step.
             let first_moment = convert_to(&first_moment, first_moment_type)?;
             updates.push(convert_to(&first_moment, data_type)?);
             first_moments.push(first_moment);
@@ -1031,8 +1059,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
     }
 }
 
-/// Returns the scaling factor for [`ScaleByRms`] and [`ScaleByStddev`]. It is `1 / √(value + ε)` when `epsilon_in_sqrt`
-/// is `true` and `1 / (√value + ε)` otherwise.
+/// Computes the scale for [`ScaleByRms`] and [`ScaleByStddev`]. With `epsilon_in_sqrt` enabled the scale is `1 /
+/// √(value + ε)`. Otherwise it is `1 / (√value + ε)`.
 fn inverse_root<P: OptimizerValue>(value: &P, epsilon: f64, epsilon_in_sqrt: bool) -> Result<P, OptimizerError> {
     let epsilon = value.fill_like(epsilon)?;
     if epsilon_in_sqrt {
@@ -1087,15 +1115,15 @@ mod tests {
 
     #[test]
     fn test_scale_by_rms_update() {
-        // With `β = 0.5` and `ε = 0` outside the square root, the gradient `2` gives `v = 2` and the update `2 / √2`,
-        // and the gradient `1` gives `v = 0.5 + 1 = 1.5` and the update `1 / √1.5`.
+        // With `β = 0.5` and `ε = 0` outside the square root, the first gradient `2` gives `v = 2` and an update of `2
+        // / √2`. The next gradient `1` gives `v = 0.5 + 1 = 1.5` and an update of `1 / √1.5`.
         let rms = ScaleByRms::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
         let (updates, state) = vector_updates_with_state(&rms, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![1.0f32 / 2.0f32.sqrt() * 2.0], vec![1.0f32 / 1.5f32.sqrt()]]);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
 
-        // With bias correction and `ε` inside the square root, the gradient `2` gives `v̂ = 2 / 0.5 = 4`, so the update
+        // With bias correction and `ε` inside the square root, the first estimate is `v̂ = 2 / 0.5 = 4`, so the update
         // is `2 / √4 = 1`.
         let rms = rms.with_epsilon_in_sqrt(true).with_bias_correction(true);
         assert_eq!(vector_updates(&rms, &[0.0], &[&[2.0]]), vec![vec![1.0]]);
@@ -1201,8 +1229,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_stddev_update() {
-        // With `β = 0.5`, the first gradient gives a mean and variance of `1`. The second gives a mean of `2.5` and a
-        // variance of `0.5 · (1 + 0.5 · (4 − 1)²) = 2.75`.
+        // With `β = 0.5`, the first gradient `2` gives a mean and variance of `1`. The next gradient `4` gives a mean
+        // of `2.5` and a variance of `0.5 · (1 + 0.5 · (4 - 1)²) = 2.75`.
         let stddev =
             ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
         let (updates, state) = vector_updates_with_state(&stddev, &[0.0], &[&[2.0], &[4.0]]);
@@ -1211,15 +1239,16 @@ mod tests {
         assert_eq!(state.first_moments()[0], Array::vector(vec![2.5f32]).unwrap());
         assert_eq!(state.second_moments()[0], Array::vector(vec![2.75f32]).unwrap());
 
-        // Bias correction also scales the contribution of a nonzero initial second moment.
+        // The initial second moment contributes `0.5 · 4` to the first variance. Bias correction divides that
+        // contribution by `0.5`, giving an update of `2 / √4 = 1`.
         let stddev = stddev.with_initial_scale(4.0).unwrap().with_bias_correction(true);
         assert_eq!(vector_updates(&stddev, &[0.0], &[&[2.0]]), vec![vec![1.0]]);
     }
 
     #[test]
     fn test_scale_by_stddev_update_constant_gradient() {
-        // For a constant gradient g and zero initialization the variance is g² · βᵗ · (1 − βᵗ). Computing it from two
-        // separately rounded moments gave a negative result for 5.5 and a spurious positive one for 1.
+        // For a constant gradient `g` and zero initialization, the variance is `g² · βᵗ · (1 - βᵗ)`. Subtracting
+        // separately rounded moments gave a negative result for `5.5` and a spurious positive one for `1`.
         let updates = vector_updates(&ScaleByStddev::new(), &[0.0, 0.0], &[&[5.5, 1.0][..]; 300]);
         for (step, update) in updates.iter().enumerate() {
             let weight = 0.9f64.powi(step as i32 + 1);
@@ -1230,7 +1259,7 @@ mod tests {
             }
         }
 
-        // With bias correction every variance is exactly zero, starting with the first observation.
+        // With bias correction the variance is exactly zero from the first observation onward.
         let stddev = ScaleByStddev::new().with_decay(0.99).unwrap().with_bias_correction(true);
         assert_eq!(vector_updates(&stddev, &[0.0], &[&[9.1], &[9.1]]), vec![vec![91_000.0]; 2]);
     }
@@ -1302,7 +1331,8 @@ mod tests {
             .with_epsilon_in_sqrt(true)
             .with_bias_correction(true);
 
-        // Use the exact zero variance on the first step. The reference subtracts separately rounded moments.
+        // Optax subtracts separately rounded moments. Check the first step against the exact zero variance, then
+        // compare the remaining steps with Optax.
         let updates = parity_updates(&optimizer);
         assert_eq!(updates[0], PARITY_GRADIENTS[0].map(|gradient| gradient * 1e-3f32.sqrt().recip()));
         assert_parity(&updates[1..], &SCALE_BY_STDDEV_BIAS_CORRECTED);
@@ -1337,8 +1367,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_rss_update() {
-        // Without an initial value or `ε`, the gradient `2` gives `s = 4` and the update `2 / √4 = 1`, and the gradient
-        // `3` gives `s = 13` and the update `3 / √13`. An element whose sum is still zero gets a zero update.
+        // With zero initialization and `ε = 0`, the first gradient `2` gives `s = 4` and an update of `2 / √4 = 1`. The
+        // next gradient `3` gives `s = 13` and an update of `3 / √13`. An element whose sum is still zero gets a zero
+        // update.
         let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]);
         assert_eq!(updates, vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0]]);
@@ -1411,8 +1442,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_adadelta_update() {
-        // With `ρ = 0.5` and `ε = 1`, the gradient `2` gives `E[g²] = 2` and the update `u₁ = (√1 / √3) · 2`, after
-        // which `E[Δ²] = 0.5 · u₁²`. The gradient `1` gives `E[g²] = 1.5` and the update `(√(E[Δ²] + 1) / √2.5) · 1`.
+        // With `ρ = 0.5` and `ε = 1`, the first gradient `2` gives `E[g²] = 2` and `u₁ = (√1 / √3) · 2`. Only then does
+        // `E[Δ²]` become `0.5 · u₁²`. The next gradient `1` gives `E[g²] = 1.5` and an update of `(√(E[Δ²] + 1) / √2.5)
+        // · 1`.
         let adadelta = ScaleByAdadelta::new().with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
         let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
         let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
@@ -1511,7 +1543,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_novo_grad_initialize() {
-        // The second moments are rank-0 for every leaf.
+        // Each leaf has its own second moment, but even a vector needs only one rank-0 value.
         assert_eq!(
             state_paths(&ScaleByNovoGrad::new()),
             vec![
@@ -1529,9 +1561,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_novo_grad_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `[3, 4]` has the squared norm `25`, so `v = 25` and the first
-        // update is `m = [3, 4] / 5`. The gradient `[0, 1]` has the squared norm `1`, so `v = 0.5 + 12.5 = 13` and the
-        // second update is `m = 0.5 · [0.6, 0.8] + [0, 1] / √13`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first gradient `[3, 4]` sets `v` directly to its squared norm `25`,
+        // giving `m = [3, 4] / 5`. The next gradient `[0, 1]` has squared norm `1`, so `v = 0.5 + 12.5 = 13` and `m =
+        // 0.5 · [0.6, 0.8] + [0, 1] / √13`.
         let novograd =
             ScaleByNovoGrad::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&novograd, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]);
@@ -1546,7 +1578,7 @@ mod tests {
         assert_eq!(state.first_moments()[0].elements::<f32>().unwrap(), updates[1]);
         assert_eq!(state.second_moments()[0], Array::scalar(13.0f32).unwrap());
 
-        // The weight decay adds `0.5 · θ` to the normalized gradients.
+        // Weight decay adds `0.5 · θ` after dividing both gradient elements by `5`.
         let novograd = novograd.with_weight_decay(0.5).unwrap();
         assert_eq!(
             vector_updates(&novograd, &[1.0, 2.0], &[&[3.0, 4.0]]),
@@ -1556,7 +1588,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_novo_grad_update_without_weight_decay() {
-        // The parameter would overflow if converted to the gradient data type.
+        // Converting this parameter to `f32` would overflow. Multiplying the resulting infinity by zero would turn the
+        // update into a NaN.
         let parameter = Array::scalar(1e100f64).unwrap();
         let gradient = Array::scalar(1.0f32).unwrap();
         let novograd = ScaleByNovoGrad::new();

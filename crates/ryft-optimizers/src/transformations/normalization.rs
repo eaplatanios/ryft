@@ -381,8 +381,8 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
     }
 }
 
-/// Subtracts the mean over all axes except the first from each update leaf of rank-2 or higher. For a matrix, each row
-/// loses its own mean. Scalars and vectors pass through unchanged.
+/// Subtracts the mean over all axes except the first from each update leaf of rank-2 or higher. For a matrix, this
+/// centers each row around zero. Scalars and vectors pass through unchanged.
 ///
 /// Place this transformation first to centralize the gradients as in [Yong et al.
 /// (2020)](https://arxiv.org/abs/2004.01461).
@@ -427,9 +427,9 @@ impl<P: OptimizerValue> Optimizer<P> for Centralize {
     }
 }
 
-/// Validates the paths and shapes of the updates and parameters, then calls `function` on each pair of leaves. Each
-/// update uses `f64` for the computation if it already has that type and `f32` otherwise. Convert the result back to
-/// the original data type. Only transformations that use the parameter need to convert it.
+/// Checks that corresponding leaves are real floating-point arrays with matching paths and shapes, then calls
+/// `function` on each pair. The update uses `f64` for `f64` inputs and `f32` otherwise. The helper converts each result
+/// back to the original update type. Only transformations that use the parameter need to convert it.
 pub(super) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
     gradients: S,
     parameters: &S,
@@ -512,8 +512,8 @@ fn clamped_norm<P: OptimizerValue>(value: &P, kind: ReductionKind, minimum: f64)
     Ok(norm.less_than_or_equal(&minimum)?.select(&minimum, &norm)?)
 }
 
-/// Reduces `axes` to an L2 norm for [`ReductionKind::Sum`] or a root mean square for [`ReductionKind::Mean`]. Scaling
-/// each group by its largest magnitude before squaring avoids overflow and underflow in the intermediate squares.
+/// Reduces `axes` to an L2 norm for [`ReductionKind::Sum`] or a root mean square for [`ReductionKind::Mean`]. Dividing
+/// each group by its largest finite, nonzero magnitude before squaring keeps the largest square representable.
 pub(super) fn reduced_norm<P: OptimizerValue>(
     value: &P,
     axes: &[usize],
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn test_centralize_update() {
-        // Each matrix row loses its own mean (`1.5` or `4`). The vector passes through unchanged.
+        // Subtract the row means `1.5` and `4` independently and leave the vector unchanged.
         let gradients =
             (Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 5.0]).unwrap(), Array::vector(vec![1.0f32, 3.0]).unwrap());
         assert_eq!(

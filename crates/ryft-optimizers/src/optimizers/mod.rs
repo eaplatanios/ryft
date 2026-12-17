@@ -1,29 +1,44 @@
-//! Gradient-based optimizers grouped by family. Each implements [`Optimizer`], so callers can use the same training
-//! loop with different update rules.
+//! Choose an update rule for a training loop. Each optimizer implements [`Optimizer`], so you can change the rule
+//! without changing how you apply updates. Initialize a fresh state for the new rule.
 //!
-//! Most optimizers combine the building blocks in [`transformations`](crate::transformations). Their named states hold
-//! the statistics of each transformation under stable paths that follow the parameter structure. For example,
-//! [`AdamWState`] stores the moments of [`AdamW`] separately from the step count of its learning rate schedule.
-//! Optimizers that accept a [`Schedule`](crate::Schedule) also accept an `f64` for a constant learning rate.
-//! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) negates the rate to produce a descent
-//! step. Builder functions select variants within a family, such as Nesterov momentum for [`Adam`].
+//! For example, [`Sgd`] scales the gradient by the negative learning rate. Add momentum with [`Sgd::with_momentum`] to
+//! carry a decaying sum of gradients between steps. [`AdamW`] also tracks squared gradients to adjust the step for each
+//! element. Its [`AdamWState`] keeps the moment estimates and their count separate from the step count of the learning
+//! rate schedule.
 //!
-//!   - **Adam family:** [`Adam`], [`AdamW`], [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`], [`AdaBelief`], [`Adan`], and
-//!     [`OptimisticAdam`] in [`adam`].
-//!   - **Factored statistics:** [`Adafactor`] and [`Sm3`] in [`factorized`].
-//!   - **Layer-wise adaptation:** [`Lamb`], [`Lars`], and [`Fromage`] in [`layerwise`].
-//!   - **Quasi-Newton methods:** [`Lbfgs`] in [`lbfgs`], with a line search.
-//!   - **Matrix orthogonalization:** [`Muon`] in [`muon`] orthogonalizes the momentum of the matrix leaves with
-//!     Newton–Schulz iterations and updates all other leaves with AdamW, and [`Dimuon`] orthogonalizes the row and
-//!     column conditioned momentum of LoRA factors, with global gradient clipping and a learning rate. It is an
-//!     unofficial reconstruction of the optimizer of Thinking Machines, whose formulation is unpublished.
-//!   - **Learning rate estimation:** [`Prodigy`] in [`prodigy`] estimates its learning rate from the distance to the
-//!     initial parameters.
-//!   - **Root mean squares:** [`RmsProp`] (which covers centered RMSProp and momentum), [`Adagrad`], [`Adadelta`], and
-//!     [`NovoGrad`] in [`rms`].
-//!   - **Stochastic gradient descent:** [`Sgd`] (with optional momentum), [`NoisySgd`], [`OptimisticGradientDescent`],
-//!     and [`PolyakSgd`] in [`sgd`].
-//!   - **Signs:** [`SignSgd`] (which covers Signum), [`Lion`], and [`Rprop`] in [`sign`].
+//! Most rules combine [transformations](crate::transformations). Where a constructor accepts a
+//! [`Schedule`](crate::Schedule), pass an `f64` for a constant rate or a schedule for a rate that varies over time.
+//! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) supplies the minus sign for descent.
+//!
+//! # Choosing What to Track
+//!
+//! To change how [`sgd`] uses a gradient, [`NoisySgd`] adds noise, [`OptimisticGradientDescent`] extrapolates from
+//! successive gradients and [`PolyakSgd`] chooses a step size from the objective value. In the [`sign`] family,
+//! [`SignSgd`] uses the sign of each gradient or its moving average (Signum). [`Lion`] uses separate decay rates for
+//! choosing a direction and storing momentum. [`Rprop`] adjusts the step size when the sign changes.
+//!
+//! The [`rms`] family adapts updates using squared gradients. [`RmsProp`] supports centering and momentum. [`Adagrad`]
+//! accumulates squares across all steps, [`Adadelta`] also tracks squared updates and [`NovoGrad`] shares a statistic
+//! across each leaf.
+//!
+//! In the [`adam`] family, [`Adam`] and AdamW support Nesterov momentum. If an early gradient has a large magnitude,
+//! [`Amsgrad`] remembers the peak second moment, [`Adamax`] lets the peak magnitude decay and [`Yogi`] limits how fast
+//! the second moment changes. [`Radam`] waits for more observations before it starts scaling by the second moment.
+//!
+//! [`AdaBelief`] measures deviations from the moving average. [`Adan`] tracks differences between gradients, while
+//! [`OptimisticAdam`] extrapolates from successive Adam directions. If storing a second moment for every element is too
+//! expensive, the [factored rules](factorized) [`Adafactor`] and [`Sm3`] can store statistics by axis.
+//!
+//! # Choosing the Scale of a Step
+//!
+//! To adapt the scale separately for each parameter leaf, see [`Lamb`], [`Lars`] and [`Fromage`] in [`layerwise`].
+//! [`Prodigy`] in [`prodigy`] estimates a learning rate using the distance from the initial parameters. [`Lbfgs`] in
+//! [`lbfgs`] uses recent parameter and gradient differences to choose a direction and runs a line search by default.
+//!
+//! By default, [`Muon`] in [`muon`] uses Newton–Schulz iterations to orthogonalize momentum for matrices and delegates
+//! other leaves to AdamW. [`Dimuon`] targets low-rank adaptation (LoRA) factors. It supports global gradient clipping,
+//! conditions each matrix by row and column around the orthogonalization step, then applies a learning rate. This is an
+//! unofficial reconstruction of the unpublished Thinking Machines rule.
 
 pub mod adam;
 pub mod factorized;
@@ -58,24 +73,24 @@ use crate::{AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Update
 
 // TODO(eaplatanios): Review this module.
 
-/// Optional weight decay of an optimizer, which is applied only once its rate is set. It keeps its mask separately from
-/// whether it is enabled, so that a mask that is set before the rate is not lost.
+/// Keeps the mask even while weight decay is disabled. This lets callers set the mask and rate in either order without
+/// losing the selected paths.
 #[derive(Clone, Debug)]
 pub(crate) struct OptionalWeightDecay {
-    /// Transformation that holds the rate and the mask of the weight decay.
+    /// Stores the current rate and mask, including a mask set before the first rate.
     weight_decay: AddDecayedWeights,
 
-    /// Whether the rate was set, which enables the weight decay.
+    /// Whether the caller has supplied a rate, including an explicit zero.
     enabled: bool,
 }
 
 impl OptionalWeightDecay {
-    /// Creates a new disabled [`OptionalWeightDecay`] without a mask.
+    /// Starts with weight decay disabled and no mask.
     pub(crate) fn new() -> Self {
         Self { weight_decay: AddDecayedWeights::new(0.0).unwrap(), enabled: false }
     }
 
-    /// Returns this weight decay enabled with the rate `rate`, keeping its mask.
+    /// Enables weight decay at `rate` and preserves any existing mask.
     ///
     /// # Errors
     ///
@@ -86,8 +101,7 @@ impl OptionalWeightDecay {
         Ok(self)
     }
 
-    /// Returns this weight decay with `mask` as the predicate that selects the leaves that decay, whether or not its
-    /// rate was set.
+    /// Selects the leaves that decay by path. Setting a mask alone leaves weight decay disabled.
     pub(crate) fn with_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -96,12 +110,12 @@ impl OptionalWeightDecay {
         self
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this weight decay, if it is enabled.
+    /// Returns the configured [`AddDecayedWeights`] once the caller has set a rate, or `None` until then.
     pub(crate) fn transformation(&self) -> Option<&AddDecayedWeights> {
         self.enabled.then_some(&self.weight_decay)
     }
 
-    /// Returns `updates` with the decayed weights added, or `updates` itself when this weight decay is disabled.
+    /// Adds weight decay to the selected `updates`. With no rate set, returns all updates unchanged.
     pub(crate) fn apply<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         updates: S,

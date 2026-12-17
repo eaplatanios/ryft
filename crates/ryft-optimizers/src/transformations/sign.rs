@@ -1,9 +1,9 @@
-//! Transformations that keep only the signs of the gradients or of their moments, which are the cores of sign SGD,
-//! Signum, Lion, and Rprop.
+//! Use the sign of a gradient or its moving average to choose an update direction.
 //!
-//! [`ScaleBySign`] replaces every update with its sign. [`ScaleByLion`] takes the sign of an interpolation between the
-//! gradient and its momentum, and [`ScaleByRprop`] adapts a step size per element from the signs of consecutive
-//! gradients.
+//! [`ScaleBySign`] takes the sign of each input element. [`SignSgd`](crate::SignSgd) applies it directly to gradients
+//! for sign SGD or to their moving averages for Signum. [`ScaleByLion`] combines the gradient with the previous
+//! momentum before choosing the direction. [`ScaleByRprop`] uses changes in sign to adjust the step size of each
+//! element and can cancel a pending step when the direction reverses.
 
 use std::marker::PhantomData;
 
@@ -18,14 +18,14 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Stateless transformation that replaces each element of the updates with its sign. For real inputs, it returns `-1`,
-/// `0`, or `1` and preserves NaNs. This is the rescaling used in sign SGD by [Bernstein et al.
-/// (2018)](https://arxiv.org/abs/1802.04434).
+/// Replaces each input element with its sign, as in sign SGD by [Bernstein et al.
+/// (2018)](https://arxiv.org/abs/1802.04434). For real inputs, the result is `-1`, `0` or `1`. NaNs remain NaNs. The
+/// transformation keeps no state between updates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleBySign;
 
 impl ScaleBySign {
-    /// Creates a new [`ScaleBySign`].
+    /// Creates a stateless [`ScaleBySign`] transformation.
     #[inline]
     pub fn new() -> Self {
         Self
@@ -58,77 +58,83 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySign {
     }
 }
 
-/// Function of [`ScaleByLion`] that maps the interpolation between the gradient and its momentum to the update.
+/// Chooses how [`ScaleByLion`] maps the combination `x` of gradient and momentum to an update.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum LionMode {
-    /// The sign of the interpolation, which is the update of the original Lion optimizer.
+    /// Returns `sign(x)`, the original Lion rule.
     Hard,
 
-    /// `tanh(β · x)` of the interpolation `x` for a sharpness `β`, which is a smooth approximation of the sign.
+    /// Returns `tanh(κ · x)`, a smooth approximation to the sign for positive sharpness `κ`.
     Smooth {
-        /// Sharpness `β` of the approximation.
+        /// Sharpness `κ`. Larger positive values produce a steeper transition around zero. Zero gives a zero update and
+        /// negative values reverse the direction.
         beta: f64,
     },
 
-    /// The interpolation itself where its magnitude is less than `1` and its sign elsewhere.
+    /// Returns `x` when `|x| < 1` and `sign(x)` otherwise, preserving small values.
     Refined,
 }
 
 parameterized_state! {
-    /// State of [`ScaleByLion`], which holds the number of updates applied so far and the momenta of the gradients,
-    /// with the structure `S` of the parameters.
+    /// Step count and momentum for [`ScaleByLion`]. The momentum has the same structure `S` and leaf shapes as the
+    /// parameters. It starts at zero and uses the decay rate `β₂` regardless of the mode used for the update.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByLionState<P, S> with family ScaleByLionStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Exponential moving averages of the gradients, one per element.
         first_moments: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByLionState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the moving averages of the gradients that Lion will use as momentum on the next step.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 }
 
-/// Transformation that computes the update direction for the Lion optimizer of [Chen et al.
-/// (2023)](https://arxiv.org/abs/2302.06675). Given the gradient `g` and momentum `m`, it applies the function selected
-/// by [`LionMode`] to the interpolation `(1 - β₁) · g + β₁ · m`, then updates the momentum as `m = (1 - β₂) · g + β₂ ·
-/// m`. The defaults are `β₁ = 0.9` and `β₂ = 0.99` with [`LionMode::Hard`], which returns the sign of the
-/// interpolation.
+/// Combines the current gradient with the previous momentum to choose the update direction in Lion by [Chen et al.
+/// (2023)](https://arxiv.org/abs/2302.06675).
+///
+/// For each gradient element `g` and previous momentum `m`, Lion computes `x = (1 - β₁) · g + β₁ · m`. The default
+/// [`LionMode::Hard`] returns `sign(x)`. The other modes change how much of the magnitude of `x` the update retains.
+///
+/// Lion also computes the next momentum `m = (1 - β₂) · g + β₂ · m` from the same two inputs. Changing `β₁` affects the
+/// current update while `β₂` controls how long a gradient influences later steps. Each update has the data type of its
+/// gradient.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLion {
-    /// Interpolation rate `β₁` between the gradient and its momentum.
+    /// Weight `β₁` of the previous momentum in the current update.
     beta1: f64,
 
-    /// Decay rate `β₂` of the momentum.
+    /// Weight `β₂` of the previous momentum in the next momentum.
     beta2: f64,
 
-    /// Function that maps the interpolation to the update.
+    /// Function that maps the combination of gradient and momentum to an update.
     mode: LionMode,
 
-    /// Data type in which the momenta are stored, or [`None`] for the statistic data type of each leaf.
+    /// Momentum storage type, or [`None`] to use the default for each parameter.
     first_moment_data_type: Option<DataType>,
 }
 
 impl ScaleByLion {
-    /// Creates a new [`ScaleByLion`] with the default hyperparameters.
+    /// Creates a [`ScaleByLion`] with `β₁ = 0.9`, `β₂ = 0.99` and [`LionMode::Hard`].
     #[inline]
     pub fn new() -> Self {
         Self { beta1: 0.9, beta2: 0.99, mode: LionMode::Hard, first_moment_data_type: None }
     }
 
-    /// Returns this transformation with `beta1` as the interpolation rate between the gradient and its momentum.
+    /// Sets the weight of the previous momentum in the current update. With `beta1` set to zero, only the current
+    /// gradient determines the direction.
     ///
     /// # Errors
     ///
@@ -139,7 +145,7 @@ impl ScaleByLion {
         Ok(self)
     }
 
-    /// Returns this transformation with `beta2` as the decay rate of the momentum.
+    /// Sets the momentum decay rate. A larger `beta2` gives past gradients more weight on subsequent steps.
     ///
     /// # Errors
     ///
@@ -150,7 +156,8 @@ impl ScaleByLion {
         Ok(self)
     }
 
-    /// Returns this transformation with `mode` as the function that maps the interpolation to the update.
+    /// Selects how to turn the combination of gradient and momentum into an update. The [`LionMode`] has no effect on
+    /// the momentum stored for the next step.
     ///
     /// # Errors
     ///
@@ -163,8 +170,10 @@ impl ScaleByLion {
         Ok(self)
     }
 
-    /// Returns this transformation with its momenta stored in `data_type` (refer to
-    /// [`ScaleByAdam::with_first_moment_data_type`](crate::ScaleByAdam::with_first_moment_data_type)).
+    /// Stores the momentum in `data_type` between updates. A narrower type saves memory but rounds the value used on
+    /// the next step. As with
+    /// [`ScaleByAdam::with_first_moment_data_type`](crate::ScaleByAdam::with_first_moment_data_type), computation still
+    /// uses `f64` for `f64` gradients and `f32` otherwise.
     ///
     /// # Errors
     ///
@@ -175,26 +184,25 @@ impl ScaleByLion {
         Ok(self)
     }
 
-    /// Returns the interpolation rate `β₁` of this transformation between the gradient and its momentum.
+    /// Returns the weight `β₁` of the previous momentum in the current update.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay rate `β₂` of the momentum of this transformation.
+    /// Returns the momentum decay rate `β₂`.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the function that this transformation applies to the interpolation.
+    /// Returns the [`LionMode`] that maps the combination of gradient and momentum to an update.
     #[inline]
     pub fn mode(&self) -> LionMode {
         self.mode
     }
 
-    /// Returns the data type in which this transformation stores its momenta, or [`None`] if it stores them in the
-    /// statistic data type of each leaf.
+    /// Returns the momentum storage type, or [`None`] to use `f64` for `f64` parameters and `f32` otherwise.
     #[inline]
     pub fn first_moment_data_type(&self) -> Option<DataType> {
         self.first_moment_data_type
@@ -239,7 +247,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = convert_to(&first_moment, statistic_type)?;
 
-            // The interpolation and the next momentum use the same previous momentum with different decay rates.
+            // Both combinations must read the previous momentum. Reusing the interpolation for the next momentum would
+            // let `β₁` affect later steps.
             let interpolation = update_moment(&gradient, &first_moment, self.beta1)?;
             let update = match self.mode {
                 LionMode::Hard => interpolation.sign()?,
@@ -264,64 +273,66 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByRprop`], which holds the step sizes and the updates of the previous step, with the structure
-    /// `S` of the parameters.
+    /// Step sizes and pending signed steps for [`ScaleByRprop`]. Both have the same structure `S` and leaf shapes as
+    /// the parameters. The state stores `f64` values for `f64` parameters and `f32` values otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByRpropState<P, S> with family ScaleByRpropStateFamily and marker leaf {
-        /// Step sizes of the elements, with the structure of the parameters.
+        /// Current step size for each parameter element.
         step_sizes: S,
 
-        /// Updates of the previous step, with the structure of the parameters.
+        /// Signed steps awaiting the next gradient, initially zero.
         previous_updates: S,
     }
 }
 
 impl<P: Parameter, S> ScaleByRpropState<P, S> {
-    /// Returns the step sizes of the elements, with the structure of the parameters.
+    /// Returns the current step sizes after clipping to the configured bounds.
     #[inline]
     pub fn step_sizes(&self) -> &S {
         &self.step_sizes
     }
 
-    /// Returns the updates of the previous step, with the structure of the parameters.
+    /// Returns the signed steps waiting for the next gradient. A reversal can still cancel them, so these values can
+    /// differ from the updates returned by the most recent call.
     #[inline]
     pub fn previous_updates(&self) -> &S {
         &self.previous_updates
     }
 }
 
-/// Transformation that adapts a step size per element from the signs of consecutive gradients, based on resilient
-/// backpropagation (Rprop) by [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623). Each step
-/// size `s` starts at the learning rate clipped to the configured interval. The product `p = g · u` of the gradient `g`
-/// and the previously stored step `u` determines how `s` changes. A positive product multiplies `s` by `η₊` and a
-/// negative product multiplies it by `η₋`. Both cases clip the result to the same interval. A zero product keeps `s`
-/// unchanged.
+/// Adapts the step size of each parameter element based on changes in gradient sign, following resilient
+/// backpropagation (Rprop) by [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623).
 ///
-/// Where `p < 0`, the transformation returns and stores zero. Elsewhere it returns `u` and stores `s · sign(g)` for the
-/// next update. The returned updates therefore lag the computed steps by one, and the first update is zero.
-/// [`Rprop`](crate::Rprop) negates these updates for descent. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, and step size
-/// bounds `[1e-6, 50]`.
+/// Each element starts with a step size `s` equal to the learning rate clipped to the configured bounds. The signed
+/// step `u` remains pending until the next gradient `g` arrives. The product `p = g · u` determines whether to multiply
+/// `s` by `η₊` for matching signs or `η₋` for opposite signs. Both cases clip the result to the same bounds. If `p =
+/// 0`, the step size stays the same.
+///
+/// When `p < 0`, the reversal cancels the pending step and the transformation returns and stores zero. Otherwise it
+/// returns `u` and stores `s · sign(g)` for the next call. The first update is zero because no step is pending. A zero
+/// gradient releases the pending step and leaves zero for the next call. [`Rprop`](crate::Rprop) negates the returned
+/// updates for descent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRprop {
-    /// Initial step size of every element before clipping.
+    /// Initial step size before clipping to the configured bounds.
     learning_rate: f64,
 
-    /// Factor `η₋` by which the step sizes shrink where the gradient changes its sign.
+    /// Factor `η₋` applied when the gradient opposes the pending step.
     eta_minus: f64,
 
-    /// Factor `η₊` by which the step sizes grow where the gradient keeps its sign.
+    /// Factor `η₊` applied when the gradient and pending step have the same nonzero sign.
     eta_plus: f64,
 
-    /// Smallest step size.
+    /// Lower bound on each step size.
     minimum_step_size: f64,
 
-    /// Largest step size.
+    /// Upper bound on each step size.
     maximum_step_size: f64,
 }
 
 impl ScaleByRprop {
-    /// Creates a new [`ScaleByRprop`] with the default factors and interval. The initial step size is `learning_rate`
-    /// clipped to that interval.
+    /// Creates a [`ScaleByRprop`] with `η₋ = 0.5`, `η₊ = 1.2` and step size bounds `[1e-6, 50]`. Initialization clips
+    /// `learning_rate` to the configured bounds to set the first step size.
     ///
     /// # Errors
     ///
@@ -331,35 +342,37 @@ impl ScaleByRprop {
         Ok(Self { learning_rate, eta_minus: 0.5, eta_plus: 1.2, minimum_step_size: 1e-6, maximum_step_size: 50.0 })
     }
 
-    /// Returns this transformation with `eta_minus` as the factor by which its step sizes shrink.
+    /// Sets the factor applied when the gradient opposes the pending step. Choose `eta_minus` below one to shrink the
+    /// step size on a reversal.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `eta_minus` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_minus` is nonpositive or not finite.
     pub fn with_eta_minus(mut self, eta_minus: f64) -> Result<Self, OptimizerError> {
         validate_positive("eta_minus", eta_minus)?;
         self.eta_minus = eta_minus;
         Ok(self)
     }
 
-    /// Returns this transformation with `eta_plus` as the factor by which its step sizes grow.
+    /// Sets the factor applied when the gradient and pending step have the same nonzero sign. Choose `eta_plus` above
+    /// one to increase the step size in this case.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `eta_plus` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_plus` is nonpositive or not finite.
     pub fn with_eta_plus(mut self, eta_plus: f64) -> Result<Self, OptimizerError> {
         validate_positive("eta_plus", eta_plus)?;
         self.eta_plus = eta_plus;
         Ok(self)
     }
 
-    /// Returns this transformation with all step sizes, including the initial one, clipped to `[minimum_step_size,
-    /// maximum_step_size]`.
+    /// Clips every step size to `[minimum_step_size, maximum_step_size]`, including the initial learning rate. Equal
+    /// bounds keep the step size fixed.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when a bound is negative or not finite, or when
-    /// `minimum_step_size` is greater than `maximum_step_size`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either bound is negative or not finite, or if
+    /// `minimum_step_size` exceeds `maximum_step_size`.
     pub fn with_step_size_bounds(
         mut self,
         minimum_step_size: f64,
@@ -380,31 +393,31 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Returns the configured learning rate before clipping to the step size bounds.
+    /// Returns the initial learning rate before clipping to the step size bounds.
     #[inline]
     pub fn learning_rate(&self) -> f64 {
         self.learning_rate
     }
 
-    /// Returns the factor `η₋` by which the step sizes of this transformation shrink.
+    /// Returns the factor `η₋` applied when the gradient opposes the pending step.
     #[inline]
     pub fn eta_minus(&self) -> f64 {
         self.eta_minus
     }
 
-    /// Returns the factor `η₊` by which the step sizes of this transformation grow.
+    /// Returns the factor `η₊` applied when the gradient and pending step have the same nonzero sign.
     #[inline]
     pub fn eta_plus(&self) -> f64 {
         self.eta_plus
     }
 
-    /// Returns the smallest step size of this transformation.
+    /// Returns the lower bound on each step size.
     #[inline]
     pub fn minimum_step_size(&self) -> f64 {
         self.minimum_step_size
     }
 
-    /// Returns the largest step size of this transformation.
+    /// Returns the upper bound on each step size.
     #[inline]
     pub fn maximum_step_size(&self) -> f64 {
         self.maximum_step_size
@@ -460,7 +473,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
                 .min(&gradient.fill_like(self.maximum_step_size)?)?;
             let step_size = product.compare(&zero, ComparisonDirection::Equal)?.select(&step_size, &scaled)?;
 
-            // Emit the previous step and store the new one. A sign change cancels both steps.
+            // A reversal cancels both the pending step and the one we would otherwise save. The next gradient then
+            // starts with no pending step.
             let changed_sign = product.compare(&zero, ComparisonDirection::LessThan)?;
             let step = changed_sign.select(&zero, &Mul::mul(&step_size, &gradient.sign()?)?)?;
             let update = changed_sign.select(&zero, &previous_update)?;
@@ -548,8 +562,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lion_update() {
-        // With `β₁ = β₂ = 0.5`, the gradient `[2, -0.5]` gives the interpolation `[1, -0.25]` and the momentum `[1,
-        // -0.25]`. The gradient `[-0.5, 0.25]` then gives the interpolation `[0.25, 0]`.
+        // With `β₁ = β₂ = 0.5`, the interpolation and momentum agree. The first gradient `[2, -0.5]` gives `[1,
+        // -0.25]`. The next gradient `[-0.5, 0.25]` gives `[0.25, 0]`, canceling the second component exactly.
         let lion = ScaleByLion::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
         let (updates, state) = vector_updates_with_state(&lion, &[0.0, 0.0], &gradients);
@@ -557,7 +571,7 @@ mod tests {
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.first_moments()[0], Array::vector(vec![0.25f32, 0.0]).unwrap());
 
-        // The refined mode keeps interpolations of magnitude below `1`, and the smooth mode applies `tanh(2 · x)`.
+        // Refined mode preserves magnitudes below `1`. Smooth mode with sharpness `2` applies `tanh(2 · x)`.
         let refined = lion.clone().with_mode(LionMode::Refined).unwrap();
         assert_eq!(vector_updates(&refined, &[0.0, 0.0], &gradients), vec![vec![1.0, -0.25], vec![0.25, 0.0]]);
         let smooth = lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap();
@@ -569,7 +583,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lion_update_with_opposing_gradient() {
-        // The first gradient leaves a momentum of one. It outweighs the second gradient in the interpolation.
+        // The first gradient leaves a momentum of one. Its weight of `0.9` outweighs the opposing gradient with weight
+        // `0.1`, so only the plain sign rule reverses direction.
         let gradients: [&[f32]; 2] = [&[100.0], &[-1.0]];
         assert_eq!(vector_updates(&ScaleBySign, &[0.0], &gradients), vec![vec![1.0], vec![-1.0]]);
         assert_eq!(vector_updates(&ScaleByLion::new(), &[0.0], &gradients), vec![vec![1.0], vec![1.0]]);
@@ -695,8 +710,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_rprop_update() {
-        // The first two gradients grow the step to the upper bound, visible on the third update. A reversal cancels
-        // both steps and shrinks the next step to the lower bound.
+        // Two positive gradients raise the step size to the upper bound, visible on the third update. The reversal
+        // cancels both signed steps, giving two zero updates before the lower bound takes effect in the output.
         let rprop = ScaleByRprop::new(0.5)
             .unwrap()
             .with_eta_minus(0.125)
@@ -709,7 +724,7 @@ mod tests {
         let (updates, state) = vector_updates_with_state(&rprop, &[0.0], &gradients);
         assert_eq!(updates, vec![vec![0.0], vec![0.5], vec![0.75], vec![0.0], vec![0.0], vec![-0.25]]);
 
-        // The last update emits the old step size, while the next step already uses the larger magnitude.
+        // The last call returns the pending `-0.25` and stores the larger step `-0.5` for the next call.
         assert_eq!(state.step_sizes()[0], Array::vector(vec![0.5f32]).unwrap());
         assert_eq!(state.previous_updates()[0], Array::vector(vec![-0.5f32]).unwrap());
     }

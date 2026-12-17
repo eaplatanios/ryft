@@ -1,15 +1,44 @@
-//! Combinators that apply optimizers in sequence or to selected parameter leaves.
+//! Combine update rules in the order you want them to run, or choose a rule for each parameter.
 //!
-//! [`Chain`] in [`chain`] feeds the updates of one optimizer into the next. [`Masked`] in [`masking`] selects leaves by
-//! their [`ParameterPath`](ryft_core::ParameterPath) and passes the remaining updates through unchanged. [`Freeze`]
-//! uses [`SetToZero`](crate::SetToZero) to zero the selected updates. [`Partition`] in [`partition`] assigns each path
-//! a label and applies one optimizer per label. [`SelectiveTransform`] uses two labels to train some parameters and
-//! freeze the rest.
+//! Use [`Chain`] in [`chain`] when several rules should act on the same gradients. For example, you can clip the
+//! gradients before applying an optimizer. Each rule receives the previous rule's updates. Apply only the final updates
+//! to the parameters.
 //!
-//! Each optimizer inside [`Masked`] or [`Partition`] receives a [`SelectedLeaves`] map keyed by the paths of the
-//! parameters it tracks. These paths also identify the corresponding statistics in its state. Combinators forward the
-//! caller's [`UpdateArguments`](crate::UpdateArguments), restricting gradients and objective functions to the selected
-//! leaves when necessary.
+//! # Selecting Parameters
+//!
+//! Suppose you want to train the weights of a layer and keep its bias fixed. [`Masked`] in [`masking`] applies an
+//! optimizer to the leaves you select by [`ParameterPath`](ryft_core::ParameterPath). The other leaves keep their
+//! incoming updates, so selecting just the weights would pass the bias gradient straight through.
+//!
+//! To keep the bias fixed, use [`Partition::selective`]. This builds a [`SelectiveTransform`] that sends the bias to
+//! [`SetToZero`](crate::SetToZero) and the weights to your optimizer. If you already have a chain, you can append
+//! [`Freeze`] as the last transformation to zero the bias update. The preceding transformations will still have seen
+//! the bias gradient.
+//!
+//! In this pair, the bias is the first leaf, at `$.0`. Its gradient is 3, but the bias stays at 1. The weight takes a
+//! gradient descent step of `−0.25 · 4 = −1`, moving from 5 to 4.
+//!
+//! ```rust
+//! use ryft_core::{Array, ParameterPath};
+//! use ryft_optimizers::{Optimizer, Partition, Sgd, UpdateArguments, apply_updates};
+//!
+//! # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
+//! let parameters = (Array::scalar(1.0f32)?, Array::scalar(5.0f32)?);
+//! let gradients = (Array::scalar(3.0f32)?, Array::scalar(4.0f32)?);
+//! let optimizer = Partition::selective(Sgd::new(0.25), |path| *path == ParameterPath::root().tuple_index(0));
+//! let state = optimizer.initialize(&parameters)?;
+//! let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
+//! let (bias, weight) = apply_updates(parameters, updates)?;
+//! assert_eq!(bias, Array::scalar(1.0f32)?);
+//! assert_eq!(weight, Array::scalar(4.0f32)?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For more than two groups, [`Partition`] in [`partition`] maps paths to labels and lets you choose an optimizer for
+//! each label. Each optimizer initializes its state from its own [`SelectedLeaves`] map. If
+//! [`UpdateArguments`](crate::UpdateArguments) supplies an objective, a trial step within one group evaluates it with
+//! the other groups held fixed.
 
 pub mod chain;
 pub mod masking;

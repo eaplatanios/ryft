@@ -124,7 +124,8 @@ impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
 
 impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
     /// Returns a rank-0 Boolean indicating whether the last mini-step completed a gradient step. The result is false
-    /// before the first update, while accumulating gradients and after a rejection, even just after a completed window.
+    /// before the first update, while the window is incomplete and after any rejection. This distinguishes a rejection
+    /// just after a completed window from the step that closed it.
     ///
     /// # Errors
     ///
@@ -656,7 +657,7 @@ mod tests {
 
     #[test]
     fn test_multi_steps_with_gradient_mean() {
-        // Summing the two gradients gives `-0.5 · (2 + 4)`.
+        // Scaling the sum of the gradients gives an update of `-0.5 · (2 + 4)`.
         let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 2).unwrap().with_gradient_mean(false);
         assert!(!optimizer.gradient_mean());
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[4.0]]), vec![vec![0.0], vec![-3.0]]);
@@ -919,7 +920,7 @@ mod tests {
         let state = optimizer.initialize(&parameter).unwrap();
         assert_eq!(state.accumulated_updates(), &parameter);
 
-        // The sum stays in parameter precision while the emitted update uses gradient precision.
+        // The sum stays in the statistic precision of the parameter. The emitted update uses gradient precision.
         let (update, state) = optimizer.update(Array::scalar(1f32).unwrap(), state, &parameter, &arguments).unwrap();
         assert_eq!(update, Array::scalar(0f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());

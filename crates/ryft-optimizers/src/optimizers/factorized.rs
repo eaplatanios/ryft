@@ -76,11 +76,10 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// aᵢⱼ = gᵢⱼ / √(rᵢ · cⱼ / meanₖ(rₖ))
 /// ```
 ///
-/// Other leaves keep a full second moment, starting at zero. The same decay gives
-/// `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ` by `o`
-/// steps. It stays at zero through step `o + 1` and then approaches one at a rate determined by `d`. The defaults are
-/// `d = 0.8`, `o = 0` and `ε = 1e-30`. To change these settings or the factoring threshold, use
-/// [`Self::with_factored_rms`].
+/// Other leaves keep a full second moment, starting at zero. The same decay gives `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² +
+/// ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ` by `o` steps. It stays at zero through step `o
+/// + 1` and then approaches one at a rate determined by `d`. The defaults are `d = 0.8`, `o = 0` and `ε = 1e-30`. To
+/// change these settings or the factoring threshold, use [`Self::with_factored_rms`].
 ///
 /// The remaining steps turn `aₜ` into the update `uₜ` that you add to the parameters, so `θₜ = θₜ₋₁ + uₜ`. Here `rms`
 /// is the root mean square over one leaf.
@@ -92,7 +91,7 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// uₜ = −(mₜ + λ · θₜ₋₁)
 /// ```
 ///
-/// [`ClipByBlockRms`] limits each rescaled leaf to `τ = 1` by default. Pass [`None`] to
+/// [`ClipByBlockRms`] limits the root mean square of each rescaled leaf to `τ = 1` by default. Pass [`None`] to
 /// [`Self::with_clipping_threshold`] to skip clipping, giving `âₜ = aₜ`.
 ///
 /// By default `ηₜ = 1`. Set a learning rate with [`Self::with_learning_rate`] to use your own [`Schedule`] in place of
@@ -102,7 +101,7 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 ///
 /// Without momentum, `mₜ = bₜ`. [`Self::with_momentum`] enables an [`Ema`] of the scaled updates with decay `β₁`,
 /// starting at zero and without bias correction. [`Self::with_momentum_data_type`] controls its storage type, which
-/// defaults to `F32`.
+/// defaults to `f32`.
 ///
 /// Weight decay is off by default, so `λ = 0`. [`Self::with_weight_decay`] sets `λ` and
 /// [`Self::with_weight_decay_mask`] selects the leaves that decay. [`AddDecayedWeights`] runs after momentum, so the
@@ -346,7 +345,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Sm3`] for parameter structure `S`. The constant learning rate needs no step count.
+    /// State of [`Sm3`] for parameters of type `S`. The constant learning rate needs no step count.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Sm3State<P, S> with family Sm3StateFamily {
         /// Per-axis accumulators and per-element momentum for [`ScaleBySm3`].
@@ -362,9 +361,9 @@ impl<P: Parameter, S> Sm3State<P, S> {
     }
 }
 
-/// SM3 estimates each squared gradient using one accumulator per index along each axis, following
-/// [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). Each parameter needs a static shape and rank 1 or higher.
-/// Initialization returns [`OptimizerError::StructureMismatch`] for a scalar.
+/// SM3 estimates each squared gradient using one accumulator per index along each axis, following [Anil et al.
+/// (2019)](https://arxiv.org/abs/1901.11150). Each parameter needs a static shape and rank 1 or higher. Initialization
+/// returns [`OptimizerError::StructureMismatch`] for a scalar.
 ///
 /// At step `t ≥ 1`, let `g` be the gradient `gₜ` at `θₜ₋₁`. For a matrix, row `i` and column `j` each supply an
 /// estimate. SM3 uses the smaller one, incorporates the new squared gradient, then stores the largest estimate in each
@@ -381,8 +380,8 @@ impl<P: Parameter, S> Sm3State<P, S> {
 /// ```
 ///
 /// The row and column accumulators `rᵢ` and `cⱼ` start at zero. For higher ranks, [`ScaleBySm3`] takes the minimum over
-/// all axes and updates each axis with the maximum of `ν` over the others. A vector stores `ν` directly. In general
-/// `κ = 1 − β₂`, except that `κ = 1` when `β₂ = 1`. This optimizer uses `β₂ = 1`, so each step adds the full squared
+/// all axes and updates each axis with the maximum of `ν` over the others. A vector stores `ν` directly. In general `κ
+/// = 1 − β₂`, except that `κ = 1` when `β₂ = 1`. This optimizer uses `β₂ = 1`, so each step adds the full squared
 /// gradient.
 ///
 /// The stabilizer `ε` defaults to `1e-8`. Momentum `mₜ` starts at zero and uses decay `β₁ = 0.9` by default. [`Scale`]

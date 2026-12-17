@@ -22,7 +22,7 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// Adam moments and step counts for [`Lamb`] on parameter structure `S`. Weight decay and the trust ratio need no
+    /// Adam moments and step counts for [`Lamb`] for parameters of type `S`. Weight decay and the trust ratio need no
     /// state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LambState<P, S> with family LambStateFamily {
@@ -48,8 +48,8 @@ impl<P: Parameter, S> LambState<P, S> {
     }
 }
 
-/// LAMB rescales each Adam update to match the norm of its parameter before applying the learning rate, following
-/// [You et al. (2020)](https://arxiv.org/abs/1904.00962).
+/// LAMB rescales each Adam update to match the norm of its parameter before applying the learning rate, following [You
+/// et al. (2020)](https://arxiv.org/abs/1904.00962).
 ///
 /// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The norms `‖·‖` cover one leaf each. The remaining operations
 /// act element by element. Add the returned update `uₜ` to obtain `θₜ = θₜ₋₁ + uₜ`.
@@ -182,7 +182,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lamb<Sc> {
 }
 
 parameterized_state! {
-    /// Step count and momentum for [`Lars`] on parameter structure `S`. Weight decay and the trust ratio need no state.
+    /// Step count and momentum for [`Lars`] for parameters of type `S`. Weight decay and the trust ratio need no state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LarsState<P, S> with family LarsStateFamily {
         /// Step count for [`ScaleBySchedule`].
@@ -200,15 +200,15 @@ impl<P: Parameter, S> LarsState<P, S> {
         &self.learning_rate
     }
 
-    /// Returns the [`Trace`] state, which includes the learning rate used at each previous step.
+    /// Returns the [`Trace`] of past directions, each scaled by the learning rate in effect at that step.
     #[inline]
     pub fn momentum(&self) -> &TraceState<P, S> {
         &self.momentum
     }
 }
 
-/// LARS scales each gradient by a trust ratio before accumulating momentum, following
-/// [You et al. (2017)](https://arxiv.org/abs/1708.03888).
+/// LARS scales each gradient by a trust ratio before accumulating momentum, following [You et al.
+/// (2017)](https://arxiv.org/abs/1708.03888).
 ///
 /// At step `t ≥ 1`, supply the gradient `gₜ` at `θₜ₋₁` and add the returned update `uₜ` to get `θₜ = θₜ₋₁ + uₜ`. The
 /// norms `‖·‖` cover one parameter leaf each. The remaining operations act element by element.
@@ -226,8 +226,8 @@ impl<P: Parameter, S> LarsState<P, S> {
 /// defaults to zero and a zero norm gives `rₜ = 1`.
 ///
 /// [`Self::with_weight_decay_mask`] and [`Self::with_trust_ratio_mask`] select leaves independently by
-/// [`ParameterPath`]. For example, you can exclude a bias from the trust ratio while still applying decay. An excluded
-/// leaf uses `rₜ = 1`.
+/// [`ParameterPath`]. For example, you can exclude a bias from the trust ratio while still applying decay. The bias
+/// then uses `rₜ = 1`.
 ///
 /// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1`. [`Trace`] accumulates the
 /// scaled direction, starting at zero with momentum decay `μ = 0.9` by default. Changing the learning rate therefore
@@ -443,8 +443,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
 /// with rate `1 / √(1 + η²) − 1`. Adding `uₜ` to the parameters gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`. Even
 /// with a zero gradient, a nonzero learning rate can shrink the parameter.
 ///
-/// Fromage keeps no state and accepts only a constant learning rate. A schedule would need to change both the factor
-/// `1 / √(1 + η²)` and the weight decay at each step.
+/// Fromage keeps no state and accepts only a constant learning rate. A schedule would need to change both the factor `1
+/// / √(1 + η²)` and the weight decay at each step.
 ///
 /// # References
 ///
@@ -911,8 +911,8 @@ mod tests {
 
     #[test]
     fn test_fromage_update() {
-        // At `η = 1`, let `μ = 1 / √2`. The trust ratio rescales `[0, 2]` to match the norm of `[3, 4]`, giving
-        // `[0, 5]`. Fromage then multiplies by `-μ` and adds `(μ - 1) · [3, 4]`.
+        // At `η = 1`, let `μ = 1 / √2`. The trust ratio rescales `[0, 2]` to match the norm of `[3, 4]`, giving `[0,
+        // 5]`. Fromage then multiplies by `-μ` and adds `(μ - 1) · [3, 4]`.
         let factor = 1.0 / 2.0f64.sqrt();
         let (scale, decay) = ((-factor) as f32, (factor - 1.0) as f32);
         let expected = vec![scale * 0.0 + decay * 3.0, scale * 5.0 + decay * 4.0];

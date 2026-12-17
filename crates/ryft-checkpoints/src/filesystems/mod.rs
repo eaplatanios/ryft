@@ -24,8 +24,8 @@
 //!
 //! # Reading Part of a File
 //!
-//! Use [`FileReader`] to seek to an array in a large file and read its bytes on demand. Opening the reader queries the
-//! file size. Seeking changes the cursor, and only a read requests data from storage.
+//! Use [`CheckpointPath::reader`] to seek to an array in a large file and read its bytes on demand. Opening the reader
+//! queries the file size. Seeking changes the cursor, and only a read requests data from storage.
 
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -135,8 +135,8 @@ pub trait FileSystem: Debug + Send + Sync {
     }
 }
 
-/// Reads byte ranges from a [`FileSystem`] on demand. For example, you can seek to one array in a safetensors file and
-/// read it without loading the other arrays.
+/// Reads byte ranges from a [`FileSystem`] on demand. Call [`CheckpointPath::reader`] to open a reader. For example,
+/// you can seek to one array in a safetensors file and read it without loading the other arrays.
 ///
 /// Each clone starts with a copy of the current cursor and seeks independently. Seeking past the end is valid and the
 /// next read returns zero bytes. Seeking before the start or past `u64::MAX` fails without moving the cursor.
@@ -155,18 +155,6 @@ pub struct FileReader {
 }
 
 impl FileReader {
-    /// Queries the size of `path` and positions the reader at byte zero. The first read fetches the first requested
-    /// range.
-    ///
-    /// # Errors
-    ///
-    /// Propagates errors from [`FileSystem::size`] if the file system cannot determine the size.
-    #[inline]
-    pub fn open(path: CheckpointPath) -> Result<Self, CheckpointError> {
-        let size = path.size()?;
-        Ok(Self { path, size, position: 0 })
-    }
-
     /// Returns the path of the file.
     #[inline]
     pub fn path(&self) -> &CheckpointPath {
@@ -337,6 +325,18 @@ impl CheckpointPath {
     #[inline]
     pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         self.filesystem.read_range_into(&self.path, offset, buffer)
+    }
+
+    /// Opens a seekable [`FileReader`] at byte zero. Each call queries the file size and creates an independent cursor.
+    /// The reader fetches bytes only when you read from it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`FileSystem::size`] if the file system cannot determine the size.
+    #[inline]
+    pub fn reader(&self) -> Result<FileReader, CheckpointError> {
+        let size = self.size()?;
+        Ok(FileReader { path: self.clone(), size, position: 0 })
     }
 
     /// [Creates this directory](FileSystem::create_directory) and any missing ancestors. On an object store, a new
@@ -590,27 +590,12 @@ mod tests {
     }
 
     #[test]
-    fn test_file_reader_open() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(directory.path()).join("file");
-        assert!(matches!(
-            FileReader::open(path.clone()),
-            Err(CheckpointError::Io { path: missing, .. }) if missing == path.to_string(),
-        ));
-
-        path.write(b"0123456789").unwrap();
-        let reader = FileReader::open(path.clone()).unwrap();
-        assert_eq!(reader.path(), &path);
-        assert_eq!(reader.size(), 10);
-    }
-
-    #[test]
     fn test_file_reader_read() {
         let directory = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         let path = directory.path().join("file");
         filesystem.write(&path, b"0123").unwrap();
-        let mut reader = FileReader::open(CheckpointPath::new(filesystem.clone(), &path)).unwrap();
+        let mut reader = CheckpointPath::new(filesystem.clone(), &path).reader().unwrap();
 
         // Only a nonempty read requests bytes, even on a file system that implements only `read_range`.
         reader.seek(SeekFrom::Start(1)).unwrap();
@@ -629,7 +614,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::from(directory.path()).join("file");
         path.write(b"0123456789").unwrap();
-        let mut reader = FileReader::open(path).unwrap();
+        let mut reader = path.reader().unwrap();
 
         let mut buffer = [0u8; 4];
         assert_eq!(reader.seek(SeekFrom::Start(3)).unwrap(), 3);
@@ -712,6 +697,24 @@ mod tests {
         assert_eq!(path.size(), Ok(2));
         path.write(b"").unwrap();
         assert_eq!(path.size(), Ok(0));
+    }
+
+    #[test]
+    fn test_checkpoint_path_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path().join("file"));
+        assert!(matches!(
+            path.reader(),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.to_string(),
+        ));
+
+        path.write(b"0123456789").unwrap();
+        let mut reader = path.reader().unwrap();
+        assert_eq!(reader.path(), &path);
+        assert_eq!(reader.size(), 10);
+        assert_eq!(reader.seek(SeekFrom::Start(3)).unwrap(), 3);
+        assert_eq!(path.reader().unwrap().stream_position().unwrap(), 0);
+        assert_eq!(reader.stream_position().unwrap(), 3);
     }
 
     #[test]

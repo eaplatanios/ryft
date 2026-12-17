@@ -535,8 +535,8 @@ impl<P: Parameter, S> DimuonState<P, S> {
 /// [`Self::with_damping`] sets relative energy damping `δ = 1e-4` and [`Self::with_rank_scaling_exponent`] sets `p =
 /// 0.175`. Clipping starts disabled, equivalent to `grad_clip_norm = 0` in Tinker.
 ///
-/// The reconstruction stores momentum in `BF16` and runs polar iterations in `F16`. Ryft computes statistics in `F32`,
-/// or `F64` for `F64` gradients. See [`ScaleByDimuon`] for the precision of the stored state.
+/// The reconstruction stores momentum in `bf16` and runs polar iterations in `f16`. Ryft computes statistics in `f32`,
+/// or `f64` for `f64` gradients. See [`ScaleByDimuon`] for the precision of the stored state.
 ///
 /// # References
 ///
@@ -906,8 +906,8 @@ mod tests {
 
     #[test]
     fn test_muon_update_reference_trajectory() {
-        // Optax revision `9ecde04b` generated these values with `optax.contrib.muon(0.1)`. The `weights` matrix goes
-        // through Newton–Schulz iterations and the `bias` vector through Adam with Nesterov momentum.
+        // Optax 9ecde04b: `optax.contrib.muon(0.1)`. The `weights` matrix goes through Newton–Schulz iterations and the
+        // `bias` vector through Adam with Nesterov momentum.
         const DEFAULT: [[f32; 9]; 4] = [
             [
                 -0.14736742,
@@ -957,8 +957,7 @@ mod tests {
 
         assert_parity(&parity_updates(&Muon::new(0.1)), &DEFAULT);
 
-        // The second trajectory uses Optax revision `9ecde04b` with `optax.contrib.muon(0.1, weight_decay=0.01,
-        // nesterov=False, consistent_rms=0.2)`.
+        // Optax 9ecde04b: `optax.contrib.muon(0.1, weight_decay=0.01, nesterov=False, consistent_rms=0.2)`.
         const VARIANT: [[f32; 9]; 4] = [
             [
                 -0.09999933,

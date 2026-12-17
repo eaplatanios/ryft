@@ -1,7 +1,6 @@
-//! Transformations that constrain the updates, by replacing NaNs or by keeping the parameters non-negative.
-//!
-//! [`ZeroNans`] replaces NaN elements of the updates with zeros and records which leaves had any, and
-//! [`KeepParametersNonnegative`] changes the updates that would make parameters negative so that they make them zero.
+//! Control which updates reach the parameters. In a [`Chain`](crate::Chain), put [`ZeroNans`] before momentum so NaNs
+//! in the incoming gradient cannot enter the running trace. Put [`KeepParametersNonnegative`] last so the constraint
+//! accounts for the entire step, including the learning rate.
 
 use std::marker::PhantomData;
 
@@ -16,31 +15,32 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ZeroNans`], which holds a rank-0 boolean per leaf, with the structure `S` of the parameters, that
-    /// records whether the updates of that leaf had NaN elements at the last update.
+    /// Records which leaves [`ZeroNans`] changed on the most recent step. Each parameter leaf has one rank-0 Boolean
+    /// flag, regardless of its shape.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ZeroNansState<P, S> with family ZeroNansStateFamily and marker leaf {
-        /// Rank-0 booleans that record whether the last updates of each leaf had NaN elements, with the structure of
-        /// the parameters.
+        /// Flags with the same nesting as the parameters, initially all `false`.
         found_nan: S,
     }
 }
 
 impl<P: Parameter, S> ZeroNansState<P, S> {
-    /// Returns the rank-0 booleans that record whether the last updates of each leaf had NaN elements.
+    /// Returns one rank-0 Boolean per leaf. A flag is `true` if the last incoming update for that leaf contained at
+    /// least one NaN. Each step replaces all flags, so a clean update clears a previous `true`.
     #[inline]
     pub fn found_nan(&self) -> &S {
         &self.found_nan
     }
 }
 
-/// Transformation that replaces each NaN in the updates with zero. Its [`ZeroNansState`] records whether the last
-/// update of each leaf contained any NaNs. All flags start at `false`.
+/// Replaces each NaN in an update with zero and leaves all other elements, including infinities, unchanged. Inspect
+/// [`ZeroNansState::found_nan`] to find the affected leaves. Earlier stages of a chain keep any state they already
+/// computed from the original input.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZeroNans;
 
 impl ZeroNans {
-    /// Creates a new [`ZeroNans`].
+    /// Creates a [`ZeroNans`] transformation that checks every update leaf.
     #[inline]
     pub fn new() -> Self {
         Self
@@ -51,7 +51,8 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
     type State<S: Parameterized<P>> = ZeroNansState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        // Comparing a zero with itself for inequality creates a rank-0 boolean `false` without another bound.
+        // Comparing zero with itself creates a rank-0 Boolean `false` in the domain of the parameter without an extra
+        // trait bound.
         let found_nan = parameters
             .parameters()
             .map(|parameter| {
@@ -95,18 +96,17 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
     }
 }
 
-/// Stateless transformation that clips each update to keep the corresponding parameter non-negative. For a parameter
-/// `θ` and an update `u`, it returns `−θ` when `θ + u < 0` and `u` otherwise. This also corrects an initially negative
-/// parameter if the original update would leave it negative.
+/// Adjusts each update element so adding it to the corresponding parameter gives a non-negative result. For a parameter
+/// `θ` and an update `u`, the result is `−θ` if `θ + u < 0` and `u` otherwise. This also corrects an initially negative
+/// parameter if the proposed update would leave it negative.
 ///
-/// This transformation returns each update in the common data type that [`apply_updates`](crate::apply_updates) uses
-/// for the addition. In particular, if the update has lower precision than the parameter, this keeps the correction
-/// `−θ` exact so the addition produces zero.
+/// Each output uses the common data type that [`apply_updates`](crate::apply_updates) uses for addition. When the
+/// update has lower precision than the parameter, preserving the precision of `−θ` makes the sum exactly zero.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeepParametersNonnegative;
 
 impl KeepParametersNonnegative {
-    /// Creates a new [`KeepParametersNonnegative`].
+    /// Creates a stateless [`KeepParametersNonnegative`] transformation.
     #[inline]
     pub fn new() -> Self {
         Self
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn test_keep_parameters_nonnegative_update() {
-        // The parameter `1` with the update `-3` would become `-2`, so the update becomes `-1`.
+        // Adding `−3` to `1` would give `−2`. The corrected update `−1` brings the parameter to zero.
         assert_eq!(
             vector_updates(&KeepParametersNonnegative::new(), &[1.0, 2.0], &[&[-3.0, -1.0]]),
             vec![vec![-1.0, -1.0]],

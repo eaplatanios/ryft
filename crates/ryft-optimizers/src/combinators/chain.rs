@@ -1,4 +1,8 @@
-//! Sequential composition of optimizers.
+//! Pass the updates from one optimizer to the next before changing any parameters.
+//!
+//! For example, take the gradient `[3, 4]`. If a [`Chain`] doubles it with [`Scale`](crate::Scale) and then clips the
+//! norm to 1 with [`ClipByGlobalNorm`](crate::ClipByGlobalNorm), the result is `[0.6, 0.8]`. Reversing the order
+//! doubles the clipped vector to `[1.2, 1.6]`. Only the first order bounds the final norm by 1.
 
 use ryft_core::{Parameter, Parameterized};
 
@@ -6,12 +10,13 @@ use crate::{Optimizer, OptimizerError, UpdateArguments};
 
 // TODO(eaplatanios): Review this module.
 
-/// Optimizer that applies two optimizers in sequence. The first optimizer's updates become the second optimizer's
-/// gradients. Both receive the same parameters and [`UpdateArguments`]. The chain stores their states as a pair, so the
-/// paths of the first optimizer's state leaves start with `$.0` and those of the second start with `$.1`.
+/// Applies two optimizers in sequence. The second receives the first optimizer's updates as its gradients. Both see the
+/// original parameters and the same [`UpdateArguments`], so the second can still read the original gradients if the
+/// caller supplied them with [`UpdateArguments::with_gradients`].
 ///
-/// [`Self::then`] builds longer chains by nesting pairs. For example, `Chain::new(a, b).then(c)` applies `a`, `b`, and
-/// `c` in that order.
+/// [`Optimizer::initialize`] creates a pair of states with paths starting at `$.0` and `$.1`. [`Self::then`] nests the
+/// pair. For example, `Chain::new(a, b).then(c)` applies `a`, `b` and `c` in that order and returns their states as
+/// `((state_a, state_b), state_c)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chain<A, B> {
     /// Optimizer that is applied first.
@@ -40,7 +45,7 @@ impl<A, B> Chain<A, B> {
         &self.first
     }
 
-    /// Returns the optimizer that this chain applies to the updates of its first optimizer.
+    /// Returns the optimizer that receives the updates from [`Self::first`].
     #[inline]
     pub fn second(&self) -> &B {
         &self.second
@@ -109,7 +114,7 @@ mod tests {
 
     #[test]
     fn test_chain_update() {
-        // Scaling before clipping bounds the final norm, whereas clipping before scaling does not, so order matters.
+        // Both orders start with a norm of 5. Clipping last gives a norm of 1, while scaling last gives 2.
         let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
         let arguments = UpdateArguments::new();
         let scale_then_clip = Chain::new(Scale::new(2.0).unwrap(), ClipByGlobalNorm::new(1.0).unwrap());
@@ -127,8 +132,9 @@ mod tests {
 
     #[test]
     fn test_chain_update_arguments() {
-        // The probe follows a scaling but uses the original argument gradients. It adds the supplied value and the
-        // objective at the parameters to each of them, giving `10 + 0.5 + (1 + 2)` and `20 + 0.5 + (1 + 2)`.
+        // The preceding transformation scales its input, but the probe reads the original gradients from
+        // `UpdateArguments`. Adding the current value and trial objective gives `10 + 0.5 + (1 + 2)` and `20 + 0.5 + (1
+        // + 2)`.
         let chain = Chain::new(Scale::new(2.0).unwrap(), ArgumentProbe);
         let parameters = vec![Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap()];
         let gradients = vec![Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap()];

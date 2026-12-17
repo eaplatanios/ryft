@@ -1,31 +1,27 @@
-//! Declarative macros that are shared by the modules of this crate.
+//! Define optimizer states that Ryft can traverse, pass through a compiled step and save by path.
+//! [`parameterized_state!`] generates the same traversal order for borrowed, mutable and owned leaves so that
+//! rebuilding a state preserves the correspondence between each statistic and its parameter.
 
 // TODO(eaplatanios): Review this module.
 
-/// Defines an optimizer state struct whose leaves are named by the paths of a parameter structure, together with the
-/// [`Parameterized`](ryft_core::Parameterized) implementation that lets it cross compiled function boundaries and be
-/// checkpointed leaf by leaf.
+/// Defines a state with private fields and implements [`Parameterized`](ryft_core::Parameterized) for it. The calling
+/// module supplies constructors and accessors.
 ///
-/// The first type parameter of the struct, `P`, is the leaf type (e.g., an array value), and every other type parameter
-/// (usually just `S`) is a structure of leaves of type `P` (e.g., the parameter structure, whose shape per-leaf
-/// statistics take, or the state of an inner optimizer). Every field must have a type that is
-/// [`Parameterized<P>`](ryft_core::Parameterized) whenever the structure parameters are, such as `P` itself for a
-/// rank-0 step count, `S` for per-leaf statistics, or another state type of this crate. States that hold both per-leaf
-/// statistics and the state of an inner optimizer declare two structure parameters (e.g., `<P, S, I>`). Structure
-/// parameters must not be named `T` or `Remainder`, which the generated implementations use. The derive macro of
-/// [`Parameterized`](ryft_core::Parameterized) cannot be used for such structs, because it recognizes parameter fields
-/// only by whether their types mention `P`, and so it would treat a field of type `S` as non-parameter data.
+/// The first type parameter, `P`, is the leaf type. The remaining types are parameterized structures with leaves of
+/// type `P`. For example, a state can use `P` for a rank-0 counter, `S` for statistics with the same structure as the
+/// parameters and `I` for an inner optimizer's state. Each field must implement
+/// [`Parameterized<P>`](ryft_core::Parameterized) whenever the structure types do. The derive macro would treat a field
+/// of type `S` as ordinary data because its type does not mention `P`. Here the field contributes all its leaves.
 ///
-/// The generated implementation follows the one that `ryft-core` provides for [`Vec`]. Its family is the zero sized
-/// marker struct that the invocation names after `with family`, whose reparameterization to a leaf type `T` replaces
-/// `P` with `T` and every structure parameter with its reparameterization to `T`. Leaves are visited field by field in
-/// declaration order, and the path of every leaf starts with the name of its field (e.g., `$.first_moments.weights`).
-/// The fields stay private, so the module that invokes the macro provides the constructors and accessors.
+/// As in the [`Vec`] implementation in `ryft-core`, changing the leaf type to `T` also changes the leaf type inside
+/// each nested structure. The zero-sized [`ParameterizedFamily`](ryft_core::ParameterizedFamily) marker named after
+/// `with family` describes this substitution. The generated code reserves `T` and `Remainder`, so choose other names
+/// for the structure types.
 ///
-/// A state whose fields do not mention `P` and every structure parameter (e.g., one that holds only per-leaf statistics
-/// of type `S`, or only states that do not depend on the parameter structure) names a marker field after `and marker`,
-/// which the macro declares with type `PhantomData<fn() -> (P, (S,))>` (with every structure parameter in the inner
-/// tuple) and which holds no leaves. Such states are constructed with `PhantomData` as the value of that field.
+/// Traversal visits fields in declaration order and prefixes each path with its field name. For example, the moment for
+/// `$.weights` in `first_moments` has path `$.first_moments.weights`. If a type parameter would otherwise go unused,
+/// supply a field name after `and marker`. For `<P, S>`, the generated field has type `PhantomData<fn() -> (P, (S,))>`.
+/// The inner tuple includes all the structure types. Initialize the field with `PhantomData`. It contributes no leaves.
 ///
 /// # Example
 ///
@@ -43,9 +39,8 @@
 /// }
 /// ```
 macro_rules! parameterized_state {
-    // Definition form, which receives the structure parameters once more as the parenthesized group `$structures`
-    // (because the marker field cannot repeat them inside its own optional repetition), and which defines the state
-    // struct, its family marker, and their implementations.
+    // Generate the state, its family marker and both trait implementations. The optional marker cannot repeat the
+    // structure types inside its own repetition, so `@define` receives them again as one token tree, `$structures`.
     (
         @define $structures:tt
         $(#[$attribute:meta])*
@@ -58,8 +53,7 @@ macro_rules! parameterized_state {
         $visibility struct $name<P: ::ryft_core::Parameter, $($structure),+> {
             $($(#[$field_attribute])* $field: $field_type,)+
             $(
-                /// Marker of the leaf type `P` and the structure parameters, which the other fields of this state do
-                /// not all mention.
+                /// Keeps unused type parameters on the state without adding leaves or owning values of those types.
                 $marker: ::std::marker::PhantomData<fn() -> (P, $structures)>,
             )?
         }
@@ -196,7 +190,7 @@ macro_rules! parameterized_state {
         }
     };
 
-    // Public form, which forwards to the definition form with the structure parameters as one parenthesized group.
+    // Group the structure types into a single tuple for the optional marker in `@define`.
     (
         $(#[$attribute:meta])*
         $visibility:vis struct $name:ident<P, $($structure:ident),+> with family $family:ident
@@ -213,7 +207,7 @@ macro_rules! parameterized_state {
         }
     };
 
-    // Type of the chain of the borrowing leaf iterators of the fields, which ends with an empty iterator.
+    // Build the iterator type for shared references. Each field adds a link to the chain, ending in an empty iterator.
     (@parameter_iterator_type $lifetime:lifetime, $leaf:ident;) => { ::std::iter::Empty<&$lifetime $leaf> };
     (@parameter_iterator_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
         ::std::iter::Chain<
@@ -222,7 +216,7 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Type of the chain of the mutably borrowing leaf iterators of the fields, which ends with an empty iterator.
+    // Use the same nesting for mutable references so the mutable traversal visits leaves in the same order.
     (@parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident;) => { ::std::iter::Empty<&$lifetime mut $leaf> };
     (@parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
         ::std::iter::Chain<
@@ -231,7 +225,7 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Type of the chain of the consuming leaf iterators of the fields, which ends with an empty iterator.
+    // Chain the iterators that move the leaves out of each field when the caller consumes the state.
     (@parameter_into_iterator_type $leaf:ident;) => { ::std::iter::Empty<$leaf> };
     (@parameter_into_iterator_type $leaf:ident; $head:ty $(, $tail:ty)*) => {
         ::std::iter::Chain<
@@ -240,8 +234,7 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Type of the chain of the borrowing named leaf iterators of the fields, whose paths are prefixed with the names of
-    // the fields, which ends with an empty iterator.
+    // For named leaves, wrap each shared iterator to prefix its paths with the field name before chaining.
     (@named_parameter_iterator_type $lifetime:lifetime, $leaf:ident;) => {
         ::std::iter::Empty<(::ryft_core::ParameterPath, &$lifetime $leaf)>
     };
@@ -255,8 +248,7 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Type of the chain of the mutably borrowing named leaf iterators of the fields, whose paths are prefixed with the
-    // names of the fields, which ends with an empty iterator.
+    // Apply the same field prefixes when the caller borrows the named leaves mutably.
     (@named_parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident;) => {
         ::std::iter::Empty<(::ryft_core::ParameterPath, &$lifetime mut $leaf)>
     };
@@ -270,8 +262,7 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Type of the chain of the consuming named leaf iterators of the fields, whose paths are prefixed with the names of
-    // the fields, which ends with an empty iterator.
+    // Keep each field prefix when moving named leaves out of the state.
     (@named_parameter_into_iterator_type $leaf:ident;) => {
         ::std::iter::Empty<(::ryft_core::ParameterPath, $leaf)>
     };
@@ -285,15 +276,14 @@ macro_rules! parameterized_state {
         >
     };
 
-    // Chain of the leaf iterators that `$function` returns for the bound fields, in the nesting of the types above.
+    // Nest the calls to `chain` in the same order as the iterator types above for all three forms of traversal.
     (@iterator $function:ident;) => { ::std::iter::empty() };
     (@iterator $function:ident; $head:ident: $head_type:ty $(, $tail:ident: $tail_type:ty)*) => {
         <$head_type as ::ryft_core::Parameterized<P>>::$function($head)
             .chain($crate::macros::parameterized_state!(@iterator $function; $($tail: $tail_type),*))
     };
 
-    // Chain of the named leaf iterators that `$function` returns for the bound fields, whose paths are prefixed with
-    // the names of the fields, in the nesting of the types above.
+    // Prefix each path before chaining so that identical paths in different fields stay distinct.
     (@named_iterator $function:ident;) => { ::std::iter::empty() };
     (@named_iterator $function:ident; $head:ident: $head_type:ty $(, $tail:ident: $tail_type:ty)*) => {
         ::ryft_core::PathPrefixedParameterIterator::new(
@@ -334,7 +324,8 @@ mod tests {
 
     #[test]
     fn test_parameterized_state() {
-        // Adam exercises both kinds of generated fields, a scalar count and two nested parameter structures.
+        // Adam stores a scalar count alongside two nested structures of moments, so this exercises both kinds of
+        // fields.
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(1.0f32).unwrap()),
             ("weights", Array::vector(vec![2.0f32, 3.0]).unwrap()),
@@ -365,7 +356,7 @@ mod tests {
         );
         assert_eq!(state.parameter_count(), 5);
 
-        // Distinguish the leaves so an exchange of equally shaped first and second moments is visible.
+        // Give each leaf a distinct value so swapping first and second moments of the same shape changes the state.
         for (index, parameter) in state.parameters_mut().enumerate() {
             *parameter = parameter.fill_like(index as i32).unwrap();
         }

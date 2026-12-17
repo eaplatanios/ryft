@@ -57,10 +57,10 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// (1989)](https://doi.org/10.1007/BF01589116). Each step uses a short history of parameter and gradient differences to
 /// approximate the action of the inverse Hessian without storing a dense matrix.
 ///
-/// Pass the current gradients to [`Optimizer::update`]. For the default [`ScaleByZoomLinesearch`], also supply the
-/// current value and gradients and a function that evaluates both at trial parameters in [`UpdateArguments`]. The
-/// search needs the original gradients to measure the slope along the preconditioned direction. Add the returned
-/// updates to the parameters with [`apply_updates`](crate::apply_updates).
+/// Pass the current gradients to [`Optimizer::update`]. For the default [`ScaleByZoomLinesearch`], supply the same
+/// gradients and the current objective value in [`UpdateArguments`], along with a function that evaluates both at trial
+/// parameters. The search needs the original gradients to measure the slope along the preconditioned direction. Add the
+/// returned updates to the parameters with [`apply_updates`](crate::apply_updates).
 ///
 /// # Update Rule
 ///
@@ -85,17 +85,17 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// `⟨yₜ, sₜ⟩ = 0` has weight zero. Use [`Self::with_memory_size`] to change `M` from `10` or
 /// [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1` throughout.
 ///
-/// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`, starting at
-/// `1` for the default constant rate. The line search chooses `αₜ` along `−ηₜ · p`. The resulting update gives `θₜ =
-/// θₜ₋₁ + uₜ`. The schedule and history advance once per update, even if the search returns a zero step.
+/// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`. The default
+/// rate is constant at `1`. The line search chooses `αₜ` along `−ηₜ · p`, giving `θₜ = θₜ₋₁ + uₜ`. The schedule and
+/// history advance once per update, even if the search returns a zero step.
 ///
 /// # Choosing a Step Size
 ///
-/// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]) and evaluates up to `20`
-/// distinct trials. [`Self::with_learning_rate`] changes the direction before the search. To evaluate only objective
-/// values at trial points, use [`Self::with_linesearch`] with
-/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch). [`Self::without_linesearch`] fixes `αₜ = 1`
-/// and removes the need for objective evaluations in the optimizer.
+/// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]). It evaluates the objective
+/// and gradients `20` times, repeating the selected point if the search finishes early. [`Self::with_learning_rate`]
+/// changes the scale of the direction before the search. To evaluate only objective values at trial points, use
+/// [`Self::with_linesearch`] with [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
+/// [`Self::without_linesearch`] fixes `αₜ = 1` and removes the need for objective evaluations in the optimizer.
 ///
 /// # References
 ///
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn test_lbfgs_update_reference_trajectory() {
-        // Optax 9ecde04b produced these updates with `optax.lbfgs()` on the parity quadratic.
+        // Optax 9ecde04b: `optax.lbfgs()` on the parity quadratic.
         const LBFGS: [[f32; 9]; 4] = [
             [0.061134644, 0.48907715, -0.36680788, -0.0, 0.18340394, 0.13755295, 0.73361576, -0.1528366, 0.09170197],
             [0.3051175, 1.5755347, -0.5325965, -0.0, 0.9153525, 0.56481665, 2.3633013, -0.35713497, 0.13314913],
@@ -417,8 +417,7 @@ mod tests {
             ],
         ];
 
-        // Optax 9ecde04b produced these updates with `optax.lbfgs(learning_rate=0.1, linesearch=None)` on the parity
-        // quadratic.
+        // Optax 9ecde04b: `optax.lbfgs(learning_rate=0.1, linesearch=None)` on the parity quadratic.
         const LBFGS_WITHOUT_LINESEARCH: [[f32; 9]; 5] = [
             [
                 0.0061134645,

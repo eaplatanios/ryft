@@ -25,12 +25,12 @@ parameterized_state! {
     /// shape `[d₁, …, dₙ]`, each difference history has shape `[m, d₁, …, dₙ]`, where `m` is the memory size. Entries
     /// run from oldest to newest. Unused entries start at zero.
     ///
-    /// Each parameter determines the precision of its history, including the incoming updates. An `F64` parameter uses
-    /// `F64`, and all other parameters use `F32`. The shared weights use `F64` if any parameter uses `F64` and `F32`
+    /// Each parameter determines the precision of its history, including the incoming updates. An `f64` parameter uses
+    /// `f64`, and all other parameters use `f32`. The shared weights use `f64` if any parameter uses `f64` and `f32`
     /// otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByLbfgsState<P, S> with family ScaleByLbfgsStateFamily {
-        /// Number of completed updates, stored as a rank-0 `I32` array.
+        /// Number of completed updates, stored as a rank-0 `i32` array.
         count: P,
 
         /// Parameters supplied to the last update, or zeros before the first update.
@@ -52,7 +52,7 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
-    /// Returns the number of completed updates as a rank-0 `I32` array. The count saturates at `i32::MAX`.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
@@ -104,7 +104,7 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
 /// the first step, `γ₀ = 1 / max(1, ‖u₀‖)` limits the output norm to one. Later, `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²`, with `γₖ =
 /// 1` when `δuₖ` is zero. Disabling scaling sets `γₖ = 1` on every step.
 ///
-/// Inner products and norms span all leaves. The recursion uses at least `F32` precision and returns each leaf in its
+/// Inner products and norms span all leaves. The recursion uses at least `f32` precision and returns each leaf in its
 /// incoming data type. This transformation needs no extra [`UpdateArguments`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLbfgs {
@@ -375,7 +375,7 @@ fn add_scaled<P: OptimizerValue>(leaves: &[P], scale: &P, directions: &[P]) -> R
         .collect()
 }
 
-/// Chooses `F64` if any leaf uses `F64` and `F32` otherwise. One scalar weight multiplies the whole structure.
+/// Chooses `f64` if any leaf uses `f64` and `f32` otherwise. One scalar weight multiplies the whole structure.
 fn weight_data_type<P: OptimizerValue>(leaves: &[P]) -> DataType {
     if leaves.iter().any(|leaf| leaf.r#type().data_type() == DataType::F64) { DataType::F64 } else { DataType::F32 }
 }
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_mixed_precision_history() {
-        // The gradients of `(x − 16,777,215)²` fit in `F32`. The two positions round to the same `F32` value, so
+        // The gradients of `(x − 16,777,215)²` fit in `f32`. The two positions round to the same `f32` value, so
         // narrowing them would erase the parameter difference.
         let optimizer = ScaleByLbfgs::new().with_memory_size(2).unwrap();
         let first = Array::scalar(16_777_217f64).unwrap();
@@ -508,8 +508,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_reference_trajectory() {
-        // Optax 9ecde04b produced these updates with `optax.chain(optax.scale_by_lbfgs(memory_size=3),
-        // optax.scale(-0.1))` on the parity quadratic.
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3), optax.scale(-0.1))` on the parity
+        // quadratic.
         const SCALE_BY_LBFGS: [[f32; 9]; 5] = [
             [
                 0.0061134645,
@@ -528,8 +528,8 @@ mod tests {
             [0.036424335, 0.141905, -0.07143996, -0.0, 0.10927295, 0.054276194, 0.21285756, -0.035207745, 0.017859958],
         ];
 
-        // Optax 9ecde04b produced these updates with `optax.chain(optax.scale_by_lbfgs(memory_size=3,
-        // scale_init_precond=False), optax.scale(-0.1))` on the parity quadratic.
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3, scale_init_precond=False),
+        // optax.scale(-0.1))` on the parity quadratic.
         const SCALE_BY_LBFGS_IDENTITY: [[f32; 9]; 5] = [
             [0.05, 0.4, -0.3, -0.0, 0.15, 0.112500004, 0.6, -0.125, 0.075],
             [

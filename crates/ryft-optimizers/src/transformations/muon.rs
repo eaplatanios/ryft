@@ -168,11 +168,11 @@ pub enum MuonPreconditioning {
 
 parameterized_state! {
     /// Carries momentum and a step count between [`ScaleByMuon`] updates. The momentum follows the parameterized
-    /// structure `S`. Initialization stores the Newton–Schulz coefficients in `F32` with shape `[3]` for a shared
+    /// structure `S`. Initialization stores the Newton–Schulz coefficients in `f32` with shape `[3]` for a shared
     /// triple or `[n, 3]` for `n` iterations with separate triples. Updates reuse those coefficients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByMuonState<P, S> with family ScaleByMuonStateFamily {
-        /// Rank-0 `I32` count of completed updates used for bias correction.
+        /// Rank-0 `i32` count of completed updates used for bias correction.
         count: P,
 
         /// Exponential moving average of the gradients at each leaf, before bias correction.
@@ -184,7 +184,7 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> ScaleByMuonState<P, S> {
-    /// Returns the rank-0 `I32` count of completed updates. The count saturates at `i32::MAX`.
+    /// Returns the rank-0 `i32` count of completed updates. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
@@ -363,7 +363,7 @@ impl ScaleByMuon {
         Ok(self)
     }
 
-    /// Stores momentum in `data_type` between steps. The update still computes the moment in `F32`, or `F64` for `F64`
+    /// Stores momentum in `data_type` between steps. The update still computes the moment in `f32`, or `f64` for `f64`
     /// gradients, before converting it back to the storage type.
     ///
     /// # Errors
@@ -434,7 +434,7 @@ impl ScaleByMuon {
         self.epsilon
     }
 
-    /// Returns the momentum storage type, or [`None`] to use `F64` for `F64` parameters and `F32` otherwise.
+    /// Returns the momentum storage type, or [`None`] to use `f64` for `f64` parameters and `f32` otherwise.
     #[inline]
     pub fn first_moment_data_type(&self) -> Option<DataType> {
         self.first_moment_data_type
@@ -633,7 +633,7 @@ impl ScaleByMuon {
         Ok((matrices.reshape(unflattened_shape)?.transpose(inverse_permutation)?, rows, columns))
     }
 
-    /// Builds the [`ScaleByMuonState::newton_schulz_coefficients`] array in `F32` in the same domain as `count`.
+    /// Builds the [`ScaleByMuonState::newton_schulz_coefficients`] array in `f32` in the same domain as `count`.
     fn coefficients<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
         let scalar = convert_to(count, DataType::F32)?;
         let triples = match &self.newton_schulz_coefficients {
@@ -740,9 +740,9 @@ impl<P: Parameter, S> ScaleByDimuonState<P, S> {
 /// be static. Initialization and updates reject scalars and vectors. Route them elsewhere with
 /// [`Partition`](crate::Partition) or exclude them with [`Masked`](crate::Masked).
 ///
-/// [`ScaleByDimuonState`] stores the momentum for each parameter in `F64` for `F64` parameters and `F32` otherwise.
-/// Each step computes in `F64` for `F64` gradients and `F32` otherwise. The returned direction has the gradient's data
-/// type and the next momentum keeps its storage type. The reconstruction uses `BF16` momentum and `F16` polar
+/// [`ScaleByDimuonState`] stores the momentum for each parameter in `f64` for `f64` parameters and `f32` otherwise.
+/// Each step computes in `f64` for `f64` gradients and `f32` otherwise. The returned direction has the gradient's data
+/// type and the next momentum keeps its storage type. The reconstruction uses `bf16` momentum and `f16` polar
 /// iterations.
 ///
 /// # Computing the Direction
@@ -1003,7 +1003,7 @@ fn rescale_matrices<P: OptimizerValue>(matrices: &P, minimum: f64) -> Result<(P,
     Ok((Div::div(matrices, &scales.broadcast_like(matrices, &[0])?)?, scales))
 }
 
-/// Returns `f64::MIN_POSITIVE` for `F64` and `f32::MIN_POSITIVE` otherwise. This positive lower bound for norms and
+/// Returns `f64::MIN_POSITIVE` for `f64` and `f32::MIN_POSITIVE` otherwise. This positive lower bound for norms and
 /// energies protects zero matrices from division by zero.
 fn smallest_normal(data_type: DataType) -> f64 {
     if data_type == DataType::F64 { f64::MIN_POSITIVE } else { f32::MIN_POSITIVE as f64 }
@@ -1114,10 +1114,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Relative tolerance for `F32` updates against the `float64` NumPy reference. [`assert_reference`] scales this by
+    /// Relative tolerance for `f32` updates against the `float64` NumPy reference. [`assert_reference`] scales this by
     /// the Frobenius norm of each leaf's update. The five polar iterations amplify small singular values by about `8`,
-    /// `4`, `4`, `3` and `2` in turn, so `F32` rounding errors near `6e-8` can grow to about `1e-4` of the update norm.
-    /// For `F64` updates, `1e-6` allows for rounding the reference constants to `F32`.
+    /// `4`, `4`, `3` and `2` in turn, so `f32` rounding errors near `6e-8` can grow to about `1e-4` of the update norm.
+    /// For `f64` updates, `1e-6` allows for rounding the reference constants to `f32`.
     pub(crate) const REFERENCE_TOLERANCE: f64 = 2e-4;
 
     /// Builds reference leaf `leaf` from `elements` in `data_type`. Leaf `0` is a wide `3 × 4` matrix, leaf `1` is a
@@ -1155,7 +1155,7 @@ pub(crate) mod tests {
     }
 
     /// Runs `optimizer` for four reference steps in `data_type`. The state advances while the parameters stay zero.
-    /// Returns each step's updates in leaf order, rounded to `F32`.
+    /// Returns each step's updates in leaf order, rounded to `f32`.
     pub(crate) fn reference_updates<O: Optimizer<Array>>(optimizer: &O, data_type: DataType) -> Vec<Vec<Vec<f32>>> {
         let parameters = (0..3).map(|leaf| reference_leaf(leaf, data_type, &[0.0; 12])).collect::<Vec<_>>();
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -2109,7 +2109,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_scale_by_dimuon_update_data_types() {
-        // With `F64` parameters and `F32` gradients, updates should be `F32`. Momentum must stay `F64` so a compiled
+        // With `f64` parameters and `f32` gradients, updates should be `f32`. Momentum must stay `f64` so a compiled
         // step can take its own output state as the input to the next step.
         let dimuon = ScaleByDimuon::new();
         let parameters = vec![Array::matrix(2, 2, vec![1.0f64, 2.0, 3.0, 4.0]).unwrap()];

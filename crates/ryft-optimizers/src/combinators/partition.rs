@@ -1,8 +1,9 @@
-//! Application of one optimizer per label to the leaves that carry that label.
+//! Give different parts of a model different update rules. For example, [`Partition`] can apply momentum to weights and
+//! use plain gradient descent for biases. A function of each parameter path assigns the leaf to a group. Each group has
+//! its own optimizer and state.
 //!
-//! [`Partition`] labels every leaf with a function of its path and applies one [`Masked`] optimizer per label, chained
-//! in the order in which the labels were added. [`SelectiveTransform`] is the partition that freezes the leaves that a
-//! predicate selects and applies an optimizer to all others.
+//! If the only two groups are trainable and frozen parameters, use [`Partition::selective`] to create a
+//! [`SelectiveTransform`]. Its predicate selects the leaves to freeze.
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -18,37 +19,35 @@ use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Partition`]. The state `S` contains the states of the [`Masked`] optimizers in the same nesting order
-    /// as their [`Chain`]. With two labels, the paths of the first optimizer's state leaves start with
-    /// `$.inner_states.0` and those of the last start with `$.inner_states.1`. Each additional label nests the previous
-    /// chain one level deeper, so the first prefix becomes `$.inner_states.0.0` with three labels.
+    /// State for each group in a [`Partition`]. The nesting follows the [`Chain`] of [`Masked`] optimizers. With two
+    /// labels, the state paths begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third label nests the
+    /// previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
-        /// States of the [`Masked`] optimizers of the labels, nested as their [`Chain`]s are.
+        /// Group states nested in the same order as the [`Chain`] of [`Masked`] optimizers.
         inner_states: S,
     }
 }
 
 impl<P: Parameter, S> PartitionState<P, S> {
-    /// Returns the states of the [`Masked`] optimizers of the labels, nested as their [`Chain`]s are.
+    /// Returns the group states in the nested pairs described by [`PartitionState`].
     #[inline]
     pub fn inner_states(&self) -> &S {
         &self.inner_states
     }
 }
 
-/// Optimizer that assigns each leaf a label by its [`ParameterPath`] and applies one optimizer per label. [`Self::new`]
-/// associates the first label with an optimizer, and [`Self::with_group`] adds another label and optimizer. The
-/// labeling function can run several times per update and must return the same label for a given path throughout
-/// initialization and subsequent updates.
+/// Routes each leaf to the optimizer for its label. [`Self::new`] takes a labeling function and the first group. Add
+/// the remaining groups with [`Self::with_group`]. The function can run several times per step and must return the same
+/// label for a given [`ParameterPath`] throughout the run.
 ///
-/// The groups form a [`Chain`] of [`Masked`] optimizers in insertion order. Each group can have a different optimizer
-/// type. For example, three groups form a `Chain<Chain<Masked<A>, Masked<B>>, Masked<C>>`. The masks are disjoint, so
-/// only the optimizer for a leaf's label transforms its update.
+/// [`Optimizer::initialize`] and [`Optimizer::update`] return [`OptimizerError::InvalidConfiguration`] if a leaf has no
+/// registered group. Each optimizer sees only its [`SelectedLeaves`](crate::SelectedLeaves) and keeps statistics under
+/// their original paths. A group whose optimizer needs a step count must contain at least one leaf.
 ///
-/// [`Optimizer::initialize`] and [`Optimizer::update`] check that every leaf has a label with an optimizer. Each
-/// optimizer sees only its [`SelectedLeaves`](crate::SelectedLeaves), whose paths identify the corresponding statistics
-/// in its state. An optimizer that creates a step count needs at least one leaf in its group.
+/// The groups form a [`Chain`] of [`Masked`] optimizers in insertion order. For example, optimizers of types `A`, `B`
+/// and `C` form `Chain<Chain<Masked<A>, Masked<B>>, Masked<C>>`. Since the masks are disjoint, exactly one optimizer
+/// transforms each update.
 #[derive(Clone)]
 pub struct Partition<G> {
     /// Function that labels every leaf by its path.
@@ -57,13 +56,13 @@ pub struct Partition<G> {
     /// Labels that have an optimizer, in the order in which their optimizers are applied.
     group_labels: Vec<String>,
 
-    /// [`Masked`] optimizers of the labels, chained in the order of [`Self::group_labels`].
+    /// One [`Masked`] optimizer per label, in the order of [`Self::group_labels`].
     groups: G,
 }
 
 impl<O> Partition<Masked<O>> {
-    /// Creates a new [`Partition`] that labels every leaf with `labels` and applies `optimizer` to the leaves with the
-    /// label `label`. Optimizers for other labels are added with [`Self::with_group`].
+    /// Uses `labels` to assign each parameter path to a group and registers `optimizer` for `label`. Call
+    /// [`Self::with_group`] for every other label before initializing the state.
     pub fn new<Labels: 'static + Fn(&ParameterPath) -> String + Send + Sync>(
         labels: Labels,
         label: impl Into<String>,
@@ -77,8 +76,9 @@ impl<O> Partition<Masked<O>> {
 }
 
 impl<O> Partition<Chain<Masked<O>, Masked<SetToZero>>> {
-    /// Creates a new [`SelectiveTransform`] that freezes the leaves whose paths satisfy `freeze_mask` and applies
-    /// `optimizer` to all other leaves. The `train` group comes first and the `freeze` group second.
+    /// Creates a [`SelectiveTransform`] that freezes paths where `freeze_mask` returns `true`. The first group,
+    /// `train`, runs `optimizer` on the other leaves. The second group, `freeze`, replaces the selected updates with
+    /// zeros.
     pub fn selective<Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync>(
         optimizer: O,
         freeze_mask: Mask,
@@ -90,8 +90,7 @@ impl<O> Partition<Chain<Masked<O>, Masked<SetToZero>>> {
 }
 
 impl<G> Partition<G> {
-    /// Returns this partition with `optimizer` applied to the leaves with the label `label`, after the optimizers of
-    /// all other labels.
+    /// Appends a group that runs `optimizer` on leaves labeled `label`. The existing groups run first.
     ///
     /// # Errors
     ///
@@ -120,19 +119,20 @@ impl<G> Partition<G> {
         &self.group_labels
     }
 
-    /// Returns the [`Chain`] of the [`Masked`] optimizers of the labels.
+    /// Returns the first [`Masked`] optimizer for a single group, or the [`Chain`] of masked optimizers for multiple
+    /// groups.
     #[inline]
     pub fn groups(&self) -> &G {
         &self.groups
     }
 
-    /// Returns the label of the leaf at `path`.
+    /// Evaluates the labeling function at `path`, even if the result has no registered optimizer.
     #[inline]
     pub fn label(&self, path: &ParameterPath) -> String {
         (self.labels)(path)
     }
 
-    /// Returns the [`Masked`] optimizer that applies `optimizer` to the leaves that `labels` labels with `label`.
+    /// Wraps `optimizer` in a mask that selects paths with the requested `label`.
     fn group<O>(
         labels: &Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>,
         label: String,
@@ -209,7 +209,7 @@ mod tests {
 
     use super::*;
 
-    /// Returns the label of a leaf of the parameters of [`state_paths`], which is the name of the leaf.
+    /// Maps the two paths used by [`state_paths`] to the group names `weights` and `bias`.
     fn leaf_name(path: &ParameterPath) -> String {
         if path == &ParameterPath::root().key("weights") { "weights" } else { "bias" }.to_string()
     }
@@ -292,8 +292,8 @@ mod tests {
 
     #[test]
     fn test_partition_update() {
-        // With three labels, `$.0` is scaled by `2`, `$.1` gets the traces `1` and `1 + 0.5 · 1 = 1.5` of its gradients
-        // `1` and `1`, and `$.2` is scaled by `-1`.
+        // The outer groups scale `$.0` by 2 and `$.2` by −1. The middle group receives a gradient of 1 twice, so the
+        // trace for `$.1` grows from 1 to `1 + 0.5 · 1 = 1.5`.
         let partition = Partition::new(ParameterPath::to_string, "$.0", Scale::new(2.0).unwrap())
             .with_group("$.1", Trace::new(0.5).unwrap())
             .unwrap()
@@ -329,7 +329,8 @@ mod tests {
 
     #[test]
     fn test_partition_update_arguments() {
-        // The probe at `$.1` sees gradient `20`, value `0.5`, and the objective `1 + 2` on both parameters.
+        // The probe sees only the gradient 20 for `$.1`, but it receives the full objective value 0.5 and evaluates `1
+        // + 2` on both parameters.
         let partition = Partition::selective(ArgumentProbe, |path| path.to_string() == "$.0");
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let value = Array::scalar(0.5f32).unwrap();

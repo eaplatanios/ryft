@@ -1,23 +1,26 @@
 //! Wrap an [`Optimizer`](crate::Optimizer) to control which updates reach the parameters and when its state advances.
 //!
-//! For example, to train on four batches per update, wrap the optimizer in [`MultiSteps`]. Its momentum then advances
-//! once for the four batches together. Placing [`ApplyEvery`] after the optimizer in a chain advances momentum on every
-//! batch and adds up the four resulting updates. See [`accumulation`] for how to reject a batch with an
-//! [`UpdateSkipCriterion`].
+//! To train on four batches per update, for example, wrap a momentum optimizer in [`MultiSteps`]. Momentum then
+//! advances once for the four batches together. Placing [`ApplyEvery`] after the optimizer in a [`Chain`](crate::Chain)
+//! advances momentum on every batch and adds up the four resulting updates. See [`accumulation`] for how to reject a
+//! batch with an [`UpdateSkipCriterion`].
 //!
-//! The wrappers in [`conditionality`] can keep the previous optimizer state when a gradient is non-finite
-//! ([`ApplyIfFinite`]) or a [`StepCondition`] is false. Choose [`ConditionallyMask`] to return zeros on those steps or
-//! [`ConditionallyTransform`] to pass the input through.
+//! The wrappers in [`conditionality`] let you skip steps without advancing the inner state. [`ApplyIfFinite`] can skip
+//! steps with non-finite gradients. To choose steps by number, supply a [`StepCondition`]. When the condition is false,
+//! [`ConditionallyMask`] returns zeros and [`ConditionallyTransform`] passes the input through.
 //!
 //! These decisions use array operations so they can run inside a compiled training step. Even when the wrapper discards
 //! a result, the inner optimizer still computes an update and can return an error. Supply any
 //! [`UpdateArguments`](crate::UpdateArguments) it needs on every call.
 //!
-//! Other wrappers change what you carry between steps. [`InjectLearningRate`] in [`injection`] lets you change the
-//! learning rate in the state. [`Lookahead`] in [`lookahead`] trains the fast parameters in [`LookaheadParameters`] and
-//! periodically synchronizes them with the slow parameters. With [`ScheduleFree`], including [`ScheduleFreeSgd`] and
-//! [`ScheduleFreeAdamW`] in [`schedule_free`], train on the parameters you update and use
-//! [`ScheduleFreeState::evaluation_parameters`] to recover their average for evaluation.
+//! You can also change what you carry between steps. For example, [`InjectLearningRate`] in [`injection`] stores the
+//! learning rate in the state so you can adjust it during training.
+//!
+//! If you want separate parameters for training and evaluation, choose how to maintain them. [`Lookahead`] in
+//! [`lookahead`] trains the fast parameters in [`LookaheadParameters`] and periodically synchronizes them with the slow
+//! parameters used for evaluation. [`ScheduleFree`] and its variants [`ScheduleFreeSgd`] and [`ScheduleFreeAdamW`] in
+//! [`schedule_free`] average the iterates of a base optimizer. Use [`ScheduleFreeState::evaluation_parameters`] to
+//! recover that average from the state and the current training parameters.
 
 pub mod accumulation;
 pub mod conditionality;

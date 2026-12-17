@@ -1,4 +1,6 @@
-//! Polyak step sizes, which scale the updates by the gap between the objective and its minimum.
+//! Use [`ScaleByPolyak`] to choose a step size from the gap between the current objective value and a target minimum.
+//! Provide the objective value with each update. The input sets the direction, so for descent pass a negated gradient
+//! as [`PolyakSgd`](crate::PolyakSgd) does.
 
 use ryft_core::{Add, Div, Mul, Parameterized};
 
@@ -10,49 +12,54 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Variant of the Polyak step size of [`ScaleByPolyak`].
+/// Determines how [`ScaleByPolyak`] handles an objective value below the target minimum.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PolyakVariant {
-    /// The stochastic Polyak step size (SPS) of [Loizou et al. (2021)](https://arxiv.org/abs/2002.10542), which uses
-    /// the gap between the objective and its minimum as it is.
+    /// Uses the signed gap in the stochastic Polyak step size (SPS) of [Loizou et al.
+    /// (2021)](https://arxiv.org/abs/2002.10542). A negative gap reverses the step when the denominator is large
+    /// enough.
     Sps,
 
-    /// The variant of SPS of [Garrigos et al. (2023)](https://arxiv.org/abs/2305.07283) (i.e., `sps+`), which clamps
-    /// negative gaps to zero.
+    /// Clamps negative gaps to zero, skipping the step when the objective falls below the target. This is the `sps+`
+    /// variant of [Garrigos et al. (2023)](https://arxiv.org/abs/2305.07283).
     SpsPlus,
 }
 
-/// Stateless transformation that scales the updates `g` by the Polyak step size. It reads the objective value `f` at
-/// the current parameters with [`UpdateArguments::validate_value`]. Given the minimum `f*` of the objective, the
-/// squared global norm `‖g‖²`, a regularization term `ε`, and the maximum learning rate `η_max`, the step size is
-/// `min((f - f*) / (‖g‖² + ε), η_max)`. It is zero when `‖g‖² + ε` is at most the machine epsilon of `f64`.
+/// Multiplies every leaf of an incoming update `g` by the same Polyak step size. For objective value `f`, target
+/// minimum `f*`, regularization term `ε` and upper bound `η_max`, the step size is `min((f − f*) / (‖g‖² + ε), η_max)`.
+/// The squared L2 norm `‖g‖²` includes all leaves. If the denominator is at most `f64::EPSILON`, the step size is zero.
 ///
-/// The defaults are `f* = 0`, `η_max = 1`, and `ε = 0` with [`PolyakVariant::Sps`]. A negative gap `f - f*` can give a
-/// negative step size. [`PolyakVariant::SpsPlus`] clamps the gap to zero from below. For a positive step size, pass a
-/// descent direction such as the negated gradients used by [`PolyakSgd`](crate::PolyakSgd).
+/// The defaults are `f* = 0`, `η_max = 1` and `ε = 0`. [`PolyakVariant::Sps`] allows a negative step size when `f <
+/// f*`. Choose [`PolyakVariant::SpsPlus`] to skip the step in that case. This transformation keeps no state and applies
+/// no sign change for descent.
+///
+/// Supply `f` at the current parameters with [`UpdateArguments::with_value`]. [`UpdateArguments::validate_value`]
+/// returns [`OptimizerError::MissingArgument`] if the value is absent or [`OptimizerError::InvalidConfiguration`] if it
+/// is not a rank-0 floating-point array. Even a structure without leaves requires the value and then passes through
+/// unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByPolyak {
-    /// Minimum `f*` of the objective.
+    /// Target minimum `f*` of the objective.
     minimum_value: f64,
 
-    /// Largest step size `η_max`.
+    /// Upper bound `η_max` on the signed step size.
     maximum_learning_rate: f64,
 
-    /// Term `ε` that is added to the squared global norm.
+    /// Regularization term `ε` added to the squared global norm.
     epsilon: f64,
 
-    /// Variant of the step size.
+    /// Rule for handling a negative gap.
     variant: PolyakVariant,
 }
 
 impl ScaleByPolyak {
-    /// Creates a new [`ScaleByPolyak`] with the default hyperparameters.
+    /// Uses [`PolyakVariant::Sps`] with a target minimum of `0`, maximum learning rate of `1` and no regularization.
     #[inline]
     pub fn new() -> Self {
         Self { minimum_value: 0.0, maximum_learning_rate: 1.0, epsilon: 0.0, variant: PolyakVariant::Sps }
     }
 
-    /// Returns this transformation with `minimum_value` as the minimum of the objective.
+    /// Measures the gap from `minimum_value` to the current objective value.
     ///
     /// # Errors
     ///
@@ -63,54 +70,55 @@ impl ScaleByPolyak {
         Ok(self)
     }
 
-    /// Returns this transformation with `maximum_learning_rate` as its largest step size.
+    /// Caps the step size at `maximum_learning_rate`. This upper bound still allows negative steps with
+    /// [`PolyakVariant::Sps`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_learning_rate` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_learning_rate` is negative or non-finite.
     pub fn with_maximum_learning_rate(mut self, maximum_learning_rate: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("maximum_learning_rate", maximum_learning_rate)?;
         self.maximum_learning_rate = maximum_learning_rate;
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the squared global norm.
+    /// Adds `epsilon` to the squared global norm in the denominator.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or non-finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("epsilon", epsilon)?;
         self.epsilon = epsilon;
         Ok(self)
     }
 
-    /// Returns this transformation with `variant` as the variant of its step size.
+    /// Selects how to handle objective values below the target minimum. See [`PolyakVariant`].
     #[inline]
     pub fn with_variant(mut self, variant: PolyakVariant) -> Self {
         self.variant = variant;
         self
     }
 
-    /// Returns the minimum `f*` of the objective of this transformation.
+    /// Returns the target minimum subtracted from the objective value.
     #[inline]
     pub fn minimum_value(&self) -> f64 {
         self.minimum_value
     }
 
-    /// Returns the largest step size `η_max` of this transformation.
+    /// Returns the upper bound on the step size.
     #[inline]
     pub fn maximum_learning_rate(&self) -> f64 {
         self.maximum_learning_rate
     }
 
-    /// Returns the term `ε` that this transformation adds to the squared global norm.
+    /// Returns the term added to the squared global norm.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the variant of the step size of this transformation.
+    /// Returns the rule for handling a negative gap.
     #[inline]
     pub fn variant(&self) -> PolyakVariant {
         self.variant
@@ -212,7 +220,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_polyak_update() {
-        // The gradients `[3, 4]` have the squared norm `25`, so the objective `5` gives the step size `5 / 25 = 0.2`.
+        // The gradient `[3, 4]` has squared norm `25`, so an objective value of `5` gives a step size of `5 / 25 =
+        // 0.2`.
         let polyak = ScaleByPolyak::new();
         let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
         let value = Array::scalar(5.0f32).unwrap();
@@ -222,12 +231,12 @@ mod tests {
             Ok((vec![Array::vector(vec![(5.0f32 / 25.0) * 3.0, (5.0f32 / 25.0) * 4.0]).unwrap()], ())),
         );
 
-        // The objective `50` gives the step size `2`, which is clamped to the maximum learning rate `1`.
+        // An objective value of `50` gives a step size of `2` before the cap of `1` applies.
         let value = Array::scalar(50.0f32).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
         assert_eq!(polyak.update(gradients.clone(), (), &gradients, &arguments), Ok((gradients.clone(), ())));
 
-        // A negative gap gives a negative step size, unless the `sps+` variant clamps it to zero.
+        // A negative gap reverses the step unless `sps+` clamps it to zero.
         let value = Array::scalar(-5.0f32).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
         assert_eq!(
@@ -240,7 +249,7 @@ mod tests {
             Ok((vec![Array::vector(vec![0.0f32, 0.0]).unwrap()], ())),
         );
 
-        // The step size of `f64` gradients stays in `f64`, so `1 / 25` is not rounded to `f32`.
+        // The step size for `f64` gradients stays in `f64`, so `1 / 25` retains its full precision.
         let gradients = vec![Array::vector(vec![3.0f64, 4.0]).unwrap()];
         let value = Array::scalar(1.0f64).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
@@ -266,7 +275,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_polyak_update_vanishing_norm() {
-        // A squared norm of exactly machine epsilon gives a zero step. Doubling the gradient allows a full step.
+        // A squared norm of exactly `f64::EPSILON` gives a zero step. Doubling the gradient allows a full step.
         let polyak = ScaleByPolyak::new();
         let value = Array::scalar(1f64).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
