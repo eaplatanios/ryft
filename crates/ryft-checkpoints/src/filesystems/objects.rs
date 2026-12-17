@@ -1,11 +1,11 @@
-//! Use [`ObjectStoreFileSystem`] to save a checkpoint through an [`ObjectStore`]. Enable `object-store` on
+//! Use [`ObjectStoreFileSystem`] to save and load checkpoints through an [`ObjectStore`]. Enable `object-store` on
 //! `ryft-checkpoints` and the feature for your provider on [`object_store`] (e.g., `aws` for Amazon S3, `gcp` for
 //! Google Cloud Storage or `azure` for Azure Blob Storage).
 //!
 //! # Paths and Publication
 //!
-//! Each file becomes one object. [`ObjectStoreFileSystem::with_prefix`] lets you keep a run under a key such as
-//! `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
+//! Each file becomes one object. [`ObjectStoreFileSystem::with_prefix`] lets you keep a run under a key
+//! such as `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
 //! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
 //!
 //! Creating a directory only checks the path. A directory appears when an object exists below its prefix. The store
@@ -13,14 +13,20 @@
 //! copies each object before deleting the originals. A failed copy can leave a partial destination, and a failed
 //! deletion can leave part of the source behind.
 //!
-//! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish a
-//! checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
+//! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish
+//! a checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
+//!
+//! # Reading Multiple Ranges
+//!
+//! [`FileSystem::read_ranges_into`] combines adjacent ranges and streams each response into its part of the buffer. By
+//! default, each call runs up to eight requests at once. As soon as one finishes, the next can start even if an earlier
+//! request is still in progress. Use [`ObjectStoreFileSystem::with_read_concurrency`] to change the limit.
 //!
 //! # Completing an Upload
 //!
-//! A [`FileWriter`] buffers up to 64 MiB. If the whole file fits, [`FileWriter::finish`] sends it in one request. For a
-//! larger file, the writer starts a [`MultipartUpload`] and waits for each part before buffering the next. Only
-//! `finish` publishes the object. Dropping an unfinished writer attempts to abort any multipart upload.
+//! A [`FileWriter`] buffers up to 64 MiB. If the whole file fits, [`FileWriter::finish`] sends it in one request.
+//! For a larger file, the writer starts a [`MultipartUpload`] and waits for each part before buffering the next.
+//! Only `finish` publishes the object. Dropping an unfinished writer attempts to abort any multipart upload.
 //!
 //! # Calling From Async Code
 //!
@@ -34,7 +40,9 @@ use std::future::poll_fn;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use object_store::path::{Path as ObjectPath, PathPart};
 use object_store::{
@@ -43,13 +51,11 @@ use object_store::{
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter, buffer_range, validate_range, validate_read_length};
+use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_ranges, validate_range, validate_read_length};
 
-// TODO(eaplatanios): Review this module.
-
-/// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes.
-/// See the [module documentation](self) for how paths map to keys, how readers recognize a complete checkpoint and when
-/// calls block.
+/// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes
+/// and read concurrency limits. See the [module documentation](self) for how paths map to keys, how readers recognize
+/// a complete checkpoint and when calls block.
 #[derive(Clone)]
 pub struct ObjectStoreFileSystem {
     /// Shared client for all object requests, including uploads that outlive the original file system handle.
@@ -57,6 +63,9 @@ pub struct ObjectStoreFileSystem {
 
     /// Base key for checkpoint paths. Defaults to the store root.
     prefix: ObjectPath,
+
+    /// Maximum number of simultaneous requests per call to [`FileSystem::read_ranges_into`].
+    read_concurrency: usize,
 
     /// Clones and writers share this runtime. The last owner takes it during shutdown.
     runtime: Option<Arc<Runtime>>,
@@ -73,7 +82,7 @@ impl ObjectStoreFileSystem {
             .enable_all()
             .build()
             .map_err(|error| CheckpointError::Io { path: store.to_string(), message: error.to_string() })?;
-        Ok(Self { store, prefix: ObjectPath::ROOT, runtime: Some(Arc::new(runtime)) })
+        Ok(Self { store, prefix: ObjectPath::ROOT, read_concurrency: 8, runtime: Some(Arc::new(runtime)) })
     }
 
     /// Replaces the key prefix. For example, with prefix `team/checkpoints`, writing `run/1/state` creates the object
@@ -89,6 +98,14 @@ impl ObjectStoreFileSystem {
         Ok(self)
     }
 
+    /// Limits how many requests each call to [`FileSystem::read_ranges_into`] can issue at once. The default is eight.
+    /// Set this to one to read sequentially. Zero also selects one.
+    #[inline]
+    pub fn with_read_concurrency(mut self, read_concurrency: usize) -> Self {
+        self.read_concurrency = read_concurrency.max(1);
+        self
+    }
+
     /// Returns the underlying store. Direct requests to the store must include the prefix themselves.
     #[inline]
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
@@ -99,6 +116,12 @@ impl ObjectStoreFileSystem {
     #[inline]
     pub fn prefix(&self) -> &str {
         self.prefix.as_ref()
+    }
+
+    /// Returns the maximum number of concurrent requests per call to [`FileSystem::read_ranges_into`].
+    #[inline]
+    pub fn read_concurrency(&self) -> usize {
+        self.read_concurrency
     }
 
     /// Appends one encoded segment to the prefix per normal path component. Ignore the root and `.` so that an absolute
@@ -118,6 +141,72 @@ impl ObjectStoreFileSystem {
             }
         }
         Ok(key)
+    }
+
+    /// The store rejects empty requests, so check their offset with a size query.
+    async fn validate_empty_range(&self, path: &Path, key: &ObjectPath, offset: u64) -> Result<(), CheckpointError> {
+        let size = self.store.head(key).await.map_err(|error| self.error(path, error))?.size;
+        if offset > size {
+            return Err(
+                self.error(path, format!("empty range at offset {offset} exceeds the file size of {size} bytes"))
+            );
+        }
+        Ok(())
+    }
+
+    /// Streams a range directly into its destination. Some stores return a short response for a range past the end.
+    async fn read_into(
+        &self,
+        path: &Path,
+        key: &ObjectPath,
+        range: Range<u64>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        if buffer.is_empty() {
+            return self.validate_empty_range(path, key, range.start).await;
+        }
+
+        let options = GetOptions::default().with_range(Some(range));
+        let response = self.store.get_opts(key, options).await.map_err(|error| self.error(path, error))?;
+        let mut stream = response.into_stream();
+        let mut written = 0;
+        while let Some(part) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
+            let part = part.map_err(|error| self.error(path, error))?;
+            let end = written + part.len();
+            if end > buffer.len() {
+                return validate_read_length(path, buffer.len(), end);
+            }
+
+            buffer[written..end].copy_from_slice(&part);
+            written = end;
+        }
+
+        validate_read_length(path, buffer.len(), written)
+    }
+
+    /// Keeps up to [`Self::read_concurrency`] requests in flight. The range iterator stays on the calling thread,
+    /// so only the reads themselves need to be [`Send`].
+    fn read_concurrently<'a, F: Send + Future<Output = Result<(), CheckpointError>>>(
+        &self,
+        path: &Path,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        buffer: &'a mut [u8],
+        mut read: impl FnMut(Range<u64>, &'a mut [u8]) -> F,
+    ) -> Result<(), CheckpointError> {
+        let mut pending = Vec::new();
+        read_ranges(path, ranges, buffer, |range, bytes| {
+            pending.push(Box::pin(read(range, bytes)));
+            if pending.len() == self.read_concurrency {
+                self.block_on(wait_for_reads(&mut pending, self.read_concurrency - 1))?;
+            }
+            Ok(())
+        })?;
+
+        if !pending.is_empty() {
+            self.block_on(wait_for_reads(&mut pending, 0))?;
+        }
+
+        Ok(())
     }
 
     /// Walks the directory tree to collect every key strictly below `key`. Removal and rename need even the keys that
@@ -155,8 +244,8 @@ impl ObjectStoreFileSystem {
 
 impl Drop for ObjectStoreFileSystem {
     fn drop(&mut self) {
-        // `Arc::into_inner` gives exactly one owner the runtime even if writers finish concurrently. Blocking shutdown
-        // would panic if that owner dropped inside a Tokio future.
+        // `Arc::into_inner` gives exactly one owner the runtime even if writers finish concurrently.
+        // Blocking shutdown would panic if that owner dropped inside a Tokio future.
         if let Some(runtime) = Arc::into_inner(self.runtime.take().unwrap()) {
             runtime.shutdown_background();
         }
@@ -169,6 +258,7 @@ impl Debug for ObjectStoreFileSystem {
             .debug_struct("ObjectStoreFileSystem")
             .field("store", &self.store)
             .field("prefix", &self.prefix)
+            .field("read_concurrency", &self.read_concurrency)
             .finish()
     }
 }
@@ -197,7 +287,6 @@ impl FileSystem for ObjectStoreFileSystem {
         if key.is_root() {
             return Ok(true);
         }
-
         let listing =
             self.block_on(self.store.list_with_delimiter(Some(&key))).map_err(|error| self.error(path, error))?;
         Ok(!listing.objects.is_empty() || !listing.common_prefixes.is_empty())
@@ -207,7 +296,6 @@ impl FileSystem for ObjectStoreFileSystem {
         let key = self.key(path)?;
         let prefix = (!key.is_root()).then_some(&key);
         let listing = self.block_on(self.store.list_with_delimiter(prefix)).map_err(|error| self.error(path, error))?;
-
         let mut names = listing
             .common_prefixes
             .iter()
@@ -236,6 +324,7 @@ impl FileSystem for ObjectStoreFileSystem {
                 Err(error) => return Err(self.error(path, error)),
             }
         }
+
         if keys.is_empty() {
             return Err(self.error(path, "no such file or directory"));
         }
@@ -243,6 +332,7 @@ impl FileSystem for ObjectStoreFileSystem {
         for key in keys {
             self.block_on(self.store.delete(&key)).map_err(|error| self.error(path, error))?;
         }
+
         Ok(())
     }
 
@@ -264,6 +354,7 @@ impl FileSystem for ObjectStoreFileSystem {
             let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), ObjectPath::join);
             moves.push((key, destination));
         }
+
         if moves.is_empty() {
             return Err(self.error(from, "no such file or directory"));
         }
@@ -276,6 +367,7 @@ impl FileSystem for ObjectStoreFileSystem {
         for (source, _) in &moves {
             self.block_on(self.store.delete(source)).map_err(|error| self.error(from, error))?;
         }
+
         Ok(())
     }
 
@@ -291,16 +383,8 @@ impl FileSystem for ObjectStoreFileSystem {
         let length = validate_range(path, &range)?;
         let key = self.key(path)?;
 
-        // The store rejects empty requests, so check their offset with a size query. For non-empty requests, checking
-        // the response length catches a truncated read without a second request.
         if length == 0 {
-            let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
-            if range.end > size {
-                return Err(self.error(
-                    path,
-                    format!("empty range at offset {} exceeds the file size of {size} bytes", range.start),
-                ));
-            }
+            self.block_on(self.validate_empty_range(path, &key, range.start))?;
             return Ok(Vec::new());
         }
 
@@ -311,28 +395,18 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         let range = buffer_range(path, offset, buffer.len())?;
-        if buffer.is_empty() {
-            return self.read_range(path, range).map(drop);
-        }
-
-        // Stream the response into the destination so a large range does not need a second contiguous buffer.
         let key = self.key(path)?;
-        let options = GetOptions::default().with_range(Some(range));
-        self.block_on(async {
-            let response = self.store.get_opts(&key, options).await.map_err(|error| self.error(path, error))?;
-            let mut stream = response.into_stream();
-            let mut written = 0;
-            while let Some(part) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
-                let part = part.map_err(|error| self.error(path, error))?;
-                let end = written + part.len();
-                if end > buffer.len() {
-                    return validate_read_length(path, buffer.len(), end);
-                }
-                buffer[written..end].copy_from_slice(&part);
-                written = end;
-            }
-            validate_read_length(path, buffer.len(), written)
-        })
+        self.block_on(self.read_into(path, &key, range, buffer))
+    }
+
+    fn read_ranges_into(
+        &self,
+        path: &Path,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let key = self.key(path)?;
+        self.read_concurrently(path, ranges, buffer, |range, bytes| self.read_into(path, &key, range, bytes))
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -350,6 +424,7 @@ impl FileSystem for ObjectStoreFileSystem {
         let key = self.key(path)?;
         self.block_on(self.store.put(&key, PutPayload::from(bytes.to_vec())))
             .map_err(|error| self.error(path, error))?;
+
         Ok(())
     }
 
@@ -408,8 +483,8 @@ impl Write for ObjectWriter {
             return Err(std::io::Error::other(error.clone()));
         }
 
-        // Wait for the full part to upload before buffering the next byte. Even a large `write_all` then needs only one
-        // part in the writer's buffer.
+        // Wait for the full part to upload before buffering the next byte. Even a large `write_all`
+        // then needs only one part in the writer's buffer.
         if !bytes.is_empty() && self.bytes.content_length() == Self::PART_BYTE_SIZE {
             let result = self.filesystem.block_on(async {
                 if self.upload.is_none() {
@@ -449,10 +524,13 @@ impl FileWriter for ObjectWriter {
                 upload.complete().await
             }),
         };
+
         if let Err(error) = result {
             return Err(self.filesystem.error(&self.path, error).with_recovery(self.abort()));
         }
+
         self.upload = None;
+
         Ok(())
     }
 }
@@ -466,8 +544,30 @@ impl Drop for ObjectWriter {
     }
 }
 
-/// Decodes a [`PathPart`] only if the result is one child name that encodes back to exactly `segment`. A key written by
-/// another client might encode a separator or use a different spelling for the same name.
+/// Polls all outstanding reads until at most `max_pending` remain. The caller can then replace every completed read.
+/// On failure it drops the remaining requests before returning the borrowed buffer.
+async fn wait_for_reads<F: Future<Output = Result<(), CheckpointError>>>(
+    pending: &mut Vec<Pin<Box<F>>>,
+    max_pending: usize,
+) -> Result<(), CheckpointError> {
+    poll_fn(|context| {
+        let mut index = 0;
+        while index < pending.len() {
+            match pending[index].as_mut().poll(context) {
+                Poll::Pending => index += 1,
+                Poll::Ready(result) => {
+                    result?;
+                    drop(pending.swap_remove(index));
+                }
+            }
+        }
+        if pending.len() <= max_pending { Poll::Ready(Ok(())) } else { Poll::Pending }
+    })
+    .await
+}
+
+/// Decodes a [`PathPart`] only if the result is one child name that encodes back to exactly `segment`.
+/// A key written by another client might encode a separator or use a different spelling for the same name.
 fn decode_name(segment: &str) -> Option<String> {
     let mut parts = segment.split('%');
     let mut bytes = parts.next()?.as_bytes().to_vec();
@@ -476,7 +576,6 @@ fn decode_name(segment: &str) -> Option<String> {
         bytes.push(u8::from_str_radix(digits, 16).ok()?);
         bytes.extend_from_slice(suffix.as_bytes());
     }
-
     let name = String::from_utf8(bytes).ok()?;
     (Path::new(&name).file_name()? == name.as_str() && PathPart::from(name.as_str()).as_ref() == segment)
         .then_some(name)
@@ -484,13 +583,16 @@ fn decode_name(segment: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
+    use tokio::task::yield_now;
 
     use crate::filesystems::CheckpointPath;
     use crate::filesystems::tests::{
         check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
-        check_file_system_rename,
+        check_file_system_read_ranges_into, check_file_system_rename,
     };
 
     use super::*;
@@ -507,11 +609,15 @@ pub(crate) mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let filesystem = ObjectStoreFileSystem::new(store.clone()).unwrap();
         assert_eq!(filesystem.prefix(), "");
+        assert_eq!(filesystem.read_concurrency(), 8);
         assert!(!filesystem.supports_atomic_renames());
         assert!(Arc::ptr_eq(filesystem.store(), &store));
         assert_eq!(
             format!("{filesystem:?}"),
-            format!("ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?} }}", ObjectPath::ROOT),
+            format!(
+                "ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?}, read_concurrency: 8 }}",
+                ObjectPath::ROOT,
+            ),
         );
         assert_eq!(filesystem.exists(Path::new("")), Ok(true));
         assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
@@ -529,6 +635,13 @@ pub(crate) mod tests {
             Err(CheckpointError::InvalidArgument { message })
                 if message == format!("`a//b` is not a valid object key prefix: {error}"),
         ));
+    }
+
+    #[test]
+    fn test_object_store_file_system_with_read_concurrency() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(4);
+        assert_eq!(filesystem.clone().with_read_concurrency(0).read_concurrency(), 1);
+        assert_eq!(filesystem.read_concurrency(), 4);
     }
 
     #[test]
@@ -646,6 +759,72 @@ pub(crate) mod tests {
                 message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_ranges_into() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
+        let path = CheckpointPath::new(Arc::new(filesystem), "file");
+        check_file_system_read_ranges_into(&path);
+
+        // The third request reaches past the end of the object after the first two reads succeed.
+        assert_eq!(
+            path.read_ranges_into(&mut [0..1, 2..3, 5..7].into_iter(), &mut [0; 4]),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "expected to read 2 bytes but received 1".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_concurrently() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        for (limit, expected_peak) in [(1, 1), (2, 2), (usize::MAX, 3)] {
+            let filesystem = filesystem.clone().with_read_concurrency(limit);
+
+            // Pairing either small read with the middle one exceeds 8 MiB. Only the request count limits concurrency.
+            let length = 8 << 20;
+            let mut bytes = vec![0; length + 2];
+            let mut ranges = [1..2, 5..5 + length as u64, 3..4].into_iter();
+            let active = &AtomicUsize::new(0);
+            let peak = &AtomicUsize::new(0);
+            filesystem
+                .read_concurrently(Path::new("file"), &mut ranges, &mut bytes, |range, buffer| async move {
+                    let current = active.fetch_add(1, Ordering::Relaxed) + 1;
+                    peak.fetch_max(current, Ordering::Relaxed);
+
+                    // Keep each request active long enough to measure how many can overlap.
+                    yield_now().await;
+                    buffer[0] = range.start as u8;
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(peak.load(Ordering::Relaxed), expected_peak);
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            assert_eq!([bytes[0], bytes[1], bytes[length + 1]], [1, 5, 3]);
+        }
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_concurrently_refills_window() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
+        let mut ranges = [0..1, 2..3, 4..5].into_iter();
+        let mut bytes = [0; 3];
+        let completion = &AtomicU8::new(1);
+        filesystem
+            .read_concurrently(Path::new("file"), &mut ranges, &mut bytes, |range, buffer| async move {
+                // Keep the first read pending while the second finishes and the third takes its place.
+                if range.start == 0 {
+                    yield_now().await;
+                    yield_now().await;
+                }
+                buffer[0] = completion.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(bytes, [3, 1, 2]);
     }
 
     #[test]
