@@ -1,10 +1,12 @@
-//! Waiting for operations that run on background threads.
+//! Wait for a background save and find out whether it succeeded.
 //!
-//! [`save_async`](crate::save_async) returns an [`AsyncResponse`] so training can continue while the checkpoint is
-//! written. The background thread owns the state and converts each parameter to a host array before writing it. The
-//! state must therefore be [`Send`] and `'static`. Host arrays share their storage when cloned.
+//! [`save_async`](crate::save_async) moves the state to a worker thread so training can resume while the worker writes
+//! the checkpoint. The state must be [`Send`] and `'static`. The worker handles any conversion to host arrays. Cloning
+//! a host array to keep a copy for training shares the underlying storage.
 //!
-//! Call [`AsyncResponse::result`] to wait for completion, optionally with a timeout.
+//! Keep the returned [`AsyncResponse`] while you work. Call [`AsyncResponse::result`] when you need to know the
+//! outcome. A timed wait lets you check back later. Dropping the response still waits for the worker and discards the
+//! outcome.
 
 use std::any::Any;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -15,19 +17,21 @@ use crate::CheckpointError;
 
 // TODO(eaplatanios): Review this module.
 
-/// Result of a background operation. Dropping the response waits for the thread to finish so that the process can exit
-/// without cutting a save short. Call [`Self::result`] before dropping the response to observe any error.
+/// Owns the thread running a background operation until [`Self::result`] collects its result.
+///
+/// Dropping the response joins the thread even after a timed wait expires. To catch write errors before exiting, call
+/// `result(None)` while you still have the response.
 #[derive(Debug)]
 pub struct AsyncResponse<T> {
-    /// Completion signal for timed waits. The thread itself returns the result when joined.
+    /// Signals completion to timed waits. Joining the thread retrieves the result.
     completion: Receiver<()>,
 
-    /// Background thread of the operation, until its result is returned.
+    /// Worker handle, taken once when the caller collects the result or drops the response.
     thread: Option<JoinHandle<Result<T, CheckpointError>>>,
 }
 
 impl<T: 'static + Send> AsyncResponse<T> {
-    /// Starts `operation` on a new background thread named `name` and returns its response.
+    /// Starts `operation` on a worker thread named `name` and returns the handle used to wait for its result.
     ///
     /// # Errors
     ///
@@ -43,8 +47,8 @@ impl<T: 'static + Send> AsyncResponse<T> {
             .spawn(move || {
                 let result = operation();
 
-                // Dropping the response joins this thread before dropping the receiver. The single signal fits even
-                // when nobody is waiting for it.
+                // Drop joins the worker before freeing the receiver, so the send must succeed even if nobody calls
+                // `result`. The channel has room for this one signal to keep drop from deadlocking.
                 sender.send(()).unwrap();
                 result
             })
@@ -54,15 +58,17 @@ impl<T: 'static + Send> AsyncResponse<T> {
 }
 
 impl<T> AsyncResponse<T> {
-    /// Waits for the operation and returns its result once. If `timeout` expires first, the operation continues and the
-    /// caller can wait again. After the result has been returned, further calls return
-    /// [`CheckpointError::InvalidArgument`].
+    /// Waits for the worker and returns its result once.
+    ///
+    /// Use `None` to wait until the worker exits. With `Some(duration)`, the limit applies to waiting for the
+    /// completion signal. If that wait expires, the worker continues and you can call `result` again. Once the signal
+    /// arrives, this function joins the thread without a further timeout.
     ///
     /// # Errors
     ///
-    /// Returns the error of the operation, [`CheckpointError::Panic`] if its thread panicked,
-    /// [`CheckpointError::Timeout`] if it did not finish within `timeout`, and [`CheckpointError::InvalidArgument`] if
-    /// its result was already returned.
+    /// Returns [`CheckpointError::Timeout`] if the wait expires. Joining the worker returns the operation's error or
+    /// [`CheckpointError::Panic`] if the worker panicked. Joining consumes the result even on failure. Further calls
+    /// return [`CheckpointError::InvalidArgument`].
     pub fn result(&mut self, timeout: Option<Duration>) -> Result<T, CheckpointError> {
         if self.thread.is_none() {
             return Err(CheckpointError::InvalidArgument {
@@ -78,7 +84,7 @@ impl<T> AsyncResponse<T> {
             });
         }
 
-        // A panic disconnects the channel. Joining the thread recovers the original panic message in that case.
+        // A panic disconnects the channel before the signal. Join on disconnection too so the panic message survives.
         self.thread
             .take()
             .unwrap()
@@ -89,14 +95,14 @@ impl<T> AsyncResponse<T> {
 
 impl<T> Drop for AsyncResponse<T> {
     fn drop(&mut self) {
-        // Joining keeps the operation from being cut short when the process exits. Its result has no caller to go to.
+        // Detaching here could cut a save short at process exit. Only an explicit wait can report the outcome.
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
         }
     }
 }
 
-/// Returns the message of the panic whose payload is `payload`.
+/// Extracts a string panic message. Other payloads produce `"unknown panic payload"`.
 pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
@@ -122,7 +128,7 @@ mod tests {
             }),
         );
 
-        // Errors and panics of the operation are returned once.
+        // Both a returned error and a panic reach the caller through the same wait.
         let mut failing = AsyncResponse::<()>::spawn("test", "path", || {
             Err(CheckpointError::InvalidArgument { message: "failed".to_string() })
         })
@@ -145,7 +151,7 @@ mod tests {
         })
         .unwrap();
 
-        // A timeout leaves the result available for a later call.
+        // Hold the worker at the channel until the first wait expires, then collect the same worker's result.
         let result = response.result(Some(Duration::from_millis(10)));
         release.send(()).unwrap();
         assert_eq!(

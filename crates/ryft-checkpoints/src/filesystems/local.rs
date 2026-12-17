@@ -1,12 +1,14 @@
-//! Local file system, which stores checkpoints with the standard library's [`fs`] module.
+//! [`LocalFileSystem`] saves checkpoints through the standard library's [`fs`] module. A local save normally writes
+//! into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can fill
+//! disjoint regions of the same file through [`FileSystem::shared_writer`].
 //!
-//! The local file system synchronizes each file before [`FileSystem::write`] or [`FileWriter::finish`] returns. This
-//! puts file synchronization before checkpoint finalization. Directories are not synchronized, so a power failure can
-//! still lose the rename that publishes the checkpoint.
+//! [`FileSystem::write`] and [`FileWriter::finish`] synchronize each file before returning success. This puts file
+//! synchronization before publication. Ryft does not synchronize the containing directory, so a power failure can still
+//! lose the rename.
 //!
-//! On Apple platforms the writer uses `fsync`. This hands the data to the drive without waiting for it to empty its
-//! cache. It costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but cached writes
-//! can be lost on power failure. On other platforms the writer calls [`File::sync_all`].
+//! On Apple platforms Ryft uses `fsync` to hand data to the drive without waiting for the drive to empty its cache.
+//! This costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but a power failure can
+//! lose cached writes. Other platforms use [`File::sync_all`].
 
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -20,8 +22,8 @@ use crate::filesystems::{FileSystem, FileWriter, SharedFileWriter, buffer_range,
 
 // TODO(eaplatanios): Review this module.
 
-/// [`FileSystem`] of the local machine, which has real directories, renames them atomically, and synchronizes every
-/// file that it writes to durable storage (refer to the [module documentation](self)).
+/// A [`FileSystem`] with real directories, atomic renames and shared writes. See the [synchronization guarantees](self)
+/// for what can survive a power failure.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LocalFileSystem;
 
@@ -49,7 +51,8 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
-        // Strip trailing separators so the final component is inspected without following it.
+        // A trailing separator can cause the lookup to follow a directory link. Inspect the link itself so checkpoint
+        // removal leaves its target intact.
         match fs::symlink_metadata(path.components().as_path()) {
             Ok(metadata) => Ok(metadata.is_symlink()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -58,7 +61,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
-        // Names that are not valid Unicode cannot be checkpoint names, so they are skipped.
+        // Only Unicode names can round-trip through a checkpoint listing.
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(|error| CheckpointError::from_io_error(path, error))? {
             let entry = entry.map_err(|error| CheckpointError::from_io_error(path, error))?;
@@ -81,7 +84,8 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
-        // A local rename can replace an existing file, including a dangling symbolic link.
+        // A local rename can replace the destination. Check links separately because `exists` returns false for a
+        // dangling link. Callers still need to exclude concurrent creation between the checks and the rename.
         if self.exists(to)? || self.is_symlink(to)? {
             return Err(CheckpointError::Io {
                 path: to.display().to_string(),
@@ -137,13 +141,12 @@ impl FileSystem for LocalFileSystem {
     }
 }
 
-/// [`FileWriter`] of a local file, which buffers writes, and flushes and synchronizes them to durable storage when it
-/// is finished.
+/// Buffers local writes. [`FileWriter::finish`] flushes the buffer before synchronizing the underlying file.
 struct LocalFileWriter {
-    /// Path of the file, which is used in diagnostics.
+    /// Path to include in errors that surface only when finishing the file.
     path: String,
 
-    /// Buffered writer of the file.
+    /// Each writer has a separate buffer and file cursor, including writers that share a file.
     writer: BufWriter<File>,
 }
 
@@ -172,8 +175,8 @@ impl FileWriter for LocalFileWriter {
     }
 }
 
-/// Checks the end of a range before allocating its buffer and positions the file at its start. Seeking alone also
-/// succeeds past the end of a file, even when the requested range is empty.
+/// Checks the range against the file size before the caller allocates a buffer, then seeks to its start. A seek alone
+/// can succeed past the end of the file, where even an empty range must fail.
 fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
     let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
     let size = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?.len();
@@ -189,20 +192,20 @@ fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
     Ok(file)
 }
 
-/// Synchronizes the contents and the metadata of `file` to durable storage, as the [module documentation](self)
-/// describes.
+/// Synchronizes file contents and metadata with [`File::sync_all`]. The [containing directory](self) can still lose a
+/// rename on power failure.
 #[cfg(not(target_vendor = "apple"))]
 fn synchronize(file: &File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Synchronizes the contents and the metadata of `file` to durable storage with a plain `fsync`, as the
-/// [module documentation](self) describes.
+/// Requests synchronization of file contents and metadata with `fsync`, retrying interrupted calls. The drive can still
+/// have [cached writes](self) when this returns.
 #[cfg(target_vendor = "apple")]
 fn synchronize(file: &File) -> std::io::Result<()> {
     loop {
-        // SAFETY: `file` is open for the duration of the call, so its descriptor is valid, and `fsync` neither retains
-        // the descriptor nor accesses memory of this process.
+        // SAFETY: The borrowed file keeps its descriptor valid throughout the call. `fsync` neither retains the
+        // descriptor nor accesses process memory.
         if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
             return Ok(());
         }
@@ -305,7 +308,8 @@ mod tests {
         let path = CheckpointPath::local(directory.path().join("shared"));
         assert!(path.filesystem().supports_shared_writes());
 
-        // Opening a second writer must preserve earlier writes. The two cursors advance independently.
+        // Flush the first byte before opening the second writer so an accidental truncation would be visible. Seeking
+        // the second writer must also leave the first cursor at byte one.
         let mut first = path.shared_writer().unwrap();
         first.write_all(b"a").unwrap();
         first.flush().unwrap();

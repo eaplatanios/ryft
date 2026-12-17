@@ -163,6 +163,10 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
   and tables of `README.md` and `USAGE.md`. Leave Boolean, Token and Zero unquoted in prose, including their plurals.
   Keep explicit references to these variants in backticks (e.g., `DataType::Boolean`, `DataType::Token`, and
   `DataType::Zero`).
+- Use "parameterized structure" for a value that implements [`Parameterized<P>`](../crates/ryft-core/src/parameters.rs),
+  or simply "structure" when the context is clear. Name the leaf type when it matters (e.g., "a parameterized structure
+  of array types"). Reserve "parameter structure" for `Parameterized::ParameterStructure`, which replaces the leaves
+  with `Placeholder`.
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).

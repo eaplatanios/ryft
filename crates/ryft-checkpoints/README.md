@@ -7,26 +7,78 @@
 ---
 
 <p align="center">
-  Modular and customizable checkpointing support for Ryft
+  Saving and Restoring Model Parameters and Training State in Ryft
 </p>
 
 ---
 
-`ryft-checkpoints` is a checkpointing library for Ryft inspired by [Orbax](https://orbax.readthedocs.io/en/latest/). Use
-`save` and `load` to store and restore a parameter structure from [`ryft-core`][ryft-core]. A `Context` pairs a
-`ParameterHandler` that converts individual parameters to and from host arrays with an `ArrayFormat` that stores the
-arrays. To save other values alongside the parameters, give each value a name and a handler with `save_checkpointables`.
+`ryft-checkpoints` saves and restores parameterized structures of arrays. You can save a model on a cluster,
+inspect a single parameter on your laptop and resume training on a different device mesh. The library draws on
+[Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized` trait from [`ryft-core`][ryft-core].
 
-For a training run, `training::Checkpointer` manages one checkpoint per saved step. Its policies decide when to save and
-which steps to keep. You can save on a background thread and coordinate saves across processes. To start from released
-weights, use a manifest to verify the files and an importer to map their arrays to model parameters. The crate also
-provides codecs for packed `NVFP4` and `MXFP8` weights.
+Use `save` and `load` for one checkpoint. For a training run, [save by step](#importing-weights-and-saving-by-step) with
+`training::Checkpointer`. Its policies decide when to save and which steps to keep. Saves can run on a background thread
+or [across several processes](#saving-sharded-arrays).
 
-The default configuration pairs `HostArrayHandler` with `SafetensorsFormat` on the local file system. It enables only
-the `safetensors` feature and depends on just one Ryft crate, `ryft-core`.
+## Example
 
-- `safetensors` stores all arrays of a parameter structure in one file. Without this feature, pass an `ArrayFormat` to
-  `Context::new` to select a format explicitly.
+Suppose a layer has two weights and one bias. After saving both, can we read back just the weights? Run
+`cargo add ryft --no-default-features --features checkpoints` and `cargo add tempfile` in a Rust project. Put the
+following example code in `src/main.rs` and run `cargo run`. It uses host arrays and a temporary directory, so you
+can run it again without overwriting any data.
+
+```rust
+use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions, load, save};
+use ryft::{Array, ArrayType, DataType};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("layer");
+    let context = Context::default();
+    let layer = (Array::vector(vec![2.0f32, -1.0])?, Array::scalar(0.5f32)?);
+    save(&path, &layer, &SaveOptions::new(), &context)?;
+
+    // Use the same pair as in `layer`, with an `ArrayType` in place of each array.
+    let weights_type = ArrayType::new_static(DataType::F32, [2]);
+    let bias_type = ArrayType::scalar(DataType::F32);
+    let structure = (weights_type.clone(), bias_type);
+    assert_eq!(load(&path, structure, &context)?, layer);
+
+    // The first element of the saved pair has path `$.0`. Allow the bias to remain unread.
+    let options = ParameterizedOptions::new().with_prefix("$.0").with_partial_load(true);
+    let weights_only = context.with_parameterized_options(options);
+    assert_eq!(load(&path, weights_type, &weights_only)?, layer.0);
+
+    Ok(())
+}
+```
+
+`save` writes both arrays to `layer/state/parameters.safetensors`. Their names, `$.0` and `$.1`, come from their
+positions in the pair. The checkpoint also records each array's shape and data type.
+
+The first call to `load` takes a parameterized structure of array types. In this example, the structure is a pair. Ryft
+uses `weights_type` to check the vector at `$.0` and `bias_type` to check the scalar at `$.1`. If both shapes and data
+types match, `load` returns the two arrays as a pair.
+
+The second call passes just `weights_type`. The prefix selects `$.0` and partial loading lets Ryft skip the bias. Change
+the prefix to `$.1` and the load fails because the bias is a scalar. To read the bias instead, request
+`ArrayType::scalar(DataType::F32)` with that prefix. Shapes must always match.
+
+## Choosing Storage and Placement
+
+A `Context` pairs a `ParameterHandler`, which moves individual parameters to and from host arrays, with an
+`ArrayFormat`, which determines how those arrays are stored. The path selects the file system. To save other values
+alongside the parameters, give each a name and a handler with `save_checkpointables`. For example, a JSON configuration
+can share the checkpoint with `state`. Readers see the named values together once Ryft publishes the checkpoint.
+
+By default, the destination must be absent. Overwriting removes the old checkpoint before the replacement is ready.
+Use a fresh path for each step if you need to keep the previous checkpoint until the new one succeeds.
+
+With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system.
+The `ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
+
+- `safetensors` writes one file per structure. Without this feature, pass an `ArrayFormat` to `Context::new` to select
+  a format explicitly.
 - `xla` adds a dependency on [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh. A process
   barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
@@ -34,8 +86,8 @@ the `safetensors` feature and depends on just one Ryft crate, `ryft-core`.
   Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
   A commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
   backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
-- `zarr` stores the arrays of each parameter structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with
-  one array per parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
+- `zarr` stores each structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with one array per
+  parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
 
 The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
 safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
@@ -44,8 +96,8 @@ and `xla` also enables the XLA array handler and process barrier.
 ## Restoring Sharded Arrays
 
 Pass `XlaArrayHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
-sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Without a
-sharding, the handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
+sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Without
+a sharding, the handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
@@ -54,16 +106,17 @@ by default, independently of the Zarr chunk size. Gathering columns and converti
 that size. The whole parameter need not fit in host memory.
 
 When the stored and requested data types match, Zarr combines rows of the same chunk within each upload. For example,
-the local columns of many rows can arrive in one request if the chunk boundaries follow the column sharding. The
-reader removes any intervening padding in place and skips gaps that would make a request read more padding than data.
+the local columns of many rows can arrive in one request if the chunk boundaries follow the column sharding. The reader
+removes any intervening padding in place and skips gaps that would make a request read more padding than data.
 
 If either the stored or converted shard exceeds the limit, loading requires dense row-major device storage and a PJRT
 plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 
-To save one checkpoint across processes, use the same path on shared storage and call `save` on every process. Configure
-the context with the process index and count of the distributed XLA runtime and a shared barrier.
+To save one checkpoint across processes, use the same path on shared storage and call `save` on every process. This
+excerpt assumes you already have a distributed XLA runtime, a session and a mesh. The barrier supplies the process index
+and count and gives each process up to ten minutes to wait for the others at each synchronization point.
 
 ```rust
 let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
@@ -75,9 +128,9 @@ let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(Safete
 save(&path, &state, &SaveOptions::default(), &context)?;
 ```
 
-Use the same format, options, and global parameter structure on every process. Complete any pending reductions and
-resolve any manual variation within a slice before saving. Each distinct tile has one writer, even when several devices
-hold replicas. You can restore the checkpoint with a different mesh or on the host.
+All processes must agree on the structure of the global state, the storage format and its options. Complete any pending
+reductions and resolve any manual variation within a slice before saving. Each distinct tile has one writer, even when
+several devices hold replicas. You can restore the checkpoint with a different mesh or on the host.
 
 On a shared mount accessed through `LocalFileSystem`, each process writes its ranges directly into the safetensors file
 or Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This requires
@@ -89,8 +142,8 @@ one chunk. For example, splitting a 3 × 5 matrix across a 2 × 2 mesh produces 
 edges include padding, which the reader skips. The array can be restored with a different sharding.
 
 Other layouts keep one chunk per nonempty array. For example, a split into three, two and two rows would require one
-object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence
-and splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
+object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence and
+splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
 
 If any chunk crosses a shard boundary, the processes stage just that array and divide its chunks among them. For
 safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
@@ -101,7 +154,11 @@ size. A larger shard needs dense row-major device storage and a PJRT plugin that
 an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole array at
 a time.
 
-## Example
+## Importing Weights and Saving by Step
+
+Released weights often use different names from the fields of a Ryft model. A manifest can verify the files and an
+importer can map stored arrays to model parameters. The crate also provides codecs for packed `NVFP4` and `MXFP8`
+weights. If you want to inspect the arrays before choosing a model, you can keep the original names as map keys.
 
 The [Hugging Face example][hugging-face] imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
 latest two, and reloads the last one. The run directory must be empty or absent so that the retention policy cannot
@@ -113,8 +170,8 @@ cargo run --release -p ryft --no-default-features --features checkpoints --examp
   gpt2/model.safetensors runs/gpt2
 ```
 
-In your own project, add `ryft` with `default-features = false` and `features = ["checkpoints"]`. The example uses host
-arrays and needs no XLA runtime.
+For a standalone project, download the same file with the first command and use the `ryft` dependency from the
+[local example](#example). This program needs neither `tempfile` nor XLA.
 
 ```rust
 use std::collections::BTreeMap;
@@ -154,8 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which steps
-    // are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
+    // Saving step 3 will retire step 1 once the new checkpoint is complete.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
     let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
 
@@ -168,24 +224,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(state);
 
-    // The abstract state has the same structure as the saved state, with an array type for each parameter. Passing
-    // `None` for the step loads the latest checkpoint.
-    let abstract_state = checkpoint
+    // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
+    let structure = checkpoint
         .arrays()
         .iter()
         .map(|array| (array.name().to_string(), array.array_type()))
         .collect::<BTreeMap<String, ArrayType>>();
-    let loaded = checkpointer.load(None, abstract_state)?;
+    let loaded = checkpointer.load(None, structure)?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
+
     Ok(())
 }
 ```
 
-Every checkpoint is a directory of named checkpointables that is finalized atomically, so the run directory above holds
-`<step>/_CHECKPOINT_METADATA` and `<step>/state/` for each kept step. A model can use a struct that derives
-`Parameterized` and an `Importer` that maps stored array names to model parameters. Use `save` and `load` for
-checkpoints outside a training run and `save_checkpointables` to store additional named values (e.g., a JSON
-configuration).
+After step 3, the run directory contains checkpoints for steps 2 and 3. Each has a `<step>/_CHECKPOINT_METADATA` file
+and a `<step>/state/` directory. The last call restores step 3 because `None` selects the latest saved step. The loss
+changes in this example, but the weights stay fixed. In a training loop, update the weights before each save. A model
+can use a struct that derives `Parameterized` and an `Importer` that maps the released array names to its fields.
 
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

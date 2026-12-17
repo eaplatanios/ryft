@@ -1,15 +1,16 @@
-//! Saving and restoring arrays on XLA devices with the `xla` feature.
+//! Save arrays from XLA devices and restore them on a different mesh or on the host. This module requires the `xla`
+//! feature.
 //!
-//! Pass an [`XlaArrayHandler`] to a [`Context`](crate::Context) to restore parameters on a device mesh. Each process
-//! reads only the ranges that its local shards need, using the same [`Checkpoint`] as a host restore. Processes saving
-//! together write their local tiles to a shared checkpoint. The handler borrows its session, so it supports synchronous
-//! saves and loads only.
+//! Give your [`Context`](crate::Context) an [`XlaArrayHandler`] and the same array format you would use for host
+//! arrays. The handler borrows a [`Session`] and supports only synchronous [`save`](crate::save) and
+//! [`load`](crate::load) calls. The [`Checkpoint`] stores each parameter as one logical array, so you can choose its
+//! sharding when you load it. For example, you can save a matrix split by rows and restore it split by columns. Each
+//! process reads just the ranges its devices need from each row.
 //!
-//! [`XlaProcessBarrier`] synchronizes the processes of a distributed XLA runtime while they save one checkpoint
-//! together (refer to [`MultiprocessingOptions`]). It uses the key value store of the runtime's coordination service.
-//! Every process counts how often it has waited at each key, and the processes meet at equal counts. A save that fails
-//! in one process can leave the counts out of sync. End the job after a failed save (refer to the
-//! [`multiprocessing`](crate::multiprocessing) module).
+//! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
+//! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
+//! every process save the same steps to the same paths. End the job after a failed save because the processes may have
+//! reached different [barrier rounds](crate::multiprocessing). Loading requires no barrier.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -37,33 +38,38 @@ pub mod shards;
 
 // TODO(eaplatanios): Review this module.
 
-/// [`ParameterHandler`] for XLA [`Array`]s on a single [`DeviceMesh`].
+/// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
 ///
-/// Loading uses the sharding selected by [`Self::with_shardings`]. Without a selection, XLA uses the sharding of the
-/// requested type or replicates the array if the type has none. Each process reads the elements of its addressable
-/// shards in logical row-major order, converting and uploading them in bounded chunks. A layout in the requested type
-/// is a device layout and must be supported by the backend.
+/// # Restoring Arrays
 ///
-/// When the data types match, [`Array::from_host_chunk_reader`] lets the checkpoint read all the ranges of a transfer
-/// together. Conversions use [`Array::from_host_reader`] to convert one contiguous range at a time.
+/// By default, XLA uses the sharding in the requested type or replicates the array if the type has none. Use
+/// [`Self::with_shardings`] to choose a runtime sharding for each parameter. Any layout in the requested type is a
+/// device layout that the backend must support.
 ///
-/// When multiple processes share a primary, each distinct tile has one writer. With [`ArrayFormat::shard_writer`] and
-/// [shared writes](crate::FileSystem::supports_shared_writes), each process writes directly to disjoint ranges of the
-/// safetensors file or Zarr chunks. On object stores, processes can write an array directly if each tile spans whole
-/// Zarr chunks. The default Zarr grid follows regular sharding along any combination of dimensions, including smaller
-/// tiles at the edges. Other arrays require space for one temporary copy on shared storage. The sharding must describe
-/// one value per slice (refer to [`Sharding::holds_one_value_per_slice`]).
+/// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA finishes
+/// uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one. When data
+/// types match, [`Array::from_host_chunk_reader`] lets the checkpoint read all the ranges of a chunk together. For data
+/// type conversion, [`Array::from_host_reader`] supplies one contiguous range at a time.
 ///
-/// Independent saves use [`Array::copy_to_host`] for one complete array at a time. Both paths store the same dense
-/// logical arrays, so a checkpoint can be loaded onto another mesh or backend.
+/// # Saving Arrays
+///
+/// An independent save uses [`Array::copy_to_host`] for one complete array at a time. The process must have a local
+/// copy of every contribution to that array. When several processes share a primary, each distinct rectangular slice (a
+/// tile) has one writer. The sharding must describe [one value per slice](Sharding::holds_one_value_per_slice).
+///
+/// With [`ArrayFormat::shard_writer`] and [shared writes](crate::FileSystem::supports_shared_writes), each process
+/// writes directly to disjoint ranges of the safetensors file or Zarr chunks. On object stores, processes can write an
+/// array directly if each tile spans whole Zarr chunks. The default Zarr grid follows regular sharding along any
+/// combination of dimensions, including smaller tiles at the edges. Other arrays need space for one temporary copy on
+/// shared storage. Both save paths produce the same dense logical arrays for any mesh or backend.
 pub struct XlaArrayHandler<'s> {
     /// Session whose devices hold the arrays.
     session: &'s Session,
 
-    /// Mesh that loaded arrays are placed on.
+    /// Devices that receive the restored shards.
     mesh: DeviceMesh,
 
-    /// Selector of the runtime sharding of every loaded array.
+    /// Chooses a runtime sharding for each parameter at load time.
     shardings: Box<ShardingSelector<'s>>,
 
     /// Maximum number of bytes per chunk before and after data type conversion.
@@ -71,46 +77,46 @@ pub struct XlaArrayHandler<'s> {
 }
 
 impl<'s> XlaArrayHandler<'s> {
-    /// Creates a new [`XlaArrayHandler`] that replicates arrays across `mesh` when their type has no sharding.
-    ///
-    /// # Parameters
-    ///
-    ///   - `session`: Session whose devices hold the arrays.
-    ///   - `mesh`: Mesh that loaded arrays are placed on.
+    /// Creates a handler that restores arrays on `mesh` using `session`. Arrays whose type has no sharding are
+    /// replicated across the mesh.
     #[inline]
     pub fn new(session: &'s Session, mesh: DeviceMesh) -> Self {
         Self { session, mesh, shardings: Box::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
     }
 
-    /// Returns this handler with `shardings` selecting a runtime [`Sharding`] for each array from its [`ParameterPath`]
-    /// and requested type (e.g., to split the leading dimension of large projections across devices). Returning
-    /// [`None`] leaves placement to [`Array::from_host_reader`].
+    /// Uses `shardings` to choose a runtime [`Sharding`] from each parameter's [`ParameterPath`] and requested type.
+    /// For example, you can split large projection matrices across devices and replicate the biases.
+    ///
+    /// Return [`None`] to let [`Array::from_host_reader`] use the type's sharding or replicate an unsharded array. A
+    /// selected sharding must match any sharding in the type after [removing auto axes](Sharding::without_auto_axes)
+    /// from the selection. A conflict fails the restore.
     #[inline]
     pub fn with_shardings<F: 's + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>>(mut self, shardings: F) -> Self {
         self.shardings = Box::new(shardings);
         self
     }
 
-    /// Limits each transfer during a distributed save or a restore to `chunk_byte_size` bytes (64 MiB by default). The
-    /// limit must fit one element of both the stored and the requested data type. Gathering a strided shard or
-    /// converting elements may require several buffers of this size. The limit is independent of Zarr chunk sizes and
-    /// any buffering by the file system.
+    /// Limits each transfer during a distributed save or restore to `chunk_byte_size` bytes (64 MiB by default). The
+    /// transfer fails if one element in either the stored or requested data type exceeds the limit. For example,
+    /// restoring `F64` as `F32` with a limit of 24 bytes transfers at most three elements at a time.
     ///
     /// A shard larger than the limit in either representation requires dense row-major device storage and a backend
-    /// that supports partial transfers in the requested direction.
+    /// that supports partial transfers in the requested direction. Gathering a strided shard or converting elements may
+    /// require several buffers of this size. Zarr chunk sizes and file system buffering are independent of this limit.
+    /// An independent save still copies one whole array at a time.
     #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: usize) -> Self {
         self.chunk_byte_size = chunk_byte_size;
         self
     }
 
-    /// Returns the session whose devices hold the arrays.
+    /// Returns the session that owns the restored arrays.
     #[inline]
     pub fn session(&self) -> &'s Session {
         self.session
     }
 
-    /// Returns the mesh that loaded arrays are placed on.
+    /// Returns the mesh used for restores.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
         &self.mesh
@@ -141,7 +147,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
         let host_type = array.r#type();
         let sharding = (self.shardings)(path, &host_type);
 
-        // The upload takes logical row-major bytes even when the requested layout has padding or strides.
+        // XLA applies the requested layout on the device, so strip any padding and strides from the host input.
         let bytes = if host_type.has_contiguous_row_major_layout() {
             Cow::Borrowed(array.storage_bytes())
         } else {
@@ -175,7 +181,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
         let stored_width = ArrayAddressing::element_byte_width_for_data_type(stored);
         let target_width = ArrayAddressing::element_byte_width_for_data_type(target);
 
-        // XLA requests ranges of target elements. Bound the stored bytes too when the conversion narrows them.
+        // XLA limits uploads in target bytes. Use the wider element to keep reads within budget when narrowing.
         let width = stored_width.max(target_width).max(1);
         if self.chunk_byte_size < width {
             return Err(conversion_error(
@@ -188,8 +194,8 @@ impl ParameterHandler for XlaArrayHandler<'_> {
         let byte_range =
             |range: Range<usize>| range.start as u64 * stored_width as u64..range.end as u64 * stored_width as u64;
         if stored == target {
-            // A single span can reuse the allocation returned by the checkpoint. Otherwise gather directly
-            // into the upload buffer, giving the format all the ranges that belong to this transfer.
+            // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format so it
+            // can combine adjacent reads in storage and gather directly into the upload buffer.
             Array::from_host_chunk_reader(self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
                 let mut ranges = ranges.map(byte_range).peekable();
                 let first = ranges.peek().unwrap();
@@ -204,7 +210,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
                 Ok(convert_byte_order(data, stored))
             })
         } else {
-            // Convert one span at a time so narrowing a strided shard needs no full source chunk.
+            // Convert each span before gathering the next so a strided shard needs no second full chunk of source data.
             let read = |range: Range<usize>| -> Result<Vec<u8>, CheckpointError> {
                 let count = range.len();
                 let data = convert_byte_order(checkpoint.read_bytes(name, byte_range(range))?, stored);
@@ -216,27 +222,30 @@ impl ParameterHandler for XlaArrayHandler<'_> {
                 read(range).map_err(XlaError::custom)
             })
         }
+        // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
         .map_err(|error| {
             error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| conversion_error(path, error))
         })
     }
 }
 
-/// Timeout of an [`XlaProcessBarrier`] wait for which the caller provides none, because the key value store of the
-/// distributed runtime only waits for a bounded time.
+/// The runtime's key-value store requires a finite wait even when the caller omits the timeout.
 const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// [`ProcessBarrier`] across the processes of a [`DistributedRuntime`], which uses the key value store of the
-/// coordination service of that runtime. A process that reaches the barrier announces itself under a key that names the
-/// barrier, the round, and its process index, and then waits until every process of the runtime has announced itself
-/// for the same round. The store never overwrites a key, so every wait on the same barrier key is a new round, which
-/// this barrier counts per key. Processes therefore stay synchronized as long as each of them waits on the same keys
-/// the same number of times, which is the case for processes that save the same checkpoints.
+/// A [`ProcessBarrier`] that waits for every process in a [`DistributedRuntime`] to reach the same round of a save.
+///
+/// Reuse one barrier per process across saves. Each [`wait`](ProcessBarrier::wait) starts a new round for its key. The
+/// process announces its arrival in the coordination service's key-value store under the barrier key, round and process
+/// index. The store never overwrites an announcement. Starting over with a new barrier would reuse old keys.
+///
+/// Every process must wait on the same keys the same number of times. A failed wait still advances the local round, so
+/// end the job after a failed save. If you omit the timeout, the barrier allows 24 hours for all peers together. A zero
+/// timeout checks only announcements already present.
 pub struct XlaProcessBarrier {
-    /// Runtime whose key value store the processes announce themselves in.
+    /// Runtime that supplies the process identities and the shared key-value store.
     runtime: DistributedRuntime,
 
-    /// Number of completed waits per barrier key.
+    /// Number of waits started for each key, including failed waits.
     rounds: Mutex<HashMap<String, u64>>,
 }
 
@@ -253,7 +262,7 @@ impl XlaProcessBarrier {
         self.runtime.process_index()
     }
 
-    /// Returns the number of processes of the runtime.
+    /// Returns the number of processes that must reach each round.
     #[inline]
     pub fn process_count(&self) -> usize {
         self.runtime.process_count()
@@ -276,7 +285,8 @@ impl ProcessBarrier for XlaProcessBarrier {
         let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
         let barrier_error = |message: String| CheckpointError::Barrier { key: key.to_string(), message };
 
-        // Include the round in each key so an announcement from a previous wait cannot satisfy this one.
+        // Reserve a fresh round before publishing. Release the lock before waiting on the store so other keys can make
+        // progress.
         let round = {
             let mut rounds =
                 self.rounds.lock().map_err(|_| barrier_error("the barrier lock was poisoned".to_string()))?;
@@ -291,7 +301,7 @@ impl ProcessBarrier for XlaProcessBarrier {
             .put(announcement(self.process_index()).as_bytes(), b"reached")
             .map_err(|error| barrier_error(error.to_string()))?;
 
-        // All peer lookups share the same timeout. The local announcement has already succeeded.
+        // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
         for process_index in 0..self.process_count() {
             if process_index == self.process_index() {
                 continue;
@@ -312,11 +322,11 @@ impl ProcessBarrier for XlaProcessBarrier {
     }
 }
 
-/// Function that selects the runtime [`Sharding`] of a loaded array from its [`ParameterPath`] and requested type, or
-/// [`None`] to use the placement that [`Array::from_host_reader`] infers from the type.
+/// Chooses a runtime [`Sharding`] from a [`ParameterPath`] and requested type. Returning [`None`] leaves placement to
+/// [`Array::from_host_reader`].
 type ShardingSelector<'s> = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + 's;
 
-/// Returns the [`CheckpointError`] for a failed conversion of the parameter at `path`.
+/// Reports a conversion or device transfer failure at `path` as a [`CheckpointError`].
 fn conversion_error<E: Display>(path: &ParameterPath, error: E) -> CheckpointError {
     CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
 }
@@ -349,14 +359,14 @@ mod tests {
 
     use super::*;
 
-    /// Counts staged payload bytes after all processes have prepared their writes and before cleanup.
+    /// Measures how many bytes the writers staged before the primary removes the temporary files.
     #[cfg(all(feature = "object-store", feature = "zarr"))]
     #[derive(Debug)]
     struct RecordingBarrier {
-        /// Barrier of the distributed CPU job.
+        /// Barrier shared by the distributed CPU job.
         barrier: Arc<dyn ProcessBarrier>,
 
-        /// Temporary directory of the parameter structure.
+        /// Directory containing the temporary tiles and coordination markers.
         staging: CheckpointPath,
 
         /// Total size of the temporary tiles, excluding coordination markers.
@@ -381,7 +391,7 @@ mod tests {
         }
     }
 
-    /// Runs the two participants of a distributed CPU job on separate threads when loopback is available.
+    /// Runs both participants of a distributed CPU job on separate threads. Skips the test if loopback is unavailable.
     fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return;
@@ -425,7 +435,7 @@ mod tests {
             }),
         );
 
-        // A storage error after the first upload must reach the caller with its original path and message.
+        // Truncate the second element so the first upload succeeds. The next read must retain its path and message.
         directory.join("array_0").write(&1i32.to_le_bytes()).unwrap();
         let handler = handler.with_chunk_byte_size(4);
         assert_eq!(
@@ -464,9 +474,8 @@ mod tests {
         let path = directory.path().join("checkpoint");
         save(&path, &device, &SaveOptions::default(), &context).unwrap();
 
-        let abstract_state =
-            (ArrayType::new_static(DataType::F32, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
-        let loaded = load(&path, abstract_state, &context).unwrap();
+        let structure = (ArrayType::new_static(DataType::F32, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
+        let loaded = load(&path, structure, &context).unwrap();
         assert_eq!(loaded.0.copy_to_host().unwrap(), matrix);
         assert_eq!(loaded.1[0].copy_to_host().unwrap(), vector);
         assert_eq!(loaded.0.sharding(), &sharding);
@@ -539,13 +548,14 @@ mod tests {
             for format in formats {
                 let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
 
-                // A single six-byte readback may span rows, or straddle the boundary of two eight-byte chunks.
+                // A six-byte readback can span rows or cross the boundary between two eight-byte Zarr chunks.
                 let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
                     Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
                 assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
 
-                // Each process writes its columns directly, even where they share a file or a Zarr chunk.
+                // Direct writes need no reads to assemble shared files or chunks. Only the safetensors header length
+                // needs a read.
                 if multiprocessing.is_primary() {
                     let reads = filesystem.take_reads();
                     #[cfg(feature = "safetensors")]
@@ -588,8 +598,9 @@ mod tests {
                 }
             }
 
-            // The default places one shard in each chunk, with four bytes of padding in the last chunk. A five-byte
-            // budget fits one row per chunk. Eight-byte chunks cross the shard boundary at byte 12.
+            // Each row occupies four bytes. The default puts one shard in each chunk and pads the last by one row. Five
+            // bytes fit one row. Eight-byte chunks cross the shard boundary at byte 12, so all 20 bytes must pass
+            // through staging.
             #[cfg(all(feature = "object-store", feature = "zarr"))]
             for (size, rows, staged) in [(None, 3, 0), (Some(5), 1, 0), (Some(8), 2, 20)] {
                 let path = storage.join(format!("rows-{rows}"));
@@ -617,7 +628,7 @@ mod tests {
                 }
             }
 
-            // Different chunk layouts would assign different parts of the matrix to the two writers.
+            // The writers disagree on chunk boundaries. Publishing either layout could leave gaps in the matrix.
             #[cfg(feature = "zarr")]
             {
                 let path = directory.path().join("inconsistent");
@@ -667,7 +678,8 @@ mod tests {
             let values = (1u8..=30).collect::<Vec<_>>();
             let array = Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, &values).unwrap();
 
-            // Both inner dimensions have shorter edge shards. Five-byte transfers cut across rows and planes.
+            // Five-byte transfers cut across rows and planes. Both inner dimensions have shorter edge shards, so the
+            // corner chunk needs padding along both dimensions even though it has a single writer.
             let barrier = Arc::new(RecordingBarrier {
                 barrier: Arc::new(XlaProcessBarrier::new(runtime.clone())),
                 staging: path.join("state/_shards"),
@@ -704,8 +716,8 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let varying = replicated.clone().with_varying_manual_axes(["m"]).unwrap();
 
-        // Only the second process sees two different values for one slice. The primary must also fail, even though it
-        // has already staged a complete array.
+        // Only the second process sees two different values for one slice. Its missing marker must prevent the primary
+        // from publishing the complete array it has already staged.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let barrier = Arc::new(LocalProcessBarrier::new(2));
@@ -762,8 +774,8 @@ mod tests {
         let matrix = HostArray::matrix(3, 7, (0..21).map(f64::from).collect::<Vec<_>>()).unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [3, 7]).with_sharding(sharding.clone()).unwrap();
 
-        // The larger shard holds four columns, but the read limit fits only three stored elements, even though six
-        // converted elements would fit.
+        // The larger shard has four columns. A 24-byte transfer fits six converted `F32` values but only three stored
+        // `F64` values, so even one row of that shard must span multiple transfers.
         let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(24);
         let restore = |format: &dyn ArrayFormat| {
             let directory = tempfile::tempdir().unwrap();
@@ -790,7 +802,8 @@ mod tests {
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix.convert_element_type(DataType::F32).unwrap());
 
-            // Neither the other columns nor the padding of the last Zarr chunk should inflate the reads.
+            // Reading full rows for each shard would duplicate columns. Reading the whole last Zarr chunk would include
+            // padding. Either mistake increases the total beyond the matrix's logical size.
             let reads = filesystem.take_reads();
             assert!(reads.iter().all(|(_, range)| range.end - range.start <= 24));
             assert_eq!(

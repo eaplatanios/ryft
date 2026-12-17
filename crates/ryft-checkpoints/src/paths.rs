@@ -1,30 +1,33 @@
-//! Step directory names, checkpoint finalization, and deletion.
+//! A training run stores each saved step in its own directory. To find published checkpoints, call
+//! [`StepNameFormat::find_all`] on the run's root. It checks both the directory name and whether the writer finished
+//! publishing the checkpoint.
 //!
-//! The checkpoints of a training run live in one root directory that holds one directory per saved step. A
-//! [`StepNameFormat`] names these directories (e.g., `42`, `00000042`, or `checkpoint_42`) and recovers the step from a
-//! name, accepting only names that it would build itself, so that other entries of the root directory (e.g., the root
-//! metadata directory) are never mistaken for steps.
+//! For example, if [`StepNameFormat`] names step 42 `checkpoint_42`, discovery skips `42`, `checkpoint_042` and the
+//! root metadata directory. Even a directory named `checkpoint_42` can be incomplete. The writer may still be saving
+//! arrays.
 //!
 //! # Atomicity
 //!
-//! The [`Atomicity`] mode determines when a new checkpoint becomes visible to readers.
+//! [`Atomicity`] determines how the writer publishes the checkpoint. The default depends on the file system.
 //!
-//!   - [`Atomicity::Rename`] writes a temporary sibling directory whose name ends in [`TEMPORARY_DIRECTORY_SUFFIX`]
-//!     (see [`temporary_path`]). After writing [`StepMetadata`] with a commit timestamp, the writer renames the
-//!     directory to its final name in one step. This is the default on file systems with atomic renames (e.g., local
-//!     disks).
-//!   - [`Atomicity::CommitFile`] writes directly into the final directory. The writer stores step metadata without a
-//!     commit timestamp and creates the empty [`COMMIT_SUCCESS_FILE`] last. This is the default on file systems without
-//!     atomic renames (e.g., object stores).
+//! With [`Atomicity::Rename`], the writer asks [`temporary_path`] for a sibling directory whose name ends in
+//! [`TEMPORARY_DIRECTORY_SUFFIX`]. It saves the data there, writes [`StepMetadata`] with a commit timestamp and renames
+//! the directory to `checkpoint_42` in one step. This is the default on local disks.
 //!
-//! [`is_checkpoint_finalized`] recognizes both modes independently of the current configuration. It requires a
-//! directory without the temporary suffix, a step metadata file, and either a commit file or a commit timestamp.
-//! Omitting the timestamp in commit file mode is essential. Otherwise a save interrupted just before writing the commit
-//! file would look like a completed rename.
+//! With [`Atomicity::CommitFile`], the writer saves directly into `checkpoint_42`, writes the metadata without a commit
+//! timestamp and creates the empty [`COMMIT_SUCCESS_FILE`] last. This is the default on object stores, where moving a
+//! directory requires copying and deleting individual objects.
 //!
-//! Interrupted saves can leave temporary directories or unfinalized step directories. [`temporary_paths`] lists both
-//! kinds and [`cleanup_temporary_paths`] removes them. [`delete`] and [`remove_checkpoint`] remove the markers of
-//! finalization before deleting the data, so readers can recognize an interrupted deletion.
+//! [`is_checkpoint_finalized`] recognizes both modes regardless of the current configuration. Readers skip temporary
+//! names and require step metadata plus either a commit file or a commit timestamp. If the writer recorded a timestamp
+//! in commit file mode, a crash just before creating the file would leave a directory that looked like a completed
+//! rename.
+//!
+//! # Interrupted Saves and Deletions
+//!
+//! After writers stop, use [`temporary_paths`] to inspect unfinished saves and [`cleanup_temporary_paths`] to remove
+//! them. When deleting a checkpoint, [`delete`] and [`remove_checkpoint`] remove the markers of publication before the
+//! data. If deletion stops partway through the arrays, discovery will skip the incomplete checkpoint.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -33,16 +36,17 @@ use crate::{CheckpointError, CheckpointPath, Context, FileSystem, ParameterHandl
 
 // TODO(eaplatanios): Review this module.
 
-/// Suffix that is appended to the final name of a checkpoint directory to name the temporary directory that the
-/// checkpoint is written into in [`Atomicity::Rename`] mode before it is finalized.
+/// Suffix that [`Atomicity::Rename`] appends to the final directory name while writing a checkpoint.
 pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
 
-/// Name of the empty file whose presence marks a checkpoint that was saved in [`Atomicity::CommitFile`] mode as
-/// finalized.
+/// Name of the empty file that publishes a checkpoint in [`Atomicity::CommitFile`] mode.
 pub const COMMIT_SUCCESS_FILE: &str = "commit_success.txt";
 
-/// Way in which saving makes a checkpoint visible only once it is complete. Refer to the
-/// [module documentation](self#atomicity) for both modes and what each treats as finalized.
+/// How a writer signals that a new checkpoint is ready for readers.
+///
+/// [Publication](self#atomicity) applies to the new checkpoint only. When overwriting,
+/// [`save_checkpointables`](crate::save_checkpointables) removes the previous checkpoint before writing the
+/// replacement. A failed save can leave neither version available.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Atomicity {
     /// Write to a temporary sibling directory and rename it to its final name.
@@ -53,7 +57,7 @@ pub enum Atomicity {
 }
 
 impl Atomicity {
-    /// Returns the default mode for `filesystem`, which is [`Atomicity::Rename`] when it renames atomically and
+    /// Chooses [`Atomicity::Rename`] if [`FileSystem::supports_atomic_rename`] returns `true` and
     /// [`Atomicity::CommitFile`] otherwise.
     #[inline]
     pub fn for_filesystem(filesystem: &dyn FileSystem) -> Self {
@@ -61,54 +65,59 @@ impl Atomicity {
     }
 }
 
-/// Format of the names of step directories, which is `<prefix>_<step>` when there is a prefix and `<step>` otherwise,
-/// where `<step>` is the decimal step number, padded with leading zeros to the fixed length when there is one. Steps
-/// whose decimal representation is longer than the fixed length are not truncated.
+/// Names step directories and recovers the step number from an exact match.
+///
+/// The default name is the decimal step number. A prefix adds an underscore before the number, and a fixed length sets
+/// the minimum number of digits. With prefix `step` and length 3, steps 7 and 1234 become `step_007` and `step_1234`.
+/// Padding never truncates a step number.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StepNameFormat {
-    /// Prefix of every step name, which is separated from the step number by an underscore.
+    /// Text before the underscore in a prefixed name.
     prefix: Option<String>,
 
-    /// Number of digits that step numbers are padded to with leading zeros.
+    /// Minimum number of decimal digits, including leading zeros.
     fixed_length: Option<usize>,
 }
 
 impl StepNameFormat {
-    /// Creates a new [`StepNameFormat`] without prefix and without padding, which names step 42 `42`.
+    /// Creates a [`StepNameFormat`] without a prefix or padding. Step 42 becomes `42`.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns this format with the provided prefix (e.g., `checkpoint` names step 42 `checkpoint_42`). A prefix must
-    /// keep the step directory directly under the root. The checkpointer checks this before creating its root.
+    /// Adds `prefix` and an underscore before the step number. For example, `checkpoint` turns `42` into
+    /// `checkpoint_42`.
+    ///
+    /// Each step must remain a direct child of the root. The checkpointer validates the prefix before creating the
+    /// root.
     #[inline]
     pub fn with_prefix<P: Into<String>>(mut self, prefix: P) -> Self {
         self.prefix = Some(prefix.into());
         self
     }
 
-    /// Returns this format with step numbers padded to `fixed_length` digits with leading zeros (e.g., `8` names step
-    /// 42 `00000042`).
+    /// Pads the step number with leading zeros to at least `fixed_length` digits. A length of 8 turns `42` into
+    /// `00000042`.
     #[inline]
     pub fn with_fixed_length(mut self, fixed_length: usize) -> Self {
         self.fixed_length = Some(fixed_length);
         self
     }
 
-    /// Returns the prefix of every step name, if any.
+    /// Returns the configured prefix without the separator, or [`None`] for unprefixed names.
     #[inline]
     pub fn prefix(&self) -> Option<&str> {
         self.prefix.as_deref()
     }
 
-    /// Returns the number of digits that step numbers are padded to, if any.
+    /// Returns the minimum number of digits, or [`None`] if no padding was requested.
     #[inline]
     pub fn fixed_length(&self) -> Option<usize> {
         self.fixed_length
     }
 
-    /// Returns the name of the directory of `step`.
+    /// Formats `step` as a directory name using the configured prefix and padding.
     pub fn build_name(&self, step: u64) -> String {
         let step = format!("{step:0width$}", width = self.fixed_length.unwrap_or(0));
         match &self.prefix {
@@ -117,8 +126,8 @@ impl StepNameFormat {
         }
     }
 
-    /// Returns the step whose directory is named `name`, or [`None`] if `name` is not exactly the name that
-    /// [`Self::build_name`] builds for some step (e.g., because it has a different prefix, padding, or suffix).
+    /// Returns the step number only if [`Self::build_name`] would produce exactly `name`. A different prefix, padding
+    /// or suffix yields [`None`], as does a number outside the `u64` range.
     pub fn parse_name(&self, name: &str) -> Option<u64> {
         let digits = match &self.prefix {
             Some(prefix) => name.strip_prefix(prefix.as_str())?.strip_prefix('_')?,
@@ -131,14 +140,16 @@ impl StepNameFormat {
         (self.build_name(step) == name).then_some(step)
     }
 
-    /// Returns the step and path of every finalized checkpoint in `root`, sorted by step. Entries whose names this
-    /// format does not parse, temporary directories, and directories that are not finalized are skipped. A missing root
-    /// holds no checkpoints on file systems without real directories.
+    /// Returns finalized checkpoints in `root` as pairs of step numbers and paths, sorted by increasing step number.
+    ///
+    /// Discovery skips names that [`Self::parse_name`] rejects and paths for which [`is_checkpoint_finalized`] returns
+    /// `false`. A missing local root causes a listing error. On an object store, a root with no objects below it yields
+    /// no checkpoints.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root` cannot
-    /// be listed or an entry cannot be inspected.
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix or [`CheckpointError::Io`] if listing the
+    /// root or inspecting an entry fails.
     pub fn find_all(&self, root: &CheckpointPath) -> Result<Vec<(u64, CheckpointPath)>, CheckpointError> {
         let mut steps = Vec::new();
         for (step, path) in self.step_paths(root)? {
@@ -149,7 +160,7 @@ impl StepNameFormat {
         Ok(steps)
     }
 
-    /// Validates that the prefix keeps each step in one child directory of the root.
+    /// Checks a complete step name because the prefix and step must form a single child of the root.
     pub(crate) fn validate(&self) -> Result<(), CheckpointError> {
         if let Some(prefix) = &self.prefix
             && !is_child_name(&format!("{prefix}_0"))
@@ -161,7 +172,7 @@ impl StepNameFormat {
         Ok(())
     }
 
-    /// Lists candidates in step order, leaving the caller to check for publication.
+    /// Lists matching names in numeric order. Callers still need to check whether each path is a published directory.
     pub(crate) fn step_paths(&self, root: &CheckpointPath) -> Result<Vec<(u64, CheckpointPath)>, CheckpointError> {
         self.validate()?;
         let mut steps = root
@@ -174,9 +185,8 @@ impl StepNameFormat {
     }
 }
 
-/// Returns the path of the temporary directory that the checkpoint whose final directory is `final_path` is written
-/// into in [`Atomicity::Rename`] mode, which is the sibling of `final_path` whose name ends with
-/// [`TEMPORARY_DIRECTORY_SUFFIX`].
+/// Appends [`TEMPORARY_DIRECTORY_SUFFIX`] to the last name of `final_path` for [`Atomicity::Rename`]. For example,
+/// `root/7/` and `root/7` both use the sibling `root/7.ryft-checkpoint-tmp`.
 pub fn temporary_path(final_path: &CheckpointPath) -> CheckpointPath {
     // Strip trailing separators and `.` so that the suffix is appended to the last name.
     let mut path = final_path
@@ -190,20 +200,22 @@ pub fn temporary_path(final_path: &CheckpointPath) -> CheckpointPath {
     CheckpointPath::new(final_path.filesystem().clone(), path)
 }
 
-/// Returns `true` if the name of `path` ends with [`TEMPORARY_DIRECTORY_SUFFIX`].
+/// Checks only the last component of `path` for [`TEMPORARY_DIRECTORY_SUFFIX`]. A file inside a temporary directory can
+/// have an ordinary name.
 pub fn is_temporary_path(path: &CheckpointPath) -> bool {
     path.file_name().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
 }
 
-/// Returns `true` if `path` is a finalized checkpoint, which is a directory whose name does not end with
-/// [`TEMPORARY_DIRECTORY_SUFFIX`], which contains the [`STEP_METADATA_FILE_NAME`] file, and which either contains the
-/// [`COMMIT_SUCCESS_FILE`] or has step metadata that records a commit timestamp. This holds for checkpoints of both
-/// [`Atomicity`] modes, as the [module documentation](self#atomicity) explains. Step metadata that is not valid (e.g.,
-/// because a save was interrupted while writing it) makes a directory without a commit file unfinalized.
+/// Returns `true` if `path` shows that the writer published a checkpoint in either [`Atomicity`] mode.
+///
+/// A missing directory, a name ending in [`TEMPORARY_DIRECTORY_SUFFIX`] or a missing [`STEP_METADATA_FILE_NAME`] yields
+/// `false`. Otherwise the presence of [`COMMIT_SUCCESS_FILE`] suffices, even if loading the metadata later fails.
+/// Without that file, the metadata must parse and contain a commit timestamp. A partial metadata write therefore counts
+/// as an [unfinished save](self#atomicity).
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Io`] if the file system cannot be queried.
+/// Returns [`CheckpointError::Io`] if the file system cannot inspect the path or read the required metadata.
 pub fn is_checkpoint_finalized(path: &CheckpointPath) -> Result<bool, CheckpointError> {
     match validate_finalization(path) {
         Ok(_) => Ok(true),
@@ -212,14 +224,16 @@ pub fn is_checkpoint_finalized(path: &CheckpointPath) -> Result<bool, Checkpoint
     }
 }
 
-/// Removes the checkpoint at `path`. For a symbolic link this removes only the link. Otherwise it first removes
-/// [`COMMIT_SUCCESS_FILE`] and [`STEP_METADATA_FILE_NAME`], so that discovery skips a checkpoint whose deletion was
-/// interrupted after some of its arrays were removed.
+/// Removes the checkpoint at `path`, including any remaining data from an interrupted deletion. If `path` itself is a
+/// symbolic link, removes only the link. An already absent checkpoint needs no cleanup.
+///
+/// For a directory, removes [`COMMIT_SUCCESS_FILE`] and [`STEP_METADATA_FILE_NAME`] before deleting any arrays.
+/// Discovery can then skip the checkpoint even if deletion fails partway through.
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidArgument`] if the path has no directory name and [`CheckpointError::Io`] if the
-/// checkpoint cannot be removed.
+/// Returns [`CheckpointError::InvalidArgument`] if the path lacks a Unicode directory name or [`CheckpointError::Io`]
+/// if inspecting or removing the checkpoint fails.
 pub fn remove_checkpoint(path: &CheckpointPath) -> Result<(), CheckpointError> {
     checkpoint_name(path)?;
     if path.filesystem().is_symlink(path.path())? {
@@ -237,12 +251,13 @@ pub fn remove_checkpoint(path: &CheckpointPath) -> Result<(), CheckpointError> {
     if path.exists()? { path.remove() } else { Ok(()) }
 }
 
-/// Deletes the checkpoint at `path` with [`remove_checkpoint`]. Only the primary process of `context` removes it. All
-/// other processes return immediately, so every process participating in a save can call this function.
+/// Deletes `path` with [`remove_checkpoint`] only on the primary process of `context`. Every process can call this
+/// function. Other processes return immediately without checking the path or waiting for deletion.
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::MissingCheckpoint`] if `path` does not exist, and the errors of [`remove_checkpoint`].
+/// On the primary process, returns [`CheckpointError::MissingCheckpoint`] if `path` does not exist,
+/// [`CheckpointError::Io`] if the existence check fails, or an error from [`remove_checkpoint`].
 pub fn delete<P: Into<CheckpointPath>, H: ParameterHandler>(
     path: P,
     context: &Context<H>,
@@ -257,14 +272,16 @@ pub fn delete<P: Into<CheckpointPath>, H: ParameterHandler>(
     remove_checkpoint(&path)
 }
 
-/// Returns the paths of everything in `root` that interrupted saves left behind, sorted, which are the temporary
-/// directories of [`Atomicity::Rename`] mode and the directories whose names `step_name_format` parses but which are
-/// not finalized checkpoints (e.g., those of [`Atomicity::CommitFile`] mode without a commit file).
+/// Lists possible leftovers from interrupted saves or deletions in `root`, sorted by name.
+///
+/// The list includes every directory with the [`Atomicity::Rename`] temporary suffix, regardless of the configured
+/// prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step awaiting its
+/// [`Atomicity::CommitFile`] marker. An active save can appear in either group.
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root` cannot be
-/// listed or an entry cannot be inspected.
+/// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix or [`CheckpointError::Io`] if listing the root or
+/// inspecting an entry fails.
 pub fn temporary_paths(
     root: &CheckpointPath,
     step_name_format: &StepNameFormat,
@@ -285,11 +302,13 @@ pub fn temporary_paths(
     Ok(paths)
 }
 
-/// Removes everything in `root` that [`temporary_paths`] lists.
+/// Removes every directory that [`temporary_paths`] finds in `root`. Wait for writers to stop first. An active save
+/// looks like an interrupted one and cleanup could remove its data.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`temporary_paths`], and [`CheckpointError::Io`] if a directory cannot be removed.
+/// Propagates errors from [`temporary_paths`]. If removal fails, returns [`CheckpointError::Io`] and leaves any later
+/// directories untouched.
 pub fn cleanup_temporary_paths(
     root: &CheckpointPath,
     step_name_format: &StepNameFormat,
@@ -300,8 +319,8 @@ pub fn cleanup_temporary_paths(
     Ok(())
 }
 
-/// Requires a named checkpoint before creating or removing files. A root, `.` or trailing `..` can otherwise make
-/// overwrite or cleanup remove the containing directory.
+/// Requires a Unicode directory name before creating or removing checkpoint files. Accepting a root, `.` or a trailing
+/// `..` could let overwrite or cleanup remove the containing directory.
 pub(crate) fn checkpoint_name(path: &CheckpointPath) -> Result<&str, CheckpointError> {
     path.file_name().ok_or_else(|| CheckpointError::InvalidArgument {
         message: format!("checkpoint path `{path}` must end in a directory name"),
@@ -313,7 +332,8 @@ pub(crate) fn is_child_name(name: &str) -> bool {
     !name.contains(['/', '\\', '\0']) && matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
 }
 
-/// Reads a published step. A rename already required reading the metadata to check its commit timestamp.
+/// Reads [`StepMetadata`] for a published checkpoint. Reuses the metadata if checking the commit timestamp already
+/// required reading it.
 pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, CheckpointError> {
     match validate_finalization(path)? {
         Some(metadata) => Ok(metadata),
@@ -321,8 +341,11 @@ pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, 
     }
 }
 
-/// Checks publication and returns any metadata read in the process. A commit file alone confirms publication even if
-/// the metadata later proves unreadable. Without it a partial metadata write must be treated as an unfinished save.
+/// Returns the parsed metadata when its timestamp proves publication. If the commit file proves publication instead,
+/// returns `Ok(None)` after checking that the metadata file exists. Loading can still fail if the metadata is corrupt.
+///
+/// Without a commit file, malformed metadata can mean that a save stopped while writing it. Treat that case as an
+/// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published step.
 fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
     let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
     if is_temporary_path(path) || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
@@ -348,8 +371,8 @@ mod tests {
 
     use super::*;
 
-    /// Creates a directory named `name` in `root` with step metadata that records a commit timestamp if `committed` is
-    /// `true`, and with the commit file if `commit_file` is `true`.
+    /// Creates a step with independently selectable publication markers. The timestamp and commit file can be present
+    /// together or both absent.
     fn create_checkpoint(root: &CheckpointPath, name: &str, committed: bool, commit_file: bool) -> CheckpointPath {
         let path = root.join(name);
         path.create_directory().unwrap();
@@ -412,7 +435,8 @@ mod tests {
         let renamed = create_checkpoint(&root, "10", true, false);
         let committed = create_checkpoint(&root, "2", false, true);
 
-        // Temporary, unfinalized, unparsable, and root metadata directories are skipped, as are plain files.
+        // Only steps 2 and 10 qualify. Even valid markers cannot make a temporary name, a padded name or root metadata
+        // match this format.
         create_checkpoint(&root, "3.ryft-checkpoint-tmp", true, false);
         create_checkpoint(&root, "4", false, false);
         root.join("5").create_directory().unwrap();
@@ -484,7 +508,7 @@ mod tests {
             assert_eq!(checkpoint.exists(), Ok(false));
         }
 
-        // A directory that lost its markers already (e.g., in a removal that was interrupted) is removed as well.
+        // Retrying after an interruption must remove the data even if the first attempt removed both markers.
         root.join("4").create_directory().unwrap();
         root.join("4").join("arrays").write(b"data").unwrap();
         assert_eq!(remove_checkpoint(&root.join("4")), Ok(()));
@@ -506,7 +530,7 @@ mod tests {
         let checkpoint = create_checkpoint(&root, "1", true, false);
         checkpoint.join("state").create_directory().unwrap();
 
-        // Processes other than the primary one leave the checkpoint to the primary process.
+        // A secondary process can call delete before the primary without affecting discovery.
         let secondary = test_context().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
         assert_eq!(delete(checkpoint.clone(), &secondary), Ok(()));
         assert_eq!(is_checkpoint_finalized(&checkpoint), Ok(true));

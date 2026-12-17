@@ -1,9 +1,12 @@
-//! Importing model parameters from checkpoints written by other systems.
+//! Import a model from a checkpoint written by another system.
 //!
-//! An [`Importer`] knows the array names, storage formats, and layouts of a released [`Checkpoint`]. It passes each
-//! host [`Array`] and its [`ParameterPath`] to a function that decides where to place the parameter. For example, the
-//! function can upload the array to an accelerator and drop the host copy before the importer reads the next array.
-//! Importers usually describe a model as a structure of [`ArraySpecification`]s and stream it with [`import_arrays`].
+//! An [`Importer`] translates the array names, storage formats and layouts of a released [`Checkpoint`] into the
+//! parameters your model expects. You decide where to put each parameter. For example, you can upload each host
+//! [`Array`] to an accelerator and release the host copy before the importer reads the next array.
+//!
+//! To implement an importer, describe the model with one [`ArraySpecification`] per parameter. Pass that structure,
+//! your decoder and the caller's placement function to [`import_arrays`]. The decoder looks up the checkpoint name. The
+//! placement function receives the [`ParameterPath`] in the model, which can differ from that name.
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
@@ -11,26 +14,27 @@ use crate::{ArraySpecification, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
-/// Mapping from the arrays of a [`Checkpoint`] to model parameters. The importer handles the storage format and the
-/// caller chooses where to place the parameters.
+/// Maps the arrays in a [`Checkpoint`] to model parameters. The importer handles decoding and the caller controls
+/// placement.
 pub trait Importer {
-    /// Structure of the imported model with the [`Parameter`] type chosen by the caller.
+    /// Model structure with each leaf represented by the caller's [`Parameter`] type.
     type Parameters<P: Parameter>: Parameterized<P>;
 
-    /// Imports the parameters of a model from `checkpoint` in the order of [`Parameterized::parameters`]. For each
-    /// parameter, the importer reads a host [`Array`], decoding packed data as needed, and passes it to `place` with
-    /// its [`ParameterPath`]. The importer holds at most one imported array in host memory at a time. The caller can
-    /// retain the array in `place`.
+    /// Builds the model one parameter at a time in the order of [`Parameterized::parameters`].
+    ///
+    /// The importer reads a host [`Array`], decodes packed data as needed and passes ownership to `place` along with
+    /// the parameter's [`ParameterPath`]. The importer holds at most one such array at a time. Returning the array
+    /// itself from `place` keeps it in the resulting model.
     ///
     /// # Parameters
     ///
-    ///   - `checkpoint`: Checkpoint to import from.
-    ///   - `place`: Function that turns a host [`Array`] into a parameter of type `P`.
+    ///   - `checkpoint`: Source of the model's arrays.
+    ///   - `place`: Converts each host array into a parameter of type `P` at the given path.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the checkpoint does not contain exactly the arrays that this importer expects
-    /// with the expected data types and shapes, if an array cannot be read or decoded, or if `place` fails.
+    /// Returns a [`CheckpointError`] for missing or unexpected arrays, mismatched data types or shapes, failures to
+    /// read or decode an array, or an error from `place`.
     fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
         checkpoint: &dyn Checkpoint,
@@ -38,21 +42,27 @@ pub trait Importer {
     ) -> Result<Self::Parameters<P>, CheckpointError>;
 }
 
-/// Imports the parameters described by `specifications` in the order of [`Parameterized::parameters`]. For each
-/// parameter, this function checks the type of the array returned by `read` against its [`ArraySpecification`] before
-/// passing the array and its [`ParameterPath`] to `place`. This lets [`Importer`] implementations share the same
-/// streaming loop while providing their own decoding and leaving placement to the caller.
+/// Replaces each [`ArraySpecification`] with a parameter of type `P`, preserving the model structure.
+///
+/// For each entry in [`Parameterized::parameters`] order, `read` produces a host [`Array`]. Only after its type matches
+/// the specification does `place` receive the array and its [`ParameterPath`]. For example, if the second field of a
+/// tuple holds a vector of specifications, the first entry in that vector has path `$.1[0]` regardless of its
+/// checkpoint name.
+///
+/// An [`Importer`] can use this function to share the traversal and type checks while supplying its own decoder. The
+/// importer still needs to check for unexpected arrays in the checkpoint.
 ///
 /// # Parameters
 ///
-///   - `specifications`: Structure of the parameters to import, with a specification for each array.
-///   - `read`: Function that reads a host [`Array`], decoding or converting it as needed.
-///   - `place`: Function that turns a host [`Array`] into a parameter of type `P`.
+///   - `specifications`: Model structure with a specification for each parameter.
+///   - `read`: Reads a host array for the given specification, decoding or converting it as needed.
+///   - `place`: Takes ownership of the decoded array and returns the parameter for its path.
 ///
 /// # Errors
 ///
-/// Returns the first error of `read` or `place`, [`CheckpointError::InvalidArray`] for an array of the wrong type, or
-/// [`CheckpointError::Parameter`] if the result cannot be assembled.
+/// Propagates the first error from `read` or `place`. Returns [`CheckpointError::InvalidArray`] if a decoded array has
+/// the wrong type or [`CheckpointError::Parameter`] if the result cannot be assembled. An error does not undo side
+/// effects of earlier calls to `place`.
 pub fn import_arrays<S, P, R, F>(specifications: S, mut read: R, mut place: F) -> Result<S::To<P>, CheckpointError>
 where
     S: Parameterized<ArraySpecification>,

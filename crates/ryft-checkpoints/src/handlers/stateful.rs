@@ -1,15 +1,17 @@
-//! Handler for checkpointables that save and load their own state.
+//! Restore an existing object that manages its own files.
 //!
-//! A [`StatefulHandler`] delegates to the [`StatefulCheckpointable`] implementation of its checkpointable, which owns
-//! its storage format. Loading replaces the state of an existing object in place, so the abstract checkpointable of a
-//! load is a mutable reference to that object, and the load returns nothing.
+//! For example, a data loader may need to resume at a saved position while keeping its open connections. Implement
+//! [`StatefulCheckpointable`] on the loader and use [`StatefulHandler`] to save it alongside the model. To resume, pass
+//! a mutable reference to the loader to [`load_checkpointable`](crate::load_checkpointable). The handler updates the
+//! loader in place and returns `()` on success.
 
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, StatefulCheckpointable};
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
 
-/// [`CheckpointableHandler`] that delegates to a [`StatefulCheckpointable`]. Only the primary process writes the state.
+/// Calls [`StatefulCheckpointable::save`] only on the primary process. On load, it passes the directory to
+/// [`StatefulCheckpointable::load`] on the object you supply and propagates any error unchanged.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StatefulHandler;
 
@@ -38,8 +40,8 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableSaver<T> for StatefulHand
 impl<'o, T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&'o mut T> for StatefulHandler {
     type Output = ();
 
-    fn load(&self, directory: &CheckpointPath, abstract_checkpointable: &'o mut T) -> Result<(), CheckpointError> {
-        abstract_checkpointable.load(directory)
+    fn load(&self, directory: &CheckpointPath, checkpointable: &'o mut T) -> Result<(), CheckpointError> {
+        checkpointable.load(directory)
     }
 }
 
@@ -78,7 +80,7 @@ mod tests {
         assert_eq!(StatefulHandler.save(&directory, &Counter(7), &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(std::fs::read_to_string(temporary.path().join("counter")).unwrap(), "7");
 
-        // Processes other than the primary one write nothing.
+        // A secondary process skips the call even if its local counter differs.
         let other = CheckpointPath::from(temporary.path().join("other"));
         other.create_directory().unwrap();
         assert_eq!(StatefulHandler.save(&other, &Counter(8), &MultiprocessingOptions::new(1, 2).unwrap()), Ok(()));
@@ -95,7 +97,7 @@ mod tests {
         assert_eq!(StatefulHandler.load(&directory, &mut counter), Ok(()));
         assert_eq!(counter, Counter(7));
 
-        // Errors of the checkpointable are returned unchanged.
+        // The caller needs the path and parse error from the counter to diagnose a corrupt file.
         std::fs::write(temporary.path().join("counter"), "seven").unwrap();
         assert_eq!(
             StatefulHandler.load(&directory, &mut counter),

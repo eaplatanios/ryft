@@ -3,55 +3,19 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
 )]
 
-//! Checkpoints for Ryft parameter structures.
+//! Save model parameters and training state, then restore them on the host or on a new device mesh.
 //!
-//! A checkpoint stores each parameter of a [`Parameterized`](ryft_core::Parameterized) structure as a named
-//! [`Array`](ryft_core::Array). The storage format is independent of the backend that performs computations with those
-//! arrays.
+//! [`save()`] names each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure. Pass [`load()`]
+//! the structure you want to restore with an [`ArrayType`](ryft_core::ArrayType) in place of each array. Ryft matches
+//! the paths to the stored arrays and replaces each array type with the restored parameter. For example, you can load a
+//! model saved during distributed training as a collection of host arrays on a laptop.
 //!
-//!   - [`contexts`] configures saving and loading ([`Context`], [`ParameterizedOptions`], [`ArrayFormat`]).
-//!   - [`saving`] saves checkpoints atomically, synchronously or on a background thread ([`save()`], [`save_async`],
-//!     [`save_checkpointables`], [`SaveOptions`], [`Checkpointables`]).
-//!   - [`loading`] loads checkpoints and reads their metadata ([`load()`], [`load_checkpointable`], [`metadata()`],
-//!     [`checkpointables_metadata`]).
-//!   - [`synchronization`] waits for operations that run on background threads ([`AsyncResponse`]).
-//!   - [`handlers`] saves and loads the checkpointables of a checkpoint ([`CheckpointableHandler`],
-//!     [`CheckpointableSaver`], [`CheckpointableLoader`], [`StatefulCheckpointable`], [`ParameterizedHandler`],
-//!     [`ParameterHandler`], [`HostArrayHandler`], [`JsonHandler`], [`StatefulHandler`]).
-//!   - [`training`] keeps the step checkpoints of a training run in one root directory, deciding when to save and which
-//!     checkpoints to keep ([`training::Checkpointer`], [`training::CheckpointerOptions`],
-//!     [`training::CheckpointMetadata`], [`training::RootMetadata`], and the policies of
-//!     [`training::save_decision_policies`] and [`training::preservation_policies`]).
-//!   - [`metadata`](mod@metadata) describes checkpoints and saved parameter structures ([`CheckpointMetadata`],
-//!     [`StepMetadata`], [`ParameterizedMetadata`], [`ParameterMetadata`]).
-//!   - [`paths`] names step directories, finalizes checkpoint directories atomically, and deletes checkpoints
-//!     ([`StepNameFormat`], [`Atomicity`], [`delete`]).
-//!   - [`arrays`] describes named arrays on durable storage and reads them ([`Checkpoint`], [`ArrayDescriptor`],
-//!     [`ArraySpecification`]).
-//!   - [`filesystems`] abstracts the storage that checkpoints live in ([`FileSystem`], [`CheckpointPath`],
-//!     [`LocalFileSystem`], and, with the `object-store` feature, `ObjectStoreFileSystem`).
-//!   - [`formats`] abstracts the storage format of the arrays of one checkpointable ([`ArrayFormat`]).
-//!   - `safetensors` reads and writes the safetensors file format (`SafetensorsCheckpoint`, `SafetensorsFormat`,
-//!     `write_safetensors`, `stream_safetensors`). It requires the `safetensors` feature, which is enabled by default.
-//!   - `zarr` stores the arrays of a checkpointable as a Zarr version 3 group (`ZarrFormat`, `ZarrCheckpoint`). It
-//!     requires the `zarr` feature.
-//!   - `xla` restores local shards onto XLA devices, saves arrays split across processes (`XlaArrayHandler`),
-//!     and synchronizes the processes of a distributed XLA runtime that save one checkpoint together
-//!     (`XlaProcessBarrier`). It requires the `xla` feature, which adds a dependency on `ryft-xla`. The platform
-//!     features of `ryft-xla` (e.g., `cuda-13` and `mps`) are forwarded under the same names and enable `xla`.
-//!   - [`multiprocessing`] coordinates the processes that save one checkpoint together ([`MultiprocessingOptions`],
-//!     [`ProcessBarrier`]).
-//!   - [`codecs`] decodes and encodes the packed block-scaled formats that released checkpoints store (i.e., `NVFP4`
-//!     and `MXFP8`).
-//!   - [`manifests`] pins the files and arrays of released checkpoints ([`Manifest`]).
-//!   - [`importers`] defines how model code maps a checkpoint that another system wrote to its parameters
-//!     ([`Importer`], [`import_arrays`]).
+//! # Saving and Resuming a Run
 //!
-//! # Saving and Loading
-//!
-//! [`save()`] writes a parameter structure of host arrays. To restore it with [`load()`], supply the same structure
-//! with an [`ArrayType`](ryft_core::ArrayType) in place of each array. In this example a [`training::Checkpointer`]
-//! saves three steps and keeps the latest two.
+//! The state below pairs a vector of weights with a list of update counts, one per layer. This model has one layer. Its
+//! weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `save` and `load`, a
+//! [`training::Checkpointer`] saves three steps. We change only the counter so you can see which step
+//! [`training::Checkpointer::load`] restores.
 //!
 //! ```rust
 //! # #[cfg(feature = "safetensors")]
@@ -62,69 +26,120 @@
 //!
 //! let directory = tempfile::tempdir().unwrap();
 //! let context = Context::default();
-//! let state = (Array::vector(vec![1.0f32, 2.0])?, vec![Array::scalar(3u8)?]);
-//! let abstract_state = (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::scalar(DataType::U8)]);
+//! let mut state = (Array::vector(vec![1.0f32, 2.0])?, vec![Array::scalar(0u8)?]);
+//! let structure = (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::scalar(DataType::U8)]);
 //!
-//! save(directory.path().join("checkpoint"), &state, &SaveOptions::new(), &context)?;
-//! assert_eq!(load(directory.path().join("checkpoint"), abstract_state.clone(), &context)?, state);
+//! let path = directory.path().join("checkpoint");
+//! save(&path, &state, &SaveOptions::new(), &context)?;
+//! assert_eq!(load(&path, structure.clone(), &context)?, state);
 //!
 //! let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
 //! let mut checkpointer = Checkpointer::new(directory.path().join("run"), context, options)?;
-//! for step in 1..=3 {
-//!     checkpointer.save(step, &state, &SaveOptions::new())?;
+//! for step in 1u8..=3 {
+//!     state.1[0] = Array::scalar(step)?;
+//!     checkpointer.save(u64::from(step), &state, &SaveOptions::new())?;
 //! }
 //!
 //! assert_eq!(checkpointer.checkpoints().iter().map(|checkpoint| checkpoint.step()).collect::<Vec<_>>(), [2, 3]);
-//! assert_eq!(checkpointer.load(None, abstract_state)?, state);
+//! let restored = checkpointer.load(None, structure)?;
+//! assert_eq!(restored.1[0], Array::scalar(3u8)?);
+//! assert_eq!(restored, state);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "safetensors"))]
 //! # fn main() {}
 //! ```
 //!
-//! A checkpoint is a directory of named checkpointables. [`save()`] writes the single checkpointable `state`, and
-//! [`save_checkpointables`] writes any number of them, each with the [`CheckpointableSaver`] that [`Checkpointables`]
-//! binds it to (e.g., a [`JsonHandler`] for a training configuration next to the parameters).
+//! Passing `None` selects the latest saved step. Passing `Some(2)` would restore the counter at 2. Step 1 is gone
+//! because [`training::LatestN`] keeps just the two most recent checkpoints here. To keep the best steps by validation
+//! loss instead, record the loss with [`SaveOptions::with_metrics`] and select it by name with [`training::BestN`].
 //!
-//! # Storage and Atomicity
+//! [`training::CheckpointerOptions`] lets you choose [when to save](training::save_decision_policies) separately from
+//! [which steps to keep](training::preservation_policies). Each saved step has its own directory under `run`, named by
+//! [`StepNameFormat`]. [`training::CheckpointMetadata`] describes one step, while [`training::RootMetadata`] applies to
+//! the whole run.
 //!
-//! A [`CheckpointPath`] pairs a path with the [`FileSystem`] that stores the checkpoint. Local paths (e.g., [`Path`]s,
-//! [`PathBuf`]s, and strings) convert to checkpoint paths on the [`LocalFileSystem`]. With the `object-store` feature,
-//! `ObjectStoreFileSystem` stores checkpoints in S3, GCS, Azure Blob Storage, or any other store supported by the
-//! [`object_store`](https://docs.rs/object_store) crate.
+//! # What a Checkpoint Contains
 //!
-//! Readers recognize checkpoints published in either mode. On file systems with atomic renames, the writer renames a
-//! completed temporary directory to its final name ([`Atomicity::Rename`]). On object stores, it writes in place and
-//! creates a commit file last ([`Atomicity::CommitFile`]). [`Context::with_atomicity`] overrides the default.
-//! Overwriting removes the previous checkpoint before the new one is ready (see [`save_checkpointables`]).
+//! The first call to `save` creates one named value, or *checkpointable*, called `state`. The example uses the default
+//! [`Context`], available with the `safetensors` feature. It writes three files.
 //!
-//! The [`LocalFileSystem`] synchronizes each file before finalization. `SafetensorsFormat` writes all the arrays of a
-//! checkpointable to one file. `ZarrFormat` writes metadata and chunks separately and can write several files
-//! concurrently. It supports uncompressed Zarr version 3 arrays with a regular chunk grid, without OCDBT or sharded
-//! chunks.
+//! ```text
+//! checkpoint/
+//! ├── _CHECKPOINT_METADATA
+//! └── state/
+//!     ├── _METADATA
+//!     └── parameters.safetensors
+//! ```
 //!
-//! # Restoring State and Coordinating Saves
+//! The weights and counter share one file. To see their paths, shapes and data types without reading the array data,
+//! call [`metadata()`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA` with a
+//! [`ParameterMetadata`] entry for each array. [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote
+//! each named value, along with timestamps, metrics and custom metadata.
 //!
-//! Pass a [`Context`] explicitly to [`save()`] and [`load()`]. Each save writes the complete structure. To load a
-//! subset of parameters, use [`ParameterizedOptions::with_partial_load`]. Shapes must match exactly. To load another
-//! named value, pass its loader to [`load_checkpointable`]. For external safetensors files, use `SafetensorsCheckpoint`
-//! with the [`importers`] module.
+//! Suppose you only need the weights for inference. By default, [`load()`] expects a type for every array, including
+//! the counter. Use [`ParameterizedOptions`] to request the vector alone. Set
+//! [`with_prefix`](ParameterizedOptions::with_prefix) to `"$.0"` to select the weights and enable [partial
+//! loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also [map
+//! names](ParameterizedOptions::with_names) or [convert data types](ParameterizedOptions::with_data_type_conversion).
+//! Every requested array must still exist and its shape must match exactly.
 //!
-//! With `XlaArrayHandler`, each process reads only the ranges needed by the devices it addresses. The requested
-//! sharding determines those ranges for both safetensors and Zarr. Host buffers hold bounded chunks, even when one
-//! shard is larger than host memory, provided the device supports partial uploads into dense row-major storage.
+//! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
+//! [`Checkpointables`] and call [`save_checkpointables`]. Use the context's [`ParameterizedHandler`] for the arrays and
+//! [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can implement
+//! [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name with
+//! [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`]. See
+//! [`handlers`] for the [`CheckpointableHandler`] contract.
 //!
-//! [`save_async`] moves the state to a background thread. Once started, the save runs to completion. Loading, deletion,
-//! and saving several named values together are synchronous. Training metrics live in [`StepMetadata`], where policies
-//! such as [`training::BestN`] can select a metric by name.
+//! # When a Save Becomes Visible
 //!
-//! Processes saving together must agree on the steps, global arrays and format options. With `XlaArrayHandler`, they
-//! write disjoint ranges directly on shared file systems. On object stores they stream aligned Zarr chunks directly
-//! and stage the other arrays. A failed save can leave the processes out of sync, so end the job after such a failure.
-//! See [`multiprocessing`] for the coordination protocol.
+//! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
+//! [`PathBuf`](std::path::PathBuf) or string selects [`LocalFileSystem`]. It synchronizes each file before publication.
+//! On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is
+//! complete ([`Atomicity::Rename`]).
 //!
-//! [`Path`]: std::path::Path
-//! [`PathBuf`]: std::path::PathBuf
+//! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
+//! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
+//! creates a commit file last ([`Atomicity::CommitFile`]). Readers recognize both modes even if you override the
+//! writer's default with [`Context::with_atomicity`].
+//!
+//! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
+//! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
+//!
+//! To continue training while Ryft writes the checkpoint, pass ownership of the state to [`save_async`]. Keep the
+//! [`AsyncResponse`] and call [`AsyncResponse::result`] to check the outcome. A timeout leaves the save running.
+//! Dropping the response waits for the thread but discards its result. Loading, [deletion](delete) and saving several
+//! named values together are synchronous.
+//!
+//! # Restoring on Different Devices
+//!
+//! A [`ParameterHandler`] determines how to move each parameter between storage and the backend. The default
+//! [`HostArrayHandler`] restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler`
+//! reads the ranges needed by the local devices according to the requested sharding. Even a shard larger than host
+//! memory can pass through bounded buffers if the device supports partial uploads into dense row-major storage.
+//! Enabling `xla` adds `ryft-xla`. Its platform features (e.g., `cuda-13` and `mps`) are available under the same names
+//! and enable `xla`.
+//!
+//! The same [`ArrayFormat`] works with either handler. `SafetensorsFormat` writes one file per structure. With the
+//! `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
+//! arrays on a regular chunk grid without OCDBT or sharded chunks.
+//!
+//! If several processes save one model together, give each process its role through [`MultiprocessingOptions`] and use
+//! a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. All processes must agree on the steps, global arrays and
+//! format options. With `XlaArrayHandler` they write disjoint ranges on shared file systems. On object stores they
+//! stream aligned Zarr chunks directly and stage other arrays. End the job after a distributed save fails because the
+//! processes can fall out of sync. See [`multiprocessing`] for the protocol.
+//!
+//! # Importing Released Weights
+//!
+//! When a release provides just a safetensors file or a Zarr group, open it with `SafetensorsCheckpoint` or
+//! `ZarrCheckpoint`. Both implement [`Checkpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's step
+//! metadata. A [`Manifest`] can check the files and arrays against a specific release.
+//!
+//! If the released names differ from those in your model, an [`Importer`] can map each parameter to an
+//! [`ArraySpecification`] and use [`import_arrays`] to place each array as it is read. The [`codecs`] module handles
+//! packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors` or
+//! `stream_safetensors`.
 
 // TODO(eaplatanios): Review the docstring of this module.
 
@@ -196,10 +211,11 @@ mod tests {
 
     use super::*;
 
-    /// Local file system that can interrupt publication and deletion, and records file access.
+    /// Local file system that records reads and can interrupt publication or deletion. With the `zarr` feature it also
+    /// records which threads write each file.
     #[derive(Debug, Default)]
     pub(crate) struct RecordingFileSystem {
-        /// Reads of byte ranges, in issue order.
+        /// Byte ranges in the order the file system received the requests.
         reads: Mutex<Vec<(PathBuf, Range<u64>)>>,
 
         /// Whole-file writes and the threads that issued them.
@@ -220,19 +236,19 @@ mod tests {
             self
         }
 
-        /// Interrupts the first removal of a directory whose path ends in `suffix`.
+        /// Fails the first removal of a directory ending in `suffix` just after deleting its `state` subdirectory.
         pub(crate) fn with_interrupted_removal(mut self, suffix: &'static str) -> Self {
             self.interrupted_removal = Mutex::new(Some(suffix));
             self
         }
 
-        /// Returns the byte ranges read since the last call.
+        /// Drains the log of byte range requests, including the path of each file.
         #[cfg(any(feature = "zarr", all(feature = "xla", feature = "safetensors")))]
         pub(crate) fn take_reads(&self) -> Vec<(PathBuf, Range<u64>)> {
             std::mem::take(&mut *self.reads.lock().unwrap())
         }
 
-        /// Returns the files written since the last call and the threads that wrote them.
+        /// Drains the log of whole-file writes, including the thread that issued each write.
         #[cfg(feature = "zarr")]
         pub(crate) fn take_writes(&self) -> Vec<(PathBuf, ThreadId)> {
             std::mem::take(&mut *self.writes.lock().unwrap())

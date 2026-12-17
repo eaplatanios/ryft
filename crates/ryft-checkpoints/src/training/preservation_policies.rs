@@ -1,9 +1,16 @@
-//! Policies that decide which checkpoints a [`training::Checkpointer`](crate::training::Checkpointer) keeps.
+//! Choosing which checkpoints to keep after a save.
 //!
-//! A [`PreservationPolicy`] sees the [`CheckpointMetadata`] of all checkpoints, ordered from the oldest to the newest,
-//! and decides which of them to keep. A checkpointer deletes every checkpoint that its policy does not preserve, except
-//! the one that it just saved. Policies combine with [`AnyPreservationPolicy`], which preserves a checkpoint when any
-//! of its policies would.
+//! Suppose you save every five steps and want to keep a checkpoint at every multiple of ten. With [`EveryNSteps`] set
+//! to ten, a [`training::Checkpointer`](crate::training::Checkpointer) keeps steps 10 and 15 after saving step 15. It
+//! always keeps the newest step, even when the policy would discard it. After saving step 20, it deletes step 15.
+//!
+//! The checkpointer passes the [`CheckpointMetadata`] of all current checkpoints to the [`PreservationPolicy`] in
+//! increasing step order. To keep both the latest two checkpoints and every multiple of ten, combine [`LatestN`] and
+//! [`EveryNSteps`] with [`AnyPreservationPolicy`]. You can also select checkpoints by elapsed time with
+//! [`EveryNSeconds`] or by a metric such as validation loss with [`BestN`].
+//!
+//! To change when the checkpointer saves in the first place, choose a
+//! [`SaveDecisionPolicy`](crate::training::SaveDecisionPolicy).
 
 use std::cmp::Ordering;
 use std::time::{Duration, SystemTime};
@@ -13,14 +20,20 @@ use crate::training::CheckpointMetadata;
 
 // TODO(eaplatanios): Review this module.
 
-/// Policy that selects the checkpoints to keep after a save.
+/// Selects checkpoints to keep after the [`Checkpointer`](crate::training::Checkpointer) publishes a new step.
+///
+/// When processes save together, they must agree on which steps to keep. Each process updates its own history and only
+/// the primary deletes checkpoints from storage.
 pub trait PreservationPolicy: Send + Sync {
-    /// Returns whether to keep every checkpoint of `checkpoints`, which are ordered from the oldest to the newest, in
-    /// the same order. Missing decisions keep the corresponding checkpoints.
+    /// Returns one decision per checkpoint in increasing step order. A `true` at index `i` keeps `checkpoints[i]`.
+    ///
+    /// The input includes the new checkpoint so it can participate in comparisons. The checkpointer ignores the
+    /// decision for that step and always keeps it. Missing decisions count as `true` and extra decisions have no
+    /// effect.
     fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool>;
 }
 
-/// [`PreservationPolicy`] that keeps every checkpoint.
+/// The default [`PreservationPolicy`] keeps every checkpoint.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PreserveAll;
 
@@ -30,7 +43,7 @@ impl PreservationPolicy for PreserveAll {
     }
 }
 
-/// [`PreservationPolicy`] that keeps the newest checkpoints.
+/// [`PreservationPolicy`] that keeps the checkpoints with the largest step numbers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LatestN {
     /// Number of checkpoints to keep.
@@ -38,7 +51,8 @@ pub struct LatestN {
 }
 
 impl LatestN {
-    /// Creates a new [`LatestN`] policy that keeps the newest `count` checkpoints.
+    /// Keeps up to `count` of the newest checkpoints. With a count of zero, the policy selects none and the
+    /// checkpointer keeps only the step it just saved.
     #[inline]
     pub fn new(count: usize) -> Self {
         Self { count }
@@ -52,15 +66,15 @@ impl PreservationPolicy for LatestN {
     }
 }
 
-/// [`PreservationPolicy`] that keeps every checkpoint whose step is a multiple of a fixed interval.
+/// [`PreservationPolicy`] that selects checkpoints by step number, regardless of how often the training loop saves.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EveryNSteps {
-    /// Interval between kept steps.
+    /// A checkpoint qualifies when its step is a multiple of this interval.
     interval: u64,
 }
 
 impl EveryNSteps {
-    /// Creates a new [`EveryNSteps`] policy that keeps every checkpoint whose step is a multiple of `interval`.
+    /// Keeps each checkpoint whose step is a multiple of `interval`, including step zero.
     ///
     /// # Errors
     ///
@@ -81,8 +95,11 @@ impl PreservationPolicy for EveryNSteps {
     }
 }
 
-/// [`PreservationPolicy`] that keeps checkpoints at least a fixed time apart. It keeps the oldest checkpoint and then
-/// every checkpoint that was saved at least the interval after the last kept one.
+/// [`PreservationPolicy`] that keeps checkpoints at least a given time apart.
+///
+/// The policy starts with the lowest step. For each subsequent step, it compares [`CheckpointMetadata::time`] with the
+/// time of the last checkpoint it selected. A checkpoint with an earlier timestamp never qualifies, even if the
+/// interval is zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EveryNSeconds {
     /// Minimum time between kept checkpoints.
@@ -90,7 +107,8 @@ pub struct EveryNSeconds {
 }
 
 impl EveryNSeconds {
-    /// Creates a new [`EveryNSeconds`] policy that keeps checkpoints at least `interval` apart.
+    /// Keeps the first checkpoint and selects the next one once at least `interval` has elapsed since the last
+    /// selection.
     #[inline]
     pub fn new(interval: Duration) -> Self {
         Self { interval }
@@ -126,7 +144,7 @@ pub enum MetricMode {
 }
 
 impl MetricMode {
-    /// Orders better values first. Nonfinite metrics all rank below every finite value in either mode.
+    /// Orders better values first. All nonfinite values tie for last place in either mode.
     fn compare(self, left: f64, right: f64) -> Ordering {
         match (left.is_finite(), right.is_finite(), self) {
             (true, true, Self::Maximize) => right.partial_cmp(&left).unwrap(),
@@ -138,9 +156,13 @@ impl MetricMode {
     }
 }
 
-/// [`PreservationPolicy`] that keeps the checkpoints with the best values of one metric. Among checkpoints with equal
-/// values the newer ones are preferred. Every finite value ranks ahead of `NaN` and either infinity, which tie for last
-/// place. [`Self::with_keep_checkpoints_without_metrics`] decides whether to keep checkpoints without the metric.
+/// [`PreservationPolicy`] that ranks checkpoints by one metric, such as validation loss.
+///
+/// [`MetricMode`] determines whether higher or lower values win. Finite values always outrank `NaN` and both
+/// infinities, which tie for last place. The larger step number wins any tie, including a tie between `-0.0` and `0.0`.
+///
+/// Checkpoints without the named metric stay out of the ranking. By default the policy keeps them all. Use
+/// [`Self::with_keep_checkpoints_without_metrics`] to change that behavior.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BestN {
     /// Name of the metric.
@@ -157,15 +179,15 @@ pub struct BestN {
 }
 
 impl BestN {
-    /// Creates a new [`BestN`] policy that keeps the `count` checkpoints with the best values of the metric named
-    /// `metric`, and every checkpoint that does not have that metric.
+    /// Selects up to `count` checkpoints with the best values of `metric` according to `mode`. Checkpoints missing that
+    /// metric are kept in addition to those `count` checkpoints.
     #[inline]
     pub fn new<M: Into<String>>(metric: M, mode: MetricMode, count: usize) -> Self {
         Self { metric: metric.into(), mode, count, keep_checkpoints_without_metrics: true }
     }
 
-    /// Returns this policy configured to keep checkpoints that do not have the metric when
-    /// `keep_checkpoints_without_metrics` is `true` and to delete them otherwise.
+    /// Sets whether to keep checkpoints missing the named metric. Passing `false` makes them eligible for deletion even
+    /// when they record other metrics.
     #[inline]
     pub fn with_keep_checkpoints_without_metrics(mut self, keep_checkpoints_without_metrics: bool) -> Self {
         self.keep_checkpoints_without_metrics = keep_checkpoints_without_metrics;
@@ -195,14 +217,15 @@ impl PreservationPolicy for BestN {
     }
 }
 
-/// [`PreservationPolicy`] that keeps a checkpoint when any of its policies would, and none when it has no policies.
+/// [`PreservationPolicy`] that keeps a checkpoint if any of its policies selects it. An empty list selects none, so the
+/// checkpointer keeps only the newest checkpoint.
 pub struct AnyPreservationPolicy {
-    /// Combined policies.
+    /// Policies that each see the full checkpoint history.
     policies: Vec<Box<dyn PreservationPolicy>>,
 }
 
 impl AnyPreservationPolicy {
-    /// Creates a new [`AnyPreservationPolicy`] that combines `policies`.
+    /// Combines `policies` so that each checkpoint stays if any policy selects it or omits its decision.
     #[inline]
     pub fn new(policies: Vec<Box<dyn PreservationPolicy>>) -> Self {
         Self { policies }
@@ -288,7 +311,8 @@ mod tests {
             vec![true, true, false, true, false],
         );
 
-        // A diverged step cannot displace a finite result, even in the direction favored by the policy.
+        // Even when maximizing, positive infinity must lose to a finite value. The same applies to negative infinity
+        // when minimizing.
         let diverged = [
             checkpoint(1, 0, Some(0.5)),
             checkpoint(2, 0, Some(f64::NAN)),

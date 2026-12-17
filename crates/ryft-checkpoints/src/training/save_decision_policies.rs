@@ -1,13 +1,21 @@
-//! Policies that decide when a [`training::Checkpointer`](crate::training::Checkpointer) saves a checkpoint.
+//! Choosing when to save a training step.
 //!
-//! A [`SaveDecisionPolicy`] decides whether to save a step, given the [`CheckpointMetadata`] of the checkpoints that
-//! already exist, ordered from the oldest to the newest, and a [`DecisionContext`] that says whether a save is in
-//! progress and whether the process is about to be preempted. Policies combine with [`AnySavePolicy`], which saves when
-//! any of its policies would.
+//! Call [`Checkpointer::save`](crate::training::Checkpointer::save) or
+//! [`Checkpointer::save_async`](crate::training::Checkpointer::save_async) at each candidate step. A
+//! [`SaveDecisionPolicy`] chooses among the steps you offer. For example, a [`FixedIntervalPolicy`] with interval 10
+//! accepts steps 10 and 20 but skips step 11 even if you missed step 10. Combine it with [`InitialSavePolicy`] in
+//! [`AnySavePolicy`] to save the first available step of a new run as well. Use [`SpecificStepsPolicy`] for an
+//! irregular schedule.
 //!
-//! A [`PreemptionSignal`] is the flag through which a process tells its checkpointer that it is about to be preempted.
-//! This crate installs no signal handler. The process sets the flag itself (e.g., from its own `SIGTERM` handler or
-//! when its scheduler announces a preemption), and a [`PreemptionCheckpointingPolicy`] then saves the next step.
+//! The policy sees the [`CheckpointMetadata`] of the proposed step, the history of previous checkpoints and a
+//! [`DecisionContext`]. The default [`ContinuousCheckpointingPolicy`] lets a single process skip a step while the
+//! previous save runs in the background. A policy that accepts the step makes the caller wait for the previous save to
+//! finish.
+//!
+//! To save before a scheduled preemption, give the [`training::Checkpointer`](crate::training::Checkpointer) a
+//! [`PreemptionSignal`] and include [`PreemptionCheckpointingPolicy`] in the decision. Set the flag when the scheduler
+//! warns you, then offer the next step as usual. If several processes save together, they must agree on the decision.
+//! See [`multiprocessing`](crate::multiprocessing) before relying on a local signal or clock.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,7 +27,11 @@ use crate::training::CheckpointMetadata;
 
 // TODO(eaplatanios): Review this module.
 
-/// Process state available to a [`SaveDecisionPolicy`] when it evaluates a step.
+/// What a [`SaveDecisionPolicy`] knows about an ongoing save and an upcoming preemption.
+///
+/// When several processes synchronize at barriers, [`Checkpointer`](crate::training::Checkpointer) reports no save in
+/// progress. Each process waits for the previous save before deciding on the next one, so local completion times cannot
+/// affect the decision.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DecisionContext {
     /// Step of the asynchronous save in progress, if any.
@@ -30,20 +42,20 @@ pub struct DecisionContext {
 }
 
 impl DecisionContext {
-    /// Creates a new [`DecisionContext`] without a save in progress and without a preemption.
+    /// Creates a context with no save in progress and no preemption notice.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns this context with the asynchronous save of `step` in progress, or with none when `step` is [`None`].
+    /// Records `step` as the asynchronous save in progress. Pass [`None`] to report that no save is running.
     #[inline]
     pub fn with_in_progress_step(mut self, step: Option<u64>) -> Self {
         self.in_progress_step = step;
         self
     }
 
-    /// Returns this context with the provided preemption flag.
+    /// Sets whether the process has received a preemption notice.
     #[inline]
     pub fn with_reached_preemption(mut self, reached_preemption: bool) -> Self {
         self.reached_preemption = reached_preemption;
@@ -69,53 +81,60 @@ impl DecisionContext {
     }
 }
 
-/// Flag through which a process announces that it is about to be preempted, which a
-/// [`training::Checkpointer`](crate::training::Checkpointer) reports to its save decision policy as
-/// [`DecisionContext::reached_preemption`]. Clones share one flag, so a clone can be moved into whatever notices the
-/// preemption. This crate installs no signal handler, and the process sets the flag itself (e.g., from its own
-/// `SIGTERM` handler).
+/// A flag that tells the [`Checkpointer`](crate::training::Checkpointer) about an upcoming preemption.
+///
+/// Pass a clone to
+/// [`CheckpointerOptions::with_preemption_signal`](crate::training::CheckpointerOptions::with_preemption_signal) and
+/// keep another in the code that receives the notice. Ryft installs no signal handler. Calling [`Self::notify`] on any
+/// clone sets [`DecisionContext::reached_preemption`] for subsequent save decisions until you call [`Self::reset`]. The
+/// flag alone never starts a save.
 #[derive(Clone, Debug, Default)]
 pub struct PreemptionSignal {
-    /// Shared flag.
+    /// All clones observe the same notification and reset.
     notified: Arc<AtomicBool>,
 }
 
 impl PreemptionSignal {
-    /// Creates a new [`PreemptionSignal`] that has not been notified.
+    /// Creates a signal with its flag clear.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records that the process is about to be preempted. This only stores to an atomic flag, so it is safe to call
-    /// from a signal handler.
+    /// Sets the flag on all clones. This function only performs an atomic store, so you can call it from a signal
+    /// handler (e.g., for `SIGTERM`).
     #[inline]
     pub fn notify(&self) {
         self.notified.store(true, Ordering::SeqCst);
     }
 
-    /// Clears the flag (e.g., after the preemption was canceled).
+    /// Clears the flag on all clones (e.g., after the scheduler cancels a preemption).
     #[inline]
     pub fn reset(&self) {
         self.notified.store(false, Ordering::SeqCst);
     }
 
-    /// Returns `true` if the process has been notified that it is about to be preempted.
+    /// Returns `true` if any clone received a notification since creation or the last reset.
     #[inline]
     pub fn is_notified(&self) -> bool {
         self.notified.load(Ordering::SeqCst)
     }
 }
 
-/// Policy that decides whether to save a checkpoint at a given step.
+/// Decides whether to save a proposed training step.
+///
+/// A [`Checkpointer`](crate::training::Checkpointer) considers only steps greater than the largest step in its history.
+/// [`SaveOptions::with_force`](crate::SaveOptions::with_force) can bypass this policy for those steps.
 pub trait SaveDecisionPolicy: Send + Sync {
-    /// Returns `true` if the checkpoint described by `step` should be saved.
+    /// Returns `true` to save the proposed step. A caller can also query the policy without starting a save, so
+    /// acceptance does not imply that the step will appear in the history.
     ///
     /// # Parameters
     ///
-    ///   - `step`: Step to decide on and the current time. Its metrics are not known yet and are [`None`].
-    ///   - `previous`: Existing checkpoints, ordered from the oldest to the newest.
-    ///   - `context`: State of the process (e.g., whether a save is in progress).
+    ///   - `step`: Proposed step number, destination and time of the decision. The checkpointer supplies [`None`] for
+    ///     the metrics even if the caller provided metrics to save.
+    ///   - `previous`: Checkpoints in increasing step order, including any provisional entry for a background save.
+    ///   - `context`: Whether a save is in progress and whether the process has received a preemption notice.
     fn should_save(
         &self,
         step: &CheckpointMetadata,
@@ -124,15 +143,16 @@ pub trait SaveDecisionPolicy: Send + Sync {
     ) -> bool;
 }
 
-/// [`SaveDecisionPolicy`] that saves every step that is a multiple of a fixed interval.
+/// [`SaveDecisionPolicy`] that accepts multiples of a fixed interval, including step zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FixedIntervalPolicy {
-    /// Interval between saved steps.
+    /// Interval in training steps.
     interval: u64,
 }
 
 impl FixedIntervalPolicy {
-    /// Creates a new [`FixedIntervalPolicy`] that saves every step that is a multiple of `interval`.
+    /// Accepts each step divisible by `interval`. For example, an interval of five accepts step 10 regardless of when
+    /// the last save finished.
     ///
     /// # Errors
     ///
@@ -157,7 +177,7 @@ impl SaveDecisionPolicy for FixedIntervalPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves a fixed set of steps.
+/// [`SaveDecisionPolicy`] that accepts only the specified step numbers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpecificStepsPolicy {
     /// Steps to save.
@@ -165,7 +185,7 @@ pub struct SpecificStepsPolicy {
 }
 
 impl SpecificStepsPolicy {
-    /// Creates a new [`SpecificStepsPolicy`] that saves exactly the provided steps.
+    /// Accepts exactly the steps in `steps`. Order and duplicates have no effect.
     #[inline]
     pub fn new<S: IntoIterator<Item = u64>>(steps: S) -> Self {
         Self { steps: steps.into_iter().collect() }
@@ -184,8 +204,8 @@ impl SaveDecisionPolicy for SpecificStepsPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves when there is no checkpoint yet, so that training that resumes from scratch has a
-/// checkpoint to restart from.
+/// [`SaveDecisionPolicy`] that accepts the first available step when the history is empty. This gives a new run a
+/// checkpoint to restart from even if training stops before the first scheduled save.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InitialSavePolicy;
 
@@ -201,47 +221,52 @@ impl SaveDecisionPolicy for InitialSavePolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves as often as the following rules allow, in order.
+/// [`SaveDecisionPolicy`] that saves as often as possible between optional target steps.
 ///
-///   1. A step that is a multiple of the target interval is saved.
-///   2. Otherwise, nothing is saved while a save is in progress.
-///   3. Otherwise, a step is saved when there is no previous checkpoint.
-///   4. Otherwise, a step is skipped when the next multiple of the target interval is at most the deferral window
-///      ahead, so that the save happens at that target step instead.
-///   5. Otherwise, a step is saved when there is no minimum interval.
-///   6. Otherwise, a step is saved once at least the minimum interval has passed since the latest checkpoint.
+/// By default the policy accepts a new step whenever no save is running. Use [`Self::with_target_interval_steps`] to
+/// give regularly spaced steps priority. For example, with a target every 10 steps and a deferral window of 2, the
+/// policy skips steps 8 and 9 if a checkpoint already exists. It accepts step 10 even if a save is still running. The
+/// checkpointer waits for that save to finish and never cancels it.
 ///
-/// A target step waits for any save in progress to finish. Saves are never canceled.
+/// The first matching rule decides the outcome.
+///
+///   1. Accept a target step, even if the minimum time between saves has not elapsed.
+///   2. Skip the step if a save is running.
+///   3. Accept the step if there are no previous checkpoints.
+///   4. Skip the step if the next target is at most the deferral window away.
+///   5. Accept the step if there is no minimum time between saves.
+///   6. Otherwise, accept only when at least the minimum time has elapsed since the latest checkpoint, using
+///      [`CheckpointMetadata::time`]. A clock reading earlier than that checkpoint fails this check.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContinuousCheckpointingPolicy {
-    /// Minimum time between the latest checkpoint and a new one, if any.
+    /// Minimum time since the latest checkpoint for a step other than a target.
     minimum_interval: Option<Duration>,
 
-    /// Interval of the steps that are always saved, if any.
+    /// Every multiple of this interval is a target step.
     target_interval_steps: Option<u64>,
 
-    /// Number of steps before a target step within which no other step is saved, if any.
+    /// Number of steps to skip before each target once the first checkpoint exists.
     deferral_window_steps: Option<u64>,
 }
 
 impl ContinuousCheckpointingPolicy {
-    /// Creates a new [`ContinuousCheckpointingPolicy`] with the provided minimum time between checkpoints, without
-    /// target interval, and without deferral window.
+    /// Sets the minimum time between checkpoints. Pass [`None`] to take the next step as soon as the previous save
+    /// finishes. The policy starts without target steps or a deferral window.
     #[inline]
     pub fn new(minimum_interval: Option<Duration>) -> Self {
         Self { minimum_interval, target_interval_steps: None, deferral_window_steps: None }
     }
 
-    /// Returns this policy with every multiple of `target_interval_steps` saved. A zero interval is treated as no
-    /// interval.
+    /// Makes every multiple of `target_interval_steps` a target that takes priority over any time limit or ongoing
+    /// save. Passing `Some(0)` or [`None`] disables targets.
     #[inline]
     pub fn with_target_interval_steps(mut self, target_interval_steps: Option<u64>) -> Self {
         self.target_interval_steps = target_interval_steps.filter(|interval| *interval > 0);
         self
     }
 
-    /// Returns this policy with no other step saved within `deferral_window_steps` steps before a target step. The
-    /// window only has an effect together with a target interval.
+    /// Skips up to `deferral_window_steps` steps before each target to avoid starting a save just before a scheduled
+    /// one. The window has no effect without targets or before the first checkpoint. Pass [`None`] to disable it.
     #[inline]
     pub fn with_deferral_window_steps(mut self, deferral_window_steps: Option<u64>) -> Self {
         self.deferral_window_steps = deferral_window_steps;
@@ -283,7 +308,8 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves if [`DecisionContext::reached_preemption`] reports an upcoming preemption.
+/// [`SaveDecisionPolicy`] that accepts each step while [`DecisionContext::reached_preemption`] is true. Saving leaves
+/// the flag set until someone calls [`PreemptionSignal::reset`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PreemptionCheckpointingPolicy;
 
@@ -299,14 +325,15 @@ impl SaveDecisionPolicy for PreemptionCheckpointingPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves when any of its policies would, and never when it has no policies.
+/// [`SaveDecisionPolicy`] that accepts a step as soon as any of its policies accepts it. An empty list rejects every
+/// step.
 pub struct AnySavePolicy {
-    /// Combined policies.
+    /// Policies to consult in order.
     policies: Vec<Box<dyn SaveDecisionPolicy>>,
 }
 
 impl AnySavePolicy {
-    /// Creates a new [`AnySavePolicy`] that combines `policies`.
+    /// Combines `policies` in the given order. The first acceptance ends the search.
     #[inline]
     pub fn new(policies: Vec<Box<dyn SaveDecisionPolicy>>) -> Self {
         Self { policies }
@@ -398,7 +425,8 @@ mod tests {
         let unlimited = ContinuousCheckpointingPolicy::new(None);
         assert!(unlimited.should_save(&checkpoint(3, 200, None), &previous, &DecisionContext::new()));
 
-        // With a minimum interval, the time since the latest checkpoint decides, and a first checkpoint is saved.
+        // The latest checkpoint is at 200 seconds. The next save qualifies at 260 seconds, and a clock that runs
+        // backward must never satisfy the minimum interval.
         let limited = ContinuousCheckpointingPolicy::new(Some(Duration::from_secs(60)));
         assert!(limited.should_save(&checkpoint(3, 0, None), &[], &DecisionContext::new()));
         assert!(!limited.should_save(&checkpoint(3, 259, None), &previous, &DecisionContext::new()));
@@ -419,8 +447,7 @@ mod tests {
         assert!(policy.should_save(&checkpoint(10, 101, None), &previous, &busy));
         assert!(policy.should_save(&checkpoint(20, 101, None), &previous, &idle));
 
-        // Other steps are skipped while a save is in progress and within the deferral window before a target step, and
-        // otherwise follow the minimum interval.
+        // Step 7 can qualify on elapsed time. Steps 8 and 9 fall inside the deferral window for step 10.
         assert!(!policy.should_save(&checkpoint(5, 500, None), &previous, &busy));
         assert!(policy.should_save(&checkpoint(5, 500, None), &[], &idle));
         assert!(!policy.should_save(&checkpoint(8, 500, None), &previous, &idle));
@@ -428,7 +455,7 @@ mod tests {
         assert!(policy.should_save(&checkpoint(7, 500, None), &previous, &idle));
         assert!(!policy.should_save(&checkpoint(7, 120, None), &previous, &idle));
 
-        // A zero target interval disables the target. An ongoing save still defers the next step.
+        // A zero target interval disables targets. A running save still blocks acceptance.
         let unlimited = ContinuousCheckpointingPolicy::new(None).with_target_interval_steps(Some(0));
         assert_eq!(unlimited, ContinuousCheckpointingPolicy::new(None));
         assert!(unlimited.should_save(&checkpoint(7, 100, None), &previous, &idle));

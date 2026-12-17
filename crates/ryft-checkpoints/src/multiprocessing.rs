@@ -1,39 +1,50 @@
-//! Coordinating several processes that save a checkpoint together.
+//! Coordinate processes writing one checkpoint to shared storage.
 //!
-//! Every process calls the same checkpointing functions for the same steps and agrees on a shared destination.
-//! [`save_checkpointables`](crate::save_checkpointables) uses the [`MultiprocessingOptions`] in its
-//! [`Context`](crate::Context) to identify the primary process and synchronize at each [`ProcessBarrier`]. Barrier keys
-//! include the destination path.
+//! Every process calls [`save_checkpointables`](crate::save_checkpointables) for the same steps, with the same
+//! destination and checkpointables in the same order. Give each process its own index in [`MultiprocessingOptions`] and
+//! configure the same primary process and [`ProcessBarrier`] in each [`Context`](crate::Context). The primary prepares
+//! the directory and publishes the checkpoint once all writers finish.
 //!
-//! ```text
-//!   barrier `save_start`
-//!   primary: handle an existing destination, remove a stale temporary directory, and create the directories
-//!   barrier `directory_created`
-//!   every process: `CheckpointableSaver::save` of every checkpointable into the same directories
-//!   barrier `write_complete`
-//!   primary: write the step metadata and finalize (rename or commit file)
-//!   barrier `commit_complete`
-//!   primary: call `CheckpointableHandler::finalize` of every checkpointable
-//! ```
+//! # What Each Process Waits For
 //!
-//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the role of the calling process. By
-//! default, only the primary writes the values and metadata. With `XlaArrayHandler`, each distinct tile has one writer.
-//! Processes agree on the format options, parameter order, shard assignments, and writing strategy before filling the
-//! final files. They write disjoint ranges directly on shared file systems. On object stores, a process can write a
-//! Zarr array's chunks directly when each chunk belongs to one tile. For other arrays the processes stage tiles during
-//! preparation and stream them into the final files. The primary removes the temporary files after every writer
-//! finishes. Loading is independent of this protocol. Each process reads the ranges that its devices need.
+//! Each barrier key combines a phase name with the destination path. For a checkpoint at `run/10`, all processes first
+//! wait on `save_start:run/10`. Using a different path on one process leaves the others waiting on a different key.
 //!
-//! A [`training::Checkpointer`](crate::training::Checkpointer) evaluates its save policy independently in each process.
-//! When processes save together, each waits for the previous asynchronous save before deciding whether to start the
-//! next one. The default policy then agrees across processes. The primary process does not broadcast its decision.
-//! Custom policies must also agree (e.g., [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) uses only the
-//! step). A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes.
-//! Skipping a step on only some processes leaves the others waiting at a barrier.
+//!   | Barrier             | Work after all processes arrive                                                |
+//!   |---------------------|--------------------------------------------------------------------------------|
+//!   | `save_start`        | The primary checks the destination, clears stale work and creates directories. |
+//!   | `directory_created` | Each process calls the savers in order, using the same directories.            |
+//!   | `write_complete`    | The primary writes step metadata and publishes by rename or commit file.       |
+//!   | `commit_complete`   | Peers return. The primary runs each handler's finalization hook.               |
 //!
-//! Set a timeout for production barriers. If one process fails before reaching a barrier, the others wait until the
-//! timeout expires. End the job after a failed save because the processes may have completed different numbers of
-//! rounds and cannot safely retry.
+//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's role. By default,
+//! only the primary writes values and metadata. Peers can return before
+//! [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) finishes, so they may never see an error
+//! from a hook.
+//!
+//! # Writing Distributed Arrays
+//!
+//! With the `xla` feature, `XlaArrayHandler` assigns each distinct tile to one writer. Processes agree on format
+//! options, parameter order, shard assignments and how to write the arrays before filling the final files. On shared
+//! file systems, they write disjoint ranges directly. On object stores, each writer can write its Zarr chunks directly
+//! when every chunk belongs to one tile. For other arrays, the processes stage tiles during preparation and stream them
+//! into the final files. The primary removes the temporary files after every writer finishes.
+//!
+//! Loading needs no save barriers. Each process reads the ranges its devices need.
+//!
+//! # Choosing Steps and Handling Failures
+//!
+//! Each [`training::Checkpointer`](crate::training::Checkpointer) decides locally whether to save. The primary never
+//! broadcasts a decision. When processes save together, each waits for its previous asynchronous save before deciding
+//! on the next step. This keeps the default policy in agreement.
+//!
+//! Custom policies must agree too. [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) depends only on the
+//! step. A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes. If only
+//! some processes skip a step, the others wait at a barrier.
+//!
+//! Set a [timeout](MultiprocessingOptions::with_barrier_timeout) in production so peers can stop waiting when a process
+//! fails. End the job after a failed shared save. Processes may have completed different numbers of barrier rounds, so
+//! a retry can pair waits from different saves.
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
@@ -44,33 +55,39 @@ use crate::CheckpointError;
 
 // TODO(eaplatanios): Review this module.
 
-/// Barrier across the processes that save one checkpoint together. Implementations typically wrap the barrier of a
-/// distributed runtime (e.g., the key value store of a coordination service).
+/// Synchronizes all writers at one phase of a shared save.
+///
+/// Implement this trait with the distributed runtime's barrier or a coordination service's key-value store. Each reuse
+/// of a key starts another round, so an arrival in an earlier round must never release a later one.
 pub trait ProcessBarrier: Debug + Send + Sync {
-    /// Returns once every participating process has called this function with the same `key`, or fails when `timeout`
-    /// passes first.
+    /// Waits until every participant reaches the same `key` in this round. `None` leaves the timeout to the
+    /// implementation.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Barrier`] if the barrier times out or fails.
+    /// Returns [`CheckpointError::Barrier`] if the wait times out or coordination fails.
     fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError>;
 }
 
-/// [`ProcessBarrier`] for a fixed number of participants within one process (e.g., threads that play the role of
-/// processes in tests). Each key is reusable, because every completed round of a key starts a new one.
+/// A [`ProcessBarrier`] for a fixed number of threads in one process. Use it to test a shared save with one thread
+/// standing in for each process.
+///
+/// The last arrival releases the other threads waiting on that key and starts the next round. A thread that times out
+/// withdraws its own arrival. Other threads keep waiting. Without a timeout, the wait can last indefinitely.
 pub struct LocalProcessBarrier {
     /// Number of participants that every round waits for.
     participant_count: usize,
 
-    /// Round state of every key that has been used.
+    /// Current round for each key, retained so callers can reuse keys across saves.
     rounds: Mutex<HashMap<String, LocalBarrierRound>>,
 
-    /// Condition that participants wait on until their round completes.
+    /// Shared by all keys. Each waiter checks its own key and round after waking.
     condition: Condvar,
 }
 
 impl LocalProcessBarrier {
-    /// Creates a new [`LocalProcessBarrier`] for `participant_count` participants.
+    /// Creates a barrier that releases each round when `participant_count` threads arrive. A count of zero or one lets
+    /// each caller proceed immediately.
     #[inline]
     pub fn new(participant_count: usize) -> Self {
         Self { participant_count, rounds: Mutex::new(HashMap::new()), condition: Condvar::new() }
@@ -106,7 +123,8 @@ impl ProcessBarrier for LocalProcessBarrier {
             return Ok(());
         }
 
-        // A later round may have started by the time a waiter reacquires the lock.
+        // All keys share the condition variable. Check this key's generation because the next round may already have
+        // arrivals by the time this waiter reacquires the lock.
         loop {
             let round = rounds.get_mut(key).unwrap();
             if round.generation != generation {
@@ -119,7 +137,8 @@ impl ProcessBarrier for LocalProcessBarrier {
             };
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                // A participant that timed out must not count towards a later attempt on this key.
+                // Withdraw only this arrival. Otherwise a later caller could complete the round without this
+                // participant.
                 let arrived = round.arrived;
                 round.arrived -= 1;
                 return Err(CheckpointError::Barrier {
@@ -133,33 +152,37 @@ impl ProcessBarrier for LocalProcessBarrier {
     }
 }
 
-/// Role of this process among the processes saving a checkpoint. The default describes a single process that acts as
-/// its own primary and needs no barrier.
+/// Identifies this process and controls how it coordinates a save with its peers.
+///
+/// The default is one process acting as its own primary, with no barrier. To share a checkpoint, give every process a
+/// distinct index and supply a [barrier](Self::with_barrier). For separate checkpoints on local disks, set
+/// [`Self::with_primary_process`] to `None` so each process publishes its own checkpoint.
 #[derive(Clone)]
 pub struct MultiprocessingOptions {
-    /// Index of this process.
+    /// Zero-based index of this process.
     process_index: usize,
 
-    /// Number of processes.
+    /// Total number of processes, including this one.
     process_count: usize,
 
-    /// Index of the primary process, or [`None`] if every process acts as the primary process.
+    /// Process responsible for the directory, or `None` when each process manages its own.
     primary_process: Option<usize>,
 
     /// Barrier required when several processes save one shared checkpoint.
     barrier: Option<Arc<dyn ProcessBarrier>>,
 
-    /// Timeout of every barrier, if any.
+    /// Time limit passed to each barrier wait. `None` selects the implementation's default.
     barrier_timeout: Option<Duration>,
 }
 
 impl MultiprocessingOptions {
-    /// Creates new [`MultiprocessingOptions`] for the process `process_index` of `process_count` processes, with
-    /// process 0 as the primary process, without a barrier, and without a barrier timeout.
+    /// Identifies this process by its zero-based `process_index` among `process_count` processes. Process 0 is the
+    /// primary. No barrier or timeout is configured. For a shared save with more than one process, add a barrier with
+    /// [`Self::with_barrier`].
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if `process_index` is not smaller than `process_count`.
+    /// Returns [`CheckpointError::InvalidArgument`] if `process_index >= process_count`, including a count of zero.
     pub fn new(process_index: usize, process_count: usize) -> Result<Self, CheckpointError> {
         if process_index >= process_count {
             return Err(CheckpointError::InvalidArgument {
@@ -169,13 +192,13 @@ impl MultiprocessingOptions {
         Ok(Self { process_index, process_count, primary_process: Some(0), barrier: None, barrier_timeout: None })
     }
 
-    /// Returns these options with `primary_process` as the primary process, or with every process acting as the primary
-    /// process when it is [`None`]. Without a primary process every process creates, finalizes, and deletes checkpoint
-    /// directories, so every process must then save to a directory of its own (e.g., on its local disk).
+    /// Selects the process that creates, publishes and deletes the checkpoint directory. With `None`, each process
+    /// takes on those duties and must save to its own directory (e.g., on local disk). Any configured barrier still
+    /// applies.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if `primary_process` is not smaller than the process count.
+    /// Returns [`CheckpointError::InvalidArgument`] if the supplied index is at least the process count.
     pub fn with_primary_process(mut self, primary_process: Option<usize>) -> Result<Self, CheckpointError> {
         if let Some(primary_process) = primary_process
             && primary_process >= self.process_count
@@ -191,63 +214,64 @@ impl MultiprocessingOptions {
         Ok(self)
     }
 
-    /// Returns these options with `barrier` synchronizing the processes.
+    /// Uses `barrier` to synchronize all participating processes at each phase of a save.
     #[inline]
     pub fn with_barrier(mut self, barrier: Arc<dyn ProcessBarrier>) -> Self {
         self.barrier = Some(barrier);
         self
     }
 
-    /// Returns these options with `barrier_timeout` as the timeout of every barrier.
+    /// Sets the time limit for each [`ProcessBarrier::wait`] separately. With `None`, [`LocalProcessBarrier`] waits
+    /// indefinitely and `XlaProcessBarrier` (with the `xla` feature) uses a 24-hour timeout.
     #[inline]
     pub fn with_barrier_timeout(mut self, barrier_timeout: Option<Duration>) -> Self {
         self.barrier_timeout = barrier_timeout;
         self
     }
 
-    /// Returns the index of this process.
+    /// Returns this process's zero-based index.
     #[inline]
     pub fn process_index(&self) -> usize {
         self.process_index
     }
 
-    /// Returns the number of processes.
+    /// Returns the total number of processes, including this one.
     #[inline]
     pub fn process_count(&self) -> usize {
         self.process_count
     }
 
-    /// Returns the index of the primary process, or [`None`] if every process acts as the primary process.
+    /// Returns the primary process's index, or `None` when each process manages its own directory.
     #[inline]
     pub fn primary_process(&self) -> Option<usize> {
         self.primary_process
     }
 
-    /// Returns the barrier across the processes, if any.
+    /// Returns the configured [`ProcessBarrier`], if any.
     #[inline]
     pub fn barrier(&self) -> Option<&Arc<dyn ProcessBarrier>> {
         self.barrier.as_ref()
     }
 
-    /// Returns the timeout of every barrier, if any.
+    /// Returns the time limit per barrier wait, or `None` for the barrier's default.
     #[inline]
     pub fn barrier_timeout(&self) -> Option<Duration> {
         self.barrier_timeout
     }
 
-    /// Returns `true` if this process is the primary process or if every process acts as the primary process.
+    /// Returns `true` if this process manages the directory, including when every process acts as its own primary.
     #[inline]
     pub fn is_primary(&self) -> bool {
         self.primary_process.is_none_or(|primary_process| primary_process == self.process_index)
     }
 
-    /// Waits at the barrier with `key` if there is a barrier, and returns immediately otherwise.
+    /// Waits on `key` using the configured barrier and timeout. A single process or processes with independent
+    /// checkpoints can proceed immediately if no barrier is configured.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`ProcessBarrier::wait`], and [`CheckpointError::InvalidArgument`] if several processes
-    /// share a primary process without a barrier, because the other processes could then not tell when the primary
-    /// process has finalized the checkpoint.
+    /// Propagates errors from [`ProcessBarrier::wait`]. Returns [`CheckpointError::InvalidArgument`] if multiple
+    /// processes share a primary without a barrier. Peers would have no way to tell when the checkpoint was published.
     pub(crate) fn synchronize(&self, key: &str) -> Result<(), CheckpointError> {
         match &self.barrier {
             Some(barrier) => barrier.wait(key, self.barrier_timeout),
@@ -281,13 +305,13 @@ impl Debug for MultiprocessingOptions {
     }
 }
 
-/// State of the current round of one key of a [`LocalProcessBarrier`].
+/// Arrivals and generation for one reusable [`LocalProcessBarrier`] key.
 #[derive(Default)]
 struct LocalBarrierRound {
-    /// Number of participants that have arrived in the current round.
+    /// Participants that have arrived in this round and have not timed out.
     arrived: usize,
 
-    /// Number of completed rounds.
+    /// Completed rounds. A change releases waiters from the previous round.
     generation: u64,
 }
 
@@ -302,7 +326,7 @@ mod tests {
         let barrier = Arc::new(LocalProcessBarrier::new(3));
         assert_eq!(barrier.participant_count(), 3);
 
-        // Every participant returns once all of them have arrived, and the key can be reused for another round.
+        // Reusing the same key must require all three arrivals again.
         for _ in 0..2 {
             let threads = (0..3)
                 .map(|_| {
@@ -320,7 +344,7 @@ mod tests {
     fn test_local_process_barrier_wait_timeout() {
         let barrier = LocalProcessBarrier::new(2);
 
-        // The participant that timed out does not count towards the next round.
+        // A leaked arrival from the first wait would make the second succeed.
         for _ in 0..2 {
             assert_eq!(
                 barrier.wait("partial", Some(Duration::ZERO)),
@@ -351,7 +375,7 @@ mod tests {
         assert!(options.clone().with_primary_process(Some(1)).unwrap().is_primary());
         assert!(options.clone().with_primary_process(None).unwrap().is_primary());
 
-        // Several processes that share a primary process cannot save together without a barrier.
+        // A shared directory requires a barrier. Independent directories can omit it.
         let options_without_barrier = MultiprocessingOptions::new(1, 3).unwrap();
         assert_eq!(
             options_without_barrier.synchronize("key"),

@@ -1,17 +1,13 @@
-//! Configuration for saving and loading checkpoints.
+//! Choose how to store parameters and which ones to restore.
 //!
-//! A [`Context`] owns the [`ParameterHandler`] that converts individual parameters to and from host arrays. Its options
-//! control how arrays are stored, which parameters are loaded, and how processes coordinate a save.
+//! Pass a [`Context`] to [`save`](crate::save) and [`load`](crate::load), or let a
+//! [`training::Checkpointer`](crate::training::Checkpointer) own one for the whole run. Its [`ParameterHandler`] knows
+//! how to move each parameter to and from the backend. Its [`ArrayFormat`] determines how to read and write the stored
+//! arrays. You can keep the format and switch handlers to restore the same data on different devices.
 //!
-//!   | Option                     | Configures                                       |
-//!   |----------------------------|--------------------------------------------------|
-//!   | [`ParameterizedOptions`]   | Partial loading, renaming, and type conversion   |
-//!   | [`ArrayFormat`]            | How the arrays are stored                        |
-//!   | [`MultiprocessingOptions`] | The role of each process during a save           |
-//!   | [`Atomicity`]              | How a checkpoint is finalized                    |
-//!
-//! Pass the context explicitly to [`save`](crate::save) and [`load`](crate::load). A
-//! [`training::Checkpointer`](crate::training::Checkpointer) owns its context and reuses it across steps.
+//! For a save, [`MultiprocessingOptions`] determines which processes write the checkpoint and [`Atomicity`] determines
+//! when readers can see it. For a load, [`ParameterizedOptions`] determines how the requested structure matches the
+//! stored arrays. These options let you restore just the weights from a checkpoint that also contains optimizer state.
 
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
@@ -24,78 +20,82 @@ use crate::{ArrayFormat, Atomicity, HostArrayHandler, MultiprocessingOptions, Pa
 
 // TODO(eaplatanios): Review this module.
 
-/// Options for loading parameter structures.
+/// Rules for matching requested parameters to stored arrays.
 ///
-/// By default, the parameter paths and data types in the abstract state must match all stored arrays.
-/// [`Self::with_partial_load`] allows extra stored arrays. Use [`Self::with_names`] to map paths to array names or
-/// [`Self::with_prefix`] to load a substructure. [`Self::with_data_type_conversion`] converts stored elements to the
-/// requested data type. Shapes must match exactly in all cases.
+/// By default, each stored name must match a [`ParameterPath`] in the requested structure, and each array must have the
+/// requested shape and data type. Use [`Self::with_prefix`] to select a subtree or [`Self::with_names`] to map
+/// individual paths. If the checkpoint contains other arrays, enable [`Self::with_partial_load`].
+/// [`Self::with_data_type_conversion`] lets you change the data type on load. Shapes must always match.
 #[derive(Clone, Default)]
 pub struct ParameterizedOptions {
-    /// Whether stored arrays that the abstract state does not name are ignored.
+    /// Whether to ignore stored arrays left over after matching all requested paths.
     partial_load: bool,
 
-    /// Whether stored arrays are converted to the data types requested by the abstract state.
+    /// Whether to convert stored elements to the requested data types.
     convert_data_types: bool,
 
-    /// Optional mapping from parameter paths in the abstract state to stored array names.
+    /// How to translate a requested path into a stored name. [`None`] uses the path as displayed.
     names: Option<NameMapping>,
 }
 
 impl ParameterizedOptions {
-    /// Creates new [`ParameterizedOptions`] that require an exact match of names, shapes, and data types. Each
-    /// parameter path names its stored array.
+    /// Creates loading options that require an exact match of names, shapes and data types. Each parameter path names
+    /// its stored array.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns these options with extra stored arrays ignored when `partial_load` is `true`. Every requested array must
-    /// still be present.
+    /// Allows extra arrays in the checkpoint when `partial_load` is `true`. A missing requested array still causes an
+    /// error.
     #[inline]
     pub fn with_partial_load(mut self, partial_load: bool) -> Self {
         self.partial_load = partial_load;
         self
     }
 
-    /// Returns these options with stored arrays converted to the data types of the abstract state when `convert` is
-    /// `true`. Conversions follow [`ConvertElementType`](ryft_core::ConvertElementType) for host arrays.
+    /// Converts stored elements to the requested data types when `convert` is `true`. Host arrays follow
+    /// [`ConvertElementType`](ryft_core::ConvertElementType). With conversion disabled, a data type mismatch is an
+    /// error.
     #[inline]
     pub fn with_data_type_conversion(mut self, convert: bool) -> Self {
         self.convert_data_types = convert;
         self
     }
 
-    /// Returns these options with `names` mapping each parameter path to the name of the stored array to read. Loading
-    /// resolves each path once. Distinct paths may select the same array.
+    /// Uses `names` to select a stored array for each requested [`ParameterPath`], replacing any previous mapping or
+    /// prefix. Each load resolves each path once. Distinct paths can select the same array, for example when two layers
+    /// share weights.
     #[inline]
     pub fn with_names<N: 'static + Send + Sync + Fn(&ParameterPath) -> String>(mut self, names: N) -> Self {
         self.names = Some(NameMapping::Custom(Arc::new(names)));
         self
     }
 
-    /// Returns these options with the abstract state loaded from the substructure at `prefix`. This maps the parameter
-    /// path `$<rest>` to the stored name `<prefix><rest>`. For example, the prefix `$.0` loads a single array from the
-    /// first element of a saved pair. This replaces names set with [`Self::with_names`]. Each parameter must still name
-    /// a distinct array. Use [`Self::with_partial_load`] to ignore the rest of the saved structure.
+    /// Loads the part of a saved structure rooted at `prefix`. For example, if you saved a pair of models, `"$.0"` maps
+    /// `$.weight` to `$.0.weight` in the first model. To load just that model, also enable [`Self::with_partial_load`]
+    /// so the second model can remain unread.
+    ///
+    /// The prefix replaces the leading `$` in each displayed path. It supersedes any mapping set with
+    /// [`Self::with_names`] and requires a distinct stored name for each requested path.
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.names = Some(NameMapping::Prefix(prefix.into()));
         self
     }
 
-    /// Returns whether stored arrays that the abstract state does not name are ignored.
+    /// Returns whether a load ignores arrays outside the requested structure.
     #[inline]
     pub fn partial_load(&self) -> bool {
         self.partial_load
     }
 
-    /// Returns whether stored arrays are converted to the data types requested by the abstract state.
+    /// Returns whether a load converts stored elements to the requested data types.
     #[inline]
     pub fn convert_data_types(&self) -> bool {
         self.convert_data_types
     }
 
-    /// Returns the name of the stored array that the parameter at `path` is loaded from.
+    /// Returns the stored array name for `path` after applying the configured prefix or mapping, if any.
     pub fn array_name(&self, path: &ParameterPath) -> String {
         match &self.names {
             None => path.to_string(),
@@ -107,7 +107,7 @@ impl ParameterizedOptions {
         }
     }
 
-    /// Returns whether distinct paths can explicitly select the same stored array.
+    /// Returns whether a custom mapping allows distinct paths to select the same stored array.
     pub(crate) fn allows_shared_arrays(&self) -> bool {
         matches!(self.names, Some(NameMapping::Custom(_)))
     }
@@ -124,33 +124,33 @@ impl Debug for ParameterizedOptions {
     }
 }
 
-/// Configuration shared by saves and loads. See the [module documentation](self) for the role of each option group.
+/// Settings that [`save`](crate::save) and [`load`](crate::load) use to move parameters between a backend and a
+/// checkpoint.
 ///
-/// A context is cheap to clone when its parameter handler is, because its array format and name mapping are shared.
-/// [`Default::default`] creates the context for host arrays stored in one safetensors file, with the `safetensors`
-/// feature.
+/// With the `safetensors` feature, [`Context::default`](Default::default) pairs [`HostArrayHandler`] with
+/// `SafetensorsFormat` to store host arrays in one file per parameterized structure. Use [`Self::new`] to choose a
+/// different handler or format. Cloning a context clones the handler but shares the format and any name mapping.
 #[derive(Clone)]
 pub struct Context<H: ParameterHandler = HostArrayHandler> {
     /// Conversion between parameters and host arrays.
     parameter_handler: H,
 
-    /// Options for loading parameter structures.
+    /// Options for matching stored arrays to the requested structure.
     parameterized_options: ParameterizedOptions,
 
-    /// Format for storing the arrays of a parameter structure.
+    /// Format for storing the arrays in each structure.
     array_format: Arc<dyn ArrayFormat>,
 
     /// Role of this process among the processes that save checkpoints together.
     multiprocessing_options: MultiprocessingOptions,
 
-    /// Atomicity mode of saving, or [`None`] for the default mode of the file system of each checkpoint.
+    /// How to publish a checkpoint. [`None`] lets the destination file system choose.
     atomicity: Option<Atomicity>,
 }
 
 impl<H: ParameterHandler> Context<H> {
-    /// Creates a new [`Context`] that converts parameters with `parameter_handler` and stores arrays in `array_format`.
-    /// It uses the default [`ParameterizedOptions`] and [`MultiprocessingOptions`] and the default [`Atomicity`] mode
-    /// of each checkpoint's file system.
+    /// Pairs `parameter_handler` with `array_format`. By default one process saves the checkpoint, the destination file
+    /// system determines how to publish it, and loads require an exact match of names, shapes and data types.
     #[inline]
     pub fn new(parameter_handler: H, array_format: Arc<dyn ArrayFormat>) -> Self {
         Self {
@@ -162,31 +162,31 @@ impl<H: ParameterHandler> Context<H> {
         }
     }
 
-    /// Returns this context with the provided options for loading parameter structures.
+    /// Sets how a load matches stored arrays to the requested structure. Saving still writes the complete structure
+    /// under its original parameter paths.
     #[inline]
     pub fn with_parameterized_options(mut self, parameterized_options: ParameterizedOptions) -> Self {
         self.parameterized_options = parameterized_options;
         self
     }
 
-    /// Returns this context with `array_format` used to save and load arrays.
+    /// Uses `array_format` for both reading and writing parameter arrays. The parameter handler stays the same.
     #[inline]
     pub fn with_array_format(mut self, array_format: Arc<dyn ArrayFormat>) -> Self {
         self.array_format = array_format;
         self
     }
 
-    /// Returns this context configured to save together with other processes in the role that `multiprocessing_options`
-    /// describes. Refer to the [`multiprocessing`](crate::multiprocessing) module for the phases of a save across
-    /// processes.
+    /// Assigns this process its role in a shared save and configures how it waits for the other processes. See
+    /// [`multiprocessing`](crate::multiprocessing) for the order in which they must participate.
     #[inline]
     pub fn with_multiprocessing_options(mut self, multiprocessing_options: MultiprocessingOptions) -> Self {
         self.multiprocessing_options = multiprocessing_options;
         self
     }
 
-    /// Returns this context configured to save in the `atomicity` mode. Saving with [`Atomicity::Rename`] requires a
-    /// file system that supports atomic renames.
+    /// Overrides the file system's default publication mode. Saving with [`Atomicity::Rename`] requires atomic
+    /// directory renames. Readers recognize checkpoints written in either mode.
     #[inline]
     pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
         self.atomicity = Some(atomicity);
@@ -199,7 +199,7 @@ impl<H: ParameterHandler> Context<H> {
         &self.parameter_handler
     }
 
-    /// Returns the options for loading parameter structures.
+    /// Returns the rules for matching requested parameters to stored arrays.
     #[inline]
     pub fn parameterized_options(&self) -> &ParameterizedOptions {
         &self.parameterized_options
@@ -211,20 +211,21 @@ impl<H: ParameterHandler> Context<H> {
         self.array_format.as_ref()
     }
 
-    /// Returns the role of this process among the processes that save checkpoints together.
+    /// Returns this process's role and synchronization settings for a save.
     #[inline]
     pub fn multiprocessing_options(&self) -> &MultiprocessingOptions {
         &self.multiprocessing_options
     }
 
-    /// Returns the configured atomicity mode, or [`None`] if the default mode of each file system is used.
+    /// Returns the publication mode set by [`Self::with_atomicity`], or [`None`] to use each file system's default.
     #[inline]
     pub fn atomicity(&self) -> Option<Atomicity> {
         self.atomicity
     }
 
-    /// Returns the [`ParameterizedHandler`] that [`save`](crate::save) and [`load`](crate::load) use for the `state`
-    /// checkpointable. It borrows this context's parameter handler, array format, and loading options.
+    /// Builds the [`ParameterizedHandler`] that [`save`](crate::save) and [`load`](crate::load) use for `state`. It
+    /// borrows the parameter handler, array format and loading options from this context. Use it to save parameters
+    /// alongside other named values with [`save_checkpointables`](crate::save_checkpointables).
     #[inline]
     pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, H> {
         ParameterizedHandler::new(&self.parameter_handler, self.array_format(), &self.parameterized_options)
@@ -251,7 +252,7 @@ impl<H: ParameterHandler + Debug> Debug for Context<H> {
     }
 }
 
-/// Mapping from parameter paths in the abstract state to stored array names.
+/// How a load maps a path in the requested structure to a stored array name.
 #[derive(Clone)]
 enum NameMapping {
     /// Replaces the root of a displayed path, preserving the requirement that names be unique.
@@ -269,7 +270,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Returns a context for host arrays stored in the [`TestFormat`], which every feature configuration provides.
+    /// Uses the in-crate [`TestFormat`] so host array tests can run even with all optional features disabled.
     pub(crate) fn test_context() -> Context {
         Context::new(HostArrayHandler, Arc::new(TestFormat))
     }

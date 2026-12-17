@@ -1,8 +1,8 @@
 //! Imports a Hugging Face safetensors file into Ryft, saves three checkpoints, and restores the most recent one.
 //! The example keeps the parameters fixed so you can inspect how the saved steps and their metrics change.
 //!
-//! Start with an empty or missing run directory and a single `model.safetensors` file. For example, download GPT-2 from
-//! the Hugging Face Hub and save three steps under `runs/gpt2`.
+//! Start with an empty or missing run directory and a single `model.safetensors` file. For example, download GPT-2
+//! from the Hugging Face Hub and save three steps under `runs/gpt2`.
 //!
 //! ```sh
 //! hf download openai-community/gpt2 model.safetensors --local-dir gpt2
@@ -10,7 +10,7 @@
 //!   gpt2/model.safetensors runs/gpt2
 //! ```
 //!
-//! Here the parameter structure is a map from stored names to host arrays. A model can instead derive
+//! Here the parameterized structure is a map from stored names to host arrays. A model can instead derive
 //! [`Parameterized`](ryft::Parameterized) on a struct and use an [`Importer`](ryft::checkpoints::Importer) to map
 //! stored names to parameters and decode packed arrays.
 
@@ -23,8 +23,6 @@ use ryft::checkpoints::{
     ArraySpecification, Checkpoint, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
-
-// TODO(eaplatanios): Review this module.
 
 /// Starts a new training run from a safetensors file and restores its latest checkpoint.
 fn main() -> Result<(), Box<dyn Error>> {
@@ -74,19 +72,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Release the imported arrays before allocating the restored ones. Ryft can rebuild the same map from its
-    // abstract state, which has an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
+    // Release the imported arrays before allocating the restored ones.
     drop(state);
-    let abstract_state = checkpoint
+
+    // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
+    let structure = checkpoint
         .arrays()
         .iter()
         .map(|array| (array.name().to_string(), array.array_type()))
         .collect::<BTreeMap<String, ArrayType>>();
-    let loaded = checkpointer.load(None, abstract_state)?;
+    let loaded = checkpointer.load(None, structure)?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
 
     for checkpoint in checkpointer.checkpoints() {
         println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
     }
+
     Ok(())
 }

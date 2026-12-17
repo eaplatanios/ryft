@@ -1,12 +1,14 @@
-//! Manifests, which pin the files and arrays of a released checkpoint.
+//! Check a downloaded model against the release your code expects.
 //!
-//! A [`Manifest`] names a release by its repository and revision and records two things about it. The first is the list
-//! of its files with their sizes and, where known, their SHA-256 digests. The second is the complete array table of its
-//! checkpoint file (i.e., the name, data type, shape, and byte range of every array). Model code is written against one
-//! such table, so [`Manifest::validate_checkpoint`] compares the table of a [`Checkpoint`] with the recorded one before
-//! any array contents are read, and [`Manifest::validate_file`] checks a downloaded file against its recorded size and
-//! digest. Manifests serialize to JSON with one record per line, which keeps them reviewable when they are checked into
-//! a repository next to the code that depends on them.
+//! A [`Manifest`] identifies a release by repository and revision. Keep its JSON alongside the model code so changes to
+//! the expected files and arrays are easy to review. [`Manifest::to_json`] puts each record on its own line.
+//!
+//! Use [`Manifest::validate_file`] to check a local download against the recorded size and, when available, SHA-256
+//! digest. Without a digest, a change that preserves the file size can go undetected.
+//!
+//! After opening the [`Checkpoint`], call [`Manifest::validate_checkpoint`] before importing the parameters. It checks
+//! the complete array table by name, including each array's data type, shape and byte range, without reading the
+//! elements. For example, swapping two dimensions can leave the byte count unchanged but still fail the shape check.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -21,8 +23,8 @@ use crate::{ArrayDescriptor, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
-/// Record of one file of a release, consisting of its path relative to the root of the release, its size, and its
-/// SHA-256 digest when one is known.
+/// Expected path, size and optional SHA-256 digest of a release file. [`Manifest::validate_file`] uses the path to
+/// select the record even if the local copy has a different name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRecord {
@@ -38,13 +40,15 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
-    /// Creates a new [`FileRecord`] without a digest.
+    /// Records a file's path relative to the release root and its expected size. Add a digest with
+    /// [`Self::with_sha256`] to enable content checks.
     #[inline]
     pub fn new<P: Into<String>>(path: P, byte_count: u64) -> Self {
         Self { path: path.into(), byte_count, sha256: None }
     }
 
-    /// Returns this [`FileRecord`] with the provided lowercase hexadecimal SHA-256 digest.
+    /// Sets the expected SHA-256 digest on this [`FileRecord`]. Supply lowercase hexadecimal digits.
+    /// [`Manifest::validate_file`] compares the strings exactly.
     #[inline]
     pub fn with_sha256<D: Into<String>>(mut self, sha256: D) -> Self {
         self.sha256 = Some(sha256.into());
@@ -57,20 +61,21 @@ impl FileRecord {
         &self.path
     }
 
-    /// Returns the size of the file in bytes.
+    /// Returns the expected size of the file in bytes.
     #[inline]
     pub fn byte_count(&self) -> u64 {
         self.byte_count
     }
 
-    /// Returns the lowercase hexadecimal SHA-256 digest of the file contents, if one is known.
+    /// Returns the expected lowercase hexadecimal SHA-256 digest, or [`None`] for a size-only check.
     #[inline]
     pub fn sha256(&self) -> Option<&str> {
         self.sha256.as_deref()
     }
 }
 
-/// Serialized form of an [`ArrayDescriptor`] in a [`Manifest`], which spells the data type as a safetensors tag.
+/// JSON representation of an [`ArrayDescriptor`] in a [`Manifest`]. Each record stores the data type as a safetensors
+/// tag and the byte range as two offsets.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArrayRecord {
@@ -80,15 +85,16 @@ pub struct ArrayRecord {
     /// Safetensors data type tag of the array (e.g., `BF16`).
     data_type: String,
 
-    /// Extents of the dimensions of the array.
+    /// Extent of each dimension in order.
     shape: Vec<usize>,
 
-    /// Start and end of the byte range of the array contents, relative to the start of the data section.
+    /// Start and exclusive end of the array's byte range relative to the start of the data section.
     byte_range: [u64; 2],
 }
 
 impl ArrayRecord {
-    /// Creates the [`ArrayRecord`] of `descriptor`.
+    /// Creates an [`ArrayRecord`] by checking the byte range of an [`ArrayDescriptor`] and encoding its data type as a
+    /// safetensors tag.
     ///
     /// # Errors
     ///
@@ -113,7 +119,7 @@ impl ArrayRecord {
         })
     }
 
-    /// Returns the [`ArrayDescriptor`] that this record describes.
+    /// Decodes the safetensors tag and checks the byte range before returning the [`ArrayDescriptor`].
     ///
     /// # Errors
     ///
@@ -134,9 +140,11 @@ impl ArrayRecord {
     }
 }
 
-/// Pinned description of a released checkpoint, consisting of the repository and revision that identify the release,
-/// the [`FileRecord`]s of its files, and the array table of its checkpoint file. Refer to the
-/// [module documentation](self) for how manifests are used.
+/// Identifies a release and records the files and arrays a model expects.
+///
+/// To pin a known checkpoint, copy its array table with [`Self::from_checkpoint`] and add the release's [`FileRecord`]s
+/// with [`Self::with_files`]. To check another copy, load the saved manifest with [`Self::from_json`] and run the [file
+/// and array checks](self).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Manifest {
     /// Name of the repository that hosts the release (e.g., an organization and model name).
@@ -145,21 +153,22 @@ pub struct Manifest {
     /// Immutable revision of the release (e.g., a commit hash).
     revision: String,
 
-    /// Records of the files of the release.
+    /// Files to check against local downloads.
     files: Vec<FileRecord>,
 
-    /// Descriptors of the arrays of the checkpoint file, in the order of their byte ranges.
+    /// Expected array descriptors in manifest order.
     arrays: Vec<ArrayDescriptor>,
 }
 
 impl Manifest {
-    /// Creates a new [`Manifest`] with no files and no arrays.
+    /// Creates an empty [`Manifest`] for the given repository and revision.
     #[inline]
     pub fn new<N: Into<String>, R: Into<String>>(repository: N, revision: R) -> Self {
         Self { repository: repository.into(), revision: revision.into(), files: Vec::new(), arrays: Vec::new() }
     }
 
-    /// Creates a [`Manifest`] with no files whose array table is that of `checkpoint`.
+    /// Copies the descriptors of `checkpoint` into a [`Manifest`] without reading the arrays. The manifest starts with
+    /// no file records. Add them with [`Self::with_files`] to enable file validation.
     pub fn from_checkpoint<N: Into<String>, R: Into<String>>(
         repository: N,
         revision: R,
@@ -168,12 +177,12 @@ impl Manifest {
         Self::new(repository, revision).with_arrays(checkpoint.arrays().to_vec())
     }
 
-    /// Parses a [`Manifest`] from the JSON form that [`Self::to_json`] produces.
+    /// Parses the JSON produced by [`Self::to_json`]. Checks the records without opening any files.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, invalid array records, duplicate file paths or
-    /// duplicate array names.
+    /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, missing required fields, unknown fields,
+    /// invalid array records, duplicate file paths or duplicate array names.
     pub fn from_json(json: &str) -> Result<Self, CheckpointError> {
         let serialized: SerializedManifest = serde_json::from_str(json)
             .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
@@ -185,14 +194,14 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Returns this [`Manifest`] with the provided file records.
+    /// Replaces all file records in this [`Manifest`], leaving its array table unchanged.
     #[inline]
     pub fn with_files(mut self, files: Vec<FileRecord>) -> Self {
         self.files = files;
         self
     }
 
-    /// Returns this [`Manifest`] with the provided array table.
+    /// Replaces the array table in this [`Manifest`] in the supplied order, leaving the file records unchanged.
     #[inline]
     pub fn with_arrays(mut self, arrays: Vec<ArrayDescriptor>) -> Self {
         self.arrays = arrays;
@@ -211,25 +220,26 @@ impl Manifest {
         &self.revision
     }
 
-    /// Returns the records of the files of the release.
+    /// Returns the file records in manifest order.
     #[inline]
     pub fn files(&self) -> &[FileRecord] {
         &self.files
     }
 
-    /// Returns the record of the file at `path` relative to the root of the release, if there is one.
+    /// Returns the first [`FileRecord`] matching the exact release path, or [`None`] if no file matches.
     #[inline]
     pub fn file(&self, path: &str) -> Option<&FileRecord> {
         self.files.iter().find(|file| file.path() == path)
     }
 
-    /// Returns the descriptors of the arrays of the checkpoint file, in the order of their byte ranges.
+    /// Returns the array table in manifest order. [`Self::from_checkpoint`] keeps the original byte range order.
     #[inline]
     pub fn arrays(&self) -> &[ArrayDescriptor] {
         &self.arrays
     }
 
-    /// Serializes this manifest to JSON with one file record and one array record per line.
+    /// Serializes the manifest to JSON. Each file or array record occupies its own line, so changing one record
+    /// produces a small diff.
     ///
     /// # Errors
     ///
@@ -238,7 +248,8 @@ impl Manifest {
     pub fn to_json(&self) -> Result<String, CheckpointError> {
         self.validate_names()?;
 
-        // Every value below is a string, a number, or a list of those, so serializing them cannot fail.
+        // Serialize each record separately to keep it on one line. Once converted, the fields contain only strings,
+        // integers and arrays of those values, which always serialize to JSON.
         let mut json = format!(
             "{{\n  \"repository\": {},\n  \"revision\": {},\n",
             serde_json::to_string(&self.repository).unwrap(),
@@ -262,14 +273,16 @@ impl Manifest {
         Ok(json)
     }
 
-    /// Checks that `checkpoint` holds exactly the arrays that this manifest records, with the same data types, shapes,
-    /// and byte ranges.
+    /// Checks that `checkpoint` has exactly the recorded arrays, with matching data types, shapes and byte ranges.
+    ///
+    /// Records match by name, so their order can differ. This check reads only the descriptors. Use
+    /// [`Self::validate_file`] with a recorded digest to check the file contents as well.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for duplicate names or invalid byte ranges. A
-    /// [`CheckpointError::ManifestMismatch`] names the first recorded array that `checkpoint` lacks or describes
-    /// differently, or otherwise the first array of `checkpoint` that this manifest does not record.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, or for an invalid recorded
+    /// byte range. [`CheckpointError::ManifestMismatch`] identifies the first missing or different array in manifest
+    /// order. If all recorded arrays match, it identifies the first extra array in checkpoint order.
     pub fn validate_checkpoint(&self, checkpoint: &dyn Checkpoint) -> Result<(), CheckpointError> {
         let recorded = self.validate_names()?;
         for expected in &self.arrays {
@@ -312,19 +325,21 @@ impl Manifest {
         Ok(())
     }
 
-    /// Checks that the file at `path` on the local file system has the size, and the SHA-256 digest if one is recorded,
-    /// of the file that this manifest records at `release_path`. Checking a digest reads the whole file.
+    /// Checks the local file at `path` against the [`FileRecord`] for `release_path`.
+    ///
+    /// The file must be a regular file of the recorded size. If the record includes a SHA-256 digest, this function
+    /// then reads the entire file in chunks and compares the digests. Otherwise, it checks only the file metadata.
     ///
     /// # Parameters
     ///
-    ///   - `release_path`: Path of the file relative to the root of the release, which selects the [`FileRecord`].
-    ///   - `path`: Location of the downloaded file on the local file system.
+    ///   - `release_path`: Path relative to the root of the release. This selects the [`FileRecord`].
+    ///   - `path`: Location of the local copy, which may have a different name.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the manifest has duplicate file paths or records no file at
-    /// `release_path`, [`CheckpointError::Io`] if the file cannot be read, and [`CheckpointError::ManifestMismatch`] if
-    /// it is not a regular file or its size or digest differs from the recorded one.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or a missing record and
+    /// [`CheckpointError::Io`] if the file cannot be opened, inspected or read. Returns
+    /// [`CheckpointError::ManifestMismatch`] for a non-regular file or a difference in size or digest.
     pub fn validate_file<P: AsRef<Path>>(&self, release_path: &str, path: P) -> Result<(), CheckpointError> {
         self.validate_file_paths()?;
         let record = self.file(release_path).ok_or_else(|| CheckpointError::InvalidManifest {
@@ -391,7 +406,7 @@ impl Manifest {
         Ok(names)
     }
 
-    /// Checks the file records without scanning the array table for each file that [`Self::validate_file`] verifies.
+    /// Checks file paths separately so [`Self::validate_file`] can skip the array table on each call.
     fn validate_file_paths(&self) -> Result<(), CheckpointError> {
         let mut paths = HashSet::with_capacity(self.files.len());
         for file in &self.files {
@@ -405,7 +420,7 @@ impl Manifest {
     }
 }
 
-/// Serialized form of a [`Manifest`].
+/// JSON fields of a [`Manifest`] before validation and conversion to [`ArrayDescriptor`]s.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SerializedManifest {
@@ -415,14 +430,14 @@ struct SerializedManifest {
     /// Immutable revision of the release.
     revision: String,
 
-    /// Records of the files of the release.
+    /// Files in the order they appear in the JSON document.
     files: Vec<FileRecord>,
 
-    /// Records of the arrays of the checkpoint file.
+    /// Array records before checking their data type tags and ranges.
     arrays: Vec<ArrayRecord>,
 }
 
-/// Checks that an array record has exactly enough bytes for its elements.
+/// Checks that the byte range holds exactly the declared elements and identifies the array in any error.
 fn validate_byte_range(descriptor: &ArrayDescriptor) -> Result<(), CheckpointError> {
     descriptor.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
         message: format!("array `{}`: {message}", descriptor.name()),
@@ -443,7 +458,8 @@ mod tests {
     /// SHA-256 digest of the bytes `hello`.
     const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
-    /// Returns a manifest with two files and the array table of `test_checkpoint`.
+    /// Pairs the array table from `test_checkpoint` with two independent file records. The digest covers the five bytes
+    /// `hello` used in file tests.
     fn test_manifest() -> Manifest {
         Manifest::new("organization/model", "0123abcd")
             .with_files(vec![
@@ -691,7 +707,7 @@ mod tests {
         let manifest = test_manifest();
         assert_eq!(manifest.validate_file("model.safetensors", &path), Ok(()));
 
-        // An open directory can have the expected size even though it cannot supply the recorded file.
+        // Unix allows opening a directory as a file. Its reported size can even match the expected file size.
         #[cfg(unix)]
         {
             let size = directory.path().metadata().unwrap().len();

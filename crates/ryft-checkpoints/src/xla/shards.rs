@@ -1,6 +1,18 @@
-//! Each process derives the same disjoint tiles from the global shard descriptors. A shared writer can put each tile
-//! directly into the final files. A sequential writer can do so when each tile spans whole chunks. For other arrays the
-//! processes stage their tiles and read them as a single logical [`Checkpoint`].
+//! Save an array spread across processes without gathering the whole value on one host.
+//!
+//! During a shared save, [`XlaArrayHandler`](super::XlaArrayHandler) uses the global shard descriptors to assign each
+//! distinct slice of an array (a tile) to one process. Replicas therefore contribute only one copy. Each owner
+//! transfers its tiles from the device in bounded pieces.
+//!
+//! Consider a matrix split by columns. With [shared writes](crate::FileSystem::supports_shared_writes), each owner can
+//! write its part of every row directly to the final file. A sequential [`ShardWriter`] can also write directly if each
+//! tile covers whole storage chunks. If a chunk needs columns from two owners, all owners stage their tiles for that
+//! matrix on shared storage. The writers can then read those files as a single row-major [`Checkpoint`] and assemble
+//! each chunk on one process.
+//!
+//! Before writing the final array bytes, the processes check that they agree on the assignments and storage layout.
+//! After writing, they check that every writer finished. Only then can the primary remove temporary files and the save
+//! proceed to publication.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -23,7 +35,10 @@ use super::conversion_error;
 
 // TODO(eaplatanios): Review this module.
 
-/// Agrees on ownership before writing disjoint ranges, then waits for every writer before publication.
+/// Saves the tiles this process owns and verifies agreement with its peers after preparation and writing.
+///
+/// Every participant must use the same primary and barrier. The digest covers the primary, format settings, parameter
+/// metadata, tile owners and writing strategy. It excludes local device buffers and transfer sizes.
 pub(super) fn save(
     directory: &CheckpointPath,
     format: &dyn ArrayFormat,
@@ -62,7 +77,8 @@ pub(super) fn save(
     };
     complete(&staging, "written", &agreement, multiprocessing, written)?;
 
-    // All peers must finish checking the last set of markers before the primary removes them.
+    // The last barrier in `complete` precedes the marker checks. Wait again so the primary cannot remove the markers
+    // while another process is still listing them.
     multiprocessing.synchronize(&format!("shards_complete:{directory}"))?;
     if multiprocessing.is_primary() {
         staging.remove()?;
@@ -70,17 +86,20 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Logical arrays and their tiles in checkpoint order. Staged tiles can be read from temporary files.
+/// Describes every array in a shared save. Only staged arrays support [`Checkpoint::read_bytes`] because direct writes
+/// leave no tile files to read.
 struct ShardedCheckpoint<'o> {
     /// Descriptors in parameter order, with the same logical offsets as a dense checkpoint.
     arrays: Vec<ArrayDescriptor>,
 
-    /// Index of each descriptor and its disjoint tiles.
+    /// Maps each array name to its descriptor index and disjoint tiles.
     tiles: HashMap<String, (usize, Vec<Tile<'o>>)>,
 }
 
 impl<'o> ShardedCheckpoint<'o> {
-    /// Derives all tile locations and selects one local replica of every tile assigned to this process.
+    /// Derives the same tile assignments on every process and borrows one local shard for each tile this process owns.
+    /// Fails if the runtime and save disagree on process identity or a tile has no usable local copy on its owner.
+    /// Replicas of a slice must represent the same value.
     fn new(
         directory: &CheckpointPath,
         parameters: &[(ParameterMetadata, &'o Array)],
@@ -123,7 +142,8 @@ impl<'o> ShardedCheckpoint<'o> {
             offset = end;
             digest.update(serde_json::to_vec(metadata).unwrap());
 
-            // Wait for the entire producer, including empty shards and replicas that this process will not write.
+            // A failed producer invalidates the save even if this process only holds empty shards or replicas it will
+            // skip. Wait for the execution and local buffers before filtering shards.
             array.block_until_ready().map_err(|error| conversion_error(path, error))?;
             let mut seen = HashSet::new();
             let mut parts = Vec::new();
@@ -132,8 +152,8 @@ impl<'o> ShardedCheckpoint<'o> {
                     continue;
                 }
 
-                // The first device in mesh order owns a replicated tile. Locally assigned values have no common device
-                // assignment, so the primary supplies them.
+                // Every process sees the same first replica in mesh order unless each chose its own devices. In that
+                // case only the primary supplies the value.
                 let owner = if array.is_locally_assigned() {
                     multiprocessing.primary_process().unwrap()
                 } else {
@@ -166,8 +186,9 @@ impl<'o> ShardedCheckpoint<'o> {
         Ok(Self { arrays, tiles })
     }
 
-    /// The tile at the origin determines the only regular grid that can hold one tile per chunk. Verify the remaining
-    /// tiles in mesh order, allowing shorter extents at the edges without subdividing irregular tiles.
+    /// Returns a regular chunk shape with one tile per chunk, or [`None`] for an unsplit array or an irregular grid.
+    /// The tile at the origin fixes the shape even if it appears later in mesh order. Only tiles touching the array
+    /// boundary may have shorter extents.
     fn shard_shape(&self, index: usize) -> Option<Vec<usize>> {
         let array = &self.arrays[index];
         let tiles = &self.tiles[array.name()].1;
@@ -187,7 +208,8 @@ impl<'o> ShardedCheckpoint<'o> {
             .then_some(shape)
     }
 
-    /// Tiles partition the array, so checking every start also checks the ends except at the array boundary.
+    /// Returns whether each chunk of `shape` belongs to a single tile. Tiles partition the array, so each internal end
+    /// is also a start. The outer edge can truncate a chunk.
     fn aligned(&self, index: usize, shape: &[usize]) -> bool {
         let array = &self.arrays[index];
         self.tiles[array.name()]
@@ -196,7 +218,8 @@ impl<'o> ShardedCheckpoint<'o> {
             .all(|tile| tile.slice.iter().zip(shape).all(|(range, &size)| range.start.is_multiple_of(size)))
     }
 
-    /// Stages only arrays that cannot be written directly. A staged file holds one tile in dense logical order.
+    /// Writes one dense temporary file per local tile for arrays that require staging. Without a [`ShardWriter`], all
+    /// arrays need staging. With one, stage an entire array if even one chunk crosses a tile boundary.
     fn stage_tiles(
         &self,
         parameters: &[(ParameterMetadata, &Array)],
@@ -228,7 +251,8 @@ impl<'o> ShardedCheckpoint<'o> {
         Ok(())
     }
 
-    /// Streams local tiles to their final ranges and distributes the chunks of staged arrays among the processes.
+    /// Writes local tiles directly when possible. For staged arrays, assigns whole chunks to processes in round-robin
+    /// order and reads this process's chunks from the temporary files. Finishes the writer before reporting success.
     fn write_tiles(
         &self,
         parameters: &[(ParameterMetadata, &Array)],
@@ -249,6 +273,8 @@ impl<'o> ShardedCheckpoint<'o> {
                 let Some(shard) = tile.local else { continue };
                 read_tile(shard, &parameters[index].0, array.data_type(), chunk_byte_size, |mut start, mut bytes| {
                     validate_chunk(array.data_type(), bytes)?;
+                    // One transfer can include several rows of a column shard. At each block boundary, skip the columns
+                    // owned by other writers before resuming in the next row.
                     while !bytes.is_empty() {
                         let offset = tile.global_offset(array.shape(), width, start);
                         let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
@@ -281,8 +307,8 @@ impl Checkpoint for ShardedCheckpoint<'_> {
         let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
         let mut bytes = read_buffer(name, length)?;
 
-        // Filtering any row-major interval to one tile preserves its order. Read the corresponding interval of each
-        // intersecting tile once, even when the requested bytes span many rows of a column-sharded matrix.
+        // A tile file keeps the global row-major order with other tiles' bytes omitted. A global range therefore
+        // intersects each file in at most one interval, even if it spans many rows of a column shard.
         for tile in tiles {
             let start = tile.local_offset(array, byte_range.start);
             let end = tile.local_offset(array, byte_range.end);
@@ -290,7 +316,8 @@ impl Checkpoint for ShardedCheckpoint<'_> {
                 continue;
             }
 
-            // A contiguous range (e.g., a row shard) can go straight into the output buffer.
+            // A range inside one contiguous block can go straight into the output. Otherwise read it once and scatter
+            // its blocks around the gaps that other tiles fill.
             let count = (end - start) as usize;
             if count <= tile.block_bytes - start as usize % tile.block_bytes {
                 let offset = tile.global_offset(array.shape(), width, start as usize) - byte_range.start as usize;
@@ -312,24 +339,25 @@ impl Checkpoint for ShardedCheckpoint<'_> {
     }
 }
 
-/// One distinct, nonempty rectangular slice of the global array.
+/// One distinct, non-empty rectangular slice of the global array.
 struct Tile<'o> {
-    /// Dense row-major bytes, in little-endian order.
+    /// Temporary path for this tile's dense row-major, little-endian bytes. Direct writes leave it unused.
     file: CheckpointPath,
 
-    /// Selected device buffer on the owning process.
+    /// Borrowed shard on the owning process, or [`None`] on every other process.
     local: Option<&'o ArrayShard>,
 
     /// Global bounds of the tile along each dimension.
     slice: &'o [Range<usize>],
 
-    /// Number of consecutive bytes that stay contiguous in the global array.
+    /// Bytes per contiguous block in the global array (e.g., one row of a column shard).
     block_bytes: usize,
 }
 
 impl Tile<'_> {
-    /// Counts tile bytes before a global byte boundary. Once a coordinate falls outside the slice, the corresponding
-    /// outer index contributes either all or none of the remaining inner dimensions.
+    /// Counts tile bytes before a global byte boundary, even if the boundary falls inside an element or outside the
+    /// tile. Once a coordinate leaves the slice, that index contributes either all or none of the inner dimensions. The
+    /// remaining coordinates can no longer change the count.
     fn local_offset(&self, array: &ArrayDescriptor, mut boundary: u64) -> u64 {
         let mut stride = array.byte_count();
         let mut offset = 0;
@@ -348,7 +376,7 @@ impl Tile<'_> {
         offset * width + if inside { boundary } else { 0 }
     }
 
-    /// Translates a tile byte offset into the corresponding offset in the global array.
+    /// Maps a byte in the dense tile to its position in the global array, preserving its offset within the element.
     fn global_offset(&self, shape: &[usize], width: usize, offset: usize) -> usize {
         let mut element = offset / width;
         let mut global = offset % width;
@@ -362,8 +390,9 @@ impl Tile<'_> {
     }
 }
 
-/// Every participant reaches the barrier even after a local error. A missing marker or a different assignment of tiles
-/// prevents every process from proceeding, including the one that would publish the checkpoint.
+/// Writes a marker only on success, then joins the phase barrier even on failure so peers can detect a missing marker.
+/// After the barrier, a failing process returns its own error. The others require one marker per process with the same
+/// agreement digest before proceeding, including the primary that would publish the checkpoint.
 fn complete<T>(
     directory: &CheckpointPath,
     phase: &str,
@@ -394,7 +423,9 @@ fn complete<T>(
     Ok(value)
 }
 
-/// Copies a tile in dense logical order, converting each chunk to the checkpoint byte order.
+/// Reads one tile in dense logical order and calls `consume` with each tile-relative byte offset and its little-endian
+/// bytes. Each copy finishes before `consume` runs. A transfer error, an unexpected byte count or an error from
+/// `consume` stops the read before the next copy.
 fn read_tile(
     shard: &ArrayShard,
     metadata: &ParameterMetadata,
@@ -421,8 +452,8 @@ fn read_tile(
     if length <= chunk_byte_size {
         write(0, shard.copy_to_host_bytes().map_err(|error| conversion_error(path, error))?, length)?;
     } else {
-        // A partial read copies raw bytes. A packed, transposed or padded buffer needs a layout conversion that PJRT
-        // only provides for whole-buffer copies.
+        // Partial reads copy raw bytes. PJRT converts packed, transposed or padded layouts only on whole-buffer copies,
+        // so check both the dimension order and the allocation size before reading any part of this tile.
         let buffer = shard.buffer().ok_or_else(|| conversion_error(path, "missing device buffer"))?;
         let specification = buffer.specification().map_err(|error| conversion_error(path, error))?;
         if specification.layout != Layout::dense_major_to_minor(shape.rank())

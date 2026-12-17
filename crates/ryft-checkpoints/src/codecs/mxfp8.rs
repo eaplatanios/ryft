@@ -1,5 +1,13 @@
-//! `MXFP8` codec, which stores every value as an 8-bit `e4m3` element with one power of two scale per block of 32
-//! values. Refer to the [module documentation](super) for the shared conventions.
+//! Encode and decode [block-scaled](super) `MXFP8` arrays on the host.
+//!
+//! Each block of 32 [`F8E4M3FN`](ryft_core::DataType::F8E4M3FN) elements shares one scale. [`encode_mxfp8`] stores the
+//! scale as a single biased exponent byte. [`decode_mxfp8`] subtracts the bias of 127 and multiplies each element by
+//! the resulting power of two. For example, a scale byte of `126` halves every element in the block.
+//!
+//! The encoder rounds the scale up to fit the largest magnitude in the block, as in
+//! [`BlockScaleRule::RoundUp`](ryft_core::BlockScaleRule::RoundUp). For a maximum of `448` the scale is `1`. Raising
+//! the maximum to `449` doubles the scale, even though the two maxima have the same exponent. Keeping only the exponent
+//! of the maximum would miss that change.
 
 use ryft_core::f8e4m3fn;
 
@@ -10,17 +18,18 @@ use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 /// Number of values that share one block scale in the `MXFP8` format.
 pub const MXFP8_BLOCK_SIZE: usize = 32;
 
-/// Decodes `MXFP8` values into `f32` values. Every value is computed as `element · 2^(exponent − 127)` in `f32`.
+/// Returns the decoded values in element order, computing `element · 2^(exponent − 127)` in `f32` for each value. A
+/// valid element and scale can still produce infinity if their product overflows `f32`.
 ///
 /// # Parameters
 ///
-///   - `elements`: `e4m3` element bytes, one per value.
-///   - `scale_exponents`: Biased exponent bytes of the power of two block scales, one per 32 values.
+///   - `elements`: One `F8E4M3FN` byte per value.
+///   - `scale_exponents`: One biased exponent byte per block of 32 values.
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::InvalidLayout`] if the number of values is not 32 times the number of block scales, and
-/// [`CodecError::InvalidEncoding`] if an element is not finite or if a scale exponent byte is `255`, which encodes NaN.
+/// Returns [`CodecError::InvalidLayout`] unless each scale has exactly 32 elements. Returns
+/// [`CodecError::InvalidEncoding`] for a NaN element or the reserved NaN exponent byte `255`.
 pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>, CodecError> {
     if scale_exponents.len().checked_mul(MXFP8_BLOCK_SIZE) != Some(elements.len()) {
         return Err(CodecError::InvalidLayout {
@@ -54,15 +63,20 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
     Ok(values)
 }
 
-/// Encodes `f32` values as `MXFP8`, returning the `e4m3` element bytes and the biased exponent bytes of the power of
-/// two block scales. The scale of a block is the smallest power of two that is at least `amax / 448`, where `amax` is
-/// the largest magnitude of the block, and it is clamped to `[2^-127, 2^127]`. Elements round to the nearest `e4m3`
-/// value with ties to even after being clamped to `±448`. The arithmetic mirrors the native reference kernels in `f32`.
+/// Quantizes `values` into `MXFP8` blocks. The first vector holds the element bytes and the second holds one biased
+/// exponent per block.
+///
+/// For each block of 32 values, let `amax` be its largest magnitude. The scale is the smallest power of two at least as
+/// large as `amax / 448`, clamped to `[2^-127, 2^127]`. An all-zero block uses `2^-127` (exponent byte `0`). A block
+/// containing infinity uses `2^127` (exponent byte `254`).
+///
+/// The encoder multiplies each value by the reciprocal scale in `f32`, clamps the result to `[-448, 448]` and rounds to
+/// the nearest `F8E4M3FN` element with ties to even.
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::InvalidLayout`] if the number of values is not a multiple of 32, and
-/// [`CodecError::InvalidValue`] if a value is NaN.
+/// Returns [`CodecError::InvalidLayout`] if the number of values is not a multiple of 32 and
+/// [`CodecError::InvalidValue`] if any value is NaN.
 pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     if !values.len().is_multiple_of(MXFP8_BLOCK_SIZE) {
         return Err(CodecError::InvalidLayout {
@@ -80,9 +94,12 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let maximum = block.iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
         let raw_scale = maximum * (1.0 / E4M3_MAXIMUM);
 
-        // Adding the mantissa mask to the bits of a positive value carries into the exponent exactly when the mantissa
-        // is not zero, which rounds the value up to a power of two.
+        // For a positive normal scale, adding the mantissa mask carries into the exponent only when the mantissa is
+        // nonzero. Exact powers of two keep their exponent and all other scales round up.
         let exponent = ((raw_scale.to_bits().wrapping_add(0x007f_ffff)) & 0x7f80_0000) >> 23;
+
+        // Exponent byte 255 encodes NaN. Byte 0 represents 2^-127, which is subnormal in `f32`, so constructing the
+        // scale from the exponent bits alone would give zero and an infinite reciprocal.
         let exponent = if raw_scale <= minimum_scale { 0 } else { exponent.min(254) };
         let scale = f32::from_bits(exponent << 23).max(minimum_scale);
         let inverse = if exponent == 0 { 127.0f32.exp2() } else { 1.0 / scale };
@@ -103,8 +120,8 @@ mod tests {
 
     use super::*;
 
-    /// Leading two blocks of the elements and scale exponents of one output row of both expert projections of layer 20,
-    /// expert 3, of the Inkling 2 Mini release, which are stored as `MXFP8`.
+    // The first two blocks of one output row from each expert projection in Inkling 2 Mini, layer 20, expert 3. Keep
+    // the released element and scale bytes together so each projection can round-trip independently.
     const MXFP8_W13_ROW: &[u8] = &[
         0xc0, 0x67, 0xee, 0x6d, 0x67, 0xdc, 0xe8, 0x70, 0x66, 0x6a, 0xea, 0xd8, 0x6c, 0x69, 0x6a, 0x67, 0x63, 0xf4,
         0x68, 0x66, 0x64, 0x7a, 0x70, 0xd3, 0x5d, 0xe8, 0xe4, 0x6d, 0xf4, 0x68, 0xf3, 0x52, 0xf7, 0x66, 0xe3, 0xec,
@@ -123,7 +140,7 @@ mod tests {
 
     #[test]
     fn test_decode_mxfp8() {
-        // Element bytes 0x38 (1), 0xc0 (-2), and 0x7e (448) with scale exponent byte 126 (i.e., one half).
+        // Exponent 126 halves the values encoded by `0x38`, `0xc0` and `0x7e` (i.e., 1, -2 and 448).
         let mut elements = [0u8; 32];
         elements[..3].copy_from_slice(&[0x38, 0xc0, 0x7e]);
         let values = decode_mxfp8(&elements, &[126]).unwrap();
@@ -152,14 +169,13 @@ mod tests {
         let values = decode_mxfp8(MXFP8_W13_ROW, MXFP8_W13_ROW_SCALES).unwrap();
         assert_eq!(values.len(), 64);
 
-        // The first element byte is 0xc0 (i.e., -2) and the first scale exponent byte is 0x73 (i.e., 2^-12).
+        // The first element, `0xc0`, encodes -2. The scale byte `0x73` gives an exponent of 115 - 127 = -12.
         assert_eq!(values[0], -2.0 * (-12.0f32).exp2());
     }
 
     #[test]
     fn test_encode_mxfp8() {
-        // A block whose largest magnitude is 448 has a unit scale, and one whose largest magnitude is just above 448
-        // needs the next power of two.
+        // Crossing 448 doubles the scale even though 449 still rounds back to 448 on reconstruction.
         let mut values = [0.0f32; 64];
         values[..3].copy_from_slice(&[448.0, -1.0, 0.0625]);
         values[32..35].copy_from_slice(&[449.0, -2.0, 0.125]);
@@ -168,7 +184,7 @@ mod tests {
         assert_eq!(elements[..3], [0x7e, 0xb8, 0x18]);
         assert_eq!(decode_mxfp8(&elements, &scale_exponents).unwrap()[32..35], [448.0, -2.0, 0.125]);
 
-        // An all-zero block uses the smallest scale.
+        // Exponent byte 0 selects the smallest scale even when every element is zero.
         assert_eq!(encode_mxfp8(&[0.0; 32]), Ok((vec![0x00; 32], vec![0])));
 
         assert_eq!(
@@ -183,8 +199,7 @@ mod tests {
 
     #[test]
     fn test_encode_mxfp8_released_weights() {
-        // Decoding released weights and encoding them again reproduces the released bytes exactly, for both expert
-        // projections.
+        // Compare both byte streams so a different scale cannot hide behind the same decoded values.
         for (elements, scale_exponents) in [(MXFP8_W13_ROW, MXFP8_W13_ROW_SCALES), (MXFP8_W2_ROW, MXFP8_W2_ROW_SCALES)]
         {
             let values = decode_mxfp8(elements, scale_exponents).unwrap();

@@ -1,26 +1,26 @@
-//! Host codecs for block-scaled low precision arrays as checkpoints store them and as native kernels compute them.
+//! Convert between the block-scaled bytes in a checkpoint and `f32` values on the host.
 //!
-//! Two formats are covered. **`NVFP4`** stores every value as a 4-bit `e2m1` element (i.e., one of `±{0, 0.5, 1, 1.5,
-//! 2, 3, 4, 6}`), every block of 16 consecutive values shares one 8-bit `e4m3` scale, and a group of blocks (e.g., one
-//! expert of a weight array or one token of an activation array) shares one `f32` outer scale, so that a value decodes
-//! as `element · block_scale · outer_scale`. **`MXFP8`** stores every value as an 8-bit `e4m3` element, and every block
-//! of 32 consecutive values shares one power of two scale that is stored as a biased exponent byte, so that a value
-//! decodes as `element · 2^(exponent − 127)`.
+//! To import a weight array, read the element bytes and the scale bytes in the same block order. Each scale applies to
+//! a fixed number of consecutive elements. The checkpoint format determines how to combine them.
 //!
-//! The functions of this module operate on host byte slices in the layouts of released checkpoints. Packed `NVFP4`
-//! elements hold two 4-bit codes per byte with the first value in the low nibble, and bit 3 of a code is its sign. They
-//! serve three purposes. Importers use the decoders to expand packed weights into floating-point parameters. Exporters
-//! use the encoders to pack trained weights again. Tests use both to check the quantizers that models stage into
-//! compiled programs (i.e., [`BlockQuantize`](ryft_core::BlockQuantize) and
-//! [`block_scaled_dot`](ryft_core::block_scaled_dot)). The encoders therefore mirror the arithmetic of the native
-//! reference kernels operation by operation in `f32`.
+//! - In [`NVFP4`](nvfp4), eight packed bytes hold 16 elements. Each block has one scale byte. A group of blocks, such
+//!   as the weights of one expert or the activations of one token, also shares an `f32` outer scale. Pass one group at
+//!   a time to [`decode_nvfp4`] to compute `(element · block_scale) · outer_scale`.
+//! - In [`MXFP8`](mxfp8), each block holds 32 element bytes and one biased exponent byte. [`decode_mxfp8`] computes
+//!   `element · 2^(exponent − 127)` for each element in the block.
 //!
-//! The encoders implement the rules that were verified to reproduce the bytes of the Inkling 2 Mini release exactly.
-//! `NVFP4` block scales map the largest magnitude of a block to the largest element magnitude (i.e., `6`), optionally
-//! choosing instead the scale that maps it to `4` when that lowers the reconstruction error of the block
-//! ([`Nvfp4ScaleSelection::FourOverSix`]). `MXFP8` block scales are the smallest power of two that keeps every scaled
-//! value of the block within the largest element magnitude (i.e., `448`), which differs from the power of two that
-//! keeps only the exponent of the largest value.
+//! To export trained weights, use [`encode_nvfp4`] or [`encode_mxfp8`] to produce separate vectors of element and scale
+//! bytes. Keep the outer scale for each `NVFP4` group alongside those vectors. Quantization can lose precision even
+//! when a block fits in the available range.
+//!
+//! For `NVFP4` weights, [`Nvfp4ScaleSelection::Six`] targets a maximum element magnitude of `6`. For activations,
+//! [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error. For
+//! `MXFP8`, the encoder rounds the scale up to the smallest power of two that fits the block.
+//!
+//! The encoders follow the native reference kernels' `f32` operation order. This makes them useful for checking
+//! [`BlockQuantize`](ryft_core::BlockQuantize) and [`block_scaled_dot`](ryft_core::block_scaled_dot) in compiled
+//! programs. The scale rules reproduce the bytes of the Inkling 2 Mini release. The tests decode blocks from both
+//! expert projections and check that encoding them again reproduces every element and scale byte.
 
 use std::sync::LazyLock;
 
@@ -38,7 +38,7 @@ pub use nvfp4::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Error returned when a block-scaled array cannot be decoded or encoded.
+/// Describes a mismatch in block lengths, an invalid byte encoding or a value the codec cannot represent.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CodecError {
     #[error("invalid block-scaled layout: {message}")]
@@ -51,9 +51,9 @@ pub enum CodecError {
     InvalidValue { message: String },
 }
 
-/// Largest finite magnitude of the `e4m3` format, which bounds `NVFP4` block scales and `MXFP8` elements.
+/// Largest finite `F8E4M3FN` magnitude for both `NVFP4` block scales and `MXFP8` elements.
 const E4M3_MAXIMUM: f32 = 448.0;
 
-/// Values of the 256 `e4m3` bytes, indexed by byte. The two NaN encodings decode to NaN.
+/// Maps each `F8E4M3FN` byte to its `f32` value. Both `0x7f` and `0xff` map to NaN.
 static E4M3_VALUES: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|byte| f8e4m3fn::from_bits(byte as u8).to_f32()));

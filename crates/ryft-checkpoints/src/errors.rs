@@ -1,4 +1,7 @@
-//! Error type of `ryft-checkpoints`.
+//! Diagnose a failed checkpoint operation.
+//!
+//! Inspect [`CheckpointError`] to distinguish a missing named value from an unfinished checkpoint, a request that does
+//! not match the stored arrays, or a failure in storage or synchronization.
 
 use std::path::Path;
 
@@ -9,8 +12,13 @@ use crate::CodecError;
 
 // TODO(eaplatanios): Review this module.
 
-/// Error returned when saving, restoring, validating, importing, or deleting a checkpoint, or when synchronizing the
-/// threads or processes that participate in a save.
+/// A failure while saving, loading, validating, importing or deleting a checkpoint, including failures in a background
+/// thread or at a process barrier.
+///
+/// A save can fail after publication, for example in
+/// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize). Use
+/// [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized) to check whether readers can see the checkpoint.
+/// If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
@@ -79,12 +87,12 @@ pub enum CheckpointError {
 }
 
 impl CheckpointError {
-    /// Creates a [`CheckpointError::Io`] for a failed access of `path`.
+    /// Creates a [`CheckpointError::Io`] with the affected path so callers can identify the file.
     pub(crate) fn from_io_error(path: &Path, error: std::io::Error) -> Self {
         Self::Io { path: path.display().to_string(), message: error.to_string() }
     }
 
-    /// Preserves the original error and reports a second failure during cleanup or reloading.
+    /// Keeps the original error if recovery succeeded. Otherwise pairs it with the second error in [`Self::Recovery`].
     pub(crate) fn with_recovery(self, recovery: Result<(), Self>) -> Self {
         match recovery {
             Ok(()) => self,

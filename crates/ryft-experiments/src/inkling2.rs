@@ -427,11 +427,11 @@ impl<'o> Inkling2Trainer<'o> {
                 .into());
             }
         };
-        let abstract_state = state
+        let structure = state
             .clone()
             .map_parameters(|array| ArrayType::new(array.data_type(), array.shape().into()))
             .map_err(CheckpointError::from)?;
-        self.state = Some(checkpointer.load(Some(step), abstract_state)?);
+        self.state = Some(checkpointer.load(Some(step), structure)?);
         self.step_count = step as usize;
         Ok(step)
     }

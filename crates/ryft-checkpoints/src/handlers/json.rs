@@ -1,4 +1,8 @@
-//! JSON storage for small values such as training configurations, data iterator states, and step counters.
+//! Store a small value such as a training configuration, iterator position or step counter alongside the arrays.
+//!
+//! For example, if you pair a value named `config` with the default [`JsonHandler`] in
+//! [`Checkpointables`](crate::Checkpointables), the handler writes `config/metadata`. To use `config/settings.json`
+//! instead, pass just `"settings.json"` to [`JsonHandler::new`].
 
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::metadata::{read_json, write_json};
@@ -7,8 +11,8 @@ use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
 
-/// [`CheckpointableHandler`] that stores one [`serde_json::Value`] as a pretty-printed JSON file. Pass `()` to load it
-/// because the JSON describes the value completely.
+/// Stores one [`serde_json::Value`] as pretty-printed JSON. Only the primary process writes the file. To read it, use
+/// the same file name and pass `()` to [`CheckpointableLoader::load`]. The file describes the entire value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsonHandler {
     /// Name of the JSON file in the checkpointable directory.
@@ -16,14 +20,15 @@ pub struct JsonHandler {
 }
 
 impl JsonHandler {
-    /// Name of the JSON file that [`Self::default`] uses.
+    /// File name used by [`Self::default`] when you do not specify one.
     pub const DEFAULT_FILENAME: &str = "metadata";
 
-    /// Creates a handler that stores its JSON file directly in the checkpointable directory.
+    /// Creates a handler that stores `filename` directly inside the named value's directory.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if `filename` is not a single normal path component.
+    /// Returns [`CheckpointError::InvalidArgument`] unless `filename` is a single normal path component. For example,
+    /// `config.json` is valid, but `../config.json` and `settings/config.json` are not.
     pub fn new(filename: &str) -> Result<Self, CheckpointError> {
         if !is_child_name(filename) {
             return Err(CheckpointError::InvalidArgument {
@@ -60,7 +65,7 @@ impl CheckpointableSaver<serde_json::Value> for JsonHandler {
         checkpointable: &serde_json::Value,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        // Every process holds the whole value, so the primary process writes it.
+        // A single JSON file represents the whole value. Letting replicas write it too would race the primary.
         if !multiprocessing.is_primary() {
             return Ok(());
         }
@@ -71,8 +76,8 @@ impl CheckpointableSaver<serde_json::Value> for JsonHandler {
 impl CheckpointableLoader<()> for JsonHandler {
     type Output = serde_json::Value;
 
-    fn load(&self, directory: &CheckpointPath, abstract_checkpointable: ()) -> Result<Self::Output, CheckpointError> {
-        let () = abstract_checkpointable;
+    fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
+        let () = input;
         read_json(&directory.join(&self.filename))
     }
 }
@@ -93,7 +98,7 @@ mod tests {
         assert_eq!(JsonHandler::default().filename(), "metadata");
         assert_eq!(JsonHandler::default().name(), "JsonHandler");
 
-        // A checkpoint must never share its JSON file with another checkpoint.
+        // The file must stay directly inside this value's directory on both Unix and Windows.
         for filename in ["", ".", "..", "/config", "../config", "a/b", r"a\b"] {
             assert_eq!(
                 JsonHandler::new(filename),
@@ -118,7 +123,7 @@ mod tests {
         );
         assert_eq!(handler.load(&directory, ()), Ok(checkpointable));
 
-        // Processes other than the primary one write nothing.
+        // A secondary process must leave the directory untouched.
         let secondary = MultiprocessingOptions::new(1, 2).unwrap();
         assert_eq!(JsonHandler::new("other.json").unwrap().save(&directory, &json!(1), &secondary), Ok(()));
         assert!(!temporary.path().join("other.json").exists());

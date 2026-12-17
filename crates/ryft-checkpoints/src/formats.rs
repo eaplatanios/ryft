@@ -1,14 +1,20 @@
-//! Storage formats for the named arrays of a checkpointable.
+//! Choose how to store the named arrays of a checkpointable.
 //!
-//! An [`ArrayFormat`] writes named arrays into a directory and opens it as a [`Checkpoint`] that reads the arrays on
-//! demand. The [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format selected at runtime by
-//! [`Context::array_format`](crate::Context::array_format).
+//! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr` to
+//! use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
 //!
-//! The writer receives all names and types first so it can write a header. [`ArrayFormat::write`] then requests one
-//! host [`Array`] at a time. Distributed saves write disjoint ranges with [`ArrayFormat::shard_writer`] or stream
-//! staged tiles with [`ArrayFormat::write_from_checkpoint`]. The default `safetensors` feature provides
-//! `SafetensorsFormat`, which writes a single file. The `zarr` feature provides `ZarrFormat`, which writes one Zarr
-//! version 3 group with an array per parameter.
+//! Select an [`ArrayFormat`] at runtime with [`Context::with_array_format`](crate::Context::with_array_format). The
+//! [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format from
+//! [`Context::array_format`](crate::Context::array_format) for both saving and loading.
+//!
+//! On save, [`ArrayFormat::write`] receives all names and types up front so it can write a header. It then requests one
+//! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns a [`Checkpoint`] that lists the arrays and reads
+//! their contents on demand.
+//!
+//! A distributed save can avoid collecting entire arrays on one process. Each process asks
+//! [`ArrayFormat::shard_writer`] for a writer and fills the ranges it owns. If the format cannot accept these writes,
+//! the processes stage their tiles in temporary files. [`ArrayFormat::write_from_checkpoint`] can then read the tiles
+//! as one checkpoint and stream them into the chosen format.
 
 use std::borrow::Cow;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
@@ -24,32 +30,34 @@ use crate::{ArrayDescriptor, ArraySpecification, Checkpoint, CheckpointError, Ch
 
 // TODO(eaplatanios): Review this module.
 
-/// Storage format of the arrays of one checkpointable. Refer to the [module documentation](self) for how formats are
-/// used. Formats are [`Send`] and [`Sync`], so a [`Context`](crate::Context) that holds one can save on a background
-/// thread.
+/// Writes the named arrays of one checkpointable to a directory and opens them for reading.
+///
+/// A [`Context`](crate::Context) can share the format with a background save because every format implements [`Send`]
+/// and [`Sync`]. See the [module documentation](self) for how to select a format and how distributed saves use it.
 pub trait ArrayFormat: Send + Sync {
-    /// Returns the format name recorded in the [`ParameterizedMetadata`](crate::ParameterizedMetadata) of a saved
-    /// parameter structure.
+    /// Returns the name that [`ParameterizedMetadata`](crate::ParameterizedMetadata) records for this format.
     fn name(&self) -> &'static str;
 
-    /// Returns a key that must agree across processes saving shards together. Formats with options that affect how
-    /// files are laid out or which process writes them must include those options in the key.
+    /// Returns the key that processes compare before writing their shards. The default is [`Self::name`]. Include any
+    /// options that affect the file layout or the assignment of files to processes so peers detect a mismatch.
     fn distributed_write_key(&self) -> String {
         self.name().to_string()
     }
 
-    /// Opens a writer for the disjoint ranges owned by this process in a new checkpoint. Every process sees the same
-    /// dense `arrays` in order. Only the primary writes the headers and metadata. All processes must finish opening
-    /// their writers before any of them calls [`ShardWriter::write_at`]. On sequential storage, a writer can require
-    /// whole chunks with [`ShardWriter::chunk_shape`]. For each array index, `shard_shape` suggests the chunk shape for
-    /// a regular grid with one chunk per distinct shard, or [`None`] when there is no such split. Shards at the edges
-    /// of the grid can be smaller.
+    /// Opens a writer for this process's share of a new checkpoint. All processes receive the same dense `arrays` in
+    /// the same order. Only the primary writes headers and metadata. Wait for every process to open its writer before
+    /// calling [`ShardWriter::write_at`].
     ///
-    /// Returning [`None`] without writing anything selects staging followed by [`Self::write_from_checkpoint`].
+    /// On sequential storage, a writer can require one process to write each complete chunk by returning a shape from
+    /// [`ShardWriter::chunk_shape`]. For each array index, `shard_shape` suggests a regular grid with one chunk per
+    /// distinct shard. Edge shards can be smaller. The callback returns [`None`] if there is no such split.
+    ///
+    /// All processes must agree on whether to use a writer. The default returns `Ok(None)` without writing anything. In
+    /// that case the caller stages all tiles before calling [`Self::write_from_checkpoint`].
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the arrays cannot be stored or preparing the files fails.
+    /// Returns a [`CheckpointError`] if the format cannot store the arrays or prepare the files.
     fn shard_writer(
         &self,
         directory: &CheckpointPath,
@@ -61,21 +69,23 @@ pub trait ArrayFormat: Send + Sync {
         Ok(None)
     }
 
-    /// Writes the arrays that `specifications` describe into `directory`, in order. Implementations may use the names
-    /// and types of all arrays before they produce any of them, and then call `produce` with the index of every entry
-    /// of `specifications` exactly once and in order, dropping each produced array before producing the next.
+    /// Writes the arrays to `directory` in specification order.
+    ///
+    /// The format can inspect all names and types before requesting any data. On a successful write, it calls `produce`
+    /// exactly once per index, in order, and drops each result before requesting the next. This lets the caller reuse
+    /// host memory when copying parameters from a device.
     ///
     /// # Parameters
     ///
-    ///   - `directory`: Destination of the checkpointable. On file systems with real directories it already exists.
-    ///   - `specifications`: Name and type of every array, in order.
-    ///   - `produce`: Function that returns the array of the entry of `specifications` with the provided index.
+    ///   - `directory`: Destination for this checkpointable. On file systems with real directories it already exists.
+    ///   - `specifications`: Name and type of each array, in order.
+    ///   - `produce`: Returns the borrowed or owned host array for the requested index in `specifications`.
     ///
     /// # Errors
     ///
-    /// Returns the first error of `produce`, [`CheckpointError::InvalidArray`] if a specification cannot be stored in
-    /// this format or a produced array does not have its specified type, [`CheckpointError::Program`] for invalid
-    /// element encodings, and [`CheckpointError::Io`] if writing fails.
+    /// Propagates the first error from `produce`. Returns [`CheckpointError::InvalidArray`] for an unsupported
+    /// specification or an array whose type differs from its specification, [`CheckpointError::Program`] for invalid
+    /// element encodings and [`CheckpointError::Io`] if writing fails.
     fn write<'o>(
         &self,
         directory: &CheckpointPath,
@@ -83,15 +93,17 @@ pub trait ArrayFormat: Send + Sync {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError>;
 
-    /// Writes the arrays of `checkpoint` into `directory` using reads of at most `chunk_byte_size` bytes. Every
-    /// participating process calls this function with the same source. The format assigns each output file to one
-    /// writer. The default implementation delegates to [`Self::write`] on the primary process when each array fits in
-    /// one chunk. Formats that support larger arrays can stream them with [`Checkpoint::read_bytes`].
+    /// Copies `checkpoint` into `directory` using source reads of at most `chunk_byte_size` bytes. An output chunk can
+    /// be larger than this limit if the writer fills it in several reads.
+    ///
+    /// Every participating process calls this function with the same source. The format assigns each output file to one
+    /// writer. By default, only the primary writes. It checks that every array fits in a single read before calling
+    /// [`Self::write`]. Override this function to stream larger arrays with [`Checkpoint::read_bytes`].
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::write`] and [`Checkpoint::read_bytes`], or [`CheckpointError::InvalidArgument`] if
-    /// the format cannot write the arrays within the specified limit.
+    /// Propagates errors from [`Self::write`] and [`Checkpoint::read`], including [`Checkpoint::read_bytes`] failures.
+    /// Returns [`CheckpointError::InvalidArgument`] if the format cannot write the arrays within the specified limit.
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
@@ -114,44 +126,51 @@ pub trait ArrayFormat: Send + Sync {
         })
     }
 
-    /// Opens the arrays that [`Self::write`] wrote into `directory`.
+    /// Opens the arrays in `directory` for reading. The returned [`Checkpoint`] owns the descriptors and can read
+    /// individual arrays without borrowing the format. Opening a checkpoint need not read the array contents.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the stored arrays cannot be read, and the validation errors of the format if
-    /// they are not stored in it.
+    /// Returns [`CheckpointError::Io`] if opening the files fails. Invalid metadata produces a validation error
+    /// specific to the format. Missing or damaged array data can still cause a later read to fail.
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError>;
 }
 
-/// Writes disjoint ranges of the arrays passed to [`ArrayFormat::shard_writer`]. Across all processes, the writes must
-/// cover every byte of each array exactly once.
+/// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].
+///
+/// The callers must coordinate so their writes cover each logical byte exactly once across all processes. Check
+/// [`Self::chunk_shape`] before assigning ranges and call [`Self::finish`] on every writer before publication.
 pub trait ShardWriter {
-    /// Returns the shape of the chunks of array `index` that each require a single writer, or [`None`] for arbitrary
-    /// ranges. Use either the suggested shard shape or chunks split only along the leading dimension. The shape must
-    /// have a positive extent for each dimension and remain fixed for the lifetime of the writer. Each process streams
-    /// one complete chunk at a time in logical row-major order. The writer supplies any padding at the edges.
+    /// Returns [`None`] if callers can write arbitrary disjoint ranges of array `index`. Otherwise the shape specifies
+    /// the chunks that each require a single writer. Stream one complete chunk at a time in logical row-major order.
+    /// The writer supplies any padding at the edges.
+    ///
+    /// Implementations must use the suggested shard shape or split only the leading dimension. Every chunk extent must
+    /// be positive and the shape must remain fixed for the lifetime of the writer.
     fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
         let _ = index;
         None
     }
 
-    /// Writes logical row-major, little-endian `bytes` at byte `offset` within array `index`.
+    /// Writes `bytes` in little-endian, row-major order. The byte `offset` starts at zero for each array `index` and
+    /// excludes file headers and chunk padding.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if the index or range is out of bounds or a sequential write is out
-    /// of order, or the error of the file system if the write fails.
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid index, an out-of-bounds range or a sequential write
+    /// out of order. Propagates file system errors.
     fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError>;
 
-    /// Completes this process's writes before the checkpoint can be published.
+    /// Consumes the writer and finishes this process's writes. Other processes may still have writes in progress.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if finishing a file fails.
+    /// Returns a [`CheckpointError`] if a sequential chunk is incomplete or finishing a file fails.
     fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
 }
 
-/// Checks the entire range before the first byte is written, even if it spans several files.
+/// Checks the index and the entire range before a write spanning several files can modify the first one. A missing
+/// `size` indicates an invalid index. A zero-length write at the end of an array is valid.
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 pub(crate) fn validate_shard_write(
     index: usize,
@@ -172,8 +191,10 @@ pub(crate) fn validate_shard_write(
     Ok(())
 }
 
-/// Streams assigned chunks from an existing checkpoint in bounded reads. The caller can continue the assignment across
-/// arrays by reusing the same iterator of process indices.
+/// Streams the chunks of array `index` assigned to `process`. Each source read is at most `chunk_byte_size` bytes.
+///
+/// Supply one process index in `owners` per chunk, including chunks that other processes write. Reuse the iterator
+/// across arrays to continue a round-robin assignment. Empty arrays consume no entries.
 #[cfg(any(feature = "zarr", feature = "xla"))]
 pub(crate) fn write_chunks(
     writer: &mut dyn ShardWriter,
@@ -188,7 +209,8 @@ pub(crate) fn write_chunks(
         return Ok(());
     }
 
-    // Only leading-axis chunks can require assembly from several shards.
+    // A chunk matching a shard goes straight to its owner. The only chunks left to assemble from staged tiles split
+    // along the leading dimension, so each is one contiguous range in the logical array.
     let size = writer
         .chunk_shape(index)
         .filter(|shape| shape.get(1..) == array.shape().get(1..))
@@ -210,7 +232,8 @@ pub(crate) fn write_chunks(
     Ok(())
 }
 
-/// Reads a logical byte range, validating each piece before handing it to the writer.
+/// Reads `byte_range` in pieces of at most `chunk_byte_size` bytes. Checks each piece's length and encoding before
+/// calling `write` with its offset relative to the array. An error stops the transfer after any earlier writes.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn read_array_range(
     checkpoint: &dyn Checkpoint,
@@ -243,8 +266,8 @@ pub(crate) fn read_array_range(
     Ok(())
 }
 
-/// Checks the encodings of elements read as raw bytes. Only booleans and sub-byte types have invalid byte encodings,
-/// and each of their elements occupies a full byte in the checkpoint.
+/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint, so a read can
+/// start or end at any byte. All bit patterns are valid for the other supported types.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
     if data_type == DataType::Boolean || data_type.bit_width() < 8 {
@@ -264,8 +287,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// [`ArrayFormat`] that stores every array in a file of its own and lists the arrays in [`Self::INDEX_FILE_NAME`],
-    /// which exercises the format abstraction in every feature configuration.
+    /// Exercises [`ArrayFormat`] even when all optional formats are disabled. Each array has a separate file and
+    /// [`Self::INDEX_FILE_NAME`] lists them in write order.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub(crate) struct TestFormat;
 
@@ -316,28 +339,28 @@ pub(crate) mod tests {
         }
     }
 
-    /// Entry of the index file of a [`TestFormat`].
+    /// Describes one file in the [`TestFormat`] index. Its position in the index determines the file name.
     #[derive(Serialize, Deserialize)]
     struct TestIndexEntry {
         /// Name of the array.
         name: String,
 
-        /// Data type tag of the array.
+        /// Tag used to recover the element type.
         data_type: String,
 
         /// Shape of the array.
         shape: Vec<usize>,
 
-        /// Number of bytes of the stored array.
+        /// File size in bytes, used to compute the next array's offset.
         byte_count: u64,
     }
 
-    /// Arrays that a [`TestFormat`] stored in one directory.
+    /// Reads the files in a [`TestFormat`] directory by logical array name.
     struct TestCheckpoint {
         /// Directory that holds the arrays.
         directory: CheckpointPath,
 
-        /// Descriptors of the arrays, whose byte ranges follow each other in the listed order.
+        /// Consecutive byte ranges in index order, as if all arrays occupied one file.
         descriptors: Vec<ArrayDescriptor>,
     }
 

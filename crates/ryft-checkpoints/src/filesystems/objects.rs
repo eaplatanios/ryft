@@ -1,25 +1,33 @@
-//! Object stores, which store checkpoints through the [`object_store`] crate and are available with the `object-store`
-//! feature.
+//! Use [`ObjectStoreFileSystem`] to save a checkpoint through an [`ObjectStore`]. Enable `object-store` on
+//! `ryft-checkpoints` and the feature for your provider on [`object_store`] (e.g., `aws` for Amazon S3, `gcp` for
+//! Google Cloud Storage or `azure` for Azure Blob Storage).
 //!
-//! [`ObjectStoreFileSystem`] adapts any [`ObjectStore`] (e.g., Amazon S3, Google Cloud Storage, or Azure Blob Storage,
-//! which downstream crates enable through the `aws`, `gcp`, and `azure` features of `object_store`) to the
-//! [`FileSystem`] contract. Each component of a path becomes one percent-encoded key segment below an optional prefix.
-//! Listings decode these segments and skip keys that cannot be addressed through a single child name.
+//! # Paths and Publication
 //!
-//! A directory exists when an object exists below it. Creating a directory does nothing, and removing or renaming a
-//! directory removes or copies every object below it. Renames are therefore not atomic, and checkpoints in object
-//! stores are finalized with commit files (see [`Atomicity::CommitFile`](crate::Atomicity::CommitFile)).
+//! Each file becomes one object. [`ObjectStoreFileSystem::with_prefix`] lets you keep a run under a key such as
+//! `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
+//! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
 //!
-//! A [`FileWriter`] buffers up to 64 MiB. It uploads smaller files in a single request and larger files through
-//! [`MultipartUpload`], waiting for each part before buffering the next one. Only [`FileWriter::finish`] publishes the
-//! object. Dropping an unfinished writer attempts to abort its upload.
+//! Creating a directory only checks the path. A directory appears when an object exists below its prefix. The store
+//! root always exists. Removing a directory deletes all objects below it, including keys that listings skip. Renaming
+//! copies each object before deleting the originals. A failed copy can leave a partial destination, and a failed
+//! deletion can leave part of the source behind.
 //!
-//! The `object_store` API is asynchronous, while the API of this crate is synchronous. Every file system owns a private
-//! single threaded [Tokio](https://tokio.rs) runtime that it runs each operation on to completion. A call made from
-//! within the asynchronous context of another Tokio runtime (where blocking that runtime would panic) runs the
-//! operation on a scoped helper thread instead, so the file system can be used from anywhere, but callers inside an
-//! asynchronous context should still prefer to move checkpointing to a blocking task, because the call blocks its
-//! thread until the operation completes.
+//! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish a
+//! checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
+//!
+//! # Completing an Upload
+//!
+//! A [`FileWriter`] buffers up to 64 MiB. If the whole file fits, [`FileWriter::finish`] sends it in one request. For a
+//! larger file, the writer starts a [`MultipartUpload`] and waits for each part before buffering the next. Only
+//! `finish` publishes the object. Dropping an unfinished writer attempts to abort any multipart upload.
+//!
+//! # Calling From Async Code
+//!
+//! [`FileSystem`] calls are synchronous. The file system drives the asynchronous object store on a private
+//! single-threaded [Tokio](https://tokio.rs) runtime shared with its writers. Inside another Tokio runtime it uses a
+//! scoped helper thread to avoid nesting blocking runtime calls, which could panic. The caller still waits for that
+//! thread. In async code, move checkpointing to a blocking task so other tasks can keep running.
 
 use std::fmt::{Debug, Formatter};
 use std::future::poll_fn;
@@ -39,27 +47,27 @@ use crate::filesystems::{FileSystem, FileWriter, buffer_range, validate_range, v
 
 // TODO(eaplatanios): Review this module.
 
-/// [`FileSystem`] over an [`ObjectStore`], which stores every file as one object. Refer to the
-/// [module documentation](self) for how paths map to keys, what is not atomic, and how the asynchronous object store is
-/// driven.
+/// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes.
+/// See the [module documentation](self) for how paths map to keys, how readers recognize a complete checkpoint and when
+/// calls block.
 #[derive(Clone)]
 pub struct ObjectStoreFileSystem {
-    /// Object store that holds the objects.
+    /// Shared client for all object requests, including uploads that outlive the original file system handle.
     store: Arc<dyn ObjectStore>,
 
-    /// Key prefix of every object, which is the root key when there is no prefix.
+    /// Base key for checkpoint paths. Defaults to the store root.
     prefix: ObjectPath,
 
-    /// Runtime shared with writers until the last owner takes it for shutdown.
+    /// Clones and writers share this runtime. The last owner takes it during shutdown.
     runtime: Option<Arc<Runtime>>,
 }
 
 impl ObjectStoreFileSystem {
-    /// Creates a new [`ObjectStoreFileSystem`] over `store` without a key prefix.
+    /// Creates an [`ObjectStoreFileSystem`] rooted at `store` with a private runtime and no key prefix.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the runtime that drives the object store cannot be created.
+    /// Returns [`CheckpointError::Io`] if the runtime cannot be created.
     pub fn new(store: Arc<dyn ObjectStore>) -> Result<Self, CheckpointError> {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -68,12 +76,12 @@ impl ObjectStoreFileSystem {
         Ok(Self { store, prefix: ObjectPath::ROOT, runtime: Some(Arc::new(runtime)) })
     }
 
-    /// Returns this file system with every key below `prefix` (e.g., `team/checkpoints`).
+    /// Replaces the key prefix. For example, with prefix `team/checkpoints`, writing `run/1/state` creates the object
+    /// `team/checkpoints/run/1/state`.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if `prefix` is not a valid object key (e.g., because it has empty
-    /// segments).
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid key prefix, such as `a//b` with an empty segment.
     pub fn with_prefix(mut self, prefix: &str) -> Result<Self, CheckpointError> {
         self.prefix = ObjectPath::parse(prefix).map_err(|error| CheckpointError::InvalidArgument {
             message: format!("`{prefix}` is not a valid object key prefix: {error}"),
@@ -81,20 +89,20 @@ impl ObjectStoreFileSystem {
         Ok(self)
     }
 
-    /// Returns the object store that holds the objects.
+    /// Returns the underlying store. Direct requests to the store must include the prefix themselves.
     #[inline]
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
     }
 
-    /// Returns the key prefix of every object, which is empty when there is no prefix.
+    /// Returns the key prefix, or the empty string for the store root.
     #[inline]
     pub fn prefix(&self) -> &str {
         self.prefix.as_ref()
     }
 
-    /// Returns the key of the object at `path`, which appends one key segment per normal path component to the prefix.
-    /// Root and current directory components are ignored.
+    /// Appends one encoded segment to the prefix per normal path component. Ignore the root and `.` so that an absolute
+    /// path still starts below the prefix. Reject `..`, platform prefixes and names that are not valid Unicode.
     fn key(&self, path: &Path) -> Result<ObjectPath, CheckpointError> {
         let mut key = self.prefix.clone();
         for component in path.components() {
@@ -112,8 +120,8 @@ impl ObjectStoreFileSystem {
         Ok(key)
     }
 
-    /// Returns the keys of every object strictly below the directory key `key`, found by walking the listing of every
-    /// directory level.
+    /// Walks the directory tree to collect every key strictly below `key`. Removal and rename need even the keys that
+    /// cannot be decoded as checkpoint names.
     fn keys_below(&self, key: &ObjectPath) -> Result<Vec<ObjectPath>, ObjectStoreError> {
         let mut keys = Vec::new();
         let mut pending = vec![key.clone()];
@@ -126,8 +134,8 @@ impl ObjectStoreFileSystem {
         Ok(keys)
     }
 
-    /// Runs `future` to completion on the runtime of this file system. Within the asynchronous context of another Tokio
-    /// runtime, the runtime runs on a scoped helper thread, because blocking that context would panic.
+    /// Runs `future` to completion. If the caller already has a Tokio runtime, a scoped thread drives our runtime so
+    /// the two runtimes never nest on one thread.
     fn block_on<F: Send + Future<Output: Send>>(&self, future: F) -> F::Output {
         let runtime = self.runtime.as_ref().unwrap();
         if Handle::try_current().is_ok() {
@@ -139,7 +147,7 @@ impl ObjectStoreFileSystem {
         }
     }
 
-    /// Returns the [`CheckpointError::Io`] for a failed access of `path` with the provided message.
+    /// Attaches `path` to a storage failure as [`CheckpointError::Io`].
     fn error<M: ToString>(&self, path: &Path, message: M) -> CheckpointError {
         CheckpointError::Io { path: path.display().to_string(), message: message.to_string() }
     }
@@ -147,8 +155,8 @@ impl ObjectStoreFileSystem {
 
 impl Drop for ObjectStoreFileSystem {
     fn drop(&mut self) {
-        // Exactly one owner takes the runtime, even if several writers finish concurrently. Blocking shutdown would
-        // panic if that last owner were dropped inside a Tokio future.
+        // `Arc::into_inner` gives exactly one owner the runtime even if writers finish concurrently. Blocking shutdown
+        // would panic if that owner dropped inside a Tokio future.
         if let Some(runtime) = Arc::into_inner(self.runtime.take().unwrap()) {
             runtime.shutdown_background();
         }
@@ -212,7 +220,7 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
-        // Directories are implied by the keys of the objects below them, but the path must still map to a key.
+        // Validate the path even though only a later write can create the prefix in the store.
         self.key(path).map(|_| ())
     }
 
@@ -220,7 +228,7 @@ impl FileSystem for ObjectStoreFileSystem {
         let key = self.key(path)?;
         let mut keys = self.keys_below(&key).map_err(|error| self.error(path, error))?;
 
-        // An object can exist at the prefix itself as well as below it.
+        // Keys such as `run` and `run/state` can coexist. The listing only covers descendants.
         if !key.is_root() {
             match self.block_on(self.store.head(&key)) {
                 Ok(_) => keys.push(key),
@@ -260,7 +268,7 @@ impl FileSystem for ObjectStoreFileSystem {
             return Err(self.error(from, "no such file or directory"));
         }
 
-        // Copy every object before deleting any of them so a failed copy leaves the source complete.
+        // A failed copy must leave the source complete. Defer all deletes until the last copy succeeds.
         for (source, destination) in &moves {
             self.block_on(self.store.copy(source, destination)).map_err(|error| self.error(to, error))?;
         }
@@ -283,8 +291,8 @@ impl FileSystem for ObjectStoreFileSystem {
         let length = validate_range(path, &range)?;
         let key = self.key(path)?;
 
-        // The store rejects empty requests and can truncate a read that extends beyond the end of the object. Only an
-        // empty request needs a separate size query.
+        // The store rejects empty requests, so check their offset with a size query. For non-empty requests, checking
+        // the response length catches a truncated read without a second request.
         if length == 0 {
             let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
             if range.end > size {
@@ -358,33 +366,34 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 }
 
-/// [`FileWriter`] of one object. A full part stays buffered until the next write so an object of exactly one part
-/// still takes a single request.
+/// Streams one object with a [`FileWriter`]. Keep a full part buffered until another byte arrives so a file of exactly
+/// one part can still use a single request.
 struct ObjectWriter {
-    /// File system that uploads the object.
+    /// Keeps the store and its runtime alive through publication or abort.
     filesystem: ObjectStoreFileSystem,
 
-    /// Path of the file, which is used in diagnostics.
+    /// Original path for diagnostics, before prefixing and encoding.
     path: PathBuf,
 
-    /// Key of the object.
+    /// Encoded key for the destination object.
     key: ObjectPath,
 
-    /// Bytes of the next part, or of the whole object for a small file.
+    /// Pending part, or the entire file if one request suffices.
     bytes: PutPayloadMut,
 
-    /// Multipart upload once the first part has been sent.
+    /// Upload to complete or abort once the file outgrows the first part.
     upload: Option<Box<dyn MultipartUpload>>,
 
-    /// First write failure, which prevents subsequent writes or publication of an incomplete object.
+    /// Remember the first failure so neither a later write nor `finish` can publish an incomplete object.
     failure: Option<CheckpointError>,
 }
 
 impl ObjectWriter {
-    /// All parts except the last have the same size, above the 5 MiB minimum of many stores.
+    /// Size of each nonfinal part. This exceeds the 5 MiB minimum that many stores impose.
     const PART_BYTE_SIZE: usize = 64 << 20;
 
-    /// Discards previously uploaded parts, including when producing the next part failed.
+    /// Requests cleanup of uploaded parts after a write failure or an unfinished drop. Taking the upload first prevents
+    /// a second abort attempt during drop if the request fails.
     fn abort(&mut self) -> Result<(), CheckpointError> {
         if let Some(mut upload) = self.upload.take() {
             self.filesystem.block_on(upload.abort()).map_err(|error| self.filesystem.error(&self.path, error))?;
@@ -399,8 +408,8 @@ impl Write for ObjectWriter {
             return Err(std::io::Error::other(error.clone()));
         }
 
-        // Complete the previous part before accepting any bytes of this write. Even a single large `write_all`
-        // only needs one part in memory at a time.
+        // Wait for the full part to upload before buffering the next byte. Even a large `write_all` then needs only one
+        // part in the writer's buffer.
         if !bytes.is_empty() && self.bytes.content_length() == Self::PART_BYTE_SIZE {
             let result = self.filesystem.block_on(async {
                 if self.upload.is_none() {
@@ -421,6 +430,7 @@ impl Write for ObjectWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        // A short part can only end an upload. Keep it buffered until `finish` confirms that no more bytes will arrive.
         Ok(())
     }
 }
@@ -456,8 +466,8 @@ impl Drop for ObjectWriter {
     }
 }
 
-/// Reverses the percent encoding of one [`PathPart`]. A key written by another client may encode several path
-/// components or use a different encoding for the same name. Only list names that reopen the original key.
+/// Decodes a [`PathPart`] only if the result is one child name that encodes back to exactly `segment`. A key written by
+/// another client might encode a separator or use a different spelling for the same name.
 fn decode_name(segment: &str) -> Option<String> {
     let mut parts = segment.split('%');
     let mut bytes = parts.next()?.as_bytes().to_vec();
@@ -485,7 +495,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Returns the root of an empty in-memory object store whose keys are below the prefix `checkpoints`.
+    /// Returns the path `run` under the `checkpoints` prefix of a fresh in-memory store.
     pub(crate) fn test_object_store_root() -> CheckpointPath {
         let filesystem =
             ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("checkpoints").unwrap();
@@ -518,7 +528,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_list() {
         check_file_system_list(&test_object_store_root());
 
-        // A foreign key containing an encoded slash cannot be joined as one child.
+        // Neither an encoded slash nor an encoded parent reference names a single child.
         assert_eq!(decode_name("a%2Fb"), None);
         assert_eq!(decode_name("%2E%2E"), None);
     }
@@ -597,7 +607,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_writer() {
-        // The last owner of the private runtime also drops inside the outer future.
+        // Exercise both a blocking request and the last owner's shutdown inside an outer Tokio future.
         let runtime = Builder::new_current_thread().build().unwrap();
         runtime.block_on(async {
             let file = test_object_store_root().join("streamed");
@@ -618,7 +628,8 @@ pub(crate) mod tests {
         writer.write_all(b"a").unwrap();
         assert_eq!(writer.write(&vec![b'b'; size]).unwrap(), size - 1);
 
-        // The next write sends the first part, but the file is only visible after completing the upload.
+        // This write sends the first part. Even an explicit flush must leave the object unpublished until the upload
+        // completes.
         writer.write_all(b"cd").unwrap();
         writer.flush().unwrap();
         assert_eq!(file.exists(), Ok(false));

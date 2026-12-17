@@ -1,27 +1,20 @@
-//! Handlers for saving and loading the named values in a checkpoint.
+//! Save several kinds of data together and restore each one independently.
 //!
-//! A handler reads and writes one kind of value in its own directory. The [`saving`](crate::saving) and
-//! [`loading`](crate::loading) modules manage temporary directories, finalization, and step metadata. Three traits
-//! define the handler contract.
+//! A training step might include model weights and a JSON configuration. Give each a name in
+//! [`Checkpointables`](crate::Checkpointables) and pair it with a handler. [`ParameterizedHandler`] writes the weights
+//! as named arrays in one directory. [`JsonHandler`] writes the configuration as a single file in another. The
+//! [`saving`](crate::saving) module publishes both directories together and records each [`CheckpointableHandler`]'s
+//! name in the step metadata.
 //!
-//!   - [`CheckpointableHandler`] identifies a handler by name, which the step metadata records for every
-//!     checkpointable, and gives it a hook that runs once the checkpoint directory has its final name.
-//!   - [`CheckpointableSaver`] saves checkpointables of one type.
-//!   - [`CheckpointableLoader`] loads checkpointables given an abstract checkpointable of one type.
+//! To read just the configuration, pass its name, a JSON handler and `()` to
+//! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
+//! handler name. For an object that manages its own files, use [`StatefulHandler`] and pass a mutable reference to the
+//! object to restore it in place.
 //!
-//! The caller binds each value to its handler in [`Checkpointables`](crate::Checkpointables). The value and its
-//! abstract description are type parameters of the saver and loader traits, so the compiler selects the implementation.
-//! A single handler can support several types. For example, [`ParameterizedHandler`] saves different [`Parameterized`]
-//! structures using the same [`ParameterHandler`] for each parameter.
-//!
-//!   | Handler                  | Stored as                                 |
-//!   |--------------------------|-------------------------------------------|
-//!   | [`ParameterizedHandler`] | Arrays of an [`ArrayFormat`] and metadata |
-//!   | [`JsonHandler`]          | One pretty-printed JSON file              |
-//!   | [`StatefulHandler`]      | Whatever the checkpointable writes        |
-//!
-//! [`Parameterized`]: ryft_core::Parameterized
-//! [`ArrayFormat`]: crate::ArrayFormat
+//! The compiler selects a [`CheckpointableSaver`] by the type of value to write and a [`CheckpointableLoader`] by the
+//! type of input you supply on load. One handler can serve many types. For example, the same [`ParameterHandler`] and
+//! [`ArrayFormat`](crate::ArrayFormat) can store both a model and its optimizer state when both implement
+//! [`Parameterized`](ryft_core::Parameterized).
 
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
@@ -35,38 +28,40 @@ pub use stateful::StatefulHandler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Common contract of all checkpointable handlers, which identifies a handler and lets it act once a checkpoint was
-/// finalized. Saving and loading are provided by [`CheckpointableSaver`] and [`CheckpointableLoader`].
+/// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement
+/// [`CheckpointableSaver`] to write the value and [`CheckpointableLoader`] to read it.
 pub trait CheckpointableHandler {
-    /// Returns the name that identifies this kind of handler in the step metadata.
+    /// Returns the handler name to record in [`StepMetadata`](crate::StepMetadata). Several values in the same
+    /// checkpoint can use the same handler.
     fn name(&self) -> String;
 
-    /// Called by the primary process once per checkpointable after publication, with its final `directory`. The default
-    /// implementation does nothing.
+    /// Runs on the primary process once per named value after publication. At this point `directory` is the value's
+    /// final directory. The default implementation does nothing.
     ///
     /// # Errors
     ///
-    /// A failure leaves the checkpoint finalized. Saving calls the remaining handlers and returns the first error.
+    /// An error leaves the checkpoint published. The primary still calls the remaining handlers and reports the first
+    /// error.
     fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         let _ = directory;
         Ok(())
     }
 }
 
-/// [`CheckpointableHandler`] that saves checkpointables of type `T`.
+/// Writes a value of type `T` to its own directory in a checkpoint.
 pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
-    /// Saves `checkpointable` into `directory`. The primary process creates it beforehand on file systems with real
-    /// directories. Other processes may already be writing to it. Finalization can rename the directory, so the
-    /// implementation must not record its path.
+    /// Writes `checkpointable` into `directory`. The primary process creates the directory first on file systems with
+    /// real directories. Publication can rename it, so avoid embedding its path in the saved data. Use
+    /// [`CheckpointableHandler::finalize`] for work that needs the final path.
     ///
-    /// Every process that saves the checkpoint calls this function with the same directory and its own
-    /// `multiprocessing` options. By default, only the primary writes the checkpointable. [`ParameterizedHandler`] also
-    /// supports distributed arrays through [`ParameterHandler::save_shards`]. Refer to the
-    /// [`multiprocessing`](crate::multiprocessing) module for the phases of a save across processes.
+    /// Every participating process calls this function with the same directory and its own `multiprocessing` settings.
+    /// Other processes may already be writing there. For a replicated value, let only the primary write.
+    /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`]. See
+    /// [`multiprocessing`](crate::multiprocessing) for the order of operations.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if `checkpointable` cannot be converted or written.
+    /// Returns a [`CheckpointError`] if the handler cannot convert or write the value.
     fn save(
         &self,
         directory: &CheckpointPath,
@@ -75,36 +70,38 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     ) -> Result<(), CheckpointError>;
 }
 
-/// [`CheckpointableHandler`] that loads checkpointables given an abstract checkpointable of type `A`, which describes
-/// what to load (e.g., the structure and parameter types of a model, or `()` for a self-describing value).
-pub trait CheckpointableLoader<A>: CheckpointableHandler {
-    /// Type of the loaded checkpointable.
+/// Restores a named value from a checkpoint. Each handler determines what `Input` the caller supplies.
+///
+/// [`ParameterizedHandler`] takes a parameterized structure of array types. [`JsonHandler`] takes `()` because the file
+/// describes the entire value. [`StatefulHandler`] takes a mutable reference to the object it will update.
+pub trait CheckpointableLoader<Input>: CheckpointableHandler {
+    /// Result of restoring the value, or `()` if the handler updates an existing object in place.
     type Output;
 
-    /// Loads a checkpointable from `directory`, its directory in a finalized checkpoint, as described by
-    /// `abstract_checkpointable`.
+    /// Reads the value from its `directory` in a finalized checkpoint using the supplied `input`.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the stored checkpointable cannot be read or does not match
-    /// `abstract_checkpointable`.
-    fn load(&self, directory: &CheckpointPath, abstract_checkpointable: A) -> Result<Self::Output, CheckpointError>;
+    /// Returns a [`CheckpointError`] if the handler cannot read the value or the stored data does not match `input`.
+    fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
 }
 
-/// Object that writes its own state to a directory and reads it back. [`StatefulHandler`] lets types that own their
-/// storage format (e.g., a data loader) participate in checkpointing without a separate handler implementation.
+/// An object that controls how to write and restore its own state. For example, a data loader can save its current
+/// position and resume from there without rebuilding the loader. Use [`StatefulHandler`] to include the object in a
+/// checkpoint.
 pub trait StatefulCheckpointable {
-    /// Saves this object into `directory` under the same conditions as [`CheckpointableSaver::save`].
+    /// Writes the object's state to `directory`. As with [`CheckpointableSaver::save`], the directory may move during
+    /// publication.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if this object cannot be written.
+    /// Returns a [`CheckpointError`] if the object cannot write its state.
     fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
 
-    /// Replaces the state of this object with the one that [`Self::save`] saved into `directory`.
+    /// Replaces the object's current state with the state written by [`Self::save`] in `directory`.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the stored state cannot be read.
+    /// Returns a [`CheckpointError`] if the object cannot read or restore its state.
     fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
 }
