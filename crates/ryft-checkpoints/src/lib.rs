@@ -21,7 +21,7 @@
 //! # #[cfg(feature = "safetensors")]
 //! # fn main() -> Result<(), ryft_checkpoints::CheckpointError> {
 //! use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-//! use ryft_checkpoints::{Context, SaveOptions};
+//! use ryft_checkpoints::{Context, SaveOptions, state_metadata};
 //! use ryft_core::{Array, ArrayType, DataType};
 //!
 //! let directory = tempfile::tempdir().unwrap();
@@ -31,6 +31,7 @@
 //!
 //! let path = directory.path().join("checkpoint");
 //! context.save(&path, &state, &SaveOptions::new())?;
+//! let saved = state_metadata(&path)?;
 //! assert_eq!(context.load(&path, structure.clone())?, state);
 //!
 //! let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
@@ -40,6 +41,8 @@
 //!     checkpointer.save(u64::from(step), &state, &SaveOptions::new())?;
 //! }
 //!
+//! // The counter changed, but the parameter paths, shapes and data types stayed the same.
+//! assert_eq!(checkpointer.state_metadata(3)?.metadata(), saved.metadata());
 //! let mut response = checkpointer.load_async(None, structure)?;
 //! assert_eq!(checkpointer.checkpoints().iter().map(|checkpoint| checkpoint.step()).collect::<Vec<_>>(), [2, 3]);
 //! let restored = response.result(None)?;
@@ -74,11 +77,12 @@
 //! ```
 //!
 //! The weights and counter share one file. To see their paths, shapes and data types without reading the array data,
-//! call [`metadata()`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA` with
-//! one [`ParameterMetadata`] entry per parameter. Open `parameters.safetensors` to get the [`ArrayDescriptor`] for each
-//! stored array, including its byte range.
+//! call [`state_metadata`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA`
+//! with one [`ParameterMetadata`] entry per parameter. Open `parameters.safetensors` to get the [`ArrayDescriptor`]
+//! for each stored array, including its byte range.
 //!
-//! [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote each named value, along with timestamps,
+//! Use [`checkpointables_metadata`] to list the saved names and their handlers. It reads the
+//! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps,
 //! metrics and custom metadata.
 //!
 //! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type
@@ -158,7 +162,7 @@
 //!
 //! When a release provides just a safetensors file or a Zarr group, open it with `SafetensorsCheckpoint` or
 //! `ZarrCheckpoint`. Both implement [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
-//! step metadata. A [`Manifest`] can check the files and arrays against a specific release.
+//! checkpoint metadata. A [`Manifest`] can check the files and arrays against a specific release.
 //!
 //! If the released names differ from those in your model, an [`Importer`] can map each parameter to an
 //! [`ArraySpecification`] and use [`import_arrays`] to place each array as it is read. The [`codecs`] module
@@ -202,9 +206,9 @@ pub use handlers::{
     ParameterizedHandler, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
-pub use loading::{checkpointables_metadata, load_checkpointable, metadata};
+pub use loading::{checkpointables_metadata, load_checkpointable, state_metadata};
 pub use manifests::{FileRecord, Manifest};
-pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
+pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
 pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};

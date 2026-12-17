@@ -29,7 +29,7 @@
 //! # Saving and Loading in the Background
 //!
 //! [`Checkpointer::save_async`] moves the state to a background thread. Only one save runs at a time. The new step
-//! appears in the history immediately, before you know whether the save succeeded. Loading, reading step metadata,
+//! appears in the history immediately, before you know whether the save succeeded. Loading, inspecting a checkpoint,
 //! deleting, reloading and saving synchronously all wait for the result. Call [`Checkpointer::wait`] to collect it
 //! yourself or [`Checkpointer::check_for_errors`] to poll. The first function to join the thread reports any error
 //! once. An error after publication can leave a finalized checkpoint in storage.
@@ -45,21 +45,22 @@
 //! decisions.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
 use serde::{Deserialize, Serialize};
 
-use crate::loading::state_metadata;
 use crate::metadata::{read_json, write_json};
-use crate::paths::read_step_metadata;
+use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::timestamp_nanoseconds;
 use crate::synchronization::Worker;
 use crate::{
-    AsyncResponse, CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
-    ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat,
-    load_checkpointable,
+    AsyncResponse, CheckpointError, CheckpointMetadata as PathCheckpointMetadata, CheckpointPath, CheckpointableLoader,
+    Checkpointables, Context, HostArrayHandler, ParameterHandler, ParameterizedMetadata, PersistedCheckpointMetadata,
+    STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointables_metadata, load_checkpointable,
+    state_metadata,
 };
 
 pub mod preservation_policies;
@@ -81,33 +82,25 @@ pub const ROOT_METADATA_DIRECTORY_NAME: &str = "metadata";
 /// File that stores [`RootMetadata`] inside [`ROOT_METADATA_DIRECTORY_NAME`].
 pub const ROOT_METADATA_FILE_NAME: &str = "_ROOT_METADATA";
 
-/// A training step's number, path, timestamps, custom metadata and metrics.
+/// A training step number paired with the [metadata for its checkpoint](crate::CheckpointMetadata).
 ///
-/// The history in [`Checkpointer::checkpoints`] and the policies use `M = ()`. A query can attach more detail without
-/// loading the saved values. [`Checkpointer::metadata`] supplies [`ParameterizedMetadata`] for the state, while
-/// [`Checkpointer::checkpointables_metadata`] supplies a map from checkpointable names to handler names.
+/// Call [`step()`](Self::step) to get the training step. [`Deref`] lets you call the checkpoint's accessors directly
+/// (e.g., `entry.path()` and `entry.metrics()`) or pass `&entry` to a function that takes
+/// `&ryft_checkpoints::CheckpointMetadata<M>`.
+///
+/// The history in [`Checkpointer::checkpoints`] and the policies use `M = ()`. A pending save can appear in the history
+/// before the writer creates [`PersistedCheckpointMetadata`].
+///
+/// [`Checkpointer::state_metadata`] supplies [`ParameterizedMetadata`] for `state`.
+/// [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. Both queries wait for
+/// any pending save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M = ()> {
     /// Training step number.
     step: u64,
 
-    /// Location of the step directory.
-    path: CheckpointPath,
-
-    /// Additional details returned by a metadata query, or `()` in the cached history.
-    metadata: M,
-
-    /// Time at which saving started, in nanoseconds since the Unix epoch.
-    initialization_timestamp_nanoseconds: u64,
-
-    /// Commit time in nanoseconds since the Unix epoch, when the save recorded one.
-    commit_timestamp_nanoseconds: Option<u64>,
-
-    /// JSON supplied by the caller for this step.
-    custom_metadata: serde_json::Value,
-
-    /// Named measurements for this step, such as validation loss.
-    metrics: Option<BTreeMap<String, f64>>,
+    /// The same path, timestamps, custom metadata, metrics and query result available outside a training run.
+    checkpoint: PathCheckpointMetadata<M>,
 }
 
 impl CheckpointMetadata {
@@ -116,66 +109,39 @@ impl CheckpointMetadata {
     /// metadata.
     #[inline]
     pub fn new(step: u64, path: CheckpointPath, initialization_timestamp_nanoseconds: u64) -> Self {
-        Self {
-            step,
-            path,
-            metadata: (),
-            initialization_timestamp_nanoseconds,
-            commit_timestamp_nanoseconds: None,
-            custom_metadata: serde_json::Value::Null,
-            metrics: None,
-        }
+        Self { step, checkpoint: PathCheckpointMetadata::pending(path, initialization_timestamp_nanoseconds) }
     }
 
-    /// Combines the step number and path with the timestamps, custom metadata and metrics recorded in [`StepMetadata`].
-    fn from_step_metadata(step: u64, path: CheckpointPath, step_metadata: &StepMetadata) -> Self {
-        Self {
-            step,
-            path,
-            metadata: (),
-            initialization_timestamp_nanoseconds: step_metadata.initialization_timestamp_nanoseconds(),
-            commit_timestamp_nanoseconds: step_metadata.commit_timestamp_nanoseconds(),
-            custom_metadata: step_metadata.custom_metadata().clone(),
-            metrics: step_metadata.metrics().cloned(),
-        }
+    /// Combines `step` and `path` with the timestamps, custom metadata and metrics from `persisted`.
+    fn from_persisted_metadata(step: u64, path: CheckpointPath, persisted: &PersistedCheckpointMetadata) -> Self {
+        Self { step, checkpoint: PathCheckpointMetadata::new(path, (), persisted) }
     }
 }
 
 impl<M> CheckpointMetadata<M> {
     /// Records the commit time in nanoseconds since the Unix epoch.
     #[inline]
-    pub fn with_commit_timestamp_nanoseconds(mut self, commit_timestamp_nanoseconds: u64) -> Self {
-        self.commit_timestamp_nanoseconds = Some(commit_timestamp_nanoseconds);
-        self
+    pub fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
+        Self { checkpoint: self.checkpoint.with_commit_timestamp_nanoseconds(commit_timestamp_nanoseconds), ..self }
     }
 
     /// Replaces the custom JSON for this step.
     #[inline]
-    pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
-        self.custom_metadata = custom_metadata;
-        self
+    pub fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
+        Self { checkpoint: self.checkpoint.with_custom_metadata(custom_metadata), ..self }
     }
 
     /// Sets the metrics for this step. Pass [`None`] to clear them.
     #[inline]
-    pub fn with_metrics(mut self, metrics: Option<BTreeMap<String, f64>>) -> Self {
-        self.metrics = metrics;
-        self
+    pub fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
+        Self { checkpoint: self.checkpoint.with_metrics(metrics), ..self }
     }
 
     /// Attaches the query result `metadata`, replacing any previous result and preserving all other details of the
     /// step.
     #[inline]
     pub fn with_metadata<N>(self, metadata: N) -> CheckpointMetadata<N> {
-        CheckpointMetadata {
-            step: self.step,
-            path: self.path,
-            metadata,
-            initialization_timestamp_nanoseconds: self.initialization_timestamp_nanoseconds,
-            commit_timestamp_nanoseconds: self.commit_timestamp_nanoseconds,
-            custom_metadata: self.custom_metadata,
-            metrics: self.metrics,
-        }
+        CheckpointMetadata { step: self.step, checkpoint: self.checkpoint.with_metadata(metadata) }
     }
 
     /// Returns the training step number.
@@ -184,56 +150,27 @@ impl<M> CheckpointMetadata<M> {
         self.step
     }
 
-    /// Returns the path to this step's directory.
-    #[inline]
-    pub fn path(&self) -> &CheckpointPath {
-        &self.path
-    }
-
-    /// Returns the additional details from the query, or a reference to `()` for an entry in
-    /// [`Checkpointer::checkpoints`].
-    #[inline]
-    pub fn metadata(&self) -> &M {
-        &self.metadata
-    }
-
-    /// Returns the time at which saving started, in nanoseconds since the Unix epoch.
-    #[inline]
-    pub fn initialization_timestamp_nanoseconds(&self) -> u64 {
-        self.initialization_timestamp_nanoseconds
-    }
-
-    /// Returns the commit time in nanoseconds since the Unix epoch, if recorded. Ryft records one when it finalizes a
-    /// checkpoint by renaming the directory. A save that uses a commit file leaves this field unset.
-    #[inline]
-    pub fn commit_timestamp_nanoseconds(&self) -> Option<u64> {
-        self.commit_timestamp_nanoseconds
-    }
-
-    /// Returns the custom JSON for this step, or [`serde_json::Value::Null`] if none was supplied.
-    #[inline]
-    pub fn custom_metadata(&self) -> &serde_json::Value {
-        &self.custom_metadata
-    }
-
-    /// Returns the named metrics recorded for this step, if any.
-    #[inline]
-    pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
-        self.metrics.as_ref()
-    }
-
     /// Returns the value of `metric`, or [`None`] if this step has no metrics or lacks that name.
     #[inline]
     pub fn metric(&self, metric: &str) -> Option<f64> {
-        self.metrics.as_ref().and_then(|metrics| metrics.get(metric).copied())
+        self.metrics()?.get(metric).copied()
     }
 
     /// Returns the commit time when available. Otherwise, the start time serves as the checkpoint time. This fallback
     /// applies to saves that use a commit file and to steps still under consideration by a [`SaveDecisionPolicy`].
     #[inline]
     pub fn time(&self) -> SystemTime {
-        let nanoseconds = self.commit_timestamp_nanoseconds.unwrap_or(self.initialization_timestamp_nanoseconds);
+        let nanoseconds = self.commit_timestamp_nanoseconds().unwrap_or(self.initialization_timestamp_nanoseconds());
         UNIX_EPOCH + Duration::from_nanos(nanoseconds)
+    }
+}
+
+impl<M> Deref for CheckpointMetadata<M> {
+    type Target = PathCheckpointMetadata<M>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.checkpoint
     }
 }
 
@@ -457,7 +394,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::InvalidArgument`] for an invalid step name format or a missing barrier when startup
     /// requires synchronization. Returns [`CheckpointError::Io`] for file system failures and propagates errors from
-    /// the barrier, [`RootMetadata::write`] and [`StepMetadata::read`].
+    /// the barrier, [`RootMetadata::write`] and [`PersistedCheckpointMetadata::read`].
     pub fn new<P: Into<CheckpointPath>>(
         directory: P,
         context: Context<H>,
@@ -598,9 +535,10 @@ impl<H> Checkpointer<H> {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::wait`], [`Context::save_checkpointables`] and [`StepMetadata::read`]. Returns
-    /// [`CheckpointError::ExistingCheckpoint`] if the destination exists and overwrite is disabled, and
-    /// [`CheckpointError::Io`] if checking the destination or deleting an older checkpoint fails.
+    /// Propagates errors from [`Self::wait`], [`Context::save_checkpointables`] and
+    /// [`PersistedCheckpointMetadata::read`]. Returns [`CheckpointError::ExistingCheckpoint`] if the destination exists
+    /// and overwrite is disabled, and [`CheckpointError::Io`] if checking the destination or deleting an older
+    /// checkpoint fails.
     ///
     /// A failure after publication can leave the new step in storage. If saving or applying the policy fails, the
     /// checkpointer reloads the history. If that also fails, [`CheckpointError::Recovery`] reports both errors and the
@@ -812,38 +750,34 @@ impl<H> Checkpointer<H> {
         load_checkpointable(path, name, handler, input)
     }
 
-    /// Waits for any pending save and reads [`CheckpointMetadata`] for `step`, including the [`ParameterizedMetadata`]
-    /// of [`STATE_CHECKPOINTABLE_NAME`]. If [`Self::save_checkpointables`] stored only other named values, use
-    /// [`Self::checkpointables_metadata`] to inspect them.
+    /// Waits for any pending save, then calls [`state_metadata`] on the directory for `step`. The result includes the
+    /// step number and the storage format, paths, shapes and data types of the parameters in `state`. If
+    /// [`Self::save_checkpointables`] stored only other named values, use [`Self::checkpointables_metadata`].
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or its state is missing and
     /// [`CheckpointError::UnfinalizedCheckpoint`] if the cached step is no longer finalized. Propagates errors from
-    /// [`Self::wait`], [`StepMetadata::read`] and [`ParameterizedMetadata::read`].
-    pub fn metadata(&mut self, step: u64) -> Result<CheckpointMetadata<ParameterizedMetadata>, CheckpointError> {
+    /// [`Self::wait`], [`PersistedCheckpointMetadata::read`] and [`ParameterizedMetadata::read`].
+    pub fn state_metadata(&mut self, step: u64) -> Result<CheckpointMetadata<ParameterizedMetadata>, CheckpointError> {
         let path = self.checkpoint_path(Some(step))?;
-        let step_metadata = read_step_metadata(&path)?;
-        let metadata = state_metadata(&path, &step_metadata)?;
-        Ok(CheckpointMetadata::from_step_metadata(step, path, &step_metadata).with_metadata(metadata))
+        Ok(CheckpointMetadata { step, checkpoint: state_metadata(path)? })
     }
 
-    /// Waits for any pending save and reads [`CheckpointMetadata`] for `step`. The result maps each checkpointable name
-    /// to the name of its handler without loading the saved values.
+    /// Waits for any pending save, then calls [`checkpointables_metadata`] on the directory for `step`. The result
+    /// includes the step number and maps each saved name to its handler without loading the saved values.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` is absent and
     /// [`CheckpointError::UnfinalizedCheckpoint`] if the cached step is no longer finalized. Propagates errors from
-    /// [`Self::wait`] and [`StepMetadata::read`].
+    /// [`Self::wait`] and [`PersistedCheckpointMetadata::read`].
     pub fn checkpointables_metadata(
         &mut self,
         step: u64,
     ) -> Result<CheckpointMetadata<BTreeMap<String, String>>, CheckpointError> {
         let path = self.checkpoint_path(Some(step))?;
-        let step_metadata = read_step_metadata(&path)?;
-        let handlers = step_metadata.checkpointable_handlers().clone();
-        Ok(CheckpointMetadata::from_step_metadata(step, path, &step_metadata).with_metadata(handlers))
+        Ok(CheckpointMetadata { step, checkpoint: checkpointables_metadata(path)? })
     }
 
     /// Reads the run's [`RootMetadata`] without waiting for a pending step. Returns [`None`] if the file is absent.
@@ -901,15 +835,16 @@ impl<H> Checkpointer<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::wait`]. Returns [`CheckpointError::Io`] if listing the root or inspecting a step
-    /// fails. If a finalized checkpoint has unreadable or invalid metadata, [`StepMetadata::read`] reports the error.
+    /// fails. If a finalized checkpoint has unreadable or invalid metadata, [`PersistedCheckpointMetadata::read`]
+    /// reports the error.
     pub fn reload(&mut self) -> Result<(), CheckpointError> {
         self.wait()?;
 
         let paths = self.options.step_name_format().step_paths(&self.directory)?;
         let mut checkpoints = Vec::with_capacity(paths.len());
         for (step, path) in paths {
-            match read_step_metadata(&path) {
-                Ok(metadata) => checkpoints.push(CheckpointMetadata::from_step_metadata(step, path, &metadata)),
+            match read_finalized_checkpoint_metadata(&path) {
+                Ok(metadata) => checkpoints.push(CheckpointMetadata::from_persisted_metadata(step, path, &metadata)),
                 Err(CheckpointError::UnfinalizedCheckpoint { .. }) => {}
                 Err(error) => return Err(error),
             }
@@ -1046,8 +981,8 @@ fn complete_save(
     policy: &dyn PreservationPolicy,
     primary: bool,
 ) -> Result<(), CheckpointError> {
-    let step_metadata = StepMetadata::read(&path)?;
-    checkpoints.push(CheckpointMetadata::from_step_metadata(step, path, &step_metadata));
+    let persisted = PersistedCheckpointMetadata::read(&path)?;
+    checkpoints.push(CheckpointMetadata::from_persisted_metadata(step, path, &persisted));
 
     // Include the new step in rankings, then exclude it from deletion. A short decision vector also protects every step
     // without a decision.
@@ -1080,7 +1015,7 @@ mod tests {
     use crate::contexts::tests::test_context;
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
-    use crate::metadata::STEP_METADATA_FILE_NAME;
+    use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::tests::RecordingFileSystem;
     use crate::{
@@ -1492,7 +1427,7 @@ mod tests {
         assert_eq!(steps(&checkpointer), vec![2, 3]);
         assert_eq!(root.list().unwrap(), ["2", "3", "metadata"]);
         assert_eq!(root.join("3").join(COMMIT_SUCCESS_FILE).exists(), Ok(true));
-        assert_eq!(checkpointer.metadata(3).unwrap().commit_timestamp_nanoseconds(), None);
+        assert_eq!(checkpointer.state_metadata(3).unwrap().commit_timestamp_nanoseconds(), None);
         assert_eq!(checkpointer.latest().unwrap().metric("loss"), Some(3.0));
         assert_eq!(checkpointer.load(None, number_type()), Ok(number(3)));
         assert_eq!(checkpointer.root_metadata(), Ok(Some(RootMetadata::new(json!("remote")))));
@@ -1564,6 +1499,15 @@ mod tests {
         let mut resumed =
             Checkpointer::new(root.path(), Context::without_arrays(), CheckpointerOptions::new()).unwrap();
         assert_eq!(steps(&resumed), [2]);
+        assert_eq!(
+            resumed.state_metadata(2),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!(
+                    "checkpoint `{}` has no checkpointable named `state`",
+                    root.path().join("2").display(),
+                ),
+            }),
+        );
         assert_eq!(resumed.load_checkpointable(None, "loader", &handler, ()), Ok(json!({"next_batch": 20})));
         assert_eq!(resumed.delete(2), Ok(()));
         assert_eq!(resumed.latest(), None);
@@ -1580,10 +1524,10 @@ mod tests {
         assert_eq!(checkpointer.wait(), Ok(()));
         assert!(!checkpointer.is_saving_in_progress());
 
-        // Once joined, the entry matches the published step metadata.
+        // After the worker finishes, the cached entry matches the published checkpoint.
         let path = CheckpointPath::from(root.path().join("1"));
-        let step_metadata = StepMetadata::read(&path).unwrap();
-        assert_eq!(checkpointer.checkpoints(), &[CheckpointMetadata::from_step_metadata(1, path, &step_metadata)]);
+        let persisted = PersistedCheckpointMetadata::read(&path).unwrap();
+        assert_eq!(checkpointer.checkpoints(), &[CheckpointMetadata::from_persisted_metadata(1, path, &persisted)]);
         assert_eq!(checkpointer.load(None, number_type()), Ok(number(1)));
 
         // A second asynchronous save and a synchronous save both wait for the save in flight.
@@ -1640,9 +1584,9 @@ mod tests {
         // If another step prevents reloading, report both errors and discard only the provisional entry.
         let invalid = CheckpointPath::from(root.path().join("2"));
         invalid.create_directory().unwrap();
-        invalid.join(STEP_METADATA_FILE_NAME).write(b"{}").unwrap();
+        invalid.join(CHECKPOINT_METADATA_FILE_NAME).write(b"{}").unwrap();
         invalid.join(COMMIT_SUCCESS_FILE).write(b"").unwrap();
-        let recovery = StepMetadata::read(&invalid).unwrap_err();
+        let recovery = PersistedCheckpointMetadata::read(&invalid).unwrap_err();
 
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
         assert_eq!(
@@ -1931,7 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpointer_metadata() {
+    fn test_checkpointer_state_metadata() {
         let root = tempfile::tempdir().unwrap();
         let options = with_loss(0.5).with_custom_metadata(json!("note"));
         test_context().save(root.path().join("1"), &number(1), &options).unwrap();
@@ -1939,8 +1883,10 @@ mod tests {
         // Inspecting the saved parameters requires no knowledge of the array format that wrote them.
         let mut checkpointer =
             Checkpointer::new(root.path(), Context::without_arrays(), CheckpointerOptions::new()).unwrap();
-        let metadata = checkpointer.metadata(1).unwrap();
+        let metadata = checkpointer.state_metadata(1).unwrap();
         assert_eq!(metadata.step(), 1);
+        let checkpoint: &PathCheckpointMetadata<ParameterizedMetadata> = &metadata;
+        assert_eq!(checkpoint, &state_metadata(root.path().join("1")).unwrap());
         assert_eq!(
             metadata.metadata(),
             &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), DataType::I64, [])]),
@@ -1950,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpointer_metadata_unfinalized() {
+    fn test_checkpointer_state_metadata_unfinalized() {
         let root = tempfile::tempdir().unwrap();
         let context = test_context().with_publication_mode(PublicationMode::CommitFile);
         let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
@@ -1960,7 +1906,7 @@ mod tests {
         let path = root.path().join("1");
         fs::remove_file(path.join(COMMIT_SUCCESS_FILE)).unwrap();
         let error = CheckpointError::UnfinalizedCheckpoint { path: path.display().to_string() };
-        assert_eq!(checkpointer.metadata(1), Err(error.clone()));
+        assert_eq!(checkpointer.state_metadata(1), Err(error.clone()));
         assert_eq!(checkpointer.checkpointables_metadata(1), Err(error));
     }
 
@@ -1968,11 +1914,14 @@ mod tests {
     fn test_checkpointer_checkpointables_metadata() {
         let root = tempfile::tempdir().unwrap();
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
-        checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
-        assert_eq!(
-            checkpointer.checkpointables_metadata(1).map(|metadata| metadata.metadata().clone()),
-            Ok(BTreeMap::from([("state".to_string(), "ParameterizedHandler".to_string())])),
-        );
+        assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
+
+        // The query joins the worker before reading the published checkpoint.
+        let metadata = checkpointer.checkpointables_metadata(1).unwrap();
+        assert!(checkpointer.pending.is_none());
+        assert_eq!(metadata.step(), 1);
+        assert_eq!(*metadata, checkpointables_metadata(root.path().join("1")).unwrap());
+        assert_eq!(metadata.metadata(), &BTreeMap::from([("state".to_string(), "ParameterizedHandler".to_string())]));
     }
 
     #[test]
@@ -2048,7 +1997,7 @@ mod tests {
 
         // Checkpoints that another process adds or removes appear after reloading.
         test_context().save(root.path().join("5"), &number(5), &with_loss(0.1)).unwrap();
-        fs::remove_file(root.path().join("1").join(STEP_METADATA_FILE_NAME)).unwrap();
+        fs::remove_file(root.path().join("1").join(CHECKPOINT_METADATA_FILE_NAME)).unwrap();
         assert_eq!(steps(&checkpointer), vec![1]);
         assert_eq!(checkpointer.reload(), Ok(()));
         assert_eq!(steps(&checkpointer), vec![5]);

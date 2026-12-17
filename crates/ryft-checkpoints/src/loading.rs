@@ -1,6 +1,6 @@
 //! Inspect a checkpoint and restore all or part of its state.
 //!
-//! For a checkpoint written by [`Context::save`], use [`metadata()`] to see the parameter paths, data types
+//! For a checkpoint written by [`Context::save`], use [`state_metadata`] to see the parameter paths, data types
 //! and shapes without reading the arrays. Pass [`Context::load`] a parameterized structure of array types. The
 //! [`ParameterizedHandler`](crate::ParameterizedHandler) from your [`Context`] replaces each [`ArrayType`] with the
 //! corresponding parameter. To read the arrays in the background, pass the same structure to [`Context::load_async`]
@@ -19,11 +19,11 @@ use std::collections::BTreeMap;
 
 use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
 
-use crate::paths::read_step_metadata;
+use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableLoader, Context,
-    ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, StepMetadata,
+    ParameterHandler, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
 impl<H: ParameterHandler> Context<H> {
@@ -84,17 +84,17 @@ impl<H: ParameterHandler> Context<H> {
 
 /// Restores only `name` from the finalized checkpoint at `path`.
 ///
-/// Choose a [`CheckpointableLoader`] that can read the saved value. The step metadata must contain the exact name,
-/// including case. You supply the loader even when the metadata names the original handler. The loader determines both
-/// the result type and what to pass as `input`. For example, [`JsonHandler`](crate::JsonHandler) takes `()` because the
-/// JSON file describes the value.
+/// Choose a [`CheckpointableLoader`] that can read the saved value. The checkpoint metadata must contain the exact
+/// name, including case. You supply the loader even when the metadata names the original handler. The loader determines
+/// both the result type and what to pass as `input`. For example, [`JsonHandler`](crate::JsonHandler) takes `()`
+/// because the JSON file describes the value.
 ///
 /// # Errors
 ///
 /// Returns [`CheckpointError::InvalidArgument`] for an invalid [checkpointable name](crate::Checkpointables). A missing
 /// path or an unfinished save yields [`CheckpointError::UnfinalizedCheckpoint`]. A finalized checkpoint that omits
 /// `name` yields [`CheckpointError::MissingCheckpoint`]. Propagates file system errors and errors from
-/// [`StepMetadata::read`] and [`CheckpointableLoader::load`].
+/// [`PersistedCheckpointMetadata::read`] and [`CheckpointableLoader::load`].
 pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoader<Input>>(
     path: P,
     name: &str,
@@ -103,18 +103,13 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
 ) -> Result<H::Output, CheckpointError> {
     validate_checkpointable_name(name)?;
     let path = path.into();
-    let step_metadata = read_step_metadata(&path)?;
-    if !step_metadata.checkpointable_handlers().contains_key(name) {
-        return Err(CheckpointError::MissingCheckpoint {
-            message: format!("checkpoint `{path}` has no checkpointable named `{name}`"),
-        });
-    }
+    require_checkpointable(&path, name)?;
     handler.load(&path.join(name), input)
 }
 
 /// Reads the storage format and parameter descriptions for `state` (i.e., [`STATE_CHECKPOINTABLE_NAME`]) at `path`
-/// without loading the arrays. The returned [`CheckpointMetadata`] includes the step's timestamps, metrics and custom
-/// metadata alongside the [`ParameterizedMetadata`].
+/// without loading the arrays. The returned [`CheckpointMetadata`] combines the [`ParameterizedMetadata`] from
+/// `state/_METADATA` with the path, timestamps, metrics and custom metadata for the checkpoint.
 ///
 /// Use this function for checkpoints written by [`Context::save`] or for a parameterized structure saved as `state`
 /// by [`Context::save_checkpointables`]. To inspect a checkpoint without `state`, use [`checkpointables_metadata`].
@@ -122,51 +117,46 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
 /// # Errors
 ///
 /// Returns [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint and
-/// [`CheckpointError::MissingCheckpoint`] if the step has no `state` entry. Propagates file system errors and errors
-/// from [`StepMetadata::read`] and [`ParameterizedMetadata::read`].
-pub fn metadata<P: Into<CheckpointPath>>(
+/// [`CheckpointError::MissingCheckpoint`] if the checkpoint has no `state` entry. Propagates file system errors and
+/// errors from [`PersistedCheckpointMetadata::read`] and [`ParameterizedMetadata::read`].
+pub fn state_metadata<P: Into<CheckpointPath>>(
     path: P,
 ) -> Result<CheckpointMetadata<ParameterizedMetadata>, CheckpointError> {
     let path = path.into();
-    let step_metadata = read_step_metadata(&path)?;
-    let metadata = state_metadata(&path, &step_metadata)?;
-    Ok(CheckpointMetadata::new(path, metadata, &step_metadata))
+    let persisted = require_checkpointable(&path, STATE_CHECKPOINTABLE_NAME)?;
+    let metadata = ParameterizedMetadata::read(&path.join(STATE_CHECKPOINTABLE_NAME))?;
+    Ok(CheckpointMetadata::new(path, metadata, &persisted))
 }
 
-/// Lists the saved values and their handlers from step metadata alone.
+/// Lists the named values and their handlers in `_CHECKPOINT_METADATA` without opening any of the saved values.
 ///
 /// The returned [`CheckpointMetadata`] contains a map from checkpointable names to handler names. Use the keys with
-/// [`load_checkpointable`] to restore individual values. A checkpoint can omit `state` entirely.
+/// [`load_checkpointable`] to restore individual values. A checkpoint can omit `state` entirely. If `state` holds a
+/// parameterized structure, use [`state_metadata`] to inspect its parameters.
 ///
 /// # Errors
 ///
 /// Returns [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint. Propagates file system
-/// errors and errors from [`StepMetadata::read`].
+/// errors and errors from [`PersistedCheckpointMetadata::read`].
 pub fn checkpointables_metadata<P: Into<CheckpointPath>>(
     path: P,
 ) -> Result<CheckpointMetadata<BTreeMap<String, String>>, CheckpointError> {
     let path = path.into();
-    let step_metadata = read_step_metadata(&path)?;
-    let handlers = step_metadata.checkpointable_handlers().clone();
-    Ok(CheckpointMetadata::new(path, handlers, &step_metadata))
+    let persisted = read_finalized_checkpoint_metadata(&path)?;
+    let handlers = persisted.checkpointable_handlers().clone();
+    Ok(CheckpointMetadata::new(path, handlers, &persisted))
 }
 
-/// Reads the parameter metadata for `state` at `path` after checking that the supplied [`StepMetadata`] lists it.
-///
-/// # Errors
-///
-/// Returns [`CheckpointError::MissingCheckpoint`] if the step omits [`STATE_CHECKPOINTABLE_NAME`]. Otherwise propagates
-/// errors from [`ParameterizedMetadata::read`].
-pub(crate) fn state_metadata(
-    path: &CheckpointPath,
-    step_metadata: &StepMetadata,
-) -> Result<ParameterizedMetadata, CheckpointError> {
-    if !step_metadata.checkpointable_handlers().contains_key(STATE_CHECKPOINTABLE_NAME) {
+/// Returns the metadata of the finalized checkpoint at `path` or [`CheckpointError::MissingCheckpoint`] if the
+/// checkpoint omits `name`. Both loading and inspection check the saved names before opening an entry's directory.
+fn require_checkpointable(path: &CheckpointPath, name: &str) -> Result<PersistedCheckpointMetadata, CheckpointError> {
+    let persisted = read_finalized_checkpoint_metadata(path)?;
+    if !persisted.checkpointable_handlers().contains_key(name) {
         return Err(CheckpointError::MissingCheckpoint {
-            message: format!("checkpoint `{path}` has no checkpointable named `{STATE_CHECKPOINTABLE_NAME}`"),
+            message: format!("checkpoint `{path}` has no checkpointable named `{name}`"),
         });
     }
-    ParameterizedMetadata::read(&path.join(STATE_CHECKPOINTABLE_NAME))
+    Ok(persisted)
 }
 
 #[cfg(test)]
@@ -180,7 +170,7 @@ mod tests {
     use ryft_core::{Array, DataType, ParameterPath};
 
     use crate::contexts::tests::test_context;
-    use crate::metadata::STEP_METADATA_FILE_NAME;
+    use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::{Checkpointables, JsonHandler, ParameterMetadata, ParameterizedOptions, SaveOptions};
 
@@ -260,12 +250,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let handler = JsonHandler::default();
 
-        // The value and step metadata are already on disk. Only the commit file makes this in-place save readable.
+        // The value and `_CHECKPOINT_METADATA` are already on disk. Only the commit file makes this save readable.
         let unfinalized = root.path().join("1");
         fs::create_dir_all(unfinalized.join("config")).unwrap();
         fs::write(unfinalized.join("config").join("metadata"), "1").unwrap();
         fs::write(
-            unfinalized.join(STEP_METADATA_FILE_NAME),
+            unfinalized.join(CHECKPOINT_METADATA_FILE_NAME),
             r#"{"checkpointable_handlers": {"config": "JsonHandler"}, "initialization_timestamp_nanoseconds": 0}"#,
         )
         .unwrap();
@@ -295,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata() {
+    fn test_state_metadata() {
         let root = tempfile::tempdir().unwrap();
         let context = test_context();
         let options = SaveOptions::new()
@@ -303,7 +293,7 @@ mod tests {
             .with_metrics(BTreeMap::from([("loss".to_string(), 0.5)]));
         context.save(root.path().join("1"), &vec![Array::scalar(3u8).unwrap()], &options).unwrap();
 
-        let checkpoint = metadata(root.path().join("1")).unwrap();
+        let checkpoint = state_metadata(root.path().join("1")).unwrap();
         assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
         assert_eq!(
             checkpoint.metadata(),
@@ -317,11 +307,11 @@ mod tests {
         assert!(checkpoint.commit_timestamp_nanoseconds() >= Some(checkpoint.initialization_timestamp_nanoseconds()));
 
         assert_eq!(
-            metadata(root.path().join("2")),
+            state_metadata(root.path().join("2")),
             Err(CheckpointError::UnfinalizedCheckpoint { path: root.path().join("2").display().to_string() }),
         );
 
-        // A checkpoint containing only JSON has step metadata but no parameterized structure named `state`.
+        // This checkpoint lists only `config`, so there is no `state` to inspect.
         let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
         Context::without_arrays()
@@ -329,7 +319,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            metadata(root.path().join("3")),
+            state_metadata(root.path().join("3")),
             Err(CheckpointError::MissingCheckpoint {
                 message: format!(
                     "checkpoint `{}` has no checkpointable named `state`",

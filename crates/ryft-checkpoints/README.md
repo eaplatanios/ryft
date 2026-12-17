@@ -33,7 +33,7 @@ following code in `src/main.rs` and run `cargo run`. The temporary directory let
 any data.
 
 ```rust
-use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions};
+use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions, state_metadata};
 use ryft::{Array, ArrayType, DataType};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,6 +42,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = Context::default();
     let layer = (Array::vector(vec![2.0f32, -1.0])?, Array::scalar(0.5f32)?);
     context.save(&path, &layer, &SaveOptions::new())?;
+
+    // Inspect the shape of the weights without reading either array.
+    let saved = state_metadata(&path)?;
+    assert_eq!(saved.metadata().parameters()[0].shape(), &[2]);
 
     // Use the same pair as in `layer`, with an `ArrayType` in place of each array.
     let weights_type = ArrayType::new_static(DataType::F32, [2]);
@@ -130,7 +134,15 @@ The call to `context.save_checkpointables` borrows both values and waits for Ryf
 
 On startup, use `load_checkpointable` with the JSON handler to read just `config`. Once you know which model to build,
 pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
-and result types. To see which names and handlers are available, call `checkpointables_metadata(&path)?`.
+and result types.
+
+You can inspect a finalized checkpoint without loading any of its values. Both queries return the checkpoint path,
+timestamps, metrics and custom metadata. Call `into_metadata()` on the result to get just the details you asked for.
+
+- `checkpointables_metadata(&path)?` reads `_CHECKPOINT_METADATA`. In this example, the map pairs `state` with
+  `ParameterizedHandler` and `config` with `JsonHandler`. This query also works if you save only `config`.
+- `state_metadata(&path)?` also reads `state/_METADATA` for the storage format and each parameter's path,
+  shape and data type. It requires a parameterized structure named `state`.
 
 If you only need a shared batch number, you can save it as JSON without choosing an array handler or format. Add
 `serde_json` to the [example project](#example) and use the following program to save the next batch number.
@@ -190,8 +202,8 @@ file last (i.e., `PublicationMode::CommitFile`). Use `Context::with_publication_
 default. Readers recognize both modes. Overwriting removes the previous checkpoint before writing its replacement,
 so a failed save can leave neither version available.
 
-When you delete a checkpoint, Ryft removes its commit marker and step metadata before deleting the arrays. On an
-object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
+When you delete a checkpoint, Ryft removes its commit marker and `_CHECKPOINT_METADATA` before deleting the arrays. On
+an object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
 directory copies several objects at once and deletes the originals only after every copy succeeds.
 
 On an object store, `ObjectStoreFileSystem::with_concurrency` sets the maximum number of concurrent read requests per
@@ -380,6 +392,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 After step 3, the run directory contains checkpoints for steps 2 and 3. Each has a `<step>/_CHECKPOINT_METADATA` file
 and a `<step>/state/` directory. Passing `None` to `checkpointer.load_async` selects step 3. Pass `Some(2)` to restore
 step 2, or use `checkpointer.load` if you need the arrays immediately.
+
+To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. You can call
+`step()` on the result and use the same accessors as for `state_metadata(&path)?`. If a function takes
+`&ryft::checkpoints::CheckpointMetadata<ParameterizedMetadata>`, you can pass a reference to either result.
+
+Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and their handlers. Both queries wait for a
+pending save. For metrics alone, you can read the cached history with `checkpointer.checkpoints()` while a save is in
+progress.
 
 If a save is in progress, `checkpointer.load_async` waits for it before selecting a step. The call reports a failed save
 or a missing step before it starts a worker. Call `response.result` to collect the restored state or a read error. The

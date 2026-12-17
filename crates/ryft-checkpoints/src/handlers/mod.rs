@@ -4,7 +4,7 @@
 //! [`Checkpointables`](crate::Checkpointables) and pair it with a handler. [`ParameterizedHandler`] writes the weights
 //! as named arrays in one directory. [`JsonHandler`] writes the configuration as a single file in another. The
 //! [`saving`](crate::saving) module publishes both directories together and records each [`CheckpointableHandler`]'s
-//! name in the step metadata.
+//! name in the checkpoint metadata.
 //!
 //! To read just the configuration, pass its name, a JSON handler and `()` to
 //! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
@@ -33,8 +33,8 @@ pub use stateful::{StatefulCheckpointable, StatefulHandler};
 /// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement
 /// [`CheckpointableSaver`] to write the value and [`CheckpointableLoader`] to read it.
 pub trait CheckpointableHandler {
-    /// Returns the handler name to record in [`StepMetadata`](crate::StepMetadata). Several values in the same
-    /// checkpoint can use the same handler.
+    /// Returns the handler name stored in [`PersistedCheckpointMetadata`](crate::PersistedCheckpointMetadata).
+    /// Several values in the same checkpoint can use the same handler.
     fn name(&self) -> String;
 
     /// Runs on the primary process once per named value after publication. At this point `directory` is the value's

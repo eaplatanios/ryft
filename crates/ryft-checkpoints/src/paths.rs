@@ -10,9 +10,9 @@
 //!
 //! [`PublicationMode`] determines how the writer publishes the checkpoint. The default depends on the file system.
 //!
-//! With [`PublicationMode::AtomicRename`], the writer saves the data in a
-//! [temporary sibling directory](CheckpointPath::temporary_path) whose name ends in [`TEMPORARY_DIRECTORY_SUFFIX`].
-//! It writes [`StepMetadata`] with a commit timestamp and renames the directory to `checkpoint_42` in one step.
+//! With [`PublicationMode::AtomicRename`], the writer saves the data in a [temporary sibling
+//! directory](CheckpointPath::temporary_path) whose name ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. It writes
+//! [`PersistedCheckpointMetadata`] with a commit timestamp and renames the directory to `checkpoint_42` in one step.
 //! This is the default on local disks.
 //!
 //! With [`PublicationMode::CommitFile`], the writer saves directly into `checkpoint_42`, writes the metadata without a
@@ -20,9 +20,9 @@
 //! moving a directory requires copying and deleting individual objects.
 //!
 //! [`CheckpointPath::is_checkpoint_finalized`] recognizes both modes regardless of the current configuration. Readers
-//! skip temporary names and require step metadata plus either a commit file or a commit timestamp. If the writer
-//! recorded a timestamp in commit file mode, a crash just before creating the file would leave a directory that looked
-//! like a completed rename.
+//! skip temporary names and require `_CHECKPOINT_METADATA` plus either a commit file or a commit timestamp. If the
+//! writer recorded a timestamp in commit file mode, a crash just before creating the file would leave a directory that
+//! looked like a completed rename.
 //!
 //! # Interrupted Saves and Deletions
 //!
@@ -33,8 +33,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::metadata::STEP_METADATA_FILE_NAME;
-use crate::{CheckpointError, CheckpointPath, Context, FileSystem, StepMetadata};
+use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
+use crate::{CheckpointError, CheckpointPath, Context, FileSystem, PersistedCheckpointMetadata};
 
 /// Suffix that [`PublicationMode::AtomicRename`] appends to the final directory name while writing a checkpoint.
 pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
@@ -211,10 +211,10 @@ impl CheckpointPath {
 
     /// Returns `true` if the writer published this checkpoint using either [publication mode](PublicationMode).
     ///
-    /// A missing directory, a name ending in [`TEMPORARY_DIRECTORY_SUFFIX`] or a missing [`STEP_METADATA_FILE_NAME`]
-    /// yields `false`. Otherwise the presence of [`COMMIT_SUCCESS_FILE`] suffices, even if loading the metadata later
-    /// fails. Without that file, the metadata must parse and contain a commit timestamp. A partial metadata write
-    /// therefore counts as an [unfinished save](crate::paths#publication-modes).
+    /// A missing directory, a name ending in [`TEMPORARY_DIRECTORY_SUFFIX`] or a missing
+    /// [`CHECKPOINT_METADATA_FILE_NAME`] yields `false`. Otherwise the presence of [`COMMIT_SUCCESS_FILE`] suffices,
+    /// even if loading the metadata later fails. Without that file, the metadata must parse and contain a commit
+    /// timestamp. A partial metadata write therefore counts as an [unfinished save](crate::paths#publication-modes).
     ///
     /// # Errors
     ///
@@ -264,8 +264,8 @@ impl CheckpointPath {
     /// link, removes only the link. An absent checkpoint needs no cleanup. Use [`Context::delete`] when only the
     /// primary process should remove the checkpoint.
     ///
-    /// For a directory, removes [`COMMIT_SUCCESS_FILE`] and [`STEP_METADATA_FILE_NAME`] before deleting any arrays.
-    /// Discovery can then skip the checkpoint even if deletion fails partway through.
+    /// For a directory, removes [`COMMIT_SUCCESS_FILE`] and [`CHECKPOINT_METADATA_FILE_NAME`] before deleting any
+    /// arrays. Discovery can then skip the checkpoint even if deletion fails partway through.
     ///
     /// # Errors
     ///
@@ -277,7 +277,7 @@ impl CheckpointPath {
             return self.remove();
         }
 
-        for marker in [COMMIT_SUCCESS_FILE, STEP_METADATA_FILE_NAME] {
+        for marker in [COMMIT_SUCCESS_FILE, CHECKPOINT_METADATA_FILE_NAME] {
             let marker = self.join(marker);
             if marker.exists()? {
                 marker.remove()?;
@@ -341,12 +341,14 @@ pub(crate) fn is_child_name(name: &str) -> bool {
     !name.contains(['/', '\\', '\0']) && matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
 }
 
-/// Reads [`StepMetadata`] for a published checkpoint. Reuses the metadata if checking the commit timestamp already
-/// required reading it.
-pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, CheckpointError> {
+/// Reads [`PersistedCheckpointMetadata`] for a published checkpoint. Reuses the record if the publication check already
+/// read it to verify the commit timestamp.
+pub(crate) fn read_finalized_checkpoint_metadata(
+    path: &CheckpointPath,
+) -> Result<PersistedCheckpointMetadata, CheckpointError> {
     match validate_finalization(path)? {
         Some(metadata) => Ok(metadata),
-        None => StepMetadata::read(path),
+        None => PersistedCheckpointMetadata::read(path),
     }
 }
 
@@ -354,11 +356,11 @@ pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, 
 /// returns `Ok(None)` after checking that the metadata file exists. Loading can still fail if the metadata is corrupt.
 ///
 /// Without a commit file, malformed metadata can mean that a save stopped while writing it. Treat that case as an
-/// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published step.
-fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
+/// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published checkpoint.
+fn validate_finalization(path: &CheckpointPath) -> Result<Option<PersistedCheckpointMetadata>, CheckpointError> {
     let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
 
-    if path.has_temporary_suffix() || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
+    if path.has_temporary_suffix() || !path.is_directory()? || !path.join(CHECKPOINT_METADATA_FILE_NAME).exists()? {
         return Err(unfinalized());
     }
 
@@ -366,7 +368,7 @@ fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, 
         return Ok(None);
     }
 
-    match StepMetadata::read(path) {
+    match PersistedCheckpointMetadata::read(path) {
         Ok(metadata) if metadata.commit_timestamp_nanoseconds().is_some() => Ok(Some(metadata)),
         Ok(_) | Err(CheckpointError::InvalidFile { .. }) => Err(unfinalized()),
         Err(error) => Err(error),
@@ -392,7 +394,7 @@ mod tests {
     fn create_checkpoint(root: &CheckpointPath, name: &str, committed: bool, commit_file: bool) -> CheckpointPath {
         let path = root.join(name);
         path.create_directory().unwrap();
-        let metadata = StepMetadata::new(Default::default(), 1);
+        let metadata = PersistedCheckpointMetadata::new(Default::default(), 1);
         let metadata = if committed { metadata.with_commit_timestamp_nanoseconds(2) } else { metadata };
         metadata.write(&path).unwrap();
         if commit_file {
@@ -518,7 +520,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
 
-        // A commit timestamp or a commit file suffices when the directory contains step metadata.
+        // A commit timestamp or a commit file suffices when the directory contains `_CHECKPOINT_METADATA`.
         assert_eq!(create_checkpoint(&root, "1", true, false).is_checkpoint_finalized(), Ok(true));
         assert_eq!(create_checkpoint(&root, "2", false, true).is_checkpoint_finalized(), Ok(true));
         assert_eq!(create_checkpoint(&root, "3", true, true).is_checkpoint_finalized(), Ok(true));
@@ -531,13 +533,13 @@ mod tests {
         // Without a commit file, the reader must be able to parse the metadata to find a commit timestamp.
         root.join("7").create_directory().unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(false));
-        root.join("7").join(STEP_METADATA_FILE_NAME).write(b"{").unwrap();
+        root.join("7").join(CHECKPOINT_METADATA_FILE_NAME).write(b"{").unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(false));
 
         // With a commit file, the metadata file must exist but need not parse for the checkpoint to count as finalized.
         root.join("7").join(COMMIT_SUCCESS_FILE).write(b"").unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(true));
-        root.join("7").join(STEP_METADATA_FILE_NAME).remove().unwrap();
+        root.join("7").join(CHECKPOINT_METADATA_FILE_NAME).remove().unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(false));
     }
 
@@ -619,7 +621,7 @@ mod tests {
     fn test_checkpoint_path_cleanup_temporary_paths_unreadable_metadata() {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
-        let metadata = root.join("2").join(STEP_METADATA_FILE_NAME);
+        let metadata = root.join("2").join(CHECKPOINT_METADATA_FILE_NAME);
         metadata.create_directory().unwrap();
 
         // An I/O failure cannot establish that a checkpoint was abandoned.

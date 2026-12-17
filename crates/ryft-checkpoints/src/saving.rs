@@ -7,14 +7,14 @@
 //!
 //! # When Readers Can Load the Checkpoint
 //!
-//! A directory can exist while a save is still in progress. The primary process publishes all the entries together
-//! after every writer finishes and the primary records [`StepMetadata`]. The file system determines the default
+//! A directory can exist while a save is still in progress. Once every writer finishes, the primary process writes
+//! [`PersistedCheckpointMetadata`] and publishes all the entries together. The file system determines the default
 //! [`PublicationMode`]. The [publication rules](crate::paths#publication-modes) let readers recognize both modes.
 //!
 //!   - [`PublicationMode::AtomicRename`] writes to `<path>.ryft-checkpoint-tmp`, records a commit timestamp and
 //!     renames the directory to `path`.
-//!   - [`PublicationMode::CommitFile`] writes directly to `path` and creates `commit_success.txt` last. The step
-//!     metadata omits the commit timestamp so readers wait for the file.
+//!   - [`PublicationMode::CommitFile`] writes directly to `path` and creates `commit_success.txt` last. The metadata
+//!     omits the commit timestamp so readers wait for the file.
 //!
 //! The primary then calls [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) for each entry.
 //! An error from a hook leaves the published checkpoint in place. Overwriting removes the previous checkpoint before
@@ -32,11 +32,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ryft_core::Parameterized;
 
-use crate::metadata::STEP_METADATA_FILE_NAME;
+use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
 use crate::{
     AsyncResponse, CheckpointError, CheckpointPath, CheckpointableSaver, Context, MultiprocessingOptions,
-    ParameterHandler, PublicationMode, StepMetadata,
+    ParameterHandler, PersistedCheckpointMetadata, PublicationMode,
 };
 
 /// Name of the parameterized structure written by [`Context::save`] and restored by [`Context::load`].
@@ -54,10 +54,10 @@ pub struct SaveOptions {
     /// Whether a [`training::Checkpointer`](crate::training::Checkpointer) should bypass its save decision policy.
     force: bool,
 
-    /// Named measurements to include in [`StepMetadata`].
+    /// Named measurements to include in [`PersistedCheckpointMetadata`].
     metrics: Option<BTreeMap<String, f64>>,
 
-    /// Custom JSON value to include in [`StepMetadata`].
+    /// Custom JSON value to include in [`PersistedCheckpointMetadata`].
     custom_metadata: serde_json::Value,
 }
 
@@ -86,15 +86,15 @@ impl SaveOptions {
         self
     }
 
-    /// Records named measurements for this step. For example, [`training::BestN`](crate::training::BestN) can use a
-    /// loss metric to decide which checkpoints to keep.
+    /// Records named measurements for this checkpoint. For example, [`training::BestN`](crate::training::BestN) can use
+    /// a loss metric to decide which checkpoints to keep.
     #[inline]
     pub fn with_metrics(mut self, metrics: BTreeMap<String, f64>) -> Self {
         self.metrics = Some(metrics);
         self
     }
 
-    /// Stores a JSON value alongside the step's metrics, available through [`StepMetadata::custom_metadata`].
+    /// Stores a JSON value for the checkpoint. See [`PersistedCheckpointMetadata::custom_metadata`].
     #[inline]
     pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
         self.custom_metadata = custom_metadata;
@@ -113,13 +113,13 @@ impl SaveOptions {
         self.force
     }
 
-    /// Returns the step's metrics, or `None` if no metrics were supplied.
+    /// Returns the checkpoint's metrics, or `None` if no metrics were supplied.
     #[inline]
     pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
         self.metrics.as_ref()
     }
 
-    /// Returns the step's custom JSON value, which defaults to `null`.
+    /// Returns the checkpoint's custom JSON value, which defaults to `null`.
     #[inline]
     pub fn custom_metadata(&self) -> &serde_json::Value {
         &self.custom_metadata
@@ -129,8 +129,8 @@ impl SaveOptions {
 /// A collection of values to publish together. Each entry borrows a value and its [`CheckpointableSaver`].
 /// Handlers can differ between entries, so the same checkpoint can hold both model parameters and JSON.
 ///
-/// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path
-/// component other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`STEP_METADATA_FILE_NAME`] and
+/// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
+/// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`] and
 /// [`COMMIT_SUCCESS_FILE`] are invalid. Reserved names ignore ASCII case. Names must also be unique after lowercasing,
 /// so `Config` and `config` cannot collide when moving a checkpoint between file systems.
 #[derive(Default)]
@@ -165,7 +165,7 @@ impl<'o> Checkpointables<'o> {
         self.entries.iter().map(|(name, _)| name.as_str())
     }
 
-    /// Maps each checkpointable name to the handler name recorded in [`StepMetadata`].
+    /// Maps each checkpointable name to the handler name recorded in [`PersistedCheckpointMetadata`].
     fn handlers(&self) -> BTreeMap<String, String> {
         self.entries
             .iter()
@@ -396,9 +396,10 @@ impl<H> Context<H> {
 
         // Only the primary publishes or cleans up. Peers wait for the publication barrier before returning.
         let published = written.and_then(|()| {
-            let metadata = StepMetadata::new(checkpointables.handlers(), initialization_timestamp_nanoseconds)
-                .with_metrics(options.metrics().cloned())
-                .with_custom_metadata(options.custom_metadata().clone());
+            let metadata =
+                PersistedCheckpointMetadata::new(checkpointables.handlers(), initialization_timestamp_nanoseconds)
+                    .with_metrics(options.metrics().cloned())
+                    .with_custom_metadata(options.custom_metadata().clone());
 
             match publication_mode {
                 PublicationMode::AtomicRename => {
@@ -431,7 +432,7 @@ impl<H> Context<H> {
 /// Erases the concrete types of a borrowed value and its saver so that [`Checkpointables`] can mix different kinds
 /// of entries.
 trait BoundCheckpointable {
-    /// Returns the name [`CheckpointableHandler::name`](crate::CheckpointableHandler::name) supplies for step metadata.
+    /// Returns the [handler name](crate::CheckpointableHandler::name) to store in the checkpoint metadata.
     fn handler_name(&self) -> String;
 
     /// Passes the bound value and this process's role to [`CheckpointableSaver::save`] in the working directory.
@@ -480,7 +481,7 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if name.eq_ignore_ascii_case(STEP_METADATA_FILE_NAME) || name.eq_ignore_ascii_case(COMMIT_SUCCESS_FILE) {
+    if name.eq_ignore_ascii_case(CHECKPOINT_METADATA_FILE_NAME) || name.eq_ignore_ascii_case(COMMIT_SUCCESS_FILE) {
         return Err(CheckpointError::InvalidArgument {
             message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
         });
@@ -620,7 +621,7 @@ mod tests {
         assert!(directory.join(STATE_CHECKPOINTABLE_NAME).is_dir());
 
         // The one-entry shortcut must record the same handler name as an explicit collection.
-        let metadata = StepMetadata::read(&CheckpointPath::from(directory.as_path())).unwrap();
+        let metadata = PersistedCheckpointMetadata::read(&CheckpointPath::from(directory.as_path())).unwrap();
         assert_eq!(
             metadata.checkpointable_handlers(),
             &BTreeMap::from([("state".to_string(), "ParameterizedHandler".to_string())]),
@@ -675,8 +676,8 @@ mod tests {
         assert_eq!(load_json(&directory), Ok(json!([1, 2])));
         assert_eq!(context.load(&directory, vec![ArrayType::scalar(DataType::U8)]), Ok(state.clone()));
 
-        // The two values share one set of step metrics and timestamps but use different handlers.
-        let metadata = StepMetadata::read(&CheckpointPath::from(directory.as_path())).unwrap();
+        // The two values share metrics and timestamps but use different handlers.
+        let metadata = PersistedCheckpointMetadata::read(&CheckpointPath::from(directory.as_path())).unwrap();
         assert_eq!(
             metadata.checkpointable_handlers(),
             &BTreeMap::from([
@@ -690,7 +691,7 @@ mod tests {
         assert!(metadata.commit_timestamp_nanoseconds().unwrap() >= metadata.initialization_timestamp_nanoseconds());
 
         // Invalid names are rejected before anything is written.
-        let name = STEP_METADATA_FILE_NAME;
+        let name = CHECKPOINT_METADATA_FILE_NAME;
         let invalid = Checkpointables::new().with(name, &handler, &config);
         let destination = root.path().join("2");
         assert_eq!(
@@ -789,7 +790,7 @@ mod tests {
         assert!(directory.join(COMMIT_SUCCESS_FILE).is_file());
         assert!(!temporary(&directory).exists());
         assert_eq!(
-            StepMetadata::read(&CheckpointPath::from(directory.as_path()))
+            PersistedCheckpointMetadata::read(&CheckpointPath::from(directory.as_path()))
                 .unwrap()
                 .commit_timestamp_nanoseconds(),
             None,

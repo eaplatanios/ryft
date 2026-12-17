@@ -1,14 +1,14 @@
 //! Inspect a checkpoint without reading its arrays.
 //!
-//! Start with [`checkpointables_metadata`](crate::checkpointables_metadata) to see what the checkpoint contains. It
-//! reads the [`StepMetadata`] in `_CHECKPOINT_METADATA`, which lists each named value and the handler that saved it.
-//! If the checkpoint includes model parameters under `state`, call [`metadata()`](crate::metadata()) to read
-//! `state/_METADATA` as well. Its [`ParameterizedMetadata`] tells you which format to open and what names,
-//! shapes and data types to request.
+//! Use [`checkpointables_metadata`](crate::checkpointables_metadata) to see which named values a checkpoint contains
+//! and which handler saved each one. The query reads [`PersistedCheckpointMetadata`] from `_CHECKPOINT_METADATA`. To
+//! inspect the parameters in `state`, use [`state_metadata`](crate::state_metadata). It also reads `state/_METADATA`
+//! for the [`ParameterizedMetadata`] that describes the storage format and each parameter's path, shape and data type.
 //!
 //! Both queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
-//! [`CheckpointMetadata`] with the step's timestamps, metrics and custom metadata. For information that applies
-//! to the entire run, see [`training::RootMetadata`](crate::training::RootMetadata).
+//! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. For a training run,
+//! [`training::CheckpointMetadata`](crate::training::CheckpointMetadata) also identifies the step.
+//! [`training::RootMetadata`](crate::training::RootMetadata) describes the run as a whole.
 
 use std::collections::BTreeMap;
 
@@ -19,16 +19,17 @@ use ryft_core::{DataType, ParameterPath};
 
 use crate::{CheckpointError, CheckpointPath};
 
-/// Name of the file that holds [`StepMetadata`] at the root of a checkpoint.
-pub const STEP_METADATA_FILE_NAME: &str = "_CHECKPOINT_METADATA";
+/// Name of the file that holds [`PersistedCheckpointMetadata`] at the root of a checkpoint.
+pub const CHECKPOINT_METADATA_FILE_NAME: &str = "_CHECKPOINT_METADATA";
 
 /// Name of the file that holds [`ParameterizedMetadata`] in the directory of a saved parameterized structure.
 pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 
-/// The result of inspecting a checkpoint, together with its location, timestamps, metrics and custom metadata.
+/// A checkpoint's path, timestamps, metrics and custom metadata, together with any details requested by a query.
 ///
-/// The query determines `M`. [`metadata()`](crate::metadata()) returns the [`ParameterizedMetadata`] for `state`.
-/// [`checkpointables_metadata`](crate::checkpointables_metadata) returns a map from saved names to handler names.
+/// [`state_metadata`](crate::state_metadata) supplies the [`ParameterizedMetadata`] for `state`.
+/// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names. The
+/// [training history](crate::training::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M> {
     /// Path of the checkpoint.
@@ -50,18 +51,59 @@ pub struct CheckpointMetadata<M> {
     metrics: Option<BTreeMap<String, f64>>,
 }
 
+impl CheckpointMetadata<()> {
+    /// Describes a proposed or pending save before the writer has created a [`PersistedCheckpointMetadata`] record.
+    pub(crate) fn pending(path: CheckpointPath, initialization_timestamp_nanoseconds: u64) -> Self {
+        Self {
+            path,
+            metadata: (),
+            initialization_timestamp_nanoseconds,
+            commit_timestamp_nanoseconds: None,
+            custom_metadata: serde_json::Value::Null,
+            metrics: None,
+        }
+    }
+}
+
 impl<M> CheckpointMetadata<M> {
-    /// Combines the result `metadata` for `path` with the timestamps, custom metadata and metrics from `step_metadata`.
+    /// Combines the result `metadata` for `path` with the timestamps, custom metadata and metrics from `persisted`.
     /// This function reads no files.
     #[inline]
-    pub fn new(path: CheckpointPath, metadata: M, step_metadata: &StepMetadata) -> Self {
+    pub fn new(path: CheckpointPath, metadata: M, persisted: &PersistedCheckpointMetadata) -> Self {
         Self {
             path,
             metadata,
-            initialization_timestamp_nanoseconds: step_metadata.initialization_timestamp_nanoseconds(),
-            commit_timestamp_nanoseconds: step_metadata.commit_timestamp_nanoseconds(),
-            custom_metadata: step_metadata.custom_metadata().clone(),
-            metrics: step_metadata.metrics().cloned(),
+            initialization_timestamp_nanoseconds: persisted.initialization_timestamp_nanoseconds(),
+            commit_timestamp_nanoseconds: persisted.commit_timestamp_nanoseconds(),
+            custom_metadata: persisted.custom_metadata().clone(),
+            metrics: persisted.metrics().cloned(),
+        }
+    }
+
+    /// Records the commit time in nanoseconds since the Unix epoch.
+    pub(crate) fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
+        Self { commit_timestamp_nanoseconds: Some(commit_timestamp_nanoseconds), ..self }
+    }
+
+    /// Replaces the checkpoint's custom JSON value.
+    pub(crate) fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
+        Self { custom_metadata, ..self }
+    }
+
+    /// Replaces the checkpoint's metrics or clears them with [`None`].
+    pub(crate) fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
+        Self { metrics, ..self }
+    }
+
+    /// Replaces the query result while preserving the checkpoint's path, timestamps, custom metadata and metrics.
+    pub(crate) fn with_metadata<N>(self, metadata: N) -> CheckpointMetadata<N> {
+        CheckpointMetadata {
+            path: self.path,
+            metadata,
+            initialization_timestamp_nanoseconds: self.initialization_timestamp_nanoseconds,
+            commit_timestamp_nanoseconds: self.commit_timestamp_nanoseconds,
+            custom_metadata: self.custom_metadata,
+            metrics: self.metrics,
         }
     }
 
@@ -90,19 +132,19 @@ impl<M> CheckpointMetadata<M> {
         self.commit_timestamp_nanoseconds
     }
 
-    /// Returns the custom JSON value for the whole step, or [`serde_json::Value::Null`] if none was supplied.
+    /// Returns the custom JSON value for the whole checkpoint, or [`serde_json::Value::Null`] if none was supplied.
     #[inline]
     pub fn custom_metadata(&self) -> &serde_json::Value {
         &self.custom_metadata
     }
 
-    /// Returns the step's metrics by name, or [`None`] if the save supplied no metrics.
+    /// Returns the checkpoint's metrics by name, or [`None`] if the save supplied no metrics.
     #[inline]
     pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
         self.metrics.as_ref()
     }
 
-    /// Takes ownership of the query result, discarding the path and the accompanying step information.
+    /// Returns the query result, discarding the path, timestamps, metrics and custom metadata.
     #[inline]
     pub fn into_metadata(self) -> M {
         self.metadata
@@ -110,8 +152,9 @@ impl<M> CheckpointMetadata<M> {
 }
 
 /// The record shared by all named values in a checkpoint.
-/// [`Context::save_checkpointables`](crate::Context::save_checkpointables) writes it to [`STEP_METADATA_FILE_NAME`]
-/// after all handlers finish writing their data.
+/// [`Context::save_checkpointables`](crate::Context::save_checkpointables) writes it to
+/// [`CHECKPOINT_METADATA_FILE_NAME`] after all handlers finish writing their data. The record omits the path so you can
+/// move the checkpoint. A training checkpointer gets the step number from the directory name.
 ///
 /// In the JSON file, `checkpointable_handlers` maps each saved name to its handler. The timestamps
 /// `initialization_timestamp_nanoseconds` and `commit_timestamp_nanoseconds` count nanoseconds since the Unix epoch.
@@ -120,7 +163,7 @@ impl<M> CheckpointMetadata<M> {
 /// A metric can be non-finite if training diverges. JSON has no numbers for these values, so the writer stores
 /// them as `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StepMetadata {
+pub struct PersistedCheckpointMetadata {
     /// Handler names keyed by checkpointable name.
     checkpointable_handlers: BTreeMap<String, String>,
 
@@ -140,9 +183,9 @@ pub struct StepMetadata {
     custom_metadata: serde_json::Value,
 }
 
-impl StepMetadata {
-    /// Creates a step record from the mapping of saved names to handler names and the start time in nanoseconds since
-    /// the Unix epoch. The record starts without metrics or a commit time. Its custom metadata is
+impl PersistedCheckpointMetadata {
+    /// Creates a checkpoint record from the mapping of saved names to handler names and the start time in nanoseconds
+    /// since the Unix epoch. The record starts without metrics or a commit time. Its custom metadata is
     /// [`serde_json::Value::Null`].
     #[inline]
     pub fn new(checkpointable_handlers: BTreeMap<String, String>, initialization_timestamp_nanoseconds: u64) -> Self {
@@ -155,7 +198,7 @@ impl StepMetadata {
         }
     }
 
-    /// Attaches the named metrics to this step. [`None`] clears the metrics.
+    /// Attaches the named metrics to this checkpoint. [`None`] clears the metrics.
     #[inline]
     pub fn with_metrics(mut self, metrics: Option<BTreeMap<String, f64>>) -> Self {
         self.metrics = metrics;
@@ -171,7 +214,7 @@ impl StepMetadata {
         self
     }
 
-    /// Sets the custom JSON value for the whole step.
+    /// Sets the custom JSON value for the whole checkpoint.
     #[inline]
     pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
         self.custom_metadata = custom_metadata;
@@ -184,7 +227,7 @@ impl StepMetadata {
         &self.checkpointable_handlers
     }
 
-    /// Returns the step's metrics by name, including non-finite values, or [`None`] if no metrics were recorded.
+    /// Returns the checkpoint's metrics by name, including non-finite values, or [`None`] if no metrics were recorded.
     #[inline]
     pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
         self.metrics.as_ref()
@@ -204,26 +247,26 @@ impl StepMetadata {
         self.commit_timestamp_nanoseconds
     }
 
-    /// Returns the step's custom JSON value. Missing custom metadata reads as [`serde_json::Value::Null`].
+    /// Returns the checkpoint's custom JSON value. Missing custom metadata reads as [`serde_json::Value::Null`].
     #[inline]
     pub fn custom_metadata(&self) -> &serde_json::Value {
         &self.custom_metadata
     }
 
-    /// Reads [`STEP_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized. Use
-    /// [`checkpointables_metadata`](crate::checkpointables_metadata) to inspect only published checkpoints.
+    /// Reads [`CHECKPOINT_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized.
+    /// Use [`checkpointables_metadata`](crate::checkpointables_metadata) to inspect only published checkpoints.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
-    /// cannot be decoded as step metadata.
+    /// cannot be decoded as checkpoint metadata.
     #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
-        read_json(&directory.join(STEP_METADATA_FILE_NAME))
+        read_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME))
     }
 
-    /// Writes [`STEP_METADATA_FILE_NAME`] in `directory`, replacing any previous step record. The caller still needs to
-    /// rename the temporary directory or write the commit file to publish a new checkpoint.
+    /// Writes [`CHECKPOINT_METADATA_FILE_NAME`] in `directory`, replacing any previous record. The caller still needs
+    /// to rename the temporary directory or write the commit file to publish a new checkpoint.
     ///
     /// # Errors
     ///
@@ -231,7 +274,7 @@ impl StepMetadata {
     /// written.
     #[inline]
     pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        write_json(&directory.join(STEP_METADATA_FILE_NAME), self)
+        write_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME), self)
     }
 }
 
@@ -307,7 +350,7 @@ impl ParameterizedMetadata {
         Self { format: format.into(), parameters, custom_metadata: serde_json::Value::Null }
     }
 
-    /// Sets the custom JSON value for this structure independently of the step's custom metadata.
+    /// Sets the custom JSON value for this structure independently of the checkpoint's custom metadata.
     #[inline]
     pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
         self.custom_metadata = custom_metadata;
@@ -436,10 +479,10 @@ mod tests {
 
     #[test]
     fn test_checkpoint_metadata_new() {
-        let step_metadata = StepMetadata::new(BTreeMap::new(), 10)
+        let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
             .with_commit_timestamp_nanoseconds(20)
             .with_custom_metadata(json!("note"));
-        let metadata = CheckpointMetadata::new(CheckpointPath::local("root/1"), 3, &step_metadata);
+        let metadata = CheckpointMetadata::new(CheckpointPath::local("root/1"), 3, &persisted);
 
         assert_eq!(metadata.path(), &CheckpointPath::local("root/1"));
         assert_eq!(metadata.metadata(), &3);
@@ -450,11 +493,12 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata_new() {
-        let metadata = StepMetadata::new(BTreeMap::from([("state".to_string(), "Handler".to_string())]), 10)
-            .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])))
-            .with_commit_timestamp_nanoseconds(20)
-            .with_custom_metadata(json!({"epoch": 3}));
+    fn test_persisted_checkpoint_metadata_new() {
+        let metadata =
+            PersistedCheckpointMetadata::new(BTreeMap::from([("state".to_string(), "Handler".to_string())]), 10)
+                .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])))
+                .with_commit_timestamp_nanoseconds(20)
+                .with_custom_metadata(json!({"epoch": 3}));
         assert_eq!(metadata.checkpointable_handlers(), &BTreeMap::from([("state".to_string(), "Handler".to_string())]));
         assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
         assert_eq!(metadata.initialization_timestamp_nanoseconds(), 10);
@@ -475,18 +519,21 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata_read() {
+    fn test_persisted_checkpoint_metadata_read() {
         // Other writers may supply only the required fields.
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
-        let path = temporary.path().join(STEP_METADATA_FILE_NAME);
+        let path = temporary.path().join(CHECKPOINT_METADATA_FILE_NAME);
         fs::write(&path, r#"{"checkpointable_handlers": {}, "initialization_timestamp_nanoseconds": 5}"#).unwrap();
-        assert_eq!(StepMetadata::read(&directory), Ok(StepMetadata::new(BTreeMap::new(), 5)));
+        assert_eq!(
+            PersistedCheckpointMetadata::read(&directory),
+            Ok(PersistedCheckpointMetadata::new(BTreeMap::new(), 5))
+        );
 
         // Invalid and missing files are reported with their paths.
         fs::write(&path, "{}").unwrap();
         assert!(matches!(
-            StepMetadata::read(&directory),
+            PersistedCheckpointMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
                 if invalid == path.display().to_string()
                     && message.starts_with("missing field `checkpointable_handlers`"),
@@ -494,16 +541,16 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         assert!(matches!(
-            StepMetadata::read(&directory),
+            PersistedCheckpointMetadata::read(&directory),
             Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
         ));
     }
 
     #[test]
-    fn test_step_metadata_read_non_finite_metrics() {
+    fn test_persisted_checkpoint_metadata_read_non_finite_metrics() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
-        let path = temporary.path().join(STEP_METADATA_FILE_NAME);
+        let path = temporary.path().join(CHECKPOINT_METADATA_FILE_NAME);
 
         // A diverging loss must survive the round trip without turning into a missing metric.
         let metrics = BTreeMap::from([
@@ -512,14 +559,14 @@ mod tests {
             ("score".to_string(), f64::NEG_INFINITY),
             ("step".to_string(), 2.0),
         ]);
-        let metadata = StepMetadata::new(BTreeMap::new(), 5).with_metrics(Some(metrics));
+        let metadata = PersistedCheckpointMetadata::new(BTreeMap::new(), 5).with_metrics(Some(metrics));
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap()["metrics"],
             json!({"loss": "NaN", "norm": "Infinity", "score": "-Infinity", "step": 2.0}),
         );
 
-        let metrics = StepMetadata::read(&directory).unwrap().metrics().cloned().unwrap();
+        let metrics = PersistedCheckpointMetadata::read(&directory).unwrap().metrics().cloned().unwrap();
         assert!(metrics["loss"].is_nan());
         assert_eq!((metrics["norm"], metrics["score"], metrics["step"]), (f64::INFINITY, f64::NEG_INFINITY, 2.0));
 
@@ -534,7 +581,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            StepMetadata::read(&directory),
+            PersistedCheckpointMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
                 if invalid == path.display().to_string()
                     && message.starts_with("metric `loss` has the invalid value `N/A`"),
@@ -542,17 +589,17 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata_write() {
+    fn test_persisted_checkpoint_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(directory.path());
 
         // A one-bit loss of precision here can change which steps a metric-based policy keeps.
         let loss = 1.0000000000000007f64;
-        let metadata = StepMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1)
+        let metadata = PersistedCheckpointMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1)
             .with_metrics(Some(BTreeMap::from([("loss".to_string(), loss)])));
 
         assert_eq!(metadata.write(&directory), Ok(()));
-        assert_eq!(StepMetadata::read(&directory), Ok(metadata));
+        assert_eq!(PersistedCheckpointMetadata::read(&directory), Ok(metadata));
     }
 
     #[test]

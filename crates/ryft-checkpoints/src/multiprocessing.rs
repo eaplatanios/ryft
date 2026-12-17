@@ -15,7 +15,7 @@
 //!   |---------------------|--------------------------------------------------------------------------------|
 //!   | `save_start`        | The primary checks the destination, clears stale work and creates directories. |
 //!   | `directory_created` | Each process calls the savers in order, using the same directories.            |
-//!   | `write_complete`    | The primary writes step metadata and publishes by rename or commit file.       |
+//!   | `write_complete`    | The primary writes checkpoint metadata and publishes by rename or commit file. |
 //!   | `commit_complete`   | Peers return. The primary runs each handler's finalization hook.               |
 //!
 //! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's
