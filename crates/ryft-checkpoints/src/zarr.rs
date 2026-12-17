@@ -2,8 +2,8 @@
 //! read individual arrays or slices from it. Enable the `zarr` feature to use this format.
 //!
 //! [`ZarrFormat`] writes the group in the checkpointable directory. Each parameter has its own subdirectory with a
-//! `zarr.json` document describing the array and a file for each chunk. The group's `zarr.json` lists the original
-//! parameter names in write order under `ryft.arrays`.
+//! `zarr.json` file for the array metadata and one file per chunk. The group's `zarr.json` lists the original parameter
+//! names in write order under `ryft.arrays`.
 //!
 //! [`ZarrCheckpoint::open`] reads the metadata and builds an index in that order. To restore just a few rows, call
 //! [`ArrayCheckpoint::read_leading`] with the array name and the range of rows. The reader locates the bytes in the
@@ -38,7 +38,7 @@
 //! can write files in parallel, including the caller. Parallel writes help most when storage can batch them, as in the
 //! `ext4` journal.
 //!
-//! During [`ArrayFormat::write`], the calling thread writes the group document and produces arrays one at a time in
+//! During [`ArrayFormat::write`], the calling thread writes the group metadata and produces arrays one at a time in
 //! order. When workers are available, the caller hands small files directly to them and writes files larger than
 //! [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. Workers can then overlap writes without queuing large arrays in memory.
 //!
@@ -127,8 +127,8 @@ pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
 /// An [`ArrayFormat`] that stores a checkpointable as a Zarr v3 group with one array per parameter.
 ///
 /// Use [`ArrayFormat::write`] to save the arrays and [`ArrayFormat::open`] to read them back. Chunk size and
-/// concurrency affect writes only. The reader gets the layout from the group's metadata and the individual array
-/// documents. See the [module documentation](self) for the layout, data types, chunking, concurrent writes and names.
+/// concurrency affect writes only. The reader uses the group and array metadata to determine the layout. The
+/// [module overview](self) covers the layout, data types, chunking, concurrent writes and names.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ZarrFormat {
     /// Target bytes per chunk, or [`None`] to let the writer choose the grid.
@@ -193,8 +193,8 @@ impl ZarrFormat {
         chunk_shape
     }
 
-    /// Checks all names, types, byte ranges and chunk grids before the primary creates the group document.
-    /// Peers compute the same layouts without writing metadata.
+    /// Checks all names, types, byte ranges and chunk grids before the primary writes the group metadata. Peers compute
+    /// the same layouts without writing any files.
     fn prepare_group(
         &self,
         directory: &CheckpointPath,
@@ -254,7 +254,7 @@ impl ZarrFormat {
             directory.create_directory()?;
             let names = specifications.iter().map(ArraySpecification::name).collect::<Vec<_>>();
             let group = json!({"zarr_format": 3, "node_type": "group", "attributes": {"ryft": {"arrays": names}}});
-            directory.join(ZARR_METADATA_FILE_NAME).write(&document_bytes(&group))?;
+            directory.join(ZARR_METADATA_FILE_NAME).write(&encode_metadata(&group))?;
         }
 
         Ok(layouts)
@@ -421,9 +421,9 @@ impl ArrayFormat for ZarrFormat {
 
 /// Reads arrays on demand from a Zarr v3 group on any [`FileSystem`](crate::FileSystem).
 ///
-/// Open a group written by [`ZarrFormat`] or a compatible writer with [`Self::open`]. The [`ArrayCheckpoint`]
-/// keeps the group's location and array metadata. It reads only the chunks needed for each request. See the
-/// [module documentation](self#byte-ranges) for how the descriptors' virtual byte ranges relate to stored chunks.
+/// Open a group written by [`ZarrFormat`] or a compatible writer with [`Self::open`]. The [`ArrayCheckpoint`] keeps the
+/// group's location and array metadata. Each read fetches only the chunks that overlap the requested range. See
+/// [Byte Ranges](self#byte-ranges) for how the descriptors' virtual byte ranges relate to stored chunks.
 #[derive(Clone, Debug)]
 pub struct ZarrCheckpoint {
     /// Root directory of the group.
@@ -448,16 +448,16 @@ impl ZarrCheckpoint {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the reader cannot access a directory or metadata document. Returns
-    /// [`CheckpointError::InvalidFile`] for malformed metadata, duplicate logical names or unsupported features
-    /// such as compression. A missing chunk causes a later read of that chunk to fail.
+    /// Returns [`CheckpointError::Io`] if the reader cannot access a directory or metadata file. Returns
+    /// [`CheckpointError::InvalidFile`] for malformed metadata, duplicate logical names or unsupported features such as
+    /// compression. A missing chunk causes a later read of that chunk to fail.
     pub fn open(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         let group_path = directory.join(ZARR_METADATA_FILE_NAME);
         let group: Value = read_json(&group_path)?;
         if group.get("zarr_format") != Some(&json!(3)) || group.get("node_type") != Some(&json!("group")) {
             return Err(CheckpointError::InvalidFile {
                 path: group_path.to_string(),
-                message: "the document does not describe a Zarr v3 group".to_string(),
+                message: "the metadata does not describe a Zarr v3 group".to_string(),
             });
         }
 
@@ -719,17 +719,17 @@ impl ZarrArrayLayout {
     fn write_metadata(&self, directory: &CheckpointPath, name: &str) -> Result<(), CheckpointError> {
         let node = directory.join(&self.node_name);
         node.create_directory()?;
-        node.join(ZARR_METADATA_FILE_NAME).write(&self.document(name))
+        node.join(ZARR_METADATA_FILE_NAME).write(&self.metadata_bytes(name))
     }
 
-    /// Encodes the array's `zarr.json`, including the Ryft tag needed to interpret raw bits.
-    fn document(&self, name: &str) -> Vec<u8> {
+    /// Returns the bytes of the array's `zarr.json` file, including the Ryft tag needed to interpret raw bits.
+    fn metadata_bytes(&self, name: &str) -> Vec<u8> {
         let mut attributes = json!({"ryft": {"name": name}});
         if let Some(tag) = self.data_type.tag {
             attributes["ryft"]["data_type"] = json!(tag);
         }
 
-        document_bytes(&json!({
+        encode_metadata(&json!({
             "zarr_format": 3,
             "node_type": "array",
             "shape": self.shape,
@@ -824,7 +824,7 @@ impl ZarrDataType {
             Self::NAMES
                 .iter()
                 .find_map(|&(data_type, candidate)| (candidate == name).then_some(data_type))
-                .ok_or_else(|| format!("unsupported data type `{name}`")),
+                .ok_or_else(|| format!("unsupported data type `{name}`"))?,
         )
     }
 
@@ -858,25 +858,25 @@ impl ZarrArrayStorage {
     /// Reads the array metadata and reports validation errors against the node's `zarr.json` file.
     fn open(node: CheckpointPath, name: Option<&str>, offset: u64) -> Result<(ArrayDescriptor, Self), CheckpointError> {
         let path = node.join(ZARR_METADATA_FILE_NAME);
-        let document = read_json(&path)?;
-        Self::from_document(node, &document, name, offset)
+        let metadata = read_json(&path)?;
+        Self::from_metadata(node, &metadata, name, offset)
             .map_err(|message| CheckpointError::InvalidFile { path: path.to_string(), message })
     }
 
-    /// Checks that the reader can interpret the chunks described by `document`. The descriptor starts at virtual byte
+    /// Checks that the reader can interpret the chunks described by `metadata`. The descriptor starts at virtual byte
     /// `offset` and excludes padding. A name from the group takes precedence over the node's name.
-    fn from_document(
+    fn from_metadata(
         node: CheckpointPath,
-        document: &Value,
+        metadata: &Value,
         name: Option<&str>,
         offset: u64,
     ) -> Result<(ArrayDescriptor, Self), String> {
-        if document.get("zarr_format") != Some(&json!(3)) || document.get("node_type") != Some(&json!("array")) {
-            return Err("the document does not describe a Zarr v3 array".to_string());
+        if metadata.get("zarr_format") != Some(&json!(3)) || metadata.get("node_type") != Some(&json!("array")) {
+            return Err("the metadata does not describe a Zarr v3 array".to_string());
         }
 
         let name = name
-            .or_else(|| document.pointer("/attributes/ryft/name").and_then(Value::as_str))
+            .or_else(|| metadata.pointer("/attributes/ryft/name").and_then(Value::as_str))
             .or_else(|| node.file_name())
             .ok_or("missing array name")?;
 
@@ -887,30 +887,30 @@ impl ZarrArrayStorage {
                 .ok_or_else(|| format!("field `{field}` must be an array of non-negative integers"))
         };
 
-        let shape: Vec<usize> = extents(document.get("shape"), "shape")?;
+        let shape: Vec<usize> = extents(metadata.get("shape"), "shape")?;
 
         let data_type_name =
-            document.get("data_type").and_then(Value::as_str).ok_or("field `data_type` must be a string")?;
-        let tag = document.pointer("/attributes/ryft/data_type").and_then(Value::as_str);
+            metadata.get("data_type").and_then(Value::as_str).ok_or("field `data_type` must be a string")?;
+        let tag = metadata.pointer("/attributes/ryft/data_type").and_then(Value::as_str);
         let data_type = ZarrDataType::from_name(data_type_name, tag)?;
 
         // Zarr requires this field. Reads never synthesize missing chunks, so they do not need to decode its value.
-        if document.get("fill_value").is_none() {
+        if metadata.get("fill_value").is_none() {
             return Err("field `fill_value` is missing".to_string());
         }
 
-        if document.pointer("/chunk_grid/name") != Some(&json!("regular")) {
+        if metadata.pointer("/chunk_grid/name") != Some(&json!("regular")) {
             return Err("only the `regular` chunk grid is supported".to_string());
         }
 
         let chunk_shape: Vec<usize> =
-            extents(document.pointer("/chunk_grid/configuration/chunk_shape"), "chunk_shape")?;
+            extents(metadata.pointer("/chunk_grid/configuration/chunk_shape"), "chunk_shape")?;
         let grid = ZarrGrid::new(&shape, chunk_shape, data_type.data_type)?;
         let byte_count = array_byte_count(data_type.data_type, &shape).ok_or("array byte count overflows")?;
         let end = offset.checked_add(byte_count).ok_or("array offset overflows")?;
 
-        let separator = match document.pointer("/chunk_key_encoding/name") {
-            Some(name) if name == "default" => match document.pointer("/chunk_key_encoding/configuration/separator") {
+        let separator = match metadata.pointer("/chunk_key_encoding/name") {
+            Some(name) if name == "default" => match metadata.pointer("/chunk_key_encoding/configuration/separator") {
                 None => '/',
                 Some(separator) if separator == "/" => '/',
                 Some(separator) if separator == "." => '.',
@@ -921,7 +921,7 @@ impl ZarrArrayStorage {
 
         // Direct byte-range reads rely on a single little-endian `bytes` codec. A one-byte element needs no explicit
         // byte order.
-        let codecs = document.get("codecs").and_then(Value::as_array).ok_or("field `codecs` must be an array")?;
+        let codecs = metadata.get("codecs").and_then(Value::as_array).ok_or("field `codecs` must be an array")?;
         for codec in codecs {
             let name = codec.get("name").and_then(Value::as_str).unwrap_or_default();
             if name != "bytes" {
@@ -939,7 +939,7 @@ impl ZarrArrayStorage {
             return Err("exactly one `bytes` codec is supported".to_string());
         }
 
-        if let Some(transformers) = document.get("storage_transformers")
+        if let Some(transformers) = metadata.get("storage_transformers")
             && !matches!(transformers, Value::Array(entries) if entries.is_empty())
         {
             return Err("storage transformers are not supported".to_string());
@@ -1296,8 +1296,8 @@ fn read_fits(physical_bytes: u64, logical_bytes: usize, capacity: usize) -> bool
 }
 
 /// Creates one child directory per array in the existing group and calls `produce` in specification order. The `write`
-/// callback receives each metadata document or chunk with its path. It can write borrowed bytes immediately or take
-/// ownership of the bytes before handing them to a worker.
+/// callback receives the path and bytes for each metadata file or chunk. It can write borrowed bytes immediately or
+/// take ownership of the bytes before handing them to a worker.
 fn write_arrays<'o>(
     directory: &CheckpointPath,
     specifications: &[ArraySpecification],
@@ -1308,7 +1308,7 @@ fn write_arrays<'o>(
     for (index, (specification, layout)) in specifications.iter().zip(layouts).enumerate() {
         let node = directory.join(&layout.node_name);
         node.create_directory()?;
-        write(node.join(ZARR_METADATA_FILE_NAME), Cow::Owned(layout.document(specification.name())))?;
+        write(node.join(ZARR_METADATA_FILE_NAME), Cow::Owned(layout.metadata_bytes(specification.name())))?;
 
         let array = produce(index)?;
         if array.r#type().as_ref() != specification.r#type() {
@@ -1354,13 +1354,13 @@ fn write_arrays<'o>(
     Ok(())
 }
 
-/// Encodes a metadata document as indented JSON for inspection on disk.
-fn document_bytes(document: &Value) -> Vec<u8> {
-    serde_json::to_vec_pretty(document).unwrap()
+/// Encodes group or array metadata as indented JSON for inspection on disk.
+fn encode_metadata(metadata: &Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(metadata).unwrap()
 }
 
-/// Maps a non-empty array name to one child directory as described in the [module documentation](self#names).
-/// Escaping a literal `%` keeps the names `a/x` and `a%2Fx` distinct.
+/// Maps a non-empty array name to one child directory as described in [Names](self#names). Escaping a literal `%` keeps
+/// the names `a/x` and `a%2Fx` distinct.
 fn encode_node_name(name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("array names must not be empty".to_string());
@@ -1414,14 +1414,14 @@ mod tests {
         format.write(directory, &specifications, &mut |index| Ok(Cow::Borrowed(&arrays[index].1)))
     }
 
-    /// Reads a local JSON document so a test can check its contents independently of the Zarr reader.
-    fn document(path: &Path) -> Value {
+    /// Reads a local `zarr.json` file independently of the Zarr reader.
+    fn read_metadata(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    /// Replaces a group or array document and checks which file the reader reports.
-    fn check_invalid_document(directory: &CheckpointPath, path: &CheckpointPath, document: &Value, expected: &str) {
-        path.write(&document_bytes(document)).unwrap();
+    /// Replaces the group or array metadata and checks the path and error message reported by the reader.
+    fn check_invalid_metadata(directory: &CheckpointPath, path: &CheckpointPath, metadata: &Value, expected: &str) {
+        path.write(&encode_metadata(metadata)).unwrap();
         assert!(matches!(
             ZarrCheckpoint::open(directory),
             Err(CheckpointError::InvalidFile { path: source, message })
@@ -1438,10 +1438,10 @@ mod tests {
         write(ZarrFormat::new(), directory, &[("stack", array.clone())]).unwrap();
 
         let path = node.join("zarr.json");
-        let mut metadata = document(path.path());
+        let mut metadata = read_metadata(path.path());
         metadata["chunk_grid"]["configuration"]["chunk_shape"] = json!([2, 2, 3]);
         metadata["chunk_key_encoding"]["configuration"]["separator"] = json!(".");
-        path.write(&document_bytes(&metadata)).unwrap();
+        path.write(&encode_metadata(&metadata)).unwrap();
         for (key, elements) in [
             ("c.0.0.0", [1, 2, 3, 6, 7, 8, 16, 17, 18, 21, 22, 23]),
             ("c.0.0.1", [4, 5, 99, 9, 10, 99, 19, 20, 99, 24, 25, 99]),
@@ -1483,7 +1483,7 @@ mod tests {
         assert_eq!(write(ZarrFormat::new(), &directory, &[("$.weights", matrix), ("$.step", scalar)]), Ok(()));
 
         assert_eq!(
-            document(&temporary.path().join("zarr.json")),
+            read_metadata(&temporary.path().join("zarr.json")),
             json!({
                 "zarr_format": 3,
                 "node_type": "group",
@@ -1491,7 +1491,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            document(&temporary.path().join("$.weights").join("zarr.json")),
+            read_metadata(&temporary.path().join("$.weights").join("zarr.json")),
             json!({
                 "zarr_format": 3,
                 "node_type": "array",
@@ -1505,7 +1505,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            document(&temporary.path().join("$.step").join("zarr.json")),
+            read_metadata(&temporary.path().join("$.step").join("zarr.json")),
             json!({
                 "zarr_format": 3,
                 "node_type": "array",
@@ -1540,7 +1540,7 @@ mod tests {
 
         let node = temporary.path().join("rows");
         assert_eq!(
-            document(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
+            read_metadata(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
             Some(&json!([2, 3])),
         );
 
@@ -1571,8 +1571,7 @@ mod tests {
         arrays.push(("large".to_string(), Array::vector(vec![7u8; CONCURRENT_WRITE_BYTE_LIMIT + 1]).unwrap()));
         let arrays = arrays.iter().map(|(name, array)| (name.as_str(), array.clone())).collect::<Vec<_>>();
 
-        // The caller writes the group document first and keeps the oversized chunk out of the handoff to workers. Those
-        // should be its only two writes.
+        // The caller writes the group metadata first and the oversized chunk itself. Workers write the rest.
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         let directory = CheckpointPath::new(filesystem.clone(), temporary.path().join("concurrent"));
@@ -1631,7 +1630,7 @@ mod tests {
 
         let node = temporary.path().join("empty");
         assert_eq!(
-            document(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
+            read_metadata(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
             Some(&json!([1, 4])),
         );
         assert!(!node.join("c").exists());
@@ -1740,13 +1739,13 @@ mod tests {
         assert_eq!(metadata.parameters().last().unwrap().data_type(), DataType::C128);
 
         // The Zarr name `r8` gives only the width. The Ryft tag identifies the elements as `F8E4M3FN`.
-        let narrow = document(&temporary.path().join("$[14]").join("zarr.json"));
+        let narrow = read_metadata(&temporary.path().join("$[14]").join("zarr.json"));
         assert_eq!(narrow.pointer("/attributes/ryft/data_type"), Some(&json!("F8_E4M3")));
         assert_eq!(narrow["data_type"], json!("r8"));
         assert_eq!(narrow["fill_value"], json!([0]));
-        assert_eq!(document(&temporary.path().join("$[10]").join("zarr.json"))["data_type"], json!("bfloat16"));
-        assert_eq!(document(&temporary.path().join("$[13]").join("zarr.json"))["fill_value"], json!([0.0, 0.0]));
-        assert_eq!(document(&temporary.path().join("$[0]").join("zarr.json"))["fill_value"], json!(false));
+        assert_eq!(read_metadata(&temporary.path().join("$[10]").join("zarr.json"))["data_type"], json!("bfloat16"));
+        assert_eq!(read_metadata(&temporary.path().join("$[13]").join("zarr.json"))["fill_value"], json!([0.0, 0.0]));
+        assert_eq!(read_metadata(&temporary.path().join("$[0]").join("zarr.json"))["fill_value"], json!(false));
     }
 
     #[cfg(feature = "object-store")]
@@ -1928,31 +1927,31 @@ mod tests {
         directory.join("a%5Cb").rename(&directory.join(r"a\b")).unwrap();
 
         let group = directory.join("zarr.json");
-        let mut metadata = document(group.path());
-        check_invalid_document(
+        let mut metadata = read_metadata(group.path());
+        check_invalid_metadata(
             &directory,
             &group,
             &json!({"zarr_format": 2, "node_type": "group"}),
-            "the document does not describe a Zarr v3 group",
+            "the metadata does not describe a Zarr v3 group",
         );
 
         // A malformed name table must fail even when the directory listing could supply the names.
         metadata["attributes"]["ryft"]["arrays"] = json!("rate");
-        check_invalid_document(&directory, &group, &metadata, "attribute `ryft.arrays` must be an array");
+        check_invalid_metadata(&directory, &group, &metadata, "attribute `ryft.arrays` must be an array");
         metadata["attributes"]["ryft"]["arrays"] = json!(["rate", 0]);
-        check_invalid_document(&directory, &group, &metadata, "attribute `ryft.arrays` must hold strings");
+        check_invalid_metadata(&directory, &group, &metadata, "attribute `ryft.arrays` must hold strings");
         metadata["attributes"]["ryft"]["arrays"] = json!([r"a\b", r"a\b"]);
-        check_invalid_document(&directory, &group, &metadata, r"array name `a\b` appears more than once");
+        check_invalid_metadata(&directory, &group, &metadata, r"array name `a\b` appears more than once");
 
         // Without the group index, recover the first name from its array metadata. Remove the second array's name too
         // so the reader must preserve the literal percent sign in its directory name.
         metadata["attributes"] = json!({});
-        group.write(&document_bytes(&metadata)).unwrap();
+        group.write(&encode_metadata(&metadata)).unwrap();
         let node = directory.join("rate");
         let path = node.join("zarr.json");
-        let mut metadata = document(path.path());
+        let mut metadata = read_metadata(path.path());
         metadata["attributes"] = json!({});
-        path.write(&document_bytes(&metadata)).unwrap();
+        path.write(&encode_metadata(&metadata)).unwrap();
         node.rename(&directory.join("rate%")).unwrap();
         directory.join("notes").write(b"ignored").unwrap();
 
@@ -1967,40 +1966,48 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[("a", Array::vector(vec![1u8, 2]).unwrap())]).unwrap();
-        let metadata = directory.join("a/zarr.json");
-        let original = document(metadata.path());
+        let path = directory.join("a/zarr.json");
+        let original = read_metadata(path.path());
 
-        metadata.write(b"{").unwrap();
+        path.write(b"{").unwrap();
         assert!(matches!(
             ZarrCheckpoint::open(&directory),
-            Err(CheckpointError::InvalidFile { path, .. }) if path == metadata.to_string(),
+            Err(CheckpointError::InvalidFile { path: source, .. }) if source == path.to_string(),
         ));
 
-        check_invalid_document(
+        check_invalid_metadata(
             &directory,
-            &metadata,
+            &path,
             &json!({"zarr_format": 3, "node_type": "group"}),
-            "the document does not describe a Zarr v3 array",
+            "the metadata does not describe a Zarr v3 array",
         );
 
+        let mut metadata = original.clone();
+        metadata["data_type"] = json!("unknown");
+        check_invalid_metadata(&directory, &path, &metadata, "unsupported data type `unknown`");
+
         // Raw bits need a tag whose storage width agrees with the declared width.
-        let mut raw = original.clone();
-        raw["data_type"] = json!("r16");
-        check_invalid_document(&directory, &metadata, &raw, "raw data type `r16` needs the attribute `ryft.data_type`");
-        raw["attributes"]["ryft"]["data_type"] = json!("F8_E4M3");
-        check_invalid_document(
+        metadata["data_type"] = json!("r16");
+        check_invalid_metadata(
             &directory,
+            &path,
             &metadata,
-            &raw,
+            "raw data type `r16` needs the attribute `ryft.data_type`",
+        );
+        metadata["attributes"]["ryft"]["data_type"] = json!("F8_E4M3");
+        check_invalid_metadata(
+            &directory,
+            &path,
+            &metadata,
             "raw data type `r16` does not match the data type tag `F8_E4M3`",
         );
 
         // The reader cannot locate bytes in a grid with a zero chunk extent.
         let mut malformed = original.clone();
         malformed["chunk_grid"]["configuration"]["chunk_shape"] = json!([0]);
-        check_invalid_document(
+        check_invalid_metadata(
             &directory,
-            &metadata,
+            &path,
             &malformed,
             "the chunk shape must have one positive extent per dimension",
         );
@@ -2008,19 +2015,19 @@ mod tests {
         // Direct range reads require a single little-endian bytes codec and no storage transformers.
         let mut transformed = original.clone();
         transformed["storage_transformers"] = json!({});
-        check_invalid_document(&directory, &metadata, &transformed, "storage transformers are not supported");
+        check_invalid_metadata(&directory, &path, &transformed, "storage transformers are not supported");
         let mut encoded = original;
         encoded["codecs"] = json!([{"name": "bytes"}, {"name": "zstd"}]);
-        check_invalid_document(&directory, &metadata, &encoded, "unsupported codec `zstd`");
+        check_invalid_metadata(&directory, &path, &encoded, "unsupported codec `zstd`");
         encoded["codecs"] = json!([]);
-        check_invalid_document(&directory, &metadata, &encoded, "exactly one `bytes` codec is supported");
+        check_invalid_metadata(&directory, &path, &encoded, "exactly one `bytes` codec is supported");
         encoded["codecs"] = json!([{"name": "bytes", "configuration": {"endian": "big"}}]);
-        check_invalid_document(&directory, &metadata, &encoded, "the `bytes` codec must use little-endian byte order");
+        check_invalid_metadata(&directory, &path, &encoded, "the `bytes` codec must use little-endian byte order");
 
         // Single-byte elements need no byte order. The separator defaults to `/`, and missing chunks fail on read.
         encoded["codecs"] = json!([{"name": "bytes"}]);
         encoded["chunk_key_encoding"] = json!({"name": "default"});
-        metadata.write(&document_bytes(&encoded)).unwrap();
+        path.write(&encode_metadata(&encoded)).unwrap();
         let chunk = temporary.path().join("a").join("c").join("0");
         std::fs::remove_file(&chunk).unwrap();
         let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
@@ -2037,11 +2044,11 @@ mod tests {
         let directory = CheckpointPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[("a", Array::vector(vec![1f32]).unwrap())]).unwrap();
         let path = directory.join("a/zarr.json");
-        let mut metadata = document(path.path());
+        let mut metadata = read_metadata(path.path());
 
         // An array can fit even though its padded chunk does not. Reject the overflow before any chunk reads.
         metadata["chunk_grid"]["configuration"]["chunk_shape"] = json!([1u64 << 62]);
-        check_invalid_document(&directory, &path, &metadata, "chunk byte count overflows");
+        check_invalid_metadata(&directory, &path, &metadata, "chunk byte count overflows");
     }
 
     #[test]
