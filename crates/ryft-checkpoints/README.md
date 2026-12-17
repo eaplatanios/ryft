@@ -317,6 +317,11 @@ Released weights often use different names from the fields of a Ryft model. A ma
 importer can map stored arrays to model parameters. The crate also provides codecs for packed `NVFP4` and `MXFP8`
 weights. If you want to inspect the arrays before choosing a model, you can keep the original names as map keys.
 
+If the release splits weights across files, pass the path of `model.safetensors.index.json` to
+`IndexedSafetensorsCheckpoint::open`. It checks each shard's header against the index without reading array elements.
+Use the same `ArrayCheckpoint` functions as for a single file. For example, `checkpoint.read_leading("weights", 0..2)`
+loads just the first two rows of `weights` from its shard.
+
 Use `Manifest::from_checkpoint` to capture the array table of a known release and `to_json` to save it. Each
 `ArrayDescriptor` uses the same `DataType` variant names as `_METADATA`. For example, the manifest records `"F8E4M3FN"`
 for a safetensors array tagged `"F8_E4M3"`. To check another copy, load the manifest with `Manifest::from_json` and call

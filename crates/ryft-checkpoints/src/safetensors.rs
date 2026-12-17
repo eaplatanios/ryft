@@ -1,9 +1,10 @@
-//! Read and write named arrays in a single [safetensors](https://huggingface.co/docs/safetensors/index) file.
+//! Read named arrays from [safetensors](https://huggingface.co/docs/safetensors/index) files or write a single file.
 //!
 //! Open a [`SafetensorsCheckpoint`] to inspect the arrays before choosing which ones to load. It reads the header once,
 //! checks the layout against the file size and fetches the elements on demand. Use [`ArrayCheckpoint::read`] for a
 //! whole array, [`ArrayCheckpoint::read_leading`] for a few rows or [`ArrayCheckpoint::read_ranges_into`] to gather
-//! selected columns from several rows into one buffer.
+//! selected columns from several rows into one buffer. If the arrays come with a `model.safetensors.index.json` file,
+//! open that file with [`IndexedSafetensorsCheckpoint`] to use the same functions across shards.
 //!
 //! The first eight bytes encode the JSON header's length as an unsigned little-endian integer. The header maps array
 //! names to data type tags, shapes and byte ranges relative to the data section that follows. The reserved key
@@ -18,7 +19,7 @@
 //! the same layout for a checkpointable in a Ryft checkpoint directory.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Formatter;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -34,6 +35,7 @@ use ryft_core::{Array, Typed};
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
 use crate::filesystems::{read_buffer, read_ranges};
 use crate::formats::{read_array_range, validate_shard_write};
+use crate::paths::is_child_name;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileReader,
     MultiprocessingOptions, SeekableFileWriter, ShardWriter,
@@ -345,6 +347,153 @@ impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
     }
 }
 
+/// An [`ArrayCheckpoint`] that reads a set of safetensors files through a Hugging Face `weight_map` index.
+///
+/// Open the index file (usually `model.safetensors.index.json`) to validate all the shard headers without reading any
+/// array elements. Each array belongs to one shard. [`ArrayDescriptor::byte_range`] refers to the concatenation of
+/// the shards' data sections in file name order. Reads remain relative to the named array, so a slice reads only the
+/// requested bytes from its shard. Keep the files unchanged until all reads finish.
+#[derive(Debug)]
+pub struct IndexedSafetensorsCheckpoint {
+    /// Shards in file name order, with their original file offsets.
+    shards: Vec<SafetensorsCheckpoint<FileReader>>,
+
+    /// Descriptors in the logical byte order of the whole checkpoint.
+    arrays: Vec<ArrayDescriptor>,
+
+    /// Positions of the logical descriptor and owning shard for each name.
+    indices: HashMap<String, (usize, usize)>,
+}
+
+impl IndexedSafetensorsCheckpoint {
+    /// Opens a local index file and validates the layout of all its shards.
+    ///
+    /// # Errors
+    ///
+    /// Propagates file and validation errors from [`Self::from_checkpoint_path`].
+    #[inline]
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, CheckpointError> {
+        Self::from_checkpoint_path(&CheckpointPath::local(path.as_ref()))
+    }
+
+    /// Opens an index on the file system of `path`. Each value of `weight_map` must be a file name in the index's
+    /// directory. The index must list each array in those files exactly once. If present, `metadata.total_size` must
+    /// match the combined array byte count, excluding the headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidFile`] for an invalid index, [`CheckpointError::InvalidHeader`] for an index
+    /// larger than 100 MB or [`CheckpointError::InvalidArray`] for an array that disagrees with the index. Propagates
+    /// read errors and shard validation errors from [`SafetensorsCheckpoint::from_checkpoint_path`].
+    pub fn from_checkpoint_path(path: &CheckpointPath) -> Result<Self, CheckpointError> {
+        let directory = path.parent().ok_or_else(|| CheckpointError::InvalidFile {
+            path: path.to_string(),
+            message: "the index must have a parent directory".to_string(),
+        })?;
+
+        // Serde also accepts a sequence of struct fields. An index must name its weight map explicitly.
+        let size = path.size()?;
+        validate_header_size(size)?;
+        let bytes = path.read_range(0..size)?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: "the safetensors index must be a JSON object".to_string(),
+            });
+        }
+        let index: SafetensorsIndex = serde_json::from_slice(&bytes)
+            .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
+        drop(bytes);
+
+        // JSON key order must not change the logical offsets recorded by a manifest.
+        let files = index.weight_map.values().collect::<BTreeSet<_>>();
+        let mut shards = Vec::with_capacity(files.len());
+        let mut arrays = Vec::with_capacity(index.weight_map.len());
+        let mut indices = HashMap::with_capacity(index.weight_map.len());
+        let mut offset = 0u64;
+        for file in files {
+            if !is_child_name(file) {
+                return Err(CheckpointError::InvalidFile {
+                    path: path.to_string(),
+                    message: format!("expected a shard file name but got `{file}`"),
+                });
+            }
+
+            let shard = SafetensorsCheckpoint::from_checkpoint_path(&directory.join(file))?;
+            for array in shard.arrays() {
+                if index.weight_map.get(array.name()) != Some(file) {
+                    return Err(CheckpointError::InvalidArray {
+                        name: array.name().to_string(),
+                        message: format!("the index does not assign this array to shard `{file}`"),
+                    });
+                }
+
+                let end = offset.checked_add(array.byte_count()).ok_or_else(|| CheckpointError::InvalidFile {
+                    path: path.to_string(),
+                    message: "the combined array byte count overflows `u64`".to_string(),
+                })?;
+                indices.insert(array.name().to_string(), (arrays.len(), shards.len()));
+                arrays.push(ArrayDescriptor::new(array.name(), array.data_type(), array.shape(), offset..end));
+                offset = end;
+            }
+            shards.push(shard);
+        }
+
+        if let Some((name, file)) = index.weight_map.iter().find(|(name, _)| !indices.contains_key(*name)) {
+            return Err(CheckpointError::InvalidArray {
+                name: name.clone(),
+                message: format!("the index assigns this array to shard `{file}` but it is missing"),
+            });
+        }
+
+        if let Some(total_size) = index.metadata.total_size
+            && total_size != offset
+        {
+            return Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: format!("expected `total_size` to equal {offset} but got {total_size}"),
+            });
+        }
+
+        Ok(Self { shards, arrays, indices })
+    }
+
+    /// Looks up the shard that owns `name` so its reader can validate and translate array-relative ranges.
+    #[inline]
+    fn shard(&self, name: &str) -> Result<&SafetensorsCheckpoint<FileReader>, CheckpointError> {
+        let &(_, shard) =
+            self.indices.get(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
+        Ok(&self.shards[shard])
+    }
+}
+
+impl ArrayCheckpoint for IndexedSafetensorsCheckpoint {
+    #[inline]
+    fn arrays(&self) -> &[ArrayDescriptor] {
+        &self.arrays
+    }
+
+    #[inline]
+    fn array(&self, name: &str) -> Option<&ArrayDescriptor> {
+        self.indices.get(name).map(|&(index, _)| &self.arrays[index])
+    }
+
+    #[inline]
+    fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+        self.shard(name)?.read_bytes(name, byte_range)
+    }
+
+    #[inline]
+    fn read_ranges_into(
+        &self,
+        name: &str,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        self.shard(name)?.read_ranges_into(name, ranges, bytes)
+    }
+}
+
 /// Writes the named host arrays and string metadata to `writer` as one safetensors file, then flushes it.
 ///
 /// The data section follows the input order. As in the reference implementation, spaces pad the JSON header so the data
@@ -589,6 +738,22 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
+/// File assignments for a sharded checkpoint. Ignore unrelated release metadata such as parameter counts.
+#[derive(Deserialize)]
+struct SafetensorsIndex {
+    #[serde(default)]
+    metadata: IndexMetadata,
+
+    #[serde(deserialize_with = "deserialize_weight_map")]
+    weight_map: BTreeMap<String, String>,
+}
+
+/// Optional combined size of the data sections of the shard files, in bytes.
+#[derive(Default, Deserialize)]
+struct IndexMetadata {
+    total_size: Option<u64>,
+}
+
 /// Writes one process's shards into their assigned ranges of the shared safetensors file.
 struct SafetensorsShardWriter {
     /// Shared path from which peers read the header length.
@@ -649,6 +814,35 @@ struct HeaderEntry {
 
     /// Start and exclusive end of the byte range relative to the start of the data section.
     data_offsets: [u64; 2],
+}
+
+/// Reads the assignment of each array to a shard without losing duplicate names to map insertion.
+fn deserialize_weight_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    /// Enforces unique ownership even when both entries specify the same file.
+    struct WeightMapVisitor;
+
+    impl<'de> Visitor<'de> for WeightMapVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object that maps array names to shard file names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut files = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if files.contains_key(&name) {
+                    return Err(A::Error::custom(format!("array name `{name}` appears more than once")));
+                }
+                files.insert(name, map.next_value()?);
+            }
+            Ok(files)
+        }
+    }
+
+    deserializer.deserialize_map(WeightMapVisitor)
 }
 
 /// Checks the specifications and padded header size before writing the length and JSON. Returns the file offset of the
@@ -1000,6 +1194,155 @@ mod tests {
         });
         assert_eq!(checkpoint.read_ranges_into("stack", &mut [8..12, 4..8].into_iter(), &mut [0; 7]), mismatch);
         assert_eq!(checkpoint.read_ranges_into("stack", &mut [8..12, 4..8].into_iter(), &mut [0; 9]), mismatch);
+    }
+
+    #[test]
+    fn test_indexed_safetensors_checkpoint_open() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let index = directory.join("model.safetensors.index.json");
+        index.write(br#"{"weight_map":{"a":"second","b":"first","empty":"second"}}"#).unwrap();
+        let header = r#"{"b":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#;
+        directory.join("first").write(&file_bytes(header, b"01")).unwrap();
+        let header = concat!(
+            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"#,
+            r#""empty":{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#,
+        );
+        directory.join("second").write(&file_bytes(header, b"2")).unwrap();
+
+        // Neither array name order nor index order determines the virtual byte ranges.
+        let checkpoint = IndexedSafetensorsCheckpoint::open(index.path()).unwrap();
+        assert_eq!(
+            checkpoint.arrays(),
+            &[
+                ArrayDescriptor::new("b", DataType::U8, [2], 0..2),
+                ArrayDescriptor::new("empty", DataType::U8, [0], 2..2),
+                ArrayDescriptor::new("a", DataType::U8, [1], 2..3),
+            ],
+        );
+        assert_eq!(checkpoint.array("a"), Some(&checkpoint.arrays()[2]));
+        assert_eq!(checkpoint.read_bytes("b", 0..2), Ok(b"01".to_vec()));
+        assert_eq!(checkpoint.read_bytes("empty", 0..0), Ok(vec![]));
+        assert_eq!(checkpoint.read_bytes("a", 0..1), Ok(b"2".to_vec()));
+        assert_eq!(
+            checkpoint.read_bytes("a", 0..2),
+            Err(CheckpointError::InvalidArray {
+                name: "a".to_string(),
+                message: "byte range 0..2 is not within the 1 bytes of the array".to_string(),
+            }),
+        );
+        assert_eq!(
+            checkpoint.read_bytes("unknown", 0..0),
+            Err(CheckpointError::UnknownArray { name: "unknown".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_indexed_safetensors_checkpoint_open_invalid_index() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let index = directory.join("model.safetensors.index.json");
+        index.write(br#"[{},{}]"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == index.to_string() && message == "the safetensors index must be a JSON object",
+        ));
+
+        // Deserializing straight into a map would accept the second assignment and discard the first.
+        index.write(br#"{"weight_map":{"a":"first","a":"second"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == index.to_string() && message.starts_with("array name `a` appears more than once"),
+        ));
+
+        index.write(br#"{"weight_map":{"a":"../other"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == index.to_string() && message == "expected a shard file name but got `../other`",
+        ));
+        index.write(br#"{"weight_map":{"a":"missing"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::Io { path, .. }) if path == directory.join("missing").to_string(),
+        ));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_checkpoint_open_inconsistent_shards() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let index = directory.join("model.safetensors.index.json");
+        let header = r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+        directory.join("first").write(&file_bytes(header, &[1])).unwrap();
+        directory.join("second").write(&file_bytes(header, &[2])).unwrap();
+
+        // An extra copy on another shard violates the assignment even if the named shard holds the array.
+        index.write(br#"{"weight_map":{"a":"first","b":"second"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "a" && message == "the index does not assign this array to shard `second`",
+        ));
+        index.write(br#"{"weight_map":{"a":"first","b":"first"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "b" && message == "the index assigns this array to shard `first` but it is missing",
+        ));
+
+        index.write(br#"{"metadata":{"total_size":2},"weight_map":{"a":"first"}}"#).unwrap();
+        assert!(matches!(
+            IndexedSafetensorsCheckpoint::open(index.path()),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == index.to_string() && message == "expected `total_size` to equal 1 but got 2",
+        ));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_checkpoint_from_checkpoint_path() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let index = directory.join("model.safetensors.index.json");
+        let first = directory.join("first");
+        let second = directory.join("second");
+        let mapping = br#"{"metadata":{"total_size":6},"weight_map":{"a":"first","b":"second"}}"#;
+        index.write(mapping).unwrap();
+        let header = r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#;
+        let first_start = 8 + header.len() as u64;
+        first.write(&file_bytes(header, b"01")).unwrap();
+        let header = r#"{"b":{"dtype":"U8","shape":[2,2],"data_offsets":[0,4]}}"#;
+        let second_start = 8 + header.len() as u64;
+        second.write(&file_bytes(header, b"2345")).unwrap();
+
+        let checkpoint = IndexedSafetensorsCheckpoint::from_checkpoint_path(&index).unwrap();
+        assert_eq!(
+            filesystem.take_reads(),
+            vec![
+                (index.path().to_path_buf(), 0..mapping.len() as u64),
+                (first.path().to_path_buf(), 0..8),
+                (first.path().to_path_buf(), 8..first_start),
+                (second.path().to_path_buf(), 0..8),
+                (second.path().to_path_buf(), 8..second_start),
+            ],
+        );
+
+        // Only the second file supplies the selected row and column.
+        assert_eq!(checkpoint.read_leading("b", 1..2), Ok(Array::matrix(1, 2, b"45".to_vec()).unwrap()));
+        let mut bytes = [0; 2];
+        assert_eq!(checkpoint.read_ranges_into("b", &mut [0..1, 2..3].into_iter(), &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"24");
+        assert_eq!(
+            filesystem.take_reads(),
+            vec![
+                (second.path().to_path_buf(), second_start + 2..second_start + 4),
+                (second.path().to_path_buf(), second_start..second_start + 1),
+                (second.path().to_path_buf(), second_start + 2..second_start + 3),
+            ],
+        );
     }
 
     #[test]

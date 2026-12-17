@@ -161,9 +161,10 @@
 //!
 //! # Importing Released Weights
 //!
-//! When a release provides just a safetensors file or a Zarr group, open it with `SafetensorsCheckpoint` or
-//! `ZarrCheckpoint`. Both implement [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
-//! checkpoint metadata. A [`Manifest`] can check the files and arrays against a specific release.
+//! Open a single safetensors file with `SafetensorsCheckpoint`, a set of shards with `IndexedSafetensorsCheckpoint`
+//! or a Zarr group with `ZarrCheckpoint`. Each implements [`ArrayCheckpoint`], so you can inspect each
+//! [`ArrayDescriptor`] without Ryft's checkpoint metadata. A [`Manifest`] can check the files and arrays against a
+//! specific release.
 //!
 //! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
 //! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to
@@ -223,7 +224,9 @@ pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use synchronization::AsyncResponse;
 
 #[cfg(feature = "safetensors")]
-pub use safetensors::{SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors};
+pub use safetensors::{
+    IndexedSafetensorsCheckpoint, SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors,
+};
 
 #[cfg(feature = "object-store")]
 pub use filesystems::ObjectStoreFileSystem;
