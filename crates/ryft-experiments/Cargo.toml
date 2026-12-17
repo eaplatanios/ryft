@@ -52,8 +52,8 @@ metal = ["ryft-xla/metal"]
 mps = ["ryft-xla/mps"]
 
 [[bin]]
-name = "inkling2_checkpoint"
-path = "src/bin/inkling2_checkpoint.rs"
+name = "inkling_2_checkpoint"
+path = "src/bin/inkling_2_checkpoint.rs"
 required-features = ["safetensors"]
 
 [[bin]]
@@ -67,6 +67,6 @@ path = "src/bin/dispatch_benchmark.rs"
 required-features = ["performance-benchmarking"]
 
 [[bin]]
-name = "inkling2_decode"
-path = "src/bin/inkling2_decode.rs"
+name = "inkling_2_decode"
+path = "src/bin/inkling_2_decode.rs"
 required-features = ["performance-benchmarking", "safetensors"]

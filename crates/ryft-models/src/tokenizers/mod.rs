@@ -11,7 +11,7 @@
 //!
 //! # Release Parity Tests
 //!
-//! Set `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` and `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY` to the directories
+//! Set `RYFT_MODELS_INKLING_2_RELEASE_DIRECTORY` and `RYFT_MODELS_GEMMA_4_RELEASE_DIRECTORY` to the directories
 //! containing `tokenizer.json` for Inkling 2 Mini and Gemma 4 31B-IT. Run
 //! `cargo test -p ryft-models tokenizers:: -- --ignored` to compare token sequences with Hugging Face.
 

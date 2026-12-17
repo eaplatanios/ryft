@@ -7,9 +7,9 @@ image-conditioned generation from the published checkpoint. The
 [inference plan](plan-inference.md#17-first-milestone-and-execution-plan) owns scheduling, paged state and
 engine acceptance, including the reduced learner test at I2.
 
-Ryft has a full-sequence [decoder](crates/ryft-models/src/inkling2/decoder.rs), a
-[checkpoint importer](crates/ryft-models/src/inkling2/importer.rs) and a resumable
-[AdamW trainer](crates/ryft-experiments/src/inkling2.rs). The main gaps are batched routing over packed weights,
+Ryft has a full-sequence [decoder](crates/ryft-models/src/inkling/decoder/mod.rs), a
+[checkpoint importer](crates/ryft-models/src/inkling/importer.rs) and a resumable
+[AdamW trainer](crates/ryft-experiments/src/inkling_2.rs). The main gaps are batched routing over packed weights,
 memory-bounded attention with relative logits and a sink, grouped forward and backward kernels, incremental
 histories and vision. Each shared layer gets one optimizer update from all three passes. Each pass needs its
 own history during generation.
@@ -95,7 +95,7 @@ The following inventory reflects the current checkout. “Available” means the
 | Expert and data parallelism | Named meshes, manual `shard_map`, all-gather, reduce-scatter, all-reduce and ragged all-to-all are present. Ragged exchange lowers to a typed XLA custom call with a gated CUDA test. The XLA CPU backend rejects that exchange. [Sharding](crates/ryft-core/src/operations/sharding/), [collectives](crates/ryft-core/src/operations/collectives/), [ragged XLA exchange](crates/ryft-xla/src/operations/collectives/parallel_ragged_all_to_all.rs) | Build dropless dispatch and inverse combine, exchange sizes/offsets, reverse exchanges and gradient ownership per physical expert. Compare one-rank and sharded updates under skew, zero-length transfers and uneven last microbatches. Track maximum rank time, padding and communication bytes. |
 | Published low precision | Block quantize/dequantize, low-bit types/scales, `ScaledDot` for quantized inputs, differentiable `block_scaled_dot` for unquantized inputs, and eligible CUDA dense `__op$block_scaled_dot` lowering for NVFP4 and MXFP8. Raw `ScaledDot` has no derivative. [Core precision contracts](crates/ryft-core/src/operations/quantization.rs), [CUDA eligibility](crates/ryft-xla/src/operations/quantization.rs) | Extend the [dense expert reference](crates/ryft-models/src/experts.rs) with routed execution over packed checkpoint tiles. Compare dequantized tiles and outputs to the pinned reference before repacking. Make BF16 dequantized-weight fine-tuning and frozen-packed-base adapters explicit modes. Training with quantized forward, activation gradients and weight gradients needs its own gradient recipe, stochastic state, grouped provider and convergence qualification. A dense scaled dot alone covers none of the MoE packing. |
 | Images | Dots, reshape, gather, reductions, elementwise special functions and dense non-causal attention can implement patch projection, coordinate lookup, vision blocks and patch merging. [Dense dots](crates/ryft-core/src/operations/dot.rs), [array manipulation](crates/ryft-core/src/operations/manipulation/), [attention](crates/ryft-core/src/operations/attention.rs) | Implement the checkpoint processor's grid padding, pixel normalization, patch ordering, interpolated position embeddings, per-image attention boundaries, merge/projector and ordered text-placeholder replacement. Establish pixel-to-feature and gradient parity. Packed variable-resolution batches need per-image offsets to prevent cross-image attention and bound padding. |
-| Loss, updates and resume | The [trainer](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy and checkpoints decoder and AdamW state. [Losses](crates/ryft-core/src/operations/softmax.rs), [RNG](crates/ryft-core/src/operations/random.rs) | Add shifted supervision masks on per-token losses, global valid-token reduction and durable scaler, RNG and data state. The CE mask selects classes. Tile the 200,058-way softcapped head for training and select prediction rows before projection for inference. Test action scores with an advantage-weighted learner. |
+| Loss, updates and resume | The [trainer](crates/ryft-experiments/src/inkling_2.rs) differentiates mean cross-entropy and checkpoints decoder and AdamW state. [Losses](crates/ryft-core/src/operations/softmax.rs), [RNG](crates/ryft-core/src/operations/random.rs) | Add shifted supervision masks on per-token losses, global valid-token reduction and durable scaler, RNG and data state. The CE mask selects classes. Tile the 200,058-way softcapped head for training and select prediction rows before projection for inference. Test action scores with an advantage-weighted learner. |
 | Kernel integration | Host interpreter, kernel definitions and verifiers, feature-gated backend adapters, staged calls with explicit VJP/JVP or a pure fallback, artifact handling and autotuning. [Kernel authoring](crates/ryft-kernels/README.md), [staging](crates/ryft-xla/src/kernels/staging.rs), [provider interfaces](crates/ryft-xla/src/kernels/mod.rs), [autotuning](crates/ryft-xla/src/kernels/tuning.rs) | Attach each optimized forward/backward pair to a numerical composite with an explicit eligibility predicate. Capture the selected provider, lowered calls, device trace and scratch allocation per bucket. Keep the dense oracle bounded to small fixtures. A compiled custom call or a host-kernel test establishes neither device throughput nor correct adjoints. |
 
 One existing precision API deserves particular care. Ryft's dense
@@ -134,7 +134,7 @@ page ownership and provider-specific tensor layouts have different lifetimes and
   per-tensor names/shape/dtype/offset/size, physical layer and expert ID, packed channels, scales and destination
   placement. Validate bounds, overlaps, missing or duplicate tensors, padded vocabulary and every expected sidecar.
   List the optional drafter as a separate model. Fail an import with a tensor-level diagnostic before publication.
-- Use both views in inference Phase 0. The [importer](crates/ryft-models/src/inkling2/importer.rs) validates tensor
+- Use both views in inference Phase 0. The [importer](crates/ryft-models/src/inkling/importer.rs) validates tensor
   coverage and skips vision tensors. For training, `import` expands one expert at a time into FP32 masters. Derive BF16
   compute weights where required. Keep one [trainable leaf](crates/ryft-core/src/parameters.rs) and one set of optimizer
   statistics per physical parameter, including shared layers. For serving, `import_quantized` keeps expert weights and
@@ -147,7 +147,7 @@ page ownership and provider-specific tensor layouts have different lifetimes and
   that distinguishes the forward rounding and gradient to the selected score. For release numerics, the native
   kernel applies the weight before the W2 input quantization. Record any intermediate BF16 cast the provider uses. Bind each fixture to its producer, dtype/casts, routing decisions and accumulator policy. A BF16
   dequantization reference and a native activation-quantized reference answer different parity questions.
-- Check the [renderer](crates/ryft-models/src/renderers/inkling2.rs) and
+- Check the [renderer](crates/ryft-models/src/renderers/inkling_2.rs) and
   [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs) with compact fixtures for text-only, image+text, tool
   calls and multi-turn continuations. Include IDs, feature spans, action weights and stops. Include two unrelated packed
   examples so leakage is detectable. Keep an immutable manifest and small non-proprietary test inputs in test data.
@@ -272,7 +272,7 @@ identical text and distinct expected scores. The forward path feeds I3 in the in
 
 #### Evaluating Only the Selected Experts
 
-The [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight of 128 experts per token. Only a cached step
+The [decoder](crates/ryft-models/src/inkling/decoder/mod.rs) selects eight of 128 experts per token. Only a cached step
 with one row skips the other 120 experts. Keep dense execution as a reference and fallback for quantized inference.
 Leave training unchanged.
 

@@ -21,8 +21,8 @@
 //! # Release Parity Tests
 //!
 //! The default tests use a small synthetic tokenizer. To compare with the release templates, point
-//! `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` at the Inkling 2 Mini directory and
-//! `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY` at the Gemma 4 31B-IT directory, each containing `tokenizer.json`.
+//! `RYFT_MODELS_INKLING_2_RELEASE_DIRECTORY` at the Inkling 2 Mini directory and
+//! `RYFT_MODELS_GEMMA_4_RELEASE_DIRECTORY` at the Gemma 4 31B-IT directory, each containing `tokenizer.json`.
 //! Run `cargo test -p ryft-models --lib renderers:: -- --ignored`.
 
 use std::fmt::Display;
@@ -56,11 +56,11 @@ pub enum RendererError {
     MalformedResponse { message: String },
 }
 
-pub mod gemma4;
-pub mod inkling2;
+pub mod gemma_4;
+pub mod inkling_2;
 
-pub use gemma4::Gemma4Renderer;
-pub use inkling2::Inkling2Renderer;
+pub use gemma_4::Gemma4Renderer;
+pub use inkling_2::Inkling2Renderer;
 
 /// Format of the conversations of one model family, which converts [`Conversation`]s to tokens and sampled tokens
 /// back to [`Message`]s.

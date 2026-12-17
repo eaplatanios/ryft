@@ -105,14 +105,20 @@ global attention retains the prefix, and each visit to a layer keeps its own con
 ## Using a Released Model
 
 1. Read `config.json` with `Gemma4Configuration::from_json` or `Inkling2Configuration::from_json`. For Inkling,
-   also pass the contents of `hf_quant_config.json` to `with_quantization_manifest`. Mini uses NVFP4 for its first
-   20 layers and Small for its first 40. The remaining layers use MXFP8. The alternate Small release uses MXFP8
+   also pass the contents of `hf_quant_config.json` to `with_quantization_manifest`. Mini uses `NVFP4` for its first
+   20 layers and Small for its first 40. The remaining layers use `MXFP8`. The alternate Small release uses `MXFP8`
    throughout.
 2. Open `model.safetensors.index.json` with `IndexedSafetensorsCheckpoint::open` or a single unindexed file with
    `SafetensorsCheckpoint::open`. Choose `Gemma4Importer` or `Inkling2Importer`. Call `validate` to check the decoder
-   metadata. To verify file contents against the pinned Inkling digests, run the [import example][import] with
-   `cargo run --release -p ryft-models --example inkling2_import -- "$release"`. It reads the weights in slices
-   and prints a JSON report. The optional `--skip-digest` flag omits hashing the shards.
+   metadata. To verify the pinned Inkling digests, set `release` to the directory containing the downloaded files
+   and run the [import example][import] from the repository root. It reads the weights in slices and prints a JSON
+   report. The optional `--skip-digest` flag omits hashing the shards.
+
+   ```sh
+   cargo run --release -p ryft --no-default-features --features checkpoints --example models_inkling_2_import -- \
+     "$release"
+   ```
+
 3. Use `Importer::import` for floating-point master parameters. The placement function can upload each array and
    release its host storage before reading the next one. Use `import_slices` for arrays that exceed host memory.
    For Inkling inference, `import_quantized` and `import_quantized_slices` retain the packed weights and scales.
@@ -126,6 +132,8 @@ For images, video frames and audio, supply decoded pixels or samples to the fami
 count when constructing the conversation. Encode the media and insert its features in the rendered spans.
 `Gemma4Media::pack` prepares the padding identifiers and visual groups for Gemma. Keep mutually visible patches
 in a single prefill chunk. For Inkling, use `sequences::insert_features` with normalized token embeddings.
+Pass the result to `model.hidden_states_with_taps(&inputs, Some(&embeddings), taps)` for scoring or drafting.
+Pass `&[]` for `taps` when you need only the final states.
 
 Load a matched Inkling drafter or Gemma IT assistant from its separate checkpoint. The caller owns sampling,
 acceptance and recovery after a rejected draft. Gemma import currently targets floating-point Safetensors.
@@ -133,11 +141,11 @@ GGUF and quantized Gemma containers need their own conversion. Full-sequence att
 memory. Cache extension uses contiguous arrays and bounded local histories. Account for backend temporaries and
 retained values during differentiation when sizing a batch.
 
-[decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling2/decoder/mod.rs
+[decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling/decoder/mod.rs
 [experiments]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
 [gemma]: https://huggingface.co/collections/google/gemma-4
-[import]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/examples/inkling2_import.rs
+[import]: https://docs.rs/crate/ryft/latest/source/examples/models/inkling_2_import.rs
 [inkling]: https://huggingface.co/thinkingmachines/Inkling-2-Mini
 [renderer]: https://docs.rs/crate/ryft-models/latest/source/src/renderers/mod.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md

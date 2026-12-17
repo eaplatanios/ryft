@@ -17,6 +17,9 @@
 //! implementation selects each token's experts before unpacking. The portable fallback traces one pair of
 //! contractions per token. A backend can implement this method to process all rows in one launch. Training can
 //! contract all experts at once to retain a fixed token dimension for the block-scaled backward pass.
+//!
+//! The default XLA lowering expands each ragged dot into a masked dense product over all experts. On backends
+//! with native support, select `RaggedDotLoweringStrategy::Instruction` to preserve the grouped contraction.
 
 use ryft_core::{
     Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
@@ -30,6 +33,7 @@ use ryft_core::{
 };
 
 use crate::layers::static_shape;
+use crate::sequences::validate_indices;
 
 // TODO(eaplatanios): Review this module.
 
@@ -55,6 +59,28 @@ pub enum ExpertProjection<'o, V> {
         /// One outer scale per expert for `NVFP4`.
         global_scale: Option<&'o V>,
     },
+}
+
+impl<V: ArrayOperations> ExpertProjection<'_, V>
+where
+    V::Type: ArrayMemberType,
+{
+    /// Returns the logical matrix stack shape, accounting for the two elements in each packed `NVFP4` byte.
+    fn shape(&self) -> Result<[usize; 3], ProgramError> {
+        let (weights, packed) = match self {
+            ExpertProjection::Floating(weights) => (*weights, false),
+            ExpertProjection::Quantized { elements, .. } => {
+                (*elements, elements.r#type().as_array_type()?.data_type() == DataType::U8)
+            }
+        };
+        let &[experts, outputs, width] = static_shape(weights)?.as_slice() else {
+            return Err(ProgramError::InvalidArgument { message: "expected rank-3 expert weights".to_string() });
+        };
+        let inputs = width.checked_mul(if packed { 2 } else { 1 }).ok_or_else(|| ProgramError::InvalidArgument {
+            message: "packed expert input width overflows".to_string(),
+        })?;
+        Ok([experts, outputs, inputs])
+    }
 }
 
 /// Contraction of activations with the stacked projection matrices of routed experts. Implementations choose the
@@ -198,11 +224,13 @@ pub trait ExpertProjector<V> {
     ///   - `active`: Boolean mask of shape `[tokens, 1]`. Inactive tokens return zeros. Omit for all active tokens.
     ///   - `projections`: Gate and up projection followed by the down projection.
     ///   - `activate`: Maps the first projection's outputs and route weights to the second projection's inputs.
-    ///     Each input is a matrix with one row per route. Weights have one column. Return one row per route.
+    ///     Each input is a matrix with one row per route. Weights have one column. Return one row per route,
+    ///     with zeros for zero weights so that dense training can omit unselected contributions.
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] if the route shapes or weight formats are incompatible or any operation fails.
+    /// Returns a [`ProgramError`] for out-of-range active indices, incompatible shapes or weights, or a failed
+    /// contraction.
     fn project_routed(
         &self,
         visit: (usize, usize),
@@ -344,22 +372,17 @@ impl<V: ArrayOperations> ExpertProjector<V> for FloatingExpertProjector {
             return project_rows(self, layer, input, indices, routing, active, projections, activate);
         }
 
-        validate_routes(input, indices, routing, active)?;
+        let layout = RouteLayout::new(input, indices, routing, active, &projections)?;
         let [ExpertProjection::Floating(gate_up), ExpertProjection::Floating(down)] = projections else {
             return Err(ProgramError::InvalidArgument {
                 message: format!("projector does not support quantized weights in layer {layer}"),
             });
         };
-        let &[experts, _, _] = static_shape(gate_up)?.as_slice() else {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("expected rank-3 expert weights in layer {layer}"),
-            });
-        };
         let indices = match active {
-            Some(active) => active.select(indices, &indices.fill_like(experts as i32)?)?,
+            Some(active) => active.select(indices, &indices.fill_like(layout.experts as i32)?)?,
             None => indices.clone(),
         };
-        let groups = ExpertGroups::new(&indices, experts)?;
+        let groups = ExpertGroups::new(&indices, layout.experts)?;
 
         let rows = groups.dispatch(input)?.convert_element_type(self.compute_type)?;
         let output = groups.project(&rows, &gate_up.convert_element_type(self.compute_type)?)?;
@@ -368,7 +391,9 @@ impl<V: ArrayOperations> ExpertProjector<V> for FloatingExpertProjector {
             0,
             GatherMode::PromiseInBounds,
         )?;
-        let activation = activate(&output, &routing)?.convert_element_type(self.compute_type)?;
+        let activation = activate(&output, &routing)?;
+        layout.validate_activation(&activation, groups.tokens * groups.selected)?;
+        let activation = activation.convert_element_type(self.compute_type)?;
         let output = groups.project(&activation, &down.convert_element_type(self.compute_type)?)?;
         groups
             .restore(&output)?
@@ -519,13 +544,13 @@ where
 /// constants.
 ///
 /// Quantizing along the tokens needs a number of tokens that is a multiple of 32, and quantizing along the outputs
-/// needs a number of outputs that is a multiple of 32. Omit the active mask in [`ExpertProjector::project_routed`]
-/// for training so that the projector preserves the token axis for both contractions. Passing a mask selects the
-/// inference path, which evaluates one token at a time.
+/// needs a number of outputs that is a multiple of 32. Inactive rows keep their positions on the token axis and
+/// contribute zero to both contractions. For inference with packed weights, use [`QuantizedExpertProjector`].
 ///
 /// # Stochastic Rounding
 ///
-/// A projector receives one fresh generator state per training step. [`ExpertProjector::project_routed`] keys
+/// A projector receives a fresh key per training step, for example from [`Random::split_rng_key`]. The counter
+/// is reserved for the projections in this step. [`ExpertProjector::project_routed`] keys
 /// stochastic rounding by the position in the execution schedule and the projection within that visit. Replaying
 /// a visit with the same state therefore reproduces its rounding, even if other visits run in a different order.
 /// The individual projection methods use the physical layer index as their visit.
@@ -615,14 +640,10 @@ where
         projections: [ExpertProjection<'_, V>; 2],
         activate: &dyn Fn(&V, &V) -> Result<V, ProgramError>,
     ) -> Result<V, ProgramError> {
-        if active.is_some() {
-            return project_rows(self, layer, input, indices, routing, active, projections, activate);
-        }
-
-        // Keep the token dimension intact during training. The block-scaled backward pass quantizes along
-        // this axis and needs its size to be a multiple of 32 even if an expert has only a few selected rows.
-        let (tokens, _) = validate_routes(input, indices, routing, active)?;
-        if tokens == 0 {
+        // The backward pass quantizes along the token axis. Keep its full extent even for masked batches
+        // and experts with only a few selected rows.
+        let layout = RouteLayout::new(input, indices, routing, active, &projections)?;
+        if layout.tokens == 0 {
             return input.zero_like();
         }
         let [ExpertProjection::Floating(gate_up), ExpertProjection::Floating(down)] = projections else {
@@ -630,18 +651,19 @@ where
                 message: format!("projector does not support quantized weights in layer {layer}"),
             });
         };
-        let (&[experts, width, _], &[_, _, size]) = (static_shape(gate_up)?.as_slice(), static_shape(down)?.as_slice())
-        else {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("expected rank-3 expert weights in layer {layer}"),
-            });
-        };
-        let rows = tokens.checked_mul(experts).ok_or_else(|| ProgramError::InvalidArgument {
+
+        let rows = layout.tokens.checked_mul(layout.experts).ok_or_else(|| ProgramError::InvalidArgument {
             message: format!("expert activation row count overflows in layer {layer}"),
         })?;
-        let routing = dense_weights(indices, routing, experts)?.reshape([rows, 1])?;
-        let output = self.project(layer, visit, false, input, gate_up)?.reshape([rows, width])?;
-        let activation = activate(&output, &routing)?.reshape([tokens, experts, size])?;
+        let (input, routing) = match active {
+            Some(mask) => (mask.select(input, &input.zero_like()?)?, mask.select(routing, &routing.zero_like()?)?),
+            None => (input.clone(), routing.clone()),
+        };
+        let routing = dense_weights(&layout.indices, &routing, layout.experts)?.reshape([rows, 1])?;
+        let output = self.project(layer, visit, false, &input, gate_up)?.reshape([rows, layout.gate_up])?;
+        let activation = activate(&output, &routing)?;
+        layout.validate_activation(&activation, rows)?;
+        let activation = activation.reshape([layout.tokens, layout.experts, layout.intermediate])?;
         self.project(layer, visit, true, &activation, down)?
             .convert_element_type(DataType::F32)?
             .reduce(&[1], ReductionKind::Sum)?
@@ -938,40 +960,99 @@ where
     }
 }
 
-/// Checks the compact route layout before gathering any rows or binding a contraction.
-fn validate_routes<V: ArrayOperations>(
-    input: &V,
-    indices: &V,
-    routing: &V,
-    active: Option<&V>,
-) -> Result<(usize, usize), ProgramError>
+/// Extents shared by the two projections. Inactive rows carry safe gather and scatter indices.
+struct RouteLayout<V> {
+    /// Number of input rows, including masked rows.
+    tokens: usize,
+
+    /// Number of expert slots per row.
+    selected: usize,
+
+    /// Number of matrices in each stack.
+    experts: usize,
+
+    /// Output width of the first projection.
+    gate_up: usize,
+
+    /// Input width of the second projection.
+    intermediate: usize,
+
+    /// Expert index per slot. Masked positions contain zero.
+    indices: V,
+}
+
+impl<V: ArrayOperations> RouteLayout<V>
 where
     V::Type: ArrayMemberType,
 {
-    let &[tokens, selected] = static_shape(indices)?.as_slice() else {
-        return Err(ProgramError::InvalidArgument { message: "expected a matrix of expert indices".to_string() });
-    };
-    if selected == 0
-        || indices.r#type().as_array_type()?.data_type() != DataType::I32
-        || !matches!(static_shape(input)?.as_slice(), [count, _] if *count == tokens)
-        || static_shape(routing)? != [tokens, selected]
-        || routing.r#type().as_array_type()?.data_type() != DataType::F32
-    {
-        return Err(ProgramError::InvalidArgument {
-            message: format!(
-                "expected input rows and compact expert routes compatible with shape [{tokens}, {selected}]"
-            ),
-        });
+    /// Checks the compact route layout before gathering any rows or binding a contraction.
+    fn new(
+        input: &V,
+        indices: &V,
+        routing: &V,
+        active: Option<&V>,
+        projections: &[ExpertProjection<'_, V>; 2],
+    ) -> Result<Self, ProgramError> {
+        let &[tokens, selected] = static_shape(indices)?.as_slice() else {
+            return Err(ProgramError::InvalidArgument { message: "expected a matrix of expert indices".to_string() });
+        };
+        let input_shape = static_shape(input)?;
+        if selected == 0
+            || indices.r#type().as_array_type()?.data_type() != DataType::I32
+            || !matches!(input_shape.as_slice(), [count, _] if *count == tokens)
+            || static_shape(routing)? != [tokens, selected]
+            || routing.r#type().as_array_type()?.data_type() != DataType::F32
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: format!(
+                    "expected input rows and compact expert routes compatible with shape [{tokens}, {selected}]"
+                ),
+            });
+        }
+
+        if let Some(active) = active
+            && (static_shape(active)? != [tokens, 1]
+                || active.r#type().as_array_type()?.data_type() != DataType::Boolean)
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("expected a Boolean expert mask of shape [{tokens}, 1]"),
+            });
+        }
+
+        let [experts, gate_up, hidden] = projections[0].shape()?;
+        let [count, outputs, intermediate] = projections[1].shape()?;
+        if selected > experts
+            || count != experts
+            || hidden != input_shape[1]
+            || outputs != hidden
+            || hidden == 0
+            || gate_up == 0
+            || intermediate == 0
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: "incompatible expert projections for the routed inputs".to_string(),
+            });
+        }
+
+        // Check the compact selection once before the histogram or either gather. A negative index would sort
+        // before the first group but be dropped from its count, shifting assignments even for valid rows.
+        let indices = match active {
+            Some(mask) => mask.select(indices, &indices.zero_like()?)?,
+            None => indices.clone(),
+        };
+        validate_indices(&indices, experts, "active route outside the expert stack")?;
+        Ok(Self { tokens, selected, experts, gate_up, intermediate, indices })
     }
 
-    if let Some(active) = active
-        && (static_shape(active)? != [tokens, 1] || active.r#type().as_array_type()?.data_type() != DataType::Boolean)
-    {
-        return Err(ProgramError::InvalidArgument {
-            message: format!("expected a Boolean expert mask of shape [{tokens}, 1]"),
-        });
+    /// Checks the matrix before reshaping so an activation cannot silently move channels between routes.
+    fn validate_activation(&self, activation: &V, rows: usize) -> Result<(), ProgramError> {
+        if static_shape(activation)? != [rows, self.intermediate] {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("expected expert activations of shape [{rows}, {}]", self.intermediate),
+            });
+        }
+        Ok(())
     }
-    Ok((tokens, selected))
 }
 
 /// Portable implementation for projectors that can read individual tokens' selected weights.
@@ -988,7 +1069,8 @@ fn project_rows<V: ArrayOperations, X: ExpertProjector<V> + ?Sized>(
 where
     V::Type: ArrayMemberType,
 {
-    let (tokens, selected) = validate_routes(input, indices, routing, active)?;
+    let layout = RouteLayout::new(input, indices, routing, active, &projections)?;
+    let (tokens, selected) = (layout.tokens, layout.selected);
     if tokens == 0 {
         return input.zero_like();
     }
@@ -999,7 +1081,7 @@ where
     let mut rows = Vec::with_capacity(tokens);
     for token in 0..tokens {
         let row = input.slice_axis(0, token, token + 1, 1)?;
-        let indices = indices.index_axis(0, token, false)?;
+        let indices = layout.indices.index_axis(0, token, false)?;
         let routing = routing.index_axis(0, token, false)?.reshape([selected, 1])?;
         let output = match gate_up {
             ExpertProjection::Floating(weights) => projector.project_selected_shared(layer, &row, weights, &indices)?,
@@ -1008,17 +1090,8 @@ where
             }
         };
         let activation = activate(&output.index_axis(0, 0, false)?, &routing)?;
-        let &[count, width] = static_shape(&activation)?.as_slice() else {
-            return Err(ProgramError::InvalidArgument {
-                message: "expected a matrix of expert activations".to_string(),
-            });
-        };
-        if count != selected {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("expected one expert activation for each of {selected} routes"),
-            });
-        }
-        let activation = activation.reshape([1, count, width])?;
+        layout.validate_activation(&activation, selected)?;
+        let activation = activation.reshape([1, selected, layout.intermediate])?;
         let output = match down {
             ExpertProjection::Floating(weights) => {
                 projector.project_selected_grouped(layer, &activation, weights, &indices)?
@@ -1091,7 +1164,9 @@ mod tests {
 
     use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_mxfp8, encode_nvfp4};
     use ryft_checkpoints::{Nvfp4OuterScale, Nvfp4ScaleSelection};
-    use ryft_core::{Array, ArrayOperation, EagerContext, RandomAlgorithm, Slice, TypeError, differentiate_at};
+    use ryft_core::{
+        Array, ArrayOperation, AssertionError, EagerContext, RandomAlgorithm, Slice, TypeError, differentiate_at,
+    };
 
     use super::*;
 
@@ -1243,6 +1318,7 @@ mod tests {
         let indices = Array::matrix(0, 1, Vec::<i32>::new()).unwrap();
         let routing = Array::matrix(0, 1, Vec::<f32>::new()).unwrap();
         let weights = projection_weights();
+        let down = weights.transpose([0, 2, 1]).unwrap();
         let project = |routing: &Array| {
             projector.project_routed(
                 (0, 0),
@@ -1250,7 +1326,7 @@ mod tests {
                 &indices,
                 routing,
                 None,
-                [ExpertProjection::Floating(&weights), ExpertProjection::Floating(&weights)],
+                [ExpertProjection::Floating(&weights), ExpertProjection::Floating(&down)],
                 &|_, _| panic!("empty batch must skip both projections"),
             )
         };
@@ -1261,6 +1337,59 @@ mod tests {
                 message: "expected input rows and compact expert routes compatible with shape [0, 1]".to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_expert_projector_project_routed_bounds() {
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let weights = projection_weights();
+        let down = weights.transpose([0, 2, 1]).unwrap();
+
+        // A single-token gather would clip the upper bound. A negative index in a batch would move the next
+        // token into a different expert's group.
+        for indices in [vec![3i32], vec![-1, 1]] {
+            let tokens = indices.len();
+            let error = projector
+                .project_routed(
+                    (0, 0),
+                    &random_array(&[tokens, 2], 1),
+                    &Array::matrix(tokens, 1, indices).unwrap(),
+                    &Array::matrix(tokens, 1, vec![1f32; tokens]).unwrap(),
+                    None,
+                    [ExpertProjection::Floating(&weights), ExpertProjection::Floating(&down)],
+                    &Mul::mul,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_custom::<AssertionError>(),
+                Some(AssertionError::Failed { message, .. }) if message == "active route outside the expert stack",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_expert_projector_project_routed_shapes() {
+        let weights = projection_weights();
+        let project = |down: &Array| {
+            FloatingExpertProjector::new(DataType::F32).project_routed(
+                (0, 0),
+                &random_array(&[1, 2], 1),
+                &Array::matrix(1, 1, vec![0i32]).unwrap(),
+                &Array::matrix(1, 1, vec![1f32]).unwrap(),
+                None,
+                [ExpertProjection::Floating(&weights), ExpertProjection::Floating(down)],
+                &Mul::mul,
+            )
+        };
+        assert!(matches!(
+            project(&random_array(&[3, 4, 1], 2)),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "incompatible expert projections for the routed inputs",
+        ));
+        assert!(matches!(
+            project(&random_array(&[3, 2, 2], 2)),
+            Err(ProgramError::InvalidArgument { message }) if message == "expected expert activations of shape [1, 2]",
+        ));
     }
 
     #[test]
@@ -1309,7 +1438,7 @@ mod tests {
         // Two tokens share expert 2. Expert 1 has no active routes and the third token has no active experts.
         let projector = FloatingExpertProjector::new(DataType::F32);
         let input = Array::matrix(3, 1, vec![2.0f32, 3.0, 5.0]).unwrap();
-        let indices = Array::matrix(3, 2, vec![0i32, 2, 2, 3, 1, 2]).unwrap();
+        let indices = Array::matrix(3, 2, vec![0i32, 2, 2, 3, -1, 4]).unwrap();
         let routing = Array::matrix(3, 2, vec![0.25f32, 0.75, 0.5, 0.5, 0.5, 0.5]).unwrap();
         let active = Array::matrix(3, 1, vec![true, true, false]).unwrap();
         let weights =
@@ -1434,10 +1563,11 @@ mod tests {
         let weights = random_array(&[1, 32, 32], 18);
         let indices = Array::matrix(32, 1, vec![0i32; 32]).unwrap();
         let routes = Array::matrix(32, 1, vec![1.0f32; 32]).unwrap();
+        let active = Array::matrix(32, 1, (0..32).map(|row| row != 0).collect()).unwrap();
         let gradient = |visit| {
             differentiate_at(input.clone())
-                .with_captures((random_state(19), weights.clone(), indices.clone(), routes.clone()))
-                .gradient(|input, (state, weights, indices, routes)| {
+                .with_captures((random_state(19), weights.clone(), indices.clone(), routes.clone(), active.clone()))
+                .gradient(|input, (state, weights, indices, routes, active)| {
                     let projector = BlockScaledExpertProjector::new(&projections, 1, DataType::F32, state);
                     projector
                         .project_routed(
@@ -1445,7 +1575,7 @@ mod tests {
                             &input,
                             &indices,
                             &routes,
-                            None,
+                            Some(&active),
                             [ExpertProjection::Floating(&weights), ExpertProjection::Floating(&weights)],
                             &Mul::mul,
                         )?
@@ -1454,6 +1584,7 @@ mod tests {
                 .unwrap()
         };
         let first = gradient(0);
+        assert_eq!(first.elements::<f32>().unwrap()[..32], [0.; 32]);
         assert_ne!(gradient(1), first);
         assert_eq!(gradient(0), first);
     }

@@ -4,29 +4,33 @@
 consistent step within a host memory budget and resume from the last complete checkpoint after an interruption. I
 estimate **5,450 additional lines** for this milestone, including tests and documentation.
 
-Covering the full roadmap takes about **32,400 additional lines**. The native features through Phase D account for
-**20,450 lines**. Multi-tier recovery adds **4,700** and Orbax interchange adds **7,250**. Choose those two
-independently based on deployment and migration needs.
+Phases A through D cover the core checkpointing features in about **20,450 additional lines**. Phase E adds **4,700
+lines** for jobs that need more frequent recovery points than durable storage can sustain. The full roadmap totals
+**25,150 lines**.
 
 [Size](#implementation-size) · [Coordination](#a-coordination-and-memory) · [Background](#b-background-operations) ·
 [Restore](#c-restore-and-editing) · [Storage](#d-storage-and-throughput) · [Recovery](#e-multi-tier-recovery) ·
-[Orbax](#f-orbax-interchange) · [Verification](#verification)
+[Verification](#verification)
 
 ## Scope and Starting Point
 
-This plan covers the capability gaps identified against [Orbax Checkpoint 0.12.13][release] and its [V1 API][v1],
-including selected legacy transformations and deployment features. Use the same model, optimizer and loader state to
-compare observable behavior. Keep Ryft's typed handlers, Rust ownership rules and explicit placement. Python object
-reconstruction, cloud control planes and an independent implementation of TensorStore fall outside this estimate.
+Use [Orbax Checkpoint 0.12.13][release] and its [V1 API][v1] as references for checkpointing behavior. Compare how both
+frameworks save and restore the same model, optimizer and loader state. Keep Ryft's typed handlers, Rust ownership rules
+and explicit placement. Cloud control planes and Python object reconstruction are outside the scope of this plan.
 
 The [current crate](crates/ryft-checkpoints/README.md) already publishes checkpoints atomically, loads selected
 parameters, converts data types, saves distributed shards and restores them on a different mesh. Both `Context` and
-`Checkpointer` support background saves and loads of `state`. The [`test_inkling2_trainer_save` test][trainer] compares
+`Checkpointer` support background saves and loads of `state`. The [`test_inkling_2_trainer_save` test][trainer] compares
 two updates after restoration with an uninterrupted run. Reuse those paths and extend their tests.
 
 Keep `safetensors` as the default format. Preserve the existing `zarr`, `object-store` and `xla` feature boundaries and
-the host-only build. Keep ordinary saves independent of a coordination service, compression library, Python installation
-or TensorStore build. Add public configuration only where callers have a meaningful choice.
+the host-only build. Keep ordinary saves independent of a coordination service or compression library. Add public
+configuration only where callers have a meaningful choice.
+
+Orbax file compatibility is outside this roadmap and its estimates. Consider an offline converter when a specific
+checkpoint needs migration. Revisit direct reads and writes only if a workflow requires regular exchange with JAX.
+Evaluate TensorStore and OCDBT separately if the Phase D benchmarks still show a storage bottleneck for many small
+arrays.
 
 ## Implementation Size
 
@@ -38,9 +42,8 @@ categories combined.
 | A · First milestone          |      1,850 |   700 |  2,900 |  5,450 |   4,400–7,100 |
 | A–B · Training workflow      |      3,050 | 1,175 |  4,675 |  8,900 |  7,100–11,700 |
 | A–C · Restore and editing    |      4,950 | 1,900 |  7,275 | 14,125 | 11,000–19,300 |
-| A–D · Native features        |      7,300 | 2,675 | 10,475 | 20,450 | 15,500–28,800 |
-| A–E · With recovery tiers    |      9,000 | 3,275 | 12,875 | 25,150 | 18,500–37,300 |
-| A–F · With Orbax interchange |     11,850 | 4,225 | 16,325 | 32,400 | 22,900–51,800 |
+| A–D · Core features          |      7,300 | 2,675 | 10,475 | 20,450 | 15,500–28,800 |
+| A–E · Full roadmap           |      9,000 | 3,275 | 12,875 | 25,150 | 18,500–37,300 |
 
 ### What the Counts Include
 
@@ -48,8 +51,8 @@ Count nonblank lines, following the [inference plan](plan-inference.md#21-implem
 once. Estimate additional maintained lines after replacing existing code. Exclude moved lines, deleted code, generated
 bindings, lockfiles, vendored dependencies, binary fixtures and this plan.
 
-- **Production** includes implementation, public exports, supporting runtime changes, build glue, native wrappers and
-  the optional conversion tool. Include ordinary code comments with their surrounding code.
+- **Production** includes implementation, public exports, supporting runtime changes and build glue. Count ordinary code
+  comments with their surrounding code.
 - **Documentation** includes `///` and `//!` lines outside tests, including doctests, plus changes to READMEs, guides
   and operating instructions.
 - **Tests** include colocated `#[cfg(test)]` modules, integration tests, fixtures created in code, executable examples,
@@ -71,7 +74,7 @@ each file from its top-level `#[cfg(test)]` marker onward as tests. The componen
 | Safetensors                        |        497 |   136 |   432 |
 
 With 360 nonblank README lines included, the crate has about 1.05 test lines and 0.52 documentation lines per production
-line. The plan allows about 1.38 test lines and 0.36 documentation lines per production line. More work now involves
+line. The plan allows about 1.43 test lines and 0.36 documentation lines per production line. More work now involves
 failure injection, multiple processes and independent readers. Existing guides and public abstractions cover much of the
 explanation.
 
@@ -79,8 +82,8 @@ explanation.
 
 Add the phase rows to get the total. The next table breaks the same figures down by work item. Treat the item counts as
 planning estimates rounded to 25 lines. The low and high percentages apply to each category in that phase. Sum the
-unrounded results before rounding to the nearest 100 lines. The full range is roughly 8,300–19,100 production lines,
-3,000–6,700 documentation lines and 11,600–26,000 test lines. The endpoints reflect uncertainty in scope and
+unrounded results before rounding to the nearest 100 lines. The full range is roughly 6,600–13,400 production lines,
+2,400–4,800 documentation lines and 9,500–19,100 test lines. The endpoints reflect uncertainty in scope and
 implementation choices.
 
 | Phase                       | Production | Docs | Tests | Total | Low | High |
@@ -90,7 +93,6 @@ implementation choices.
 | C · Restore and editing     |      1,900 |  725 | 2,600 | 5,225 | 75% | 145% |
 | D · Storage and throughput  |      2,350 |  775 | 3,200 | 6,325 | 70% | 150% |
 | E · Multi-tier recovery     |      1,700 |  600 | 2,400 | 4,700 | 65% | 180% |
-| F · Orbax interchange       |      2,850 |  950 | 3,450 | 7,250 | 60% | 200% |
 
 | ID  | Work                                      | Production | Docs | Tests | Total |
 |-----|-------------------------------------------|-----------:|-----:|------:|------:|
@@ -113,21 +115,17 @@ implementation choices.
 | D4  | Transfer scheduling and pinned memory     |        550 |  200 |   750 | 1,500 |
 | E1  | Local snapshots and replication           |        850 |  275 | 1,150 | 2,275 |
 | E2  | Durable promotion and recovery            |        850 |  325 | 1,250 | 2,425 |
-| F1  | Orbax conversion and reference fixtures   |        400 |  175 |   550 | 1,125 |
-| F2  | Optional TensorStore and OCDBT backend    |      1,500 |  450 | 1,650 | 3,600 |
-| F3  | Native Orbax metadata and interchange     |        950 |  325 | 1,250 | 2,525 |
 
 The production estimates use the existing implementations as size comparisons. B1 is about the size of today's save and
-load code together. D1 and D2 combined are slightly larger than the Zarr implementation. E assumes an existing
-replication transport. F assumes a supported TensorStore library and a narrow set of Orbax layouts. The low estimates
-assume existing interfaces suffice. The high estimates allow for changes to storage contracts, transfer ownership,
-distributed recovery and native packaging. They exclude building a replication service or database.
+load code together. D1 and D2 combined are slightly larger than the Zarr implementation. The low estimates assume
+existing interfaces suffice. The high estimates allow for changes to storage contracts, transfer ownership and
+distributed recovery. Both assume Phase E can reuse an existing replication transport.
 
 ### Delivery Order
 
 Each work item can be reviewed separately and includes a check for completion. The first item that needs shared code
-covers its cost. Ship A first. B and C can then overlap with D. Start F1 as soon as an actual interchange fixture is
-available.
+covers its cost. Ship A first. B and C can then overlap with D. Start E once the deployment has a replication transport
+and a recovery target.
 
 | Work | Prerequisites      | Decision before expanding scope                                     |
 |------|--------------------|---------------------------------------------------------------------|
@@ -136,7 +134,6 @@ available.
 | C    | A3, A5             | Grouped inspection needs B1. C4 needs B3 and C3.                    |
 | D    | A                  | D2 builds on D1. D3 and D4 can proceed separately.                  |
 | E    | A, B1–B3, D3       | Confirm a replication transport and a recovery target.              |
-| F    | F1 can start alone | F2 needs A5. F3 needs C1, C2, F1 and F2.                            |
 
 ## A. Coordination and Memory
 
@@ -355,8 +352,8 @@ handle fill values and missing chunks without weakening Ryft's corruption checks
 
 **Verify** index bounds, overlap, checksums, partial final shards, cross-process writes, interrupted multipart uploads
 and independent reads. Require fewer stored objects on a many-chunk array and report read amplification after
-resharding. Packing chunks within an array cannot combine thousands of separate tiny arrays. Measure that case before
-investing in F2.
+resharding. Packing chunks within an array cannot combine separate arrays. Measure request counts and restore latency
+for the 10,000 small arrays in the [workload matrix](#verification) separately.
 
 ### D3. Balance Replicas and Select Participants
 
@@ -422,57 +419,6 @@ tier. Compare the next batches, optimizer state and losses with an uninterrupted
 and how long the first successful update took. Measure the training throughput cost at the chosen cadence before
 enabling this option for a job.
 
-## F. Orbax Interchange
-
-### F1. Convert Checkpoints Offline
-
-Start with a trusted Python environment pinned to [`orbax-checkpoint==0.12.13`][release] and compatible JAX and
-TensorStore versions. Save reference checkpoints with Orbax itself. Cover a standard parameter tree and a named
-collection containing model parameters, optimizer slots, a step and metrics. Include sharded arrays, scalars, empty
-nodes and names that require escaping.
-
-Convert those checkpoints to safetensors plus a versioned JSON sidecar. Record typed paths, container kinds, data types,
-shapes, logical placement and supported metadata. Read them through Ryft's [array readers][arrays] and
-[importers][importers]. Implement the reverse conversion through the same schema. Fail with the offending path for
-unsupported nodes or a lossy conversion. Keep Python out of normal Ryft builds.
-
-**Verify** both directions in fresh processes. Compare values bit for bit for lossless arrays, typed paths, optimizer
-slots, scalar types and metrics. Record the precise versions and commands for regenerating fixtures. If users only need
-to migrate released weights or exchange checkpoints occasionally, stop here for **1,125 lines**.
-
-### F2. Integrate TensorStore and OCDBT
-
-First prove that a supported TensorStore build can read a reference [OCDBT store][ocdbt] through a small optional
-adapter. Measure build cost, platform support and per-request overhead. If the library cannot be distributed on a
-target, keep F1 available there. The estimate covers packaging an existing library on supported targets and excludes
-maintaining a fork.
-
-Connect the adapter to [`ArrayFormat`][formats] and [`ArrayCheckpoint`][arrays]. Implement metadata inspection and
-bounded range reads first. For writes, isolate each writer's store, merge their indexes after all writers finish and
-publish only after the merged store is readable. Keep storage handles, request buffers and completion callbacks alive
-until the last operation finishes. Translate errors at the adapter boundary and account for separate library caches.
-
-**Verify** reads and writes against upstream TensorStore on local and remote storage. Exercise concurrent writers, a
-failed merge, a corrupt index, shutdown with outstanding requests and an unsupported configuration. Measure file counts
-and restore latency for thousands of small arrays. Confirm the default Ryft build has no new native dependency.
-
-### F3. Read and Write Orbax Checkpoints Directly
-
-Use the [Orbax format guide][layout] and F1's fixtures to define the supported combinations. Start with V1 standard
-array trees and named entries using Zarr v3 over OCDBT. Add plain Zarr v3 where the pinned reference supports it. Record
-read and write support separately for each layout, codec, data type and sharding description. Keep Ryft's default
-on-disk layout unchanged.
-
-Identify Orbax roots explicitly. Translate `_CHECKPOINT_METADATA`, per-entry `_METADATA`, `_sharding`, per-process array
-metadata and commit markers as required by each layout. Map standard tree nodes to C1's path representation and use C2
-for explicit transformations. Support writing the same subset to a new destination. Reject unknown versions, custom
-Python nodes, unsupported handlers and codecs with an actionable error before publication.
-
-**Verify** Orbax to Ryft and Ryft to Orbax independently. Load each output with an unmodified reader in a new process.
-Compare partial reads, resharding, metrics and a deterministic optimizer update. Include an incomplete directory and a
-future metadata version. Publish the tested compatibility matrix with the release. F2 and F3 together add **6,125
-lines** beyond the converter.
-
 ## Verification
 
 ### Workloads and Acceptance Criteria
@@ -490,7 +436,7 @@ change. Run the larger cases when the affected feature is available.
 | XLA with replicated and partitioned arrays     | Restore on a new mesh and measure copies and peak memory.  |
 | Local rename and object-store publication      | Read every finalized step after interruption.              |
 | Node and tier failures                         | Meet recovery targets or explain any shortfall.            |
-| Pinned Orbax and independent Zarr readers      | Verify every advertised layout in both directions.         |
+| Independent Zarr readers and writers           | Verify every supported Zarr layout in both directions.     |
 
 Use deterministic clocks, barriers and fault injection for unit tests. Exercise real processes with deadlines for
 collective operations. Include a real remote store before claiming remote performance. Keep destructive tests in
@@ -516,7 +462,7 @@ timeout 600 env RUSTDOCFLAGS="-D warnings" cargo doc -p ryft-checkpoints --no-de
 timeout 600 cargo clippy -p ryft-checkpoints --all-targets --features object-store,zarr,xla --no-deps -- -D warnings
 timeout 600 cargo +nightly fmt --check -p ryft-checkpoints
 timeout 600 cargo check -p ryft --example checkpoints_hugging_face
-timeout 600 cargo test -p ryft-experiments --lib test_inkling2_trainer_save
+timeout 600 cargo test -p ryft-experiments --lib test_inkling_2_trainer_save
 ```
 
 Update the crate README, rustdoc, runnable examples and affected callers in the same change as each public contract.
@@ -525,10 +471,9 @@ each phase, record which tests ran, which hardware or services were unavailable 
 results support.
 
 Recount the three line categories after each phase. Revisit the estimates after A1 measures the baseline, D2 establishes
-actual storage costs, E1 proves the replication transport and F1 establishes which formats real checkpoints use. Expand
-the native adapter only if direct interchange is still worth the additional build and maintenance cost.
+actual storage costs and E1 tests the replication transport.
 
-[trainer]: crates/ryft-experiments/src/inkling2.rs
+[trainer]: crates/ryft-experiments/src/inkling_2.rs
 [background]: crates/ryft-checkpoints/README.md#saving-and-loading-in-the-background
 [buffers]: crates/ryft-pjrt/src/buffers.rs
 [saving]: crates/ryft-checkpoints/src/saving.rs
@@ -562,5 +507,3 @@ the native adapter only if direct interchange is still worth the additional buil
 [zstd]: https://extensions.zarr.dev/codecs/zstd/
 [sharding]: https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/index.html
 [gke]: https://docs.cloud.google.com/kubernetes-engine/docs/how-to/machine-learning/training/multi-tier-checkpointing
-[ocdbt]: https://google.github.io/tensorstore/kvstore/ocdbt/index.html
-[layout]: https://orbax.readthedocs.io/en/latest/guides/checkpoint/v1/checkpoint_format.html

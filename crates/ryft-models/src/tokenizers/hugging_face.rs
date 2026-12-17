@@ -478,12 +478,9 @@ impl TokenDecoder<'_> {
             }
 
             match self.tokenizer.alphabet {
-                Alphabet::ByteLevel(_) if entry.added => {
-                    self.flush(&mut text);
-                    text.push_str(&entry.content);
-                }
                 Alphabet::ByteLevel(_) => {
-                    // ByteLevel falls back to the entire UTF-8 spelling if any character is outside its alphabet.
+                    // Added tokens can share model IDs. Apply ByteLevel to both, falling back to the entire
+                    // UTF-8 spelling if any character is outside the alphabet.
                     let start = self.bytes.len();
                     for character in entry.content.chars() {
                         if let Some(byte) = byte_level_byte(character) {
@@ -1438,6 +1435,16 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_tokenizer_decode_added_byte_tokens() {
+        // Adding a token to the matcher does not change how its existing model identifier decodes.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][2] = json!({"id": 3, "content": "Ġ", "special": false});
+        })
+        .unwrap();
+        assert_eq!(tokenizer.decode(&[3, 0], false), Ok(" a".to_string()));
+    }
+
+    #[test]
     fn test_hugging_face_tokenizer_vocabulary_size() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 18);
@@ -1483,9 +1490,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the Inkling 2 release directory in `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY`"]
-    fn test_hugging_face_tokenizer_release_parity() {
-        let directory = std::env::var("RYFT_MODELS_INKLING2_RELEASE_DIRECTORY").unwrap();
+    #[ignore = "requires the Inkling 2 release directory in `RYFT_MODELS_INKLING_2_RELEASE_DIRECTORY`"]
+    fn test_hugging_face_tokenizer_inkling_2_release_parity() {
+        let directory = std::env::var("RYFT_MODELS_INKLING_2_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 200_058);
 
@@ -1594,11 +1601,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the Gemma 4 31B-IT release directory in `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY`"]
+    #[ignore = "requires the Gemma 4 31B-IT release directory in `RYFT_MODELS_GEMMA_4_RELEASE_DIRECTORY`"]
     fn test_hugging_face_tokenizer_gemma_4_release_parity() {
         // Reference IDs use Hugging Face tokenizers 0.22.2 and google/gemma-4-31B-it at revision
         // 439edf5652646a0d1bd8b46bfdc1d3645761a445, with add_special_tokens=False.
-        let directory = std::env::var("RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY").unwrap();
+        let directory = std::env::var("RYFT_MODELS_GEMMA_4_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 262_144);
         let prompt = "<bos><|turn>user\nHello, world!<turn|>\n<|turn>model\n";

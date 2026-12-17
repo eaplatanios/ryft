@@ -289,8 +289,8 @@ a paged model adapter and the
 
 | Reusable today | Where it helps | Evidence |
 |---|---|---|
-| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. I2 can build on the fixed-capacity text step. It still needs efficient prefill and serving state. | [Decoder](crates/ryft-models/src/inkling2/decoder.rs), [importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
-| Checkpointing, optimizers and a resumable trainer | Save and load sharded parameter trees through XLA leaf handlers. `Inkling2Trainer` steps, saves and loads, which is the producer side of the weight-publication protocol. | [Checkpoints](crates/ryft-checkpoints/src/lib.rs), [optimizers](crates/ryft-optimizers/src/lib.rs), [trainer](crates/ryft-experiments/src/inkling2.rs) |
+| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. I2 can build on the fixed-capacity text step. It still needs efficient prefill and serving state. | [Decoder](crates/ryft-models/src/inkling/decoder/mod.rs), [importer](crates/ryft-models/src/inkling/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling_2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
+| Checkpointing, optimizers and a resumable trainer | Save and load sharded parameter trees through XLA leaf handlers. `Inkling2Trainer` steps, saves and loads, which is the producer side of the weight-publication protocol. | [Checkpoints](crates/ryft-checkpoints/src/lib.rs), [optimizers](crates/ryft-optimizers/src/lib.rs), [trainer](crates/ryft-experiments/src/inkling_2.rs) |
 | Typed, traversable parameter trees, reverse-mode AD and loss operations | Share weights between training, scoring and decoding. An MLP example trains with gradient descent. A synthetic F32 GPT benchmark passes weights as runtime inputs to a compiled forward pass. | [Parameter trees](crates/ryft-core/src/parameters.rs), [losses](crates/ryft-core/src/operations/softmax.rs), [MLP](crates/ryft/examples/models/mlp.rs), [transformer benchmark](crates/ryft/examples/models/transformer_benchmark.rs) |
 | Reference attention, selected cuDNN forward/backward paths and sampling primitives | Build an oracle from dense math. A CPU fixture compiles a fixed decode loop and compares greedy, top-k and custom-call attention paths to a reference. The cuDNN configuration uses dense state, with one segment per row. | [Attention semantics](crates/ryft-core/src/operations/attention.rs), [cuDNN eligibility and ABI](crates/ryft-xla/src/operations/attention.rs), [decode fixture](crates/ryft-xla/src/operations/control_flow/while.rs) |
 | Rank-local array I/O, resharding and collectives | Load each process's checkpoint slices into its addressable shards using `Array::from_host_shards`. Await local uploads before publication. Reuse the mesh and ragged all-to-all contracts when qualifying expert parallelism. | [Host shard I/O](crates/ryft-xla/src/arrays/host.rs), [resharding](crates/ryft-xla/src/arrays/transfers.rs), [collectives](crates/ryft-core/src/operations/collectives/mod.rs), [distributed runtime](crates/ryft-xla/src/distributed.rs) |
@@ -341,16 +341,16 @@ activation or peer reads, do not implement Mini's packed routed experts. Use the
 
 ### Constraints on a Serving Executor
 
-- **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) skips the vision tower. It can expand
+- **Model execution.** The [importer](crates/ryft-models/src/inkling/importer.rs) skips the vision tower. It can expand
   expert weights into `F32` masters for training or keep packed weights and scales for inference. The block-scaled
-  training projector quantizes both activations and masters. With `--quantized`, `inkling2_decode` quantizes only
-  activations. The [decoder](crates/ryft-models/src/inkling2/decoder.rs) currently passes sorted expert IDs to
+  training projector quantizes both activations and masters. With `--quantized`, `inkling_2_decode` quantizes only
+  activations. The [decoder](crates/ryft-models/src/inkling/decoder/mod.rs) currently passes sorted expert IDs to
   [`ExpertProjector`][projector] only for a single cached row. The [Mini plan][selected-experts] covers batched decode
-  and full sequences. The [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident
+  and full sequences. The [direct expert kernels](crates/ryft-experiments/src/inkling_2_decode/experts.rs) read resident
   `BF16` weights by ID for one token. Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages
   a dense product. Its native path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate
   provider or verified emulation for that arithmetic and must also cover the `MXFP8` visits.
-- **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy
+- **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling_2.rs) differentiates mean cross-entropy
   and requests parameter donation. Tests must also exercise a learner that consumes behavior scores and publishes
   a consistent snapshot while the next update waits or uses independent storage.
 - **Batch construction.** The host must map admitted requests to slots in a precompiled profile. Bounded-dynamic
@@ -608,7 +608,7 @@ expired continuation. Never continue from state computed under different weights
 Mini's checkpoint is about 19.5 GB on disk. The expert projections alone contain
 `24 × 128 × 2304 × (3 × 1152)` parameters. They occupy **91.125 GiB** as FP32 masters, **182.25 GiB** for two
 copies, or about **14.59 GiB** per packed copy including block scales before outer scales and layout padding.
-See the [dimensions](crates/ryft-models/src/inkling2/configuration.rs) and the
+See the [dimensions](crates/ryft-models/src/inkling/configuration.rs) and the
 [NVFP4](crates/ryft-checkpoints/src/codecs/nvfp4.rs) and [MXFP8](crates/ryft-checkpoints/src/codecs/mxfp8.rs)
 codecs. Measure per-rank peaks including the rest of the weights, old and new state, activations, workspaces,
 staging and graph bindings. Prefer an atomic swap if it fits. Share immutable bases for adapters and measure
@@ -664,7 +664,7 @@ replay the bounded histories before their next overwrite. [Visit and cache seman
 
 Budget the union of retained windows as well as live state. An illustrative BF16 checkpoint of the last three
 inputs to two KV and two hidden convolutions per visit costs `48 × 3 × (2 × 1024 + 2 × 2304) × 2` bytes, or
-1.828125 MiB. See the [decoder's causal convolutions](crates/ryft-models/src/inkling2/decoder.rs).
+1.828125 MiB. See the [decoder's causal convolutions](crates/ryft-models/src/inkling/decoder/mod.rs).
 For one prefix ending at 4,096, retaining every boundary at intervals up to 1,024 keeps the entire local history
 if those boundaries must resume without replay.
 
@@ -1332,7 +1332,7 @@ A generation identifies its parent and records retained and inserted token spans
 references with digests, preprocessing revision, positions, segment and attention masks, and action offsets.
 Record tool observations with zero action weight. Represent truncation, compaction and branches as new views
 over those events. Reuse only the exact matching ancestor. The
-[Mini renderer](crates/ryft-models/src/renderers/inkling2.rs) sorts tool arguments, so even a parse and render
+[Mini renderer](crates/ryft-models/src/renderers/inkling_2.rs) sorts tool arguments, so even a parse and render
 round trip can change the prefix.
 
 Return sampled IDs, action masks, raw model and actual behavior logprobs, stop and truncation reasons, and
@@ -2058,7 +2058,7 @@ At one decode row with 4,096 positions, logical payloads per step include about 
 0.92 GB of BF16 head weights, 2.58 GB of major BF16 attention projections over 48 visits and 1.84 GB of
 selected expert weights with block scales across 44 NVFP4 and four MXFP8 visits. These figures count uses.
 Caching, fusion, padding and rereads change actual HBM traffic. Profile the
-[projections](crates/ryft-models/src/inkling2/decoder.rs), grouped experts, vocabulary head and
+[projections](crates/ryft-models/src/inkling/decoder/mod.rs), grouped experts, vocabulary head and
 [loop controllers](https://vllm.ai/blog/2026-11-20-inkling2-mini)
 before prioritizing shared-prefix attention or speculation.
 
@@ -2446,19 +2446,19 @@ overlap the prerequisites. Reuse the existing kernel benchmarks. The estimate ex
 |-----------------------------------------|----------|-------|-----:|------:|-----:|------:|
 | `Cargo.toml`                            | Existing | S3    |   18 |     6 |    0 |    24 |
 | `README.md`                             | Existing | S3    |    0 |     0 |  310 |   310 |
-| `src/bin/inkling2_training.rs`          | Existing | S3    |  145 |   235 |   40 |   420 |
-| `src/inkling2.rs`                       | Existing | S3    |  495 |   985 |  120 | 1,600 |
-| `src/inkling2_decode/client.rs`         | New      | S3    |    0 |   840 |    0 |   840 |
-| `src/inkling2_decode/cohorts.rs`        | New      | S3    |    0 | 1,220 |    0 | 1,220 |
-| `src/inkling2_decode/learner.rs`        | New      | S3    |    0 | 1,340 |    0 | 1,340 |
-| `src/inkling2_decode/metrics.rs`        | New      | S3    |    0 |   880 |    0 |   880 |
-| `src/inkling2_decode/mod.rs`            | Existing | S3    |    0 |    20 |    0 |    20 |
-| `src/inkling2_decode/traces.rs`         | New      | S3    |    0 |   845 |    0 |   845 |
-| `tools/inkling2_baselines.py`           | New      | S3    |    0 |   750 |    0 |   750 |
-| `tools/inkling2_baselines_test.py`      | New      | S3    |    0 |   465 |    0 |   465 |
-| `tools/inkling2_requirements.txt`       | New      | S3    |    0 |    18 |    0 |    18 |
-| `tools/inkling2_service_report.py`      | New      | S3    |    0 |   435 |    0 |   435 |
-| `tools/inkling2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
+| `src/bin/inkling_2_training.rs`         | Existing | S3    |  145 |   235 |   40 |   420 |
+| `src/inkling_2.rs`                      | Existing | S3    |  495 |   985 |  120 | 1,600 |
+| `src/inkling_2_decode/client.rs`        | New      | S3    |    0 |   840 |    0 |   840 |
+| `src/inkling_2_decode/cohorts.rs`       | New      | S3    |    0 | 1,220 |    0 | 1,220 |
+| `src/inkling_2_decode/learner.rs`       | New      | S3    |    0 | 1,340 |    0 | 1,340 |
+| `src/inkling_2_decode/metrics.rs`       | New      | S3    |    0 |   880 |    0 |   880 |
+| `src/inkling_2_decode/mod.rs`           | Existing | S3    |    0 |    20 |    0 |    20 |
+| `src/inkling_2_decode/traces.rs`        | New      | S3    |    0 |   845 |    0 |   845 |
+| `tools/inkling_2_baselines.py`          | New      | S3    |    0 |   750 |    0 |   750 |
+| `tools/inkling_2_baselines_test.py`     | New      | S3    |    0 |   465 |    0 |   465 |
+| `tools/inkling_2_requirements.txt`      | New      | S3    |    0 |    18 |    0 |    18 |
+| `tools/inkling_2_service_report.py`     | New      | S3    |    0 |   435 |    0 |   435 |
+| `tools/inkling_2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
 | Total                                   |          |       |  658 | 8,374 |  470 | 9,502 |
 
 </details>
@@ -2509,14 +2509,14 @@ overlap the prerequisites. Reuse the existing kernel benchmarks. The estimate ex
 | `CHANGELOG.md`                  | Existing | S2    |     0 |     0 |    12 |     12 |
 | `README.md`                     | Existing | S2    |     0 |     0 |    95 |     95 |
 | `src/experts.rs`                | Existing | S2    |   250 |   525 |    65 |    840 |
-| `src/inkling2/configuration.rs` | Existing | S2    |    95 |   185 |    28 |    308 |
-| `src/inkling2/decoder.rs`       | Existing | S2    |   685 | 1,420 |   215 |  2,320 |
-| `src/inkling2/draft.rs`         | New      | S2    |   810 | 1,390 |   185 |  2,385 |
-| `src/inkling2/importer.rs`      | Existing | S2    |   285 |   640 |    85 |  1,010 |
-| `src/inkling2/mod.rs`           | Existing | S2    |    80 |   120 |    45 |    245 |
-| `src/inkling2/scoring.rs`       | New      | S2    |   440 |   860 |    95 |  1,395 |
-| `src/inkling2/vision.rs`        | New      | S2    |   970 | 1,950 |   240 |  3,160 |
-| `src/renderers/inkling2.rs`     | Existing | S2    |   170 |   380 |    55 |    605 |
+| `src/inkling/configuration.rs`  | Existing | S2    |    95 |   185 |    28 |    308 |
+| `src/inkling/decoder/mod.rs`    | Existing | S2    |   685 | 1,420 |   215 |  2,320 |
+| `src/inkling/drafter.rs`        | New      | S2    |   810 | 1,390 |   185 |  2,385 |
+| `src/inkling/importer.rs`       | Existing | S2    |   285 |   640 |    85 |  1,010 |
+| `src/inkling/mod.rs`            | Existing | S2    |    80 |   120 |    45 |    245 |
+| `src/scoring.rs`                | New      | S2    |   440 |   860 |    95 |  1,395 |
+| `src/inkling/vision.rs`         | New      | S2    |   970 | 1,950 |   240 |  3,160 |
+| `src/renderers/inkling_2.rs`            | Existing | S2    |   170 |   380 |    55 |    605 |
 | Total                           |          |       | 3,785 | 7,470 | 1,120 | 12,375 |
 
 </details>

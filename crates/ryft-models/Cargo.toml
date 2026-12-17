@@ -10,10 +10,7 @@ edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
-include = [
-    "src/**/*", "examples/*.rs", "Cargo.toml", "CHANGELOG.md", "README.md",
-    "/LICENSE-APACHE", "/LICENSE-MIT", "/NOTICE",
-]
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [
@@ -39,7 +36,3 @@ tempfile.workspace = true
 [features]
 default = ["safetensors"]
 safetensors = ["ryft-checkpoints/safetensors"]
-
-[[example]]
-name = "inkling2_import"
-required-features = ["safetensors"]

@@ -1881,12 +1881,14 @@ dependencies = [
  "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
+ "ryft-models",
  "ryft-mosaic",
  "ryft-optimizers",
  "ryft-pjrt",
  "ryft-rocm",
  "ryft-triton",
  "ryft-xla",
+ "serde_json",
 ]
 
 [[package]]

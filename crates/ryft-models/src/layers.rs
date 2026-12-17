@@ -279,6 +279,37 @@ where
     zeros.concatenate_with([&input.slice_axis(1, 0, length - lag, 1)?], 1)
 }
 
+/// Computes full image attention on arrays of shape `[tokens, heads, channels]`. Each block of queries sees
+/// every key. Round scores and probabilities to the model's compute type, keeping the contractions at the input
+/// types. This lets Inkling contract in `f32` even when it scales scores in `bf16`.
+pub(crate) fn image_attention<V: ArrayOperations>(
+    query: &V,
+    key: &V,
+    value: &V,
+    compute_type: DataType,
+    factor: f64,
+) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    // Bound the size of each score matrix without splitting the softmax reduction across blocks.
+    let length = static_shape(query)?[0];
+    let value_type = value.r#type().as_array_type()?.data_type();
+    let mut outputs = Vec::new();
+    for start in (0..length).step_by(256) {
+        let queries = query.slice_axis(0, start, (start + 256).min(length), 1)?;
+        let scores = V::einsum("thd,shd->hts", [&queries, key])?.convert_element_type(compute_type)?;
+        let scores = if factor == 1.0 { scores } else { scale(&scores, factor)? };
+        let weights = scores
+            .convert_element_type(DataType::F32)?
+            .softmax(2)?
+            .convert_element_type(compute_type)?
+            .convert_element_type(value_type)?;
+        outputs.push(V::einsum("hts,shd->thd", [&weights, value])?);
+    }
+    V::concatenate(outputs.iter(), 0)
+}
+
 /// Identifies the final axis when each leading position holds a non-empty vector.
 fn vector_axis(shape: &[usize]) -> Result<usize, ProgramError> {
     if shape.last().is_none_or(|&size| size == 0) {
@@ -483,5 +514,19 @@ mod tests {
         assert_eq!(delay(&input, 2), Ok(array(&[1, 3, 2], &[0.0, 0.0, 0.0, 0.0, 1.0, 2.0])));
         assert_eq!(delay(&input, 3), Ok(array(&[1, 3, 2], &[0.0; 6])));
         assert_eq!(delay(&input, 7), Ok(array(&[1, 3, 2], &[0.0; 6])));
+    }
+
+    #[test]
+    fn test_image_attention() {
+        // Only the last query lies in the second block. It still attends to both keys.
+        let mut queries = [0f32; 257];
+        queries[256] = 2.0;
+        let query = array(&[257, 1, 1], &queries);
+        let key = array(&[2, 1, 1], &[0., 1.]);
+        let value = array(&[2, 1, 1], &[0., 2.]);
+        let result = image_attention(&query, &key, &value, DataType::F32, 0.5).unwrap();
+        let mut expected = [1f32; 257];
+        expected[256] = 2.0 / (1.0 + (-1f32).exp());
+        assert_close(&result, &expected, 1e-6);
     }
 }

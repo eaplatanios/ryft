@@ -189,6 +189,7 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{Array, AssertionError, Reduce, Reshape, Softmax, differentiate_at};
 
     use super::*;
@@ -209,13 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn test_logits() {
+        let hidden = Array::matrix(1, 1, vec![2f32]).unwrap();
+        let weight = Array::matrix(3, 1, vec![1f32, -1., 100.]).unwrap();
+        let expected = 2.0 * 1f32.tanh();
+        let projected = logits(&hidden, &weight, 2, DataType::F32, 2.).unwrap();
+        assert_eq!(projected, Array::matrix(1, 2, vec![expected, -expected]).unwrap());
+        assert!(matches!(
+            logits(&hidden, &weight, 4, DataType::F32, 2.),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "invalid vocabulary size `4` for projection shape `[3, 1]`",
+        ));
+    }
+
+    #[test]
     fn test_scores() {
         // The last real class occupies its own tile. The fourth projection row is vocabulary padding.
         let hidden = Array::matrix(2, 1, vec![1f32, -2.]).unwrap();
         let weight = Array::matrix(4, 1, vec![1f32, 2., 3., 100.]).unwrap();
         let labels = Array::vector(vec![2i32, 0]).unwrap();
         let projected = logits(&hidden, &weight, 3, DataType::F32, 5.).unwrap();
-        assert_eq!(static_shape(&projected), Ok(vec![2, 3]));
         let expected = projected.softmax_cross_entropy_with_integer_labels(&labels, 1).unwrap();
         let actual = scores(&hidden, &weight, &labels, 3, DataType::F32, 5., 2).unwrap();
         for (score, loss) in actual.elements::<f32>().unwrap().iter().zip(expected.elements::<f32>().unwrap()) {
@@ -252,6 +266,16 @@ mod tests {
         let labels = Array::vector(Vec::<i32>::new()).unwrap();
         let result = scores(&hidden, &weight, &labels, 2, DataType::F32, 5., 1).unwrap();
         assert_eq!(result, Array::vector(Vec::<f32>::new()).unwrap());
+    }
+
+    #[test]
+    fn test_loss_totals() {
+        let logits = Array::vector(vec![0f32; 4]).unwrap().reshape([1, 2, 2]).unwrap();
+        let labels = Array::matrix(1, 2, vec![0i32, 1]).unwrap();
+        let weights = Array::matrix(1, 2, vec![0.5f32, 1.5]).unwrap();
+        let (total, count) = loss_totals(&logits, &Targets::new(labels, weights)).unwrap();
+        assert_eq!(count, Array::scalar(2f32).unwrap());
+        assert!((total.elements::<f32>().unwrap()[0] - 2. * std::f32::consts::LN_2).abs() < 1e-6);
     }
 
     #[test]

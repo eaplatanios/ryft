@@ -61,8 +61,16 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Saving and retention are separate decisions. The default policy saves every step. Once step 3 is committed,
     // `LatestN` keeps steps 2 and 3 and removes step 1, regardless of the recorded loss.
-    let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
-    let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
+    let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2)).with_background_deletion(true);
+    let context = Context::default().with_statistics(|report| {
+        println!(
+            "{:?} took {:?}, including {:?} for retention",
+            report.operation(),
+            report.completion_time(),
+            report.retention_time(),
+        );
+    });
+    let mut checkpointer = Checkpointer::new(run_directory, context, options)?;
 
     for step in 1..=3 {
         // A training step would update `state` here.
@@ -74,6 +82,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Release the imported weights before loading them again so we do not hold two copies in memory.
     drop(state);
+
+    // The last save published step 3. Collect any error from removing step 1 before starting the read.
+    checkpointer.wait()?;
 
     // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
     let structure = checkpoint

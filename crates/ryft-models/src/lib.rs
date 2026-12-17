@@ -3,7 +3,7 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
 )]
 
-//! Train and run [Inkling 2](inkling2) and [Gemma 4](gemma4) with the same parameter trees and array operations.
+//! Train and run [Inkling 2](inkling) and [Gemma 4](gemma) with the same parameter trees and array operations.
 //! Use a [tokenizer](tokenizers) and a [renderer](renderers) to turn a conversation into tokens and a supervision
 //! mask. [Pack](DecoderInputs::pack) documents into a padded row to align each supervised token with the state that
 //! predicts it. A new document starts a new attention and convolution history.
@@ -51,10 +51,11 @@
 
 pub mod errors;
 pub mod experts;
-pub mod gemma4;
-pub mod inkling2;
+pub mod gemma;
+pub mod inkling;
 pub mod json;
 pub mod layers;
+mod parameters;
 pub mod renderers;
 pub mod scoring;
 pub mod sequences;
@@ -65,13 +66,13 @@ pub use experts::{
     BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, ExpertProjection, ExpertProjector,
     FloatingExpertProjector, QuantizedExpertProjector,
 };
-pub use gemma4::{
+pub use gemma::{
     Gemma4Cache, Gemma4Configuration, Gemma4ConfigurationError, Gemma4Decoder, Gemma4Importer, Gemma4Model,
-    Gemma4Variant, export_gemma4_decoder,
+    Gemma4Variant, export_gemma_4_decoder,
 };
-pub use inkling2::{
+pub use inkling::{
     Inkling2Cache, Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Importer,
-    Inkling2LoopConfiguration, Inkling2Model, export_inkling2_decoder,
+    Inkling2LoopConfiguration, Inkling2Model, export_inkling_2_decoder,
 };
 pub use json::{JsonError, JsonValue};
 pub use renderers::{

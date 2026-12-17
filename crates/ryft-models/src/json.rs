@@ -108,22 +108,34 @@ impl JsonValue {
                 json.push(']');
             }
             Self::Object(entries) => {
-                let mut entries = entries.iter().collect::<Vec<_>>();
                 if sort_keys {
+                    let mut entries = entries.iter().collect::<Vec<_>>();
                     entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    Self::write_object(entries, true, json)?;
+                } else {
+                    Self::write_object(entries, false, json)?;
                 }
-                json.push('{');
-                for (index, (key, value)) in entries.into_iter().enumerate() {
-                    if index > 0 {
-                        json.push(',');
-                    }
-                    write_string(key, json);
-                    json.push(':');
-                    value.write_json(sort_keys, json)?;
-                }
-                json.push('}');
             }
         }
+        Ok(())
+    }
+
+    /// Writes entries in the supplied order, applying `sort_keys` to nested objects.
+    fn write_object<'o>(
+        entries: impl IntoIterator<Item = &'o (String, Self)>,
+        sort_keys: bool,
+        json: &mut String,
+    ) -> Result<(), JsonError> {
+        json.push('{');
+        for (index, (key, value)) in entries.into_iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            write_string(key, json);
+            json.push(':');
+            value.write_json(sort_keys, json)?;
+        }
+        json.push('}');
         Ok(())
     }
 }

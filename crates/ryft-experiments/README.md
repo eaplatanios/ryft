@@ -25,17 +25,17 @@ Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimi
 ## Feature Flags
 
 - `safetensors` (enabled by default) stores checkpoint arrays in the safetensors format and builds the
-  `inkling2_checkpoint` binary.
+  `inkling_2_checkpoint` binary.
 - `zarr` (disabled by default) stores checkpoint arrays as Zarr version 3 arrays.
 - `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark` binaries.
-  With `safetensors` it also builds `inkling2_decode`.
-- `cutile` (disabled by default) enables the cuTile KV cache update and projection comparisons in `inkling2_decode`.
+  With `safetensors` it also builds `inkling_2_decode`.
+- `cutile` (disabled by default) enables the cuTile KV cache update and projection comparisons in `inkling_2_decode`.
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 
 ## Running the Inkling 2 Decoder
 
-Use `inkling2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [keep expert weights
+Use `inkling_2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [keep expert weights
 quantized](#keeping-expert-weights-quantized), [check a sequence of greedy predictions](#checking-greedy-feedback) or
 [compare projections](#comparing-projections). Keep the default `safetensors` feature enabled and add
 `performance-benchmarking`.
@@ -47,7 +47,7 @@ without a checkpoint. Both rows start with the same three tokens. Each row has a
 share content without sharing storage.
 
 ```sh
-cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
+cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling_2_decode -- \
   --platform cpu --batch-size 2 --capacity 16 --prefix-lengths 3,11 --shared-prefix 3 --samples 16
 ```
 
@@ -104,7 +104,7 @@ Pass `--quantized` to keep Mini's first 20 layers of expert weights in `NVFP4` a
 should show zero `bf16_expert_projections` even with the default `--compute-type bf16`.
 
 ```sh
-cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
+cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling_2_decode -- \
   --mini "$mini" --quantized --estimate-only
 ```
 
@@ -144,7 +144,7 @@ batch starts with one shared token. The first row generates tokens while the sec
 becomes inactive for the final two steps.
 
 ```sh
-cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
+cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling_2_decode -- \
   --platform cpu --batch-size 2 --capacity 8 --prefix-lengths 1,3 --shared-prefix 1 \
   --greedy-steps 3 --refresh-output
 ```
@@ -165,7 +165,7 @@ without interpreting special tokens. The decoder reads each prompt without apply
 inputs because the JSON includes each prompt's token IDs for independent replay.
 
 ```sh
-cargo run --release -p ryft-experiments --features performance-benchmarking,cuda-13 --bin inkling2_decode -- \
+cargo run --release -p ryft-experiments --features performance-benchmarking,cuda-13 --bin inkling_2_decode -- \
   --mini "$mini" --platform cuda --capacity 8 --greedy-steps 3 --prompt "The answer is" --prompt "The answer is four"
 ```
 
@@ -182,8 +182,8 @@ check. It compares both updated arrays against raw host bytes for the two-row, e
 one completed call and retries from the original buffers, including paused and out-of-range positions.
 
 ```sh
-RYFT_INKLING2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft-experiments \
-  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_append_on_cuda \
+RYFT_INKLING_2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling_2_decode::benchmark::test_append_on_cuda \
   --nocapture --test-threads=1
 ```
 
@@ -200,7 +200,7 @@ additional storage. Omit `--mini "$mini"` for the reduced model. The commands be
   result=0
   for order in '' --reverse; do
     timeout 600 cargo run --locked --release -p ryft-experiments --features performance-benchmarking,cuda-13,cutile \
-      --bin inkling2_decode -- --platform cuda --mini "$mini" --capacity 8 --prefix-lengths 1 \
+      --bin inkling_2_decode -- --platform cuda --mini "$mini" --capacity 8 --prefix-lengths 1 \
       --compute-type bf16 --samples 16 --compare-projections $order || result=1
   done
   exit "$result"
@@ -223,7 +223,7 @@ runs.
 
 Each process imports the weights once. The `projection_order` field gives the order of the measured series in
 `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the model's usual
-contractions. For eligible single rows, [`direct_shared`](src/inkling2_decode/experts.rs) reads the resident `BF16` gate
+contractions. For one eligible row, [`direct_shared`](src/inkling_2_decode/experts.rs) reads the resident `BF16` gate
 and up matrices in the contraction. `direct_grouped` extends this through the down projection, where each selected slot
 has a separate activation vector. Both projections accumulate in `F32` and return `BF16`. For the measured down profiles
 the kernel returns its `F32` sum to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose
@@ -251,7 +251,7 @@ timing screens are diagnostic. Check both timing orders and the control workload
 
 #### Testing Projections in Isolation
 
-For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same assembler and command
+For isolated [projection tests](src/inkling_2_decode/benchmark.rs), use the same assembler and command
 buffer settings. Each case uses two runtime routes, four warmup pairs and 32 measured pairs with alternating order. The
 first test checks both outputs against an exact integer contraction. The other two compare `BF16` bits against the
 ordinary projector for cancellation triples and dense products on the reduced and Mini shapes. The down test also
@@ -260,14 +260,14 @@ tests check that weights, activations and indices remain unchanged.
 
 ```sh
 export XLA_FLAGS=--xla_gpu_enable_command_buffer=
-RYFT_INKLING2_COMPARE_PROJECTIONS=1 timeout 600 cargo test --locked --release -p ryft-experiments \
-  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_projections_on_cuda \
+RYFT_INKLING_2_COMPARE_PROJECTIONS=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling_2_decode::benchmark::test_projections_on_cuda \
   --nocapture --test-threads=1
-RYFT_INKLING2_COMPARE_GATE_UP=1 timeout 600 cargo test --locked --release -p ryft-experiments \
-  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_gate_up_on_cuda \
+RYFT_INKLING_2_COMPARE_GATE_UP=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling_2_decode::benchmark::test_gate_up_on_cuda \
   --nocapture --test-threads=1
-RYFT_INKLING2_COMPARE_DOWN=1 timeout 600 cargo test --locked --release -p ryft-experiments \
-  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_down_on_cuda \
+RYFT_INKLING_2_COMPARE_DOWN=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling_2_decode::benchmark::test_down_on_cuda \
   --nocapture --test-threads=1
 ```
 

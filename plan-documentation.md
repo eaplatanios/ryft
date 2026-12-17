@@ -65,8 +65,8 @@ arrays on the same machine still take different paths.
 
 Keep the distinction between examples and products clear.
 [Paged decode](crates/ryft/examples/kernels/paged_decode/main.rs) demonstrates two attention kernels. The
-[Mini importer](crates/ryft-models/src/inkling2/importer.rs) reads decoder parameters into FP32 masters and skips the
-vision tower. The [trainer](crates/ryft-experiments/src/inkling2.rs) runs supervised updates and checkpoints. Document
+[Mini importer](crates/ryft-models/src/inkling/importer.rs) reads decoder parameters into FP32 masters and skips the
+vision tower. The [trainer](crates/ryft-experiments/src/inkling_2.rs) runs supervised updates and checkpoints. Document
 each at its actual boundary. The [inference engine](plan-inference.md) has its own implementation and acceptance plan.
 
 ## 2. READMEs
@@ -173,7 +173,7 @@ start with either one.
 | [`ryft-xla`](crates/ryft-xla/README.md) | Place three recordings on the CPU and run `energy` through one dispatcher. Change the data, then the shape. Check energies, hits and misses. | Follow the array and the [compiled function](crates/ryft-xla/src/compilation/mod.rs) to the same device. Explain placement, lowering, specialization, session caching and readback. |
 | [`ryft-optimizers`](crates/ryft-optimizers/README.md) | Minimize the existing quadratic with AdamW and check how close both parameters get to three. | Follow gradient, update, parameters and optimizer state through one step. Link to [schedules](crates/ryft-optimizers/src/schedules.rs) and the training loop. |
 | [`ryft-checkpoints`](crates/ryft-checkpoints/README.md) | Save and reload a small parameter structure in a temporary directory and assert equality. List `tempfile` and the chosen array and format dependencies. | Show parameter paths and what a successful save commits. Follow with [checkpoint management](crates/ryft-checkpoints/src/management.rs) and the optional [Hugging Face example](crates/ryft/examples/checkpoints/hugging_face.rs). |
-| [`ryft-models`](crates/ryft-models/README.md) | Use a seeded [reduced decoder](crates/ryft-models/src/inkling2/configuration.rs) and check the logits for a short sequence. | Follow token IDs through repeated layer visits to a prediction. Distinguish a reduced fixture from [importing the release](crates/ryft-models/examples/inkling2_import.rs). |
+| [`ryft-models`](crates/ryft-models/README.md) | Use a seeded [reduced decoder](crates/ryft-models/src/inkling/configuration.rs) and check the logits for a short sequence. | Follow token IDs through repeated layer visits to a prediction. Distinguish a reduced fixture from [importing the release](crates/ryft/examples/models/inkling_2_import.rs). |
 | [`ryft-cuda`](crates/ryft-cuda/README.md) | Construct and validate a typed kernel artifact on the host. Identify which launch arguments it expects. | Explain the ABI, module ownership and completion. Connect the optional [cuTile compiler](crates/ryft-cuda/src/kernels/cutile/mod.rs) to the same launch path. |
 | [`ryft-triton`](crates/ryft-triton/README.md) | Define and verify a complete kernel before selecting a target. Show exactly which operation requires a compiler-enabled archive. | Trace admission, lowering, artifact validation and runtime selection. Keep native compiler and deployment limitations visible. |
 | [`ryft-mosaic`](crates/ryft-mosaic/README.md) | Use a small supported [GPU kernel](crates/ryft-mosaic/src/kernels/gpu) and inspect its lowering at the last boundary testable on the host. | Show what the extension adds, what the verifier covers and which steps require a compatible device. Mark experimental support. |
@@ -183,7 +183,7 @@ start with either one.
 | [`ryft-xla-sys`](crates/ryft-xla-sys/README.md) | Load the StableHLO dialect and the CPU plugin through the Rust wrappers. Identify the native library that supplies both. | Trace the calls through the bindings. Explain why enabling a GPU plugin can leave the static archive unchanged. Preserve [selection and overrides](crates/ryft-xla-sys/build.rs), native contracts and release procedures. |
 
 For [`ryft-experiments`](crates/ryft-experiments/README.md), show a bounded CPU training command, a loss
-record and a save/resume check against the [training binary](crates/ryft-experiments/src/bin/inkling2_training.rs).
+record and a save/resume check against the [training binary](crates/ryft-experiments/src/bin/inkling_2_training.rs).
 For [`ryft-experimental`](crates/experimental/README.md), keep the contributor instructions for compiler probes,
 required switches and how to tell whether a test actually ran. [`ryft-macros-tests`](crates/ryft-macros-tests)
 has integration tests and no library target. It needs no public README.

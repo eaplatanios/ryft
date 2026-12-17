@@ -45,6 +45,10 @@ ryft-rocm = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
+[dev-dependencies]
+ryft-models.workspace = true
+serde_json.workspace = true
+
 [features]
 default = ["xla", "checkpoints", "optimizers"]
 
@@ -108,6 +112,11 @@ required-features = ["xla"]
 name = "mlir_stable_hlo_matmul"
 path = "examples/mlir/stable_hlo_matmul.rs"
 required-features = ["ryft-mlir", "ryft-pjrt"]
+
+[[example]]
+name = "models_inkling_2_import"
+path = "examples/models/inkling_2_import.rs"
+required-features = ["checkpoints"]
 
 [[example]]
 name = "models_mlp"

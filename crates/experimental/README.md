@@ -143,7 +143,7 @@ admission count.
 ### Selecting and Reloading an Implementation
 
 Run the [attention comparison](src/kernels/selection.rs) with the three adapter switches above and the [projection
-comparison](../ryft-experiments/src/inkling2_decode/benchmark.rs) with cuTile. Build the test executables once. Start
+comparison](../ryft-experiments/src/inkling_2_decode/benchmark.rs) with cuTile. Build the test executables once. Start
 each command in a fresh process, with an empty directory for the first search.
 
 ```sh
@@ -154,7 +154,7 @@ for mode in prepare reload; do
     --features cuda-13,cutile,mosaic-gpu,triton --lib kernels::selection::test_attention_on_cuda \
     -- --exact --nocapture --test-threads=1
   RYFT_KERNEL_SELECTION=$mode timeout 600 cargo test --locked --release -p ryft-experiments \
-    --features cuda-13,cutile --lib inkling2_decode::benchmark::test_selection_on_cuda \
+    --features cuda-13,cutile --lib inkling_2_decode::benchmark::test_selection_on_cuda \
     -- --exact --nocapture --test-threads=1
 done
 ```
