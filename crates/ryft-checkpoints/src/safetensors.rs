@@ -534,10 +534,13 @@ impl ArrayFormat for SafetensorsFormat {
     }
 }
 
-/// Path reads use explicit offsets. Other readers need exclusive access to the cursor for a whole batch.
+/// Specifies how a [`SafetensorsCheckpoint`] reads array bytes after validating the header.
 #[derive(Debug)]
 enum SafetensorsReader<R> {
+    /// Reads ranges through a [`CheckpointPath`] using explicit file offsets, so callers do not share a cursor.
     Path(CheckpointPath),
+
+    /// Locks the reader for each batch so another thread cannot move the cursor between a seek and its read.
     Cursor(Mutex<R>),
 }
 
