@@ -1,8 +1,10 @@
-//! JSON handles allow storing small values such as training configurations, iterator positions or step counters
-//! alongside other values (e.g., arrays) in checkpoints.
+//! Save small values such as training configurations, iterator positions or step counters as JSON.
 //!
-//! For example, if you pair a value named `config` with the default [`JsonHandler`] in
-//! [`Checkpointables`](crate::Checkpointables), the handler writes `config/metadata`. To use `config/settings.json`
+//! Pass [`JsonHandler::default`](Default::default) to [`Context::new`](crate::Context::new) to save a single value in
+//! `state/metadata`. Pass `()` to [`Context::load`](crate::Context::load) to read it back.
+//!
+//! To save a configuration alongside model weights, pair it with the same handler under the name `config` in
+//! [`Checkpointables`](crate::Checkpointables). The handler writes `config/metadata`. To use `config/settings.json`
 //! instead, pass just `"settings.json"` to [`JsonHandler::new`].
 
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};

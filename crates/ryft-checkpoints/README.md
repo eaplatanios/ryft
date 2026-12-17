@@ -79,9 +79,9 @@ Shapes must always match.
 
 ## Saving and Loading in the Background
 
-Use `context.load_async` when you have other work to do while Ryft reads the arrays. It takes the same path and
-structure as `context.load`. Keep the checkpoint intact until the read finishes. To keep training while Ryft writes
-a checkpoint, use `context.save_async`. The worker takes ownership of the state and the save options.
+Use `context.load_async` when you have other work to do while Ryft reads a checkpoint. It takes the same path and input
+as `context.load`. To keep training while Ryft writes a checkpoint, use `context.save_async`. The worker takes ownership
+of the state and the save options. Keep the checkpoint intact until the operation finishes.
 
 Both methods return an `AsyncResponse` once the worker starts. Call `response.result(None)?` to wait for the restored
 state or for the save to finish. If `response.result(Some(timeout))` times out, the worker keeps running and you can
@@ -174,9 +174,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Pass this context to `Checkpointer::new` to save the position by step. Call `checkpointer.load(None, ())` to read it
-from the latest step. If you want to keep the entry name `loader`, use `Context::without_handler()`, supply the JSON
-handler for `loader` in `save_checkpointables` and pass it to `checkpointer.load_checkpointable(None, "loader", &json,
-())`.
+from the latest step. To name the entry `loader` instead of `state`, use `Context::without_handler()` and supply the
+JSON handler for `loader` in `save_checkpointables`.
+Use `checkpointer.load_checkpointable(None, "loader", &json, ())` to read it back.
 
 ## Choosing Storage and Placement
 

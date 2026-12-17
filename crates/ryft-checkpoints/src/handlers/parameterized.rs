@@ -204,8 +204,7 @@ impl ParameterizedOptions {
     }
 
     /// Converts stored elements to the requested data types when `convert` is `true`. Host arrays follow
-    /// [`ConvertElementType`](ryft_core::ConvertElementType). With conversion disabled, a data type mismatch is an
-    /// error.
+    /// [`ConvertElementType`]. With conversion disabled, a data type mismatch is an error.
     #[inline]
     pub fn with_data_type_conversion(mut self, convert: bool) -> Self {
         self.convert_data_types = convert;

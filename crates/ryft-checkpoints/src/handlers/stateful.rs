@@ -13,14 +13,12 @@
 //! its cursor in a separate directory. If all processes share one cursor, [`StatefulHandler::Replicated`] saves a
 //! single copy.
 //!
-//! The example runs on one process, so the loader writes `page-2` to `loader/process-0-of-1/cursor`. After the
-//! loader advances to `page-3`, passing `&mut loader` to [`load_checkpointable`](crate::load_checkpointable) moves
-//! it back to `page-2`.
+//! The example runs on one process, so the loader writes `page-2` to `state/process-0-of-1/cursor`. After the loader
+//! advances to `page-3`, passing `&mut loader` to [`Context::load`](crate::Context::load) moves it back to `page-2`.
 //!
 //! ```rust
 //! # use ryft_checkpoints::{
-//! #     CheckpointError, CheckpointPath, Checkpointables, Context, SaveOptions, StatefulCheckpointable,
-//! #     StatefulHandler, load_checkpointable,
+//! #     CheckpointError, CheckpointPath, Context, SaveOptions, StatefulCheckpointable, StatefulHandler,
 //! # };
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! struct Loader {
@@ -42,16 +40,13 @@
 //! let path = directory.path().join("checkpoint");
 //! let context = Context::without_handler();
 //! let handler = StatefulHandler::per_process(context.multiprocessing_options());
+//! let context = context.with_handler(handler);
 //!
 //! let mut loader = Loader { cursor: b"page-2".to_vec() };
-//! context.save_checkpointables(
-//!     &path,
-//!     &Checkpointables::new().with("loader", &handler, &loader),
-//!     &SaveOptions::new(),
-//! )?;
+//! context.save(&path, &loader, &SaveOptions::new())?;
 //!
 //! loader.cursor = b"page-3".to_vec();
-//! load_checkpointable(&path, "loader", &handler, &mut loader)?;
+//! context.load(&path, &mut loader)?;
 //! assert_eq!(loader.cursor, b"page-2");
 //! # Ok(())
 //! # }
