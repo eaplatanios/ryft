@@ -46,7 +46,7 @@ ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [features]
-default = ["xla"]
+default = ["xla", "checkpoints"]
 
 # The `?` enables XLA support in optional crates only when their features are selected.
 xla = [

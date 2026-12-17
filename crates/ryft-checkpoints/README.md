@@ -24,10 +24,12 @@ processes](#saving-sharded-arrays) and [restore the arrays on a different mesh](
 
 ## Example
 
-Suppose a layer has two weights and one bias. After saving both, can we read back just the weights? Run
+Suppose a layer has two weights and one bias. After saving both, can we read back just the weights?
+
+Ryft includes checkpointing by default. This example uses only host arrays, so you can skip XLA. Run
 `cargo add ryft --no-default-features --features checkpoints` and `cargo add tempfile` in a Rust project. Put the
-following example code in `src/main.rs` and run `cargo run`. It uses host arrays and a temporary directory, so you
-can run it again without overwriting any data.
+following code in `src/main.rs` and run `cargo run`. The temporary directory lets you run it again without overwriting
+any data.
 
 ```rust
 use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions};
@@ -131,9 +133,9 @@ The `ryft-checkpoints` crate enables only `safetensors` by default and depends o
 - `zarr` stores each structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with one array per
   parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
 
-The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
-safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
-and `xla` also enables the XLA array handler and process barrier.
+The `ryft` crate enables `checkpoints` and `xla` by default. Together they expose `ryft::checkpoints` with safetensors
+support, the XLA array handler and the process barrier. Enable `object-store` or `zarr` for the corresponding storage
+options.
 
 ## Restoring Sharded Arrays
 
