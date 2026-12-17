@@ -24,191 +24,52 @@
 //!
 //! [Full sequences](Inkling2Decoder::logits) materialize scores for all pairs of positions. For incremental
 //! inference, [one step](Inkling2Decoder::decode_step) reads and advances an explicit [cache](Inkling2Cache),
-//! scoring one query position against the bounded history. When decoding one row, the [`ExpertProjector`]
-//! receives the indices of the selected experts. Batched decoding and full sequences project every expert,
-//! with a routing weight of zero for unselected experts. The full sequence path follows the pinned
-//! floating reference implementation (i.e., `tests/unit_tests/models/inkling2/reference.py` of NVIDIA NeMo AutoModel
+//! scoring one query position against the bounded history. [`Inkling2Model::extend`] consumes a chunk per row.
+//! The [`ExpertProjector`] receives compact routes and executes both projections, including the activation
+//! and reduction. The full sequence path follows the floating reference implementation
+//! (i.e., `tests/unit_tests/models/inkling2/reference.py` of NVIDIA NeMo AutoModel
 //! at commit `bdf1fff2e8e8ef3e4035308820495e593b7df089`) operation by operation, including the positions at which
 //! values are rounded to [`Inkling2Configuration::compute_type`].
 //!
 //! [`Inkling2LoopConfiguration::pass_count`]: crate::inkling2::Inkling2LoopConfiguration::pass_count
 
 use ryft_checkpoints::ArraySpecification;
-use ryft_checkpoints::codecs::{MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE};
 use ryft_core::{
-    Add, And, Array, ArrayMemberType, ArrayOperation, ArrayOperations, ArrayType, DataType, Div, EagerContext,
-    GatherMode, Mul, Parameter, Parameterized, ProgramError, ReductionKind, SortDirection, Sub, TopK, Zero,
+    Add, And, Array, ArrayMemberType, ArrayOperations, ArrayType, DataType, GatherMode, Parameter, ParameterPath,
+    ParameterPathSegment, Parameterized, ProgramError, ReductionKind, Sub, TopK,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
-use crate::experts::ExpertProjector;
 use crate::inkling2::configuration::Inkling2Configuration;
-use crate::layers::{clip_norm, delay, linear, residual_read, rms_norm, scale, softcap, static_shape};
+use crate::layers::{random_array, residual_read, rms_norm, static_shape};
+use crate::sequences::{validate_array, validate_indices};
+use crate::{DecoderInputs, ExpertProjector, FloatingExpertProjector, Targets, scoring};
+
+pub mod attention;
+mod cache;
+pub mod layers;
+
+pub use attention::{Inkling2Attention, Inkling2Convolution};
+pub use layers::{Inkling2Experts, Inkling2Layer, Inkling2LoopGate, Inkling2LoopGates};
 
 // TODO(eaplatanios): Review this module.
-
-/// Inputs of the Inkling 2 decoder for a batch of token sequences. A sequence may pack several documents one after
-/// another, and it may end with padding.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2Inputs<P: Parameter> {
-    /// Token identifiers, as an `i32` array of shape `[batch, sequence]`.
-    tokens: P,
-
-    /// Position of every token within its document, as an `i32` array of shape `[batch, sequence]`. Positions start
-    /// at zero and increase by one within a document.
-    positions: P,
-
-    /// Identifier of the document of every token within its sequence, as an `i32` array of shape `[batch, sequence]`.
-    /// Tokens attend and convolve only within their own document.
-    segments: P,
-
-    /// Whether every position holds a token rather than padding, as a Boolean array of shape `[batch, sequence]`.
-    valid: P,
-}
-
-impl<P: Parameter> Inkling2Inputs<P> {
-    /// Creates new [`Inkling2Inputs`]. Refer to the documentation of the fields of this structure, which share the
-    /// names of the parameters, for the expected types.
-    #[inline]
-    pub fn new(tokens: P, positions: P, segments: P, valid: P) -> Self {
-        Self { tokens, positions, segments, valid }
-    }
-
-    /// Returns the token identifiers.
-    #[inline]
-    pub fn tokens(&self) -> &P {
-        &self.tokens
-    }
-
-    /// Returns the position of every token within its document.
-    #[inline]
-    pub fn positions(&self) -> &P {
-        &self.positions
-    }
-
-    /// Returns the identifier of the document of every token within its sequence.
-    #[inline]
-    pub fn segments(&self) -> &P {
-        &self.segments
-    }
-
-    /// Returns whether every position holds a token rather than padding.
-    #[inline]
-    pub fn valid(&self) -> &P {
-        &self.valid
-    }
-}
 
 /// Fixed-capacity state for [`Inkling2Decoder::decode_step`]. Each row represents one document. The lengths,
 /// cached keys and values, and four convolution histories per layer visit are all ordinary parameters. A staged
 /// step can therefore take the cache as an input and return the next cache without reading lengths on the host.
 ///
-/// Every visit has independent state, even when several visits share the same layer weights. Keep a cache with
-/// the decoder, weights, configuration and projection policy that produced it. Start a new document with
+/// Every visit has independent state, even when several visits share the same layer weights. A global visit
+/// retains the full prefix. Local visits retain the last window in a ring when a global visit is present. Keep a cache
+/// with the decoder, weights, configuration and projection policy that produced it. Start a new document with
 /// [`Self::zeros`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
 #[ryft(crate = "ryft_core")]
 pub struct Inkling2Cache<P: Parameter> {
-    /// Number of stored tokens for each row.
+    /// Number of consumed tokens per row, including any that left the local attention window.
     lengths: P,
 
     /// State of the applications in [`Inkling2Configuration::layer_schedule`] order.
     visits: Vec<Inkling2VisitCache<P>>,
-}
-
-impl Inkling2Cache<Array> {
-    /// Creates an empty host cache. The keys, values and convolution histories use the decoder's compute type.
-    ///
-    /// # Parameters
-    ///
-    ///   - `configuration`: Configuration of the decoder.
-    ///   - `batch`: Number of independent documents.
-    ///   - `capacity`: Maximum number of tokens in each document.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProgramError`] for an invalid configuration, empty batch, capacity outside `1..=i32::MAX`
-    /// or an array that cannot be materialized.
-    pub fn zeros(configuration: &Inkling2Configuration, batch: usize, capacity: usize) -> Result<Self, ProgramError> {
-        configuration
-            .validate()
-            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
-        if batch == 0 || capacity == 0 || capacity > i32::MAX as usize {
-            return Err(ProgramError::InvalidArgument {
-                message: "expected a positive batch size and a cache capacity in `1..=i32::MAX`".to_string(),
-            });
-        }
-        let context = EagerContext::<Array, ArrayOperation<Array>>::new();
-        let compute_type = configuration.compute_type();
-        let heads = configuration.key_value_head_count();
-        let size = configuration.head_size();
-        let history = |channels| {
-            context.zero(&ArrayType::new_static(compute_type, [batch, configuration.convolution_width() - 1, channels]))
-        };
-        let keys = context.zero(&ArrayType::new_static(compute_type, [batch, capacity, heads, size]))?;
-        let visit = Inkling2VisitCache {
-            keys: keys.clone(),
-            values: keys,
-            key_history: history(heads * size)?,
-            value_history: history(heads * size)?,
-            attention_history: history(configuration.hidden_size())?,
-            experts_history: history(configuration.hidden_size())?,
-        };
-        Ok(Self {
-            lengths: context.zero(&ArrayType::new_static(DataType::I32, [batch, 1]))?,
-            visits: vec![visit; configuration.layer_schedule().len()],
-        })
-    }
-}
-
-impl<P: Parameter> Inkling2Cache<P> {
-    /// Returns the number of tokens already stored in each row as an `i32` array of shape `[batch, 1]`.
-    #[inline]
-    pub fn lengths(&self) -> &P {
-        &self.lengths
-    }
-}
-
-impl<V: ArrayOperations> Inkling2Cache<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Validates the cache before any layer can invoke the selected update with an incompatible layout.
-    fn validate(&self, configuration: &Inkling2Configuration) -> Result<(usize, usize), ProgramError> {
-        configuration
-            .validate()
-            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
-        if self.visits.len() != configuration.layer_schedule().len() {
-            return Err(ProgramError::InvalidArgument {
-                message: "cache does not match the decoder's layer schedule".to_string(),
-            });
-        }
-        let heads = configuration.key_value_head_count();
-        let size = configuration.head_size();
-        let shape = static_shape(&self.visits[0].keys)?;
-        let &[batch, capacity, _, _] = shape.as_slice() else {
-            return Err(ProgramError::InvalidArgument { message: "expected rank-4 cached keys".to_string() });
-        };
-        if batch == 0 || capacity == 0 || capacity > i32::MAX as usize {
-            return Err(ProgramError::InvalidArgument {
-                message: "expected a positive batch size and a cache capacity in `1..=i32::MAX`".to_string(),
-            });
-        }
-        validate_decode_array(&self.lengths, "lengths", DataType::I32, &[batch, 1])?;
-        let compute_type = configuration.compute_type();
-        let lags = configuration.convolution_width() - 1;
-        let hidden = configuration.hidden_size();
-        for visit in &self.visits {
-            validate_decode_array(&visit.keys, "keys", compute_type, &[batch, capacity, heads, size])?;
-            validate_decode_array(&visit.values, "values", compute_type, &[batch, capacity, heads, size])?;
-            validate_decode_array(&visit.key_history, "key history", compute_type, &[batch, lags, heads * size])?;
-            validate_decode_array(&visit.value_history, "value history", compute_type, &[batch, lags, heads * size])?;
-            validate_decode_array(&visit.attention_history, "attention history", compute_type, &[batch, lags, hidden])?;
-            validate_decode_array(&visit.experts_history, "expert history", compute_type, &[batch, lags, hidden])?;
-        }
-        Ok((batch, capacity))
-    }
 }
 
 /// Cache of one layer visit. Histories contain pre-convolution inputs from newest to oldest. The keys
@@ -216,7 +77,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
 #[ryft(crate = "ryft_core")]
 pub struct Inkling2VisitCache<P: Parameter> {
-    /// Keys of shape `[batch, capacity, key_value_heads, head_size]`.
+    /// Keys of shape `[batch, slots, key_value_heads, head_size]`. Local visits use a circular window of slots.
     keys: P,
 
     /// Values in the same order as the keys.
@@ -233,24 +94,6 @@ pub struct Inkling2VisitCache<P: Parameter> {
 
     /// Previous inputs to the expert output convolution.
     experts_history: P,
-}
-
-/// Appends the keys and values of a single token using device lengths and an active-row mask.
-type Inkling2Append<'o, V> = dyn FnMut(&V, &V, &V, &V, &V, &V) -> Result<(V, V), ProgramError> + 'o;
-
-/// State threaded through the shared forward computation only for single-token decoding.
-struct Inkling2Step<'o, V: Parameter> {
-    /// Functional copy of the input state. Its lengths advance only after the last layer visit.
-    cache: &'o mut Inkling2Cache<V>,
-
-    /// Rows that have a token and a free slot for it.
-    active: &'o V,
-
-    /// Index into the visit schedule.
-    visit: usize,
-
-    /// Selected cache update implementation.
-    append: &'o mut Inkling2Append<'o, V>,
 }
 
 /// Intermediate values of one evaluation of an [`Inkling2Decoder`], which tests compare against a reference
@@ -282,954 +125,11 @@ impl<V> Inkling2Diagnostics<V> {
     }
 }
 
-/// Causal short convolution along the sequence axis, which adds a learned combination of the current and the
-/// preceding positions of every channel to its input. With `w` taps, an input `x`, and tap coefficients `c`, position
-/// `t` of the result is `(x[t] + ∑ₗ c[l] · x[t − l]) / z`, where the lag `l` ranges over `0..w` and positions before
-/// the start of a document contribute zero.
-///
-/// A _static_ convolution has one learned coefficient per channel and lag and uses `z = sqrt(w + 1)`. A _generated_
-/// convolution adds coefficients that a learned projection of another input generates per token, lag, and group of
-/// channels (i.e., per attention head) to its static coefficients, and it uses `z = sqrt(2w + 1)`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2Convolution<P: Parameter> {
-    /// Static tap coefficients. A static convolution stores them with shape `[channels, 1, width]` and with the taps
-    /// in the order of decreasing lag. A generated convolution stores them with shape `[width, channels]` and with
-    /// the taps in the order of increasing lag.
-    taps: P,
-
-    /// Projection of shape `[groups · width, hidden]` that generates the additional coefficients of a generated
-    /// convolution, or [`None`] for a static convolution.
-    generator: Option<P>,
-}
-
-impl Inkling2Convolution<ArraySpecification> {
-    /// Returns the specification of a static convolution over `channels` channels whose taps are stored in the
-    /// array named `name`.
-    fn static_specification(configuration: &Inkling2Configuration, name: String, channels: usize) -> Self {
-        let taps = ArrayType::new_static(DataType::F32, [channels, 1, configuration.convolution_width()]);
-        Self { taps: ArraySpecification::new(name, taps), generator: None }
-    }
-
-    /// Returns the specification of a generated convolution over `channels` channels in `groups` groups, whose
-    /// arrays are named with the prefix `prefix`.
-    fn generated_specification(
-        configuration: &Inkling2Configuration,
-        prefix: &str,
-        channels: usize,
-        groups: usize,
-    ) -> Self {
-        let width = configuration.convolution_width();
-        let taps = ArrayType::new_static(DataType::F32, [width, channels]);
-        let generator = ArrayType::new_static(DataType::F32, [groups * width, configuration.hidden_size()]);
-        Self {
-            taps: ArraySpecification::new(format!("{prefix}.static_w"), taps),
-            generator: Some(ArraySpecification::new(format!("{prefix}.weight_proj"), generator)),
-        }
-    }
-}
-
-impl<V: ArrayOperations> Inkling2Convolution<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Applies this convolution to `input`, which has shape `[batch, sequence, channels]`, and returns an array of
-    /// the same shape and data type. The sums are accumulated in `f32`.
-    ///
-    /// # Parameters
-    ///
-    ///   - `configuration`: Configuration of the decoder.
-    ///   - `masks`: Masks of the inputs of the decoder.
-    ///   - `input`: Array to convolve.
-    ///   - `generator_input`: Array of shape `[batch, sequence, hidden]` from which a generated convolution generates
-    ///     its additional coefficients, with one group of channels per `groups`. It is ignored by a static
-    ///     convolution.
-    ///   - `groups`: Number of channel groups of a generated convolution.
-    ///   - `history`: In a decode step, the previous `width - 1` inputs, newest first. Active rows advance by one.
-    fn forward(
-        &self,
-        configuration: &Inkling2Configuration,
-        masks: &Inkling2Masks<V>,
-        input: &V,
-        generator_input: Option<&V>,
-        groups: usize,
-        history: Option<&mut V>,
-    ) -> Result<V, ProgramError> {
-        let compute_type = configuration.compute_type();
-        let width = configuration.convolution_width();
-        let shape = static_shape(input)?;
-        let (batch, length, channels) = (shape[0], shape[1], shape[2]);
-        let input_type = input.r#type().as_array_type()?.data_type();
-        let input = Mul::mul(&input.convert_element_type(DataType::F32)?, &masks.valid)?;
-        let taps = self.taps.convert_element_type(compute_type)?.convert_element_type(DataType::F32)?;
-
-        // The coefficients that a generated convolution adds have shape `[batch, sequence, groups, width]`, and every
-        // group of channels shares the coefficients of its group.
-        let generated = match (&self.generator, generator_input) {
-            (Some(generator), Some(generator_input)) => Some(
-                linear(generator_input, generator, compute_type, compute_type)?
-                    .convert_element_type(DataType::F32)?
-                    .reshape([batch, length, groups, width])?,
-            ),
-            _ => None,
-        };
-
-        let mut output = input.clone();
-        for lag in 0..width {
-            let coefficients = match &generated {
-                None => taps.slice_axis(2, width - 1 - lag, width - lag, 1)?.reshape([1, 1, channels])?,
-                Some(generated) => {
-                    let generated = generated
-                        .slice_axis(3, lag, lag + 1, 1)?
-                        .broadcast_to([batch, length, groups, channels / groups])?
-                        .reshape([batch, length, channels])?;
-                    Add::add(&generated, &taps.slice_axis(0, lag, lag + 1, 1)?.reshape([1, 1, channels])?)?
-                }
-            };
-            let delayed = match (lag, &history) {
-                (0, _) => input.clone(),
-                (_, Some(history)) => history.slice_axis(1, lag - 1, lag, 1)?.convert_element_type(DataType::F32)?,
-                (_, None) => Mul::mul(&delay(&input, lag)?, &masks.delays[lag - 1])?,
-            };
-            output = Add::add(&output, &Mul::mul(&delayed, &coefficients)?)?;
-        }
-        if let Some(history) = history
-            && width > 1
-        {
-            let next = input.convert_element_type(input_type)?.concatenate_with([&*history], 1)?;
-            *history = masks
-                .valid
-                .convert_element_type(DataType::Boolean)?
-                .select(&next.slice_axis(1, 0, width - 1, 1)?, history)?;
-        }
-
-        let normalizer = if generated.is_some() { 2 * width + 1 } else { width + 1 };
-        let output = scale(&output, 1.0 / (normalizer as f64).sqrt())?.convert_element_type(input_type)?;
-        Mul::mul(&output, &masks.valid.convert_element_type(input_type)?)
-    }
-}
-
-/// Hybrid grouped query attention of one Inkling 2 layer, which attends from every position over the earlier positions
-/// of its document.
-///
-/// Queries, relative position features, the output gate, and the sink logit are projected from the query input of the
-/// layer, keys from its key input, and values from its value input. Keys and values pass through their short
-/// convolutions. Query and key head vectors are clipped to an L2 length of
-/// [`Inkling2Configuration::query_key_clip_threshold`], relative position features to
-/// [`Inkling2Configuration::relative_clip_threshold`], and value head vectors are normalized by their root mean square.
-/// A global layer additionally multiplies its queries and relative position features by
-/// `1 + alpha · ln(max(1, (position + 1) / floor))`.
-///
-/// The score of query head `h` at position `t` for the key at position `s` is
-/// `⟨q, k⟩ / sqrt(head_size) + ⟨r, table[:, d]⟩`, where `d` is the backward distance between the two positions and the
-/// second term is present only for `d` below [`Inkling2Configuration::relative_extent`]. A local layer attends over
-/// the keys with `d` below
-/// [`Inkling2Configuration::local_window_size`] and a global layer over all earlier keys of the document. The attention
-/// weights are the softmax over the visible keys together with the sink logit of the query head, so they sum to less
-/// than one, and the weighted sum of the values is multiplied by the sigmoid of the output gate before the output
-/// projection. Scores and sums are accumulated in `f32`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2Attention<P: Parameter> {
-    /// Query projection of shape `[heads · head_size, hidden]`.
-    query: P,
-
-    /// Key projection of shape `[key_value_heads · head_size, hidden]`.
-    key: P,
-
-    /// Value projection of shape `[key_value_heads · head_size, hidden]`.
-    value: P,
-
-    /// Projection of shape `[heads · relative_size, hidden]` that produces the relative position features of every
-    /// query head.
-    relative: P,
-
-    /// Projection of shape `[heads · head_size, hidden]` that produces the gate of the attention output.
-    gate: P,
-
-    /// Projection of shape `[heads, hidden]` that produces the sink logit of every query head.
-    sink: P,
-
-    /// Output projection of shape `[hidden, heads · head_size]`.
-    output: P,
-
-    /// Gain of shape `[heads, head_size]` that multiplies the query head vectors before their length is clipped.
-    query_gain: P,
-
-    /// Gain of shape `[heads, relative_size]` that multiplies the relative position features before their length is
-    /// clipped.
-    relative_gain: P,
-
-    /// Relative position table of shape `[relative_size, relative_extent]`, whose column `d` holds the features of
-    /// keys at backward distance `d`.
-    relative_table: P,
-
-    /// Short convolution of the projected keys.
-    key_convolution: Inkling2Convolution<P>,
-
-    /// Short convolution of the projected values.
-    value_convolution: Inkling2Convolution<P>,
-}
-
-impl Inkling2Attention<ArraySpecification> {
-    /// Returns the specification of the attention of `layer`.
-    fn specification(configuration: &Inkling2Configuration, layer: usize) -> Self {
-        let prefix = format!("model.llm.layers.{layer}.attn");
-        let hidden = configuration.hidden_size();
-        let heads = configuration.head_count();
-        let key_value_heads = configuration.key_value_head_count();
-        let head_size = configuration.head_size();
-        let relative_size = configuration.relative_size();
-        let array = |name: &str, shape: &[usize]| {
-            ArraySpecification::new(format!("{prefix}.{name}"), ArrayType::new_static(DataType::F32, shape.to_vec()))
-        };
-        let convolution = |name: &str| {
-            let channels = key_value_heads * head_size;
-            if configuration.is_local_layer(layer) {
-                Inkling2Convolution::static_specification(configuration, format!("{prefix}.{name}.weight"), channels)
-            } else {
-                Inkling2Convolution::generated_specification(
-                    configuration,
-                    &format!("{prefix}.{name}"),
-                    channels,
-                    key_value_heads,
-                )
-            }
-        };
-        Self {
-            query: array("wq_du.weight", &[heads * head_size, hidden]),
-            key: array("wk_dv.weight", &[key_value_heads * head_size, hidden]),
-            value: array("wv_dv.weight", &[key_value_heads * head_size, hidden]),
-            relative: array("wr_du.weight", &[heads * relative_size, hidden]),
-            gate: array("gate_attn.weight", &[heads * head_size, hidden]),
-            sink: array("attn_sink_proj.weight", &[heads, hidden]),
-            output: array("wo_ud.weight", &[hidden, heads * head_size]),
-            query_gain: array("q_l2_clip.scale", &[heads, head_size]),
-            relative_gain: array("rel_l2_clip.scale", &[heads, relative_size]),
-            relative_table: array("rel_logits_proj.proj", &[relative_size, configuration.relative_extent()]),
-            key_convolution: convolution("k_sconv"),
-            value_convolution: convolution("v_sconv"),
-        }
-    }
-}
-
-impl<V: ArrayOperations> Inkling2Attention<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Attends from every position over the earlier positions of its document and returns the projected attention
-    /// output with shape `[batch, sequence, hidden]` and the compute data type.
-    fn forward(
-        &self,
-        configuration: &Inkling2Configuration,
-        masks: &Inkling2Masks<V>,
-        local: bool,
-        [query_input, key_input, value_input]: [&V; 3],
-        mut step: Option<&mut Inkling2Step<'_, V>>,
-    ) -> Result<V, ProgramError> {
-        let compute_type = configuration.compute_type();
-        let heads = configuration.head_count();
-        let key_value_heads = configuration.key_value_head_count();
-        let group_size = heads / key_value_heads;
-        let head_size = configuration.head_size();
-        let relative_size = configuration.relative_size();
-        let shape = static_shape(query_input)?;
-        let (batch, length) = (shape[0], shape[1]);
-        let project = |input: &V, weight: &V| linear(input, weight, compute_type, compute_type);
-        let rounded = |value: &V| value.convert_element_type(compute_type)?.convert_element_type(DataType::F32);
-
-        let query = project(query_input, &self.query)?;
-        let relative = project(query_input, &self.relative)?;
-        let gate = project(query_input, &self.gate)?.convert_element_type(DataType::F32)?;
-        let sink = project(query_input, &self.sink)?.convert_element_type(DataType::F32)?;
-        let generator_input = |input| if local { None } else { Some(input) };
-        let key = self.key_convolution.forward(
-            configuration,
-            masks,
-            &project(key_input, &self.key)?,
-            generator_input(key_input),
-            key_value_heads,
-            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].key_history),
-        )?;
-        let value = self.value_convolution.forward(
-            configuration,
-            masks,
-            &project(value_input, &self.value)?,
-            generator_input(value_input),
-            key_value_heads,
-            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].value_history),
-        )?;
-
-        let query = clip_norm(
-            &query.reshape([batch, length, heads, head_size])?,
-            Some(&self.query_gain.convert_element_type(compute_type)?),
-            configuration.query_key_clip_threshold(),
-        )?;
-        let key = clip_norm(
-            &key.reshape([batch, length, key_value_heads, head_size])?,
-            None,
-            configuration.query_key_clip_threshold(),
-        )?;
-        let relative = clip_norm(
-            &relative.reshape([batch, length, heads, relative_size])?,
-            Some(&self.relative_gain.convert_element_type(compute_type)?),
-            configuration.relative_clip_threshold(),
-        )?;
-        let (query, relative) = if local {
-            (rounded(&query)?, rounded(&relative)?)
-        } else {
-            (
-                rounded(&Mul::mul(&rounded(&query)?, &masks.log_scale)?)?,
-                rounded(&Mul::mul(&rounded(&relative)?, &masks.log_scale)?)?,
-            )
-        };
-        let key = key.convert_element_type(compute_type)?;
-        let value = rms_norm(
-            &value.reshape([batch, length, key_value_heads, head_size])?,
-            None,
-            configuration.normalization_epsilon(),
-        )?
-        .convert_element_type(compute_type)?;
-
-        // The current key and value participate in this token's own attention. Keep the rounded vectors in
-        // the cache and convert them to the accumulation type only when reading them.
-        let (key, value) = if let Some(step) = step {
-            let visit = &mut step.cache.visits[step.visit];
-            let (keys, values) =
-                (step.append)(&visit.keys, &visit.values, &key, &value, &step.cache.lengths, step.active)?;
-            let shape = static_shape(&visit.keys)?;
-            validate_decode_array(&keys, "updated keys", compute_type, &shape)?;
-            validate_decode_array(&values, "updated values", compute_type, &shape)?;
-            visit.keys = keys;
-            visit.values = values;
-            (visit.keys.convert_element_type(DataType::F32)?, visit.values.convert_element_type(DataType::F32)?)
-        } else {
-            (key.convert_element_type(DataType::F32)?, value.convert_element_type(DataType::F32)?)
-        };
-        let key_count = static_shape(&key)?[1];
-
-        // Scores have shape `[batch, key_value_heads, group, query, key]`, with the query heads of one key and value
-        // head forming a group.
-        let query = query.reshape([batch, length, key_value_heads, group_size, head_size])?;
-        let scores = scale(&V::einsum("btkgd,bskd->bkgts", [&query, &key])?, 1.0 / (head_size as f64).sqrt())?;
-
-        // The relative position term is rounded to the compute data type before it is added, and keys outside the
-        // distance band of the table contribute no term.
-        let table = rounded(&self.relative_table)?.slice_axis(1, 0, masks.table_extent, 1)?;
-        let table = table.gather_axis(&masks.distances, 1, GatherMode::Clip)?;
-        let relative_scores = rounded(&V::einsum("btnr,rbts->btns", [&relative, &table])?)?;
-        let relative_scores = Mul::mul(&relative_scores, &masks.in_band)?.transpose([0, 2, 1, 3])?.reshape([
-            batch,
-            key_value_heads,
-            group_size,
-            length,
-            key_count,
-        ])?;
-        let scores = Add::add(&scores, &relative_scores)?;
-
-        // The sink is one additional key that is visible to every query and has a zero value.
-        let sink = sink.reshape([batch, length, key_value_heads, group_size, 1])?.transpose([0, 2, 3, 1, 4])?;
-        let visible = if local { &masks.local } else { &masks.global };
-        let visible = visible.reshape([batch, 1, 1, length, key_count])?.broadcast_to([
-            batch,
-            key_value_heads,
-            group_size,
-            length,
-            key_count,
-        ])?;
-        let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
-        let weights = scores
-            .concatenate_with([&sink], 4)?
-            .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
-            .slice_axis(4, 0, key_count, 1)?;
-
-        let context =
-            V::einsum("bkgts,bskd->btkgd", [&weights, &value])?.reshape([batch, length, heads * head_size])?;
-        let context = Mul::mul(&context, &gate.logistic()?)?;
-        let output = project(&context, &self.output)?;
-        Mul::mul(&output, &masks.valid.convert_element_type(compute_type)?)
-    }
-}
-
-/// Routed experts of one Inkling 2 layer, which route every token to [`Inkling2Configuration::experts_per_token`]
-/// experts and sum their outputs.
-///
-/// The routing score of an expert is the sigmoid of its router logit, computed in `f32`. The experts with the largest
-/// sums of score and router bias are selected, with ties going to the expert with the smaller index, and the routing
-/// weights of the selected experts are their scores (without the bias) normalized to sum to
-/// [`Inkling2Configuration::route_scale`]. An expert computes its gate branch `g` and its up branch `u` with its first
-/// projection and then applies its second projection to `weight · softcap(g) · sigmoid(g) · softcap(u)`, where the
-/// product is computed in `f32` and rounded to the compute data type. The outputs of the selected experts are summed in
-/// `f32`. Both projections are computed by the [`ExpertProjector`] of the caller, which determines their numerical
-/// precision.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2Experts<P: Parameter> {
-    /// Router projection of shape `[experts, hidden]`.
-    router: P,
-
-    /// Per expert bias of shape `[experts]` that is added to the routing scores only when selecting experts. It is
-    /// selection metadata rather than a trained weight, because the selection has no gradient.
-    router_bias: P,
-
-    /// Gate and up weights, logically `[experts, 2 · expert_size, hidden]`. Even rows produce the gate and odd rows
-    /// produce the up branch. Both projections store two elements per byte along the last axis for `NVFP4`.
-    gate_up: P,
-
-    /// Block scales for the gate and up weights when the projection is quantized.
-    gate_up_scales: Option<P>,
-
-    /// One `NVFP4` outer scale per expert, shared by its gate and up rows.
-    gate_up_outer_scale: Option<P>,
-
-    /// Down weights, logically `[experts, hidden, expert_size]`.
-    down: P,
-
-    /// Block scales for the down weights when the projection is quantized.
-    down_scales: Option<P>,
-
-    /// One `NVFP4` outer scale per expert for its down weights.
-    down_outer_scale: Option<P>,
-}
-
-impl Inkling2Experts<ArraySpecification> {
-    /// Returns the specification of the experts of `layer`.
-    fn specification(configuration: &Inkling2Configuration, layer: usize) -> Self {
-        let prefix = format!("model.llm.layers.{layer}.mlp");
-        let hidden = configuration.hidden_size();
-        let experts = configuration.expert_count();
-        let expert_size = configuration.expert_size();
-        let array = |name: &str, shape: &[usize]| {
-            ArraySpecification::new(format!("{prefix}.{name}"), ArrayType::new_static(DataType::F32, shape.to_vec()))
-        };
-        Self {
-            router: array("gate.weight", &[experts, hidden]),
-            router_bias: array("gate.bias", &[experts]),
-            gate_up: array("experts.w13_weight", &[experts, 2 * expert_size, hidden]),
-            gate_up_scales: None,
-            gate_up_outer_scale: None,
-            down: array("experts.w2_weight", &[experts, hidden, expert_size]),
-            down_scales: None,
-            down_outer_scale: None,
-        }
-    }
-}
-
-impl<V: ArrayOperations + TopK> Inkling2Experts<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Routes every token of `input`, which has shape `[batch, sequence, hidden]`, to
-    /// [`Inkling2Configuration::experts_per_token`] experts and returns the sum of their outputs with the shape of
-    /// `input` and the compute data type, together with the `f32` routing weights of shape
-    /// `[batch · sequence, experts]`. When decoding one token, project only its selected experts.
-    fn forward<X: ExpertProjector<V>>(
-        &self,
-        configuration: &Inkling2Configuration,
-        projector: &X,
-        layer: usize,
-        input: &V,
-        decoding: bool,
-    ) -> Result<(V, V), ProgramError> {
-        let compute_type = configuration.compute_type();
-        let experts = configuration.expert_count();
-        let selected = configuration.experts_per_token();
-        let expert_size = configuration.expert_size();
-        let shape = static_shape(input)?;
-        let (batch, length, hidden) = (shape[0], shape[1], shape[2]);
-        let tokens = batch * length;
-        let input = input.reshape([tokens, hidden])?;
-
-        // The selection is piecewise constant, so only the scores of the selected experts carry gradients.
-        let router = self.router.convert_element_type(compute_type)?;
-        let scores = linear(&input, &router, DataType::F32, DataType::F32)?.logistic()?;
-        let (_, indices) = Add::add(&scores, &self.router_bias.reshape([1, experts])?)?.top_k(selected, 1)?;
-        let expert_indices = scores.iota_like(1, DataType::I32)?.reshape([tokens, 1, experts])?;
-        let is_selected = indices
-            .reshape([tokens, selected, 1])?
-            .equal(&expert_indices.broadcast_to([tokens, selected, experts])?)?
-            .reduce_any(&[1])?;
-        let selected_scores = Mul::mul(&scores, &is_selected.convert_element_type(DataType::F32)?)?;
-        let total = selected_scores.reduce(&[1], ReductionKind::Sum)?.reshape([tokens, 1])?;
-        let weights = scale(&Div::div(&selected_scores, &total)?, configuration.route_scale())?;
-
-        // One token needs just its selected projections, in expert order for the final sum. With several
-        // tokens the dense contraction lets them share the weights without gathering a copy per token.
-        let (indices, routing, count) = if decoding && tokens == 1 {
-            let indices = V::sort(&[indices.reshape([selected])?], 0, SortDirection::Ascending)?.remove(0);
-            let routing = weights.gather_axis(&indices, 1, GatherMode::Clip)?;
-            (Some(indices), routing, selected)
-        } else {
-            (None, weights.clone(), experts)
-        };
-        let input = input.convert_element_type(compute_type)?;
-        let gate_up = match (&self.gate_up_scales, &indices) {
-            (Some(scales), indices) => projector.project_quantized(
-                layer,
-                &input,
-                &self.gate_up,
-                scales,
-                self.gate_up_outer_scale.as_ref(),
-                indices.as_ref(),
-            )?,
-            (None, Some(indices)) => projector.project_selected_shared(layer, &input, &self.gate_up, indices)?,
-            (None, None) => projector.project_shared(layer, &input, &self.gate_up)?,
-        };
-        let gate = gate_up.slice_axis(2, 0, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
-        let up = gate_up.slice_axis(2, 1, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
-        let activation = Mul::mul(
-            &Mul::mul(&softcap(&gate, configuration.gate_softcap())?, &gate.logistic()?)?,
-            &softcap(&up, configuration.up_softcap())?,
-        )?;
-        let activation =
-            Mul::mul(&activation, &routing.reshape([tokens, count, 1])?)?.convert_element_type(compute_type)?;
-        let output = match (&self.down_scales, &indices) {
-            (Some(scales), indices) => projector.project_quantized(
-                layer,
-                &activation,
-                &self.down,
-                scales,
-                self.down_outer_scale.as_ref(),
-                indices.as_ref(),
-            )?,
-            (None, Some(indices)) => projector.project_selected_grouped(layer, &activation, &self.down, indices)?,
-            (None, None) => projector.project_grouped(layer, &activation, &self.down)?,
-        };
-        let output = output
-            .convert_element_type(DataType::F32)?
-            .reduce(&[1], ReductionKind::Sum)?
-            .convert_element_type(compute_type)?
-            .reshape([batch, length, hidden])?;
-        Ok((output, weights))
-    }
-}
-
-/// Low rank gate that merges a message of the previous pass of the loop into an input of a core layer. For an input
-/// `x` and a message `m`, the gate normalizes both by their root mean square, projects their concatenation to
-/// [`Inkling2LoopConfiguration::gate_rank`](crate::inkling2::Inkling2LoopConfiguration::gate_rank) dimensions, and
-/// produces two bounded gates from that, a forget gate `f` and a gain `g`. The result is `(1 − f) · x + g · m`, so a
-/// gate whose projections are zero passes its input through unchanged.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2LoopGate<P: Parameter> {
-    /// Projection of shape `[gate_rank, 2 · hidden]` of the concatenated normalized input and message.
-    down: P,
-
-    /// Projection of shape `[hidden, gate_rank]` that produces the gain of the message.
-    gain: P,
-
-    /// Projection of shape `[hidden, gate_rank]` that produces the forget gate of the input.
-    forget: P,
-}
-
-impl Inkling2LoopGate<ArraySpecification> {
-    /// Returns the specification of the loop gate named `name` of `layer`.
-    fn specification(configuration: &Inkling2Configuration, layer: usize, name: &str, gate_rank: usize) -> Self {
-        let prefix = format!("model.llm.layers.{layer}.controllers.{name}");
-        let hidden = configuration.hidden_size();
-        let array = |name: &str, shape: [usize; 2]| {
-            ArraySpecification::new(format!("{prefix}.{name}"), ArrayType::new_static(DataType::F32, shape))
-        };
-        Self {
-            down: array("down_weight", [gate_rank, 2 * hidden]),
-            gain: array("gain_weight", [hidden, gate_rank]),
-            forget: array("forget_weight", [hidden, gate_rank]),
-        }
-    }
-}
-
-impl<V: ArrayOperations> Inkling2LoopGate<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Merges `message` into `input`, both of shape `[batch, sequence, hidden]`, and returns an `f32` array of that
-    /// shape. The projection to the gate rank is computed at the compute data type and the rest in `f32`.
-    fn forward(&self, configuration: &Inkling2Configuration, input: &V, message: &V) -> Result<V, ProgramError> {
-        let compute_type = configuration.compute_type();
-        let epsilon = configuration.normalization_epsilon();
-        let rounded = |value: &V| value.convert_element_type(compute_type)?.convert_element_type(DataType::F32);
-        let joined = rms_norm(input, None, epsilon)?.concatenate_with([&rms_norm(message, None, epsilon)?], 2)?;
-        let hidden = linear(&joined, &self.down, compute_type, compute_type)?.convert_element_type(DataType::F32)?;
-        let gain = linear(&hidden, &rounded(&self.gain)?, DataType::F32, DataType::F32)?.tanh()?;
-        let forget = linear(&hidden, &rounded(&self.forget)?, DataType::F32, DataType::F32)?.tanh()?;
-        let input = input.convert_element_type(DataType::F32)?;
-        let message = message.convert_element_type(DataType::F32)?;
-        Add::add(&Sub::sub(&input, &Mul::mul(&forget, &input)?)?, &Mul::mul(&gain, &message)?)
-    }
-}
-
-/// Loop gates of one core layer, one for each of its four inputs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2LoopGates<P: Parameter> {
-    /// Gate of the input from which queries are projected.
-    query: Inkling2LoopGate<P>,
-
-    /// Gate of the input from which keys are projected.
-    key: Inkling2LoopGate<P>,
-
-    /// Gate of the input from which values are projected.
-    value: Inkling2LoopGate<P>,
-
-    /// Gate of the input of the experts.
-    experts: Inkling2LoopGate<P>,
-}
-
-/// Messages that one core layer reads from the block states of the previous pass of the loop.
-struct Inkling2LoopMessages<V> {
-    /// Message for the input from which queries are projected.
-    query: V,
-
-    /// Message for the input from which keys are projected.
-    key: V,
-
-    /// Message for the input from which values are projected.
-    value: V,
-
-    /// Message for the input of the experts.
-    experts: V,
-}
-
-/// One physical layer of the Inkling 2 decoder, which consists of attention followed by routed experts, each
-/// followed by a short convolution, together with the queries and normalization gains of their inputs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
-#[ryft(crate = "ryft_core")]
-pub struct Inkling2Layer<P: Parameter> {
-    /// Queries of the residual reads that produce the attention inputs. A local layer has one query of shape
-    /// `[hidden]` that is shared by its queries, keys, and values, and a global layer has three of shape
-    /// `[3, hidden]`. The first layer of the decoder has none, because it reads the embeddings directly.
-    attention_queries: Option<P>,
-
-    /// Normalization gains of the attention inputs, each of shape `[hidden]`. A local layer has one that is shared
-    /// by its queries, keys, and values, and a global layer has three.
-    attention_norms: Vec<P>,
-
-    /// Attention of this layer.
-    attention: Inkling2Attention<P>,
-
-    /// Short convolution of the attention output.
-    attention_convolution: Inkling2Convolution<P>,
-
-    /// Query of shape `[hidden]` of the residual read that produces the input of the experts.
-    experts_query: P,
-
-    /// Normalization gain of shape `[hidden]` of the input of the experts.
-    experts_norm: P,
-
-    /// Routed experts of this layer.
-    experts: Inkling2Experts<P>,
-
-    /// Short convolution of the output of the experts.
-    experts_convolution: Inkling2Convolution<P>,
-
-    /// Loop gates of this layer, which only core layers have.
-    loop_gates: Option<Inkling2LoopGates<P>>,
-}
-
-impl Inkling2Layer<ArraySpecification> {
-    /// Returns the specification of `layer`.
-    fn specification(configuration: &Inkling2Configuration, layer: usize) -> Self {
-        let hidden = configuration.hidden_size();
-        let local = configuration.is_local_layer(layer);
-        let vector = |name: String| ArraySpecification::new(name, ArrayType::new_static(DataType::F32, [hidden]));
-        let prefix = format!("model.llm.layers.{layer}");
-        let attention_queries = (layer > 0).then(|| {
-            let shape = if local { vec![hidden] } else { vec![3, hidden] };
-            ArraySpecification::new(
-                format!("model.llm.attn_res.attn_queries.{}", layer - 1),
-                ArrayType::new_static(DataType::F32, shape),
-            )
-        });
-        let attention_norms = if local {
-            vec![vector(format!("{prefix}.attn_norm.weight"))]
-        } else {
-            ["q_input_norm", "k_input_norm", "v_input_norm"]
-                .map(|name| vector(format!("{prefix}.{name}.weight")))
-                .into_iter()
-                .collect()
-        };
-        let loop_gates = configuration.r#loop().filter(|_| configuration.is_core_layer(layer)).map(|r#loop| {
-            let gate = |name: &str| Inkling2LoopGate::specification(configuration, layer, name, r#loop.gate_rank());
-            Inkling2LoopGates { query: gate("attn"), key: gate("k"), value: gate("v"), experts: gate("mlp") }
-        });
-        Self {
-            attention_queries,
-            attention_norms,
-            attention: Inkling2Attention::specification(configuration, layer),
-            attention_convolution: Inkling2Convolution::static_specification(
-                configuration,
-                format!("{prefix}.attn_sconv.weight"),
-                hidden,
-            ),
-            experts_query: vector(format!("model.llm.attn_res.mlp_queries.{layer}")),
-            experts_norm: vector(format!("{prefix}.mlp_norm.weight")),
-            experts: Inkling2Experts::specification(configuration, layer),
-            experts_convolution: Inkling2Convolution::static_specification(
-                configuration,
-                format!("{prefix}.mlp_sconv.weight"),
-                hidden,
-            ),
-            loop_gates,
-        }
-    }
-}
-
-impl<V: ArrayOperations + TopK> Inkling2Layer<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Applies this layer to the block states of the decoder and returns the routing weights of its experts.
-    ///
-    /// # Parameters
-    ///
-    ///   - `configuration`: Configuration of the decoder.
-    ///   - `projector`: Projector that computes the expert projections.
-    ///   - `masks`: Masks of the inputs of the decoder.
-    ///   - `layer`: Index of this layer.
-    ///   - `state`: Block states of the decoder, which this function advances.
-    ///   - `messages`: Messages from the previous pass of the loop, for the applications of a core layer after the
-    ///     first pass.
-    ///   - `step`: The active cache and its update policy during single-token decoding.
-    fn forward<X: ExpertProjector<V>>(
-        &self,
-        configuration: &Inkling2Configuration,
-        projector: &X,
-        masks: &Inkling2Masks<V>,
-        layer: usize,
-        state: &mut Inkling2State<V>,
-        messages: Option<&Inkling2LoopMessages<V>>,
-        mut step: Option<&mut Inkling2Step<'_, V>>,
-    ) -> Result<V, ProgramError> {
-        let compute_type = configuration.compute_type();
-        let epsilon = configuration.normalization_epsilon();
-        let local = configuration.is_local_layer(layer);
-        let rounded = |value: &V| value.convert_element_type(compute_type)?.convert_element_type(DataType::F32);
-
-        // A local layer reads one input that its queries, keys, and values share, and a global layer reads three.
-        let mut inputs = match &self.attention_queries {
-            None => vec![state.current.clone()],
-            Some(queries) if local => vec![state.read(configuration, queries)?],
-            Some(queries) => (0..3)
-                .map(|index| state.read(configuration, &queries.index_axis(0, index, false)?))
-                .collect::<Result<Vec<_>, _>>()?,
-        };
-        if let (Some(messages), Some(gates)) = (messages, &self.loop_gates) {
-            let input = |index: usize| &inputs[index.min(inputs.len() - 1)];
-            inputs = vec![
-                gates.query.forward(configuration, input(0), &messages.query)?,
-                gates.key.forward(configuration, input(1), &messages.key)?,
-                gates.value.forward(configuration, input(2), &messages.value)?,
-            ];
-        }
-        let inputs = inputs
-            .iter()
-            .enumerate()
-            .map(|(index, input)| {
-                let gain = rounded(&self.attention_norms[index.min(self.attention_norms.len() - 1)])?;
-                rms_norm(input, Some(&gain), epsilon)?.convert_element_type(compute_type)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let input = |index: usize| &inputs[index.min(inputs.len() - 1)];
-        let attention =
-            self.attention
-                .forward(configuration, masks, local, [input(0), input(1), input(2)], step.as_deref_mut())?;
-        let attention = self.attention_convolution.forward(
-            configuration,
-            masks,
-            &attention,
-            None,
-            1,
-            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].attention_history),
-        )?;
-
-        // The first layer of a block completes the previous block and restarts the running state.
-        let attention = attention.convert_element_type(DataType::F32)?;
-        let current = if layer.is_multiple_of(configuration.block_layer_count()) {
-            state.completed.push(state.current.clone());
-            attention
-        } else {
-            Add::add(&state.current.convert_element_type(DataType::F32)?, &attention)?
-        };
-        state.current = current.clone();
-
-        let experts_input = state.read(configuration, &self.experts_query)?;
-        let experts_input = match (messages, &self.loop_gates) {
-            (Some(messages), Some(gates)) => gates.experts.forward(configuration, &experts_input, &messages.experts)?,
-            _ => experts_input,
-        };
-        let experts_input = rms_norm(&experts_input, Some(&rounded(&self.experts_norm)?), epsilon)?
-            .convert_element_type(compute_type)?;
-        let (experts, routing_weights) =
-            self.experts.forward(configuration, projector, layer, &experts_input, step.is_some())?;
-        let experts = self.experts_convolution.forward(
-            configuration,
-            masks,
-            &experts,
-            None,
-            1,
-            step.map(|step| &mut step.cache.visits[step.visit].experts_history),
-        )?;
-        state.current =
-            Add::add(&current, &experts.convert_element_type(DataType::F32)?)?.convert_element_type(compute_type)?;
-        Ok(routing_weights)
-    }
-}
-
-/// Block states of the decoder while its layers are applied.
-#[derive(Clone)]
-struct Inkling2State<V> {
-    /// States of the completed blocks, starting with the embeddings, each of shape `[batch, sequence, hidden]`.
-    completed: Vec<V>,
-
-    /// Running state of the current block.
-    current: V,
-}
-
-impl<V: ArrayOperations> Inkling2State<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Reads the mixture of the completed block states and the running state that `query` selects.
-    fn read(&self, configuration: &Inkling2Configuration, query: &V) -> Result<V, ProgramError> {
-        let sources = self.completed.iter().chain(std::iter::once(&self.current)).collect::<Vec<_>>();
-        residual_read(&sources, query, true, configuration.normalization_epsilon())
-    }
-}
-
-/// Masks and position dependent factors that every layer application shares, derived once from the
-/// [`Inkling2Inputs`] or the cache lengths and the active rows of a step.
-struct Inkling2Masks<V> {
-    /// Whether every position holds a token, as an `f32` array of shape `[batch, sequence, 1]`.
-    valid: V,
-
-    /// For every lag from one up to the convolution width minus one, whether the position that many steps earlier
-    /// belongs to the same document, as an `f32` array of shape `[batch, sequence, 1]`.
-    delays: Vec<V>,
-
-    /// Whether a query position (second axis) of a global layer attends to a key position (third axis), as a Boolean
-    /// array of shape `[batch, sequence, key_count]`. In a decode step the sequence length is one and the
-    /// key count is the cache capacity.
-    global: V,
-
-    /// The same for a local layer.
-    local: V,
-
-    /// Backward distance from every query position to every key position, clipped to the range of the columns of the
-    /// relative position table that the sequence length can reach, as an `i32` array of shape
-    /// `[batch, sequence, key_count]`.
-    distances: V,
-
-    /// Whether the backward distance from a query position to a key position has a relative position table entry, as
-    /// an `f32` array of shape `[batch, sequence, 1, key_count]`.
-    in_band: V,
-
-    /// Logarithmic position scale of the queries of global layers, as an `f32` array of shape
-    /// `[batch, sequence, 1, 1]`.
-    log_scale: V,
-
-    /// Number of leading columns of the relative position table that [`Self::distances`] index.
-    table_extent: usize,
-}
-
-impl<V: ArrayOperations> Inkling2Masks<V>
-where
-    V::Type: ArrayMemberType,
-{
-    /// Derives the masks of `inputs`.
-    fn new(configuration: &Inkling2Configuration, inputs: &Inkling2Inputs<V>) -> Result<Self, ProgramError> {
-        let shape = static_shape(&inputs.tokens)?;
-        if shape.len() != 2 {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("Inkling 2 tokens must have shape `[batch, sequence]` but got shape {shape:?}"),
-            });
-        }
-        let (batch, length) = (shape[0], shape[1]);
-        let pairs = [batch, length, length];
-        let delays = (1..configuration.convolution_width())
-            .map(|lag| {
-                inputs
-                    .segments
-                    .equal(&delay(&inputs.segments.reshape([batch, length, 1])?, lag)?.reshape([batch, length])?)?
-                    .convert_element_type(DataType::F32)?
-                    .reshape([batch, length, 1])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        // Positions are within documents, so the backward distance between two positions of one document is the
-        // difference of their positions, and it is below the sequence length.
-        let query_positions = inputs.positions.reshape([batch, length, 1])?.broadcast_to(pairs)?;
-        let key_positions = inputs.positions.reshape([batch, 1, length])?.broadcast_to(pairs)?;
-        let distances = Sub::sub(&query_positions, &key_positions)?;
-        let causal = distances
-            .iota_like(1, DataType::I32)?
-            .greater_than_or_equal(&distances.iota_like(2, DataType::I32)?)?;
-        let same_document = inputs
-            .segments
-            .reshape([batch, length, 1])?
-            .broadcast_to(pairs)?
-            .equal(&inputs.segments.reshape([batch, 1, length])?.broadcast_to(pairs)?)?;
-        let both_valid = And::and(
-            &inputs.valid.reshape([batch, length, 1])?.broadcast_to(pairs)?,
-            &inputs.valid.reshape([batch, 1, length])?.broadcast_to(pairs)?,
-        )?;
-        let global = And::and(&And::and(&causal, &same_document)?, &both_valid)?;
-        Self::from_distances(configuration, &inputs.positions, &inputs.valid, delays, distances, global)
-    }
-
-    /// A cached row contains exactly the positions before its length. Its next token sees those positions
-    /// and its own position. There is one document per row, so inactive steps create no gaps in its history.
-    fn step(
-        configuration: &Inkling2Configuration,
-        lengths: &V,
-        active: &V,
-        capacity: usize,
-    ) -> Result<Self, ProgramError> {
-        let batch = static_shape(lengths)?[0];
-        let lengths = active.select(lengths, &lengths.zero_like()?)?;
-        let positions = lengths.reshape([batch, 1, 1])?.broadcast_to([batch, 1, capacity])?;
-        let distances = Sub::sub(&positions, &positions.iota_like(2, DataType::I32)?)?;
-        let global =
-            And::and(&active.reshape([batch, 1, 1])?, &distances.greater_than_or_equal(&distances.zero_like()?)?)?;
-        Self::from_distances(configuration, &lengths, active, Vec::new(), distances, global)
-    }
-
-    /// Builds the same position scaling, relative table indices and local window in both evaluation modes.
-    fn from_distances(
-        configuration: &Inkling2Configuration,
-        positions: &V,
-        valid: &V,
-        delays: Vec<V>,
-        distances: V,
-        global: V,
-    ) -> Result<Self, ProgramError> {
-        let shape = static_shape(&distances)?;
-        let (batch, length, key_count) = (shape[0], shape[1], shape[2]);
-        let table_extent = configuration.relative_extent().min(key_count);
-        let valid = valid.convert_element_type(DataType::F32)?.reshape([batch, length, 1])?;
-        let at_least = |limit: i32| distances.greater_than_or_equal(&distances.fill_like(limit)?);
-        let below = |limit: usize| distances.less_than(&distances.fill_like(limit as i32)?);
-        let local = And::and(&global, &And::and(&at_least(0)?, &below(configuration.local_window_size())?)?)?;
-        let in_band = And::and(&at_least(0)?, &below(configuration.relative_extent())?)?
-            .convert_element_type(DataType::F32)?
-            .reshape([batch, length, 1, key_count])?;
-
-        let positions = positions.convert_element_type(DataType::F32)?;
-        let scaled =
-            scale(&Add::add(&positions, &positions.fill_like(1.0f32)?)?, 1.0 / configuration.log_scaling_floor())?;
-        let log_scale = scale(&scaled.max(&scaled.fill_like(1.0f32)?)?.log()?, configuration.log_scaling_alpha())?;
-        let log_scale = Add::add(&log_scale, &log_scale.fill_like(1.0f32)?)?.reshape([batch, length, 1, 1])?;
-        let distances =
-            distances.clamp(&distances.fill_like(0i32)?, &distances.fill_like((table_extent - 1) as i32)?)?;
-        Ok(Self { valid, delays, global, local, distances, in_band, log_scale, table_extent })
-    }
-}
-
 /// Text decoder of the Inkling 2 model family. Refer to the [module documentation](self) for its structure.
 ///
-/// For inference with fixed parameters, the `$.unembedding` leaf may contain just the
-/// [usable vocabulary](Inkling2Configuration::usable_vocabulary_size) rows rounded to the
-/// [compute type](Inkling2Configuration::compute_type). Callers can prepare that leaf once with
-/// [`Parameterized::try_map_named_parameters`] and must refresh it when the weights or compute type change.
+/// For inference with fixed parameters, [`Self::into_prepared`] keeps just the
+/// [usable vocabulary](Inkling2Configuration::usable_vocabulary_size) rows of the output projection rounded to
+/// the [compute type](Inkling2Configuration::compute_type). Refresh it when the weights or compute type change.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
 #[ryft(crate = "ryft_core")]
 pub struct Inkling2Decoder<P: Parameter> {
@@ -1308,48 +208,36 @@ impl Inkling2Decoder<ArraySpecification> {
         let mut decoder = Self::specification(configuration);
         for (index, layer) in decoder.layers.iter_mut().enumerate() {
             let nvfp4 = index < configuration.nvfp4_layer_count();
-            let (element_type, scale_type, block_size) = if nvfp4 {
-                (DataType::U8, DataType::F8E4M3FN, NVFP4_BLOCK_SIZE)
-            } else {
-                (DataType::F8E4M3FN, DataType::F8E8M0FNU, MXFP8_BLOCK_SIZE)
-            };
-            let experts = &mut layer.experts;
-            for (weights, scales, outer) in [
-                (&mut experts.gate_up, &mut experts.gate_up_scales, &mut experts.gate_up_outer_scale),
-                (&mut experts.down, &mut experts.down_scales, &mut experts.down_outer_scale),
-            ] {
-                let shape = weights.r#type().static_shape().unwrap();
-                let &[count, outputs, inputs] = shape.dimensions() else { unreachable!() };
-                let name = weights.name();
-                if !inputs.is_multiple_of(block_size) {
-                    return Err(ProgramError::InvalidArgument {
-                        message: format!("projection `{name}` has {inputs} inputs but requires blocks of {block_size}"),
-                    });
-                }
-
-                *scales = Some(ArraySpecification::new(
-                    format!("{name}_scale"),
-                    ArrayType::new_static(scale_type, [count, outputs, inputs / block_size]),
-                ));
-                if nvfp4 {
-                    *outer = Some(ArraySpecification::new(
-                        format!("{name}_amax"),
-                        ArrayType::new_static(DataType::F32, [count, 1, 1]),
-                    ));
-                }
-                let width = if nvfp4 { inputs / 2 } else { inputs };
-                *weights = ArraySpecification::new(name, ArrayType::new_static(element_type, [count, outputs, width]));
-            }
+            layer.quantize_experts(nvfp4)?;
         }
         Ok(decoder)
+    }
+
+    /// Returns both routed projections in physical layer order for checkpoint validation.
+    pub(super) fn expert_projections(&self) -> impl Iterator<Item = [&ArraySpecification; 2]> {
+        self.layers.iter().map(Inkling2Layer::expert_projections)
     }
 }
 
 impl<P: Parameter> Inkling2Decoder<P> {
+    /// Returns the vocabulary projection, including any padding rows.
+    #[inline]
+    pub fn unembedding(&self) -> &P {
+        &self.unembedding
+    }
+
     /// Returns whether the decoder holds quantized expert weights. Use
     /// [`QuantizedExpertProjector`](crate::QuantizedExpertProjector) for these weights.
+    #[inline]
     pub fn is_quantized(&self) -> bool {
-        self.layers.first().is_some_and(|layer| layer.experts.gate_up_scales.is_some())
+        self.layers.first().is_some_and(Inkling2Layer::is_quantized)
+    }
+
+    /// Replaces the vocabulary projection with the result of `map`. Use this to prepare the projection
+    /// on a device without materializing the other decoder parameters on the host.
+    pub fn try_map_unembedding<E>(mut self, map: impl FnOnce(P) -> Result<P, E>) -> Result<Self, E> {
+        self.unembedding = map(self.unembedding)?;
+        Ok(self)
     }
 }
 
@@ -1369,10 +257,12 @@ impl Inkling2Decoder<Array> {
     ///
     /// Returns a [`ProgramError`] if `configuration` describes a leaf that cannot be materialized.
     pub fn random(configuration: &Inkling2Configuration, seed: u64) -> Result<Self, ProgramError> {
+        configuration
+            .validate()
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
         Inkling2Decoder::specification(configuration).try_map_parameters(|specification| {
             let name = specification.name();
-            let shape = specification.r#type().static_shape().map(|shape| shape.dimensions().to_vec());
-            let shape = shape.unwrap_or_default();
+            let shape = specification.r#type().static_dimensions().unwrap();
             let (center, radius) = if name.ends_with("norm.weight") || name.ends_with("clip.scale") {
                 (1.0, 0.1)
             } else if name.contains("queries") || name.ends_with("output_query") {
@@ -1387,23 +277,7 @@ impl Inkling2Decoder<Array> {
                 (0.0, (3.0f32 / shape.last().copied().unwrap_or(1) as f32).sqrt())
             };
 
-            // The stream of a leaf is a SplitMix64 generator whose state starts at the seed combined with the FNV-1a
-            // hash of the array name, and every value uses the upper 24 bits of one output.
-            let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-            }) ^ seed;
-            let values = (0..shape.iter().product::<usize>())
-                .map(|_| {
-                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                    let mut output = state;
-                    output = (output ^ (output >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                    output = (output ^ (output >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                    output ^= output >> 31;
-                    let uniform = (output >> 40) as f32 / (1u32 << 24) as f32;
-                    center + radius * (2.0 * uniform - 1.0)
-                })
-                .collect::<Vec<_>>();
-            Array::from_elements(specification.r#type().clone(), &values)
+            random_array(&specification, center, radius, seed)
         })
     }
 }
@@ -1412,6 +286,94 @@ impl<V: ArrayOperations + TopK> Inkling2Decoder<V>
 where
     V::Type: ArrayMemberType,
 {
+    /// Binds the weights to a configuration and an expert projection policy. Reuse the result for multiple
+    /// evaluations. A borrowed projector retains its own random state across calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid configuration or incompatible parameter structure, shapes or types.
+    pub fn bind<'o, X: ExpertProjector<V>>(
+        &'o self,
+        configuration: &'o Inkling2Configuration,
+        projector: X,
+    ) -> Result<Inkling2Model<'o, V, X>, ProgramError> {
+        configuration
+            .validate()
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+        if projector.supports_quantized() != self.is_quantized() {
+            return Err(ProgramError::InvalidArgument {
+                message: "Inkling 2 parameter format does not match the expert projector".to_string(),
+            });
+        }
+
+        let specification = if self.is_quantized() {
+            Inkling2Decoder::quantized_specification(configuration)?
+        } else {
+            Inkling2Decoder::specification(configuration)
+        };
+        if self.parameter_structure() != specification.parameter_structure() {
+            return Err(ProgramError::InvalidArgument {
+                message: "Inkling 2 weights do not match the configured layer structure".to_string(),
+            });
+        }
+
+        for (value, parameter) in self.parameters().zip(specification.parameters()) {
+            let r#type = value.r#type();
+            let actual = r#type.as_array_type()?;
+            let expected = parameter.r#type();
+            if actual.data_type() == expected.data_type() && actual.shape() == expected.shape() {
+                continue;
+            }
+
+            // Inference may pre-round just the expert matrices and the vocabulary projection. Scales and
+            // routing biases retain their specified types even when the projections use lower precision.
+            let rounded = actual.data_type() == configuration.compute_type();
+            let head = parameter == &specification.unembedding
+                && actual.static_dimensions().as_deref()
+                    == Some(&[configuration.usable_vocabulary_size(), configuration.hidden_size()]);
+            let expert = !self.is_quantized()
+                && actual.shape() == expected.shape()
+                && specification.expert_projections().flatten().any(|expert| parameter == expert);
+            if !rounded || (!head && !expert) {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!(
+                        "expected Inkling 2 parameter `{}` of type `{expected}` but got `{actual}`",
+                        parameter.name()
+                    ),
+                });
+            }
+        }
+        Ok(Inkling2Model { decoder: self, configuration, projector })
+    }
+
+    /// Looks up and normalizes token embeddings, returning `[batch, sequence, hidden]` at the compute type.
+    /// Tokens must be valid vocabulary indices. Replace image placeholders in this result before calling
+    /// [`Self::logits_from_embeddings`].
+    pub fn embeddings(&self, configuration: &Inkling2Configuration, tokens: &V) -> Result<V, ProgramError> {
+        let shape = static_shape(tokens)?;
+        if shape.len() != 2 {
+            return Err(ProgramError::InvalidArgument { message: "expected rank-2 tokens".to_string() });
+        }
+        validate_array(tokens, "tokens", DataType::I32, &shape)?;
+        validate_indices(tokens, configuration.usable_vocabulary_size(), "token identifier outside the vocabulary")?;
+        self.lookup(configuration, tokens)
+    }
+
+    /// Computes [`Self::logits`] using normalized embeddings supplied by the caller. This lets a vision encoder
+    /// replace image placeholders and receive gradients through the same decoder as text.
+    pub fn logits_from_embeddings<X: ExpertProjector<V>>(
+        &self,
+        configuration: &Inkling2Configuration,
+        projector: &X,
+        inputs: &DecoderInputs<V>,
+        embeddings: &V,
+    ) -> Result<V, ProgramError> {
+        let model = self.bind(configuration, projector)?;
+        let masks = Inkling2Masks::new(configuration, inputs)?;
+        let (hidden, _) = model.forward(embeddings, &masks, None, &[], None)?;
+        model.project(&hidden)
+    }
+
     /// Returns the next token logits of `inputs` over the usable vocabulary, as an `f32` array of shape
     /// `[batch, sequence, usable_vocabulary]`. The logits are soft capped to
     /// [`Inkling2Configuration::logit_softcap`], and the padding rows of the unembedding matrix take no part in them.
@@ -1421,7 +383,7 @@ where
     ///   - `configuration`: Configuration of the decoder.
     ///   - `projector`: Use [`QuantizedExpertProjector`](crate::QuantizedExpertProjector) for a
     ///     [quantized decoder](Self::is_quantized). With master weights, use
-    ///     [`FloatingExpertProjector`](crate::FloatingExpertProjector) for the floating-point reference or
+    ///     [`FloatingExpertProjector`] for the floating-point reference or
     ///     [`BlockScaledExpertProjector`](crate::BlockScaledExpertProjector) for mixed precision training.
     ///   - `inputs`: Inputs of the decoder.
     ///
@@ -1433,9 +395,9 @@ where
         &self,
         configuration: &Inkling2Configuration,
         projector: &X,
-        inputs: &Inkling2Inputs<V>,
+        inputs: &DecoderInputs<V>,
     ) -> Result<V, ProgramError> {
-        Ok(self.logits_with_diagnostics(configuration, projector, inputs)?.0)
+        self.bind(configuration, projector)?.logits(inputs)
     }
 
     /// Returns the logits of [`Self::logits`] together with the [`Inkling2Diagnostics`] of the evaluation.
@@ -1443,10 +405,14 @@ where
         &self,
         configuration: &Inkling2Configuration,
         projector: &X,
-        inputs: &Inkling2Inputs<V>,
+        inputs: &DecoderInputs<V>,
     ) -> Result<(V, Inkling2Diagnostics<V>), ProgramError> {
+        let model = self.bind(configuration, projector)?;
         let masks = Inkling2Masks::new(configuration, inputs)?;
-        self.forward(configuration, projector, &inputs.tokens, &masks, None)
+        let embeddings = self.lookup(configuration, inputs.tokens())?;
+        let mut diagnostics = Inkling2Diagnostics { states: Vec::new(), routing_weights: Vec::new() };
+        let (hidden, _) = model.forward(&embeddings, &masks, None, &[], Some(&mut diagnostics))?;
+        Ok((model.project(&hidden)?, diagnostics))
     }
 
     /// Appends one token per active row to a fixed-capacity cache, using ordinary array operations. Returns
@@ -1493,34 +459,8 @@ where
         active: &V,
         cache: &Inkling2Cache<V>,
     ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
-        self.decode_step_with_append(
-            configuration,
-            projector,
-            tokens,
-            active,
-            cache,
-            |keys, values, key, value, lengths, active| {
-                let shape = static_shape(keys)?;
-                let (batch, capacity) = (shape[0], shape[1]);
-                // A single document updates a contiguous token. Keep the selection at token width instead
-                // of broadcasting the freshly normalized values across the entire cache before selecting.
-                if batch == 1 {
-                    let zero = lengths.zero_like()?.reshape([])?;
-                    let offset = active.select(lengths, &lengths.zero_like()?)?.reshape([])?;
-                    let start = [zero.clone(), offset, zero.clone(), zero];
-                    let size = static_shape(key)?;
-                    let update = |cache: &V, token: &V| {
-                        let previous = cache.dynamic_slice(&start, &size)?;
-                        cache.dynamic_update_slice(&active.select(token, &previous)?, &start)
-                    };
-                    return Ok((update(keys, key)?, update(values, value)?));
-                }
-                let positions = lengths.broadcast_to([batch, capacity])?;
-                let slots = positions.equal(&positions.iota_like(1, DataType::I32)?)?;
-                let write = And::and(&slots, active)?.reshape([batch, capacity, 1, 1])?;
-                Ok((write.select(key, keys)?, write.select(value, values)?))
-            },
-        )
+        let model = self.bind(configuration, projector)?;
+        model.decode_step(tokens, active, cache, None)
     }
 
     /// Performs [`Self::decode_step`] with an explicit key and value update. The caller supplies this operation
@@ -1534,11 +474,11 @@ where
     ///   - `active`: Boolean array of shape `[batch, 1]` selecting rows to advance.
     ///   - `cache`: History of the same documents under these weights.
     ///   - `append`: Called once per [layer visit](Inkling2Configuration::layer_schedule). Its first two
-    ///     arguments are the key and value arrays of shape `[batch, capacity, key_value_heads, head_size]`.
+    ///     arguments are the key and value arrays of shape `[batch, slots, key_value_heads, head_size]`.
     ///     The next two are the corresponding new vectors with extent one in place of the capacity. All four
-    ///     use the compute type. The last two are the old `i32` lengths and effective Boolean mask, both of
+    ///     use the compute type. The last two are the `i32` slot indices and effective Boolean mask, both of
     ///     shape `[batch, 1]`. The mask excludes out-of-range rows. Return the two updated arrays in order,
-    ///     replacing only the slot at each selected row's length and preserving every other slot.
+    ///     replacing only the indicated slot of each selected row. Local windows wrap at their slot count.
     ///
     /// # Errors
     ///
@@ -1552,27 +492,15 @@ where
         cache: &Inkling2Cache<V>,
         mut append: impl FnMut(&V, &V, &V, &V, &V, &V) -> Result<(V, V), ProgramError>,
     ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
-        let (batch, capacity) = cache.validate(configuration)?;
-        validate_decode_array(tokens, "tokens", DataType::I32, &[batch, 1])?;
-        validate_decode_array(active, "active rows", DataType::Boolean, &[batch, 1])?;
-        let lengths = &cache.lengths;
-        let nonnegative = lengths.greater_than_or_equal(&lengths.zero_like()?)?;
-        let has_room = lengths.less_than(&lengths.fill_like(capacity as i32)?)?;
-        let active = And::and(active, &And::and(&nonnegative, &has_room)?)?;
-        let masks = Inkling2Masks::step(configuration, lengths, &active, capacity)?;
-        let mut next = cache.clone();
-        let step = Inkling2Step { cache: &mut next, active: &active, visit: 0, append: &mut append };
-        let (logits, _) = self.forward(configuration, projector, tokens, &masks, Some(step))?;
-        next.lengths = Add::add(lengths, &active.convert_element_type(DataType::I32)?)?;
-        let logits = active.reshape([batch, 1, 1])?.select(&logits, &logits.zero_like()?)?;
-        Ok((logits, next))
+        let model = self.bind(configuration, projector)?;
+        model.decode_step(tokens, active, cache, Some(&mut append))
     }
 
     /// Returns the mean cross entropy of the next token predictions of `inputs`, as a rank-0 `f32` array. The loss
     /// of position `t` is the negative log-probability of `labels[t]` under the softmax of the logits of that
-    /// position over the usable vocabulary, and the result is `∑ weights · losses / max(∑ weights, 1)`. Weights are
-    /// zero for positions that are not supervised (e.g., prompt tokens, padding, and the last token of a document,
-    /// which has no next token), and their labels are ignored but must still be valid token identifiers.
+    /// position over the usable vocabulary. Returns the weighted mean or zero for an empty target set.
+    /// Give zero weight to unsupervised positions such as prompts, padding and the last token of each document.
+    /// Their labels are ignored.
     ///
     /// # Parameters
     ///
@@ -1585,102 +513,33 @@ where
         &self,
         configuration: &Inkling2Configuration,
         projector: &X,
-        inputs: &Inkling2Inputs<V>,
+        inputs: &DecoderInputs<V>,
         labels: &V,
         weights: &V,
     ) -> Result<V, ProgramError> {
-        let logits = self.logits(configuration, projector, inputs)?;
-        let losses = logits.softmax_cross_entropy_with_integer_labels(labels, 2)?;
-        let total = Mul::mul(&losses, weights)?.reduce(&[0, 1], ReductionKind::Sum)?;
-        let count = weights.reduce(&[0, 1], ReductionKind::Sum)?;
-        Div::div(&total, &count.max(&count.fill_like(1.0f32)?)?)
+        self.bind(configuration, projector)?.loss(inputs, &Targets::new(labels.clone(), weights.clone()))
     }
 
-    /// Applies the same layer schedule to full sequences and single-token steps. Only the latter carry a cache.
-    fn forward<X: ExpertProjector<V>>(
-        &self,
-        configuration: &Inkling2Configuration,
-        projector: &X,
-        tokens: &V,
-        masks: &Inkling2Masks<V>,
-        mut step: Option<Inkling2Step<'_, V>>,
-    ) -> Result<(V, Inkling2Diagnostics<V>), ProgramError> {
+    /// Removes vocabulary padding from the output projection and rounds it to the compute type. Use this
+    /// once per set of immutable inference weights. Training and checkpoint export require the original weights.
+    pub fn into_prepared(self, configuration: &Inkling2Configuration) -> Result<Self, ProgramError> {
+        self.try_map_unembedding(|weight| {
+            weight
+                .slice_axis(0, 0, configuration.usable_vocabulary_size(), 1)?
+                .convert_element_type(configuration.compute_type())
+        })
+    }
+
+    /// Looks up validated token identifiers. Unused padding positions can hold out-of-range values.
+    fn lookup(&self, configuration: &Inkling2Configuration, tokens: &V) -> Result<V, ProgramError> {
         let compute_type = configuration.compute_type();
-        let epsilon = configuration.normalization_epsilon();
-        let rounded = |value: &V| value.convert_element_type(compute_type)?.convert_element_type(DataType::F32);
-        if self.layers.len() != configuration.layer_count() {
-            return Err(ProgramError::InvalidArgument {
-                message: format!(
-                    "Inkling 2 decoder has {} layers but its configuration describes {}",
-                    self.layers.len(),
-                    configuration.layer_count(),
-                ),
-            });
-        }
-
         let embeddings = self.embedding.gather_axis(tokens, 0, GatherMode::Clip)?;
-        let embeddings = rms_norm(&rounded(&embeddings)?, Some(&rounded(&self.embedding_norm)?), epsilon)?;
-        let embeddings = Mul::mul(&embeddings, &masks.valid)?.convert_element_type(compute_type)?;
-        let mut state = Inkling2State { completed: Vec::new(), current: embeddings };
-        let mut diagnostics = Inkling2Diagnostics { states: Vec::new(), routing_weights: Vec::new() };
-        let mut apply = |layer: usize,
-                         state: &mut Inkling2State<V>,
-                         messages: Option<&Inkling2LoopMessages<V>>|
-         -> Result<(), ProgramError> {
-            let routing_weights =
-                self.layers[layer].forward(configuration, projector, masks, layer, state, messages, step.as_mut())?;
-            if let Some(step) = &mut step {
-                step.visit += 1;
-            }
-            diagnostics.states.push(state.current.clone());
-            diagnostics.routing_weights.push(routing_weights);
-            Ok(())
-        };
-
-        match configuration.r#loop() {
-            None => {
-                for layer in 0..configuration.layer_count() {
-                    apply(layer, &mut state, None)?;
-                }
-            }
-            Some(r#loop) => {
-                for layer in 0..r#loop.core_start() {
-                    apply(layer, &mut state, None)?;
-                }
-
-                // Every pass restarts from the state before the core. A pass after the first one reads the states
-                // of the blocks that the previous pass wrote (i.e., everything after the blocks that preceded the
-                // core and after the running state at the start of the core, followed by its final running state).
-                let start = state.clone();
-                let mut bank: Option<Vec<V>> = None;
-                for pass in 0..r#loop.pass_count() {
-                    if pass > 0 {
-                        let mut previous = state.completed[start.completed.len() + 1..].to_vec();
-                        previous.push(state.current.clone());
-                        bank = Some(previous);
-                        state = start.clone();
-                    }
-                    for layer in r#loop.core_start()..r#loop.core_end() {
-                        let messages = match &bank {
-                            None => None,
-                            Some(bank) => Some(self.loop_messages(configuration, bank, layer - r#loop.core_start())?),
-                        };
-                        apply(layer, &mut state, messages.as_ref())?;
-                    }
-                }
-                for layer in r#loop.core_end()..configuration.layer_count() {
-                    apply(layer, &mut state, None)?;
-                }
-            }
-        }
-
-        // The projection onto the vocabulary accumulates in `f32`, and only the usable rows of the unembedding
-        // matrix take part in it.
-        let output = state.read(configuration, &self.output_query)?;
-        let output = rms_norm(&output, Some(&rounded(&self.output_norm)?), epsilon)?;
-        let unembedding = self.unembedding.slice_axis(0, 0, configuration.usable_vocabulary_size(), 1)?;
-        let logits = linear(&output, &unembedding, compute_type, DataType::F32)?;
-        Ok((softcap(&logits, configuration.logit_softcap())?, diagnostics))
+        rms_norm(
+            &embeddings.convert_element_type(compute_type)?,
+            Some(&self.embedding_norm.convert_element_type(compute_type)?),
+            configuration.normalization_epsilon(),
+        )?
+        .convert_element_type(compute_type)
     }
 
     /// Reads the messages for the core layer at `offset` from the start of the core out of the block states `bank`
@@ -1709,37 +568,426 @@ where
     }
 }
 
-/// Checks a single input or result at the fixed-capacity decode boundary without reading its contents.
-fn validate_decode_array<V: ArrayOperations>(
-    value: &V,
-    name: &str,
-    data_type: DataType,
-    shape: &[usize],
-) -> Result<(), ProgramError>
+impl Inkling2Configuration {
+    /// Returns whether a leaf of the floating-point decoder participates in gradient updates. A router bias
+    /// changes discrete expert selection only. Keep it fixed, including under decoupled weight decay.
+    pub fn is_trainable_parameter(path: &ParameterPath) -> bool {
+        !matches!(path.segments().next_back(), Some(ParameterPathSegment::Field(field)) if field == "router_bias")
+    }
+
+    /// Binds a decoder with floating-point parameters using this configuration's compute type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for packed parameters or a mismatch between the decoder and this configuration.
+    pub fn bind<'o, V: ArrayOperations + TopK>(
+        &'o self,
+        decoder: &'o Inkling2Decoder<V>,
+    ) -> Result<Inkling2Model<'o, V>, ProgramError>
+    where
+        V::Type: ArrayMemberType,
+    {
+        decoder.bind(self, FloatingExpertProjector::new(self.compute_type()))
+    }
+}
+
+/// An Inkling 2 decoder bound to a validated configuration and an expert projector. The binding borrows
+/// the weights. Sequence state belongs to the caller and passes explicitly through [`Self::extend`].
+///
+/// Use [`Inkling2Configuration::bind`] for floating-point weights or [`Inkling2Decoder::bind`] to specify
+/// the projector for mixed precision training or packed inference.
+pub struct Inkling2Model<'o, V: Parameter, X = FloatingExpertProjector> {
+    /// Physical parameters shared across visits.
+    decoder: &'o Inkling2Decoder<V>,
+
+    /// Architecture and numerical constants.
+    configuration: &'o Inkling2Configuration,
+
+    /// Implementation of the expert contractions.
+    projector: X,
+}
+
+impl<V: ArrayOperations + TopK, X: ExpertProjector<V>> Inkling2Model<'_, V, X>
 where
     V::Type: ArrayMemberType,
 {
-    let r#type = value.r#type();
-    let actual = r#type.as_array_type()?;
-    if actual.data_type() != data_type || static_shape(value)? != shape {
-        return Err(ProgramError::InvalidArgument {
-            message: format!("expected decode {name} of type `{data_type}` and shape `{shape:?}` but got `{actual}`"),
-        });
+    /// Returns the normalized `f32` states of shape `[batch, sequence, hidden]` immediately before projection.
+    /// Use [`scoring::select_rows`] to request only the predictions needed by a caller.
+    pub fn hidden_states(&self, inputs: &DecoderInputs<V>) -> Result<V, ProgramError> {
+        let (hidden, _) = self.hidden_states_with_taps(inputs, &[])?;
+        Ok(hidden)
     }
-    Ok(())
+
+    /// Returns [`Self::hidden_states`] and selected intermediate states for a drafter. Each tap is the
+    /// zero-based index of a visit in the [schedule](Inkling2Configuration::layer_schedule). It captures
+    /// the running block state entering the visit, after any loop restart. A tap at the end of the schedule
+    /// captures the normalized output. Tapped states use the compute type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for out-of-range taps, taps that are not strictly increasing, incompatible
+    /// inputs or an operation that fails.
+    pub fn hidden_states_with_taps(
+        &self,
+        inputs: &DecoderInputs<V>,
+        taps: &[usize],
+    ) -> Result<(V, Vec<V>), ProgramError> {
+        let masks = Inkling2Masks::new(self.configuration, inputs)?;
+        let embeddings = self.decoder.lookup(self.configuration, inputs.tokens())?;
+        self.forward(&embeddings, &masks, None, taps, None)
+    }
+
+    /// Returns soft-capped next-token logits over the usable vocabulary for every input position.
+    pub fn logits(&self, inputs: &DecoderInputs<V>) -> Result<V, ProgramError> {
+        self.project(&self.hidden_states(inputs)?)
+    }
+
+    /// Returns the mean cross entropy for the aligned targets, excluding padded vocabulary entries.
+    pub fn loss(&self, inputs: &DecoderInputs<V>, targets: &Targets<V>) -> Result<V, ProgramError> {
+        let labels = targets.validate_labels(inputs, self.configuration.usable_vocabulary_size())?;
+        scoring::decoder_loss(&self.logits(inputs)?, &labels, targets.weights())
+    }
+
+    /// Extends each document with the active prefix of its new tokens. Returns the selected normalized prediction
+    /// states and the next cache. The vocabulary projection is deferred, including when `rows` is empty.
+    ///
+    /// # Parameters
+    ///
+    ///   - `tokens`: Token identifiers of shape `[batch, sequence]` and type `i32`.
+    ///   - `active`: Boolean array of the same shape. Each row stops at the first false entry or at capacity.
+    ///   - `cache`: Prior history of one document per row, initially [`Inkling2Cache::zeros`].
+    ///   - `rows`: Rank-1 `i32` indices into the flattened batch and sequence. The result has shape
+    ///     `[rows, hidden]` in request order. Inactive positions return zero states.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for incompatible inputs or cache layouts or if an operation fails.
+    pub fn extend(
+        &self,
+        tokens: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        rows: &V,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        let (hidden, next) = self.advance(Inkling2Chunk::Tokens(tokens), active, cache, None)?;
+        Ok((scoring::select_rows(&hidden, rows)?, next))
+    }
+
+    /// Extends the cache as in [`Self::extend`] from already normalized embeddings of shape
+    /// `[batch, sequence, hidden]`, including any image features inserted by the caller.
+    pub fn extend_from_embeddings(
+        &self,
+        embeddings: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        rows: &V,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        let (hidden, next) = self.advance(Inkling2Chunk::Embeddings(embeddings), active, cache, None)?;
+        Ok((scoring::select_rows(&hidden, rows)?, next))
+    }
+
+    /// Projects normalized prediction states to `f32` logits over the usable vocabulary.
+    pub fn project(&self, hidden: &V) -> Result<V, ProgramError> {
+        scoring::logits(
+            hidden,
+            &self.decoder.unembedding,
+            self.configuration.usable_vocabulary_size(),
+            self.configuration.compute_type(),
+            self.configuration.logit_softcap(),
+        )
+    }
+
+    /// Returns target log probabilities for normalized prediction states, projecting at most `tile_size` classes
+    /// at once. The caller aligns each label with the preceding state, including across extension boundaries.
+    pub fn score(&self, hidden: &V, labels: &V, tile_size: usize) -> Result<V, ProgramError> {
+        scoring::scores(
+            hidden,
+            &self.decoder.unembedding,
+            labels,
+            self.configuration.usable_vocabulary_size(),
+            self.configuration.compute_type(),
+            self.configuration.logit_softcap(),
+            tile_size,
+        )
+    }
+
+    /// Extends each active sequence by a single token and projects the resulting states.
+    fn decode_step(
+        &self,
+        tokens: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        append: Option<&mut Inkling2Append<'_, V>>,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        let batch = static_shape(cache.lengths())?.first().copied().unwrap_or(0);
+        validate_array(active, "active rows", DataType::Boolean, &[batch, 1])?;
+        let (hidden, next) = self.advance(Inkling2Chunk::Tokens(tokens), active, cache, append)?;
+        Ok((self.project(&hidden)?, next))
+    }
+
+    /// Advances the layers together. The new lengths become visible only after all visits have completed.
+    fn advance(
+        &self,
+        chunk: Inkling2Chunk<'_, V>,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        append: Option<&mut Inkling2Append<'_, V>>,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        let configuration = self.configuration;
+        let (batch, capacity) = cache.validate(configuration)?;
+        let shape = static_shape(active)?;
+        let &[_, length] = shape.as_slice() else {
+            return Err(ProgramError::InvalidArgument { message: "expected rank-2 active positions".to_string() });
+        };
+        if length == 0 || batch.checked_mul(length).is_none_or(|count| count > i32::MAX as usize) {
+            return Err(ProgramError::InvalidArgument {
+                message: "expected between 1 and `i32::MAX` token slots in a chunk".to_string(),
+            });
+        }
+        validate_array(active, "active positions", DataType::Boolean, &[batch, length])?;
+
+        // A row can consume only a contiguous prefix. Clamp the original lengths for arithmetic so that even
+        // invalid rows containing extreme integers retain their original length and consume no tokens.
+        let lengths = cache.lengths();
+        let zero = lengths.zero_like()?;
+        let limit = lengths.fill_like(capacity as i32)?;
+        let in_bounds = And::and(&lengths.greater_than_or_equal(&zero)?, &lengths.less_than(&limit)?)?;
+        let start = in_bounds.select(lengths, &zero)?;
+        let remaining = Sub::sub(&limit, &start)?;
+        let fits = active.iota_like(1, DataType::I32)?.less_than(&remaining)?;
+        let active = And::and(&And::and(active, &in_bounds)?, &fits)?;
+        let active = if length == 1 {
+            active
+        } else {
+            active
+                .convert_element_type(DataType::I32)?
+                .cumulative_min(1)?
+                .convert_element_type(DataType::Boolean)?
+        };
+        let counts =
+            active.convert_element_type(DataType::I32)?.reduce(&[1], ReductionKind::Sum)?.reshape([batch, 1])?;
+
+        let embeddings = match chunk {
+            Inkling2Chunk::Tokens(tokens) => {
+                validate_array(tokens, "tokens", DataType::I32, &[batch, length])?;
+                self.decoder.embeddings(configuration, &active.select(tokens, &tokens.zero_like()?)?)?
+            }
+            Inkling2Chunk::Embeddings(embeddings) => embeddings.clone(),
+        };
+
+        let masks = Inkling2Masks::step(configuration, &start, &active, &counts, capacity, false)?;
+        let window = configuration.local_window_size();
+        let local_masks = if window < capacity
+            && (0..configuration.layer_count()).any(|layer| !configuration.is_local_layer(layer))
+        {
+            Some(Inkling2Masks::step(configuration, &start, &active, &counts, window, true)?)
+        } else {
+            None
+        };
+
+        let mut next = cache.clone();
+        let step = Inkling2Step { cache: &mut next, active: &active, visit: 0, append, local_masks };
+        let (hidden, _) = self.forward(&embeddings, &masks, Some(step), &[], None)?;
+        next.lengths = Add::add(lengths, &counts)?;
+        Ok((active.reshape([batch, length, 1])?.select(&hidden, &hidden.zero_like()?)?, next))
+    }
+
+    /// Applies the physical layers in visit order, optionally advancing state and retaining diagnostic taps.
+    fn forward(
+        &self,
+        embeddings: &V,
+        masks: &Inkling2Masks<V>,
+        mut step: Option<Inkling2Step<'_, '_, V>>,
+        taps: &[usize],
+        mut diagnostics: Option<&mut Inkling2Diagnostics<V>>,
+    ) -> Result<(V, Vec<V>), ProgramError> {
+        let configuration = self.configuration;
+        let compute_type = configuration.compute_type();
+        let mut shape = static_shape(&masks.valid)?;
+        shape[2] = configuration.hidden_size();
+        validate_array(embeddings, "embeddings", compute_type, &shape)?;
+        let valid = masks.valid.convert_element_type(DataType::Boolean)?;
+        let embeddings = valid.select(embeddings, &embeddings.zero_like()?)?;
+
+        let schedule = configuration.layer_schedule();
+        if taps.last().is_some_and(|&tap| tap > schedule.len()) || taps.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("expected increasing tap indices in `0..={}`", schedule.len()),
+            });
+        }
+
+        let mut tapped = Vec::with_capacity(taps.len());
+        let mut state = Inkling2State { completed: Vec::new(), current: embeddings };
+        let mut start: Option<Inkling2State<V>> = None;
+        let mut bank: Option<Vec<V>> = None;
+        for (visit, layer) in schedule.into_iter().enumerate() {
+            // A subsequent pass restarts at the prelude and reads only the previous pass's core blocks.
+            // The first completed state that follows the prelude is the prelude's running state itself.
+            let messages = if let Some(r#loop) = configuration.r#loop().filter(|_| configuration.is_core_layer(layer)) {
+                if layer == r#loop.core_start() {
+                    match &start {
+                        None => start = Some(state.clone()),
+                        Some(prelude) => {
+                            let mut previous = state.completed[prelude.completed.len() + 1..].to_vec();
+                            previous.push(state.current.clone());
+                            bank = Some(previous);
+                            state = prelude.clone();
+                        }
+                    }
+                }
+                bank.as_deref()
+                    .map(|bank| self.decoder.loop_messages(configuration, bank, layer - r#loop.core_start()))
+                    .transpose()?
+            } else {
+                None
+            };
+
+            if taps.get(tapped.len()) == Some(&visit) {
+                tapped.push(state.current.clone());
+            }
+            if let Some(step) = &mut step {
+                step.visit = visit;
+            }
+            let routing = self.decoder.layers[layer].forward(
+                self,
+                masks,
+                (visit, layer),
+                &mut state,
+                messages.as_ref(),
+                step.as_mut(),
+                diagnostics.is_some(),
+            )?;
+            if let Some(diagnostics) = &mut diagnostics {
+                diagnostics.states.push(state.current.clone());
+                diagnostics.routing_weights.push(routing.unwrap());
+            }
+        }
+
+        let output = state.read(configuration, &self.decoder.output_query)?;
+        let gain = self.decoder.output_norm.convert_element_type(compute_type)?;
+        let output = rms_norm(&output, Some(&gain), configuration.normalization_epsilon())?;
+        if tapped.len() < taps.len() {
+            tapped.push(output.convert_element_type(compute_type)?);
+        }
+        Ok((output, tapped))
+    }
+}
+
+/// Appends the keys and values of a single token using device lengths and an active-row mask.
+type Inkling2Append<'o, V> = dyn FnMut(&V, &V, &V, &V, &V, &V) -> Result<(V, V), ProgramError> + 'o;
+
+/// State threaded through the shared forward computation when extending one or more sequences.
+struct Inkling2Step<'o, 's, V: Parameter> {
+    /// Functional copy of the input state. Its lengths advance only after the last layer visit.
+    cache: &'o mut Inkling2Cache<V>,
+
+    /// Positions that have a token and a free slot for it.
+    active: &'o V,
+
+    /// A shorter ring uses different key positions from a full-capacity prefix.
+    local_masks: Option<Inkling2Masks<V>>,
+
+    /// Index into the visit schedule.
+    visit: usize,
+
+    /// Selected cache update implementation for a single token.
+    append: Option<&'o mut Inkling2Append<'s, V>>,
+}
+
+/// Masks and position dependent factors that every layer application shares, derived once from the
+/// [`DecoderInputs`] or the cache lengths and the active rows of a step.
+struct Inkling2Masks<V> {
+    /// Whether every position holds a token, as an `f32` array of shape `[batch, sequence, 1]`.
+    valid: V,
+
+    /// For every lag from one up to the convolution width minus one, whether the position that many steps earlier
+    /// belongs to the same document, as an `f32` array of shape `[batch, sequence, 1]`.
+    delays: Vec<V>,
+
+    /// Whether a query position (second axis) of a global layer attends to a key position (third axis), as a Boolean
+    /// array of shape `[batch, sequence, key_count]`. In a decode step the sequence length is one and the
+    /// key count is the cache capacity.
+    global: V,
+
+    /// Local visibility, including the sliding window cutoff. A chunk that can evict earlier keys
+    /// reads both the preceding ring and the current chunk.
+    local: V,
+
+    /// Backward distance from every query position to every key position, clipped to the range of the columns of the
+    /// relative position table that the sequence length can reach, as an `i32` array of shape
+    /// `[batch, sequence, key_count]`.
+    distances: V,
+
+    /// Whether the backward distance from a query position to a key position has a relative position table entry, as
+    /// an `f32` array of shape `[batch, sequence, 1, key_count]`.
+    in_band: V,
+
+    /// Logarithmic position scale of the queries of global layers, as an `f32` array of shape
+    /// `[batch, sequence, 1, 1]`.
+    log_scale: V,
+
+    /// Indices for the next convolution tails of a multi-token chunk.
+    history_start: Option<V>,
+
+    /// Slots updated by each row. Out-of-range slots discard masked positions and overwritten writes.
+    slots: Option<V>,
+
+    /// Number of leading columns of the relative position table that [`Self::distances`] index.
+    table_extent: usize,
+}
+
+/// Messages that one core layer reads from the block states of the previous pass of the loop.
+struct Inkling2LoopMessages<V> {
+    /// Message for the input from which queries are projected.
+    query: V,
+
+    /// Message for the input from which keys are projected.
+    key: V,
+
+    /// Message for the input from which values are projected.
+    value: V,
+
+    /// Message for the input of the experts.
+    experts: V,
+}
+
+/// Block states of the decoder while its layers are applied.
+#[derive(Clone)]
+struct Inkling2State<V> {
+    /// States of the completed blocks, starting with the embeddings, each of shape `[batch, sequence, hidden]`.
+    completed: Vec<V>,
+
+    /// Running state of the current block.
+    current: V,
+}
+
+impl<V: ArrayOperations> Inkling2State<V>
+where
+    V::Type: ArrayMemberType,
+{
+    /// Reads the mixture of the completed block states and the running state that `query` selects.
+    fn read(&self, configuration: &Inkling2Configuration, query: &V) -> Result<V, ProgramError> {
+        let sources = self.completed.iter().chain(std::iter::once(&self.current)).collect::<Vec<_>>();
+        residual_read(&sources, query, true, configuration.normalization_epsilon())
+    }
+}
+
+/// Input of an incremental decoder call, before or after the embedding lookup.
+enum Inkling2Chunk<'o, V> {
+    Tokens(&'o V),
+    Embeddings(&'o V),
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{ConvertElementType, RandomAlgorithm, Slice, Typed, ZeroLike, differentiate_at};
+    use ryft_core::{ArrayOperation, AssertionError, EagerContext, RandomAlgorithm, Slice, Typed, differentiate_at};
 
-    use crate::experts::{
-        BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, FloatingExpertProjector,
-    };
+    use crate::inkling2::tests::{test_configuration, test_configuration_with_passes, test_decoder, test_inputs};
+    use crate::{BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, QuantizedExpertProjector};
 
     use super::*;
 
@@ -2120,67 +1368,10 @@ pub(crate) mod tests {
         ("model.llm.unembed.weight", 1.7488251, &[0.0017246037, 0.002532447, -0.0019391123]),
     ];
 
-    /// Returns a configuration that is small enough for the reference backend and still has every structural feature of
-    /// the release, computing in `f32`. It has 8 layers in blocks of two (a local layer followed by a global one), a
-    /// loop that applies layers `2..6` twice, two query heads per key and value head, a local window of 4 positions,
-    /// relative position entries for 6 distances, and routing to 2 of 4 experts. The first 6 layers are the `NVFP4`
-    /// group.
-    pub(crate) fn test_configuration() -> Inkling2Configuration {
-        let json = r#"{"text_config": {
-            "hidden_size": 32, "num_hidden_layers": 8, "vocab_size": 64, "unpadded_vocab_size": 60,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "swa_num_attention_heads": 4,
-            "swa_num_key_value_heads": 2, "swa_head_dim": 8, "d_rel": 4, "rel_extent": 6, "sliding_window_size": 4,
-            "local_layer_ids": [0, 2, 4, 6], "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
-            "rms_norm_eps": 1e-06, "qk_l2_clip_threshold": 2.5, "rel_l2_clip_threshold": 1.5,
-            "sconv_kernel_size": 4, "final_logit_softcapping": 30.0, "n_layers_per_attn_res_block": 2,
-            "n_routed_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 32, "mlp_gate_softcap": 4.0,
-            "mlp_up_softcap": 25.0, "route_scale": 8.0,
-            "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 2, "gate_rank": 8}
-        }}"#;
-        Inkling2Configuration::from_json(json)
-            .unwrap()
-            .with_nvfp4_layer_count(6)
-            .with_compute_type(DataType::F32)
-    }
-
-    /// Returns a decoder with pseudo-random parameters for `configuration`.
-    pub(crate) fn test_decoder(configuration: &Inkling2Configuration) -> Inkling2Decoder<Array> {
-        Inkling2Decoder::random(configuration, 7).unwrap()
-    }
-
-    /// Returns inputs for one sequence that consists of the provided documents followed by `padding` padding
-    /// positions.
-    pub(in crate::inkling2) fn test_inputs(documents: &[&[i32]], padding: usize) -> Inkling2Inputs<Array> {
-        let (mut tokens, mut positions, mut segments, mut valid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (segment, document) in documents.iter().enumerate() {
-            for (position, &token) in document.iter().enumerate() {
-                tokens.push(token);
-                positions.push(position as i32);
-                segments.push(segment as i32);
-                valid.push(true);
-            }
-        }
-        for _ in 0..padding {
-            tokens.push(0);
-            positions.push(0);
-            segments.push(documents.len() as i32);
-            valid.push(false);
-        }
-        let length = tokens.len();
-        let integers =
-            |values: &[i32]| Array::from_elements(ArrayType::new_static(DataType::I32, [1, length]), values).unwrap();
-        Inkling2Inputs::new(
-            integers(&tokens),
-            integers(&positions),
-            integers(&segments),
-            Array::from_elements(ArrayType::new_static(DataType::Boolean, [1, length]), &valid).unwrap(),
-        )
-    }
-
-    /// Returns the logits of `position` of the single sequence of `logits`.
-    fn position_logits(logits: &Array, position: usize) -> Vec<f32> {
-        let vocabulary = logits.r#type().static_shape().unwrap().dimensions()[2];
-        logits.elements::<f32>().unwrap()[position * vocabulary..(position + 1) * vocabulary].to_vec()
+    /// Returns the hidden states or logits at one flattened batch and sequence position.
+    fn position_values(values: &Array, position: usize) -> Vec<f32> {
+        let width = values.r#type().static_shape().unwrap().dimensions()[2];
+        values.elements::<f32>().unwrap()[position * width..(position + 1) * width].to_vec()
     }
 
     /// Asserts that two lists of `f32` values agree within `tolerance`.
@@ -2189,46 +1380,6 @@ pub(crate) mod tests {
         for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
             assert!((actual - expected).abs() <= tolerance, "element {index}: {actual} is not close to {expected}");
         }
-    }
-
-    #[test]
-    fn test_inkling2_inputs_new() {
-        let inputs = test_inputs(&[&[3, 4], &[5]], 1);
-        assert_eq!(inputs.tokens().elements::<i32>().unwrap(), vec![3, 4, 5, 0]);
-        assert_eq!(inputs.positions().elements::<i32>().unwrap(), vec![0, 1, 0, 0]);
-        assert_eq!(inputs.segments().elements::<i32>().unwrap(), vec![0, 0, 1, 2]);
-        assert_eq!(inputs.valid().elements::<bool>().unwrap(), vec![true, true, true, false]);
-    }
-
-    #[test]
-    fn test_inkling2_cache_zeros() {
-        let configuration = test_configuration().with_compute_type(DataType::BF16);
-        let cache = Inkling2Cache::zeros(&configuration, 2, 7).unwrap();
-        assert_eq!(cache.visits.len(), 12);
-        assert_eq!(cache.parameters().count(), 1 + 12 * 6);
-        assert!(cache.parameters().all(|array| array.logical_bytes().iter().all(|byte| *byte == 0)));
-        let visit = &cache.visits[0];
-        assert_eq!(visit.keys.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 7, 2, 8]));
-        assert_eq!(visit.values.r#type(), visit.keys.r#type());
-        assert_eq!(visit.key_history.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 3, 16]));
-        assert_eq!(visit.value_history.r#type(), visit.key_history.r#type());
-        assert_eq!(visit.attention_history.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 3, 32]));
-        assert_eq!(visit.experts_history.r#type(), visit.attention_history.r#type());
-
-        for (batch, capacity) in [(0, 1), (1, 0), (1, i32::MAX as usize + 1)] {
-            assert!(matches!(
-                Inkling2Cache::zeros(&configuration, batch, capacity),
-                Err(ProgramError::InvalidArgument { message })
-                    if message == "expected a positive batch size and a cache capacity in `1..=i32::MAX`",
-            ));
-        }
-    }
-
-    #[test]
-    fn test_inkling2_cache_lengths() {
-        let cache = Inkling2Cache::zeros(&test_configuration(), 3, 1).unwrap();
-        assert_eq!(cache.lengths().r#type().as_ref(), &ArrayType::new_static(DataType::I32, [3, 1]));
-        assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![0, 0, 0]);
     }
 
     #[test]
@@ -2286,27 +1437,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_inkling2_decoder_quantized_specification() {
-        let decoder = Inkling2Decoder::quantized_specification(&Inkling2Configuration::inkling_2_mini()).unwrap();
-        // Each pair of maximum and denominator arrays gives one outer scale array.
+        // Every pair of maximum and denominator arrays gives one outer scale array.
+        let configuration = Inkling2Configuration::inkling_2_mini();
+        let decoder = Inkling2Decoder::quantized_specification(&configuration).unwrap();
         assert_eq!(decoder.parameters().count(), 822 - 20 * 2);
-        let first = &decoder.layers[0].experts;
-        assert_eq!(first.gate_up.r#type(), &ArrayType::new_static(DataType::U8, [128, 2304, 1152]));
-        assert_eq!(
-            first.gate_up_scales.as_ref().unwrap().r#type(),
-            &ArrayType::new_static(DataType::F8E4M3FN, [128, 2304, 144]),
-        );
-        assert_eq!(
-            first.down_outer_scale.as_ref().unwrap().r#type(),
-            &ArrayType::new_static(DataType::F32, [128, 1, 1]),
-        );
-
-        let last = &decoder.layers[23].experts;
-        assert_eq!(last.down.r#type(), &ArrayType::new_static(DataType::F8E4M3FN, [128, 2304, 1152]));
-        assert_eq!(
-            last.down_scales.as_ref().unwrap().r#type(),
-            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 2304, 36]),
-        );
-        assert_eq!(last.down_outer_scale, None);
     }
 
     #[test]
@@ -2318,23 +1452,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_inkling2_decoder_try_map_unembedding() {
+        let decoder = Inkling2Decoder::specification(&test_configuration());
+        let result = decoder.try_map_unembedding(|projection| Err(projection.name().to_string()));
+        assert_eq!(result.unwrap_err(), "model.llm.unembed.weight");
+    }
+
+    #[test]
     fn test_inkling2_decoder_random() {
         let configuration = test_configuration();
         let decoder = test_decoder(&configuration);
         assert_eq!(decoder, Inkling2Decoder::random(&configuration, 7).unwrap());
         assert_ne!(decoder, Inkling2Decoder::random(&configuration, 8).unwrap());
         let specification = Inkling2Decoder::specification(&configuration);
-        for (leaf, array) in specification.parameters().zip(decoder.parameters()) {
-            assert_eq!(array.r#type().as_ref(), leaf.r#type());
+        for (parameter, array) in specification.parameters().zip(decoder.parameters()) {
+            assert_eq!(array.r#type().as_ref(), parameter.r#type());
             let values = array.elements::<f32>().unwrap();
             let low = values.iter().fold(f32::MAX, |low, &value| low.min(value));
             let high = values.iter().fold(f32::MIN, |high, &value| high.max(value));
-            if leaf.name().ends_with("norm.weight") || leaf.name().ends_with("clip.scale") {
-                assert!((0.9..=1.1).contains(&low) && (0.9..=1.1).contains(&high), "{}", leaf.name());
+            if parameter.name().ends_with("norm.weight") || parameter.name().ends_with("clip.scale") {
+                assert!((0.9..=1.1).contains(&low) && (0.9..=1.1).contains(&high), "{}", parameter.name());
             } else {
-                assert!(low < 0.0 && high > 0.0 && low >= -1.5 && high <= 1.5, "{}", leaf.name());
+                assert!(low < 0.0 && high > 0.0 && low >= -1.5 && high <= 1.5, "{}", parameter.name());
             }
         }
+    }
+
+    #[test]
+    fn test_inkling2_decoder_bind() {
+        let configuration = test_configuration();
+        let mut decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+
+        assert!(matches!(
+            decoder.bind(&configuration, QuantizedExpertProjector::new(DataType::F32)),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "Inkling 2 parameter format does not match the expert projector"
+        ));
+
+        decoder.unembedding = decoder.unembedding.slice_axis(0, 0, 59, 1).unwrap();
+        assert!(matches!(
+            decoder.bind(&configuration, &projector),
+            Err(ProgramError::InvalidArgument { message }) if message.contains("model.llm.unembed.weight")
+        ));
+
+        decoder.layers.pop();
+        assert!(matches!(
+            decoder.bind(&configuration, &projector),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "Inkling 2 weights do not match the configured layer structure"
+        ));
+    }
+
+    #[test]
+    fn test_inkling2_decoder_embeddings() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+
+        // The embedding matrix also contains padding rows, which are never valid input identifiers.
+        let tokens = Array::matrix(1, 2, vec![11i32, 60]).unwrap();
+        let error = decoder.embeddings(&configuration, &tokens).unwrap_err();
+        assert!(matches!(
+            error.downcast_custom::<AssertionError>(),
+            Some(AssertionError::Failed { message, .. }) if message == "token identifier outside the vocabulary",
+        ));
+    }
+
+    #[test]
+    fn test_inkling2_decoder_logits_from_embeddings() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let inputs = test_inputs(&[&[11, 42]], 0);
+        let replacement = test_inputs(&[&[11, 7]], 0);
+        let embeddings = decoder.embeddings(&configuration, replacement.tokens()).unwrap();
+
+        // The supplied features replace the token lookup and bypass a second normalization.
+        let logits = decoder.logits_from_embeddings(&configuration, &projector, &inputs, &embeddings).unwrap();
+        assert_eq!(logits, decoder.logits(&configuration, &projector, &replacement).unwrap());
     }
 
     #[test]
@@ -2358,9 +1553,9 @@ pub(crate) mod tests {
             .logits(&configuration, &FloatingExpertProjector::new(DataType::F32), &test_inputs(&[&changed], 0))
             .unwrap();
         for position in 0..6 {
-            assert_eq!(position_logits(&changed_logits, position), position_logits(&logits, position));
+            assert_eq!(position_values(&changed_logits, position), position_values(&logits, position));
         }
-        assert_ne!(position_logits(&changed_logits, 6), position_logits(&logits, 6));
+        assert_ne!(position_values(&changed_logits, 6), position_values(&logits, 6));
 
         // Padding and a second document that is packed into the same sequence do not change the logits of a
         // document, and the packed document gets the logits that it gets on its own.
@@ -2371,10 +1566,10 @@ pub(crate) mod tests {
             .logits(&configuration, &FloatingExpertProjector::new(DataType::F32), &test_inputs(&[&second], 0))
             .unwrap();
         for position in 0..10 {
-            assert_close(&position_logits(&packed, position), &position_logits(&logits, position), 1e-4);
+            assert_close(&position_values(&packed, position), &position_values(&logits, position), 1e-4);
         }
         for position in 0..3 {
-            assert_close(&position_logits(&packed, 10 + position), &position_logits(&alone, position), 1e-4);
+            assert_close(&position_values(&packed, 10 + position), &position_values(&alone, position), 1e-4);
         }
     }
 
@@ -2473,8 +1668,7 @@ pub(crate) mod tests {
 
             // The released model can keep its unpacked expert projections in the compute type.
             for layer in &mut decoder.layers {
-                layer.experts.gate_up = layer.experts.gate_up.convert_element_type(compute_type).unwrap();
-                layer.experts.down = layer.experts.down.convert_element_type(compute_type).unwrap();
+                layer.round_experts(compute_type);
             }
             let mut cache = Inkling2Cache::zeros(&configuration, 1, document.len()).unwrap();
             for (position, token) in document.iter().enumerate() {
@@ -2482,7 +1676,7 @@ pub(crate) mod tests {
                 let (logits, next) =
                     decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
                 assert_eq!(logits.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [1, 1, 60]));
-                assert_close(&position_logits(&logits, 0), &position_logits(&reference, position), 1e-4);
+                assert_close(&position_values(&logits, 0), &position_values(&reference, position), 1e-4);
                 assert_eq!(next.lengths().elements::<i32>().unwrap(), vec![position as i32 + 1]);
                 cache = next;
             }
@@ -2493,7 +1687,7 @@ pub(crate) mod tests {
             let input = test_inputs(&[&[5]], 0);
             let (logits, next) =
                 decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
-            assert_eq!(position_logits(&logits, 0), vec![0.0; 60]);
+            assert_eq!(position_values(&logits, 0), vec![0.0; 60]);
             assert_eq!(next, cache);
         }
     }
@@ -2537,16 +1731,6 @@ pub(crate) mod tests {
         }
 
         impl ExpertProjector<Array> for Routes {
-            fn project_shared(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
-                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 64, 32]));
-                self.projector.project_shared(layer, input, weights)
-            }
-
-            fn project_grouped(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
-                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 32, 32]));
-                self.projector.project_grouped(layer, input, weights)
-            }
-
             fn project_selected_shared(
                 &self,
                 layer: usize,
@@ -2578,10 +1762,10 @@ pub(crate) mod tests {
 
         let configuration = test_configuration().with_compute_type(DataType::BF16);
         let mut decoder = test_decoder(&configuration);
+
         // Expert 3 wins and expert 1 wins the tie with expert 2. Both projections receive them in index order.
         for layer in &mut decoder.layers {
-            layer.experts.router = layer.experts.router.zero_like().unwrap();
-            layer.experts.router_bias = Array::vector(vec![0.0f32, 1.0, 1.0, 2.0]).unwrap();
+            layer.fix_routes();
         }
         let projector = FloatingExpertProjector::new(DataType::BF16);
         let routes = Routes { projector, calls: RefCell::default() };
@@ -2598,46 +1782,23 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         assert_eq!(routes.calls.take(), expected);
 
-        // Full sequences, even of one token, and steps with several rows stay on the dense path.
-        decoder.logits(&configuration, &routes, &input).unwrap();
-        decoder.logits(&configuration, &routes, &test_inputs(&[&[11], &[42]], 0)).unwrap();
+        // Full forward and batched decode select each row independently.
+        let input = test_inputs(&[&[11, 42]], 0);
+        let actual = decoder.logits(&configuration, &routes, &input).unwrap();
+        assert_eq!(actual, decoder.logits(&configuration, &projector, &input).unwrap());
+        let expected = configuration
+            .layer_schedule()
+            .into_iter()
+            .flat_map(|layer| [(layer, "shared"), (layer, "grouped")].repeat(2))
+            .collect::<Vec<_>>();
+        assert_eq!(routes.calls.take(), expected);
+
         let cache = Inkling2Cache::zeros(&configuration, 2, 1).unwrap();
         let tokens = Array::matrix(2, 1, vec![11i32, 42]).unwrap();
         let active = Array::matrix(2, 1, vec![true, true]).unwrap();
-        decoder.decode_step(&configuration, &routes, &tokens, &active, &cache).unwrap();
-        assert!(routes.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn test_inkling2_decoder_decode_step_prepared_unembedding() {
-        let configuration = test_configuration().with_compute_type(DataType::BF16);
-        let decoder = test_decoder(&configuration);
-        let prepared = decoder
-            .clone()
-            .try_map_named_parameters(|path, weight| {
-                if path.to_string() == "$.unembedding" {
-                    weight
-                        .slice_axis(0, 0, configuration.usable_vocabulary_size(), 1)?
-                        .convert_element_type(configuration.compute_type())
-                } else {
-                    Ok(weight)
-                }
-            })
-            .unwrap();
-        assert_eq!(decoder.unembedding.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [64, 32]));
-        assert_eq!(prepared.unembedding.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [60, 32]));
-        let projector = FloatingExpertProjector::new(configuration.compute_type());
-        let mut cache = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
-        for token in [11, 42] {
-            let input = test_inputs(&[&[token]], 0);
-            let expected =
-                decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
-            assert_eq!(
-                prepared.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap(),
-                expected,
-            );
-            cache = expected.1;
-        }
+        let actual = decoder.decode_step(&configuration, &routes, &tokens, &active, &cache).unwrap();
+        assert_eq!(actual, decoder.decode_step(&configuration, &projector, &tokens, &active, &cache).unwrap());
+        assert_eq!(routes.calls.take(), expected);
     }
 
     #[test]
@@ -2650,6 +1811,7 @@ pub(crate) mod tests {
         let (_, mut cache) =
             decoder.decode_step(&configuration, &projector, first.tokens(), first.valid(), &empty).unwrap();
         let second = test_inputs(&[&[42]], 0);
+
         // Preserve even the occupied first slot when the inactive update uses zero as its safe offset.
         for (length, active) in [(1, false), (2, true), (i32::MIN, true), (i32::MAX, true)] {
             cache.lengths = Array::matrix(1, 1, vec![length]).unwrap();
@@ -2669,6 +1831,7 @@ pub(crate) mod tests {
         let inputs = test_inputs(&[&[11, 7, 30], &[42, 9, 2]], 0);
         let reference = decoder.logits(&configuration, &projector, &inputs).unwrap();
         let mut cache = Inkling2Cache::zeros(&configuration, 2, 3).unwrap();
+
         // Rows can pause, resume, advance together at different offsets and reach capacity separately.
         for (tokens, active, lengths, positions) in [
             ([11, 0], [true, false], [1, 0], [Some(0), None]),
@@ -2683,9 +1846,9 @@ pub(crate) mod tests {
             assert_eq!(next.lengths().elements::<i32>().unwrap(), lengths.to_vec());
             for (row, position) in positions.into_iter().enumerate() {
                 if let Some(position) = position {
-                    assert_close(&position_logits(&logits, row), &position_logits(&reference, position), 1e-4);
+                    assert_close(&position_values(&logits, row), &position_values(&reference, position), 1e-4);
                 } else {
-                    assert_eq!(position_logits(&logits, row), vec![0.0; 60]);
+                    assert_eq!(position_values(&logits, row), vec![0.0; 60]);
                     for (before, after) in cache.parameters().zip(next.parameters()) {
                         let bytes = before.logical_bytes();
                         let size = bytes.len() / 2;
@@ -2774,8 +1937,7 @@ pub(crate) mod tests {
             |_, _, key, value, _, _| Ok((key.clone(), value.clone())),
         );
         let actual = ArrayType::new_static(DataType::F32, [1, 1, 2, 8]);
-        let expected =
-            format!("expected decode updated keys of type `f32` and shape `[1, 2, 2, 8]` but got `{actual}`");
+        let expected = format!("expected updated keys of type `f32` and shape `[1, 2, 2, 8]` but got `{actual}`");
         assert!(matches!(
             result,
             Err(ProgramError::InvalidArgument { message }) if message == expected,
@@ -2810,7 +1972,7 @@ pub(crate) mod tests {
         // The loss is the mean over the supervised positions of the negative log-probabilities of their labels.
         let logits = decoder.logits(&configuration, &FloatingExpertProjector::new(DataType::F32), &inputs).unwrap();
         let negative_log_probability = |position: usize, label: usize| {
-            let logits = position_logits(&logits, position);
+            let logits = position_values(&logits, position);
             let maximum = logits.iter().fold(f32::MIN, |maximum, &logit| maximum.max(logit));
             let normalizer = logits.iter().map(|logit| (logit - maximum).exp()).sum::<f32>().ln() + maximum;
             normalizer - logits[label]
@@ -2818,7 +1980,7 @@ pub(crate) mod tests {
         let expected = (negative_log_probability(1, 7) + negative_log_probability(2, 30)) / 2.0;
         assert_close(&loss.elements::<f32>().unwrap(), &[expected], 1e-4);
 
-        // Without supervised positions the loss is zero rather than undefined.
+        // A batch with no supervised positions contributes zero loss.
         assert_eq!(
             decoder
                 .loss(
@@ -2833,6 +1995,27 @@ pub(crate) mod tests {
                 .unwrap(),
             vec![0.0],
         );
+    }
+
+    #[test]
+    fn test_inkling2_decoder_into_prepared() {
+        let configuration = test_configuration().with_compute_type(DataType::BF16);
+        let decoder = test_decoder(&configuration);
+        let prepared = decoder.clone().into_prepared(&configuration).unwrap();
+        assert_eq!(decoder.unembedding().r#type().as_ref(), &ArrayType::new_static(DataType::F32, [64, 32]));
+        assert_eq!(prepared.unembedding().r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [60, 32]));
+        let projector = FloatingExpertProjector::new(configuration.compute_type());
+        let mut cache = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        for token in [11, 42] {
+            let input = test_inputs(&[&[token]], 0);
+            let expected =
+                decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+            assert_eq!(
+                prepared.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap(),
+                expected,
+            );
+            cache = expected.1;
+        }
     }
 
     #[test]
@@ -2899,5 +2082,103 @@ pub(crate) mod tests {
             compared += 1;
         }
         assert_eq!(compared, 246);
+    }
+
+    #[test]
+    fn test_inkling2_configuration_is_trainable_parameter() {
+        let configuration = test_configuration();
+        let specification = Inkling2Decoder::specification(&configuration);
+        let frozen = specification
+            .named_parameters()
+            .filter(|(path, _)| !Inkling2Configuration::is_trainable_parameter(path))
+            .map(|(_, leaf)| leaf.name())
+            .collect::<Vec<_>>();
+        assert_eq!(frozen.len(), configuration.layer_count());
+        assert!(frozen.iter().all(|name| name.ends_with(".mlp.gate.bias")));
+    }
+
+    #[test]
+    fn test_inkling2_model_hidden_states_with_taps() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let model = configuration.bind(&decoder).unwrap();
+        let inputs = test_inputs(&[&[11, 42]], 0);
+
+        // The second pass restarts from exactly the same prelude state as the first one.
+        let (hidden, taps) = model.hidden_states_with_taps(&inputs, &[2, 5, 6, 12]).unwrap();
+        assert_eq!(taps.len(), 4);
+        assert_eq!(taps[0], taps[2]);
+        assert_ne!(taps[0], taps[1]);
+        assert_eq!(taps[3], hidden);
+        for invalid in [vec![2, 2], vec![5, 2], vec![13]] {
+            assert!(matches!(
+                model.hidden_states_with_taps(&inputs, &invalid),
+                Err(ProgramError::InvalidArgument { message })
+                    if message == "expected increasing tap indices in `0..=12`"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_inkling2_model_extend() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let model = configuration.bind(&decoder).unwrap();
+        let inputs = test_inputs(&[&[11, 42, 7, 30, 5, 9, 13, 2, 57, 15], &[8, 14, 24, 10]], 0);
+        let reference = model.hidden_states(&inputs).unwrap();
+        let empty = Inkling2Cache::zeros(&configuration, 2, 10).unwrap();
+
+        // The second row stops at the first inactive slot. A prefill can skip prediction altogether.
+        let tokens = Array::matrix(2, 3, vec![11, 42, 7, 8, -1, -1]).unwrap();
+        let active = Array::matrix(2, 3, vec![true, true, true, true, false, true]).unwrap();
+        let rows = Array::vector(Vec::<i32>::new()).unwrap();
+        let (selected, cache) = model.extend(&tokens, &active, &empty, &rows).unwrap();
+        assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![3, 1]);
+        assert_eq!(selected.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [0, 32]));
+
+        // Wrap the local ring twice within a chunk and select both early and late predictions.
+        let tokens = Array::matrix(2, 6, vec![30, 5, 9, 13, 2, 57, 14, 24, 0, 0, 0, 0]).unwrap();
+        let active = Array::matrix(2, 6, (0..12).map(|i| i < 8).collect::<Vec<_>>()).unwrap();
+        let embeddings = decoder.embeddings(&configuration, &tokens).unwrap();
+        let rows = Array::vector(vec![0i32, 5, 7, 8]).unwrap();
+        let (selected, cache) = model.extend_from_embeddings(&embeddings, &active, &cache, &rows).unwrap();
+        assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![9, 3]);
+        let selected = selected.elements::<f32>().unwrap();
+        for (row, position) in [3, 8, 12].into_iter().enumerate() {
+            assert_close(&selected[row * 32..(row + 1) * 32], &position_values(&reference, position), 1e-4);
+        }
+        assert_eq!(&selected[96..], &[0.0; 32]);
+
+        // The next step sees both the retained keys and all convolution histories, even for the shorter row.
+        let tokens = Array::matrix(2, 1, vec![15, 10]).unwrap();
+        let active = Array::matrix(2, 1, vec![true, true]).unwrap();
+        let rows = Array::vector(vec![0i32, 1]).unwrap();
+        let (selected, cache) = model.extend(&tokens, &active, &cache, &rows).unwrap();
+        assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![10, 4]);
+        let selected = selected.elements::<f32>().unwrap();
+        assert_close(&selected[..32], &position_values(&reference, 9), 1e-4);
+        assert_close(&selected[32..], &position_values(&reference, 13), 1e-4);
+    }
+
+    #[test]
+    fn test_inkling2_model_score() {
+        // Small visits each layer once. Mini runs its core three times. Predict across a chunk boundary
+        // and compare the score of the continuation with the full vocabulary distribution.
+        for passes in [1, 3] {
+            let configuration = test_configuration_with_passes(passes);
+            let decoder = test_decoder(&configuration);
+            let model = configuration.bind(&decoder).unwrap();
+            let inputs = test_inputs(&[&[11, 42, 7]], 0);
+            let logits = position_values(&model.logits(&inputs).unwrap(), 1);
+            let expected = logits[7] - logits.iter().map(|value| value.exp()).sum::<f32>().ln();
+
+            let cache = Inkling2Cache::zeros(&configuration, 1, 3).unwrap();
+            let prefix = test_inputs(&[&[11, 42]], 0);
+            let rows = Array::vector(vec![1i32]).unwrap();
+            let (hidden, _) = model.extend(prefix.tokens(), prefix.valid(), &cache, &rows).unwrap();
+            let labels = Array::vector(vec![7i32]).unwrap();
+            let score = model.score(&hidden, &labels, 17).unwrap();
+            assert_close(&score.elements::<f32>().unwrap(), &[expected], 1e-4);
+        }
     }
 }

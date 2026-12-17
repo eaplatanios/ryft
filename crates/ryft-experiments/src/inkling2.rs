@@ -1,12 +1,9 @@
 //! Supervised training of the Inkling 2 text decoder on the XLA backend.
 //!
-//! An [`Inkling2Trainer`] owns everything that one training run keeps on the device, namely the parameters of an
-//! [`Inkling2Decoder`] and the state of an [`AdamW`] optimizer, together with one compiled function that performs a
-//! complete training step. The step computes the loss of [`Inkling2Decoder::loss`] and its gradients with respect to
-//! every parameter by reverse mode differentiation, turns the gradients into updates with the optimizer, and applies
-//! them. All of that is one program, so a step is a single execution on the device with no host round trip other than
-//! reading back the loss. The inputs of a step are the parameters, the optimizer state, and an [`Inkling2Batch`], and
-//! its outputs are the loss and the next parameters and optimizer state, which replace the previous ones.
+//! An [`Inkling2Trainer`] keeps an [`Inkling2Decoder`] and its [`AdamW`] state on one device. A single compiled
+//! step computes the weighted mean cross entropy of an [`Inkling2Batch`], differentiates it by reverse mode and
+//! applies the optimizer updates. The router selection biases remain fixed even when the optimizer applies weight
+//! decay. Only the loss comes back to the host. A batch with no supervision leaves all training state unchanged.
 //!
 //! The expert projections, which hold almost all parameters, are computed either at the floating-point compute data
 //! type of the decoder or in the block-scaled formats of the Inkling 2 releases with their mixed precision backward
@@ -19,10 +16,11 @@
 //! # Checkpoints
 //!
 //! Use [`Inkling2Trainer::checkpoint_context`] to create a [`Context`] for your array format and pass it to
-//! [`Checkpointer::new`]. [`Inkling2Trainer::save`] offers the current step, parameters and optimizer state to the
-//! checkpointer. Its policies decide whether to save the step and which older checkpoints to keep.
-//! [`Inkling2Trainer::load`] resumes training from a saved step. An [`XlaArrayHandler`] transfers arrays between the
-//! device and storage one at a time, so the entire state need not fit in host memory.
+//! [`Checkpointer::new`]. [`Inkling2Trainer::save`] offers the current step, parameters, optimizer state, seed and
+//! precision settings to the checkpointer. Its policies decide whether to save the step and which checkpoints to keep.
+//! [`Inkling2Trainer::load`] restores the saved seed and checks the precision settings. The caller supplies the same
+//! optimizer hyperparameters and resumes the data stream. An [`XlaArrayHandler`] transfers one array at a time, so
+//! the entire state need not fit in host memory.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,17 +28,20 @@ use std::time::Instant;
 
 use ryft_checkpoints::{
     ArrayFormat, CheckpointError, Checkpointer, Context, ParameterHandler, ParameterizedHandler, SaveOptions,
-    StepMetadata, XlaArrayHandler,
+    XlaArrayHandler,
 };
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
-    ParameterizedFamily, ProgramError, ProjectedContext, RandomAlgorithm, Value,
+    ParameterizedFamily, ProgramError, ProjectedContext, RandomAlgorithm, Typed, Value, ZeroLike,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
-use ryft_models::experts::{BlockScaledExpertProjector, BlockScaledProjections, FloatingExpertProjector};
-use ryft_models::inkling2::{Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Inputs};
+use ryft_models::{
+    BlockScaledExpertProjector, BlockScaledProjections, DecoderInputs, Inkling2Configuration,
+    Inkling2ConfigurationError, Inkling2Decoder, Targets,
+};
 use ryft_optimizers::{AdamW, AdamWState, Optimizer, OptimizerError, UpdateArguments, apply_updates};
 use ryft_xla::{Array, ArrayCompilationTracer, CompilationOptions, Error as XlaError, Session, jit};
+use serde_json::json;
 use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
@@ -63,6 +64,9 @@ pub enum Inkling2TrainingError {
     #[error(transparent)]
     Configuration(#[from] Inkling2ConfigurationError),
 
+    #[error("the trainer has no parameters because an earlier step failed")]
+    MissingState,
+
     #[error("invalid Inkling 2 training batch: {message}")]
     InvalidBatch { message: String },
 }
@@ -71,14 +75,14 @@ pub enum Inkling2TrainingError {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Inkling2ExpertPrecision {
     /// Expert projections are floating-point contractions at the compute data type of the decoder, with ordinary
-    /// gradients (refer to [`FloatingExpertProjector`]).
+    /// gradients (refer to [`ryft_models::FloatingExpertProjector`]).
     Floating,
 
     /// Expert projections follow the mixed precision recipe of the Inkling 2 models. The forward pass contracts `NVFP4`
     /// values in the leading layers and `MXFP8` values in the remaining ones, and the backward pass contracts `MXFP8`
     /// values that are quantized again with stochastic rounding (refer to [`BlockScaledExpertProjector`]). The number
-    /// of tokens of a batch must be a multiple of 32, and the backend must support the narrow element types of both
-    /// formats.
+    /// of tokens, the hidden size and the expert size must all be multiples of 32, and the backend must support
+    /// the narrow element types of both formats.
     BlockScaled,
 }
 
@@ -88,38 +92,29 @@ pub enum Inkling2ExpertPrecision {
 #[ryft(crate = "ryft_core")]
 pub struct Inkling2Batch<P: Parameter> {
     /// Inputs of the decoder.
-    inputs: Inkling2Inputs<P>,
+    inputs: DecoderInputs<P>,
 
-    /// Next token identifiers, as an `i32` array of shape `[batch, sequence]`.
-    labels: P,
-
-    /// Supervision weights, as an `f32` array of shape `[batch, sequence]`.
-    weights: P,
+    /// Next token labels and supervision weights, aligned with the decoder inputs.
+    targets: Targets<P>,
 }
 
 impl<P: Parameter> Inkling2Batch<P> {
-    /// Creates a new [`Inkling2Batch`].
+    /// Creates a training batch, e.g., from the result of [`DecoderInputs::pack`].
     #[inline]
-    pub fn new(inputs: Inkling2Inputs<P>, labels: P, weights: P) -> Self {
-        Self { inputs, labels, weights }
+    pub fn new(inputs: DecoderInputs<P>, targets: Targets<P>) -> Self {
+        Self { inputs, targets }
     }
 
     /// Returns the inputs of the decoder.
     #[inline]
-    pub fn inputs(&self) -> &Inkling2Inputs<P> {
+    pub fn inputs(&self) -> &DecoderInputs<P> {
         &self.inputs
     }
 
-    /// Returns the next token identifiers.
+    /// Returns the next token labels and supervision weights.
     #[inline]
-    pub fn labels(&self) -> &P {
-        &self.labels
-    }
-
-    /// Returns the supervision weights.
-    #[inline]
-    pub fn weights(&self) -> &P {
-        &self.weights
+    pub fn targets(&self) -> &Targets<P> {
+        &self.targets
     }
 }
 
@@ -132,7 +127,7 @@ impl Inkling2Batch<HostArray> {
     /// # Errors
     ///
     /// Returns [`Inkling2TrainingError::InvalidBatch`] if the batch would be empty or would have no supervised
-    /// position.
+    /// position, or if its dimensions exceed the limits of the decoder.
     pub fn synthetic(
         configuration: &Inkling2Configuration,
         batch_size: usize,
@@ -145,6 +140,14 @@ impl Inkling2Batch<HostArray> {
                     "a synthetic batch needs at least one sequence of at least two tokens but got {batch_size} \
                      sequences of {sequence_length} tokens",
                 ),
+            });
+        }
+
+        if sequence_length > configuration.maximum_sequence_length()
+            || batch_size.checked_mul(sequence_length).is_none_or(|count| count > i32::MAX as usize)
+        {
+            return Err(Inkling2TrainingError::InvalidBatch {
+                message: format!("synthetic batch of shape [{batch_size}, {sequence_length}] exceeds decoder limits"),
             });
         }
 
@@ -169,15 +172,45 @@ impl Inkling2Batch<HostArray> {
         let shape = [batch_size, sequence_length];
         let integers = |values: &[i32]| HostArray::from_elements(ArrayType::new_static(DataType::I32, shape), values);
         Ok(Self {
-            inputs: Inkling2Inputs::new(
+            inputs: DecoderInputs::new(
                 integers(&tokens)?,
                 integers(&positions)?,
                 integers(&vec![0; count])?,
                 HostArray::from_elements(ArrayType::new_static(DataType::Boolean, shape), &vec![true; count])?,
             ),
-            labels: integers(&labels)?,
-            weights: HostArray::from_elements(ArrayType::new_static(DataType::F32, shape), &weights)?,
+            targets: Targets::new(
+                integers(&labels)?,
+                HostArray::from_elements(ArrayType::new_static(DataType::F32, shape), &weights)?,
+            ),
         })
+    }
+
+    /// Checks the batch before donating any device buffers and returns whether the batch contains supervision.
+    fn validate(
+        &self,
+        configuration: &Inkling2Configuration,
+        expert_precision: Inkling2ExpertPrecision,
+    ) -> Result<bool, Inkling2TrainingError> {
+        let vocabulary = configuration.usable_vocabulary_size();
+        let (batch, length) = self.inputs.validate_documents(vocabulary)?;
+        self.targets.validate_labels(&self.inputs, vocabulary)?;
+        let weights = self.targets.weights().elements::<f32>()?;
+        if length > configuration.maximum_sequence_length() {
+            return Err(Inkling2TrainingError::InvalidBatch {
+                message: format!("sequence length {length} exceeds the context of the decoder"),
+            });
+        }
+
+        let supervised = weights.iter().any(|&weight| weight > 0.0);
+        if supervised
+            && expert_precision == Inkling2ExpertPrecision::BlockScaled
+            && !(batch * length).is_multiple_of(32)
+        {
+            return Err(Inkling2TrainingError::InvalidBatch {
+                message: "block-scaled expert projections require a multiple of 32 tokens".to_string(),
+            });
+        }
+        Ok(supervised)
     }
 }
 
@@ -208,7 +241,7 @@ impl Inkling2StepReport {
         self.seconds
     }
 
-    /// Returns whether the step compiled its program.
+    /// Returns whether the dispatcher requested a new compilation for this batch shape.
     #[inline]
     pub fn compiled(&self) -> bool {
         self.compiled
@@ -238,8 +271,14 @@ pub struct Inkling2Trainer<'o> {
     /// Handler that moves arrays between the host and the single device mesh on which the parameters live.
     array_handler: XlaArrayHandler,
 
-    /// Compiled training step.
-    step: Box<dyn 'o + Fn(StepInputs<Array>) -> Result<StepOutputs<Array>, XlaError>>,
+    /// Decoder settings for checking the inputs of each step before donation.
+    configuration: Inkling2Configuration,
+
+    /// Numerical recipe used by the compiled step.
+    expert_precision: Inkling2ExpertPrecision,
+
+    /// Compiled training step and whether it needed a new specialization.
+    step: Box<dyn 'o + Fn(StepInputs<Array>) -> Result<(StepOutputs<Array>, bool), XlaError>>,
 
     /// Parameters of the decoder and state of the optimizer, which are [`None`] only while a step is running or
     /// after a step failed.
@@ -266,8 +305,8 @@ impl<'o> Inkling2Trainer<'o> {
     ///
     /// # Errors
     ///
-    /// Returns an [`Inkling2TrainingError`] if the configuration is invalid, if a parameter cannot be uploaded, or if
-    /// the optimizer cannot initialize its state.
+    /// Returns an [`Inkling2TrainingError`] if the configuration, decoder or precision settings are incompatible,
+    /// a parameter cannot be uploaded or the optimizer cannot initialize its state.
     pub fn new(
         session: &'o Session,
         configuration: Inkling2Configuration,
@@ -276,9 +315,25 @@ impl<'o> Inkling2Trainer<'o> {
         expert_precision: Inkling2ExpertPrecision,
         seed: u64,
     ) -> Result<Self, Inkling2TrainingError> {
-        configuration.validate()?;
+        if expert_precision == Inkling2ExpertPrecision::BlockScaled
+            && (!configuration.hidden_size().is_multiple_of(32) || !configuration.expert_size().is_multiple_of(32))
+        {
+            return Err(Inkling2ConfigurationError::Invalid {
+                message: "block-scaled training requires hidden and expert sizes divisible by 32".to_string(),
+            }
+            .into());
+        }
+        configuration.bind(&decoder)?;
+        if decoder.parameters().any(|parameter| parameter.r#type().data_type() != DataType::F32) {
+            return Err(ProgramError::InvalidArgument {
+                message: "Inkling 2 training requires f32 master parameters".to_string(),
+            }
+            .into());
+        }
+
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).map_err(XlaError::from)?])?;
         let array_handler = XlaArrayHandler::new(session, mesh.clone());
+
         // The optimizer state is initialized on the host and uploaded with the parameters, so that constructing a
         // trainer executes nothing on the device.
         let optimizer_state: Inkling2OptimizerState<HostArray> = optimizer.initialize(&decoder)?;
@@ -290,41 +345,43 @@ impl<'o> Inkling2Trainer<'o> {
         let donation = (
             decoder.parameter_structure().map_parameters(|_| true).map_err(XlaError::from)?,
             optimizer_state.parameter_structure().map_parameters(|_| true).map_err(XlaError::from)?,
-            Inkling2Batch::new(Inkling2Inputs::new(false, false, false, false), false, false),
+            Inkling2Batch::new(DecoderInputs::new(false, false, false, false), Targets::new(false, false)),
             false,
         );
+
+        let settings = configuration.clone();
         let projections = BlockScaledProjections::<ProjectedContext<Session, ArrayType>>::new()?;
         let dispatcher = jit::<(), StepInputs<ArrayType>, StepOutputs<ArrayType>, _>(
             move |(), (decoder, optimizer_state, batch, random_state): StepInputs<ArrayCompilationTracer>| {
-                let domain = batch.labels.domain();
-                let compute_type = configuration.compute_type();
+                let domain = batch.targets.labels().domain();
                 let (loss, gradients) =
                     domain.differentiate_at(decoder.clone()).with_captures((batch, random_state)).value_and_gradient(
                         |decoder, (batch, random_state): (Inkling2Batch<_>, _)| match expert_precision {
-                            Inkling2ExpertPrecision::Floating => decoder.loss(
-                                &configuration,
-                                &FloatingExpertProjector::new(compute_type),
-                                &batch.inputs,
-                                &batch.labels,
-                                &batch.weights,
-                            ),
-                            Inkling2ExpertPrecision::BlockScaled => decoder.loss(
-                                &configuration,
-                                &BlockScaledExpertProjector::new(
+                            Inkling2ExpertPrecision::Floating => {
+                                configuration.bind(&decoder)?.loss(&batch.inputs, &batch.targets)
+                            }
+                            Inkling2ExpertPrecision::BlockScaled => {
+                                let projector = BlockScaledExpertProjector::new(
                                     &projections,
                                     configuration.nvfp4_layer_count(),
-                                    compute_type,
+                                    configuration.compute_type(),
                                     random_state,
-                                ),
-                                &batch.inputs,
-                                &batch.labels,
-                                &batch.weights,
-                            ),
+                                );
+                                decoder.bind(&configuration, projector)?.loss(&batch.inputs, &batch.targets)
+                            }
                         },
                     )?;
-                let (updates, optimizer_state) = optimizer
+
+                // Selection biases have no gradient but weight decay could still move them. Mask the final update
+                // so that the optimizer's own decay mask continues to apply to every trainable leaf.
+                let (mut updates, optimizer_state) = optimizer
                     .update(gradients, optimizer_state, &decoder, &UpdateArguments::new())
                     .map_err(training_step_error)?;
+                for (path, update) in updates.named_parameters_mut() {
+                    if !Inkling2Configuration::is_trainable_parameter(&path) {
+                        *update = update.zero_like()?;
+                    }
+                }
                 let decoder = apply_updates(decoder, updates).map_err(training_step_error)?;
                 Ok((loss, decoder, optimizer_state))
             },
@@ -334,7 +391,13 @@ impl<'o> Inkling2Trainer<'o> {
         Ok(Self {
             session,
             array_handler,
-            step: Box::new(move |inputs| dispatcher.execute((), inputs)),
+            configuration: settings,
+            expert_precision,
+            step: Box::new(move |inputs| {
+                let requests = dispatcher.statistics().compilation_requests;
+                let outputs = dispatcher.execute((), inputs)?;
+                Ok((outputs, dispatcher.statistics().compilation_requests != requests))
+            }),
             state: Some((decoder, optimizer_state)),
             seed,
             step_count: 0,
@@ -353,8 +416,8 @@ impl<'o> Inkling2Trainer<'o> {
         self.step_count
     }
 
-    /// Returns the current parameters of the decoder on the device, or [`None`] after a step failed, because a
-    /// failed step leaves the donated parameters in an unspecified state.
+    /// Returns the current device parameters, or [`None`] after a failure following buffer donation.
+    /// Validation and upload errors preserve the state.
     #[inline]
     pub fn decoder(&self) -> Option<&Inkling2Decoder<Array>> {
         self.state.as_ref().map(|(decoder, _)| decoder)
@@ -389,15 +452,13 @@ impl<'o> Inkling2Trainer<'o> {
         checkpointer: &mut Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         loss: Option<f32>,
     ) -> Result<bool, Inkling2TrainingError> {
-        let Some(state) = &self.state else {
-            return Err(Inkling2TrainingError::InvalidBatch {
-                message: "the trainer has no parameters because an earlier step failed".to_string(),
-            });
-        };
+        let state = self.state.as_ref().ok_or(Inkling2TrainingError::MissingState)?;
         let options = match loss {
             Some(loss) => SaveOptions::new().with_metrics(BTreeMap::from([("loss".to_string(), f64::from(loss))])),
             None => SaveOptions::new(),
         };
+        let options =
+            options.with_custom_metadata(json!({ "seed": self.seed, "precision": self.precision_metadata() }));
         Ok(checkpointer.save(self.step_count as u64, state, &options)?)
     }
 
@@ -410,48 +471,63 @@ impl<'o> Inkling2Trainer<'o> {
     ///
     /// Returns an [`Inkling2TrainingError`] if the trainer has no parameters to take the structure and array types of
     /// the state from, because an earlier step failed, or if the checkpoint does not exist or does not hold a state of
-    /// that structure.
+    /// that structure, a seed and matching precision settings. The caller must supply the same optimizer settings.
     pub fn load(
         &mut self,
         checkpointer: &mut Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         step: Option<u64>,
     ) -> Result<u64, Inkling2TrainingError> {
-        let Some(state) = &self.state else {
-            return Err(Inkling2TrainingError::InvalidBatch {
-                message: "the trainer has no parameters because an earlier step failed".to_string(),
-            });
-        };
-        let step = match step.or(checkpointer.latest().map(StepMetadata::step)) {
-            Some(step) => step,
-            None => {
-                return Err(CheckpointError::MissingCheckpoint {
-                    message: format!("`{}` holds no checkpoint", checkpointer.directory()),
-                }
-                .into());
+        let state = self.state.as_ref().ok_or(Inkling2TrainingError::MissingState)?;
+        checkpointer.wait()?;
+        let checkpoint = match step {
+            Some(step) => checkpointer.checkpoints().iter().find(|checkpoint| checkpoint.step() == step),
+            None => checkpointer.latest(),
+        }
+        .ok_or_else(|| CheckpointError::MissingCheckpoint {
+            message: match step {
+                Some(step) => format!("missing step {step} in `{}`", checkpointer.directory()),
+                None => format!("`{}` holds no checkpoint", checkpointer.directory()),
+            },
+        })?;
+        let step = checkpoint.step();
+        let metadata = checkpoint.custom_metadata();
+        let seed = metadata["seed"].as_u64().ok_or_else(|| CheckpointError::InvalidManifest {
+            message: "the Inkling 2 checkpoint lacks a valid training seed".to_string(),
+        })?;
+        if metadata["precision"] != self.precision_metadata() {
+            return Err(CheckpointError::ManifestMismatch {
+                message: "the checkpoint and trainer use different Inkling 2 precision settings".to_string(),
             }
-        };
+            .into());
+        }
+
         let structure = state
             .clone()
             .map_parameters(|array| ArrayType::new(array.data_type(), array.shape().into()))
             .map_err(CheckpointError::from)?;
         self.state = Some(checkpointer.load(Some(step), structure)?);
+        self.seed = seed;
         self.step_count = step as usize;
         Ok(step)
     }
 
     /// Runs one training step on `batch` and returns its [`Inkling2StepReport`]. The reported duration covers
     /// uploading the batch, executing the step, and reading back the loss, which waits for the step to finish.
+    /// The loss is the weighted mean across all positions. A batch with zero total weight returns zero loss
+    /// and duration and leaves the parameters, optimizer state and step count unchanged.
     ///
     /// # Errors
     ///
-    /// Returns an [`Inkling2TrainingError`] if the batch cannot be uploaded, if the step fails to compile or execute,
+    /// Returns an [`Inkling2TrainingError`] if the batch is invalid, if upload, compilation or execution fails,
     /// or if an earlier step failed.
     pub fn step(&mut self, batch: &Inkling2Batch<HostArray>) -> Result<Inkling2StepReport, Inkling2TrainingError> {
-        let Some((decoder, optimizer_state)) = self.state.take() else {
-            return Err(Inkling2TrainingError::InvalidBatch {
-                message: "the trainer has no parameters because an earlier step failed".to_string(),
-            });
-        };
+        if self.state.is_none() {
+            return Err(Inkling2TrainingError::MissingState);
+        }
+        if !batch.validate(&self.configuration, self.expert_precision)? {
+            return Ok(Inkling2StepReport { loss: 0.0, seconds: 0.0, compiled: false });
+        }
+
         let start = Instant::now();
         let batch = upload(&self.array_handler, batch.clone())?;
 
@@ -459,7 +535,9 @@ impl<'o> Inkling2Trainer<'o> {
         let random_state =
             HostArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[self.seed, self.step_count as u64])?;
         let random_state = upload(&self.array_handler, random_state)?;
-        let (loss, decoder, optimizer_state) = (self.step)((decoder, optimizer_state, batch, random_state))?;
+        let (decoder, optimizer_state) = self.state.take().ok_or(Inkling2TrainingError::MissingState)?;
+        let ((loss, decoder, optimizer_state), compiled) =
+            (self.step)((decoder, optimizer_state, batch, random_state))?;
         let loss = loss.copy_to_host_bytes()?;
         let seconds = start.elapsed().as_secs_f64();
         let loss = f32::from_ne_bytes(loss.as_slice().try_into().map_err(|_| Inkling2TrainingError::InvalidBatch {
@@ -467,7 +545,19 @@ impl<'o> Inkling2Trainer<'o> {
         })?);
         self.state = Some((decoder, optimizer_state));
         self.step_count += 1;
-        Ok(Inkling2StepReport { loss, seconds, compiled: self.step_count == 1 })
+        Ok(Inkling2StepReport { loss, seconds, compiled })
+    }
+
+    /// Numerical settings required to replay a saved step. The optimizer hyperparameters remain caller-owned.
+    fn precision_metadata(&self) -> serde_json::Value {
+        json!({
+            "compute_type": self.configuration.compute_type().to_string(),
+            "experts": match self.expert_precision {
+                Inkling2ExpertPrecision::Floating => "floating",
+                Inkling2ExpertPrecision::BlockScaled => "block_scaled",
+            },
+            "nvfp4_layer_count": self.configuration.nvfp4_layer_count(),
+        })
     }
 }
 
@@ -522,21 +612,31 @@ mod tests {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let decoder = Inkling2Decoder::random(&configuration, 1).unwrap();
         let batch = Inkling2Batch::synthetic(&configuration, 1, 32, 2).unwrap();
-        let optimizer = AdamW::new(3e-3).with_weight_decay(0.0).unwrap();
+        let optimizer = AdamW::new(3e-3).with_weight_decay(0.1).unwrap();
         let mut trainer =
             Inkling2Trainer::new(&session, configuration, decoder, optimizer, expert_precision, 3).unwrap();
+
+        // The selection biases have no gradient and must stay fixed even under weight decay.
+        let biases = |decoder: &Inkling2Decoder<Array>| {
+            decoder
+                .named_parameters()
+                .filter(|(path, _)| !Inkling2Configuration::is_trainable_parameter(path))
+                .map(|(_, value)| value.copy_to_host_bytes().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let initial = biases(trainer.decoder().unwrap());
+        assert_eq!(initial.len(), 8);
         let reports = (0..steps).map(|_| trainer.step(&batch).unwrap()).collect::<Vec<_>>();
         assert_eq!(trainer.step_count(), steps);
-        assert!(trainer.decoder().is_some());
+        assert_eq!(biases(trainer.decoder().unwrap()), initial);
         reports
     }
 
     #[test]
     fn test_inkling2_batch_new() {
-        let batch = Inkling2Batch::new(Inkling2Inputs::new(1, 2, 3, 4), 5, 6);
-        assert_eq!(batch.inputs(), &Inkling2Inputs::new(1, 2, 3, 4));
-        assert_eq!(batch.labels(), &5);
-        assert_eq!(batch.weights(), &6);
+        let batch = Inkling2Batch::new(DecoderInputs::new(1, 2, 3, 4), Targets::new(5, 6));
+        assert_eq!(batch.inputs(), &DecoderInputs::new(1, 2, 3, 4));
+        assert_eq!(batch.targets(), &Targets::new(5, 6));
     }
 
     #[test]
@@ -551,8 +651,11 @@ mod tests {
         assert_eq!(batch.inputs().valid().elements::<bool>().unwrap(), vec![true; 6]);
 
         // Every position is supervised with the token that follows it, except the last position of a sequence.
-        assert_eq!(batch.labels().elements::<i32>().unwrap(), vec![tokens[1], tokens[2], 0, tokens[4], tokens[5], 0]);
-        assert_eq!(batch.weights().elements::<f32>().unwrap(), vec![1.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(
+            batch.targets().labels().elements::<i32>().unwrap(),
+            vec![tokens[1], tokens[2], 0, tokens[4], tokens[5], 0]
+        );
+        assert_eq!(batch.targets().weights().elements::<f32>().unwrap(), vec![1.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
         assert_eq!(batch, Inkling2Batch::synthetic(&configuration, 2, 3, 7).unwrap());
 
         assert!(matches!(
@@ -561,6 +664,30 @@ mod tests {
                 if message == "a synthetic batch needs at least one sequence of at least two tokens but got 1 \
                                sequences of 1 tokens",
         ));
+    }
+
+    #[test]
+    fn test_inkling2_batch_validate() {
+        let configuration = test_configuration();
+        let inputs = DecoderInputs::new(
+            HostArray::matrix(1, 3, vec![0i32, 1, -1]).unwrap(),
+            HostArray::matrix(1, 3, vec![0i32, 1, 0]).unwrap(),
+            HostArray::matrix(1, 3, vec![1i32, 1, 2]).unwrap(),
+            HostArray::matrix(1, 3, vec![true, true, false]).unwrap(),
+        );
+        let batch = |weights| {
+            let targets = Targets::new(
+                HostArray::matrix(1, 3, vec![1i32, -1, 0]).unwrap(),
+                HostArray::matrix(1, 3, weights).unwrap(),
+            );
+            Inkling2Batch::new(inputs.clone(), targets)
+        };
+
+        let valid = batch(vec![0.25f32, 0.0, 0.0]);
+        assert!(valid.validate(&configuration, Inkling2ExpertPrecision::Floating).unwrap());
+        assert!(valid.validate(&configuration, Inkling2ExpertPrecision::BlockScaled).is_err());
+        let padding = batch(vec![0.25, 0.0, 0.5]);
+        assert!(padding.validate(&configuration, Inkling2ExpertPrecision::Floating).is_err());
     }
 
     #[test]
@@ -606,7 +733,27 @@ mod tests {
         let continued = (0..2).map(|_| trainer.step(&batch).unwrap().loss()).collect::<Vec<_>>();
         assert_eq!(trainer.step_count(), 6);
 
+        // Changing the precision recipe would silently change the resumed training trajectory.
+        trainer.expert_precision = Inkling2ExpertPrecision::BlockScaled;
+        assert!(matches!(
+            trainer.load(&mut checkpointer, None),
+            Err(Inkling2TrainingError::Checkpoint(CheckpointError::ManifestMismatch { .. })),
+        ));
+        assert_eq!(trainer.step_count(), 6);
+        trainer.expert_precision = Inkling2ExpertPrecision::Floating;
+        trainer.seed = 123;
         assert_eq!(trainer.load(&mut checkpointer, None).unwrap(), 4);
+        assert_eq!(trainer.seed, 3);
+
+        // Neither an invalid batch nor one without supervision should advance AdamW or donate the state.
+        let mut skipped = batch.clone();
+        skipped.targets =
+            Targets::new(batch.targets.labels().clone(), HostArray::matrix(1, 32, vec![-1f32; 32]).unwrap());
+        assert!(trainer.step(&skipped).is_err());
+        skipped.targets =
+            Targets::new(batch.targets.labels().clone(), HostArray::matrix(1, 32, vec![0f32; 32]).unwrap());
+        let report = trainer.step(&skipped).unwrap();
+        assert_eq!(report, Inkling2StepReport { loss: 0.0, seconds: 0.0, compiled: false });
         assert_eq!(trainer.step_count(), 4);
         let repeated = (0..2).map(|_| trainer.step(&batch).unwrap().loss()).collect::<Vec<_>>();
         assert_eq!(repeated, continued);

@@ -8,8 +8,10 @@
 //! Precision is explicit throughout. Every function states the data type that it computes in and the data type of its
 //! result, because the models built from these functions pin where values are rounded to a narrower type.
 
+use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, ArrayMemberType, ArrayOperations, DataType, Div, DotDimensionNumbers, Max, Mul, ProgramError, ReductionKind,
+    Add, Array, ArrayMemberType, ArrayOperations, DataType, Div, DotDimensionNumbers, Max, Mul, ProgramError,
+    ReductionKind, Sub,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -25,12 +27,9 @@ where
 {
     let r#type = value.r#type();
     let array_type = r#type.as_array_type()?;
-    array_type
-        .static_shape()
-        .map(|shape| shape.dimensions().to_vec())
-        .ok_or_else(|| ProgramError::InvalidArgument {
-            message: format!("expected a value with a static shape but got one of type `{array_type}`"),
-        })
+    array_type.static_dimensions().ok_or_else(|| ProgramError::InvalidArgument {
+        message: format!("expected a value with a static shape but got one of type `{array_type}`"),
+    })
 }
 
 /// Multiplies every element of `value` by the constant `factor`, keeping the data type of `value`.
@@ -56,7 +55,12 @@ pub fn linear<V: ArrayOperations>(
 where
     V::Type: ArrayMemberType,
 {
-    let rank = static_shape(input)?.len();
+    let rank = input.r#type().as_array_type()?.rank();
+    if rank == 0 || weight.r#type().as_array_type()?.rank() != 2 {
+        return Err(ProgramError::InvalidArgument {
+            message: "a linear projection requires a trailing input dimension and a weight matrix".to_string(),
+        });
+    }
     let dimensions = DotDimensionNumbers::new(vec![rank - 1], vec![1], Vec::new(), Vec::new());
     input.convert_element_type(compute_type)?.dot_with_accumulation_type(
         &weight.convert_element_type(compute_type)?,
@@ -80,7 +84,20 @@ where
 {
     let input = input.convert_element_type(DataType::F32)?;
     let mut shape = static_shape(&input)?;
-    let axis = shape.len() - 1;
+    let axis = vector_axis(&shape)?;
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(ProgramError::InvalidArgument {
+            message: "normalization epsilon must be finite and nonnegative".to_string(),
+        });
+    }
+    if let Some(weight) = weight
+        && static_shape(weight)? != [shape[axis]]
+    {
+        return Err(ProgramError::InvalidArgument {
+            message: format!("expected normalization gain of shape `[{}]`", shape[axis]),
+        });
+    }
+
     shape[axis] = 1;
     let mean_square = Mul::mul(&input, &input)?.reduce_mean(&[axis])?.reshape(shape)?;
     let normalized = Mul::mul(&input, &Add::add(&mean_square, &mean_square.fill_like(epsilon)?)?.rsqrt()?)?;
@@ -90,9 +107,44 @@ where
     }
 }
 
-/// Soft caps `input` to the open interval `(-cap, cap)` by computing `cap · tanh(input / cap)` at the data type of
+/// Centers each vector on its trailing axis before normalizing it by its root mean square. Applies a gain and
+/// bias of shape `[width]` and returns the result in `f32`. A positive `epsilon` stabilizes constant vectors.
+pub fn layer_norm<V: ArrayOperations>(input: &V, weight: &V, bias: &V, epsilon: f64) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let input = input.convert_element_type(DataType::F32)?;
+    let mut shape = static_shape(&input)?;
+    let axis = vector_axis(&shape)?;
+    if static_shape(bias)? != [shape[axis]] {
+        return Err(ProgramError::InvalidArgument {
+            message: format!("expected layer normalization bias of shape `[{}]`", shape[axis]),
+        });
+    }
+    shape[axis] = 1;
+    let mean = input.reduce_mean(&[axis])?.reshape(shape)?;
+    let normalized = rms_norm(&Sub::sub(&input, &mean)?, Some(weight), epsilon)?;
+    Add::add(&normalized, &bias.convert_element_type(DataType::F32)?)
+}
+
+/// Applies the Gaussian error linear unit at the input precision. With `approximate` enabled, uses the cubic
+/// approximation based on the hyperbolic tangent. Otherwise evaluates the normal cumulative distribution via `erf`.
+pub fn gelu<V: ArrayOperations>(input: &V, approximate: bool) -> Result<V, ProgramError> {
+    let factor = if approximate {
+        let cube = Mul::mul(&Mul::mul(input, input)?, input)?;
+        scale(&Add::add(input, &scale(&cube, 0.044715)?)?, std::f64::consts::FRAC_2_PI.sqrt())?.tanh()?
+    } else {
+        scale(input, std::f64::consts::FRAC_1_SQRT_2)?.erf()?
+    };
+    Mul::mul(&scale(input, 0.5)?, &Add::add(&factor, &factor.fill_like(1f32)?)?)
+}
+
+/// Soft caps `input` to the interval `[-cap, cap]` by computing `cap · tanh(input / cap)` at the data type of
 /// `input`. The function is close to the identity for magnitudes well below `cap`.
 pub fn softcap<V: ArrayOperations>(input: &V, cap: f64) -> Result<V, ProgramError> {
+    if !cap.is_finite() || cap <= 0.0 {
+        return Err(ProgramError::InvalidArgument { message: "soft cap must be finite and positive".to_string() });
+    }
     scale(&scale(input, 1.0 / cap)?.tanh()?, cap)
 }
 
@@ -112,13 +164,20 @@ where
     V::Type: ArrayMemberType,
 {
     let input = input.convert_element_type(DataType::F32)?;
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return Err(ProgramError::InvalidArgument {
+            message: "clipping threshold must be finite and positive".to_string(),
+        });
+    }
+    vector_axis(&static_shape(&input)?)?;
     let input = match gain {
         Some(gain) => Mul::mul(&input, &gain.convert_element_type(DataType::F32)?)?,
         None => input,
     };
     let mut shape = static_shape(&input)?;
-    let axis = shape.len() - 1;
+    let axis = vector_axis(&shape)?;
     shape[axis] = 1;
+
     // The square root has an infinite derivative at zero, which would multiply the zero cotangent of a zero vector
     // into a NaN value. Selecting a positive placeholder before the square root keeps both the value and the
     // gradient of that case at zero.
@@ -157,8 +216,19 @@ where
         return Err(ProgramError::InvalidArgument { message: "a residual read needs at least one source".to_string() });
     };
     let shape = static_shape(*first)?;
-    let axis = shape.len() - 1;
+    let axis = vector_axis(&shape)?;
     let size = shape[axis];
+    if static_shape(query)? != [size] {
+        return Err(ProgramError::InvalidArgument { message: format!("expected residual query of shape `[{size}]`") });
+    }
+    for source in &sources[1..] {
+        if static_shape(*source)? != shape {
+            return Err(ProgramError::InvalidArgument {
+                message: "residual sources must have identical shapes".to_string(),
+            });
+        }
+    }
+
     let mut logit_shape = shape.clone();
     logit_shape[axis] = 1;
 
@@ -193,7 +263,12 @@ pub fn delay<V: ArrayOperations>(input: &V, lag: usize) -> Result<V, ProgramErro
 where
     V::Type: ArrayMemberType,
 {
-    let length = static_shape(input)?[1];
+    let shape = static_shape(input)?;
+    let Some(&length) = shape.get(1) else {
+        return Err(ProgramError::InvalidArgument {
+            message: "a delay requires a sequence axis at index 1".to_string(),
+        });
+    };
     if lag == 0 {
         return Ok(input.clone());
     }
@@ -202,6 +277,52 @@ where
     }
     let zeros = input.slice_axis(1, 0, lag, 1)?.zero_like()?;
     zeros.concatenate_with([&input.slice_axis(1, 0, length - lag, 1)?], 1)
+}
+
+/// Identifies the final axis when each leading position holds a non-empty vector.
+fn vector_axis(shape: &[usize]) -> Result<usize, ProgramError> {
+    if shape.last().is_none_or(|&size| size == 0) {
+        return Err(ProgramError::InvalidArgument {
+            message: format!("expected a non-empty trailing dimension but got shape `{shape:?}`"),
+        });
+    }
+    Ok(shape.len() - 1)
+}
+
+/// Initializes an `f32` array uniformly around `center`. The name determines its stream independently of tree order.
+pub(crate) fn random_array(
+    specification: &ArraySpecification,
+    center: f32,
+    radius: f32,
+    seed: u64,
+) -> Result<Array, ProgramError> {
+    let name = specification.name();
+    let count = specification
+        .r#type()
+        .static_dimensions()
+        .and_then(|shape| shape.into_iter().try_fold(1usize, usize::checked_mul))
+        .ok_or_else(|| ProgramError::InvalidArgument {
+            message: format!("expected a representable static size for parameter `{name}`"),
+        })?;
+
+    // The stream of a leaf is a SplitMix64 generator whose state starts at the seed combined with the FNV-1a
+    // hash of the array name, and every value uses the upper 24 bits of one output.
+    let mut state = name
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+        ^ seed;
+    let values = (0..count)
+        .map(|_| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut output = state;
+            output = (output ^ (output >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            output = (output ^ (output >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            output ^= output >> 31;
+            let uniform = (output >> 40) as f32 / (1u32 << 24) as f32;
+            center + radius * (2.0 * uniform - 1.0)
+        })
+        .collect::<Vec<_>>();
+    Array::from_elements(specification.r#type().clone(), &values)
 }
 
 #[cfg(test)]
@@ -276,6 +397,29 @@ mod tests {
     }
 
     #[test]
+    fn test_rms_norm_invalid_shape() {
+        let input = array(&[1, 2], &[3., 4.]);
+        assert!(matches!(rms_norm(&input, Some(&input), 0.), Err(ProgramError::InvalidArgument { .. })));
+        assert!(matches!(rms_norm(&array(&[], &[1.]), None, 0.), Err(ProgramError::InvalidArgument { .. })));
+    }
+
+    #[test]
+    fn test_layer_norm() {
+        let input = array(&[2, 2], &[3., 5., 4., 4.]);
+        let gain = array(&[2], &[2., 3.]);
+        let bias = array(&[2], &[1., -1.]);
+        let output = layer_norm(&input, &gain, &bias, 3.).unwrap();
+        assert_close(&output, &[0., 0.5, 1., -1.], 1e-6);
+    }
+
+    #[test]
+    fn test_gelu() {
+        let input = array(&[3], &[-1., 0., 1.]);
+        assert_close(&gelu(&input, false).unwrap(), &[-0.15865526, 0., 0.8413447], 1e-6);
+        assert_close(&gelu(&input, true).unwrap(), &[-0.158808, 0., 0.841192], 1e-6);
+    }
+
+    #[test]
     fn test_softcap() {
         assert_close(
             &softcap(&array(&[3], &[0.0, 30.0, -1e6]), 30.0).unwrap(),
@@ -296,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_clip_norm_differentiation_at_zero() {
-        // A zero vector has a zero gradient instead of an undefined one, and other vectors are unaffected.
+        // The derivative of the guarded length at zero is zero, leaving the identity derivative of the input.
         let input = array(&[2, 2], &[0.0, 0.0, 0.3, 0.4]);
         let gradient = differentiate_at(input)
             .gradient(|input| clip_norm(&input, None, 2.5)?.reduce(&[0, 1], ReductionKind::Sum))
@@ -306,8 +450,7 @@ mod tests {
 
     #[test]
     fn test_residual_read() {
-        // Both sources normalize to unit vectors along the two axes, so the query `[4, 0]` gives the logits
-        // `4 / sqrt(2)` and `0`.
+        // RMS normalization gives both vectors length `sqrt(2)`. The scaled logits are 4 and 0.
         let first = array(&[1, 2], &[2.0, 0.0]);
         let second = array(&[1, 2], &[0.0, 3.0]);
         let query = array(&[2], &[4.0, 0.0]);

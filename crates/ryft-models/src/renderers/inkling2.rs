@@ -1,12 +1,10 @@
 //! [`Inkling2Renderer`], which implements [`Renderer`] for the conversation format of Inkling 2 models.
 
-use std::ops::Range;
-
-use crate::json::JsonValue;
 use crate::renderers::{
-    ContentPart, Conversation, Message, ReasoningEffort, RenderedConversation, Renderer, RendererError, Role, ToolCall,
+    ContentPart, Conversation, Media, Message, ReasoningEffort, RenderedConversation, Renderer, RendererError,
+    Rendering, Role, ToolCall, special_token,
 };
-use crate::tokenizers::{SpecialTokenHandling, TokenId, Tokenizer};
+use crate::{JsonValue, SpecialTokenHandling, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -35,8 +33,8 @@ use crate::tokenizers::{SpecialTokenHandling, TokenId, Tokenizer};
 ///   - The reasoning of an assistant message, if it is not empty, is a `<|content_thinking|>` block.
 ///   - Each text part is a `<|content_text|>` block, and each image part is a `<|content_image|>` block whose payload
 ///     consists of `token_count` `<|unused_200054|>` placeholder tokens. Images are only allowed in user and tool
-///     messages. An assistant message whose content is one empty text part has no content block when it has tool
-///     calls or reasoning.
+///     messages. When an assistant message has reasoning or tool calls, an empty scalar [`Message::text`] is
+///     omitted but an explicit empty [`ContentPart::Text`] still produces an empty block.
 ///   - Each tool call of an assistant message is a block with the header `<|message_model|>` followed by the function
 ///     name, the content token `<|content_invoke_tool_json|>`, and the payload `{"name":...,"args":{...}}`. The keys
 ///     of the arguments are sorted, and the values of the arguments are serialized compactly with their own keys in
@@ -67,27 +65,23 @@ pub struct Inkling2Renderer<T: Tokenizer> {
 impl<T: Tokenizer> Inkling2Renderer<T> {
     /// Creates an [`Inkling2Renderer`] that uses `tokenizer`, which must have all the special tokens of the format.
     pub fn new(tokenizer: T) -> Result<Self, RendererError> {
-        let token_id = |token: &str| {
-            tokenizer
-                .token_id(token)
-                .ok_or_else(|| RendererError::MissingSpecialToken { token: token.to_string() })
-        };
         let special_tokens = Inkling2SpecialTokens {
-            message_user: token_id("<|message_user|>")?,
-            message_model: token_id("<|message_model|>")?,
-            message_system: token_id("<|message_system|>")?,
-            message_tool: token_id("<|message_tool|>")?,
-            content_text: token_id("<|content_text|>")?,
-            content_image: token_id("<|content_image|>")?,
-            content_thinking: token_id("<|content_thinking|>")?,
-            content_xml: token_id("<|content_xml|>")?,
-            content_invoke_tool_json: token_id("<|content_invoke_tool_json|>")?,
-            content_invoke_tool_text: token_id("<|content_invoke_tool_text|>")?,
-            content_tool_error: token_id("<|content_tool_error|>")?,
-            end_message: token_id("<|end_message|>")?,
-            content_model_end_sampling: token_id("<|content_model_end_sampling|>")?,
-            image_placeholder: token_id("<|unused_200054|>")?,
+            message_user: special_token(&tokenizer, "<|message_user|>")?,
+            message_model: special_token(&tokenizer, "<|message_model|>")?,
+            message_system: special_token(&tokenizer, "<|message_system|>")?,
+            message_tool: special_token(&tokenizer, "<|message_tool|>")?,
+            content_text: special_token(&tokenizer, "<|content_text|>")?,
+            content_image: special_token(&tokenizer, "<|content_image|>")?,
+            content_thinking: special_token(&tokenizer, "<|content_thinking|>")?,
+            content_xml: special_token(&tokenizer, "<|content_xml|>")?,
+            content_invoke_tool_json: special_token(&tokenizer, "<|content_invoke_tool_json|>")?,
+            content_invoke_tool_text: special_token(&tokenizer, "<|content_invoke_tool_text|>")?,
+            content_tool_error: special_token(&tokenizer, "<|content_tool_error|>")?,
+            end_message: special_token(&tokenizer, "<|end_message|>")?,
+            content_model_end_sampling: special_token(&tokenizer, "<|content_model_end_sampling|>")?,
+            image_placeholder: special_token(&tokenizer, "<|unused_200054|>")?,
         };
+
         Ok(Self { tokenizer, special_tokens })
     }
 
@@ -161,7 +155,8 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         if !reasoning.is_empty() {
             self.render_block(rendering, &header, special_tokens.content_thinking, reasoning)?;
         }
-        let omit_content = matches!(message.content(), [ContentPart::Text(text)] if text.is_empty())
+
+        let omit_content = message.empty_string
             && role == Role::Assistant
             && (!message.tool_calls().is_empty() || !reasoning.is_empty());
         if !omit_content {
@@ -178,14 +173,21 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                                 ),
                             });
                         }
+
                         rendering.push_tokens(&header);
                         rendering.push_tokens(&[special_tokens.content_image]);
-                        rendering.push_image(special_tokens.image_placeholder, *token_count);
+                        rendering.push_media(Media::Image, special_tokens.image_placeholder, *token_count)?;
                         rendering.push_tokens(&[special_tokens.end_message]);
+                    }
+                    ContentPart::Audio { .. } | ContentPart::Video { .. } => {
+                        return Err(RendererError::InvalidConversation {
+                            message: "Inkling 2 accepts only text and images".to_string(),
+                        });
                     }
                 }
             }
         }
+
         for tool_call in message.tool_calls() {
             if !author.is_empty() && author != tool_call.name() {
                 return Err(RendererError::InvalidConversation {
@@ -195,6 +197,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                     ),
                 });
             }
+
             // `ToolCall::new` validates that the arguments form an object.
             let JsonValue::Object(arguments) = tool_call.arguments() else { unreachable!() };
             let mut arguments = arguments.clone();
@@ -208,6 +211,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             let payload = payload.to_json(false)?;
             self.render_block(rendering, &tool_call_header, special_tokens.content_invoke_tool_json, &payload)?;
         }
+
         if role == Role::Assistant {
             rendering.push_tokens(&[special_tokens.content_model_end_sampling]);
         }
@@ -228,7 +232,8 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
         let special_tokens = &self.special_tokens;
         let effort = thinking_effort(conversation.reasoning_effort())?;
-        let mut rendering = Rendering::default();
+        let mut rendering = Rendering::new(1_048_576);
+
         if !conversation.tools().is_empty() {
             let specifications = conversation
                 .tools()
@@ -237,8 +242,19 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
                     JsonValue::Object(vec![
                         ("description".to_string(), JsonValue::String(tool.description().to_string())),
                         ("name".to_string(), JsonValue::String(tool.name().to_string())),
-                        ("parameters".to_string(), tool.parameters().clone()),
-                        ("type".to_string(), JsonValue::String(tool.r#type().to_string())),
+                        (
+                            "parameters".to_string(),
+                            match tool.parameters() {
+                                JsonValue::Null => JsonValue::Object(Vec::new()),
+                                parameters => parameters.clone(),
+                            },
+                        ),
+                        (
+                            "type".to_string(),
+                            JsonValue::String(
+                                if tool.r#type().is_empty() { "function" } else { tool.r#type() }.to_string(),
+                            ),
+                        ),
                     ])
                 })
                 .collect();
@@ -247,6 +263,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
             let payload = JsonValue::Array(specifications).to_json(true)?;
             self.render_block(&mut rendering, &header, special_tokens.content_xml, &payload)?;
         }
+
         let effort_header = [special_tokens.message_system];
         let mut effort_rendered = false;
         for message in conversation.messages() {
@@ -259,7 +276,8 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
         if !effort_rendered {
             self.render_block(&mut rendering, &effort_header, special_tokens.content_text, &effort)?;
         }
-        RenderedConversation::new(rendering.tokens, rendering.supervision, rendering.image_spans)
+
+        rendering.finish()
     }
 
     fn stop_tokens(&self) -> &[TokenId] {
@@ -284,13 +302,19 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
                 }
                 break;
             }
+
             let block_start = position;
             if tokens[position] == special_tokens.message_model {
                 position += 1;
-                while position < tokens.len() && !special_tokens.contains(tokens[position]) {
+                let author_start = position;
+                while position < tokens.len() && !self.tokenizer.is_special(tokens[position]) {
                     position += 1;
                 }
+
+                // The author does not survive parsing, but an invalid identifier in its name is still malformed.
+                self.tokenizer.decode(&tokens[author_start..position], false)?;
             }
+
             let Some(content_token) = tokens.get(position).copied() else {
                 return Err(RendererError::MalformedResponse {
                     message: format!("the block at position {block_start} ends before its content token"),
@@ -314,7 +338,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
             }
             position += 1;
             let payload_start = position;
-            while position < tokens.len() && !special_tokens.contains(tokens[position]) {
+            while position < tokens.len() && !self.tokenizer.is_special(tokens[position]) {
                 position += 1;
             }
             match tokens.get(position) {
@@ -333,6 +357,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
                     });
                 }
             }
+
             let payload = self.tokenizer.decode(&tokens[payload_start..position], false)?;
             position += 1;
             if content_token == special_tokens.content_thinking {
@@ -343,6 +368,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
                 message = message.with_content_part(ContentPart::Text(payload));
             }
         }
+
         if let Some(reasoning) = reasoning {
             message = message.with_reasoning(reasoning);
         }
@@ -396,72 +422,6 @@ struct Inkling2SpecialTokens {
     image_placeholder: TokenId,
 }
 
-impl Inkling2SpecialTokens {
-    /// Returns whether `token` is one of these special tokens.
-    fn contains(&self, token: TokenId) -> bool {
-        [
-            self.message_user,
-            self.message_model,
-            self.message_system,
-            self.message_tool,
-            self.content_text,
-            self.content_image,
-            self.content_thinking,
-            self.content_xml,
-            self.content_invoke_tool_json,
-            self.content_invoke_tool_text,
-            self.content_tool_error,
-            self.end_message,
-            self.content_model_end_sampling,
-            self.image_placeholder,
-        ]
-        .contains(&token)
-    }
-}
-
-/// Tokens of a [`RenderedConversation`] under construction.
-#[derive(Clone, Debug, Default)]
-struct Rendering {
-    /// Tokens rendered so far.
-    tokens: Vec<TokenId>,
-
-    /// Supervision mask of [`Self::tokens`].
-    supervision: Vec<bool>,
-
-    /// Token ranges of the image placeholders rendered so far.
-    image_spans: Vec<Range<usize>>,
-
-    /// Whether the tokens that are appended next are supervised.
-    supervised: bool,
-}
-
-impl Rendering {
-    /// Sets whether the tokens that are appended next are supervised.
-    fn set_supervised(&mut self, supervised: bool) {
-        self.supervised = supervised;
-    }
-
-    /// Appends `tokens`.
-    fn push_tokens(&mut self, tokens: &[TokenId]) {
-        self.tokens.extend_from_slice(tokens);
-        self.supervision.resize(self.tokens.len(), self.supervised);
-    }
-
-    /// Appends the tokens of `text`, encoded with [`SpecialTokenHandling::Literal`].
-    fn push_text(&mut self, tokenizer: &impl Tokenizer, text: &str) -> Result<(), RendererError> {
-        let tokens = tokenizer.encode(text, SpecialTokenHandling::Literal)?;
-        self.push_tokens(&tokens);
-        Ok(())
-    }
-
-    /// Appends `token_count` copies of `placeholder` and records their range as an image span.
-    fn push_image(&mut self, placeholder: TokenId, token_count: usize) {
-        let start = self.tokens.len();
-        self.push_tokens(&vec![placeholder; token_count]);
-        self.image_spans.push(start..self.tokens.len());
-    }
-}
-
 /// Returns the text of the thinking effort block for `reasoning_effort`, where [`None`] selects the default effort.
 fn thinking_effort(reasoning_effort: Option<&ReasoningEffort>) -> Result<String, RendererError> {
     let value = match reasoning_effort {
@@ -512,14 +472,14 @@ fn parse_tool_call(payload: &str, position: usize) -> Result<ToolCall, RendererE
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::path::Path;
 
     use pretty_assertions::assert_eq;
 
-    use crate::json::JsonError;
     use crate::renderers::Tool;
     use crate::renderers::tests::TestTokenizer;
-    use crate::tokenizers::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, JsonError, TokenizerError};
 
     use super::*;
 
@@ -819,7 +779,7 @@ mod tests {
             let mut message = Message::new(role);
             match fixture_message.get("content") {
                 None | Some(JsonValue::Null) => {}
-                Some(JsonValue::String(text)) => message = message.with_content_part(ContentPart::Text(text.clone())),
+                Some(JsonValue::String(text)) => message = Message::text(role, text),
                 Some(JsonValue::Array(parts)) => {
                     for part in parts {
                         let part = match fixture_string(part.get("type")).as_deref() {
@@ -1042,6 +1002,14 @@ mod tests {
     }
 
     #[test]
+    fn test_inkling2_renderer_render_tool_defaults() {
+        let tool = Tool::new("f").with_type("").with_parameters(JsonValue::Null);
+        let conversation = Conversation::new(Vec::new()).with_tool(tool);
+        let defaults = Conversation::new(Vec::new()).with_tool(Tool::new("f"));
+        assert_eq!(renderer().render(&conversation).unwrap(), renderer().render(&defaults).unwrap());
+    }
+
+    #[test]
     fn test_inkling2_renderer_render_tool_authors() {
         let tool_call = |name: &str| ToolCall::new(name, JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let conversation = Conversation::new(vec![
@@ -1080,13 +1048,15 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, ""),
             Message::text(Role::Assistant, "").with_reasoning("Think."),
+            Message::new(Role::Assistant)
+                .with_reasoning("Think.")
+                .with_content_part(ContentPart::Text(String::new())),
             Message::new(Role::Assistant),
             Message::text(Role::Assistant, "Hi").with_name("helper").with_reasoning(""),
             Message::text(Role::Assistant, ""),
         ]);
 
-        // An empty text part is an empty block, except as the only content of an assistant message that has
-        // reasoning or tool calls, and every assistant message ends with the stop token.
+        // Only the empty scalar is omitted alongside reasoning. Every assistant message ends with the stop token.
         assert_eq!(
             renderer().render(&conversation),
             rendered(
@@ -1094,6 +1064,8 @@ mod tests {
                     (DEFAULT_EFFORT, false),
                     ("<|message_user|><|content_text|><|end_message|>", false),
                     ("<|message_model|><|content_thinking|>Think.<|end_message|><|content_model_end_sampling|>", true),
+                    ("<|message_model|><|content_thinking|>Think.<|end_message|>", true),
+                    ("<|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>", true),
                     ("<|content_model_end_sampling|>", true),
                     ("<|message_model|>helper<|content_text|>Hi<|end_message|><|content_model_end_sampling|>", true),
                     ("<|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>", true),
@@ -1191,6 +1163,19 @@ mod tests {
     }
 
     #[test]
+    fn test_inkling2_renderer_render_prompt() {
+        // The model samples its own header.
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer().render_prompt(&conversation),
+            rendered(
+                &[(DEFAULT_EFFORT, false), ("<|message_user|><|content_text|>Hi<|end_message|>", false)],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
     fn test_inkling2_renderer_stop_tokens() {
         let renderer = renderer();
         assert_eq!(renderer.stop_tokens(), &[renderer.tokenizer().token_id("<|content_model_end_sampling|>").unwrap()]);
@@ -1277,6 +1262,13 @@ mod tests {
                 "{text:?}",
             );
         }
+
+        // Unknown identifiers must be rejected even when they occur in an author name discarded by the parser.
+        assert!(matches!(
+            renderer().parse(&[257, 999, 260, 267]),
+            Err(RendererError::Tokenizer(TokenizerError::Decoding { message }))
+                if message == "unknown token identifier 999",
+        ));
         assert!(matches!(
             renderer().parse(&[260, 999, 267]),
             Err(RendererError::Tokenizer(TokenizerError::Decoding { message }))

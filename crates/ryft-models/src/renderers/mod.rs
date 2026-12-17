@@ -2,39 +2,35 @@
 //! sampled tokens back into messages.
 //!
 //! A [`Conversation`] is a list of [`Message`]s together with the [`Tool`]s that the model may call and an optional
-//! [`ReasoningEffort`]. Each message has a [`Role`] and may carry [`ContentPart`]s (i.e., text and image
+//! [`ReasoningEffort`]. Each message has a [`Role`] and may carry [`ContentPart`]s (i.e., text, image, audio or video
 //! placeholders), reasoning text, and [`ToolCall`]s. These types are a small vocabulary that is independent of any
 //! particular model, and a [`Renderer`] implements the format of one model family on top of them, using a
-//! [`Tokenizer`](crate::tokenizers::Tokenizer) for the text in the format.
+//! [`Tokenizer`] for the text in the format.
 //!
 //! [`Renderer::render`] produces a [`RenderedConversation`], which pairs the tokens of a conversation with a
 //! supervision mask that marks the tokens that a model is trained to predict (i.e., those of the assistant turns) and
-//! with the token ranges that image placeholders occupy, which a vision encoder later fills. Sampling an assistant
-//! turn stops at one of the [`Renderer::stop_tokens`], and [`Renderer::parse`] converts the sampled tokens back into
-//! an assistant [`Message`], so that rendering that message and parsing its tokens round trips.
+//! with the ranges of tokens to replace with media features. Use [`Renderer::render_prompt`] before sampling an
+//! assistant turn. Sampling stops at one of the [`Renderer::stop_tokens`], and [`Renderer::parse`] converts the
+//! sampled tokens into an assistant [`Message`]. Parsing may lose information such as the spelling of tool arguments
+//! and the names of authors. Retain the sampled identifiers for replay and scoring.
 //!
 //! [`Inkling2Renderer`] implements the format of Inkling 2 models. Tool arguments and tool parameter schemas are
 //! [`JsonValue`]s, which preserve the order of object keys because the spelling of JSON in rendered conversations
-//! depends on it.
+//! depends on it. [`Gemma4Renderer`] implements the instruction-tuned Gemma 4 templates.
 //!
 //! # Release Parity Tests
 //!
-//! The unit tests of this module use a small synthetic tokenizer. An additional ignored test checks
-//! [`Inkling2Renderer`] against token sequences and supervision masks that the reference chat template of the
-//! Inkling 2 release produced. It reads `tokenizer.json` from the directory named by the
-//! `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` environment variable and runs with `cargo test --release -- --ignored`.
+//! The default tests use a small synthetic tokenizer. To compare with the release templates, point
+//! `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` at the Inkling 2 Mini directory and
+//! `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY` at the Gemma 4 31B-IT directory, each containing `tokenizer.json`.
+//! Run `cargo test -p ryft-models --lib renderers:: -- --ignored`.
 
 use std::fmt::Display;
 use std::ops::Range;
 
 use thiserror::Error;
 
-use crate::json::{JsonError, JsonValue};
-use crate::tokenizers::{TokenId, TokenizerError};
-
-pub mod inkling2;
-
-pub use inkling2::Inkling2Renderer;
+use crate::{JsonError, JsonValue, SpecialTokenHandling, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -60,11 +56,23 @@ pub enum RendererError {
     MalformedResponse { message: String },
 }
 
+pub mod gemma4;
+pub mod inkling2;
+
+pub use gemma4::Gemma4Renderer;
+pub use inkling2::Inkling2Renderer;
+
 /// Format of the conversations of one model family, which converts [`Conversation`]s to tokens and sampled tokens
 /// back to [`Message`]s.
 pub trait Renderer {
-    /// Renders `conversation` into tokens, a supervision mask, and image placeholder spans.
+    /// Renders `conversation` as complete turns, with supervision and media placeholder spans.
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError>;
+
+    /// Renders the context for a new assistant response. This includes the model's generation prefix, if any.
+    /// The prefix itself is never supervised. Models that generate their own response header use [`Self::render`].
+    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        self.render(conversation)
+    }
 
     /// Returns the token identifiers at which sampling of an assistant turn stops.
     fn stop_tokens(&self) -> &[TokenId];
@@ -110,6 +118,21 @@ pub enum ContentPart {
     Image {
         /// Number of placeholder tokens that the image occupies.
         token_count: usize,
+    },
+
+    /// Audio clip occupying one placeholder per feature from the audio processor.
+    Audio {
+        /// Number of unpadded features of the clip.
+        token_count: usize,
+    },
+
+    /// Video sampled at frame boundaries, with one timestamp and one placeholder span per frame.
+    Video {
+        /// Number of features per sampled frame.
+        token_count: usize,
+
+        /// Frame timestamps in whole seconds, in presentation order.
+        timestamps: Vec<u64>,
     },
 }
 
@@ -239,10 +262,14 @@ pub struct Message {
     /// Content of this message, in order.
     content: Vec<ContentPart>,
 
+    /// Whether the original content was an empty string. Chat templates distinguish this from a list containing
+    /// one empty text part when deciding whether to emit an empty block alongside a tool call.
+    empty_string: bool,
+
     /// Optional reasoning of an assistant message, which precedes its content.
     reasoning: Option<String>,
 
-    /// Tool calls of an assistant message, which follow its content.
+    /// Tool calls of an assistant message, in invocation order.
     tool_calls: Vec<ToolCall>,
 
     /// Identifier of the [`ToolCall`] whose result a [`Role::Tool`] message holds.
@@ -252,12 +279,22 @@ pub struct Message {
 impl Message {
     /// Creates an empty [`Message`] with `role`.
     pub fn new(role: Role) -> Self {
-        Self { role, name: None, content: Vec::new(), reasoning: None, tool_calls: Vec::new(), tool_call_id: None }
+        Self {
+            role,
+            name: None,
+            content: Vec::new(),
+            empty_string: false,
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
     }
 
-    /// Creates a [`Message`] with `role` whose content is one [`ContentPart::Text`] part with `text`.
+    /// Creates a [`Message`] whose content is a single string. Some templates omit an empty string in a turn
+    /// with tool calls. Use [`Self::with_content_part`] to request an explicit empty text part instead.
     pub fn text(role: Role, text: impl Into<String>) -> Self {
-        Self::new(role).with_content_part(ContentPart::Text(text.into()))
+        let text = text.into();
+        Self { empty_string: text.is_empty(), content: vec![ContentPart::Text(text)], ..Self::new(role) }
     }
 
     /// Returns this [`Message`] with the author name `name`.
@@ -268,6 +305,7 @@ impl Message {
 
     /// Returns this [`Message`] with `part` appended to its content.
     pub fn with_content_part(mut self, part: ContentPart) -> Self {
+        self.empty_string = false;
         self.content.push(part);
         self
     }
@@ -379,7 +417,7 @@ impl Conversation {
 }
 
 /// Output of [`Renderer::render`], which holds the tokens of a [`Conversation`] together with their supervision mask
-/// and the token ranges of image placeholders.
+/// and the token ranges of media placeholders. Each span excludes the surrounding delimiters and timestamps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedConversation {
     /// Tokens of the conversation.
@@ -390,11 +428,17 @@ pub struct RenderedConversation {
 
     /// Ranges of [`Self::tokens`] that image placeholders occupy, in order.
     image_spans: Vec<Range<usize>>,
+
+    /// Ranges of audio features, one per clip.
+    audio_spans: Vec<Range<usize>>,
+
+    /// Ranges of video features, one per sampled frame.
+    video_spans: Vec<Range<usize>>,
 }
 
 impl RenderedConversation {
     /// Creates a [`RenderedConversation`]. `supervision` must have one entry per token, and `image_spans` must be
-    /// ordered, non-overlapping ranges of token positions.
+    /// non-empty, ordered, non-overlapping ranges of token positions.
     pub fn new(
         tokens: Vec<TokenId>,
         supervision: Vec<bool>,
@@ -402,26 +446,21 @@ impl RenderedConversation {
     ) -> Result<Self, RendererError> {
         if supervision.len() != tokens.len() {
             return Err(RendererError::InvalidRenderedConversation {
-                message: format!(
-                    "the supervision mask has {} entries but there are {} tokens",
-                    supervision.len(),
-                    tokens.len(),
-                ),
+                message: format!("supervision length {} differs from token count {}", supervision.len(), tokens.len()),
             });
         }
+
         let mut end = 0;
         for span in &image_spans {
-            if span.start < end || span.start > span.end || span.end > tokens.len() {
+            if span.start < end || span.start >= span.end || span.end > tokens.len() {
                 return Err(RendererError::InvalidRenderedConversation {
-                    message: format!(
-                        "image span {span:?} is not an ordered and non-overlapping range of the {} tokens",
-                        tokens.len(),
-                    ),
+                    message: format!("expected a non-empty image span within {end}..{}, got {span:?}", tokens.len()),
                 });
             }
             end = span.end;
         }
-        Ok(Self { tokens, supervision, image_spans })
+
+        Ok(Self { tokens, supervision, image_spans, audio_spans: Vec::new(), video_spans: Vec::new() })
     }
 
     /// Returns the tokens of the conversation.
@@ -439,13 +478,121 @@ impl RenderedConversation {
     pub fn image_spans(&self) -> &[Range<usize>] {
         &self.image_spans
     }
+
+    /// Returns the token ranges that audio placeholders occupy, one per clip in presentation order.
+    pub fn audio_spans(&self) -> &[Range<usize>] {
+        &self.audio_spans
+    }
+
+    /// Returns the token ranges that video placeholders occupy, one per frame in presentation order.
+    pub fn video_spans(&self) -> &[Range<usize>] {
+        &self.video_spans
+    }
+}
+
+/// Media feature group that replaces one contiguous span of placeholders.
+enum Media {
+    Image,
+    Audio,
+    Video,
+}
+
+/// Accumulates tokens and their aligned metadata for one model context.
+struct Rendering {
+    /// Conversation under construction.
+    output: RenderedConversation,
+
+    /// Whether subsequent tokens come from the model.
+    supervised: bool,
+
+    /// Maximum number of tokens, including expanded media.
+    capacity: usize,
+}
+
+impl Rendering {
+    /// Starts a new rendering with no supervision.
+    fn new(capacity: usize) -> Self {
+        Self {
+            output: RenderedConversation {
+                tokens: Vec::new(),
+                supervision: Vec::new(),
+                image_spans: Vec::new(),
+                audio_spans: Vec::new(),
+                video_spans: Vec::new(),
+            },
+            supervised: false,
+            capacity,
+        }
+    }
+
+    /// Sets whether the tokens appended next are supervised.
+    fn set_supervised(&mut self, supervised: bool) {
+        self.supervised = supervised;
+    }
+
+    /// Appends a sequence of token identifiers.
+    fn push_tokens(&mut self, tokens: &[TokenId]) {
+        self.output.tokens.extend_from_slice(tokens);
+        self.output.supervision.resize(self.output.tokens.len(), self.supervised);
+    }
+
+    /// Appends ordinary text without interpreting control strings.
+    fn push_text(&mut self, tokenizer: &impl Tokenizer, text: &str) -> Result<(), RendererError> {
+        self.push_tokens(&tokenizer.encode(text, SpecialTokenHandling::Literal)?);
+        Ok(())
+    }
+
+    /// Reserves a contiguous span for the features from one image, audio clip or video frame.
+    fn push_media(&mut self, media: Media, placeholder: TokenId, count: usize) -> Result<(), RendererError> {
+        let start = self.output.tokens.len();
+        if count == 0 || count > self.capacity.saturating_sub(start) {
+            return Err(RendererError::InvalidConversation {
+                message: format!(
+                    "invalid media token count `{count}` at position {start} for capacity {}",
+                    self.capacity
+                ),
+            });
+        }
+
+        let end = start + count;
+        self.output.tokens.resize(end, placeholder);
+        self.output.supervision.resize(end, false);
+        let spans = match media {
+            Media::Image => &mut self.output.image_spans,
+            Media::Audio => &mut self.output.audio_spans,
+            Media::Video => &mut self.output.video_spans,
+        };
+        spans.push(start..end);
+        Ok(())
+    }
+
+    /// Returns the conversation if every token fits in the context.
+    fn finish(self) -> Result<RenderedConversation, RendererError> {
+        if self.output.tokens.len() > self.capacity {
+            return Err(RendererError::InvalidConversation {
+                message: format!(
+                    "conversation has {} tokens but the context holds {}",
+                    self.output.tokens.len(),
+                    self.capacity
+                ),
+            });
+        }
+
+        Ok(self.output)
+    }
+}
+
+/// Finds a reserved token, rejecting ordinary vocabulary entries that merely have the same spelling.
+fn special_token(tokenizer: &impl Tokenizer, token: &str) -> Result<TokenId, RendererError> {
+    tokenizer
+        .token_id(token)
+        .filter(|id| tokenizer.is_special(*id) && tokenizer.token(*id) == Some(token))
+        .ok_or_else(|| RendererError::MissingSpecialToken { token: token.to_string() })
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
-    use crate::tokenizers::{SpecialTokenHandling, Tokenizer};
 
     use super::*;
 
@@ -517,6 +664,10 @@ mod tests {
             self.tokens.iter().position(|candidate| candidate == token).map(|id| id as TokenId)
         }
 
+        fn is_special(&self, id: TokenId) -> bool {
+            id >= 256 && (id as usize) < self.tokens.len()
+        }
+
         fn token(&self, id: TokenId) -> Option<&str> {
             self.tokens.get(id as usize).map(String::as_str)
         }
@@ -554,8 +705,7 @@ mod tests {
     #[test]
     fn test_tool_call_id() {
         let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        assert_eq!(tool_call.id(), None);
-        assert_eq!(tool_call.with_id("call_2").id(), Some("call_2"));
+        assert_eq!(tool_call.with_id("call_1").with_id("call_2").id(), Some("call_2"));
     }
 
     #[test]
@@ -596,22 +746,22 @@ mod tests {
 
     #[test]
     fn test_tool_name() {
-        assert_eq!(Tool::new("search").name(), "search");
+        assert_eq!(Tool::new("get_weather").name(), "get_weather");
     }
 
     #[test]
     fn test_tool_description() {
-        assert_eq!(Tool::new("search").description(), "");
+        assert_eq!(Tool::new("f").with_description("Description").description(), "Description");
     }
 
     #[test]
     fn test_tool_parameters() {
-        assert_eq!(Tool::new("search").parameters(), &JsonValue::Object(Vec::new()));
+        assert_eq!(Tool::new("f").with_parameters(JsonValue::Null).parameters(), &JsonValue::Null);
     }
 
     #[test]
     fn test_tool_type() {
-        assert_eq!(Tool::new("search").r#type(), "function");
+        assert_eq!(Tool::new("f").with_type("computer").r#type(), "computer");
     }
 
     #[test]
@@ -733,26 +883,32 @@ mod tests {
 
     #[test]
     fn test_rendered_conversation_new() {
-        let rendered = RenderedConversation::new(vec![1, 2, 3, 4], vec![false, false, true, true], vec![1..2, 2..2]);
+        let rendered = RenderedConversation::new(vec![1, 2, 3, 4], vec![false, false, true, true], vec![1..2, 2..3]);
         let rendered = rendered.unwrap();
         assert_eq!(rendered.tokens(), &[1, 2, 3, 4]);
         assert_eq!(rendered.supervision(), &[false, false, true, true]);
-        assert_eq!(rendered.image_spans(), &[1..2, 2..2]);
+        assert!(rendered.audio_spans().is_empty());
+        assert!(rendered.video_spans().is_empty());
 
         assert!(matches!(
             RenderedConversation::new(vec![1, 2], vec![false], Vec::new()),
             Err(RendererError::InvalidRenderedConversation { message })
-                if message == "the supervision mask has 1 entries but there are 2 tokens",
+                if message == "supervision length 1 differs from token count 2",
         ));
         assert!(matches!(
-            RenderedConversation::new(vec![1, 2], vec![false, false], vec![0..0, 1..3]),
+            RenderedConversation::new(vec![1, 2], vec![false, false], vec![0..1, 1..3]),
             Err(RendererError::InvalidRenderedConversation { message })
-                if message == "image span 1..3 is not an ordered and non-overlapping range of the 2 tokens",
+                if message == "expected a non-empty image span within 1..2, got 1..3",
         ));
         assert!(matches!(
             RenderedConversation::new(vec![1, 2], vec![false, false], vec![0..2, 1..2]),
             Err(RendererError::InvalidRenderedConversation { message })
-                if message == "image span 1..2 is not an ordered and non-overlapping range of the 2 tokens",
+                if message == "expected a non-empty image span within 2..2, got 1..2",
+        ));
+        assert!(matches!(
+            RenderedConversation::new(vec![7], vec![false], vec![0..0, 0..1]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within 0..1, got 0..0",
         ));
     }
 
@@ -768,7 +924,25 @@ mod tests {
 
     #[test]
     fn test_rendered_conversation_image_spans() {
-        let rendered = RenderedConversation::new(vec![7], vec![false], vec![0..0, 0..1]).unwrap();
-        assert_eq!(rendered.image_spans(), &[0..0, 0..1]);
+        let rendered = RenderedConversation::new(vec![7, 8, 9], vec![false; 3], vec![0..1, 1..3]).unwrap();
+        assert_eq!(rendered.image_spans(), &[0..1, 1..3]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_audio_spans() {
+        let mut rendering = Rendering::new(5);
+        rendering.push_media(Media::Audio, 4, 2).unwrap();
+        rendering.push_tokens(&[5]);
+        rendering.push_media(Media::Audio, 4, 1).unwrap();
+        assert_eq!(rendering.finish().unwrap().audio_spans(), &[0..2, 3..4]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_video_spans() {
+        let mut rendering = Rendering::new(5);
+        rendering.push_media(Media::Image, 3, 1).unwrap();
+        rendering.push_media(Media::Video, 4, 2).unwrap();
+        rendering.push_media(Media::Video, 4, 2).unwrap();
+        assert_eq!(rendering.finish().unwrap().video_spans(), &[1..3, 3..5]);
     }
 }

@@ -4,10 +4,7 @@ use ryft_checkpoints::CheckpointError;
 use ryft_core::ProgramError;
 use thiserror::Error;
 
-use crate::inkling2::Inkling2ConfigurationError;
-use crate::json::JsonError;
-use crate::renderers::RendererError;
-use crate::tokenizers::TokenizerError;
+use crate::{Gemma4ConfigurationError, Inkling2ConfigurationError, JsonError, RendererError, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -20,7 +17,10 @@ pub enum Error {
     Checkpoint(#[from] CheckpointError),
 
     #[error(transparent)]
-    Configuration(#[from] Inkling2ConfigurationError),
+    Gemma4Configuration(#[from] Gemma4ConfigurationError),
+
+    #[error(transparent)]
+    Inkling2Configuration(#[from] Inkling2ConfigurationError),
 
     #[error(transparent)]
     Json(#[from] JsonError),

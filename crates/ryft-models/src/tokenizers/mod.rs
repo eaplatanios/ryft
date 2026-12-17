@@ -1,30 +1,21 @@
-//! Tokenizers, which convert between text and the token identifiers that language models consume and produce.
+//! Tokenizers convert between text and the token identifiers that language models consume and produce.
 //!
-//! A [`Tokenizer`] owns a vocabulary that assigns a [`TokenId`] to every token string. [`Tokenizer::encode`] splits
-//! text into tokens and [`Tokenizer::decode`] concatenates the strings of tokens back into text, so decoding the
-//! encoding of a text returns that text. Some tokens are _special_ (e.g., the tokens that delimit the messages of a
-//! conversation). Their strings never come out of encoding ordinary text, and [`SpecialTokenHandling`] selects
-//! whether occurrences of those strings in the input of [`Tokenizer::encode`] become the special tokens or are
-//! treated as ordinary text. Renderers (i.e., [`Renderer`](crate::renderers::Renderer) implementations) are generic
-//! over this trait, which keeps them independent of the vocabulary file format.
+//! A [`Tokenizer`] encodes a fragment of text without inserting a start or end token. Use
+//! [`SpecialTokenHandling::Literal`] for ordinary user text. Use [`SpecialTokenHandling::Parse`] for a trusted fragment
+//! containing control tokens. [Renderers](crate::renderers) choose the control tokens and combine fragments into a
+//! conversation. Decoding yields normalized text, which can differ from the input.
 //!
-//! [`HuggingFaceTokenizer`] is the implementation for the `tokenizer.json` files of Hugging Face model releases. It
-//! reads them natively and supports the byte level BPE configuration that those releases commonly use, as described in
-//! its documentation, and it rejects every other configuration with a [`TokenizerError`] that names the unsupported
-//! component.
+//! [`HuggingFaceTokenizer`] reads the byte pair encoding definitions of Inkling 2 and Gemma 4 from `tokenizer.json`.
+//! Use [`HuggingFaceTokenizer::encode_prompt`] to apply the release template to a plain completion prompt and
+//! [`HuggingFaceTokenizer::decoder`] to decode output incrementally.
 //!
 //! # Release Parity Tests
 //!
-//! The unit tests of this module use small synthetic tokenizer definitions. An additional ignored test checks
-//! [`HuggingFaceTokenizer`] against token sequences that the reference Hugging Face `tokenizers` library produced for
-//! the Inkling 2 release. It reads `tokenizer.json` from the directory named by the
-//! `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` environment variable and runs with `cargo test --release -- --ignored`.
+//! Set `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY` and `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY` to the directories
+//! containing `tokenizer.json` for Inkling 2 Mini and Gemma 4 31B-IT. Run
+//! `cargo test -p ryft-models tokenizers:: -- --ignored` to compare token sequences with Hugging Face.
 
 use thiserror::Error;
-
-pub mod hugging_face;
-
-pub use hugging_face::HuggingFaceTokenizer;
 
 // TODO(eaplatanios): Review this module.
 
@@ -47,6 +38,10 @@ pub enum TokenizerError {
     Decoding { message: String },
 }
 
+pub mod hugging_face;
+
+pub use hugging_face::{HuggingFaceTokenizer, TokenDecoder};
+
 /// Identifier of a token in a tokenizer vocabulary.
 pub type TokenId = u32;
 
@@ -62,7 +57,8 @@ pub enum SpecialTokenHandling {
 
 /// Bidirectional mapping between text and sequences of [`TokenId`]s, backed by a vocabulary of token strings.
 pub trait Tokenizer {
-    /// Encodes `text` into a sequence of token identifiers.
+    /// Encodes a fragment of `text` without inserting start or end tokens. With [`SpecialTokenHandling::Literal`],
+    /// the result contains no special identifiers. Encoding fails if the tokenizer cannot represent such a fragment.
     ///
     /// # Parameters
     ///
@@ -89,4 +85,7 @@ pub trait Tokenizer {
     /// Returns the vocabulary string of the token with identifier `id`, including special tokens, or [`None`] if the
     /// vocabulary has no such token.
     fn token(&self, id: TokenId) -> Option<&str>;
+
+    /// Returns whether `id` identifies a special token. Unknown identifiers return `false`.
+    fn is_special(&self, id: TokenId) -> bool;
 }

@@ -25,11 +25,11 @@ use ryft_experiments::inkling2::Inkling2Batch;
 use ryft_experiments::inkling2_decode::DirectExpertProjector;
 use ryft_models::inkling2::{
     INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, Inkling2Importer,
-    Inkling2Inputs, inkling_2_mini_manifest,
+    inkling_2_mini_manifest,
 };
 use ryft_models::{
-    ExpertProjector, FloatingExpertProjector, HuggingFaceTokenizer, QuantizedExpertProjector, SpecialTokenHandling,
-    Tokenizer,
+    DecoderInputs, ExpertProjector, FloatingExpertProjector, HuggingFaceTokenizer, QuantizedExpertProjector,
+    SpecialTokenHandling, Tokenizer,
 };
 use ryft_xla::{
     Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, ExecutableFunction, Platform, Session,
@@ -212,15 +212,25 @@ impl Storage {
             }
         }
         let width = if configuration.compute_type() == DataType::BF16 { 2 } else { 4 };
-        let visits = configuration.layer_schedule().len();
+        let schedule = configuration.layer_schedule();
+        let global = schedule.iter().any(|&layer| !configuration.is_local_layer(layer));
         let channels = configuration.key_value_head_count() * configuration.head_size();
         let history = (configuration.convolution_width() - 1) * (channels + configuration.hidden_size());
-        let row = capacity
-            .checked_mul(channels)
-            .and_then(|size| size.checked_add(history))
-            .and_then(|size| size.checked_mul(2 * width * visits))
-            .and_then(|size| size.checked_add(size_of::<i32>()))
-            .ok_or("cache size overflow")?;
+
+        // A local visit uses a ring when a global visit records the full capacity.
+        let row = schedule.into_iter().try_fold(size_of::<i32>(), |row, layer| {
+            let slots = if global && configuration.is_local_layer(layer) {
+                capacity.min(configuration.local_window_size())
+            } else {
+                capacity
+            };
+            slots
+                .checked_mul(channels)
+                .and_then(|size| size.checked_add(history))
+                .and_then(|size| size.checked_mul(2 * width))
+                .and_then(|size| size.checked_add(row))
+                .ok_or("cache size overflow")
+        })?;
         let cache_bytes = batch.checked_mul(row).ok_or("cache size overflow")?;
         Ok(Self { bf16_projections, weight_bytes, master_bytes, cache_bytes })
     }
@@ -347,7 +357,7 @@ fn reference(
 ) -> Result<Vec<f32>, Box<dyn Error>> {
     let batch = rows.len();
     let width = lengths.iter().max().unwrap() + 1;
-    let inputs = Inkling2Inputs::new(
+    let inputs = DecoderInputs::new(
         HostArray::matrix(batch, width, rows.iter().flat_map(|row| row[..width].iter().copied()).collect())?,
         HostArray::matrix(batch, width, (0..batch * width).map(|index| (index % width) as i32).collect())?,
         HostArray::matrix(batch, width, vec![0i32; batch * width])?,
@@ -356,7 +366,7 @@ fn reference(
     let inputs = inputs.try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
     let arguments = (decoder.clone(), inputs);
     let compute_type = configuration.compute_type();
-    let function = CompiledFunction::<(Inkling2Decoder<ArrayType>, Inkling2Inputs<ArrayType>), ArrayType>::compile(
+    let function = CompiledFunction::<(Inkling2Decoder<ArrayType>, DecoderInputs<ArrayType>), ArrayType>::compile(
         |_, _, (decoder, inputs)| {
             Ok(if decoder.is_quantized() {
                 decoder.logits(configuration, &QuantizedExpertProjector::new(compute_type), &inputs)?
@@ -462,15 +472,6 @@ fn timings(samples: &[u64]) -> Value {
     json!({"samples": samples, "p50": percentile(50), "p95": percentile(95), "p99": percentile(99)})
 }
 
-/// Locates the output projection by its checkpoint name, independent of the Rust parameter layout.
-fn unembedding_path(configuration: &Inkling2Configuration) -> Result<ParameterPath, Box<dyn Error>> {
-    Inkling2Decoder::specification(configuration)
-        .named_parameters()
-        .find(|(_, specification)| specification.name() == "model.llm.unembed.weight")
-        .map(|(path, _)| path)
-        .ok_or_else(|| "missing vocabulary projection".into())
-}
-
 /// Prepares exactly the usable vocabulary of one immutable decoder. Replacing the decoder requires another
 /// preparation, even if every weight has the same type and shape as in the previous generation.
 fn prepare_vocabulary(
@@ -480,12 +481,8 @@ fn prepare_vocabulary(
     options: CompilationOptions,
     report: &mut Value,
 ) -> Result<Inkling2Decoder<Array>, Box<dyn Error>> {
-    let unembedding = unembedding_path(configuration)?;
     let rows = configuration.usable_vocabulary_size();
-    decoder.clone().try_map_named_parameters(|path, array| {
-        if *path != unembedding {
-            return Ok(array);
-        }
+    decoder.clone().try_map_unembedding(|array| {
         let start = Instant::now();
         let function = CompiledFunction::<ArrayType, ArrayType>::compile(
             |_, _, master| Ok(master.slice_axis(0, 0, rows, 1)?.convert_element_type(DataType::BF16)?),
@@ -507,15 +504,10 @@ fn prepare_vocabulary(
 /// and starts from the original empty cache.
 fn negate_vocabulary(
     session: &Session,
-    configuration: &Inkling2Configuration,
     decoder: Inkling2Decoder<Array>,
     options: CompilationOptions,
 ) -> Result<Inkling2Decoder<Array>, Box<dyn Error>> {
-    let unembedding = unembedding_path(configuration)?;
-    decoder.try_map_named_parameters(|path, array| {
-        if *path != unembedding {
-            return Ok(array);
-        }
+    decoder.try_map_unembedding(|array| {
         let negate = CompiledFunction::<ArrayType, ArrayType>::compile(
             |_, _, weight| Ok(Neg::neg(&weight)?),
             vec![],
@@ -1273,7 +1265,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let batch = GreedyBatch { rows: &rows, lengths: &lengths, steps };
         report["greedy"] = batch.validate(&session, &handler, &candidate, &ordinary, &inputs)?;
         if refresh_output {
-            inputs.0 = negate_vocabulary(&session, &configuration, inputs.0, options)?;
+            inputs.0 = negate_vocabulary(&session, inputs.0, options)?;
             report["refreshed_greedy"] = batch.validate(&session, &handler, &candidate, &ordinary, &inputs)?;
             report["changed_predictions"] = json!(report["greedy"]["tokens"] != report["refreshed_greedy"]["tokens"]);
         }
@@ -1648,20 +1640,14 @@ mod tests {
             .unwrap()
             .try_map_named_parameters(|path, array| handler.deserialize(path, array))
             .unwrap();
-        let unembedding = |decoder: &Inkling2Decoder<Array>| {
-            let (_, array) = decoder.named_parameters().find(|(path, _)| path.to_string() == "$.unembedding").unwrap();
-            array.copy_to_host().unwrap()
-        };
+        let unembedding = |decoder: &Inkling2Decoder<Array>| decoder.unembedding().copy_to_host().unwrap();
         let master = unembedding(&decoder);
         let first = prepare_vocabulary(&session, &configuration, &decoder, options.clone(), &mut report).unwrap();
         let replacement = decoder
             .clone()
-            .try_map_named_parameters(|path, array| {
-                if path.to_string() == "$.unembedding" {
-                    handler.deserialize(path, HostArray::matrix(512, 128, vec![0.25f32; 512 * 128]).unwrap())
-                } else {
-                    Ok(array)
-                }
+            .try_map_unembedding(|_| {
+                handler
+                    .deserialize(&ParameterPath::root(), HostArray::matrix(512, 128, vec![0.25f32; 512 * 128]).unwrap())
             })
             .unwrap();
         let second = prepare_vocabulary(&session, &configuration, &replacement, options, &mut report).unwrap();
@@ -1763,7 +1749,7 @@ mod tests {
         assert_eq!(initial["computed_lengths"], json!([4, 6]));
         assert_eq!(initial["prediction_download_bytes"], 80);
         assert_eq!(initial["turns"], 6);
-        inputs.0 = negate_vocabulary(&session, &configuration, inputs.0, options).unwrap();
+        inputs.0 = negate_vocabulary(&session, inputs.0, options).unwrap();
         let refreshed = batch.validate(&session, &handler, &candidate, &ordinary, &inputs).unwrap();
         assert_ne!(initial["tokens"], refreshed["tokens"]);
         assert_eq!(inputs.3.lengths().copy_to_host().unwrap().elements::<i32>().unwrap(), [0, 0]);

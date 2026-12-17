@@ -6,53 +6,50 @@ use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 use fancy_regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::tokenizers::{SpecialTokenHandling, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 
-/// [`Tokenizer`] defined by a Hugging Face `tokenizer.json` file, which it reads natively.
+/// [`Tokenizer`] for the byte pair encoding (BPE) definitions of Inkling 2 and Gemma 4.
 ///
-/// It supports byte level BPE tokenizers, i.e., definitions with the following components.
+/// [`Tokenizer::encode`] matches added tokens from left to right before applying the model to the remaining spans.
+/// The longest match at a position wins. [`SpecialTokenHandling::Literal`] excludes special tokens from matching,
+/// direct vocabulary lookups and merges. Use [`Self::encode_prompt`] for a plain completion prompt and
+/// [`Self::decoder`] to decode text as tokens arrive.
 ///
-///   - `normalizer`: `null`.
-///   - `pre_tokenizer`: either a lone `ByteLevel` pre-tokenizer, or a `Sequence` of `Split` pre-tokenizers followed by
-///     one `ByteLevel` pre-tokenizer. Each `Split` pre-tokenizer has a `Regex` pattern, the `Isolated` behavior, and
-///     no inversion, so every match of its pattern and every gap between two matches becomes its own piece. The
-///     patterns are compiled with [`fancy_regex`], which supports the lookarounds of common pretokenization
-///     patterns. The `ByteLevel` pre-tokenizer has neither `add_prefix_space` nor `use_regex` enabled. It maps every
-///     UTF-8 byte of a piece to one character of the GPT-2 byte level alphabet, in which the vocabulary is spelled.
-///   - `model`: `BPE` without dropout, unknown tokens, subword prefixes or suffixes, or byte fallback. Each piece is
-///     merged by repeatedly merging the adjacent pair of tokens with the lowest merge rank, and the leftmost such pair
-///     among equal ranks. When `ignore_merges` is enabled, a piece whose whole byte level string is a vocabulary token
-///     becomes that token without merging. Merges may be spelled as two element arrays or as strings that separate
-///     their two tokens with a space.
-///   - `decoder`: `ByteLevel`, which maps the byte level characters of tokens back to bytes and decodes those bytes
-///     as UTF-8, replacing invalid sequences with `U+FFFD` like [`String::from_utf8_lossy`].
-///   - `post_processor`: `null` or `ByteLevel`, which only adjusts offsets and therefore does not affect tokens.
-///   - `truncation` and `padding`: `null`.
-///   - `added_tokens`: tokens without `lstrip`, `rstrip`, or `single_word`, and without `normalized` when they are
-///     special. Their contents are matched in the text before pretokenization, taking the leftmost match and the
-///     longest content among the matches at one position, and each match becomes its token directly. With
-///     [`SpecialTokenHandling::Literal`], only the contents of the added tokens that are not special are matched.
-///     [`Tokenizer::decode`] appends the contents of added tokens verbatim and drops special ones when asked to.
+/// The two supported alphabets define how text becomes the initial symbols of a piece and how to decode the result.
 ///
-/// Loading any other definition fails with a [`TokenizerError::UnsupportedDefinition`] that names the unsupported
-/// component or option.
+///   - **Inkling 2** uses the GPT-2 byte alphabet. An optional sequence of isolated regular expression splits
+///     precedes `ByteLevel`, which has both `add_prefix_space` and `use_regex` disabled. A piece found in the
+///     vocabulary bypasses merging when `ignore_merges` is set. Decoding replaces invalid UTF-8 as in
+///     [`String::from_utf8_lossy`].
+///   - **Gemma 4** replaces each space with `▁` and uses Unicode characters, falling back to the tokens of their UTF-8
+///     bytes for characters outside the vocabulary. Decoding turns `▁` into a space, so an input containing that
+///     character need not round trip. A run of fallback tokens with invalid UTF-8 decodes to `U+FFFD` for each byte.
+///
+/// Both alphabets merge the adjacent pair with the lowest rank, preferring the leftmost pair on ties. Definitions
+/// requiring dropout, truncation, padding or context-dependent added tokens are unsupported.
 #[derive(Clone, Debug)]
 pub struct HuggingFaceTokenizer {
-    /// Patterns of the `Split` pre-tokenizers, applied in order before the byte level mapping.
-    split_patterns: Vec<Regex>,
+    /// Alphabet of the initial symbols of each piece.
+    alphabet: Alphabet,
 
-    /// Identifiers of the model tokens, keyed by their byte level strings.
+    /// Token inserted before a plain prompt by the single-sequence template, if any.
+    start_token: Option<TokenId>,
+
+    /// Identifiers of ordinary model tokens, keyed by their vocabulary strings.
     vocabulary: HashMap<String, TokenId>,
 
     /// Identifiers of the added tokens, keyed by their contents.
     added_token_ids: HashMap<String, TokenId>,
 
-    /// Entries of all tokens indexed by their identifiers, with [`None`] for identifiers that no token uses.
-    entries: Vec<Option<VocabularyEntry>>,
+    /// Vocabulary entries keyed by identifier. A sparse definition takes space proportional to the number of tokens.
+    entries: HashMap<TokenId, VocabularyEntry>,
+
+    /// One past the largest identifier, or zero for an empty vocabulary.
+    vocabulary_size: usize,
 
     /// Identifier of the token of each single byte, indexed by that byte, or [`None`] if the vocabulary has no such
     /// token.
@@ -73,6 +70,11 @@ pub struct HuggingFaceTokenizer {
 
 impl HuggingFaceTokenizer {
     /// Creates a [`HuggingFaceTokenizer`] from the contents of a `tokenizer.json` file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::InvalidDefinition`] for malformed definitions and
+    /// [`TokenizerError::UnsupportedDefinition`] for unsupported components or options.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
         let definition = serde_json::from_str::<Value>(json)
             .map_err(|error| TokenizerError::InvalidDefinition { message: error.to_string() })?;
@@ -80,11 +82,35 @@ impl HuggingFaceTokenizer {
     }
 
     /// Creates a [`HuggingFaceTokenizer`] from the `tokenizer.json` file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Io`] if reading the definition fails or propagates the error of [`Self::from_json`].
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
         let path = path.as_ref();
         let json = std::fs::read_to_string(path)
             .map_err(|error| TokenizerError::Io { message: format!("`{}`: {error}", path.display()) })?;
         Self::from_json(&json)
+    }
+
+    /// Encodes a plain completion prompt as literal text, prepending the start token when the release template
+    /// requests it. For example, the pretrained Gemma 4 models prepend `<bos>`. When rendering a conversation, use
+    /// [`Tokenizer::encode`] for its individual fragments so only the renderer inserts control tokens.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the error of [`Tokenizer::encode`] if the prompt cannot be encoded.
+    pub fn encode_prompt(&self, text: &str) -> Result<Vec<TokenId>, TokenizerError> {
+        let mut tokens = self.encode(text, SpecialTokenHandling::Literal)?;
+        if let Some(id) = self.start_token {
+            tokens.insert(0, id);
+        }
+        Ok(tokens)
+    }
+
+    /// Starts an incremental decoder. Pass `true` for `skip_special_tokens` to omit special token strings.
+    pub fn decoder(&self, skip_special_tokens: bool) -> TokenDecoder<'_> {
+        TokenDecoder { tokenizer: self, skip_special_tokens, bytes: Vec::new() }
     }
 
     /// Creates a [`HuggingFaceTokenizer`] from a parsed `tokenizer.json` definition.
@@ -94,41 +120,18 @@ impl HuggingFaceTokenizer {
                 message: "the tokenizer definition must be a JSON object".to_string(),
             });
         };
-        validate_option(&definition, "normalizer", &Value::Null, &Value::Null, "normalizer")?;
         validate_option(&definition, "truncation", &Value::Null, &Value::Null, "truncation")?;
         validate_option(&definition, "padding", &Value::Null, &Value::Null, "padding")?;
-        let split_patterns = parse_pre_tokenizer(definition.get("pre_tokenizer").unwrap_or(&Value::Null))?;
-        match definition.get("post_processor").unwrap_or(&Value::Null) {
-            Value::Null => {}
-            post_processor => match component(post_processor, "post_processor")? {
-                (_, "ByteLevel") => {}
-                (_, r#type) => return Err(unsupported_type("post_processor", r#type)),
-            },
-        }
-        match definition.get("decoder").unwrap_or(&Value::Null) {
-            Value::Null => {
-                return Err(TokenizerError::UnsupportedDefinition {
-                    message: "`decoder` must be a `ByteLevel` decoder".to_string(),
-                });
-            }
-            decoder => match component(decoder, "decoder")? {
-                (_, "ByteLevel") => {}
-                (_, r#type) => return Err(unsupported_type("decoder", r#type)),
-            },
-        }
 
         let mut model = definition.remove("model").unwrap_or(Value::Null);
-        match component(&model, "model")? {
-            (model, "BPE") => {
-                for key in ["dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix"] {
-                    validate_option(model, key, &Value::Null, &Value::Null, &format!("model.{key}"))?;
-                }
-                for key in ["fuse_unk", "byte_fallback"] {
-                    validate_option(model, key, &Value::Bool(false), &Value::Bool(false), &format!("model.{key}"))?;
-                }
-            }
-            (_, r#type) => return Err(unsupported_type("model", r#type)),
+        let (fields, kind) = component(&model, "model")?;
+        if kind != "BPE" {
+            return Err(unsupported_type("model", kind));
         }
+        for key in ["dropout", "continuing_subword_prefix", "end_of_word_suffix"] {
+            validate_option(fields, key, &Value::Null, &Value::Null, &format!("model.{key}"))?;
+        }
+        let alphabet = Alphabet::from_definition(&definition, fields)?;
         let ignore_merges = match model.get("ignore_merges") {
             None => false,
             Some(Value::Bool(ignore_merges)) => *ignore_merges,
@@ -138,12 +141,10 @@ impl HuggingFaceTokenizer {
                 });
             }
         };
-        let (vocabulary, mut entries) = parse_vocabulary(model.get_mut("vocab").map(Value::take))?;
-        let merges = parse_merges(model.get("merges"), &vocabulary)?;
-        let byte_tokens = std::array::from_fn(|byte| {
-            let mut character = [0u8; 4];
-            vocabulary.get(BYTE_CHARACTERS[byte].encode_utf8(&mut character) as &str).copied()
-        });
+
+        let (mut vocabulary, mut entries) = parse_vocabulary(model.get_mut("vocab").map(Value::take))?;
+        let mut merges = parse_merges(model.get("merges"), &vocabulary)?;
+        let start_token = parse_start_token(definition.get("post_processor"), &vocabulary)?;
 
         let mut added_token_ids = HashMap::new();
         let mut added_token_contents = Vec::new();
@@ -185,16 +186,19 @@ impl HuggingFaceTokenizer {
             for key in ["single_word", "lstrip", "rstrip"] {
                 validate_option(added_token, key, &Value::Bool(false), &Value::Bool(false), &format!("{path}.{key}"))?;
             }
-            if special {
+            if special || matches!(alphabet, Alphabet::Unicode) {
                 // Added tokens that are not special are normalized by default, but special ones are not.
                 let normalized_path = format!("{path}.normalized");
-                validate_option(added_token, "normalized", &Value::Bool(false), &Value::Bool(false), &normalized_path)?;
+                validate_option(
+                    added_token,
+                    "normalized",
+                    &Value::Bool(false),
+                    &Value::Bool(!special),
+                    &normalized_path,
+                )?;
             }
-            let index = id as usize;
-            if entries.len() <= index {
-                entries.resize_with(index + 1, || None);
-            }
-            match &entries[index] {
+
+            match entries.get(&id) {
                 Some(entry) if entry.added => {
                     return Err(TokenizerError::InvalidDefinition {
                         message: format!("`{path}` reuses the identifier {id} of added token `{}`", entry.content),
@@ -212,18 +216,53 @@ impl HuggingFaceTokenizer {
                     message: format!("`{path}` repeats the content `{content}` of an earlier added token"),
                 });
             }
-            if !special {
+            if vocabulary.get(&content).is_some_and(|&model_id| model_id != id) {
+                return Err(TokenizerError::InvalidDefinition {
+                    message: format!("`{path}` conflicts with the identifier of model token `{content}`"),
+                });
+            }
+
+            if special {
+                vocabulary.remove(&content);
+            } else {
                 non_special_added_token_contents.push(content.clone());
             }
             added_token_contents.push(content.clone());
-            entries[index] = Some(VocabularyEntry { content, added: true, special });
+            entries.insert(id, VocabularyEntry { content, added: true, special });
         }
 
+        // Some releases also list their control tokens in the model vocabulary. Exclude those identifiers from
+        // every ordinary encoding path, including merges and the initial symbols of a piece.
+        merges.retain(|_, merge| !entries[&merge.id].special);
+        let byte_tokens = std::array::from_fn(|byte| match alphabet {
+            Alphabet::ByteLevel(_) => vocabulary.get(BYTE_CHARACTERS[byte].encode_utf8(&mut [0u8; 4])).copied(),
+            Alphabet::Unicode => vocabulary.get(&format!("<0x{byte:02X}>")).copied(),
+        });
+        if matches!(alphabet, Alphabet::Unicode) && byte_tokens.contains(&None) {
+            return Err(TokenizerError::InvalidDefinition {
+                message: "byte fallback requires an ordinary token for every byte".to_string(),
+            });
+        }
+        if start_token.is_some_and(|id| !entries[&id].special) {
+            return Err(TokenizerError::InvalidDefinition {
+                message: "the `<bos>` token of the template must be special".to_string(),
+            });
+        }
+
+        let vocabulary_size = match entries.keys().max() {
+            None => 0,
+            Some(&id) => (id as usize).checked_add(1).ok_or_else(|| TokenizerError::InvalidDefinition {
+                message: format!("token identifier {id} exceeds the largest supported vocabulary size"),
+            })?,
+        };
+
         Ok(Self {
-            split_patterns,
+            alphabet,
+            start_token,
             vocabulary,
             added_token_ids,
             entries,
+            vocabulary_size,
             byte_tokens,
             merges,
             ignore_merges,
@@ -234,8 +273,30 @@ impl HuggingFaceTokenizer {
 
     /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens`.
     fn encode_segment(&self, segment: &str, tokens: &mut Vec<TokenId>) -> Result<(), TokenizerError> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+
+        let Alphabet::ByteLevel(split_patterns) = &self.alphabet else {
+            // Gemma replaces all spaces before splitting on a literal space. The entire segment is one piece.
+            let mut symbols = Vec::with_capacity(segment.len());
+            for character in segment.chars() {
+                let character = if character == ' ' { '▁' } else { character };
+                let mut buffer = [0u8; 4];
+                let symbol = character.encode_utf8(&mut buffer);
+                if let Some(&id) = self.vocabulary.get(&*symbol) {
+                    symbols.push(id);
+                } else {
+                    // Loading verifies that every fallback byte has an ordinary token.
+                    symbols.extend(symbol.bytes().map(|byte| self.byte_tokens[byte as usize].unwrap()));
+                }
+            }
+            self.merge(symbols, tokens);
+            return Ok(());
+        };
+
         let mut pieces = vec![segment];
-        for pattern in &self.split_patterns {
+        for pattern in split_patterns {
             let mut split_pieces = Vec::with_capacity(pieces.len());
             for piece in pieces {
                 let mut start = 0;
@@ -252,6 +313,7 @@ impl HuggingFaceTokenizer {
             split_pieces.retain(|piece| !piece.is_empty());
             pieces = split_pieces;
         }
+
         for piece in pieces {
             self.encode_piece(piece, tokens)?;
         }
@@ -260,9 +322,6 @@ impl HuggingFaceTokenizer {
 
     /// Appends the BPE tokens of `piece`, one output of pretokenization, to `tokens`.
     fn encode_piece(&self, piece: &str, tokens: &mut Vec<TokenId>) -> Result<(), TokenizerError> {
-        if piece.is_empty() {
-            return Ok(());
-        }
         if self.ignore_merges {
             let byte_level_piece = piece.bytes().map(|byte| BYTE_CHARACTERS[byte as usize]).collect::<String>();
             if let Some(id) = self.vocabulary.get(&byte_level_piece) {
@@ -270,7 +329,8 @@ impl HuggingFaceTokenizer {
                 return Ok(());
             }
         }
-        let mut symbols = piece
+
+        let symbols = piece
             .bytes()
             .map(|byte| {
                 self.byte_tokens[byte as usize].ok_or_else(|| TokenizerError::Encoding {
@@ -279,6 +339,12 @@ impl HuggingFaceTokenizer {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        self.merge(symbols, tokens);
+        Ok(())
+    }
+
+    /// Applies ranked merges to the symbols of a non-empty piece and appends its final identifiers to `tokens`.
+    fn merge(&self, mut symbols: Vec<TokenId>, tokens: &mut Vec<TokenId>) {
         // The symbols form a doubly linked list so that merging two of them takes constant time, and a heap orders
         // the candidate merges by rank and then by position. Entries whose pair changed after they were queued are
         // stale and skipped, which is detected by looking the current pair up again.
@@ -327,7 +393,6 @@ impl HuggingFaceTokenizer {
             tokens.push(symbols[current]);
             position = next[current];
         }
-        Ok(())
     }
 }
 
@@ -354,31 +419,14 @@ impl Tokenizer for HuggingFaceTokenizer {
     }
 
     fn decode(&self, tokens: &[TokenId], skip_special_tokens: bool) -> Result<String, TokenizerError> {
-        // Model tokens contribute bytes that are decoded together, so that multibyte characters may span tokens, and
-        // added tokens contribute their contents verbatim.
-        let mut text = String::new();
-        let mut bytes = Vec::new();
-        for id in tokens {
-            let Some(entry) = self.entries.get(*id as usize).and_then(Option::as_ref) else {
-                return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
-            };
-            if !entry.added {
-                // Like the reference `ByteLevel` decoder, a token with characters outside the byte level alphabet
-                // contributes its UTF-8 bytes unchanged.
-                let token_bytes = entry.content.chars().map(byte_level_byte).collect::<Option<Vec<_>>>();
-                bytes.extend(token_bytes.as_deref().unwrap_or(entry.content.as_bytes()));
-            } else if !(skip_special_tokens && entry.special) {
-                text.push_str(&String::from_utf8_lossy(&bytes));
-                bytes.clear();
-                text.push_str(&entry.content);
-            }
-        }
-        text.push_str(&String::from_utf8_lossy(&bytes));
+        let mut decoder = self.decoder(skip_special_tokens);
+        let mut text = decoder.decode(tokens)?;
+        text.push_str(&decoder.finish());
         Ok(text)
     }
 
     fn vocabulary_size(&self) -> usize {
-        self.entries.len()
+        self.vocabulary_size
     }
 
     fn token_id(&self, token: &str) -> Option<TokenId> {
@@ -386,7 +434,177 @@ impl Tokenizer for HuggingFaceTokenizer {
     }
 
     fn token(&self, id: TokenId) -> Option<&str> {
-        self.entries.get(id as usize).and_then(Option::as_ref).map(|entry| entry.content.as_str())
+        self.entries.get(&id).map(|entry| entry.content.as_str())
+    }
+
+    fn is_special(&self, id: TokenId) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.special)
+    }
+}
+
+/// Incremental text decoder returned by [`HuggingFaceTokenizer::decoder`].
+///
+/// Concatenate the strings returned by [`Self::decode`] and [`Self::finish`] to get the same text as decoding the
+/// complete sequence with [`Tokenizer::decode`]. A character may span several tokens, so a chunk can yield no text.
+pub struct TokenDecoder<'o> {
+    /// Vocabulary and decoding rules.
+    tokenizer: &'o HuggingFaceTokenizer,
+
+    /// Whether to omit special tokens before processing the remaining bytes.
+    skip_special_tokens: bool,
+
+    /// Pending UTF-8 sequence or contiguous run of byte fallback tokens.
+    bytes: Vec<u8>,
+}
+
+impl TokenDecoder<'_> {
+    /// Consumes the next chunk and returns the text determined so far. The byte alphabet holds back an incomplete
+    /// UTF-8 character. Unicode fallback holds back a run of byte tokens until its end because an invalid byte changes
+    /// how the entire run decodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Decoding`] for an unknown identifier, leaving the decoder unchanged.
+    pub fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        if let Some(id) = tokens.iter().find(|id| !self.tokenizer.entries.contains_key(id)) {
+            return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
+        }
+
+        let mut text = String::new();
+        for id in tokens {
+            let entry = &self.tokenizer.entries[id];
+            if self.skip_special_tokens && entry.special {
+                continue;
+            }
+
+            match self.tokenizer.alphabet {
+                Alphabet::ByteLevel(_) if entry.added => {
+                    self.flush(&mut text);
+                    text.push_str(&entry.content);
+                }
+                Alphabet::ByteLevel(_) => {
+                    // ByteLevel falls back to the entire UTF-8 spelling if any character is outside its alphabet.
+                    let start = self.bytes.len();
+                    for character in entry.content.chars() {
+                        if let Some(byte) = byte_level_byte(character) {
+                            self.bytes.push(byte);
+                        } else {
+                            self.bytes.truncate(start);
+                            self.bytes.extend_from_slice(entry.content.as_bytes());
+                            break;
+                        }
+                    }
+                }
+                Alphabet::Unicode => {
+                    if let Some(byte) = fallback_byte(&entry.content) {
+                        self.bytes.push(byte);
+                    } else {
+                        self.flush(&mut text);
+                        text.extend(
+                            entry.content.chars().map(|character| if character == '▁' { ' ' } else { character }),
+                        );
+                    }
+                }
+            }
+        }
+
+        if matches!(self.tokenizer.alphabet, Alphabet::ByteLevel(_)) {
+            let mut remaining = self.bytes.as_slice();
+            loop {
+                match std::str::from_utf8(remaining) {
+                    Ok(valid) => {
+                        text.push_str(valid);
+                        self.bytes.clear();
+                        break;
+                    }
+                    Err(error) => {
+                        text.push_str(std::str::from_utf8(&remaining[..error.valid_up_to()]).unwrap());
+                        remaining = &remaining[error.valid_up_to()..];
+                        let Some(length) = error.error_len() else {
+                            self.bytes.drain(..self.bytes.len() - remaining.len());
+                            break;
+                        };
+                        text.push(char::REPLACEMENT_CHARACTER);
+                        remaining = &remaining[length..];
+                    }
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    /// Returns any remaining text. Incomplete byte sequences now yield replacement characters.
+    pub fn finish(mut self) -> String {
+        let mut text = String::new();
+        self.flush(&mut text);
+        text
+    }
+
+    /// Emits a complete run of bytes according to the decoder's invalid UTF-8 policy.
+    fn flush(&mut self, text: &mut String) {
+        match self.tokenizer.alphabet {
+            Alphabet::ByteLevel(_) => text.push_str(&String::from_utf8_lossy(&self.bytes)),
+            Alphabet::Unicode => match std::str::from_utf8(&self.bytes) {
+                Ok(valid) => text.push_str(valid),
+                Err(_) => text.extend(std::iter::repeat_n(char::REPLACEMENT_CHARACTER, self.bytes.len())),
+            },
+        }
+        self.bytes.clear();
+    }
+}
+
+/// Initial symbols and decoding policy of a BPE definition.
+#[derive(Clone, Debug)]
+enum Alphabet {
+    /// GPT-2 byte alphabet with optional regular expression splits.
+    ByteLevel(Vec<Regex>),
+
+    /// Space-normalized Unicode characters with complete byte fallback.
+    Unicode,
+}
+
+impl Alphabet {
+    /// Validates the supported combinations of normalization, pretokenization, model options and decoding.
+    fn from_definition(definition: &Map<String, Value>, model: &Map<String, Value>) -> Result<Self, TokenizerError> {
+        let pre_tokenizer = definition.get("pre_tokenizer").unwrap_or(&Value::Null);
+        let decoder = definition.get("decoder").unwrap_or(&Value::Null);
+        if definition.get("normalizer") == Some(&json!({"type": "Replace", "pattern": {"String": " "}, "content": "▁"}))
+        {
+            let split = json!({
+                "type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false
+            });
+            let sequence = json!({"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]});
+            validate_option(definition, "pre_tokenizer", &split, &Value::Null, "pre_tokenizer")?;
+            validate_option(definition, "decoder", &sequence, &Value::Null, "decoder")?;
+            validate_option(model, "unk_token", &json!("<unk>"), &Value::Null, "model.unk_token")?;
+            for key in ["fuse_unk", "byte_fallback"] {
+                validate_option(model, key, &Value::Bool(true), &Value::Bool(false), &format!("model.{key}"))?;
+            }
+            validate_option(model, "ignore_merges", &Value::Bool(false), &Value::Bool(false), "model.ignore_merges")?;
+            return Ok(Self::Unicode);
+        }
+
+        validate_option(definition, "normalizer", &Value::Null, &Value::Null, "normalizer")?;
+        let patterns = parse_pre_tokenizer(pre_tokenizer)?;
+        if decoder.is_null() {
+            return Err(TokenizerError::UnsupportedDefinition {
+                message: "`decoder` must be a `ByteLevel` decoder".to_string(),
+            });
+        }
+        let (_, kind) = component(decoder, "decoder")?;
+        if kind != "ByteLevel" {
+            return Err(unsupported_type("decoder", kind));
+        }
+
+        validate_option(model, "unk_token", &Value::Null, &Value::Null, "model.unk_token")?;
+        for key in ["fuse_unk", "byte_fallback"] {
+            validate_option(model, key, &Value::Bool(false), &Value::Bool(false), &format!("model.{key}"))?;
+        }
+        Ok(Self::ByteLevel(patterns))
     }
 }
 
@@ -448,6 +666,53 @@ const fn character_bytes() -> [Option<u8>; 324] {
         byte += 1;
     }
     bytes
+}
+
+/// Returns the start token requested by the single-sequence template. Paired prompts are outside this API.
+fn parse_start_token(
+    processor: Option<&Value>,
+    vocabulary: &HashMap<String, TokenId>,
+) -> Result<Option<TokenId>, TokenizerError> {
+    let Some(processor) = processor.filter(|processor| !processor.is_null()) else {
+        return Ok(None);
+    };
+    let (fields, kind) = component(processor, "post_processor")?;
+    match kind {
+        "ByteLevel" => Ok(None),
+        "TemplateProcessing" => {
+            let sequence = json!({"Sequence": {"id": "A", "type_id": 0}});
+            let start = json!({"SpecialToken": {"id": "<bos>", "type_id": 0}});
+            let single = fields.get("single");
+            if single == Some(&json!([sequence])) {
+                return Ok(None);
+            }
+            if single != Some(&json!([start, sequence])) {
+                return Err(unsupported_type("post_processor", kind));
+            }
+
+            let id = vocabulary.get("<bos>").ok_or_else(|| TokenizerError::InvalidDefinition {
+                message: "the template requires a `<bos>` token in the vocabulary".to_string(),
+            })?;
+            let token = json!({"id": "<bos>", "ids": [id], "tokens": ["<bos>"]});
+            if processor["special_tokens"]["<bos>"] != token {
+                return Err(TokenizerError::InvalidDefinition {
+                    message: "the template and vocabulary disagree on the `<bos>` token".to_string(),
+                });
+            }
+            Ok(Some(*id))
+        }
+        _ => Err(unsupported_type("post_processor", kind)),
+    }
+}
+
+/// Returns the byte represented by a fallback token such as `<0xC3>`.
+fn fallback_byte(content: &str) -> Option<u8> {
+    let digits = content.strip_prefix("<0x")?.strip_suffix('>')?;
+    if digits.len() == 2 && digits.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        u8::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
 }
 
 /// Returns the byte that `character` represents in the GPT-2 byte level alphabet, if any.
@@ -572,26 +837,22 @@ fn parse_pre_tokenizer(pre_tokenizer: &Value) -> Result<Vec<Regex>, TokenizerErr
 /// their strings, together with the vocabulary entries indexed by identifier.
 fn parse_vocabulary(
     vocabulary: Option<Value>,
-) -> Result<(HashMap<String, TokenId>, Vec<Option<VocabularyEntry>>), TokenizerError> {
+) -> Result<(HashMap<String, TokenId>, HashMap<TokenId, VocabularyEntry>), TokenizerError> {
     let Some(Value::Object(vocabulary)) = vocabulary else {
         return Err(TokenizerError::InvalidDefinition { message: "`model.vocab` must be an object".to_string() });
     };
     let mut ids = HashMap::with_capacity(vocabulary.len());
-    let mut entries = Vec::<Option<VocabularyEntry>>::with_capacity(vocabulary.len());
+    let mut entries = HashMap::<TokenId, VocabularyEntry>::with_capacity(vocabulary.len());
     for (token, id) in vocabulary {
         let id = token_id_from_value(&id).ok_or_else(|| TokenizerError::InvalidDefinition {
             message: format!("`model.vocab` maps `{token}` to `{id}`, which is not a 32-bit unsigned integer"),
         })?;
-        let index = id as usize;
-        if entries.len() <= index {
-            entries.resize_with(index + 1, || None);
-        }
-        if let Some(entry) = &entries[index] {
+        if let Some(entry) = entries.get(&id) {
             return Err(TokenizerError::InvalidDefinition {
                 message: format!("`model.vocab` maps both `{}` and `{token}` to {id}", entry.content),
             });
         }
-        entries[index] = Some(VocabularyEntry { content: token.clone(), added: false, special: false });
+        entries.insert(id, VocabularyEntry { content: token.clone(), added: false, special: false });
         ids.insert(token, id);
     }
     Ok((ids, entries))
@@ -628,6 +889,7 @@ fn parse_merges(
         };
         let pair = (token_id(left)?, token_id(right)?);
         let id = token_id(&format!("{left}{right}"))?;
+
         // Like the reference implementation, a repeated merge keeps the rank of its last occurrence.
         parsed_merges.insert(pair, Merge { rank, id });
     }
@@ -640,6 +902,7 @@ fn added_token_pattern(mut contents: Vec<String>) -> Result<Option<Regex>, Token
     if contents.is_empty() {
         return Ok(None);
     }
+
     // Alternations match their first matching alternative, so listing longer contents first prefers them.
     contents.sort_by_key(|content| Reverse(content.len()));
     let pattern = contents.iter().map(|content| fancy_regex::escape(content)).collect::<Vec<_>>().join("|");
@@ -651,219 +914,9 @@ fn added_token_pattern(mut contents: Vec<String>) -> Result<Option<Regex>, Token
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use serde_json::json;
+    use tempfile::tempdir;
 
     use super::*;
-
-    /// Text with the tokens that the reference `tokenizers` library produces for it with the tokenizer of the Inkling 2
-    /// Mini release.
-    struct ReleaseParityCase {
-        /// Text to encode.
-        text: &'static str,
-
-        /// Tokens of the text when special tokens are parsed.
-        tokens: &'static [TokenId],
-
-        /// Tokens of the text when special tokens are treated as ordinary text.
-        literal_tokens: &'static [TokenId],
-
-        /// Text that the tokens decode to.
-        decoded: &'static str,
-    }
-
-    /// Cases of the release parity test, which cover empty text, whitespace, digits, contractions, scripts without word
-    /// boundaries, emoji, and special tokens.
-    const RELEASE_PARITY_CASES: &[ReleaseParityCase] = &[
-        ReleaseParityCase { text: "", tokens: &[], literal_tokens: &[], decoded: "" },
-        ReleaseParityCase {
-            text: "Hello, world!",
-            tokens: &[32269, 11, 150770, 0],
-            literal_tokens: &[32269, 11, 150770, 0],
-            decoded: "Hello, world!",
-        },
-        ReleaseParityCase {
-            text: " leading and trailing spaces  ",
-            tokens: &[154384, 149880, 162610, 279, 156465, 149859],
-            literal_tokens: &[154384, 149880, 162610, 279, 156465, 149859],
-            decoded: " leading and trailing spaces  ",
-        },
-        ReleaseParityCase {
-            text: "The quick brown fox jumps over the lazy dog's back; it's 12345 o'clock.",
-            tokens: &[
-                371, 157021, 161319, 220, 32329, 160581, 82, 150053, 149876, 161703, 153350, 6, 82, 150387, 26, 149921,
-                6, 82, 220, 70904, 68358, 149896, 6, 4435, 13,
-            ],
-            literal_tokens: &[
-                371, 157021, 161319, 220, 32329, 160581, 82, 150053, 149876, 161703, 153350, 6, 82, 150387, 26, 149921,
-                6, 82, 220, 70904, 68358, 149896, 6, 4435, 13,
-            ],
-            decoded: "The quick brown fox jumps over the lazy dog's back; it's 12345 o'clock.",
-        },
-        ReleaseParityCase {
-            text: "def f(x):\n    return x ** 2  # squares\n\n\nprint(f(3.14159))\n",
-            tokens: &[
-                1719, 149983, 7, 87, 8, 25, 198, 149862, 150583, 149924, 197033, 220, 17, 220, 196994, 165839, 68019,
-                1160, 7, 69, 7, 18, 13, 73388, 69022, 8, 8, 198,
-            ],
-            literal_tokens: &[
-                1719, 149983, 7, 87, 8, 25, 198, 149862, 150583, 149924, 197033, 220, 17, 220, 196994, 165839, 68019,
-                1160, 7, 69, 7, 18, 13, 73388, 69022, 8, 8, 198,
-            ],
-            decoded: "def f(x):\n    return x ** 2  # squares\n\n\nprint(f(3.14159))\n",
-        },
-        ReleaseParityCase {
-            text: "Tabs\tand\r\nCRLF line endings\r\n\r\n",
-            tokens: &[51, 31029, 197, 276, 68247, 145969, 146283, 150264, 150255, 68607, 70392],
-            literal_tokens: &[51, 31029, 197, 276, 68247, 145969, 146283, 150264, 150255, 68607, 70392],
-            decoded: "Tabs\tand\r\nCRLF line endings\r\n\r\n",
-        },
-        ReleaseParityCase {
-            text: "na\u{ef}ve caf\u{e9} d\u{e9}j\u{e0} vu \u{2014} \u{201c}quoted\u{201d} \u{2026} ellipsis",
-            tokens: &[
-                1364, 5169, 290, 162389, 154919, 152684, 150220, 150060, 32112, 3791, 23068, 151105, 157916, 107201,
-            ],
-            literal_tokens: &[
-                1364, 5169, 290, 162389, 154919, 152684, 150220, 150060, 32112, 3791, 23068, 151105, 157916, 107201,
-            ],
-            decoded: "na\u{ef}ve caf\u{e9} d\u{e9}j\u{e0} vu \u{2014} \u{201c}quoted\u{201d} \u{2026} ellipsis",
-        },
-        ReleaseParityCase {
-            text: concat!(
-                "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}\u{3068}\u{4e2d}\u{6587}\u{6587}",
-                "\u{672c}\u{3001}\u{d55c}\u{ad6d}\u{c5b4} \u{d14d}\u{c2a4}\u{d2b8}",
-            ),
-            tokens: &[
-                90626, 22912, 6084, 2804, 2064, 3527, 3529, 6080, 114903, 18004, 18035, 6433, 91422, 27040, 220, 27239,
-                86274,
-            ],
-            literal_tokens: &[
-                90626, 22912, 6084, 2804, 2064, 3527, 3529, 6080, 114903, 18004, 18035, 6433, 91422, 27040, 220, 27239,
-                86274,
-            ],
-            decoded: concat!(
-                "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}\u{3068}\u{4e2d}\u{6587}\u{6587}",
-                "\u{672c}\u{3001}\u{d55c}\u{ad6d}\u{c5b4} \u{d14d}\u{c2a4}\u{d2b8}",
-            ),
-        },
-        ReleaseParityCase {
-            text: "emoji \u{1f642}\u{1f680}\u{1f469}\u{200d}\u{1f4bb} and symbols \u{b1}\u{d7}\u{f7}\u{2248}\u{221e}",
-            tokens: &[
-                40688, 220, 104523, 108185, 74269, 70363, 111037, 149880, 165269, 154811, 5209, 5177, 26276, 25183,
-            ],
-            literal_tokens: &[
-                40688, 220, 104523, 108185, 74269, 70363, 111037, 149880, 165269, 154811, 5209, 5177, 26276, 25183,
-            ],
-            decoded: concat!(
-                "emoji \u{1f642}\u{1f680}\u{1f469}\u{200d}\u{1f4bb} and symbols ",
-                "\u{b1}\u{d7}\u{f7}\u{2248}\u{221e}",
-            ),
-        },
-        ReleaseParityCase {
-            text: "MixedCASEWords HTTPServer camelCaseIdentifier snake_case_identifier",
-            tokens: &[33110, 302, 147125, 103634, 198447, 52861, 220, 39907, 4474, 88051, 189771, 62, 1413, 62, 86530],
-            literal_tokens: &[
-                33110, 302, 147125, 103634, 198447, 52861, 220, 39907, 4474, 88051, 189771, 62, 1413, 62, 86530,
-            ],
-            decoded: "MixedCASEWords HTTPServer camelCaseIdentifier snake_case_identifier",
-        },
-        ReleaseParityCase {
-            text: "1234567890 3.14 1e-5 0xDEADBEEF 1,000,000",
-            tokens: &[
-                70904, 81554, 91927, 15, 220, 18, 13, 68084, 220, 16, 68, 12, 20, 220, 15, 87, 145890, 145903, 146053,
-                146221, 220, 16, 11, 68128, 11, 68128,
-            ],
-            literal_tokens: &[
-                70904, 81554, 91927, 15, 220, 18, 13, 68084, 220, 16, 68, 12, 20, 220, 15, 87, 145890, 145903, 146053,
-                146221, 220, 16, 11, 68128, 11, 68128,
-            ],
-            decoded: "1234567890 3.14 1e-5 0xDEADBEEF 1,000,000",
-        },
-        ReleaseParityCase {
-            text: "I'm you're we've they'll it'd DON'T",
-            tokens: &[40, 6, 76, 149941, 6, 261, 149961, 6, 290, 150051, 6, 359, 149921, 6, 67, 199445, 6, 51],
-            literal_tokens: &[40, 6, 76, 149941, 6, 261, 149961, 6, 290, 150051, 6, 359, 149921, 6, 67, 199445, 6, 51],
-            decoded: "I'm you're we've they'll it'd DON'T",
-        },
-        ReleaseParityCase {
-            text: "    \n\n   \t  \n",
-            tokens: &[149860, 68014, 149862, 197, 149865],
-            literal_tokens: &[149860, 68014, 149862, 197, 149865],
-            decoded: "    \n\n   \t  \n",
-        },
-        ReleaseParityCase {
-            text: "https://example.com/path?query=1&other=two#fragment",
-            tokens: &[68713, 25, 145055, 1805, 13, 376, 14, 1448, 30, 35790, 28, 16, 5, 995, 28, 1286, 2, 34694],
-            literal_tokens: &[
-                68713, 25, 145055, 1805, 13, 376, 14, 1448, 30, 35790, 28, 16, 5, 995, 28, 1286, 2, 34694,
-            ],
-            decoded: "https://example.com/path?query=1&other=two#fragment",
-        },
-        ReleaseParityCase {
-            text: "<|end_message|> looks like a special token <|unused_200054|>",
-            tokens: &[200010, 155974, 150183, 149878, 151035, 152996, 220, 200054],
-            literal_tokens: &[
-                27, 91, 406, 62, 65752, 91, 29, 155974, 150183, 149878, 151035, 152996, 196982, 91, 130041, 62, 68058,
-                99363, 91, 29,
-            ],
-            decoded: "<|end_message|> looks like a special token <|unused_200054|>",
-        },
-        ReleaseParityCase {
-            text: "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":3}}",
-            tokens: &[
-                90, 1, 930, 1, 25, 1, 832, 62, 30847, 1, 11, 1, 70747, 1, 25, 90, 1, 2958, 1, 25, 1, 3967, 1, 11, 1,
-                70095, 1, 25, 18, 92, 92,
-            ],
-            literal_tokens: &[
-                90, 1, 930, 1, 25, 1, 832, 62, 30847, 1, 11, 1, 70747, 1, 25, 90, 1, 2958, 1, 25, 1, 3967, 1, 11, 1,
-                70095, 1, 25, 18, 92, 92,
-            ],
-            decoded: "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":3}}",
-        },
-        ReleaseParityCase {
-            text: concat!(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ababababababababababababababa",
-                "bababababababababababababababababababababababababab",
-            ),
-            tokens: &[
-                3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
-                3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
-                3642, 150189, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
-                332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
-                332,
-            ],
-            literal_tokens: &[
-                3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
-                3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
-                3642, 150189, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
-                332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
-                332,
-            ],
-            decoded: concat!(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ababababababababababababababa",
-                "bababababababababababababababababababababababababab",
-            ),
-        },
-        ReleaseParityCase {
-            text: concat!(
-                "\u{dc}n\u{ef}c\u{f6}d\u{e9} \u{160}\u{164}\u{158}\u{cd}\u{147}\u{11e} \u{395}\u{3bb}\u{3bb}\u{3b7}",
-                "\u{3bd}\u{3b9}\u{3ba}\u{3ac} \u{43a}\u{438}\u{440}\u{438}\u{43b}\u{43b}\u{438}\u{446}\u{430} \u{5e2}",
-                "\u{5d1}\u{5e8}\u{5d9}\u{5ea} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
-            ),
-            tokens: &[
-                5214, 77, 138472, 5176, 68096, 152229, 5287, 5337, 5199, 5321, 5280, 151001, 110549, 5367, 82530,
-                156695, 118272, 111450, 152194, 117966, 168984,
-            ],
-            literal_tokens: &[
-                5214, 77, 138472, 5176, 68096, 152229, 5287, 5337, 5199, 5321, 5280, 151001, 110549, 5367, 82530,
-                156695, 118272, 111450, 152194, 117966, 168984,
-            ],
-            decoded: concat!(
-                "\u{dc}n\u{ef}c\u{f6}d\u{e9} \u{160}\u{164}\u{158}\u{cd}\u{147}\u{11e} \u{395}\u{3bb}\u{3bb}\u{3b7}",
-                "\u{3bd}\u{3b9}\u{3ba}\u{3ac} \u{43a}\u{438}\u{440}\u{438}\u{43b}\u{43b}\u{438}\u{446}\u{430} \u{5e2}",
-                "\u{5d1}\u{5e8}\u{5d9}\u{5ea} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
-            ),
-        },
-    ];
 
     /// Returns a small synthetic tokenizer definition with byte level BPE, three merges, and three added tokens.
     fn definition() -> Value {
@@ -956,6 +1009,36 @@ mod tests {
         let mut definition = definition();
         modify(&mut definition);
         HuggingFaceTokenizer::from_json(&definition.to_string())
+    }
+
+    /// Returns a Unicode BPE definition with Gemma's byte fallback and a start token for plain completions.
+    fn unicode_definition() -> Value {
+        let mut vocabulary = json!({"▁": 256, "a": 257, "▁a": 258, "<bos>": 259, "<unk>": 260});
+        for byte in 0..=255u8 {
+            vocabulary[format!("<0x{byte:02X}>")] = json!(byte);
+        }
+
+        json!({
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "pre_tokenizer": {
+                "type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false,
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "<bos>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+                "special_tokens": {"<bos>": {"id": "<bos>", "ids": [259], "tokens": ["<bos>"]}},
+            },
+            "added_tokens": [{"content": "<bos>", "id": 259, "special": true}],
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]},
+            "model": {
+                "type": "BPE", "vocab": vocabulary, "merges": [["▁", "a"]],
+                "byte_fallback": true, "unk_token": "<unk>", "fuse_unk": true,
+            },
+        })
     }
 
     #[test]
@@ -1189,6 +1272,34 @@ mod tests {
                 if message == "`added_tokens[1]` repeats the content `<c>` of an earlier added token",
         ));
 
+        assert!(matches!(
+            modified_tokenizer(|definition| definition["added_tokens"][1]["content"] = json!("ab")),
+            Err(TokenizerError::InvalidDefinition { message })
+                if message == "`added_tokens[1]` conflicts with the identifier of model token `ab`",
+        ));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_from_json_unicode_errors() {
+        let mut definition = unicode_definition();
+        definition["model"]["vocab"].as_object_mut().unwrap().remove("<0x01>");
+        assert!(matches!(
+            HuggingFaceTokenizer::from_definition(definition),
+            Err(TokenizerError::InvalidDefinition { message })
+                if message == "byte fallback requires an ordinary token for every byte",
+        ));
+
+        let mut definition = unicode_definition();
+        definition["post_processor"]["special_tokens"]["<bos>"]["ids"] = json!([258]);
+        assert!(matches!(
+            HuggingFaceTokenizer::from_definition(definition),
+            Err(TokenizerError::InvalidDefinition { message })
+                if message == "the template and vocabulary disagree on the `<bos>` token",
+        ));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_from_json_overlapping_tokens() {
         // An added token may reuse the identifier of the model token with the same content.
         let tokenizer = modified_tokenizer(|definition| {
             definition["added_tokens"][1]["id"] = json!(7);
@@ -1197,23 +1308,51 @@ mod tests {
         .unwrap();
         assert_eq!(tokenizer.encode("abc", SpecialTokenHandling::Parse), Ok(vec![7, 2]));
         assert_eq!(tokenizer.decode(&[7, 2], true), Ok("c".to_string()));
+
+        // The direct vocabulary shortcut and the merge heap must both exclude the special identifier.
+        assert_eq!(tokenizer.encode("ab", SpecialTokenHandling::Literal), Ok(vec![0, 1]));
+        assert_eq!(tokenizer.encode("aba", SpecialTokenHandling::Literal), Ok(vec![0, 1, 0]));
+
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][1]["id"] = json!(0);
+            definition["added_tokens"][1]["content"] = json!("a");
+        })
+        .unwrap();
+        assert!(matches!(
+            tokenizer.encode("a", SpecialTokenHandling::Literal),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x61`",
+        ));
     }
 
     #[test]
     fn test_hugging_face_tokenizer_from_file() {
-        let directory = std::env::temp_dir().join(format!("ryft_models_tokenizer_{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("tokenizer.json");
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("tokenizer.json");
         std::fs::write(&path, definition().to_string()).unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(&path).unwrap();
         assert_eq!(tokenizer.encode(" ab", SpecialTokenHandling::Parse), Ok(vec![9]));
-        std::fs::remove_dir_all(&directory).unwrap();
+        directory.close().unwrap();
 
         let error = std::fs::read_to_string(&path).unwrap_err();
         assert!(matches!(
             HuggingFaceTokenizer::from_file(&path),
             Err(TokenizerError::Io { message }) if message == format!("`{}`: {error}", path.display()),
         ));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_prompt() {
+        let tokenizer = HuggingFaceTokenizer::from_definition(unicode_definition()).unwrap();
+        assert_eq!(tokenizer.encode_prompt(" aé"), Ok(vec![259, 258, 0xc3, 0xa9]));
+        assert_eq!(tokenizer.encode(" aé", SpecialTokenHandling::Literal), Ok(vec![258, 0xc3, 0xa9]));
+        assert_eq!(tokenizer.encode_prompt("<bos>"), Ok(vec![259, 60, 98, 111, 115, 62]));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_decoder() {
+        let tokenizer = HuggingFaceTokenizer::from_definition(unicode_definition()).unwrap();
+        assert_eq!(tokenizer.decoder(false).decode(&[259, 257]), Ok("<bos>a".to_string()));
+        assert_eq!(tokenizer.decoder(true).decode(&[259, 257]), Ok("a".to_string()));
     }
 
     #[test]
@@ -1305,6 +1444,19 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_tokenizer_vocabulary_size_sparse() {
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["model"]["vocab"]["d"] = json!(u32::MAX - 2);
+            definition["added_tokens"][2]["id"] = json!(u32::MAX - 1);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), u32::MAX as usize);
+        assert_eq!(tokenizer.token(u32::MAX - 2), Some("d"));
+        assert_eq!(tokenizer.token(u32::MAX - 1), Some("<b>"));
+        assert_eq!(tokenizer.token(17), None);
+    }
+
+    #[test]
     fn test_hugging_face_tokenizer_token_id() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(tokenizer.token_id("Ġab"), Some(9));
@@ -1322,20 +1474,188 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_tokenizer_is_special() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert!(!tokenizer.is_special(0));
+        assert!(tokenizer.is_special(15));
+        assert!(!tokenizer.is_special(17));
+        assert!(!tokenizer.is_special(18));
+    }
+
+    #[test]
     #[ignore = "requires the Inkling 2 release directory in `RYFT_MODELS_INKLING2_RELEASE_DIRECTORY`"]
     fn test_hugging_face_tokenizer_release_parity() {
         let directory = std::env::var("RYFT_MODELS_INKLING2_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 200_058);
-        for case in RELEASE_PARITY_CASES {
-            let text = case.text;
-            assert_eq!(tokenizer.encode(text, SpecialTokenHandling::Parse), Ok(case.tokens.to_vec()), "{text:?}");
-            assert_eq!(
-                tokenizer.encode(text, SpecialTokenHandling::Literal),
-                Ok(case.literal_tokens.to_vec()),
-                "{text:?}",
-            );
-            assert_eq!(tokenizer.decode(case.tokens, false), Ok(case.decoded.to_string()), "{text:?}");
+
+        // Reference IDs from Hugging Face tokenizers for Inkling 2 Mini at revision
+        // ed40e7da625f594fc9c4990f5f66be24873c22d7. Both modes agree for ordinary text.
+        let cases: &[(&str, &[TokenId])] = &[
+            ("", &[]),
+            ("Hello, world!", &[32269, 11, 150770, 0]),
+            (" leading and trailing spaces  ", &[154384, 149880, 162610, 279, 156465, 149859]),
+            (
+                "The quick brown fox jumps over the lazy dog's back; it's 12345 o'clock.",
+                &[
+                    371, 157021, 161319, 220, 32329, 160581, 82, 150053, 149876, 161703, 153350, 6, 82, 150387, 26,
+                    149921, 6, 82, 220, 70904, 68358, 149896, 6, 4435, 13,
+                ],
+            ),
+            (
+                "def f(x):\n    return x ** 2  # squares\n\n\nprint(f(3.14159))\n",
+                &[
+                    1719, 149983, 7, 87, 8, 25, 198, 149862, 150583, 149924, 197033, 220, 17, 220, 196994, 165839,
+                    68019, 1160, 7, 69, 7, 18, 13, 73388, 69022, 8, 8, 198,
+                ],
+            ),
+            (
+                "Tabs\tand\r\nCRLF line endings\r\n\r\n",
+                &[51, 31029, 197, 276, 68247, 145969, 146283, 150264, 150255, 68607, 70392],
+            ),
+            (
+                "naïve café déjà vu — “quoted” … ellipsis",
+                &[1364, 5169, 290, 162389, 154919, 152684, 150220, 150060, 32112, 3791, 23068, 151105, 157916, 107201],
+            ),
+            (
+                "日本語のテキストと中文文本、한국어 텍스트",
+                &[
+                    90626, 22912, 6084, 2804, 2064, 3527, 3529, 6080, 114903, 18004, 18035, 6433, 91422, 27040, 220,
+                    27239, 86274,
+                ],
+            ),
+            (
+                "emoji 🙂🚀👩\u{200d}💻 and symbols ±×÷≈∞",
+                &[40688, 220, 104523, 108185, 74269, 70363, 111037, 149880, 165269, 154811, 5209, 5177, 26276, 25183],
+            ),
+            (
+                "MixedCASEWords HTTPServer camelCaseIdentifier snake_case_identifier",
+                &[33110, 302, 147125, 103634, 198447, 52861, 220, 39907, 4474, 88051, 189771, 62, 1413, 62, 86530],
+            ),
+            (
+                "1234567890 3.14 1e-5 0xDEADBEEF 1,000,000",
+                &[
+                    70904, 81554, 91927, 15, 220, 18, 13, 68084, 220, 16, 68, 12, 20, 220, 15, 87, 145890, 145903,
+                    146053, 146221, 220, 16, 11, 68128, 11, 68128,
+                ],
+            ),
+            (
+                "I'm you're we've they'll it'd DON'T",
+                &[40, 6, 76, 149941, 6, 261, 149961, 6, 290, 150051, 6, 359, 149921, 6, 67, 199445, 6, 51],
+            ),
+            ("    \n\n   \t  \n", &[149860, 68014, 149862, 197, 149865]),
+            (
+                "https://example.com/path?query=1&other=two#fragment",
+                &[68713, 25, 145055, 1805, 13, 376, 14, 1448, 30, 35790, 28, 16, 5, 995, 28, 1286, 2, 34694],
+            ),
+            (
+                "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":3}}",
+                &[
+                    90, 1, 930, 1, 25, 1, 832, 62, 30847, 1, 11, 1, 70747, 1, 25, 90, 1, 2958, 1, 25, 1, 3967, 1, 11,
+                    1, 70095, 1, 25, 18, 92, 92,
+                ],
+            ),
+            (
+                concat!(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aba",
+                    "babababababababababababababababababababababababababababababababababababababab"
+                ),
+                &[
+                    3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
+                    3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642, 3642,
+                    3642, 3642, 3642, 150189, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
+                    332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332, 332,
+                    332, 332, 332, 332, 332,
+                ],
+            ),
+            (
+                "Ünïcödé ŠŤŘÍŇĞ Ελληνικά кириллица עברית العربية",
+                &[
+                    5214, 77, 138472, 5176, 68096, 152229, 5287, 5337, 5199, 5321, 5280, 151001, 110549, 5367, 82530,
+                    156695, 118272, 111450, 152194, 117966, 168984,
+                ],
+            ),
+        ];
+        for &(text, ids) in cases {
+            assert_eq!(tokenizer.encode(text, SpecialTokenHandling::Parse), Ok(ids.to_vec()), "{text:?}");
+            assert_eq!(tokenizer.encode(text, SpecialTokenHandling::Literal), Ok(ids.to_vec()), "{text:?}");
+            assert_eq!(tokenizer.decode(ids, false), Ok(text.to_string()), "{text:?}");
         }
+
+        let text = "<|end_message|> looks like a special token <|unused_200054|>";
+        let parsed = [200010, 155974, 150183, 149878, 151035, 152996, 220, 200054];
+        let literal = [
+            27, 91, 406, 62, 65752, 91, 29, 155974, 150183, 149878, 151035, 152996, 196982, 91, 130041, 62, 68058,
+            99363, 91, 29,
+        ];
+        assert_eq!(tokenizer.encode(text, SpecialTokenHandling::Parse), Ok(parsed.to_vec()));
+        assert_eq!(tokenizer.encode(text, SpecialTokenHandling::Literal), Ok(literal.to_vec()));
+        assert_eq!(tokenizer.decode(&parsed, false), Ok(text.to_string()));
+    }
+
+    #[test]
+    #[ignore = "requires the Gemma 4 31B-IT release directory in `RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY`"]
+    fn test_hugging_face_tokenizer_gemma_4_release_parity() {
+        // Reference IDs use Hugging Face tokenizers 0.22.2 and google/gemma-4-31B-it at revision
+        // 439edf5652646a0d1bd8b46bfdc1d3645761a445, with add_special_tokens=False.
+        let directory = std::env::var("RYFT_MODELS_GEMMA4_RELEASE_DIRECTORY").unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), 262_144);
+        let prompt = "<bos><|turn>user\nHello, world!<turn|>\n<|turn>model\n";
+        let tokens = [2, 105, 2364, 107, 9259, 236764, 1902, 236888, 106, 107, 105, 4368, 107];
+        assert_eq!(tokenizer.encode(prompt, SpecialTokenHandling::Parse), Ok(tokens.to_vec()));
+        assert_eq!(tokenizer.decode(&tokens, false), Ok(prompt.to_string()));
+        assert_eq!(tokenizer.decode(&tokens, true), Ok("user\nHello, world!\nmodel\n".to_string()));
+        assert_eq!(
+            tokenizer.encode_prompt(prompt),
+            Ok(vec![
+                236820, 46757, 1798, 236909, 887, 236813, 2364, 107, 9259, 236764, 1902, 200322, 887, 111038, 107,
+                236820, 236909, 887, 236813, 4368, 107,
+            ]),
+        );
+
+        // The literal space and the space marker normalize to the same string.
+        let tokens = [9952, 139, 8472, 1492, 255968, 107];
+        assert_eq!(tokenizer.encode_prompt(" spaces   here▁now\t\n"), Ok(tokens.to_vec()));
+        assert_eq!(tokenizer.decode(&tokens, false), Ok(" spaces   here now\t\n".to_string()));
+
+        // U+10FFFF is absent from the vocabulary and expands to four fallback tokens.
+        let tokens = [144626, 155818, 33443, 482, 381, 429, 429];
+        let text = "你好 👋 café\u{10ffff}";
+        assert_eq!(tokenizer.encode_prompt(text), Ok(tokens.to_vec()));
+        assert_eq!(tokenizer.decode(&tokens, false), Ok(text.to_string()));
+    }
+
+    #[test]
+    fn test_token_decoder_decode() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        let mut decoder = tokenizer.decoder(true);
+        assert_eq!(decoder.decode(&[0, 10]), Ok("a".to_string()));
+        assert!(matches!(
+            decoder.decode(&[1, 18]),
+            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 18",
+        ));
+        assert_eq!(decoder.decode(&[15, 11, 2]), Ok("éc".to_string()));
+
+        // The fallback decoder defers even a complete character until it knows the whole run is valid.
+        let tokenizer = HuggingFaceTokenizer::from_definition(unicode_definition()).unwrap();
+        let mut decoder = tokenizer.decoder(false);
+        assert_eq!(decoder.decode(&[0xc3]), Ok(String::new()));
+        assert_eq!(decoder.decode(&[0xa9]), Ok(String::new()));
+        assert_eq!(decoder.decode(&[256]), Ok("é ".to_string()));
+        assert_eq!(decoder.decode(&[0xc3, 0xa9, 0xff, 256]), Ok("��� ".to_string()));
+    }
+
+    #[test]
+    fn test_token_decoder_finish() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        let mut decoder = tokenizer.decoder(false);
+        assert_eq!(decoder.decode(&[10]), Ok(String::new()));
+        assert_eq!(decoder.finish(), "�");
+
+        let tokenizer = HuggingFaceTokenizer::from_definition(unicode_definition()).unwrap();
+        let mut decoder = tokenizer.decoder(false);
+        assert_eq!(decoder.decode(&[0xc3, 0xa9]), Ok(String::new()));
+        assert_eq!(decoder.finish(), "é");
     }
 }

@@ -1,40 +1,37 @@
-//! Checks a downloaded Inkling 2 Mini release against the pinned manifest and imports its decoder parameters.
+//! Checks the text decoder of a downloaded Inkling 2 Mini or Small release. Pass the directory that contains
+//! `config.json`, `hf_quant_config.json`, `model.safetensors.index.json` and all indexed shards.
 //!
-//! The example takes the directory that holds the files of the release (at least `config.json` and
-//! `model-00001-of-00001.safetensors`) and performs the following checks in order, stopping at the first one that
-//! fails.
+//! The example verifies the pinned file sizes and SHA-256 digests, reads the index and checks that the decoder
+//! arrays match the release. Use `--skip-digest` to skip hashing the large shards. Both modes read one expert or
+//! a block of rows at a time, drop the slice after collecting its statistics and print one JSON object.
 //!
-//!   1. The checkpoint file has the size and, unless `--skip-digest` is passed, the SHA-256 digest that the pinned
-//!      [`Manifest`] records.
-//!   2. The checkpoint holds as many arrays as the release.
-//!   3. The `config.json` of the release parses to the Inkling 2 Mini configuration.
-//!   4. The checkpoint holds every array of the decoder in a supported storage format and no unaccounted one.
-//!   5. Every leaf of the decoder imports. Leaves are streamed one at a time and dropped after their statistics are
-//!      taken, so the import needs the memory of the largest leaf rather than of the whole decoder.
-//!   6. For the first and the last expert of every packed projection (or for as many leading and trailing experts as
-//!      `--round-trip-experts` selects), encoding the imported values again reproduces the stored bytes.
-//!
-//! For inference, pass `--quantized` to replace steps 5 and 6 with an import that keeps the weights and scales in their
-//! release formats. The example reports the bytes needed for the resulting parameters, excluding any backend padding
-//! and temporary buffers. Both modes print one JSON object. Set `mini` to the release directory in your shell.
+//! By default the example decodes the master parameters, checks for non-finite values and encodes the first and
+//! last expert of each projection again to compare against the original bytes. Use `--round-trip-experts` to
+//! change the number of experts at each end or `--quantized` to keep the packed inference representation and
+//! report its size, excluding backend padding and temporary buffers.
 //!
 //! ```sh
-//! cargo run --release -p ryft-models --example inkling2_import -- "$mini"
-//! cargo run --release -p ryft-models --example inkling2_import -- "$mini" --quantized
+//! cargo run --release -p ryft-models --example inkling2_import -- "$release"
+//! cargo run --release -p ryft-models --example inkling2_import -- "$release" --quantized
 //! ```
 
-use std::collections::HashMap;
 use std::error::Error;
+use std::fs;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ryft_checkpoints::codecs::{Nvfp4OuterScale, Nvfp4ScaleSelection, encode_mxfp8, encode_nvfp4};
-use ryft_checkpoints::{ArrayCheckpoint, CheckpointError, FileRecord, Importer, SafetensorsCheckpoint};
-use ryft_core::{Array, DataType, Parameterized, Typed};
-use ryft_models::inkling2::{
-    INKLING_2_MINI_ARRAY_COUNT, INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Configuration, Inkling2Decoder,
-    Inkling2Importer, inkling_2_mini_manifest,
+use ryft_checkpoints::codecs::{encode_mxfp8, encode_nvfp4};
+use ryft_checkpoints::{
+    ArrayCheckpoint, ArraySpecification, CheckpointError, FileRecord, IndexedSafetensorsCheckpoint, Nvfp4OuterScale,
+    Nvfp4ScaleSelection,
 };
+use ryft_core::{DataType, Parameterized, Typed};
+use ryft_models::inkling2::{
+    INKLING_2_MINI_ARRAY_COUNT, INKLING_2_SMALL_ARRAY_COUNT, INKLING_2_SMALL_MXFP8_ARRAY_COUNT,
+    inkling_2_mini_manifest, inkling_2_small_manifest, inkling_2_small_mxfp8_manifest,
+};
+use ryft_models::{Inkling2Configuration, Inkling2Importer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -75,7 +72,7 @@ fn round_trips<C: ArrayCheckpoint>(
     let stored_scales = checkpoint.read_leading(&format!("{name}_scale"), expert..expert + 1)?;
     let (elements, scales) = match stored_elements.r#type().data_type() {
         DataType::U8 => {
-            let amax = checkpoint.read(&format!("{name}_amax"))?.elements::<f32>()?[expert];
+            let amax = checkpoint.read_leading(&format!("{name}_amax"), expert..expert + 1)?.elements::<f32>()?[0];
             let denominator = checkpoint.read(&format!("{name}_outer_scale_denominator"))?.elements::<f32>()?[0];
             let outer_scale = Nvfp4OuterScale::for_weights(amax, denominator)?;
             encode_nvfp4(values, outer_scale, Nvfp4ScaleSelection::Six)?
@@ -83,6 +80,19 @@ fn round_trips<C: ArrayCheckpoint>(
         _ => encode_mxfp8(values)?,
     };
     Ok(elements == stored_elements.storage_bytes() && scales == stored_scales.storage_bytes())
+}
+
+/// Returns blocks of at most 32 MiB of decoded weights, except when one row or expert is larger. Each expert
+/// is a separate block so that it can be round-tripped independently.
+fn slices(parameter: &ArraySpecification) -> impl Iterator<Item = Range<usize>> {
+    let shape = parameter.r#type().static_dimensions().unwrap();
+    let rows = shape[0];
+    let step = if parameter.name().contains(".mlp.experts.") {
+        1
+    } else {
+        (8 * 1024 * 1024 / shape[1..].iter().product::<usize>()).max(1)
+    };
+    (0..rows).step_by(step).map(move |start| start..rows.min(start + step))
 }
 
 /// Runs the checks that the command line arguments describe.
@@ -107,43 +117,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     let directory = directory.ok_or(
         "usage: inkling2_import <release directory> [--skip-digest] [--quantized | --round-trip-experts <count>]",
     )?;
-    let checkpoint_path = directory.join(INKLING_2_MINI_CHECKPOINT_FILE);
-    let manifest = inkling_2_mini_manifest();
-
-    // The digest check reads the whole file once, so it is the only step that can be skipped.
-    let start = Instant::now();
-    let manifest = if skip_digest {
-        let files = manifest.files().iter().map(|file| FileRecord::new(file.path(), file.byte_count()));
-        manifest.clone().with_files(files.collect())
+    let configuration = Inkling2Configuration::from_json(&fs::read_to_string(directory.join("config.json"))?)?
+        .with_quantization_manifest(&fs::read_to_string(directory.join("hf_quant_config.json"))?)?;
+    let (mut manifest, count) = if configuration == Inkling2Configuration::inkling_2_mini() {
+        (inkling_2_mini_manifest(), INKLING_2_MINI_ARRAY_COUNT)
+    } else if configuration == Inkling2Configuration::inkling_2_small() {
+        (inkling_2_small_manifest(), INKLING_2_SMALL_ARRAY_COUNT)
+    } else if configuration == Inkling2Configuration::inkling_2_small().with_nvfp4_layer_count(0) {
+        (inkling_2_small_mxfp8_manifest(), INKLING_2_SMALL_MXFP8_ARRAY_COUNT)
     } else {
-        manifest
+        return Err("the directory does not describe Inkling 2 Mini or Small".into());
     };
-    manifest.validate_file(INKLING_2_MINI_CHECKPOINT_FILE, &checkpoint_path)?;
+
+    let start = Instant::now();
+    if skip_digest {
+        let files = manifest
+            .files()
+            .iter()
+            .map(|file| {
+                if file.path().ends_with(".safetensors") {
+                    FileRecord::new(file.path(), file.byte_count())
+                } else {
+                    file.clone()
+                }
+            })
+            .collect();
+        manifest = manifest.with_files(files);
+    }
+    for file in manifest.files() {
+        let path = file.path();
+        if matches!(path, "config.json" | "hf_quant_config.json" | "model.safetensors.index.json")
+            || path.ends_with(".safetensors")
+        {
+            manifest.validate_file(path, directory.join(path))?;
+        }
+    }
     let digest_seconds = start.elapsed().as_secs_f64();
-    eprintln!("checkpoint file matches the manifest ({digest_seconds:.1} s)");
+    eprintln!("checkpoint files match the manifest ({digest_seconds:.1} s)");
 
-    let checkpoint = SafetensorsCheckpoint::open(&checkpoint_path)?;
-    if checkpoint.arrays().len() != INKLING_2_MINI_ARRAY_COUNT {
-        return Err(format!(
-            "the checkpoint holds {} arrays but the release holds {INKLING_2_MINI_ARRAY_COUNT}",
-            checkpoint.arrays().len(),
-        )
-        .into());
+    let checkpoint = IndexedSafetensorsCheckpoint::open(directory.join("model.safetensors.index.json"))?;
+    if checkpoint.arrays().len() != count {
+        return Err(
+            format!("the checkpoint holds {} arrays but the release holds {count}", checkpoint.arrays().len()).into()
+        );
     }
-    eprintln!("checkpoint holds the {} arrays of the release", checkpoint.arrays().len());
-
-    let configuration = Inkling2Configuration::inkling_2_mini();
-    let released = Inkling2Configuration::from_json(&std::fs::read_to_string(directory.join("config.json"))?)?;
-    if released.with_nvfp4_layer_count(configuration.nvfp4_layer_count()) != configuration {
-        return Err("`config.json` does not describe the Inkling 2 Mini configuration".into());
-    }
-    let importer = Inkling2Importer::new(configuration.clone());
-    importer.validate(&checkpoint)?;
-    eprintln!("checkpoint holds every decoder array and no unaccounted one");
-
+    let importer = Inkling2Importer::new(configuration);
+    let start = Instant::now();
     if quantized {
-        let start = Instant::now();
-        let sizes = importer.import_quantized(&checkpoint, |_, array| Ok(array.storage_bytes().len()))?;
+        let sizes = importer.import_quantized_slices(&checkpoint, |_, parameter, read| {
+            let mut bytes = 0;
+            for range in slices(parameter) {
+                bytes += read(range)?.storage_bytes().len();
+            }
+            Ok(bytes)
+        })?;
         let report = serde_json::json!({
             "repository": manifest.repository(),
             "revision": manifest.revision(),
@@ -159,54 +186,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let round_trip_experts = round_trip_experts.unwrap_or(1);
-    let specification = Inkling2Decoder::specification(&configuration);
-    let names = specification
-        .named_parameters()
-        .map(|(path, leaf)| (path.to_string(), leaf.name().to_string()))
-        .collect::<HashMap<_, _>>();
     let mut statistics = Statistics::default();
-    let start = Instant::now();
-    let norms = importer.import(&checkpoint, |path, array: Array| {
-        let name = &names[&path.to_string()];
-        let shape = array.r#type().static_shape().map(|shape| shape.dimensions().to_vec()).unwrap_or_default();
-        let values = array
-            .storage_bytes()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_ne_bytes(*bytes))
-            .collect::<Vec<_>>();
+    let sums = importer.import_slices(&checkpoint, |_, parameter, read| {
+        let name = parameter.name();
+        let packed = checkpoint.array(&format!("{name}_scale")).is_some();
+        let rows = parameter.r#type().static_dimensions().unwrap()[0];
         let mut squares = 0.0f64;
-        for &value in &values {
-            if !value.is_finite() {
-                statistics.non_finite += 1;
+        for range in slices(parameter) {
+            let expert = range.start;
+            let slice = read(range)?;
+            let (values, _) = slice.storage_bytes().as_chunks::<4>();
+            for &bytes in values {
+                let value = f32::from_ne_bytes(bytes);
+                if !value.is_finite() {
+                    statistics.non_finite += 1;
+                }
+                statistics.largest_magnitude = statistics.largest_magnitude.max(value.abs());
+                squares += f64::from(value) * f64::from(value);
             }
-            statistics.largest_magnitude = statistics.largest_magnitude.max(value.abs());
-            squares += f64::from(value) * f64::from(value);
-        }
-        statistics.leaves += 1;
-        statistics.parameters += values.len() as u64;
-
-        // Packed projections are the leaves whose checkpoint array has block scales.
-        if checkpoint.array(&format!("{name}_scale")).is_some() {
-            statistics.expert_parameters += values.len() as u64;
-            let expert_size = shape[1] * shape[2];
-            let selected =
-                (0..shape[0]).filter(|&expert| expert < round_trip_experts || expert + round_trip_experts >= shape[0]);
-            for expert in selected {
-                let expert_values = &values[expert * expert_size..(expert + 1) * expert_size];
-                let matches = round_trips(&checkpoint, name, expert, expert_values)
-                    .map_err(|error| CheckpointError::Import { message: error.to_string() })?;
-                statistics.round_trip_experts += 1;
-                if !matches {
-                    statistics.round_trip_mismatches.push(format!("{name}[{expert}]"));
+            statistics.parameters += values.len() as u64;
+            if packed {
+                statistics.expert_parameters += values.len() as u64;
+                if expert < round_trip_experts || expert >= rows.saturating_sub(round_trip_experts) {
+                    let matches = round_trips(&checkpoint, name, expert, &slice.elements::<f32>()?)
+                        .map_err(|error| CheckpointError::Import { message: error.to_string() })?;
+                    statistics.round_trip_experts += 1;
+                    if !matches {
+                        statistics.round_trip_mismatches.push(format!("{name}[{expert}]"));
+                    }
                 }
             }
         }
-        if statistics.leaves % 50 == 0 {
+        statistics.leaves += 1;
+        if statistics.leaves.is_multiple_of(50) {
             eprintln!("imported {} leaves ({:.0} s)", statistics.leaves, start.elapsed().as_secs_f64());
         }
-        Ok(squares.sqrt())
+        Ok(squares)
     })?;
     let import_seconds = start.elapsed().as_secs_f64();
 
@@ -223,7 +238,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "expert_parameters": statistics.expert_parameters,
             "non_finite_values": statistics.non_finite,
             "largest_magnitude": statistics.largest_magnitude,
-            "parameter_norm": norms.parameters().map(|norm| norm * norm).sum::<f64>().sqrt(),
+            "parameter_norm": sums.parameters().sum::<f64>().sqrt(),
             "round_trip_experts": statistics.round_trip_experts,
             "round_trip_mismatches": statistics.round_trip_mismatches,
             "import_seconds": import_seconds,

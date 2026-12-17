@@ -15,96 +15,133 @@
 > [!WARNING]
 > Ryft is under active development. APIs and module or crate boundaries may change.
 
-`ryft-models` lets you [decode a batch of documents](#decoding-a-batch-with-inkling-2) with Inkling 2. You can start
-with random weights or [import a released model](#using-a-released-model). The crate also provides a tokenizer and a
-conversation renderer to turn messages into the tokens the decoder expects.
+Use the same decoder for training, scoring and incremental generation. Start with a small random model to
+[score a document](#scoring-a-document-with-gemma-4) or [advance a batch](#decoding-a-batch-with-inkling-2).
+For pretrained weights, [open a release](#using-a-released-model) and choose where to place its arrays.
 
-The models run on any backend whose values support the required [`ryft-core`][ryft-core] array operations. The crate
-also uses [`ryft-checkpoints`][ryft-checkpoints] for weights and `ryft-macros` for derives. It has no dependency on XLA,
-PJRT or an accelerator.
+| Family | Configurations | Inputs |
+| --- | --- | --- |
+| [Inkling 2][inkling] | Mini and Small | Text and images |
+| [Gemma 4][gemma] | 31B and 26B-A4B | Text, images and video frames |
+| [Gemma 4][gemma] | E2B, E4B and 12B Unified | Text, images, video frames and audio |
 
-## Decoding a Batch with Inkling 2
+The examples use [`ryft-core`][ryft-core] host arrays. They require no checkpoint or accelerator. Add the two
+dependencies with `cargo add ryft-core ryft-models --no-default-features`. Put either example in `src/main.rs` and
+run `cargo run`. To open Safetensors files, enable the default `safetensors` feature and add
+[`ryft-checkpoints`][ryft-checkpoints] with its `safetensors` feature.
 
-Two documents share a batch, but only the first has a new token. How can the [decoder][decoder] advance one document
-without changing the other's history? Give it one token per row and a Boolean mask that says which rows are active.
+## Scoring a Document with Gemma 4
 
-This example uses the reduced Inkling 2 configuration and randomly initialized weights, so you can check the cache
-update without downloading a checkpoint. In a Cargo project, add [`ryft`][ryft] and `ryft-models` with
-`cargo add ryft ryft-models --no-default-features` to use the CPU without XLA or safetensors. Put the following in
-`src/main.rs` and run `cargo run`.
+A renderer marks the tokens the model should learn to produce. The decoder predicts each one from the preceding
+position. In this example, token 7 predicts token 5, so position 1 gets the only nonzero weight.
 
 ```rust
-use ryft::Array;
-use ryft_models::{FloatingExpertProjector, Inkling2Cache, Inkling2Configuration, Inkling2Decoder};
+use ryft_core::Array;
+use ryft_models::{
+    DecoderInputs, Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Variant, RenderedConversation,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let configuration = Inkling2Configuration::reduced();
-    let decoder = Inkling2Decoder::random(&configuration, 7)?;
-    let projector = FloatingExpertProjector::new(configuration.compute_type());
-    let cache = Inkling2Cache::zeros(&configuration, 2, 8)?;
+    let configuration = Gemma4Configuration::reduced(Gemma4Variant::Dense31B);
+    let weights = Gemma4Decoder::random(&configuration, 7)?;
+    let model = configuration.bind(&weights)?;
+    let document = RenderedConversation::new(vec![2, 7, 5], vec![false, false, true], vec![])?;
+    let (inputs, targets) = DecoderInputs::pack(&[document], 3)?;
+    assert_eq!(targets.weights().elements::<f32>()?, vec![0.0, 1.0, 0.0]);
+    let loss = model.loss(&inputs, &targets)?;
+    assert!(loss.elements::<f32>()?[0].is_finite());
 
-    let tokens = Array::matrix(2, 1, vec![11i32, 42])?;
-    let active = Array::matrix(2, 1, vec![true, false])?;
-    let (_, next) = decoder.decode_step(&configuration, &projector, &tokens, &active, &cache)?;
-    assert_eq!(next.lengths().elements::<i32>()?, vec![1, 0]);
+    let cache = Gemma4Cache::zeros(&configuration, 1, 8)?;
+    let rows = Array::vector(vec![2i32])?;
+    let (states, next) = model.extend(&inputs, &cache, &rows)?;
+    let logits = model.project(&states)?;
+    assert_eq!(logits.elements::<f32>()?.len(), configuration.vocabulary_size());
+    assert_eq!(next.lengths().elements::<i32>()?, vec![3]);
     Ok(())
 }
 ```
 
-`Inkling2Cache::zeros` gives each of the two documents room for eight tokens. The first row accepts token 11. The second
-row ignores token 42 because its mask entry is `false`. To advance both documents on the first step, set both entries to
-`true` and change the expected lengths to `[1, 1]`.
+The cache now holds three tokens and `logits` has one vocabulary row for the prediction after token 5. An empty
+row selection updates the cache without a prediction. Call `model.score(&states, &labels, tile_size)` to compute
+log probabilities directly, projecting at most `tile_size` classes at once. Repeated row indices are allowed.
 
-`decode_step` returns the updated cache along with a score for each possible next token. These scores are the logits.
-Pass `next` into the following step to reuse each document's attention and convolution history. An inactive row or a row
-that has reached capacity keeps its history and returns zero logits. Compare the lengths before and after a call to see
-which rows advanced.
+Pass the parameters into `ryft_core::differentiate_at` and bind them inside the differentiated function for
+training. Use the configuration type's `is_trainable_parameter` predicate to exclude fixed parameters from
+optimizer updates, including weight decay. For unequal microbatches, add both scalars returned by
+`scoring::loss_totals` across batches before dividing. Skip the optimizer update if the combined
+weight is zero. Rebuild cached histories after changing weights.
+
+## Decoding a Batch with Inkling 2
+
+Two documents share a batch, but only the first has a new token. Give the [decoder][decoder] one token per row and a
+Boolean mask that says which rows are active.
+
+```rust
+use ryft_core::Array;
+use ryft_models::{Inkling2Cache, Inkling2Configuration, Inkling2Decoder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let configuration = Inkling2Configuration::reduced();
+    let decoder = Inkling2Decoder::random(&configuration, 7)?;
+    let model = configuration.bind(&decoder)?;
+    let cache = Inkling2Cache::zeros(&configuration, 2, 8)?;
+
+    let tokens = Array::matrix(2, 1, vec![11i32, 42])?;
+    let active = Array::matrix(2, 1, vec![true, false])?;
+    let rows = Array::vector(vec![0i32])?;
+    let (states, next) = model.extend(&tokens, &active, &cache, &rows)?;
+    let logits = model.project(&states)?;
+    assert_eq!(logits.elements::<f32>()?.len(), configuration.usable_vocabulary_size());
+    println!("{:?}", next.lengths().elements::<i32>()?);
+    Ok(())
+}
+```
+
+This prints `[1, 0]`. Token 11 enters the first history, while the second row stays idle. Pass `next` to the
+following call. Each row accepts the active prefix that fits in the cache. Local attention retains a window,
+global attention retains the prefix, and each visit to a layer keeps its own convolution history. See the
+[Inkling 2 experiments][experiments] for examples of keeping the cache on the device between steps.
 
 ## Using a Released Model
 
-The [Inkling 2 importer][importer] can load the same checkpoint for inference or training. Use
-`Inkling2Configuration::inkling_2_mini()` for the Mini release. If you read `config.json` yourself, set the number of
-leading `NVFP4` layers with `with_nvfp4_layer_count`. The quantization manifest records that count. Mini uses `NVFP4`
-for its first 20 layers and `MXFP8` for the last four.
+1. Read `config.json` with `Gemma4Configuration::from_json` or `Inkling2Configuration::from_json`. For Inkling,
+   also pass the contents of `hf_quant_config.json` to `with_quantization_manifest`. Mini uses NVFP4 for its first
+   20 layers and Small for its first 40. The remaining layers use MXFP8. The alternate Small release uses MXFP8
+   throughout.
+2. Open `model.safetensors.index.json` with `IndexedSafetensorsCheckpoint::open` or a single unindexed file with
+   `SafetensorsCheckpoint::open`. Choose `Gemma4Importer` or `Inkling2Importer`. Call `validate` to check the decoder
+   metadata. To verify file contents against the pinned Inkling digests, run the [import example][import] with
+   `cargo run --release -p ryft-models --example inkling2_import -- "$release"`. It reads the weights in slices
+   and prints a JSON report. The optional `--skip-digest` flag omits hashing the shards.
+3. Use `Importer::import` for floating-point master parameters. The placement function can upload each array and
+   release its host storage before reading the next one. Use `import_slices` for arrays that exceed host memory.
+   For Inkling inference, `import_quantized` and `import_quantized_slices` retain the packed weights and scales.
+   Bind these with `decoder.bind(&configuration, QuantizedExpertProjector::new(configuration.compute_type()))`.
+   For mixed precision training use `BlockScaledExpertProjector` with floating-point masters.
+4. Load the release's `tokenizer.json` with `HuggingFaceTokenizer::from_file`. Use `encode_prompt` for raw text
+   or a family [renderer][renderer] for chat. Use `Gemma4Renderer` with instruction-tuned weights. Save the actual
+   sampled IDs for scoring, as parsing a tool call can discard details of its original spelling.
 
-For inference, keep the expert weights and their scales together. The following excerpt assumes you have opened the
-release as a `SafetensorsCheckpoint` named `checkpoint` and prepared `tokens` and `active` as in the batch example.
-Enable the default `safetensors` feature of `ryft-models`.
+For images, video frames and audio, supply decoded pixels or samples to the family processor and use its token
+count when constructing the conversation. Encode the media and insert its features in the rendered spans.
+`Gemma4Media::pack` prepares the padding identifiers and visual groups for Gemma. Keep mutually visible patches
+in a single prefill chunk. For Inkling, use `sequences::insert_features` with normalized token embeddings.
 
-```rust
-use ryft_models::{Inkling2Cache, Inkling2Configuration, Inkling2Importer, QuantizedExpertProjector};
+Load a matched Inkling drafter or Gemma IT assistant from its separate checkpoint. The caller owns sampling,
+acceptance and recovery after a rejected draft. Gemma import currently targets floating-point Safetensors.
+GGUF and quantized Gemma containers need their own conversion. Full-sequence attention can use quadratic
+memory. Cache extension uses contiguous arrays and bounded local histories. Account for backend temporaries and
+retained values during differentiation when sizing a batch.
 
-let configuration = Inkling2Configuration::inkling_2_mini();
-let importer = Inkling2Importer::new(configuration.clone());
-let decoder = importer.import_quantized(&checkpoint, |_, array| Ok(array))?;
-let projector = QuantizedExpertProjector::new(configuration.compute_type());
-let cache = Inkling2Cache::zeros(&configuration, 2, 8)?;
-let (logits, next) = decoder.decode_step(&configuration, &projector, &tokens, &active, &cache)?;
-assert_eq!(next.lengths().elements::<i32>()?, vec![1, 0]);
-```
-
-The closure keeps all parameters on the host. For a compiled decoder, upload each array in the closure so you can
-release its host storage before reading the next one. Each `NVFP4` byte holds two weights. When decoding one token, the
-projector selects the experts and their scales before splitting the bytes. It quantizes the activations on each call and
-reuses the stored weight codes. The backend determines whether the product runs in a native block-scaled kernel.
-
-For training, use `Importer::import` from [`ryft-checkpoints`][ryft-checkpoints]. It decodes the expert weights into
-`f32` parameters that an optimizer can update. Use `FloatingExpertProjector` for ordinary floating-point products or
-`BlockScaledExpertProjector` to quantize both inputs on each call and differentiate the result.
-
-For a conversation, the [renderer][renderer] uses the [tokenizer][tokenizer] to encode each message and adds the role
-and content markers the model expects. The resulting token identifiers take the place of 11 and 42 in the example. See
-the [Inkling 2 experiments][experiments] for examples of keeping the cache on the device between steps.
-
-[decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling2/decoder.rs
+[decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling2/decoder/mod.rs
 [experiments]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
-[importer]: https://docs.rs/crate/ryft-models/latest/source/src/inkling2/importer.rs
-[renderer]: https://docs.rs/crate/ryft-models/latest/source/src/renderers/inkling2.rs
-[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[gemma]: https://huggingface.co/collections/google/gemma-4
+[import]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/examples/inkling2_import.rs
+[inkling]: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+[renderer]: https://docs.rs/crate/ryft-models/latest/source/src/renderers/mod.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
-[tokenizer]: https://docs.rs/crate/ryft-models/latest/source/src/tokenizers/hugging_face.rs
 
 #### License
 

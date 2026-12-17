@@ -1,7 +1,7 @@
-//! [`JsonValue`], a JSON value whose objects preserve the order of their keys, together with a strict parser and a
-//! compact serialization that spells JSON exactly like Python's `json` module. Renderers need that spelling, because
-//! chat templates embed JSON in conversations, and configuration readers use the parser because it converts numbers
-//! to the nearest `f64`.
+//! Ordered JSON values for tool declarations and calls. Chat templates serialize numbers and object keys into the
+//! token stream, so [`JsonValue::parse`] preserves key order and distinguishes integers from floating-point values.
+
+use std::collections::HashMap;
 
 use thiserror::Error;
 
@@ -20,6 +20,9 @@ pub enum JsonError {
 /// and on whether a number was parsed as an integer or as a float, so this type retains both. [`JsonValue::parse`]
 /// follows Python's `json.loads` in these respects, and [`JsonValue::to_json`] spells values like
 /// `json.dumps(value, ensure_ascii=False, separators=(",", ":"))`.
+///
+/// Conversion from [`serde_json::Value`] preserves the map’s iteration order, which can differ from the source
+/// order. It rejects unsigned integers outside the range of [`i64`]. Parse the original text to retain key order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
     /// The `null` literal.
@@ -125,23 +128,28 @@ impl JsonValue {
     }
 }
 
-impl From<serde_json::Value> for JsonValue {
-    fn from(value: serde_json::Value) -> Self {
-        // Objects keep the iteration order of `serde_json::Map`, which is sorted unless the `preserve_order` feature
-        // of `serde_json` is enabled. Unsigned integers above `i64::MAX` become the nearest float.
-        match value {
+impl TryFrom<serde_json::Value> for JsonValue {
+    type Error = JsonError;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        Ok(match value {
             serde_json::Value::Null => Self::Null,
             serde_json::Value::Bool(value) => Self::Boolean(value),
-            serde_json::Value::Number(number) => match number.as_i64() {
-                Some(value) => Self::Integer(value),
-                None => Self::Float(number.as_f64().unwrap()),
-            },
+            serde_json::Value::Number(number) if number.is_f64() => Self::Float(number.as_f64().unwrap()),
+            serde_json::Value::Number(number) => Self::Integer(number.as_i64().ok_or_else(|| JsonError::Invalid {
+                message: format!("number `{number}` does not fit in an `i64`"),
+            })?),
             serde_json::Value::String(value) => Self::String(value),
-            serde_json::Value::Array(values) => Self::Array(values.into_iter().map(Self::from).collect()),
-            serde_json::Value::Object(entries) => {
-                Self::Object(entries.into_iter().map(|(key, value)| (key, Self::from(value))).collect())
+            serde_json::Value::Array(values) => {
+                Self::Array(values.into_iter().map(Self::try_from).collect::<Result<_, _>>()?)
             }
-        }
+            serde_json::Value::Object(entries) => Self::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| Self::try_from(value).map(|value| (key, value)))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
     }
 }
 
@@ -194,6 +202,7 @@ impl JsonParser<'_> {
             Some(b'{') => {
                 self.position += 1;
                 let mut entries = Vec::<(String, JsonValue)>::new();
+                let mut indices = HashMap::<String, usize>::new();
                 self.skip_whitespace();
                 if self.peek() == Some(b'}') {
                     self.position += 1;
@@ -212,9 +221,11 @@ impl JsonParser<'_> {
                     self.position += 1;
                     self.skip_whitespace();
                     let value = self.parse_value(depth + 1)?;
-                    match entries.iter_mut().find(|(entry_key, _)| *entry_key == key) {
-                        Some((_, entry_value)) => *entry_value = value,
-                        None => entries.push((key, value)),
+                    if let Some(&index) = indices.get(&key) {
+                        entries[index].1 = value;
+                    } else {
+                        indices.insert(key.clone(), entries.len());
+                        entries.push((key, value));
                     }
                     self.skip_whitespace();
                     match self.peek() {
@@ -419,30 +430,21 @@ fn format_float(value: f64) -> Result<String, JsonError> {
     if !value.is_finite() {
         return Err(JsonError::Invalid { message: format!("cannot serialize the non-finite float `{value}`") });
     }
-    // `{:e}` produces the shortest round trip digits as `[-]d[.ddd]e[-]x`.
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap();
-    let exponent = exponent.parse::<i32>().unwrap();
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(mantissa) => ("-", mantissa),
-        None => ("", mantissa),
-    };
-    if !(-4..16).contains(&exponent) {
-        let exponent_sign = if exponent < 0 { '-' } else { '+' };
-        return Ok(format!("{sign}{mantissa}e{exponent_sign}{:02}", exponent.abs()));
+
+    // The JSON formatter resolves shortest-decimal ties to even, as Python does. Python switches to scientific
+    // notation one decade earlier for small values and always writes a sign and at least two exponent digits.
+    let digits = serde_json::to_string(&value).unwrap();
+    if let Some((mantissa, exponent)) = digits.split_once('e') {
+        let exponent = exponent.parse::<i32>().unwrap();
+        return Ok(format!("{mantissa}e{exponent:+03}"));
     }
-    let digits = mantissa.replace('.', "");
-    let formatted = if exponent < 0 {
-        format!("0.{}{digits}", "0".repeat(exponent.unsigned_abs() as usize - 1))
-    } else {
-        let integer_length = exponent as usize + 1;
-        if digits.len() <= integer_length {
-            format!("{digits}{}.0", "0".repeat(integer_length - digits.len()))
-        } else {
-            format!("{}.{}", &digits[..integer_length], &digits[integer_length..])
-        }
-    };
-    Ok(format!("{sign}{formatted}"))
+    if let Some(fraction) = digits.trim_start_matches('-').strip_prefix("0.0000") {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        let (first, rest) = fraction.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        return Ok(format!("{sign}{first}{point}{rest}e-05"));
+    }
+    Ok(digits)
 }
 
 #[cfg(test)]
@@ -559,6 +561,8 @@ mod tests {
             (0.00001, "1e-05"),
             (1e-7, "1e-07"),
             (1.5e-7, "1.5e-07"),
+            (-0.0000123, "-1.23e-05"),
+            (1_000_000_000_000_000.0 + 0.25, "1000000000000000.2"),
             (1e15, "1000000000000000.0"),
             (1234567890123456.7, "1234567890123456.8"),
             (1e16, "1e+16"),
@@ -579,23 +583,13 @@ mod tests {
     }
 
     #[test]
-    fn test_json_value_from() {
-        let value = serde_json::json!({ "b": 1, "a": [1.5, null, true, "x"], "c": u64::MAX });
+    fn test_json_value_try_from() {
+        let value = serde_json::json!({ "a": [1.5, null, true, "x"], "b": 1 });
+        assert_eq!(JsonValue::try_from(value), JsonValue::parse(r#"{"a":[1.5,null,true,"x"],"b":1}"#));
+
         assert_eq!(
-            JsonValue::from(value),
-            JsonValue::Object(vec![
-                (
-                    "a".to_string(),
-                    JsonValue::Array(vec![
-                        JsonValue::Float(1.5),
-                        JsonValue::Null,
-                        JsonValue::Boolean(true),
-                        JsonValue::String("x".to_string()),
-                    ]),
-                ),
-                ("b".to_string(), JsonValue::Integer(1)),
-                ("c".to_string(), JsonValue::Float(18446744073709551615.0)),
-            ]),
+            JsonValue::try_from(serde_json::json!([u64::MAX])),
+            Err(JsonError::Invalid { message: "number `18446744073709551615` does not fit in an `i64`".to_string() }),
         );
     }
 }

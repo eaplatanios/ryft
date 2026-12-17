@@ -1,9 +1,12 @@
 //! Configuration of the Inkling 2 text decoder.
 
+use std::collections::HashMap;
+
 use ryft_core::DataType;
+use serde::Deserialize;
 use thiserror::Error;
 
-use crate::json::JsonValue;
+use crate::BlockScaledFormat;
 
 // TODO(eaplatanios): Review this module.
 
@@ -67,13 +70,14 @@ impl Inkling2LoopConfiguration {
     }
 }
 
-/// Configuration of the Inkling 2 text decoder, which determines the shapes of its parameters and every constant of
-/// its computation. [`Self::inkling_2_mini`] returns the configuration of the Inkling 2 Mini release, and
-/// [`Self::reduced`] returns a small configuration that keeps the complete layer layout of the release (i.e., 24
-/// physical layers, a three pass loop over the middle 12, both quantization groups, and every component) at widths
-/// that are cheap enough for tests and for end to end experiments on one machine.
+/// Shapes and numerical constants for an Inkling 2 decoder. Choose [`Self::inkling_2_mini`] or
+/// [`Self::inkling_2_small`] for released weights and [`Self::reduced`] for a small model with Mini's layer layout.
+/// The training and inference representations of the same decoder share this configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inkling2Configuration {
+    /// Maximum number of positions in one document.
+    maximum_sequence_length: usize,
+
     /// Width of the residual stream.
     hidden_size: usize,
 
@@ -167,6 +171,7 @@ impl Inkling2Configuration {
     /// revision `ed40e7da625f594fc9c4990f5f66be24873c22d7` of `thinkingmachines/Inkling-2-Mini`), computing at `bf16`.
     pub fn inkling_2_mini() -> Self {
         Self {
+            maximum_sequence_length: 1_048_576,
             hidden_size: 2304,
             layer_count: 24,
             vocabulary_size: 201_024,
@@ -198,6 +203,22 @@ impl Inkling2Configuration {
         }
     }
 
+    /// Returns the configuration of Inkling 2 Small from [the release](super::inkling_2_small_manifest). Small has
+    /// 48 distinct layers and no loop. Its first 40 layers store expert projections in `NVFP4` and the rest in `MXFP8`.
+    pub fn inkling_2_small() -> Self {
+        Self {
+            hidden_size: 4608,
+            layer_count: 48,
+            head_count: 48,
+            local_layers: (0..48).filter(|layer| layer % 6 != 5).collect(),
+            expert_count: 384,
+            expert_size: 2304,
+            r#loop: None,
+            nvfp4_layer_count: 40,
+            ..Self::inkling_2_mini()
+        }
+    }
+
     /// Returns a reduced configuration with the layer layout of the release and small widths. It keeps 24 physical
     /// layers in blocks of six with the last layer of every block global, the three pass loop over layers `6..18` with
     /// all four loop gates, grouped query attention with three query heads per key and value head, relative position
@@ -222,125 +243,209 @@ impl Inkling2Configuration {
         }
     }
 
-    /// Parses the configuration of an Inkling 2 release from the contents of its `config.json`, computing at `bf16`.
-    /// The number of `NVFP4` layers is not part of that file (it is recorded in the quantization manifest of a
-    /// release), so it is set to the number of layers and [`Self::with_nvfp4_layer_count`] selects the layout of a
-    /// particular release.
+    /// Parses the decoder settings in `config.json`. Mini and Small default to their published precision splits.
+    /// The alternate Small release uses `MXFP8` throughout. Other architectures default to `NVFP4` for every expert
+    /// projection. Supply the [precision manifest](Self::with_quantization_manifest) to read the exact split.
     ///
     /// # Errors
     ///
-    /// Returns [`Inkling2ConfigurationError::InvalidJson`] if `json` is not a JSON object with a `text_config` that
-    /// holds every required field, and [`Inkling2ConfigurationError::Invalid`] if the configuration it describes is
-    /// not supported (refer to [`Self::validate`]) or uses different head layouts for local and global attention.
+    /// Returns [`Inkling2ConfigurationError::InvalidJson`] for malformed or missing fields and
+    /// [`Inkling2ConfigurationError::Invalid`] for unsupported options or inconsistent dimensions.
     pub fn from_json(json: &str) -> Result<Self, Inkling2ConfigurationError> {
-        let invalid = |message: String| Inkling2ConfigurationError::InvalidJson { message };
-        let root = JsonValue::parse(json).map_err(|error| invalid(error.to_string()))?;
-        let text = root.get("text_config").ok_or_else(|| invalid("missing field `text_config`".to_string()))?;
-        let field = |name: &str| text.get(name).ok_or_else(|| invalid(format!("missing field `text_config.{name}`")));
-        let integer = |name: &str| match field(name)? {
-            JsonValue::Integer(value) if *value >= 0 => Ok(*value as usize),
-            _ => Err(invalid(format!("field `text_config.{name}` is not a non-negative integer"))),
+        let release: Release = serde_json::from_str(json)
+            .map_err(|error| Inkling2ConfigurationError::InvalidJson { message: error.to_string() })?;
+        let text = release.text_config;
+        let (model, decoder) = if text.loop_config.is_some() {
+            ("inkling2_loop", "inkling2_loop_text")
+        } else {
+            ("inkling2", "inkling2_text")
         };
-        let number = |name: &str| match field(name)? {
-            JsonValue::Integer(value) => Ok(*value as f64),
-            JsonValue::Float(value) => Ok(*value),
-            _ => Err(invalid(format!("field `text_config.{name}` is not a number"))),
-        };
-        let boolean = |name: &str| match text.get(name) {
-            Some(JsonValue::Boolean(value)) => Some(*value),
-            _ => None,
-        };
-
-        let local_layers = match field("local_layer_ids")? {
-            JsonValue::Array(layers) => layers
-                .iter()
-                .map(|layer| match layer {
-                    JsonValue::Integer(layer) if *layer >= 0 => Some(*layer as usize),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>(),
-            _ => None,
+        if release.model_type.is_some_and(|name| name != model) || text.model_type.is_some_and(|name| name != decoder) {
+            return Err(Inkling2ConfigurationError::Invalid {
+                message: format!("expected `model_type` values `{model}` and `{decoder}` for this layer schedule"),
+            });
         }
-        .ok_or_else(|| invalid("field `text_config.local_layer_ids` is not a list of layer indices".to_string()))?;
-        let r#loop = match text.get("loop_config") {
-            None | Some(JsonValue::Null) => None,
-            Some(value) => {
-                let loop_integer = |name: &str| match value.get(name) {
-                    Some(JsonValue::Integer(value)) if *value >= 0 => Ok(*value as usize),
-                    _ => Err(invalid(format!("field `text_config.loop_config.{name}` is not a non-negative integer"))),
-                };
-                if value.get("is_varloop") == Some(&JsonValue::Boolean(true)) {
-                    return Err(Inkling2ConfigurationError::Invalid {
-                        message: "variable loop checkpoints are not supported".to_string(),
-                    });
-                }
-                Some(Inkling2LoopConfiguration::new(
-                    loop_integer("core_start")?,
-                    loop_integer("core_end")?,
-                    loop_integer("num_passes")?,
-                    loop_integer("gate_rank")?,
-                ))
-            }
-        };
 
-        for (local, global) in [
-            ("swa_num_attention_heads", "num_attention_heads"),
-            ("swa_num_key_value_heads", "num_key_value_heads"),
-            ("swa_head_dim", "head_dim"),
+        if text.swa_num_attention_heads != text.num_attention_heads
+            || text.swa_num_key_value_heads != text.num_key_value_heads
+            || text.swa_head_dim != text.head_dim
+        {
+            return Err(Inkling2ConfigurationError::Invalid {
+                message: "local and global attention require the same head counts and head size".to_string(),
+            });
+        }
+        if text.n_shared_experts != 0 {
+            return Err(Inkling2ConfigurationError::Invalid { message: "`n_shared_experts` must be 0".to_string() });
+        }
+        for (name, actual, expected) in [
+            ("attn_res_normalize_values", text.attn_res_normalize_values, true),
+            ("use_value_norm_no_gamma", text.use_value_norm_no_gamma, true),
+            ("use_gate_bias", text.use_gate_bias, true),
+            ("q_bias", text.q_bias, false),
+            ("o_bias", text.o_bias, false),
+            ("pre_norm_pre_affine", text.pre_norm_pre_affine, false),
+            ("final_norm_pre_affine", text.final_norm_pre_affine, false),
         ] {
-            if integer(local)? != integer(global)? {
+            if actual != expected {
+                return Err(Inkling2ConfigurationError::Invalid { message: format!("`{name}` must be {expected}") });
+            }
+        }
+
+        let r#loop = match text.loop_config {
+            Some(settings) if settings.is_varloop => {
                 return Err(Inkling2ConfigurationError::Invalid {
-                    message: format!("`{local}` must equal `{global}`"),
+                    message: "variable loop checkpoints are not supported".to_string(),
+                });
+            }
+            Some(settings) => Some(Inkling2LoopConfiguration::new(
+                settings.core_start,
+                settings.core_end,
+                settings.num_passes,
+                settings.gate_rank,
+            )),
+            None => None,
+        };
+        let mut configuration = Self {
+            maximum_sequence_length: text.model_max_length.unwrap_or(1_048_576),
+            hidden_size: text.hidden_size,
+            layer_count: text.num_hidden_layers,
+            vocabulary_size: text.vocab_size,
+            usable_vocabulary_size: text.unpadded_vocab_size,
+            head_count: text.num_attention_heads,
+            key_value_head_count: text.num_key_value_heads,
+            head_size: text.head_dim,
+            relative_size: text.d_rel,
+            relative_extent: text.rel_extent,
+            local_window_size: text.sliding_window_size,
+            local_layers: text.local_layer_ids,
+            log_scaling_floor: text.log_scaling_n_floor,
+            log_scaling_alpha: text.log_scaling_alpha,
+            normalization_epsilon: text.rms_norm_eps,
+            query_key_clip_threshold: text.qk_l2_clip_threshold,
+            relative_clip_threshold: text.rel_l2_clip_threshold,
+            convolution_width: text.sconv_kernel_size,
+            logit_softcap: text.final_logit_softcapping,
+            block_layer_count: text.n_layers_per_attn_res_block,
+            expert_count: text.n_routed_experts,
+            experts_per_token: text.num_experts_per_tok,
+            expert_size: text.intermediate_size,
+            gate_softcap: text.mlp_gate_softcap,
+            up_softcap: text.mlp_up_softcap,
+            route_scale: text.route_scale,
+            r#loop,
+            nvfp4_layer_count: text.num_hidden_layers,
+            compute_type: DataType::BF16,
+        };
+        configuration.local_layers.sort_unstable();
+        configuration.validate()?;
+
+        match release.quantization_config {
+            Some(Quantization::Fp8 { activation_scheme, weight_block_size: [1, 32], scale_fmt })
+                if activation_scheme == "dynamic" && scale_fmt == "ue8m0" =>
+            {
+                return Ok(configuration.with_nvfp4_layer_count(0));
+            }
+            Some(Quantization::ModelOpt { quant_algo }) if quant_algo == "NVFP4" => {}
+            None => {}
+            _ => {
+                return Err(Inkling2ConfigurationError::Invalid {
+                    message: "unsupported `quantization_config` in the Inkling 2 release".to_string(),
                 });
             }
         }
-        if matches!(text.get("n_shared_experts"), Some(JsonValue::Integer(count)) if *count != 0) {
-            return Err(Inkling2ConfigurationError::Invalid { message: "`n_shared_experts` must be 0".to_string() });
-        }
-        for name in ["attn_res_normalize_values", "use_value_norm_no_gamma", "use_gate_bias"] {
-            if boolean(name) == Some(false) {
-                return Err(Inkling2ConfigurationError::Invalid { message: format!("`{name}` must be true") });
+
+        // The top-level quantization label describes even the mixed releases as `NVFP4`. Recover their known
+        // splits only on an exact architecture match. The explicit precision manifest takes precedence.
+        for mut preset in [Self::inkling_2_mini(), Self::inkling_2_small()] {
+            let count = preset.nvfp4_layer_count;
+            preset.nvfp4_layer_count = preset.layer_count;
+            if configuration == preset {
+                configuration.nvfp4_layer_count = count;
+                break;
             }
         }
-        for name in ["q_bias", "o_bias"] {
-            if boolean(name) == Some(true) {
-                return Err(Inkling2ConfigurationError::Invalid { message: format!("`{name}` must be false") });
+        Ok(configuration)
+    }
+
+    /// Reads the expert precision split from `hf_quant_config.json`. Each physical layer must name both projections,
+    /// including the layers visited more than once. Checks their weight and activation recipes against the supported
+    /// [`BlockScaledFormat`]s. The checkpoint importer verifies the corresponding stored arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2ConfigurationError`] for an invalid manifest, unsupported format, incomplete coverage or a
+    /// split that cannot be represented by a prefix of `NVFP4` layers followed by `MXFP8` layers.
+    pub fn with_quantization_manifest(mut self, json: &str) -> Result<Self, Inkling2ConfigurationError> {
+        let manifest: QuantizationManifest = serde_json::from_str(json)
+            .map_err(|error| Inkling2ConfigurationError::InvalidJson { message: error.to_string() })?;
+        if manifest.quant_method != "inkling2" {
+            return Err(Inkling2ConfigurationError::Invalid {
+                message: "expected the `inkling2` quantization method".to_string(),
+            });
+        }
+
+        let mut projections = HashMap::new();
+        for group in &manifest.model.parameter_groups {
+            let format = match (
+                group.weight_transform.as_str(),
+                group.weight_block_shape.as_slice(),
+                &group.required_activation_quantization,
+            ) {
+                ("cast", [], None) if !group.tensors.iter().any(|name| name.contains(".mlp.experts.")) => continue,
+                ("nvfp4_nearest", [1, 16], Some(activation))
+                    if group.weight_scale_format.as_deref() == Some("amax_denominator")
+                        && activation.matches(BlockScaledFormat::Nvfp4) =>
+                {
+                    BlockScaledFormat::Nvfp4
+                }
+                ("mxfp8_nearest", [32, 32], Some(activation))
+                    if group.weight_scale_format.is_none() && activation.matches(BlockScaledFormat::Mxfp8) =>
+                {
+                    BlockScaledFormat::Mxfp8
+                }
+                _ => {
+                    return Err(Inkling2ConfigurationError::Invalid {
+                        message: format!(
+                            "unsupported weight or activation quantization for `{}`",
+                            group.weight_transform
+                        ),
+                    });
+                }
+            };
+            for name in &group.tensors {
+                if projections.insert(name, format).is_some() {
+                    return Err(Inkling2ConfigurationError::Invalid {
+                        message: format!("repeated projection `{name}` in the quantization manifest"),
+                    });
+                }
             }
         }
 
-        let layer_count = integer("num_hidden_layers")?;
-        let configuration = Self {
-            hidden_size: integer("hidden_size")?,
-            layer_count,
-            vocabulary_size: integer("vocab_size")?,
-            usable_vocabulary_size: integer("unpadded_vocab_size")?,
-            head_count: integer("num_attention_heads")?,
-            key_value_head_count: integer("num_key_value_heads")?,
-            head_size: integer("head_dim")?,
-            relative_size: integer("d_rel")?,
-            relative_extent: integer("rel_extent")?,
-            local_window_size: integer("sliding_window_size")?,
-            local_layers,
-            log_scaling_floor: number("log_scaling_n_floor")?,
-            log_scaling_alpha: number("log_scaling_alpha")?,
-            normalization_epsilon: number("rms_norm_eps")?,
-            query_key_clip_threshold: number("qk_l2_clip_threshold")?,
-            relative_clip_threshold: number("rel_l2_clip_threshold")?,
-            convolution_width: integer("sconv_kernel_size")?,
-            logit_softcap: number("final_logit_softcapping")?,
-            block_layer_count: integer("n_layers_per_attn_res_block")?,
-            expert_count: integer("n_routed_experts")?,
-            experts_per_token: integer("num_experts_per_tok")?,
-            expert_size: integer("intermediate_size")?,
-            gate_softcap: number("mlp_gate_softcap")?,
-            up_softcap: number("mlp_up_softcap")?,
-            route_scale: number("route_scale")?,
-            r#loop,
-            nvfp4_layer_count: layer_count,
-            compute_type: DataType::BF16,
-        };
-        configuration.validate()?;
-        Ok(configuration)
+        self.nvfp4_layer_count = 0;
+        for layer in 0..self.layer_count {
+            let prefix = format!("model.llm.layers.{layer}.mlp.experts");
+            let gate_up = projections.remove(&format!("{prefix}.w13_weight"));
+            let down = projections.remove(&format!("{prefix}.w2_weight"));
+            match (gate_up, down) {
+                (Some(BlockScaledFormat::Nvfp4), Some(BlockScaledFormat::Nvfp4)) if self.nvfp4_layer_count == layer => {
+                    self.nvfp4_layer_count += 1;
+                }
+                (Some(BlockScaledFormat::Mxfp8), Some(BlockScaledFormat::Mxfp8)) => {}
+                _ => {
+                    return Err(Inkling2ConfigurationError::Invalid {
+                        message: format!("missing or inconsistent expert quantization for layer {layer}"),
+                    });
+                }
+            }
+        }
+        if !projections.is_empty() {
+            return Err(Inkling2ConfigurationError::Invalid {
+                message: "quantization manifest contains unexpected packed projections".to_string(),
+            });
+        }
+
+        self.validate()?;
+        Ok(self)
     }
 
     /// Returns this configuration with the provided number of leading layers whose expert projections use `NVFP4`.
@@ -355,6 +460,12 @@ impl Inkling2Configuration {
     pub fn with_compute_type(mut self, compute_type: DataType) -> Self {
         self.compute_type = compute_type;
         self
+    }
+
+    /// Returns the maximum number of positions in one document.
+    #[inline]
+    pub fn maximum_sequence_length(&self) -> usize {
+        self.maximum_sequence_length
     }
 
     /// Returns the width of the residual stream.
@@ -559,6 +670,7 @@ impl Inkling2Configuration {
     pub fn validate(&self) -> Result<(), Inkling2ConfigurationError> {
         let invalid = |message: String| Err(Inkling2ConfigurationError::Invalid { message });
         for (name, value) in [
+            ("maximum sequence length", self.maximum_sequence_length),
             ("hidden size", self.hidden_size),
             ("layer count", self.layer_count),
             ("head count", self.head_count),
@@ -573,11 +685,34 @@ impl Inkling2Configuration {
             ("experts per token", self.experts_per_token),
             ("expert size", self.expert_size),
             ("usable vocabulary size", self.usable_vocabulary_size),
+            ("vocabulary size", self.vocabulary_size),
         ] {
             if value == 0 {
                 return invalid(format!("{name} must be positive"));
             }
+            if value > i32::MAX as usize {
+                return invalid(format!("{name} exceeds `i32::MAX`"));
+            }
         }
+
+        for (name, value) in [
+            ("log scaling floor", self.log_scaling_floor),
+            ("normalization epsilon", self.normalization_epsilon),
+            ("query and key clip threshold", self.query_key_clip_threshold),
+            ("relative clip threshold", self.relative_clip_threshold),
+            ("logit soft cap", self.logit_softcap),
+            ("gate soft cap", self.gate_softcap),
+            ("up soft cap", self.up_softcap),
+            ("route scale", self.route_scale),
+        ] {
+            if !(value as f32).is_finite() || value as f32 <= 0.0 {
+                return invalid(format!("{name} must be positive and finite in `f32`"));
+            }
+        }
+        if !(self.log_scaling_alpha as f32).is_finite() || self.log_scaling_alpha < 0.0 {
+            return invalid("log scaling slope must be non-negative and finite in `f32`".to_string());
+        }
+
         if self.usable_vocabulary_size > self.vocabulary_size {
             return invalid(format!(
                 "usable vocabulary size {} exceeds vocabulary size {}",
@@ -605,6 +740,13 @@ impl Inkling2Configuration {
         if let Some(layer) = self.local_layers.iter().find(|&&layer| layer >= self.layer_count) {
             return invalid(format!("local layer {layer} is not one of the {} layers", self.layer_count));
         }
+        if self.local_layers.first() != Some(&0) {
+            return invalid("the first layer must use local attention".to_string());
+        }
+        if self.local_layers.windows(2).any(|pair| pair[0] == pair[1]) {
+            return invalid("local layer indices must be distinct".to_string());
+        }
+
         if self.nvfp4_layer_count > self.layer_count {
             return invalid(format!(
                 "NVFP4 layer count {} exceeds layer count {}",
@@ -614,6 +756,31 @@ impl Inkling2Configuration {
         if !matches!(self.compute_type, DataType::BF16 | DataType::F32) {
             return invalid(format!("compute data type must be `bf16` or `f32` but got `{}`", self.compute_type));
         }
+
+        // Check the largest parameter of each shape family before constructing its array type. All master
+        // parameters must fit in an addressable host array, even when the importer reads only a slice.
+        let hidden = self.hidden_size;
+        let heads = self.head_count;
+        let width = self.convolution_width;
+        let largest = [
+            [self.vocabulary_size, hidden, 1, 1],
+            [heads, self.head_size, hidden, 1],
+            [heads, self.relative_size, hidden, 1],
+            [self.relative_size, self.relative_extent, 1, 1],
+            [self.key_value_head_count, self.head_size.max(hidden), width, 1],
+            [self.expert_count, self.expert_size, hidden, 2],
+            [self.layer_count, hidden, 2, 1],
+            [self.r#loop.map_or(1, |settings| settings.gate_rank), hidden, 2, 1],
+        ];
+        if largest.iter().any(|shape| {
+            shape
+                .iter()
+                .try_fold(size_of::<f32>(), |bytes, &extent| bytes.checked_mul(extent))
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        }) {
+            return invalid("a decoder parameter exceeds the host array size limit".to_string());
+        }
+
         if let Some(r#loop) = self.r#loop {
             // The loop restarts every pass from the state after the last layer before the core, and it reads the
             // blocks that the previous pass completed, so the core must consist of whole blocks and must be preceded
@@ -636,14 +803,159 @@ impl Inkling2Configuration {
             if r#loop.pass_count == 0 || r#loop.gate_rank == 0 {
                 return invalid("loop pass count and gate rank must be positive".to_string());
             }
+
+            let core_layers = r#loop.core_end - r#loop.core_start;
+            if (r#loop.pass_count - 1) > (i32::MAX as usize - self.layer_count) / core_layers {
+                return invalid("the number of layer visits exceeds `i32::MAX`".to_string());
+            }
         }
+
         Ok(())
     }
 }
 
+/// Relevant entries of an Inkling 2 `config.json`. Modality and generation settings belong to their readers.
+#[derive(Deserialize)]
+struct Release {
+    model_type: Option<String>,
+    text_config: TextConfiguration,
+    quantization_config: Option<Quantization>,
+}
+
+/// The `modelopt` label covers mixed precision. The alternate Small checkpoint uses `fp8` on every layer.
+#[derive(Deserialize)]
+#[serde(tag = "quant_method")]
+enum Quantization {
+    #[serde(rename = "modelopt")]
+    ModelOpt { quant_algo: String },
+    #[serde(rename = "fp8")]
+    Fp8 { activation_scheme: String, weight_block_size: [usize; 2], scale_fmt: String },
+}
+
+/// External names for fields that affect layer construction or arithmetic.
+#[derive(Deserialize)]
+struct TextConfiguration {
+    model_type: Option<String>,
+    model_max_length: Option<usize>,
+    hidden_size: usize,
+    num_hidden_layers: usize,
+    vocab_size: usize,
+    unpadded_vocab_size: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    rel_extent: usize,
+    sliding_window_size: usize,
+    local_layer_ids: Vec<usize>,
+    log_scaling_n_floor: f64,
+    log_scaling_alpha: f64,
+    rms_norm_eps: f64,
+    qk_l2_clip_threshold: f64,
+    rel_l2_clip_threshold: f64,
+    sconv_kernel_size: usize,
+    final_logit_softcapping: f64,
+    n_layers_per_attn_res_block: usize,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+    intermediate_size: usize,
+    mlp_gate_softcap: f64,
+    mlp_up_softcap: f64,
+    route_scale: f64,
+    loop_config: Option<LoopConfiguration>,
+    swa_num_attention_heads: usize,
+    swa_num_key_value_heads: usize,
+    swa_head_dim: usize,
+    #[serde(default)]
+    n_shared_experts: usize,
+    #[serde(default)]
+    q_bias: bool,
+    #[serde(default)]
+    o_bias: bool,
+    #[serde(default)]
+    pre_norm_pre_affine: bool,
+    #[serde(default)]
+    final_norm_pre_affine: bool,
+    #[serde(default = "enabled")]
+    attn_res_normalize_values: bool,
+    #[serde(default = "enabled")]
+    use_value_norm_no_gamma: bool,
+    #[serde(default = "enabled")]
+    use_gate_bias: bool,
+}
+
+/// Settings of the optional middle loop.
+#[derive(Deserialize)]
+struct LoopConfiguration {
+    core_start: usize,
+    core_end: usize,
+    num_passes: usize,
+    gate_rank: usize,
+    #[serde(default)]
+    is_varloop: bool,
+}
+
+/// Quantization metadata for the target model, independent of the drafter.
+#[derive(Deserialize)]
+struct QuantizationManifest {
+    quant_method: String,
+    model: QuantizedModel,
+}
+
+/// Groups of tensors using the same quantization recipe.
+#[derive(Deserialize)]
+struct QuantizedModel {
+    parameter_groups: Vec<ParameterGroup>,
+}
+
+/// Precision metadata for a group of checkpoint arrays.
+#[derive(Deserialize)]
+struct ParameterGroup {
+    weight_transform: String,
+    weight_block_shape: Vec<usize>,
+    weight_scale_format: Option<String>,
+    required_activation_quantization: Option<ActivationQuantization>,
+    tensors: Vec<String>,
+}
+
+/// Activation recipe used by the block-scaled contraction.
+#[derive(Deserialize)]
+struct ActivationQuantization {
+    format: String,
+    block_size: usize,
+    rounding: String,
+    scale_dtype: String,
+    amax_type: Option<String>,
+    scale_selection_rule: Option<String>,
+}
+
+impl ActivationQuantization {
+    /// Returns whether the activation quantizer of `format` implements this recipe.
+    fn matches(&self, format: BlockScaledFormat) -> bool {
+        let (name, size, scale, amax, rule) = match format {
+            BlockScaledFormat::Nvfp4 => ("nvfp4_e2m1", 16, "float8_e4m3fn", Some("per_token"), Some("fouroversix_mae")),
+            BlockScaledFormat::Mxfp8 => ("mxfp8_e4m3", 32, "ue8m0", None, None),
+        };
+        self.rounding == "nearest"
+            && self.format == name
+            && self.block_size == size
+            && self.scale_dtype == scale
+            && self.amax_type.as_deref() == amax
+            && self.scale_selection_rule.as_deref() == rule
+    }
+}
+
+/// Supplies the default for enabled architecture options omitted from reduced configurations.
+fn enabled() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     use super::*;
 
@@ -668,7 +980,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn test_inkling2_loop_configuration() {
+    fn test_inkling2_loop_configuration_new() {
         let r#loop = Inkling2LoopConfiguration::new(6, 18, 3, 64);
         assert_eq!(r#loop.core_start(), 6);
         assert_eq!(r#loop.core_end(), 18);
@@ -717,6 +1029,25 @@ mod tests {
     }
 
     #[test]
+    fn test_inkling2_configuration_inkling_2_small() {
+        let configuration = Inkling2Configuration::inkling_2_small();
+        assert_eq!(configuration.validate(), Ok(()));
+        assert_eq!(configuration.maximum_sequence_length(), 1_048_576);
+        assert_eq!(configuration.hidden_size(), 4608);
+        assert_eq!(configuration.layer_schedule(), (0..48).collect::<Vec<_>>());
+        assert_eq!(configuration.r#loop(), None);
+        assert_eq!(configuration.head_count(), 48);
+        assert_eq!(configuration.key_value_head_count(), 8);
+        assert_eq!(configuration.expert_count(), 384);
+        assert_eq!(configuration.expert_size(), 2304);
+        assert_eq!(configuration.nvfp4_layer_count(), 40);
+        assert_eq!(
+            (0..48).filter(|&layer| !configuration.is_local_layer(layer)).collect::<Vec<_>>(),
+            [5, 11, 17, 23, 29, 35, 41, 47],
+        );
+    }
+
+    #[test]
     fn test_inkling2_configuration_reduced() {
         let configuration = Inkling2Configuration::reduced();
         assert_eq!(configuration.validate(), Ok(()));
@@ -732,34 +1063,42 @@ mod tests {
     #[test]
     fn test_inkling2_configuration_from_json() {
         assert_eq!(
-            Inkling2Configuration::from_json(INKLING_2_MINI_CONFIG)
-                .map(|configuration| configuration.with_nvfp4_layer_count(20)),
+            Inkling2Configuration::from_json(INKLING_2_MINI_CONFIG),
             Ok(Inkling2Configuration::inkling_2_mini()),
         );
 
-        assert!(matches!(
-            Inkling2Configuration::from_json("[1"),
-            Err(Inkling2ConfigurationError::InvalidJson { message })
-                if message == "invalid JSON: unexpected end of input at byte 2",
-        ));
+        let mut alternate = serde_json::from_str::<serde_json::Value>(INKLING_2_MINI_CONFIG).unwrap();
+        alternate["quantization_config"] = json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "scale_fmt": "ue8m0",
+        });
         assert_eq!(
-            Inkling2Configuration::from_json("{}"),
-            Err(Inkling2ConfigurationError::InvalidJson { message: "missing field `text_config`".to_string() }),
+            Inkling2Configuration::from_json(&alternate.to_string()),
+            Ok(Inkling2Configuration::inkling_2_mini().with_nvfp4_layer_count(0)),
         );
-        assert_eq!(
-            Inkling2Configuration::from_json(r#"{"text_config":{"local_layer_ids":[]}}"#),
-            Err(Inkling2ConfigurationError::InvalidJson {
-                message: "missing field `text_config.swa_num_attention_heads`".to_string(),
-            }),
-        );
-        assert_eq!(
-            Inkling2Configuration::from_json(
-                &INKLING_2_MINI_CONFIG.replace("\"hidden_size\": 2304", "\"hidden_size\": 2.5")
-            ),
-            Err(Inkling2ConfigurationError::InvalidJson {
-                message: "field `text_config.hidden_size` is not a non-negative integer".to_string(),
-            }),
-        );
+    }
+
+    #[test]
+    fn test_inkling2_configuration_from_json_invalid_fields() {
+        for json in [
+            "[1".to_string(),
+            "{}".to_string(),
+            INKLING_2_MINI_CONFIG.replace(r#""hidden_size": 2304"#, r#""hidden_size": 2.5"#),
+            INKLING_2_MINI_CONFIG.replace(r#""is_varloop": false"#, r#""is_varloop": 1"#),
+            INKLING_2_MINI_CONFIG.replace(r#""q_bias": false"#, r#""q_bias": null"#),
+            INKLING_2_MINI_CONFIG.replace(r#""n_shared_experts": 0"#, r#""n_shared_experts": "0""#),
+        ] {
+            assert!(matches!(
+                Inkling2Configuration::from_json(&json),
+                Err(Inkling2ConfigurationError::InvalidJson { .. }),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_inkling2_configuration_from_json_unsupported_options() {
         assert_eq!(
             Inkling2Configuration::from_json(
                 &INKLING_2_MINI_CONFIG.replace("\"is_varloop\": false", "\"is_varloop\": true")
@@ -772,7 +1111,9 @@ mod tests {
             Inkling2Configuration::from_json(
                 &INKLING_2_MINI_CONFIG.replace("\"swa_head_dim\": 128", "\"swa_head_dim\": 64")
             ),
-            Err(Inkling2ConfigurationError::Invalid { message: "`swa_head_dim` must equal `head_dim`".to_string() }),
+            Err(Inkling2ConfigurationError::Invalid {
+                message: "local and global attention require the same head counts and head size".to_string()
+            }),
         );
         assert_eq!(
             Inkling2Configuration::from_json(
@@ -783,6 +1124,51 @@ mod tests {
         assert_eq!(
             Inkling2Configuration::from_json(&INKLING_2_MINI_CONFIG.replace("\"q_bias\": false", "\"q_bias\": true")),
             Err(Inkling2ConfigurationError::Invalid { message: "`q_bias` must be false".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_inkling2_configuration_with_quantization_manifest() {
+        let configuration = Inkling2Configuration::reduced();
+        let tensors = |layers: Range<usize>| {
+            let mut tensors = Vec::new();
+            for layer in layers {
+                tensors.push(format!("model.llm.layers.{layer}.mlp.experts.w13_weight"));
+                tensors.push(format!("model.llm.layers.{layer}.mlp.experts.w2_weight"));
+            }
+            tensors
+        };
+        let manifest = json!({"quant_method": "inkling2", "model": {"parameter_groups": [{
+            "weight_transform": "nvfp4_nearest", "weight_block_shape": [1, 16], "tensors": tensors(0..12),
+            "weight_scale_format": "amax_denominator", "required_activation_quantization": {
+                "format": "nvfp4_e2m1", "block_size": 16, "rounding": "nearest", "scale_dtype": "float8_e4m3fn",
+                "amax_type": "per_token", "scale_selection_rule": "fouroversix_mae",
+            }
+        }, {
+            "weight_transform": "mxfp8_nearest", "weight_block_shape": [32, 32], "tensors": tensors(12..24),
+            "required_activation_quantization": {
+                "format": "mxfp8_e4m3", "block_size": 32, "rounding": "nearest", "scale_dtype": "ue8m0",
+            }
+        }]}});
+        assert_eq!(
+            configuration.clone().with_quantization_manifest(&manifest.to_string()),
+            Ok(configuration.clone().with_nvfp4_layer_count(12)),
+        );
+
+        let unsupported = manifest.to_string().replace("fouroversix_mae", "six");
+        assert_eq!(
+            configuration.clone().with_quantization_manifest(&unsupported),
+            Err(Inkling2ConfigurationError::Invalid {
+                message: "unsupported weight or activation quantization for `nvfp4_nearest`".to_string(),
+            }),
+        );
+
+        let incomplete = manifest.to_string().replace(".23.mlp", ".24.mlp");
+        assert_eq!(
+            configuration.with_quantization_manifest(&incomplete),
+            Err(Inkling2ConfigurationError::Invalid {
+                message: "missing or inconsistent expert quantization for layer 23".to_string(),
+            }),
         );
     }
 
@@ -810,6 +1196,19 @@ mod tests {
     #[test]
     fn test_inkling2_configuration_validate() {
         let invalid = |message: &str| Err(Inkling2ConfigurationError::Invalid { message: message.to_string() });
+        let mut configuration = Inkling2Configuration::reduced();
+        configuration.logit_softcap = 0.0;
+        assert_eq!(configuration.validate(), invalid("logit soft cap must be positive and finite in `f32`"));
+
+        let mut configuration = Inkling2Configuration::reduced();
+        configuration.hidden_size = i32::MAX as usize;
+        configuration.expert_size = i32::MAX as usize;
+        assert_eq!(configuration.validate(), invalid("a decoder parameter exceeds the host array size limit"));
+
+        let mut configuration = Inkling2Configuration::reduced();
+        configuration.local_layers.remove(0);
+        assert_eq!(configuration.validate(), invalid("the first layer must use local attention"));
+
         let mut configuration = Inkling2Configuration::reduced();
         configuration.head_size = 0;
         assert_eq!(configuration.validate(), invalid("head size must be positive"));
@@ -853,5 +1252,7 @@ mod tests {
         );
         configuration.r#loop = Some(Inkling2LoopConfiguration::new(6, 18, 0, 16));
         assert_eq!(configuration.validate(), invalid("loop pass count and gate rank must be positive"));
+        configuration.r#loop = Some(Inkling2LoopConfiguration::new(6, 18, usize::MAX, 16));
+        assert_eq!(configuration.validate(), invalid("the number of layer visits exceeds `i32::MAX`"));
     }
 }

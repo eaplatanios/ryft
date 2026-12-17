@@ -10,7 +10,10 @@ edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
-include.workspace = true
+include = [
+    "src/**/*", "examples/*.rs", "Cargo.toml", "CHANGELOG.md", "README.md",
+    "/LICENSE-APACHE", "/LICENSE-MIT", "/NOTICE",
+]
 
 [package.metadata.release]
 pre-release-replacements = [
@@ -25,7 +28,7 @@ ryft-core.workspace = true
 ryft-macros.workspace = true
 fancy-regex.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
 [dev-dependencies]
