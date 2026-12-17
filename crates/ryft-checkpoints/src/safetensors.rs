@@ -424,6 +424,21 @@ impl ArrayFormat for SafetensorsFormat {
         "safetensors"
     }
 
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+        Ok(Box::new(SafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::FILE_NAME))?))
+    }
+
+    fn write<'o>(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        let mut writer = directory.join(Self::FILE_NAME).writer()?;
+        stream_safetensors(&mut writer, specifications, &BTreeMap::new(), produce)?;
+        writer.finish()
+    }
+
     fn shard_writer(
         &self,
         directory: &CheckpointPath,
@@ -463,17 +478,6 @@ impl ArrayFormat for SafetensorsFormat {
         Ok(Some(Box::new(SafetensorsShardWriter { path, writer, data_offset, ranges })))
     }
 
-    fn write<'o>(
-        &self,
-        directory: &CheckpointPath,
-        specifications: &[ArraySpecification],
-        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
-    ) -> Result<(), CheckpointError> {
-        let mut writer = directory.join(Self::FILE_NAME).writer()?;
-        stream_safetensors(&mut writer, specifications, &BTreeMap::new(), produce)?;
-        writer.finish()
-    }
-
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
@@ -498,10 +502,6 @@ impl ArrayFormat for SafetensorsFormat {
             })?;
         }
         writer.finish()
-    }
-
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-        Ok(Box::new(SafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::FILE_NAME))?))
     }
 }
 
@@ -1080,6 +1080,18 @@ mod tests {
     }
 
     #[test]
+    fn test_safetensors_format_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let weights = Array::vector(vec![1.5f32, -2.0]).unwrap();
+        let specifications = [ArraySpecification::new("weights", weights.r#type().into_owned())];
+
+        assert_eq!(SafetensorsFormat.write(&directory, &specifications, &mut |_| Ok(Cow::Borrowed(&weights))), Ok(()));
+        assert_eq!(directory.list().unwrap(), [SafetensorsFormat::FILE_NAME]);
+        assert_eq!(SafetensorsFormat.open(&directory).unwrap().read("weights"), Ok(weights));
+    }
+
+    #[test]
     fn test_safetensors_format_shard_writer() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::local(temporary.path());
@@ -1120,18 +1132,6 @@ mod tests {
         let arrays = [ArrayDescriptor::new("x", DataType::U8, [2], 0..2)];
         assert!(matches!(SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, true), Ok(None)));
         assert_eq!(directory.join(SafetensorsFormat::FILE_NAME).exists(), Ok(false));
-    }
-
-    #[test]
-    fn test_safetensors_format_write() {
-        let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
-        let weights = Array::vector(vec![1.5f32, -2.0]).unwrap();
-        let specifications = [ArraySpecification::new("weights", weights.r#type().into_owned())];
-
-        assert_eq!(SafetensorsFormat.write(&directory, &specifications, &mut |_| Ok(Cow::Borrowed(&weights))), Ok(()));
-        assert_eq!(directory.list().unwrap(), [SafetensorsFormat::FILE_NAME]);
-        assert_eq!(SafetensorsFormat.open(&directory).unwrap().read("weights"), Ok(weights));
     }
 
     #[test]

@@ -282,22 +282,8 @@ impl ArrayFormat for ZarrFormat {
         "zarr"
     }
 
-    fn distributed_write_key(&self) -> String {
-        format!("{}:{:?}", self.name(), self.chunk_byte_size)
-    }
-
-    fn shard_writer(
-        &self,
-        directory: &CheckpointPath,
-        arrays: &[ArrayDescriptor],
-        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
-        primary: bool,
-    ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
-        // Shared writers can fill one file directly. Splitting at shard boundaries would add files without avoiding a
-        // copy, so only an explicit byte target splits the array here.
-        let shared = directory.filesystem().supports_shared_writes();
-        let shard_shape = if shared { &|_| None } else { shard_shape };
-        Ok(Some(Box::new(self.prepare_writer(directory, arrays, shard_shape, primary, shared)?)))
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+        Ok(Box::new(ZarrCheckpoint::open(directory)?))
     }
 
     fn write<'o>(
@@ -370,6 +356,24 @@ impl ArrayFormat for ZarrFormat {
         failure.into_inner().map_or(Ok(()), Err)
     }
 
+    fn distributed_write_key(&self) -> String {
+        format!("{}:{:?}", self.name(), self.chunk_byte_size)
+    }
+
+    fn shard_writer(
+        &self,
+        directory: &CheckpointPath,
+        arrays: &[ArrayDescriptor],
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
+        primary: bool,
+    ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
+        // Shared writers can fill one file directly. Splitting at shard boundaries would add files without avoiding a
+        // copy, so only an explicit byte target splits the array here.
+        let shared = directory.filesystem().supports_shared_writes();
+        let shard_shape = if shared { &|_| None } else { shard_shape };
+        Ok(Some(Box::new(self.prepare_writer(directory, arrays, shard_shape, primary, shared)?)))
+    }
+
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
@@ -392,10 +396,6 @@ impl ArrayFormat for ZarrFormat {
             write_chunks(&mut writer, checkpoint, index, chunk_byte_size, process_index, &mut owners)?;
         }
         Box::new(writer).finish()
-    }
-
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-        Ok(Box::new(ZarrCheckpoint::open(directory)?))
     }
 }
 
@@ -1397,87 +1397,6 @@ mod tests {
     }
 
     #[test]
-    fn test_zarr_format_distributed_write_key() {
-        let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
-        let key = format.distributed_write_key();
-        assert_ne!(key, ZarrFormat::new().distributed_write_key());
-        assert_ne!(key, format.with_chunk_byte_size(Some(4)).distributed_write_key());
-        assert_eq!(key, format.with_write_concurrency(1).distributed_write_key());
-    }
-
-    #[test]
-    fn test_zarr_format_shard_writer() {
-        let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
-        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [3, 2], 0..6)];
-
-        // A shard boundary after two rows need not create a second file on shared storage.
-        let shared = directory.join("shared");
-        let mut writer =
-            ZarrFormat::new().shard_writer(&shared, &arrays, &|_| Some(vec![2, 2]), true).unwrap().unwrap();
-        assert_eq!(writer.chunk_shape(0), None);
-        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5, 6]), Ok(()));
-        assert_eq!(writer.finish(), Ok(()));
-        assert_eq!(shared.join("rows/c/0/0").size(), Ok(6));
-
-        // An invalid write spanning two chunks must leave even the first chunk untouched.
-        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
-        let mut first = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
-        let mut second = format.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
-        assert!(matches!(
-            first.write_at(0, 3, &[9; 4]),
-            Err(CheckpointError::InvalidArgument { message })
-                if message == "write of length 4 at byte offset 3 exceeds array 0 of size 6",
-        ));
-        assert_eq!(directory.join("rows/c").exists(), Ok(false));
-
-        // The peer fills the gaps in reverse order, reopening the first chunk without truncating it. Only the writer
-        // of the final element supplies padding.
-        assert_eq!(first.write_at(0, 2, &[3, 4, 5]), Ok(()));
-        assert_eq!(first.finish(), Ok(()));
-        assert_eq!(second.write_at(0, 5, &[6]), Ok(()));
-        assert_eq!(second.write_at(0, 0, &[1, 2]), Ok(()));
-        assert_eq!(
-            second.write_at(1, 0, &[1]),
-            Err(CheckpointError::InvalidArgument { message: "array index 1 is out of bounds".to_string() }),
-        );
-        assert_eq!(second.finish(), Ok(()));
-
-        let expected = directory.join("expected");
-        let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
-        write(format, &expected, &[("rows", rows)]).unwrap();
-        for file in ["zarr.json", "rows/zarr.json", "rows/c/0/0", "rows/c/1/0"] {
-            assert_eq!(directory.join(file).read().unwrap(), expected.join(file).read().unwrap());
-        }
-    }
-
-    #[cfg(feature = "object-store")]
-    #[test]
-    fn test_zarr_format_shard_writer_sequential() {
-        let directory = test_object_store_root();
-        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
-        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
-        let mut writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
-        assert_eq!(writer.chunk_shape(0), Some([4].as_slice()));
-
-        // Crossing the boundary publishes the first object. Repeating the write at offset 4 must leave the second
-        // object incomplete, so finishing the writer cannot publish it.
-        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5]), Ok(()));
-        assert_eq!(directory.join("rows/c/0").read(), Ok(vec![1, 2, 3, 4]));
-        assert_eq!(
-            writer.write_at(0, 4, &[5]),
-            Err(CheckpointError::InvalidArgument {
-                message: "a sequential Zarr chunk must be written in order".to_string(),
-            }),
-        );
-        assert_eq!(
-            writer.finish(),
-            Err(CheckpointError::InvalidArgument { message: "sequential Zarr chunk is missing 3 bytes".to_string() }),
-        );
-        assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
-    }
-
-    #[test]
     fn test_zarr_format_write() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
@@ -1773,6 +1692,87 @@ mod tests {
         write(ZarrFormat::new(), &directory, &[("ZARR.JSON", array.clone())]).unwrap();
         directory.join("ZARR%2EJSON").rename(&directory.join("ZARR.JSON")).unwrap();
         assert_eq!(ZarrCheckpoint::open(&directory).unwrap().read("ZARR.JSON"), Ok(array));
+    }
+
+    #[test]
+    fn test_zarr_format_distributed_write_key() {
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
+        let key = format.distributed_write_key();
+        assert_ne!(key, ZarrFormat::new().distributed_write_key());
+        assert_ne!(key, format.with_chunk_byte_size(Some(4)).distributed_write_key());
+        assert_eq!(key, format.with_write_concurrency(1).distributed_write_key());
+    }
+
+    #[test]
+    fn test_zarr_format_shard_writer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [3, 2], 0..6)];
+
+        // A shard boundary after two rows need not create a second file on shared storage.
+        let shared = directory.join("shared");
+        let mut writer =
+            ZarrFormat::new().shard_writer(&shared, &arrays, &|_| Some(vec![2, 2]), true).unwrap().unwrap();
+        assert_eq!(writer.chunk_shape(0), None);
+        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5, 6]), Ok(()));
+        assert_eq!(writer.finish(), Ok(()));
+        assert_eq!(shared.join("rows/c/0/0").size(), Ok(6));
+
+        // An invalid write spanning two chunks must leave even the first chunk untouched.
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+        let mut first = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        let mut second = format.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
+        assert!(matches!(
+            first.write_at(0, 3, &[9; 4]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "write of length 4 at byte offset 3 exceeds array 0 of size 6",
+        ));
+        assert_eq!(directory.join("rows/c").exists(), Ok(false));
+
+        // The peer fills the gaps in reverse order, reopening the first chunk without truncating it. Only the writer of
+        // the final element supplies padding.
+        assert_eq!(first.write_at(0, 2, &[3, 4, 5]), Ok(()));
+        assert_eq!(first.finish(), Ok(()));
+        assert_eq!(second.write_at(0, 5, &[6]), Ok(()));
+        assert_eq!(second.write_at(0, 0, &[1, 2]), Ok(()));
+        assert_eq!(
+            second.write_at(1, 0, &[1]),
+            Err(CheckpointError::InvalidArgument { message: "array index 1 is out of bounds".to_string() }),
+        );
+        assert_eq!(second.finish(), Ok(()));
+
+        let expected = directory.join("expected");
+        let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
+        write(format, &expected, &[("rows", rows)]).unwrap();
+        for file in ["zarr.json", "rows/zarr.json", "rows/c/0/0", "rows/c/1/0"] {
+            assert_eq!(directory.join(file).read().unwrap(), expected.join(file).read().unwrap());
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_format_shard_writer_sequential() {
+        let directory = test_object_store_root();
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
+        let mut writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(writer.chunk_shape(0), Some([4].as_slice()));
+
+        // Crossing the boundary publishes the first object. Repeating the write at offset 4 must leave the second
+        // object incomplete, so finishing the writer cannot publish it.
+        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5]), Ok(()));
+        assert_eq!(directory.join("rows/c/0").read(), Ok(vec![1, 2, 3, 4]));
+        assert_eq!(
+            writer.write_at(0, 4, &[5]),
+            Err(CheckpointError::InvalidArgument {
+                message: "a sequential Zarr chunk must be written in order".to_string(),
+            }),
+        );
+        assert_eq!(
+            writer.finish(),
+            Err(CheckpointError::InvalidArgument { message: "sequential Zarr chunk is missing 3 bytes".to_string() }),
+        );
+        assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
     }
 
     #[test]

@@ -168,6 +168,10 @@ When you delete a checkpoint, Ryft removes its commit marker and step metadata b
 object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
 directory copies several objects at once and deletes the originals only after every copy succeeds.
 
+On an object store, `ObjectStoreFileSystem::with_concurrency` sets the maximum number of concurrent read requests per
+batch and object copies per rename. The default is eight. Set it to one for sequential reads and copies. Each call has
+its own limit, even when several calls share the same store.
+
 When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
 batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into`
 also accepts iterators that borrow data local to the calling thread.
@@ -189,10 +193,8 @@ When the stored and requested data types match, Ryft passes the ranges for each 
 conversion reads one contiguous range at a time to limit host memory usage.
 
 - **Safetensors** reads ranges in batches, combining adjacent ranges and skipping unrequested columns. Local reads open
-  the file once per batch. On an object store, up to eight requests run at once by default, even for large ranges. As
-  each request finishes, the next one starts. Each response streams directly into its part of the upload buffer, so
-  requests can finish in any order. Use `ObjectStoreFileSystem::with_read_concurrency` to change the limit. Set it to
-  one for sequential reads.
+  the file once per batch. On an object store, each response streams directly into its part of the upload buffer, so
+  requests can finish in any order. As soon as one finishes, the next can start, even for large ranges.
 - **Zarr** combines rows of the same chunk. For example, the local columns of many rows can arrive in one request if the
   chunk boundaries follow the column sharding. The reader removes any intervening padding in place and skips gaps that
   would make a request read more padding than data.

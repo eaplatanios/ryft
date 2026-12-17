@@ -1,26 +1,25 @@
-//! Convert between the block-scaled bytes in a checkpoint and `f32` values on the host.
+//! Encode and decode block-scaled checkpoint arrays on the host.
 //!
-//! To import a weight array, read the element bytes and the scale bytes in the same block order. Each scale applies
-//! to a fixed number of consecutive elements. The checkpoint format determines how to combine them.
+//! To save `f32` weights, use [`encode_nvfp4`] or [`encode_mxfp8`]. Each encoder returns two byte vectors, one for the
+//! elements and one for the block scales. Keep both in the same block order. Quantization can lose precision even when
+//! every value fits in the available range.
 //!
-//! - In [`NVFP4`](nvfp4), eight packed bytes hold 16 elements. Each block has one scale byte. A group of blocks, such
-//!   as the weights of one expert or the activations of one token, also shares an `f32` outer scale. Pass one group at
-//!   a time to [`decode_nvfp4`] to compute `(element · block_scale) · outer_scale`.
-//! - In [`MXFP8`](mxfp8), each block holds 32 element bytes and one biased exponent byte. [`decode_mxfp8`] computes
-//!   `element · 2^(exponent − 127)` for each element in the block.
+//! - In [`NVFP4`](nvfp4), each block packs 16 elements into eight bytes and stores one scale byte. Pass one group of
+//!   blocks at a time to [`encode_nvfp4`] and save the group's `f32` outer scale alongside the two vectors. A group
+//!   typically holds the weights of one expert or the activations of one token. For weights,
+//!   [`Nvfp4ScaleSelection::Six`] targets a maximum element magnitude of `6`. For activations,
+//!   [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error.
+//! - In [`MXFP8`](mxfp8), each block stores 32 element bytes and one biased exponent byte. The encoder rounds the scale
+//!   up to the smallest power of two that fits the block.
 //!
-//! To export trained weights, use [`encode_nvfp4`] or [`encode_mxfp8`] to produce separate vectors of element and scale
-//! bytes. Keep the outer scale for each `NVFP4` group alongside those vectors. Quantization can lose precision even
-//! when a block fits in the available range.
-//!
-//! For `NVFP4` weights, [`Nvfp4ScaleSelection::Six`] targets a maximum element magnitude of `6`. For activations,
-//! [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error.
-//! For `MXFP8`, the encoder rounds the scale up to the smallest power of two that fits the block.
+//! To load weights as `f32`, pass both vectors to the matching decoder. [`decode_nvfp4`] also takes the group's outer
+//! scale and computes `(element · block_scale) · outer_scale`. [`decode_mxfp8`] computes `element · 2^(exponent − 127)`
+//! for each element in the block.
 //!
 //! The encoders follow the native reference kernels' `f32` operation order. This makes them useful for checking
 //! [`BlockQuantize`](ryft_core::BlockQuantize) and [`block_scaled_dot`](ryft_core::block_scaled_dot) in compiled
-//! programs. The scale rules reproduce the bytes of the Inkling 2 Mini release. The tests decode blocks from both
-//! expert projections and check that encoding them again reproduces every element and scale byte.
+//! programs. The tests decode blocks from both expert projections in the Inkling 2 Mini release and check that encoding
+//! them again reproduces every element and scale byte.
 
 use std::sync::LazyLock;
 

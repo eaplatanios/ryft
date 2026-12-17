@@ -5,13 +5,15 @@
 //! `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`. Each block has one [`F8E4M3FN`](ryft_core::DataType::F8E4M3FN) scale. Several blocks
 //! can share an additional `f32` outer scale, typically one per expert for weights or one per token for activations.
 //!
-//! Use [`decode_nvfp4`] to apply both scales. For example, the packed byte `0xba` contains `-1` followed by `-1.5`.
-//! With a block scale of `1` and an outer scale of `0.5`, the decoded values are `-0.5` and `-0.75`. To encode a group,
-//! construct its [`Nvfp4OuterScale`] and pass it to [`encode_nvfp4`]. The [`Nvfp4ScaleSelection`] rule determines how
-//! the encoder chooses a scale for each block within that group.
+//! To encode a group of blocks, pass its [`Nvfp4OuterScale`] to [`encode_nvfp4`]. The [`Nvfp4ScaleSelection`] rule
+//! determines how the encoder chooses a scale for each block.
+//!
+//! [`decode_nvfp4`] multiplies each element by its block scale and then by the group's outer scale. For example, the
+//! packed byte `0xba` contains `-1` followed by `-1.5`. With a block scale of `1` and an outer scale of `0.5`, the
+//! decoded values are `-0.5` and `-0.75`.
 //!
 //! To keep the weights quantized, use [`bitcast_element_type`](ryft_core::ConvertElementType::bitcast_element_type).
-//! Each packed byte becomes a pair along a new trailing axis. Bitcasting the pairs back to `U8` preserves every bit,
+//! Each packed byte becomes a pair along a new trailing axis. Bit-casting the pairs back to `U8` preserves every bit,
 //! including the sign of zero. You can upload the packed array first and split the pairs on the device.
 //!
 //! ```rust

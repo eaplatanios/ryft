@@ -33,15 +33,50 @@ use crate::{
 #[cfg(any(feature = "zarr", feature = "xla"))]
 use crate::arrays::array_byte_count;
 
-// TODO(eaplatanios): Are the functions of this trait defined in a sensible order that is consistent with our established conventions?
-//  Also, are they named in a manner consistent with our established conventions?
 /// Writes the named arrays of one checkpointable to a directory and opens them for reading.
+///
+/// To add a format, implement [`Self::name`], [`Self::open`] and [`Self::write`]. The default distributed save stages
+/// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] to let
+/// processes write their shards directly.
 ///
 /// A [`Context`](crate::Context) can share the format with a background save because every format implements [`Send`]
 /// and [`Sync`]. See the [module documentation](self) for how to select a format and how distributed saves use it.
 pub trait ArrayFormat: Send + Sync {
     /// Returns the name that [`ParameterizedMetadata`](crate::ParameterizedMetadata) records for this format.
     fn name(&self) -> &'static str;
+
+    /// Opens the arrays in `directory` for reading. The returned [`ArrayCheckpoint`] owns the descriptors and can read
+    /// individual arrays without borrowing the format. Opening a checkpoint need not read the array contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if opening the files fails. Invalid metadata produces a validation error
+    /// specific to the format. Missing or damaged array data can still cause a later read to fail.
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError>;
+
+    /// Writes the arrays to `directory` in specification order.
+    ///
+    /// The format can inspect all names and types before requesting any data. On a successful write, it calls `produce`
+    /// exactly once per index, in order, and drops each result before requesting the next. This lets the caller reuse
+    /// host memory when copying parameters from a device.
+    ///
+    /// # Parameters
+    ///
+    ///   - `directory`: Destination for this checkpointable. On file systems with real directories it already exists.
+    ///   - `specifications`: Name and type of each array, in order.
+    ///   - `produce`: Returns the borrowed or owned host array for the requested index in `specifications`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first error from `produce`. Returns [`CheckpointError::InvalidArray`] for an unsupported
+    /// specification or an array whose type differs from its specification, [`CheckpointError::Program`] for invalid
+    /// element encodings and [`CheckpointError::Io`] if writing fails.
+    fn write<'o>(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
+    ) -> Result<(), CheckpointError>;
 
     /// Returns the key that processes compare before writing their shards. The default is [`Self::name`]. Include any
     /// options that affect the file layout or the assignment of files to processes so peers detect a mismatch.
@@ -75,30 +110,6 @@ pub trait ArrayFormat: Send + Sync {
         let _ = (directory, arrays, shard_shape, primary);
         Ok(None)
     }
-
-    /// Writes the arrays to `directory` in specification order.
-    ///
-    /// The format can inspect all names and types before requesting any data. On a successful write, it calls `produce`
-    /// exactly once per index, in order, and drops each result before requesting the next. This lets the caller reuse
-    /// host memory when copying parameters from a device.
-    ///
-    /// # Parameters
-    ///
-    ///   - `directory`: Destination for this checkpointable. On file systems with real directories it already exists.
-    ///   - `specifications`: Name and type of each array, in order.
-    ///   - `produce`: Returns the borrowed or owned host array for the requested index in `specifications`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the first error from `produce`. Returns [`CheckpointError::InvalidArray`] for an unsupported
-    /// specification or an array whose type differs from its specification, [`CheckpointError::Program`] for invalid
-    /// element encodings and [`CheckpointError::Io`] if writing fails.
-    fn write<'o>(
-        &self,
-        directory: &CheckpointPath,
-        specifications: &[ArraySpecification],
-        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
-    ) -> Result<(), CheckpointError>;
 
     /// Copies `checkpoint` into `directory` using source reads of at most `chunk_byte_size` bytes. An output chunk can
     /// be larger than this limit if the writer fills it in several reads.
@@ -135,19 +146,8 @@ pub trait ArrayFormat: Send + Sync {
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
-
-    /// Opens the arrays in `directory` for reading. The returned [`ArrayCheckpoint`] owns the descriptors and can read
-    /// individual arrays without borrowing the format. Opening a checkpoint need not read the array contents.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::Io`] if opening the files fails. Invalid metadata produces a validation error
-    /// specific to the format. Missing or damaged array data can still cause a later read to fail.
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError>;
 }
 
-// TODO(eaplatanios): Are the functions of this trait defined in a sensible order that is consistent with our established conventions?
-//  Also, are they named in a manner consistent with our established conventions?
 /// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].
 ///
 /// The callers must coordinate so their writes cover each logical byte exactly once across all processes. Check
@@ -325,6 +325,19 @@ pub(crate) mod tests {
             "test"
         }
 
+        fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+            let entries: Vec<TestIndexEntry> = read_json(&directory.join(Self::INDEX_FILE_NAME))?;
+            let mut descriptors = Vec::with_capacity(entries.len());
+            let mut start = 0;
+            for entry in entries {
+                let data_type = data_type_from_tag(&entry.data_type).unwrap();
+                let end = start + entry.byte_count;
+                descriptors.push(ArrayDescriptor::new(entry.name, data_type, entry.shape, start..end));
+                start = end;
+            }
+            Ok(Box::new(TestCheckpoint { directory: directory.clone(), descriptors }))
+        }
+
         fn write<'o>(
             &self,
             directory: &CheckpointPath,
@@ -346,19 +359,6 @@ pub(crate) mod tests {
                 });
             }
             write_json(&directory.join(Self::INDEX_FILE_NAME), &entries)
-        }
-
-        fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-            let entries: Vec<TestIndexEntry> = read_json(&directory.join(Self::INDEX_FILE_NAME))?;
-            let mut descriptors = Vec::with_capacity(entries.len());
-            let mut start = 0;
-            for entry in entries {
-                let data_type = data_type_from_tag(&entry.data_type).unwrap();
-                let end = start + entry.byte_count;
-                descriptors.push(ArrayDescriptor::new(entry.name, data_type, entry.shape, start..end));
-                start = end;
-            }
-            Ok(Box::new(TestCheckpoint { directory: directory.clone(), descriptors }))
         }
     }
 

@@ -15,18 +15,18 @@
 //! including those that listings skip. A failed listing leaves the store untouched. Ryft passes the keys to the store
 //! together so it can delete them in batches.
 //!
-//! A rename copies several objects concurrently and deletes the originals only after every copy succeeds. A failed copy
-//! can leave a partial destination, and a failed deletion can leave part of the source behind. The copy limit is
-//! independent of [`ObjectStoreFileSystem::with_read_concurrency`].
+//! A rename copies several objects concurrently and deletes the originals only after every copy succeeds.
+//! A failed copy can leave a partial destination, and a failed deletion can leave part of the source behind.
 //!
 //! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish
 //! a checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
 //!
-//! # Reading Multiple Ranges
+//! # Concurrent Reads and Copies
 //!
-//! [`FileSystem::read_ranges_into`] combines adjacent ranges and streams each response into its part of the buffer. By
-//! default, each call runs up to eight requests at once. As soon as one finishes, the next can start even if an earlier
-//! request is still in progress. Use [`ObjectStoreFileSystem::with_read_concurrency`] to change the limit.
+//! [`FileSystem::read_ranges_into`] combines adjacent ranges and streams each response into its part of the buffer.
+//! By default, each batch can issue up to eight read requests at once and each rename can copy up to eight objects at
+//! once. As soon as one request finishes, the next can start. Use [`ObjectStoreFileSystem::with_concurrency`] to set
+//! the limit. Each call has its own limit, even when several calls share the same store.
 //!
 //! # Completing an Upload
 //!
@@ -59,8 +59,8 @@ use crate::CheckpointError;
 use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_ranges, validate_range, validate_read_length};
 
 /// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes
-/// and read concurrency limits. See the [module documentation](self) for how paths map to keys, how readers recognize
-/// a complete checkpoint and when calls block.
+/// and concurrency limits. See the [module documentation](self) for how paths map to keys, how readers recognize a
+/// complete checkpoint and when calls block.
 #[derive(Clone)]
 pub struct ObjectStoreFileSystem {
     /// Shared client for all object requests, including uploads that outlive the original file system handle.
@@ -69,17 +69,14 @@ pub struct ObjectStoreFileSystem {
     /// Base key for checkpoint paths. Defaults to the store root.
     prefix: ObjectPath,
 
-    /// Maximum number of simultaneous requests per call to [`FileSystem::read_ranges_into`].
-    read_concurrency: usize,
+    /// Maximum number of simultaneous range reads per batch or object copies per rename.
+    concurrency: usize,
 
     /// Clones and writers share this runtime. The last owner takes it during shutdown.
     runtime: Option<Arc<Runtime>>,
 }
 
 impl ObjectStoreFileSystem {
-    /// Bounds the number of server-side copies in a rename independently of range reads.
-    const COPY_CONCURRENCY: usize = 8;
-
     /// Creates an [`ObjectStoreFileSystem`] rooted at `store` with a private runtime and no key prefix.
     ///
     /// # Errors
@@ -90,7 +87,7 @@ impl ObjectStoreFileSystem {
             .enable_all()
             .build()
             .map_err(|error| CheckpointError::Io { path: store.to_string(), message: error.to_string() })?;
-        Ok(Self { store, prefix: ObjectPath::ROOT, read_concurrency: 8, runtime: Some(Arc::new(runtime)) })
+        Ok(Self { store, prefix: ObjectPath::ROOT, concurrency: 8, runtime: Some(Arc::new(runtime)) })
     }
 
     /// Replaces the key prefix. For example, with prefix `team/checkpoints`, writing `run/1/state` creates the object
@@ -106,11 +103,12 @@ impl ObjectStoreFileSystem {
         Ok(self)
     }
 
-    /// Limits how many requests each call to [`FileSystem::read_ranges_into`] can issue at once. The default is eight.
-    /// Set this to one to read sequentially. Zero also selects one.
+    /// Limits the number of concurrent read requests in [`FileSystem::read_ranges_into`] and object copies in
+    /// [`FileSystem::rename`]. The limit applies separately to each call and defaults to eight. Set it to one for
+    /// sequential reads and copies. Zero also selects one.
     #[inline]
-    pub fn with_read_concurrency(mut self, read_concurrency: usize) -> Self {
-        self.read_concurrency = read_concurrency.max(1);
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
         self
     }
 
@@ -126,10 +124,10 @@ impl ObjectStoreFileSystem {
         self.prefix.as_ref()
     }
 
-    /// Returns the maximum number of concurrent requests per call to [`FileSystem::read_ranges_into`].
+    /// Returns the maximum number of simultaneous range reads per batch or object copies per rename.
     #[inline]
-    pub fn read_concurrency(&self) -> usize {
-        self.read_concurrency
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     /// Appends one encoded segment to the prefix per normal path component. Ignore the root and `.` so that an absolute
@@ -280,7 +278,7 @@ impl Debug for ObjectStoreFileSystem {
             .debug_struct("ObjectStoreFileSystem")
             .field("store", &self.store)
             .field("prefix", &self.prefix)
-            .field("read_concurrency", &self.read_concurrency)
+            .field("concurrency", &self.concurrency)
             .finish()
     }
 }
@@ -340,7 +338,7 @@ impl FileSystem for ObjectStoreFileSystem {
             // A failed copy must leave the source complete. Defer all deletes until the last copy succeeds.
             let keys = self.keys_for_path(from, &from_key).await?;
             stream::iter(keys.iter().map(Ok))
-                .try_for_each_concurrent(Self::COPY_CONCURRENCY, |source| {
+                .try_for_each_concurrent(self.concurrency, |source| {
                     let destination = source.prefix_match(&from_key).unwrap().fold(to_key.clone(), ObjectPath::join);
                     async move { self.store.copy(source, &destination).await }
                 })
@@ -387,7 +385,7 @@ impl FileSystem for ObjectStoreFileSystem {
     ) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
         let requests = stream::iter(read_ranges(path, ranges, buffer))
-            .try_for_each_concurrent(self.read_concurrency, |(range, bytes)| self.read_into(path, &key, range, bytes));
+            .try_for_each_concurrent(self.concurrency, |(range, bytes)| self.read_into(path, &key, range, bytes));
         self.block_on(requests)
     }
 
@@ -584,15 +582,12 @@ pub(crate) mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let filesystem = ObjectStoreFileSystem::new(store.clone()).unwrap();
         assert_eq!(filesystem.prefix(), "");
-        assert_eq!(filesystem.read_concurrency(), 8);
+        assert_eq!(filesystem.concurrency(), 8);
         assert!(!filesystem.supports_atomic_renames());
         assert!(Arc::ptr_eq(filesystem.store(), &store));
         assert_eq!(
             format!("{filesystem:?}"),
-            format!(
-                "ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?}, read_concurrency: 8 }}",
-                ObjectPath::ROOT,
-            ),
+            format!("ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?}, concurrency: 8 }}", ObjectPath::ROOT),
         );
         assert_eq!(filesystem.exists(Path::new("")), Ok(true));
         assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
@@ -613,10 +608,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_object_store_file_system_with_read_concurrency() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(4);
-        assert_eq!(filesystem.clone().with_read_concurrency(0).read_concurrency(), 1);
-        assert_eq!(filesystem.read_concurrency(), 4);
+    fn test_object_store_file_system_with_concurrency() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(4);
+        assert_eq!(filesystem.clone().with_concurrency(0).concurrency(), 1);
+        assert_eq!(filesystem.concurrency(), 4);
     }
 
     #[test]
@@ -708,7 +703,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_rename_overlapping_names() {
-        let root = test_object_store_root();
+        let concurrency = 2;
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(concurrency);
+        let root = CheckpointPath::new(Arc::new(filesystem), "run");
         let source = root.join("step");
         let destination = root.join("saved");
         source.write(b"metadata").unwrap();
@@ -728,14 +725,14 @@ pub(crate) mod tests {
         destination.remove().unwrap();
 
         // Move the exact key and more descendants than can be copied at once.
-        for index in 0..=ObjectStoreFileSystem::COPY_CONCURRENCY {
+        for index in 0..=concurrency {
             source.join(format!("weights/{index}")).write(&index.to_le_bytes()).unwrap();
         }
         assert_eq!(source.rename(&destination), Ok(()));
         assert_eq!(source.exists(), Ok(false));
         assert_eq!(root.join("step2").read(), Ok(b"other".to_vec()));
         assert_eq!(destination.read(), Ok(b"metadata".to_vec()));
-        for index in 0..=ObjectStoreFileSystem::COPY_CONCURRENCY {
+        for index in 0..=concurrency {
             assert_eq!(destination.join(format!("weights/{index}")).read(), Ok(index.to_le_bytes().to_vec()));
         }
     }
@@ -797,7 +794,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_read_ranges_into() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(2);
         let path = CheckpointPath::new(Arc::new(filesystem), "file");
         check_file_system_read_ranges_into(&path);
 
@@ -813,7 +810,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_read_ranges_into_inside_tokio() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_read_concurrency(2);
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(2);
         let path = CheckpointPath::new(Arc::new(filesystem), "file");
         path.write(b"01234567").unwrap();
 
