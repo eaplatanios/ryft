@@ -37,6 +37,7 @@ ryft-cuda = { workspace = true, optional = true, features = ["collectives"] }
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
+ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true }
@@ -68,20 +69,38 @@ metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
 
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
+mosaic = ["xla", "dep:ryft-mosaic"]
 triton = ["dep:ryft-triton"]
 
 [[example]]
-name = "stable_hlo_matmul"
-required-features = ["ryft-mlir", "ryft-pjrt"]
-
-[[example]]
-name = "cutile_kernel"
+name = "kernels_cutile"
+path = "examples/kernels/cutile.rs"
 required-features = ["cutile"]
 
 [[example]]
-name = "kernel_rules"
+name = "kernels_paged_decode"
+path = "examples/kernels/paged_decode/main.rs"
+
+[[example]]
+name = "kernels_rules"
+path = "examples/kernels/rules.rs"
 required-features = ["xla"]
 
 [[example]]
-name = "kernel_selection"
+name = "kernels_selection"
+path = "examples/kernels/selection.rs"
+required-features = ["xla"]
+
+[[example]]
+name = "mlir_stable_hlo_matmul"
+path = "examples/mlir/stable_hlo_matmul.rs"
+required-features = ["ryft-mlir", "ryft-pjrt"]
+
+[[example]]
+name = "models_mlp"
+path = "examples/models/mlp.rs"
+
+[[example]]
+name = "models_transformer_benchmark"
+path = "examples/models/transformer_benchmark.rs"
 required-features = ["xla"]

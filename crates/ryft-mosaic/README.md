@@ -1,0 +1,338 @@
+<p align="center">
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic-wordmark.svg"
+    alt="ryft-mosaic" width="467">
+</p>
+
+---
+
+<p align="center">
+  Compiling and Running Ryft Kernels with Mosaic GPU
+</p>
+
+---
+
+`ryft-mosaic` lets you run a [Ryft kernel][ryft-kernels] on an NVIDIA GPU. You can use the same portable kernel you
+tested on the CPU or write a kernel that uses GPU instructions directly. The design draws on [JAX Pallas][pallas].
+
+Ryft first checks that the target supports the verified kernel. The compiler distributes array operations across
+threads, simulates communication between threads and blocks, and emits MLIR bytecode. The Linux CUDA PJRT plugin uses
+the [Mosaic GPU runtime][xla-sys-mosaic] to compile that bytecode to device code and launch the kernel. TPU execution is
+unavailable.
+
+With a GPU, [run a portable kernel](#running-a-kernel-on-cuda) and compare the results with the reference interpreter.
+Without one, you can [stage a matrix product](#staging-gpu-operations) or [reuse tensor memory](#reusing-tensor-memory)
+to sum several products. The [compilation guide](#compiling-for-mosaic-gpu) explains how the compiler schedules work,
+synchronizes transfers and checks resource limits.
+
+## Running a Kernel on CUDA
+
+On Linux with a Hopper or Blackwell GPU, run `cargo add ryft --features mosaic,cuda-13`. Put this example in
+`src/main.rs` and run `cargo run`. For CUDA 12, use `mosaic,cuda-12`. Compute capability 10.1 requires the pinned CUDA
+12.9 runtime and 11.0 requires CUDA 13.4. See the [native runtime requirements][xla-sys-mosaic] for the supported
+plugins.
+
+The kernel squares 1,003 samples in tiles of 256. Three full tiles cover 768 samples, leaving 235 for the fourth. The
+load pads the remaining 21 positions with zeros and the masked store writes only the valid results.
+
+```rust,no_run
+use ryft::cuda::xla::DeviceExtension;
+use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
+use ryft::mosaic::kernels::gpu::{Compiler, Options, Target};
+use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
+use ryft::xla::{FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, Session};
+use ryft::{Array, Device, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([256]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Platform::Cuda.client(None)?;
+    let device = client.addressable_devices()?.into_iter().next().ok_or("no CUDA device available")?;
+    let capability = device.cuda_compute_capability()?;
+    let binding = KernelCompilerBinding::new(
+        Compiler,
+        Target::new(capability.major(), capability.minor())?,
+        Options::default(),
+        KernelSchedule::default(),
+        MosaicGpuCustomCallAdapter,
+        DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+    )?;
+    let session = Session::builder().client(client).kernel_compiler(binding).build()?;
+
+    let samples = Array::vector((0..1003).map(|i| i as f32).collect())?;
+    let expected = square(&samples)?;
+    let input = session.place(samples, PlacementOptions::to(Device::from_pjrt(&device)?))?;
+    let output = square(&input)?;
+    assert_eq!(output.copy_to_host()?, expected);
+    Ok(())
+}
+```
+
+Calling `square(&samples)` on a host `Array` runs the reference interpreter. The example selects the first available
+CUDA device and uses its compute capability to construct the Mosaic GPU target. After `session.place` copies the samples
+to that device, `square(&input)` runs the compiled kernel. The assertion checks all 1,003 results against the host
+computation.
+
+Change `0..1003` to `0..1025` and run the example again. Four full tiles now cover the first 1,024 samples. The fifth
+tile loads one sample, pads the other 255 positions with zeros and writes only the final square.
+
+`Session::builder().kernel_compiler(binding)` selects Mosaic for the session. Use
+`CompilationOptions::with_kernel_compiler_binding` to select it for a single compilation. `MosaicGpuCustomCallAdapter`
+embeds the source in a `mosaic_gpu_v2` call. The CUDA PJRT plugin provides this handler, so the session needs no
+additional launcher.
+
+The `mosaic` feature of `ryft` enables XLA integration. When depending on `ryft-mosaic` directly, enable its `xla`
+feature for the adapter. The default build supports verification and lowering without a PJRT client.
+
+### Exchanging Data Between Devices
+
+For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` or `#[output(peer, ...)]`, use
+`KernelStagingContext::stage_peer_kernel` from `ryft::xla` inside a `shard_map`. Pass the peer definition, the matching
+manual mesh axis and only the local inputs. Select the Mosaic compiler with `KernelCompilerBinding::new` and
+`MosaicGpuCustomCallAdapter`.
+
+XLA moves inputs to each receiving device before Mosaic runs and routes peer outputs after the local call. For a gather,
+the first output contains every rank's rows. The remaining outputs are the ones the kernel declares. The kernel sees
+only local device buffers. The runtime never passes it a remote pointer, so the same compiler checks apply as for a
+kernel on one device.
+
+## Staging GPU Operations
+
+Run `cargo add ryft --features mosaic` to stage this example without a GPU. The `extension = GpuOperation` attribute
+lets the kernel use Mosaic GPU operations. Here, the inline helper `multiply` wraps `tmem_matmul` to multiply two `BF16`
+matrices. Staging and verification do not require the [hardware needed to execute the product](#reusing-tensor-memory).
+
+```rust
+use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
+use ryft::{ArrayType, DataType, kernel};
+
+#[kernel(inline, extension = GpuOperation)]
+fn multiply(left: &Array, right: &Array) -> Array {
+    tmem_matmul(left, right)
+}
+
+#[kernel(extension = GpuOperation)]
+fn product(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(multiply(left.load(), right.load()));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+    let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+    let definition = product::definition(&left, &right)?;
+    definition.verify()?;
+    Ok(())
+}
+```
+
+`product::definition` needs only the types of the two inputs. The 16 columns of the first matrix match the 16 rows of
+the second, so the product has shape `[128, 32]` and `F32` elements. Try changing the second shape to `[32, 32]`. Ryft
+can detect the mismatch before you supply any matrix values.
+
+The calls in the kernel describe work for the GPU. When the kernel runs, `tmem_matmul` commits the multiplication, waits
+for it, loads the result and releases the accumulator. The example stops after verifying the definition.
+
+For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
+`F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
+addend. Both helpers can trace inside conditionals and loops. The [GPU target checks][gpu] allow native tensor memory
+operations only in the entry region.
+
+With `extension = GpuOperation` the macro generates a definition only. For XLA, import
+`ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
+`context.call_projected_kernel(&definition, &inputs)` for projected arrays. Build the binding with
+`KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
+separately. The [portable form](#running-a-kernel-on-cuda) also generates a callable.
+
+### Reusing Tensor Memory
+
+To compute `a × b + c × d`, use [`tmem_matmul_sum`][authoring] to keep the first product in tensor memory while adding
+the second. The helper pairs inputs by position, so pass `[&a, &c]` on the left and `[&b, &d]` on the right. A fixed,
+non-empty sequence of products shares one `F32` accumulator.
+
+In the staging example, keep the imports of `ArrayType` and `DataType`. Replace the other imports and both kernel
+definitions with the following snippet. In `main`, replace `product::definition(&left, &right)` with
+`sum_products::definition(&left, &right, &left, &right)`.
+
+```rust
+use ryft::kernel;
+use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul_sum};
+
+#[kernel(extension = GpuOperation)]
+fn sum_products(
+    #[input(data_type = BF16, rank = 2)] a: &Array,
+    #[input(data_type = BF16, rank = 2)] b: &Array,
+    #[input(data_type = BF16, rank = 2)] c: &Array,
+    #[input(data_type = BF16, rank = 2)] d: &Array,
+    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+) {
+    output.store(tmem_matmul_sum([&a, &c], [&b, &d]));
+}
+```
+
+The helper loads each subsequent pair after the previous product commits and before it waits for that product. On a
+single block of four warps, the compiler can issue asynchronous copies for complete `F16` or `BF16` windows of read-only
+parameters when each row starts on a four-byte boundary. A buffering depth of two keeps both groups in flight until the
+matrix wait. All warps share the copies by default. Request one to three producer warps with
+`KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
+instructions. Check the compiler report before relying on a choice.
+
+A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
+between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
+wait. Changes of shape can require more storage.
+
+For a grid of products, map the row coordinate to the left-hand side input and the column coordinate to the right-hand
+side input. With complete tiles, the compiler can pack a single-use read directly from the input buffer and write the
+final product directly to the output buffer. The physical row length must be a multiple of the tile width. The compiler
+keeps a separate buffer for a clipped output so it can mask the final store.
+
+For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. The following
+standalone helper stages the same sum using four matrices the caller has already loaded.
+
+```rust
+use ryft::kernels::KernelOperation;
+use ryft::mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
+use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
+
+type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
+
+fn sum_products<C>(a: &Matrix<C>, b: &Matrix<C>, c: &Matrix<C>, d: &Matrix<C>) -> Result<Matrix<C>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    with_tmem_accumulator(a, b, |accumulator| accumulator.accumulate(c, d))
+}
+```
+
+The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can stage
+independent work before `accumulate` waits for the previous product, adds the next product and commits it. For example,
+you can transpose a previously loaded matrix between the commit and the wait. On one or two blocks the wait publishes
+the result of that single array operation. You can reuse prefetched inputs in later products. Call `accumulator.wait()?`
+before staging work that needs its own block barrier, including loads that cannot be prefetched. Repeated waits are
+harmless. The helper waits for the final product, loads the result once and releases the allocation. Propagate errors to
+abort the trace. A failed accumulation still invalidates the result if the callback catches the error.
+
+Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use different
+element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128 or 256, `K` is a
+positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires compute capability 10.0,
+10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
+rejects this protocol.
+
+For explicit operations, see the [GPU module][gpu] for allocation order, scale placement and the rules governing
+two-block clusters.
+
+## Compiling for Mosaic GPU
+
+The GPU compiler maps each parallel logical grid point to one CUDA thread block or a two-block cluster and traverses
+sequential grid axes within it. Threads share the work for each array result and synchronize before consuming one
+another's values.
+
+### Array Operations and Control Flow
+
+Inputs require specialized shapes and dense row-major storage. The compiler checks the input types and layouts of each
+operation. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
+accumulation. The scalar path widens each input before multiplying. Native instructions can change the order of
+accumulation and rounding. Support for packed `U8` inputs and scale storage does not imply general arithmetic on them.
+
+Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
+with a non-empty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
+zero and log-sum-exp gives negative infinity. For `F32`, `argmax` selects the first NaN if present and otherwise the
+first maximum, treating positive and negative zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub` to
+clamp the result. Exponential and reciprocal square root accept default and highest accuracy. Explicit error tolerances
+are unsupported.
+
+Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
+either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already
+determines which value to keep.
+
+A window mask follows slices, dynamic indices and batch axes. Selecting a padded row invalidates every element of that
+row, even after indexing removes the row axis. Masked loads branch before touching memory. Stores write only valid
+elements. Negative indices count once from the end of the current view before clamping. A dynamic index requires a
+non-empty axis.
+
+Bounded loops update their carried arrays simultaneously. When the compiler proves a unit-step range, it emits `scf.for`
+and keeps the `I64` induction variable and uniform index arithmetic in registers. Other loops retain the predicate and
+bound checks in `scf.while`. An elementwise sum can update an accumulator in place when its old value feeds only that
+sum and the result returns only to the same position. A swap snapshots both old values first.
+
+An invalid scalar-to-dimension conversion triggers a device trap. XLA preserves these ordered assertions with a token
+chain. The compiler rejects dimension arithmetic requiring other runtime checks before generating native code.
+
+### Asynchronous Copies and Synchronization
+
+Asynchronous copies move complete selections of read-only global windows into private scratch. For a partially masked
+window, copy the in-bounds prefix and read the remaining elements with a padded load. Transfers of `F16` and `BF16`
+pairs require four-byte alignment. Pad odd-length physical rows to an even width if the next row would be misaligned.
+
+To overlap a tile's computation with the next transfer, use two alternating scratch allocations and set
+`KernelSchedule::with_buffering_depth` to two. Issue both ordinary copies before waiting for the first. Its wait
+publishes the first tile while the next transfer still reserves its destination. The default depth of one drains the
+previous group before issuing another. With `Options::with_tma(true)`, each token has its own completion barrier.
+
+The compiler simulates the recorded transfers, waits, selected scratch reads and barriers. See the [GPU module][gpu] for
+the conditions on TMA, loop copies, atomic accumulation and cluster communication.
+
+### Resource Limits and Scheduling
+
+The compiler accounts for private allocations, temporary arrays and alignment gaps when checking the shared memory
+budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and native buffer
+layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
+
+The [scheduling example][schedules] compares two stage counts with the same scratch budget. Mosaic GPU uses the stage
+count for warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A
+warpgroup product with a contraction of 32 elements issues two groups of 16. Requesting more than two stages for that
+product leaves the generated waits unchanged, so the compiler reports two effective stages. To vary the launch itself,
+try `Target::with_threads_per_block(64)`. The compiler still enforces each operation's thread requirements.
+
+### Verification and Execution
+
+Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect the MLIR and call
+`module.verify()` to check it. Compiling the kernel verifies the MLIR and returns binary source and its exact hash. An
+[unsupported operation][diagnostics] can identify the instruction and the source locations of enclosing inline helper
+calls.
+
+From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
+adapter without a GPU. To check execution on a supported GPU, run the [CUDA example](#running-a-kernel-on-cuda).
+
+## Further Reading
+
+The [`ryft-kernels`][ryft-kernels] crate and its rustdoc describe how to write, verify and interpret portable kernels
+for the Mosaic GPU compiler. The [Mosaic GPU contract][xla-sys-mosaic] describes the native runtime requirements. The
+upstream ABI remains experimental.
+
+[authoring]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
+[gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
+[pallas]: https://docs.jax.dev/en/latest/pallas/index.html
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule
+[xla-sys-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract
+
+#### License
+
+<sup>
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
+</sup>
+
+<br>
+
+<sub>
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+</sub>

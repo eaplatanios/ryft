@@ -431,12 +431,13 @@ impl<
 }
 
 impl<
-    V: Value<Type = ArrayIrType>
+    D,
+    V: Value<Type = ArrayIrType, Dispatch = D>
         + ValueProjection<
             ArrayType,
             Projected: Value<Type = ArrayType, Dispatch: ReshardDispatch<ArrayType, V::Projected>>,
         >,
-> ReshardDispatch<ArrayIrType, V> for V::Dispatch
+> ReshardDispatch<ArrayIrType, V> for D
 {
     fn reshard(input: &V, sharding: &Sharding) -> Result<V, ProgramError> {
         let input = input.clone().into_projected()?;

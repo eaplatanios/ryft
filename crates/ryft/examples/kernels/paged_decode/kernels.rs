@@ -85,7 +85,9 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
         #[bound(table.shape()[2])]
         while slot * page_size < length {
             let start = slot * page_size;
-            // The page number selects a physical tile, not a token offset. All four queries reuse this tile.
+
+            // The page number selects the physical tile shared by all four queries. The token offset `start`
+            // determines which positions of the tile are live.
             let page = pages.load([row, split, slot]).reshape([]);
             let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
             let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
@@ -369,7 +371,7 @@ where
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;
 
-    // `BF16` inputs let both matrix products use tensor cores. Keep their accumulators and the sums in `FP32`.
+    // `BF16` inputs let both matrix products use tensor cores. Keep their accumulators and the sums in `F32`.
     let rescaled = weighted.mul(&scale)?;
     let contribution = weights.convert_element_type(DataType::BF16)?.dot_with_accumulation_type(
         valid_values,
@@ -406,10 +408,15 @@ pub(crate) fn merge(
     output: &mut Array,
 ) {
     let maximum = maxima.load().reshape([maxima.shape()[2]]);
+
+    // Each split subtracted its own maximum before exponentiating. Multiplying both sums by `exp(local - global)`
+    // puts every split on the same scale before we normalize once across the whole sequence.
     let scale = (maximum - maximum.reduce_max([0])).exp();
     let denominator = (sums.load().reshape([maxima.shape()[2]]) * scale).sum([0]);
     let weighted = partials.load().reshape([maxima.shape()[2], 128]);
     let numerator = (weighted * scale.reshape([maxima.shape()[2], 1])).sum([0]);
-    // A nonempty row has at least one weight of one. An empty row has a zero numerator and denominator.
+
+    // A non-empty row has at least one weight of one. For an empty row the numerator is zero, so clamping the
+    // denominator to one returns zero without dividing by zero.
     output.store(((numerator / denominator.max(1.0)) as bf16).reshape([1, 1, 128]));
 }

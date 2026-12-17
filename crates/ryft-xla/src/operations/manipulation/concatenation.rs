@@ -255,7 +255,7 @@ mod tests {
         let devices = client.addressable_devices()?;
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?,
-            devices.iter().map(|device| Device::from_pjrt(device)).collect::<Result<Vec<_>, _>>()?,
+            devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
         )?;
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
         let input_type = ArrayType::new_static(DataType::I64, vec![4]).with_sharding(sharding.clone())?;

@@ -2538,9 +2538,10 @@ impl<V: PlaceThroughDomain<Domain: Context<Type = ArrayType, Operation: From<Pla
 }
 
 impl<
-    V: Value<Type = ArrayIrType>
+    D,
+    V: Value<Type = ArrayIrType, Dispatch = D>
         + ValueProjection<ArrayType, Projected: Value<Type = ArrayType, Dispatch: PlaceDispatch<ArrayType, V::Projected>>>,
-> PlaceDispatch<ArrayIrType, V> for V::Dispatch
+> PlaceDispatch<ArrayIrType, V> for D
 {
     #[inline]
     fn place_operation(input: &V, operation: PlaceOperation) -> Result<V, ProgramError> {

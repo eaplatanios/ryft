@@ -5289,7 +5289,7 @@ mod tests {
     #[test]
     fn test_reference_view_analysis_path_binds_attached_region_inputs() {
         // Each branch reads `root[index]` through a different explicit branch input, so the bindings of accesses inside
-        // attached regions must name the branch-local index values rather than the operands that the entry supplies.
+        // attached regions must name the branch-local index values rather than the values supplied by the entry region.
         let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
         let make_branch = |index_input: usize| {
             let mut branch = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();

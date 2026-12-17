@@ -642,7 +642,8 @@ where
     where
         V::Type: DifferentiableType,
         Input: Parameterized<ProjectedValue<T, Tracer<Self>>>,
-        Output: Parameterized<ProjectedValue<T, Tracer<Self>>, ParameterStructure: PartialEq>,
+        Output: Parameterized<ProjectedValue<T, Tracer<Self>>>,
+        Output::ParameterStructure: PartialEq,
         Tracer<Self>: ValueProjection<T, Projected = ProjectedValue<T, Tracer<Self>>>,
     {
         let types = self.projected_input_types(inputs)?;
@@ -689,7 +690,8 @@ where
     ) -> Result<(Program<V, O, Vec<V>, Vec<V>>, Program<V, O, Vec<V>, Vec<V>>), ProgramError>
     where
         V::Type: DifferentiableType,
-        Input: Parameterized<ProjectedValue<T, Tracer<Self>>, ParameterStructure: PartialEq>,
+        Input: Parameterized<ProjectedValue<T, Tracer<Self>>>,
+        Input::ParameterStructure: PartialEq,
         Output: Parameterized<ProjectedValue<T, Tracer<Self>>>,
         Residual: Parameterized<ProjectedValue<T, Tracer<Self>>>,
         Tracer<Self>: ValueProjection<T, Projected = ProjectedValue<T, Tracer<Self>>>,

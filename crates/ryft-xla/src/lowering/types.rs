@@ -795,8 +795,10 @@ pub(crate) fn lower_to_dynamic_shape<'b, 'c: 'b, 't: 'c>(
     let physical_value = input_type.lower_physical_storage(value, block, mlir_context, location)?;
     let physical_input_type = input_type.physical_bound_type()?;
     let physical_type = output_type.physical_bound_type()?;
-    let physical_extents = |r#type: &ArrayType| {
-        r#type.static_dimensions().ok_or_else(|| ArrayError::DynamicShape { shape: r#type.shape().clone() })
+    let physical_extents = |r#type: &ArrayType| -> Result<_, Error> {
+        r#type
+            .static_dimensions()
+            .ok_or_else(|| ArrayError::DynamicShape { shape: r#type.shape().clone() }.into())
     };
     let rank = output_type.rank();
 

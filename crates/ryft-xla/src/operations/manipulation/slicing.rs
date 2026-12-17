@@ -727,10 +727,10 @@ mod tests {
         // stages the pullback over the primal operation family taking `[output_cotangents ++ residuals]`. This slice
         // pullback captures no residuals, so the pullback consumes only the single output cotangent.
         let render_pullback = |linearization: Linearization<Constant, Operation>| -> Result<String, Error> {
-            Ok(linearization
+            linearization
                 .pullback()?
                 .into_program()
-                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?)
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
         };
         let primal = crate::trace_with_context(
             |_, x: ArrayTracer| x.slice(&[1], &[3], &[1]),
@@ -1094,10 +1094,10 @@ mod tests {
     fn test_dynamic_slice_operation_lower_pullback() -> Result<(), Error> {
         // The dynamic slice pullback scatters the cotangent at the index saved by the forward pass.
         let render_pullback = |linearization: Linearization<Constant, Operation>| -> Result<String, Error> {
-            Ok(linearization
+            linearization
                 .pullback()?
                 .into_program()
-                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?)
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
         };
         let index_literal = ConstantOperation::new(CoreArray::scalar(1i32)?);
         let primal = crate::trace_with_context(

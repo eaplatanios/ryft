@@ -1146,7 +1146,7 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        assert_eager_bind_executes_print_effect(&client).unwrap();
+        assert_eager_bind_executes_print_effect(client).unwrap();
     }
 
     #[test]

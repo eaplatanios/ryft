@@ -257,7 +257,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ArrayOperation::Compare(_)
                 | ArrayOperation::Select(_)
         ) {
-            // Canonical inference broadcasts elementwise operands and promotes their element types, but the native
+            // Canonical inference broadcasts elementwise inputs and promotes their element types, but the native
             // operations require operands of one type and shape. Splat scalars and expand singleton dimensions before
             // arithmetic. The predicate of a select is Boolean by construction.
             for (value, r#type) in values.iter_mut().zip(types) {
@@ -274,7 +274,7 @@ impl<'c, 't> Lowering<'c, 't> {
             if data_types.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
-                    reason: "elementwise operands require equal element types".into(),
+                    reason: "elementwise data inputs must have the same element type".into(),
                 });
             }
         }
@@ -611,8 +611,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Accepts only a single product of the original operands with `F32` accumulation. An algorithm that would additionally
-/// round its operands, decompose them, or permit imprecise accumulation requires a different lowering.
+/// Accepts only a single product of the original inputs with `F32` accumulation. An algorithm that would additionally
+/// round its inputs, decompose them, or permit imprecise accumulation requires a different lowering.
 pub(in crate::kernels) fn validate_dot(
     operation: &DotOperation,
     types: &[ArrayType],
@@ -633,7 +633,7 @@ pub(in crate::kernels) fn validate_dot(
     {
         return Err(Error::Unsupported {
             operation: DOT_OPERATION_NAME,
-            reason: "requires matching F16, BF16 or F32 operands and F32 accumulation and results".into(),
+            reason: "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output".into(),
         });
     }
 
@@ -736,7 +736,7 @@ mod tests {
         output.store(input.load().argmax(-1));
     }
 
-    /// Computes a product without widening the operands before the dot or narrowing the accumulator.
+    /// Computes a product without widening the inputs before the dot or narrowing the accumulator.
     #[kernel(crate = "ryft_kernels")]
     fn product(
         #[input(data_type = BF16, rank = 2)] left: &Array,
@@ -894,7 +894,7 @@ mod tests {
 
     #[test]
     fn test_lowering_array_scalar_broadcasting() {
-        // Rank-0 operands of comparisons and selects, including a rank-0 predicate, are splat to the result shape.
+        // Comparisons and selects broadcast rank-0 inputs, including the predicate, to the output shape.
         let tile = ArrayType::new_static(DataType::F32, [4]);
         let scalar = ArrayType::scalar(DataType::F32);
         let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::GreaterThan));
@@ -931,14 +931,14 @@ mod tests {
 
     #[test]
     fn test_lowering_array_mixed_element_types() {
-        // Canonical inference promotes a Boolean operand to `F32`, which the native comparison cannot express.
+        // Canonical inference promotes a Boolean input to `F32`, which the native comparison cannot express.
         assert!(matches!(
             lowered_array(
                 ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
                 vec![ArrayType::new_static(DataType::F32, [4]), ArrayType::new_static(DataType::Boolean, [4])],
             ),
             Err(Error::Unsupported { operation: "compare", reason })
-                if reason == "elementwise operands require equal element types",
+                if reason == "elementwise data inputs must have the same element type",
         ));
     }
 
@@ -1133,7 +1133,7 @@ mod tests {
         let default = lowered_array(ArrayOperation::Dot(DotOperation::matmul()), inputs.clone()).unwrap();
         assert_eq!(default.0, ["arith.constant", "tt.splat", "tt.dot"]);
 
-        // Every precision that rounds the operands or relaxes the `F32` accumulation is rejected.
+        // Every precision that rounds the inputs or relaxes the `F32` accumulation is rejected.
         let f32 = DotAlgorithm::new(DataType::F32, DataType::F32, DataType::F32);
         for precision in [
             DotPrecision::from(DotInputPrecision::High),
@@ -1152,7 +1152,7 @@ mod tests {
             ));
         }
 
-        // `F32` is the default accumulation type for `F32` operands. The compiler can represent `F16` and `I64` tiles,
+        // `F32` is the default accumulation type for `F32` inputs. The compiler can represent `F16` and `I64` tiles,
         // but it cannot use either type as a dot accumulator.
         let explicit = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
         assert_eq!(lowered_array(explicit, inputs.clone()).unwrap(), default);
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(matches!(
             lowered_array(narrow, inputs),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
+                if reason == "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output",
         ));
         assert!(matches!(
             lowered_array(
@@ -1169,7 +1169,7 @@ mod tests {
                 vec![ArrayType::new_static(DataType::I64, [2, 2]); 2],
             ),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
+                if reason == "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output",
         ));
 
         let batched = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]));
@@ -1252,7 +1252,7 @@ mod tests {
             output.store(input.load().reduce_max([1]));
         }
 
-        // Exercise signed-zero ties in both orders, and a NaN in either operand position of the combiner.
+        // Exercise signed-zero ties in both orders, and a NaN in either input of the combiner.
         let input = Array::matrix(4, 2, vec![-0.0f32, 0.0, 0.0, -0.0, f32::NAN, 1.0, 1.0, f32::NAN]).unwrap();
         let definition = maxima::definition::<f32>(&input.r#type()).unwrap();
         let outputs = definition.interpret(vec![input], 1).unwrap();
@@ -1350,14 +1350,14 @@ mod tests {
         let left = ArrayType::new_static(DataType::BF16, [4, 32]);
         let right = ArrayType::new_static(DataType::BF16, [32, 16]);
         let output = ArrayType::new_static(DataType::F32, [4, 16]);
-        let operands = [left, right];
+        let inputs = [left, right];
         let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
         let exact = operation.clone().with_precision(DotAlgorithmPreset::BF16_BF16_F32);
-        validate_dot(&exact, &operands, &output).unwrap();
+        validate_dot(&exact, &inputs, &output).unwrap();
         for preset in [DotAlgorithmPreset::BF16_BF16_F32_X3, DotAlgorithmPreset::F32_F32_F32] {
             let operation = operation.clone().with_precision(preset);
             assert!(matches!(
-                validate_dot(&operation, &operands, &output),
+                validate_dot(&operation, &inputs, &output),
                 Err(Error::Unsupported { operation: "dot", .. })
             ));
         }
@@ -1386,15 +1386,15 @@ mod tests {
             ));
         }
 
-        for (operation, right, result) in [
+        for (operation, right, output_type) in [
             (operation.clone(), ArrayType::new_static(DataType::BF16, [16, 16]), &output),
             (operation.clone(), output.clone(), &output),
             (operation.with_accumulation_type(DataType::F16), matrix.clone(), &matrix),
         ] {
             assert!(matches!(
-                validate_dot(&operation, &[matrix.clone(), right], result),
+                validate_dot(&operation, &[matrix.clone(), right], output_type),
                 Err(Error::Unsupported { operation: DOT_OPERATION_NAME, reason })
-                    if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
+                    if reason == "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output",
             ));
         }
     }

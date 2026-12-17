@@ -820,7 +820,7 @@ impl<'o> Initialization<'o> {
                 KernelOperation::Portable(operation) => {
                     if !instruction.regions().is_empty() {
                         // Conditions and loops each attach two regions. Resolve both sets of inputs in one pass, keyed
-                        // by attachment position because even a shared region can have distinct arguments.
+                        // by attachment position because a shared region can have different input bindings.
                         let mut nested_bindings = [ReferenceBindings::new(), ReferenceBindings::new()];
 
                         for binding in
@@ -953,10 +953,10 @@ impl<'o> Initialization<'o> {
             let branch_bindings = &bindings[position];
             let mut values = self.value_bindings.clone();
 
-            for (&input, &argument) in branch.input_ids().iter().zip(&instruction.inputs()[1..]) {
-                let argument = ValueId::new(region.id(), argument);
-                let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
-                values.insert(ValueId::new(nested, input), origin);
+            for (&branch_input, &caller_input) in branch.input_ids().iter().zip(&instruction.inputs()[1..]) {
+                let caller_input = ValueId::new(region.id(), caller_input);
+                let origin = self.value_bindings.get(&caller_input).copied().unwrap_or(caller_input);
+                values.insert(ValueId::new(nested, branch_input), origin);
             }
 
             // An untaken branch can still contain invalid scratch reads or copy protocols. Its checks are independent
@@ -1024,7 +1024,7 @@ impl<'o> Initialization<'o> {
         let condition_region = region.with_id(instruction.regions()[0])?;
         let body_region = region.with_id(instruction.regions()[1])?;
 
-        // Either region can be attached inside the other with different arguments. Forward invariant inputs
+        // Either region can be attached inside the other with different input bindings. Forward invariant inputs
         // independently so that an attachment only sees the bindings of its own ancestors.
         let mut condition_values = self.value_bindings.clone();
         let mut body_values = self.value_bindings.clone();
@@ -1041,8 +1041,8 @@ impl<'o> Initialization<'o> {
                 || matches!(input_type.as_ref(), ArrayIrType::Dimension(dimension) if dimension.extent().is_some())
                 || body_region.forwarded_input_index(body_output, &mut forwarded_inputs)? == Some(input_index);
             if is_invariant {
-                let argument = ValueId::new(region.id(), caller_input);
-                let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
+                let caller_input = ValueId::new(region.id(), caller_input);
+                let origin = self.value_bindings.get(&caller_input).copied().unwrap_or(caller_input);
                 let condition_input = condition_region.input_ids()[input_index];
                 condition_values.insert(ValueId::new(condition_region.id(), condition_input), origin);
                 body_values.insert(ValueId::new(body_region.id(), body_input), origin);
@@ -1418,7 +1418,7 @@ impl<'o> Initialization<'o> {
                     return None;
                 };
 
-                // Resolve each operand once, before testing either orientation of the comparison.
+                // Resolve each input once, before testing either orientation of the comparison.
                 let [left, right] = [left, right].map(|atom| {
                     let value = ValueId::new(target_region.id(), atom);
                     self.value_bindings.get(&value).copied().unwrap_or(value)
@@ -1898,7 +1898,7 @@ trait RegionRefKernelStructureExtension {
 
     /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`] if no
     /// such input can be proved. Cache the result relative to the region so that shared branches can reuse it even when
-    /// their callers pass different arguments.
+    /// their callers pass different values.
     fn forwarded_input_index(
         self,
         atom: AtomId,
@@ -2179,7 +2179,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         let index = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
                 // Resolve each branch input at the call site before comparing them. Two different branch positions can
-                // receive the same argument. The predicate occupies the first instruction input.
+                // receive the same value. The predicate occupies the first instruction input.
                 let mut source = |branch_id| -> Result<_, ProgramError> {
                     let branch = self.with_id(branch_id)?;
                     let output = branch.output_ids()[output_index];
@@ -2194,7 +2194,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                 if first == source(instruction.regions()[1])? { first } else { None }
             }
             KernelOperation::Portable(ArrayIrOperation::While(_)) => {
-                // A loop can run zero times. Its result forwards the initial argument only if every iteration returns
+                // A loop can run zero times. Its output forwards the initial value only if every iteration returns
                 // the corresponding carry unchanged.
                 let body = self.with_id(instruction.regions()[1])?;
 
@@ -2619,9 +2619,9 @@ mod tests {
                     _ => panic!("unsupported repeated scalar fixture access"),
                 };
 
-                let arguments =
+                let input_ids =
                     if *mode == ReferenceAccessMode::Read { vec![reference] } else { vec![reference, update] };
-                builder.add_instruction(operation, vec![], arguments, None).unwrap();
+                builder.add_instruction(operation, vec![], input_ids, None).unwrap();
             }
         })
     }
@@ -3058,7 +3058,7 @@ mod tests {
         [write, skip]
     }
 
-    /// Applies the selected branch to a single reference, with no ordinary results.
+    /// Applies the selected branch to a single reference, with no ordinary outputs.
     fn add_reference_condition(
         builder: &mut TestBuilder,
         predicate: AtomId,
@@ -3672,9 +3672,9 @@ mod tests {
                 }
 
                 let reads = matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)));
-                let arguments = if reads { vec![reference] } else { vec![reference, value] };
+                let input_ids = if reads { vec![reference] } else { vec![reference, value] };
                 let swap = matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)));
-                let old = builder.add_instruction(operation, vec![], arguments, None).unwrap().first().copied();
+                let old = builder.add_instruction(operation, vec![], input_ids, None).unwrap().first().copied();
                 if swap {
                     // A live old value makes the swap an exchange that reads the parameter.
                     builder
@@ -4976,7 +4976,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_dynamic_reads_require_initialized_roots() {
         let call = call(2, 2, 1);
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
-            // A dynamic transform requires the whole root even when its index operand is a constant.
+            // A dynamic transform requires the whole root even when its index is a constant.
             let scratch = partially_initialized_scratch(builder);
             let index = builder.add_constant(TestValue::Array(Array::scalar(0i64).unwrap()));
             let read = ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
@@ -5265,9 +5265,9 @@ mod tests {
                 let root =
                     builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![contents], None).unwrap()[0];
                 let index = builder.add_constant(TestValue::Array(Array::scalar(0i64).unwrap()));
-                let mut arguments = vec![root, root, index];
+                let mut input_ids = vec![root, root, index];
                 if destination == ArrayReferenceTransformIndex::Dynamic {
-                    arguments.push(builder.add_constant(TestValue::Array(Array::scalar(1i64).unwrap())));
+                    input_ids.push(builder.add_constant(TestValue::Array(Array::scalar(1i64).unwrap())));
                 }
 
                 let copy = AsyncCopyOperation::new()
@@ -5276,7 +5276,7 @@ mod tests {
                         index: ArrayReferenceTransformIndex::Dynamic,
                     }])
                     .with_destination_transforms(vec![ArrayReferenceTransform::Index { axis: 0, index: destination }]);
-                let token = builder.add_instruction(copy, vec![], arguments, None).unwrap()[0];
+                let token = builder.add_instruction(copy, vec![], input_ids, None).unwrap()[0];
                 builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
                 builder
                     .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], contents], None)
@@ -6053,13 +6053,13 @@ mod tests {
                 let contents = builder.add_constant(contents(&call));
                 let source =
                     builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![contents], None).unwrap()[0];
-                let (producer, arguments) = match producer {
+                let (producer, input_ids) = match producer {
                     None => (KernelOperation::AsyncCopy(AsyncCopyOperation::new()), vec![source, output]),
                     Some(strict) => {
                         (KernelOperation::Extension(TestExtension::Update { strict }), vec![source, source, output])
                     }
                 };
-                let token = builder.add_instruction(producer, vec![], arguments, None).unwrap()[0];
+                let token = builder.add_instruction(producer, vec![], input_ids, None).unwrap()[0];
                 for completion in completions {
                     builder.add_instruction(completion, vec![], vec![token], None).unwrap();
                 }
@@ -8270,9 +8270,9 @@ mod tests {
     }
 
     #[test]
-    fn test_region_ref_forwarded_input_index_condition_arguments() {
+    fn test_region_ref_forwarded_input_index_condition_inputs() {
         // The same branches forward different input positions at both call sites. Only the second call passes the same
-        // argument in both positions.
+        // value in both positions.
         let types = [
             ArrayType::scalar(DataType::I32).into(),
             ArrayType::scalar(DataType::I32).into(),

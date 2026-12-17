@@ -29,7 +29,7 @@
 //! dimension, reference, and control flow operations of `ryft-core` with operations specific to kernels. The body
 //! receives one block reference per parameter, the grid coordinates of its program, and the scalar prefetch values, and
 //! it returns nothing, because its stores into the block references of the write-only and read-write parameters produce
-//! the results of the call.
+//! the outputs of the call.
 //!
 //! # Lifecycle
 //!
@@ -40,7 +40,7 @@
 //! [`RegionRefKernelValidationExtension::validate_kernel_body`]. For each portable or masked swap, this check verifies
 //! that its only output has the type of the selected view. If the region neither uses nor returns the previous value,
 //! the swap can lower to a [`store`](KernelSwapLowering::Store). [`KernelDefinition::verify`] checks that the
-//! definition initializes every result completely, accesses only valid windows, and has no conflicting writes. It
+//! definition initializes every output completely, accesses only valid windows, and has no conflicting writes. It
 //! returns a [`VerifiedKernel`] that borrows the definition. Call [`VerifiedKernel::compile`] with a [`KernelCompiler`]
 //! to compile it. Compiler options never rewrite the definition, so different compilers can compile the same verified
 //! definition. For host execution, [`KernelDefinition::interpret`] performs the same verification before running the
@@ -85,7 +85,7 @@
 //!
 //! A kernel with [peer bindings](peers) generates only a definition module. Its `definition` function takes the types
 //! of the local inputs and returns a [`PeerKernel`]. All devices run the same body. Use `#[input(gather = local)]` to
-//! read the inputs in rank order and receive the combined array as the first result on each device. By default, a
+//! read the inputs in rank order and receive the combined array as the first output on each device. By default, a
 //! gather copies each remote input before the first program that needs it. Independent local work can overlap the copy.
 //! The group defaults to two devices. Set `ranks` on the gathered input to use up to eight devices.
 //!
@@ -100,24 +100,24 @@
 //! A pair of devices can also use `#[input(peer = local)]` to read the other device's `local` array directly. Add
 //! `chunk_elements` to one or more peer inputs or to a single gather to request [bounded staging](PeerStaging) during
 //! execution. The program reads the copies only when all of its staged windows are ready. An `#[output(peer, ...)]`
-//! reference writes a complete result for the other device in a pair. Neither body may read that result during the
+//! reference writes a complete output for the other device in a pair. Neither body may read that output during the
 //! call.
 //!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
-//! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
+//! inputs in binding order and a function for checking and packing the outputs. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
 //!
-//! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
+//! To reuse an executable, call `specialize` once with the placed input types in declaration order. Keep the
 //! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again. It
-//! checks the exact input types and returns the inputs in binding order and a new result checker for each call. A
+//! checks the exact input types and returns the inputs in binding order and a new output checker for each call. A
 //! [`KernelContract`] describes a versioned computation, its [`KernelEnvironment`], placed input and output types,
 //! permitted updates and required [`KernelNumerics`]. A [`KernelCatalog`] matches the full contract and selects a
 //! warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
 //! [`contracts`] for selection, cancellation and retirement.
 //!
-//! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
-//! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the original typed
-//! arguments. Use [`KernelPagePool`] to bind independently versioned pages before those inputs. Read shared pages
+//! Use `#[kernel(batch(...))]` to declare read-only inputs that travel together. The binder's [`KernelInputBatch`]
+//! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the typed
+//! inputs. Use [`KernelPagePool`] to bind independently versioned pages before them. Read shared pages
 //! directly and return private replacement pages as outputs. The caller can publish them together after completion or
 //! reject the entire update.
 //!
@@ -161,7 +161,7 @@
 //! automatically admitted inside one. Parameter annotations declare `#[input(...)]` (i.e., read-only `&Array`),
 //! `#[output(...)]` (i.e., write-only `&mut Array`), `#[inout(...)]` (i.e., read-write `&mut Array`), and
 //! `#[prefetch(...)]` (i.e., rank-0 integer `&Array` prefetched into mappings and the body), and a kernel with several
-//! `output` or `inout` parameters returns their results as a tuple in declaration order. Annotations support every
+//! `output` or `inout` parameters returns their values as a tuple in declaration order. Annotations support every
 //! scalar and complex [`DataType`](ryft_core::DataType) (e.g., `BF16`, `F16`, and `F8E4M3FN`), named integer constants,
 //! and shape arithmetic. In a tiled kernel, the statement `let [row, column] = output.tile_index();` outside loops and
 //! conditions binds the coordinates of the current tile. A tile view is declared as a `let` initializer such as
@@ -180,10 +180,10 @@
 //! `left.dot(right)` uses [`Dot`](ryft_core::Dot) with
 //! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). It contracts axis 1 of `left` with axis 0
 //! of `right`, preserving all other axes in input order. For example, `[M, K, B] × [K, N]` produces `[M, B, N]`. Use
-//! `left.dot::<T>(right)` to specify the accumulation and result element type (e.g., `f32` for `bf16` inputs). For a
+//! `left.dot::<T>(right)` to specify the accumulation and output element type (e.g., `f32` for `bf16` inputs). For a
 //! batch of matrix products, `left.dot(right, contracting = ([2], [1]), batch = ([0], [0]))` maps
 //! `[B, M, K] × [B, K, N]` to `[B, M, N]`. The optional `precision` argument selects a
-//! [`DotPrecision`](ryft_core::DotPrecision) independently of the result type, as in
+//! [`DotPrecision`](ryft_core::DotPrecision) independently of the output type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape

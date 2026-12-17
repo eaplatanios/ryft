@@ -697,11 +697,12 @@ impl ExportedFunction {
             }
         }
 
+        // Hidden extent scalars follow the mapped outputs and must have no sharding.
+        let mut executable_outputs = executable_output_shardings.iter().zip(executable_open_outputs);
         for index in 0..boundary_mapping.output_array_count() {
-            let expected = match executable_output_shardings.get(index) {
-                Some(sharding) if self.shardy_partitioner => {
-                    let open_dimensions =
-                        if executable_open_outputs[index] { OpenDimensions::All } else { OpenDimensions::None };
+            let expected = match executable_outputs.next() {
+                Some((sharding, open)) if self.shardy_partitioner => {
+                    let open_dimensions = if open { OpenDimensions::All } else { OpenDimensions::None };
                     Some(
                         sharding
                             .with_unconstrained_dimensions_replicated()
@@ -1317,7 +1318,7 @@ impl Session {
         );
 
         self.client().resolve_shardy_debug_options(&mut compilation_options);
-        self.resolve_multi_process_gpu_options(&mesh, &mut compilation_options);
+        self.resolve_multi_process_gpu_options(mesh, &mut compilation_options);
 
         let invocation = InvocationMetadata::new(
             compilation_options,
@@ -1678,7 +1679,7 @@ mod tests {
         let staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 shard_map(
-                    |local_input| Ok(local_input.sin()?),
+                    |local_input| local_input.sin(),
                     input,
                     manual_mesh.clone(),
                     replicated.clone(),
@@ -1865,16 +1866,16 @@ mod tests {
 
         // The exported function records the declared signature, the platform of the session, and the logical mesh and
         // device count of the mesh of the staged function, but none of its devices.
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let types = [ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))];
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        assert_eq!(exported.input_types(), [input_type.clone()]);
-        assert_eq!(exported.output_types(), [input_type]);
+        assert_eq!(exported.input_types(), types);
+        assert_eq!(exported.output_types(), types);
         assert_eq!(exported.hidden_input_count(), 0);
         assert_eq!(exported.platforms(), ["cpu".to_string()]);
         assert_eq!(exported.mesh(), mesh.logical_mesh());
         assert_eq!(exported.device_count(), 1);
         assert_eq!(exported.input_shardings(), vec![Some(replicated.clone())]);
-        assert_eq!(exported.output_shardings(), [replicated.clone()]);
+        assert_eq!(exported.output_shardings(), std::slice::from_ref(&replicated));
         assert_eq!(exported.donation_flags(), [false]);
         assert_eq!(exported.runtime_requirements(), &[] as &[RuntimeRequirement]);
         assert_eq!(exported.stable_hlo_version(), CompatibilityRequirement::FourWeeks.version().unwrap());
@@ -1914,7 +1915,7 @@ mod tests {
         assert_eq!(exported.input_types(), [vector_type.clone(), vector_type.clone()]);
         assert_eq!(exported.boundary_mapping().input_mapping(), [Some(0), None]);
         assert_eq!(exported.boundary_mapping().unread_inputs(), [false, true]);
-        assert_eq!(exported.executable_input_shardings(), [replicated.clone()]);
+        assert_eq!(exported.executable_input_shardings(), std::slice::from_ref(&replicated));
         assert_eq!(exported.input_shardings(), vec![Some(replicated.clone()), None]);
         let kept = export(CompilationOptions::new(mesh.clone()).with_keep_unused(true));
         assert_eq!(kept.boundary_mapping().input_mapping(), [Some(0), Some(1)]);
@@ -1956,7 +1957,7 @@ mod tests {
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
         assert_eq!(exported.device_count(), 4);
         assert_eq!(exported.input_shardings(), vec![Some(sharding.clone())]);
-        assert_eq!(exported.output_shardings(), [sharding.clone()]);
+        assert_eq!(exported.output_shardings(), std::slice::from_ref(&sharding));
         assert_eq!(exported.committed_outputs(), [true]);
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
 
@@ -2310,7 +2311,7 @@ mod tests {
         let exported = session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(2)).unwrap();
         let vjp = exported.vjp().unwrap();
         assert_eq!(vjp.input_types(), [vector_type.clone(), ArrayType::scalar(DataType::F32)]);
-        assert_eq!(vjp.output_types(), [vector_type.clone()]);
+        assert_eq!(vjp.output_types(), std::slice::from_ref(&vector_type));
         assert_eq!(vjp.platforms(), exported.platforms());
         assert_eq!(vjp.vjp().unwrap().input_types().len(), 3);
         assert!(vjp.vjp().unwrap().vjp().is_none());
@@ -2366,7 +2367,7 @@ mod tests {
         let exported = session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap();
         let vjp = exported.vjp().unwrap();
         assert_eq!(vjp.input_shardings(), vec![Some(sharding.clone()), Some(sharding.clone())]);
-        assert_eq!(vjp.output_shardings(), [sharding.clone()]);
+        assert_eq!(vjp.output_shardings(), std::slice::from_ref(&sharding));
 
         // The loaded VJP computes the cotangent `2 x` of the input `x` of the square for a unit output cotangent.
         let loaded: ExecutableFunction<Vec<ArrayType>, Vec<ArrayType>> = session

@@ -148,7 +148,7 @@ impl CudaAllGatherMatmul {
     }
 
     /// Enqueues the same `schedule` on both ranks for the uploaded `generation`. Starting a new submission revokes
-    /// access to the previous results until [`KernelPending::await`] publishes the new ones.
+    /// access to the previous results until [`KernelPending::r#await`](<KernelPending::await>) publishes the new ones.
     ///
     /// # Errors
     ///
@@ -198,8 +198,8 @@ impl Drop for CudaAllGatherMatmul {
     }
 }
 
-/// Borrows the provider exclusively. [`KernelPending::await`] publishes all ranks' results together. Dropping the
-/// handle or calling [`KernelPending::cancel`] drains all ranks and discards the results.
+/// Borrows the provider exclusively. [`KernelPending::r#await`](<KernelPending::await>) publishes all ranks' results
+/// together. Dropping the handle or calling [`KernelPending::cancel`] drains all ranks and discards the results.
 ///
 /// If a poll still reports outstanding work 30 seconds after enqueue, the submission fails and the provider retains all
 /// ranks until process exit.

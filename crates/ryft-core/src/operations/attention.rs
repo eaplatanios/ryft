@@ -238,10 +238,12 @@ impl<
         + StopGradient<T>
         + Dropout<T>
         + Reshard<V, T>
-        + DimensionSize<T, Extent: Clone + Mul>
+        + DimensionSize<T>
         + DynamicReshape<<V as DimensionSize<T>>::Extent, T>
         + DynamicBroadcast<<V as DimensionSize<T>>::Extent, T>,
 > AttentionOperations<T> for V
+where
+    <V as DimensionSize<T>>::Extent: Clone + Mul,
 {
 }
 

@@ -4154,7 +4154,7 @@ mod tests {
         };
         let pending_source = || {
             let specification = BufferSpecification::new(BufferType::F32, [2u64]);
-            let manager = client.host_to_device_transfer_manager(vec![specification], memory.clone()).unwrap();
+            let manager = client.host_to_device_transfer_manager(vec![specification], memory).unwrap();
             let buffers = vec![manager.retrieve_buffer(0).unwrap()];
             let source = Array::from_addressable_buffers(
                 &session,
@@ -6259,16 +6259,18 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             let session = &session;
             let worker = scope.spawn(move || {
-                sender.send([
-                    session.place(3i32, PlacementOptions::to(replicated.clone())),
-                    session.place(uploaded.clone(), PlacementOptions::to(replicated.clone())),
-                    uploaded.to_placement(session, replicated.clone()),
-                    uploaded.into_placement(session, replicated),
-                ])
+                sender
+                    .send([
+                        session.place(3i32, PlacementOptions::to(replicated.clone())),
+                        session.place(uploaded.clone(), PlacementOptions::to(replicated.clone())),
+                        uploaded.to_placement(session, replicated.clone()),
+                        uploaded.into_placement(session, replicated),
+                    ])
+                    .unwrap();
             });
             let outcomes = receiver.recv_timeout(WAIT_TIMEOUT);
             promise.set(None).unwrap();
-            worker.join().unwrap().unwrap();
+            worker.join().unwrap();
             outcomes.expect("placement comparison did not reject the topology before readback")
         });
         for outcome in outcomes {

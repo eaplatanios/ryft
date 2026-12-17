@@ -14,10 +14,10 @@
 //! The query is zero, so all 19 scores are equal. Every output channel is `(16 × 1 + 3 × 20) / 19 = 4`.
 //! Query heads 12 through 15 share key/value head 3. A single program computes all four, reading each page once.
 //!
-//! ## How the two kernels fit together
+//! ## How the Two Kernels Fit Together
 //!
-//! `partition` divides each row into consecutive ranges of whole pages, called splits. Only the page numbers
-//! and token counts change shape. `paged_decode` computes a partial result for each (row, KV head, split).
+//! `partition` divides each row into consecutive ranges of whole pages, called splits. Only the page numbers and
+//! token counts change shape. `paged_decode` computes a partial result for each (row, KV head, split).
 //! For a single long sequence, the eight KV heads alone would leave most of the GPU idle. Splitting gives independent
 //! programs different parts of that sequence. `merge` combines the partial results, then normalizes once.
 //!
@@ -29,20 +29,20 @@
 //! runs a bounded page loop for each split and merges the split contributions locally. It writes only the
 //! final output. This saves the intermediate arrays and merge launch, but leaves fewer programs to run at once.
 //!
-//! ## Running the example
+//! ## Running the Example
 //!
 //! Use the host interpreter alone or run on CUDA with `tileiras` from CUDA 13.3 or newer.
-//! The GPU version also needs the matching `ptxas` and `libnvvm`, as in the `cutile_kernel` example.
+//! The GPU version also needs the matching `ptxas` and `libnvvm`, as in the `kernels_cutile` example.
 //! Both implementations use the [`ryft::kernel`] macro.
 //!
 //! ```sh
-//! cargo run -p ryft --no-default-features --example paged_decode
-//! cargo test -p ryft --no-default-features --example paged_decode
+//! cargo run -p ryft --no-default-features --example kernels_paged_decode
+//! cargo test -p ryft --no-default-features --example kernels_paged_decode
 //!
 //! export RYFT_CUTILE_TILEIRAS=/path/to/tileiras
-//! cargo run --release -p ryft --features cutile,cuda-13 --example paged_decode
-//! cargo run --release -p ryft --features cutile,cuda-13 --example paged_decode -- --fused
-//! cargo test --release -p ryft --features cutile,cuda-13 --example paged_decode -- --ignored --test-threads=1
+//! cargo run --release -p ryft --features cutile,cuda-13 --example kernels_paged_decode
+//! cargo run --release -p ryft --features cutile,cuda-13 --example kernels_paged_decode -- --fused
+//! cargo test --release -p ryft --features cutile,cuda-13 --example kernels_paged_decode -- --ignored --test-threads=1
 //! ```
 
 use std::error::Error;
@@ -56,7 +56,7 @@ mod kernels;
 /// Divides the page table into equal-sized ranges. Only metadata is copied. The cache itself stays in place.
 /// Rows may end in the middle of a range or page. Only live slots must hold valid physical page numbers.
 /// Pass `None` to choose the number of splits for the DGX Spark or specify a count to control the grid directly.
-pub(crate) fn partition(
+fn partition(
     [queries, keys, values, table, lengths]: &[Array; 5],
     splits: Option<usize>,
 ) -> Result<[Array; 5], Box<dyn Error>> {
@@ -99,6 +99,9 @@ pub(crate) fn partition(
         if table[row * slots..row * slots + used].iter().any(|&page| page as usize >= pages) {
             return Err(format!("invalid physical page in row {row}").into());
         }
+
+        // Each split has the same capacity so the kernel can use one static shape for every row. The counts mark
+        // the live tokens, including a partial last page or an entirely empty split.
         let start = row * splits * slots_per_split;
         indices[start..start + used].copy_from_slice(&table[row * slots..row * slots + used]);
         for part in 0..splits {
@@ -139,11 +142,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let fused = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         [flag] if flag == "--fused" => true,
-        _ => return Err("usage: paged_decode [--fused]".into()),
+        _ => return Err("usage: kernels_paged_decode [--fused]".into()),
     };
+
+    // The logical sequence reads page 2 and then page 0. Partitioning changes the table and counts while both
+    // implementations continue to read the same physical key and value arrays.
     let inputs = partition(&example()?, None)?;
     let result = host(&inputs, fused)?;
-    println!("Head 13, first channel = {} (expected 4)", result.elements::<bf16>()?[13 * 128]);
+    let channel = result.elements::<bf16>()?[13 * 128];
+    assert_eq!(channel, bf16::from_f32(4.0));
+    println!("Head 13, first channel = {channel} (expected 4)");
+
     #[cfg(feature = "cutile")]
     {
         let actual = cuda::run(&inputs, fused)?;
@@ -155,7 +164,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Stages paged decode and the final reduction for one GPU using Ryft's cuTile compiler.
 #[cfg(feature = "cutile")]
-pub(crate) mod cuda {
+mod cuda {
     use std::error::Error;
     use std::path::PathBuf;
 
@@ -164,12 +173,9 @@ pub(crate) mod cuda {
     use ryft::kernels::{KernelCallContext, KernelSchedule};
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
+        CompilationOptions, FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, Session, Type, Value,
     };
-    use ryft::{
-        Array, CompilationTracer, Device, DeviceMesh, ExecutableFunction, LogicalMesh, MeshAxis, MeshAxisType,
-        StagedFunction, Typed,
-    };
+    use ryft::{Array, CompilationTracer, Device, DeviceMesh, ExecutableFunction, LogicalMesh, StagedFunction, Typed};
 
     use super::{fused_paged_decode, merge, paged_decode};
 
@@ -177,17 +183,13 @@ pub(crate) mod cuda {
     type Decode = ExecutableFunction<Session, Vec<Type>, Vec<Type>>;
 
     /// Compiles the selected implementation for the shapes of the partitioned inputs on the first CUDA device.
-    pub(crate) fn compile(inputs: &[Array; 5], fused: bool) -> Result<(Session, Decode), Box<dyn Error>> {
+    fn compile(inputs: &[Array; 5], fused: bool) -> Result<(Session, Decode), Box<dyn Error>> {
         let client = Platform::Cuda.client(None)?;
-
         let session = Session::builder().client(client).build()?;
 
         // The kernel runs on the first GPU, which the program refers to through a mesh of one device.
         let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable CUDA device")?;
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto)?])?,
-            vec![Device::from_pjrt(&device)?],
-        )?;
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&device)?])?;
 
         // Target the GPU that owns the buffers. cuTile compiles for one compute capability.
         let PjrtValue::String(capability) = device.attribute("compute_capability")? else {
@@ -212,10 +214,13 @@ pub(crate) mod cuda {
             65_536,
         )?;
 
-        // Staging records the call with concrete shapes. Lowering compiles the kernel and binds its XLA custom call.
+        // Specialize the definition for the input shapes, including the split count and the page size.
         let define = if fused { fused_paged_decode::definition } else { paged_decode::definition::<0> };
         let definition =
             define(&queries.r#type(), &keys.r#type(), &values.r#type(), &table.r#type(), &lengths.r#type())?;
+
+        // Only the split implementation returns intermediate arrays. Specialize the merge using their actual
+        // types so changes to the number of splits propagate to the second call.
         let combine = if fused {
             None
         } else {
@@ -225,6 +230,9 @@ pub(crate) mod cuda {
             };
             Some(merge::definition(maxima, sums, partials)?)
         };
+
+        // Stage the entire computation as one program. Even when there are two calls, the intermediate maxima,
+        // sums, and weighted values stay on the device because only the normalized output leaves the program.
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
                 let context = inputs[0].context();
@@ -238,27 +246,20 @@ pub(crate) mod cuda {
             definition.operation().input_types(),
             CompilationOptions::new(mesh).with_kernel_compiler_binding(binding),
         )?;
+
+        // Lowering turns each kernel into an XLA custom call. Compiling the enclosing program connects the calls.
         let compiled = staged.lower(&session)?.compile(&session)?;
         Ok((session, compiled.into_executable()))
-    }
-
-    /// Uploads one input and waits for its device buffer to be ready.
-    pub(crate) fn upload(session: &Session, array: &Array) -> Result<Value, Box<dyn Error>> {
-        let device = XlaArray::from_host_buffer(
-            session,
-            array.r#type().into_owned(),
-            None,
-            None,
-            array.storage_bytes().to_vec(),
-        )?;
-        device.block_until_ready()?;
-        Ok(Value::Array(device))
     }
 
     /// Executes the selected implementation and copies back the final array.
     pub(super) fn run(inputs: &[Array; 5], fused: bool) -> Result<Array, Box<dyn Error>> {
         let (session, decode) = compile(inputs, fused)?;
-        let inputs = inputs.iter().map(|array| upload(&session, array)).collect::<Result<Vec<_>, _>>()?;
+
+        // Place all five inputs together. Execution depends on their transfers, so the host only needs to
+        // wait when it reads the final result.
+        let inputs = session.place(inputs.clone(), PlacementOptions::default())?;
+        let inputs = inputs.into_iter().map(Value::Array).collect();
         let outputs = decode.execute(&session, inputs)?;
         let [Value::Array(output)] = outputs.as_slice() else {
             return Err("expected the attention output to be an array".into());
@@ -283,6 +284,7 @@ mod tests {
         let mut queries = (0..batch * 32 * 128).map(sample).collect::<Vec<_>>();
         let mut keys = (0..8 * 35 * 128).map(|index| sample(index * 7)).collect::<Vec<_>>();
         let values = (0..8 * 35 * 128).map(|index| sample(index * 11)).collect::<Vec<_>>();
+
         // The last split contains a logit large enough to overflow a naive exponential.
         queries[(batch - 1) * 32 * 128] = bf16::from_f32(64.0);
         keys[34 * 128] = bf16::from_f32(64.0);
@@ -351,6 +353,7 @@ mod tests {
     #[test]
     fn test_paged_decode() {
         let expected = vec![bf16::from_f32(4.0); 32 * 128];
+
         // The same two pages can be combined online or by the final reduction.
         for splits in [1, 2] {
             let inputs = partition(&example().unwrap(), Some(splits)).unwrap();
@@ -439,12 +442,14 @@ mod tests {
         let pool = ArrayType::new_static(DataType::BF16, [8, 3, 64, 128]);
         let lengths = ArrayType::new_static(DataType::U32, [1, 1]);
         let table = |slots| ArrayType::new_static(DataType::U32, [1, 1, slots]);
+
         // Check the metadata alone. The final page would wrap around to token zero with `U32` arithmetic.
         let oversized = table(u32::MAX as usize / 64 + 2);
         let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
         assert_eq!(paged_decode::definition::<0>(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
         assert_eq!(paged_decode::definition::<1>(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
         assert_eq!(fused_paged_decode::definition(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
+
         // An empty page table must not try to build a runtime loop with a bound of zero.
         let empty = paged_decode::definition::<1>(&query, &pool, &pool, &table(0), &lengths).unwrap();
         empty.verify().unwrap();
@@ -505,6 +510,7 @@ mod tests {
             let weights = Array::matrix(hidden, width, weights).unwrap();
             let [queries, keys, values, table, lengths] = &inputs;
             let partials = projected_paged_decode(queries, keys, values, table, lengths, &weights).unwrap();
+
             // The first contribution distinguishes rounding the context from projecting an unrounded average.
             assert_eq!(expected[groups * hidden], bf16::from_f32(22.0 / 19.0).to_f32() * 1.125);
             assert_eq!(partials.elements::<f32>().unwrap(), expected);
@@ -625,6 +631,7 @@ mod tests {
         inputs[3] = Array::matrix(1, 48, vec![0u32; 48]).unwrap();
         inputs[4] = Array::vector(vec![768u32]).unwrap();
         assert_eq!(split_lengths(&inputs), [32; 24]);
+
         // Halving the number of groups doubles the target split count.
         let smaller_pool = ArrayType::new_static(DataType::BF16, [4, 1, 16, 128]);
         inputs[0] =
@@ -632,6 +639,7 @@ mod tests {
         inputs[1] = Array::from_elements(smaller_pool, &[bf16::ZERO; 4 * 16 * 128]).unwrap();
         inputs[2] = inputs[1].clone();
         assert_eq!(split_lengths(&inputs), [16; 48]);
+
         inputs[4] = Array::vector(vec![0u32]).unwrap();
         assert_eq!(split_lengths(&inputs), [0]);
     }
@@ -640,13 +648,17 @@ mod tests {
     fn test_partition_invalid_metadata() {
         let mut inputs = example().unwrap();
         assert_eq!(partition(&inputs, Some(0)).unwrap_err().to_string(), "invalid split count or page size");
+
         inputs[4] = Array::vector(vec![1u32, 2]).unwrap();
         assert_eq!(partition(&inputs, Some(1)).unwrap_err().to_string(), "expected one length per page table row");
+
         inputs[4] = Array::vector(vec![33u32]).unwrap();
         assert_eq!(partition(&inputs, Some(1)).unwrap_err().to_string(), "length exceeds the cache capacity in row 0");
+
         inputs[4] = Array::vector(vec![19u32]).unwrap();
         inputs[3] = Array::matrix(1, 2, vec![2u32, 3]).unwrap();
         assert_eq!(partition(&inputs, Some(1)).unwrap_err().to_string(), "invalid physical page in row 0");
+
         inputs[1] =
             Array::from_elements(ArrayType::new_static(DataType::BF16, [0, 1, 16, 128]), &[] as &[bf16]).unwrap();
         assert_eq!(partition(&inputs, None).unwrap_err().to_string(), "expected at least one key/value head");

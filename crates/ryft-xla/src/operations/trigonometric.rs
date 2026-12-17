@@ -541,7 +541,7 @@ mod tests {
         // conversion.
         assert_eq!(
             compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?,
-            [0.478515625, 0.83984375],
+            [0.47851563, 0.83984375],
         );
         Ok(())
     }

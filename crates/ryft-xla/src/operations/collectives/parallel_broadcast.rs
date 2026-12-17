@@ -549,7 +549,7 @@ mod tests {
             let staged = stage::<ArrayType, ArrayType, _>(
                 |x| {
                     shard_map(
-                        |x| Ok(x.parallel_broadcast("x", 1)?),
+                        |x| x.parallel_broadcast("x", 1),
                         x,
                         manual_mesh.clone(),
                         sharded.clone(),

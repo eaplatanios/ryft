@@ -105,7 +105,7 @@ pub enum KernelPageError {
     ReplacementType { page: usize, index: usize, expected: ArrayType, actual: ArrayType },
 }
 
-/// One input page in kernel argument order. Generations belong to individual slots and are independent of the
+/// One page access in kernel input order. Generations belong to individual slots and are independent of the
 /// generation of the selected program.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KernelPageAccess {
@@ -251,7 +251,7 @@ impl<V: Clone + Typed<Type = ArrayType>, const N: usize> KernelPagePool<V, N> {
     ///
     ///   - `selection`: Program selected for this request.
     ///   - `accesses`: Ordered page accesses with their expected generations.
-    ///   - `inputs`: Additional inputs in argument order. Pass an existing vector or an array such as
+    ///   - `inputs`: Additional inputs in program order. Pass an existing vector or an array such as
     ///     `[packet, weights]` to avoid allocating a separate vector for these inputs. Use `[]` for none.
     ///   - `submit`: Callback obeying the [submission contract](KernelSelection::submit), including completion on
     ///     failure.
@@ -274,7 +274,7 @@ impl<V: Clone + Typed<Type = ArrayType>, const N: usize> KernelPagePool<V, N> {
 
     /// Reserves independent requests for one invocation. The program receives the page arrays in request order and then
     /// the shared inputs once. The caller must select a program that preserves the independence of the requests and
-    /// matches this argument order. Readers may share a prefix. Each writer needs exclusive access across the whole
+    /// matches this input order. Readers may share a prefix. Each writer needs exclusive access across the whole
     /// group and all other pending submissions.
     ///
     /// [Wait for the group](KernelPageSubmission::await_group) before publishing any replacement. A request cancelled
@@ -301,16 +301,16 @@ impl<V: Clone + Typed<Type = ArrayType>, const N: usize> KernelPagePool<V, N> {
         let inputs = inputs.into_iter();
         let updates = self.reserve(accesses)?;
         let pages = accesses.iter().map(|lane| lane.len()).sum::<usize>();
-        let mut arguments = Vec::with_capacity(pages * N + inputs.len());
+        let mut program_inputs = Vec::with_capacity(pages * N + inputs.len());
 
         for update in &updates {
             for (_, page) in &update.bindings {
-                arguments.extend_from_slice(page.as_ref());
+                program_inputs.extend_from_slice(page.as_ref());
             }
         }
-        arguments.extend(inputs);
+        program_inputs.extend(inputs);
 
-        let submission = selection.submit(arguments, submit)?;
+        let submission = selection.submit(program_inputs, submit)?;
         Ok(KernelPageSubmission { submission, updates })
     }
 }

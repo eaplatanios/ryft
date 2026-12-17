@@ -12,9 +12,11 @@
 
 ---
 
-`ryft-rocm` validates AMD HSA code objects (HSACO) and submits kernels to HIP. Use the compiler's image and launch
-dimensions to [launch a kernel directly](#launching-a-kernel) or [embed it in an XLA program](#xla-integration).
-The embedding runtime owns the primary contexts, streams, buffers and completion fences.
+`ryft-rocm` loads an AMD HSA code object (HSACO) and launches its kernel through HIP. If you already have a HIP stream
+and device buffers, [launch the kernel directly](#launching-a-kernel) with the image and launch dimensions from your
+compiler. For a Ryft `#[kernel]`, [configure an XLA session](#xla-integration) and let the Triton compiler binding
+supply the launcher. In both cases the embedding runtime owns the primary contexts, streams, buffers and completion
+fences.
 
 Native execution requires **HIP 7.13 or 7.17 on 64-bit Linux**. The launcher checks the runtime version before using
 versioned properties or loading a module. Host tests exercise the driver contract with injected functions. Execution on
@@ -22,13 +24,12 @@ AMD hardware remains unqualified.
 
 ## Launching a Kernel
 
-Run `cargo add ryft --no-default-features --features rocm` to use the launcher through [`ryft`][ryft] without PJRT
-or XLA. For the standalone crate, run `cargo add ryft-rocm` and replace `ryft::rocm` with `ryft_rocm` in the import
-below.
+Run `cargo add ryft --no-default-features --features rocm` to use the launcher through [`ryft`][ryft] without PJRT or
+XLA. For the standalone crate, run `cargo add ryft-rocm` and replace `ryft::rocm` with `ryft_rocm` in the import below.
 
-The [packaged vector addition fixture][vector] takes two input pointers and one output pointer on `gfx942`. Pass its
-complete HSACO bytes as `image`. Its compiler selected a single block of 256 threads with no dynamic shared memory. This
-example runs it once using a stream and allocations borrowed from the embedding runtime.
+The following function borrows a stream and three allocations from your HIP runtime to add two vectors on `gfx942`. Pass
+the complete bytes of the [packaged vector addition fixture][vector] as `image`. The compiler chose one block of 256
+threads with no dynamic shared memory for this kernel.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -67,31 +68,38 @@ unsafe fn add_vectors(
 }
 ```
 
-`RocmKernelArtifact` describes the compiled kernel. Its three pointer arguments correspond to `left`, `right` and
-`output` in that order. Each `RocmKernelLaunch` binds those arguments to device buffers and selects the stream for
-one submission.
+`RocmKernelArtifact::new` validates the image and its launch metadata. The `3` in the call counts the pointer arguments
+that `RocmKernelLaunch` binds to `left`, `right` and `output`, in that order, for one submission on `stream`. To check
+the result, fill `left` with `2.0` and `right` with `3.0` before calling `add_vectors`. After a successful return you
+should find `5.0` in all 256 elements of `output`.
 
 ### Execution and Ownership
 
-A successful `shutdown` waits for completion before unloading the module. For repeated submissions, reuse the launcher
-and use the runtime's completion fence to decide when to read or release each buffer. Raw addresses passed to
-`RocmDevicePointer::from_c_api` and `RocmStream::from_c_api` carry no lifetime information. The caller must ensure that
-the borrows and pending work finish before the underlying resources are released.
+`launch` can return while the GPU is still writing to `output`. The example calls `shutdown` because it runs the kernel
+only once. A successful shutdown waits for completion before unloading the module. For repeated submissions, reuse the
+launcher and use the runtime's completion fence to decide when to read or release each buffer.
+
+Raw addresses passed to `RocmDevicePointer::from_c_api` and `RocmStream::from_c_api` carry no lifetime information.
+Keep the stream and buffers alive until both the borrows and the pending work finish, even if the call returns an
+[error](#cleanup-and-error-handling).
 
 The launcher selects the stream's device for submission and restores the caller's device afterward. It retains the exact
-image allocation used to load each module, even if the caller drops the artifact. The default limits are 128 modules and
-256 MiB of source images across all devices. For example, with a one-module cache, launching the same image on a second
-device returns `Error::Unavailable` before submission. Existing entries remain usable. The launcher avoids eviction
-because waiting on another device could block the very submission that device needs to finish.
+image allocation used to load each module, even if the caller drops the artifact. By default, the cache holds up to 128
+modules and 256 MiB of source images across all devices. Use `RocmKernelLauncher::with_cache_limits` to change these
+limits. The byte limit counts source image lengths, which can differ from the memory HIP uses for the modules.
+
+For example, with a one-module cache, launching the same image on a second device returns `Error::Unavailable` before
+submission. The first device can still use its module. The launcher avoids eviction because waiting on another device
+could block the very submission that device needs to finish.
 
 If another library registers static managed globals with HIP, the first kernel launch on each device can initialize them
 on the default stream. This can wait for blocking streams while the launcher holds its lock. In that case, run a kernel
 on each device before those streams depend on further submissions through the launcher. Creating a launcher alone does
 not trigger this initialization.
 
-If HIP loads a module but its function lookup or validation fails, the launcher tries to unload that module. If
-unloading fails, the next cache miss retries cleanup. Use [trusted images](#artifact-admission-and-fixtures) that
-require no automatic work on load or unload.
+If HIP loads a module but its function lookup or validation fails, the launcher tries to unload that module.
+If unloading fails, the next cache miss retries cleanup. Use [trusted images](#artifact-admission-and-fixtures)
+that require no automatic work on load or unload.
 
 ### Cleanup and Error Handling
 
@@ -107,21 +115,17 @@ launcher to submissions. Call `shutdown` again to retry incomplete cleanup. HIP 
 unload takes effect, so a retry may never confirm success. Keep the primary contexts intact during recovery.
 
 `Error::take_cleanup_errors` returns secondary errors and destructor failures. If HIP returns a module handle together
-with a load error, the launcher closes and preserves the image and library for the life of the process because
-ownership is uncertain. The same retention applies if the launcher cannot safely unload a module during destruction.
+with a load error, the launcher closes and preserves the image and library for the life of the process because ownership
+is uncertain. The same retention applies if the launcher cannot safely unload a module during destruction.
 
 ## XLA Integration
 
-Run `cargo add ryft --features rocm-10` to select the ROCm PJRT plugin. This feature enables `rocm` and `xla`,
-even with default features disabled. To build the adapter without selecting a plugin, enable `rocm` and `xla` directly.
-
-`ryft::rocm::xla::RocmKernelCustomCallAdapter` accepts non-empty, static, dense row-major `F32` device arrays, a static
-parallel grid and local effects. Inputs and outputs are separate. Specialize scalar prefetch before constructing the
-call. The JSON payload and the raw image each have a 64 MiB limit. Decimal encoding of the image can exceed the payload
-limit even if the image fits.
+Run `cargo add ryft --features rocm-10` to select the ROCm PJRT plugin. This feature enables `rocm` and `xla`, even
+with default features disabled. To build the adapter without selecting a plugin, enable `rocm` and `xla` directly.
 
 For ordinary `#[kernel]` calls, enable `triton,rocm-10` on `ryft`. The [Triton][ryft-triton] compiler binding supplies
-the ROCm launcher automatically. This example targets `gfx942`. Use the architecture of your GPU.
+the ROCm launcher automatically. The Triton adapter currently requires HIP 7.17. This example targets `gfx942`. Use the
+architecture of your GPU.
 
 ```rust,no_run
 use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
@@ -142,9 +146,17 @@ fn rocm_session() -> Result<Session, Box<dyn std::error::Error>> {
 }
 ```
 
+`rocm_session` configures the compiler and launcher. To run a kernel, place the inputs on the session's device and call
+the kernel with the resulting arrays.
+
+`ryft::rocm::xla::RocmKernelCustomCallAdapter` accepts non-empty, static, dense row-major `F32` device arrays, a static
+parallel grid and local effects. Inputs and outputs are separate. Specialize scalar prefetch before constructing the
+call. The JSON payload and the raw image each have a 64 MiB limit. Decimal encoding of the image can exceed the payload
+limit even if the image fits.
+
 The plugin must support the FFI and typed GPU custom call extensions and share the launcher's HIP runtime. A conflicting
-handler registration fails during initialization. Each invocation retains the launcher through its completion fence.
-If execution fails after submission, the plugin must still keep the stream and buffers valid through device completion.
+handler registration fails during initialization. Each invocation retains the launcher through its completion fence. If
+execution fails after submission, the plugin must still keep the stream and buffers valid through device completion.
 Keep external resources alive for the same duration.
 
 A session retains its modules until teardown. Keep the working set within the default cache limits. To switch to another
@@ -152,14 +164,14 @@ set, finish outstanding work and release the session and its clones before creat
 
 Handwritten calls to `ryft.kernel.rocm` and executables restored from bytes require an explicit
 [runtime provider][session]. Only install it if you trust the code and ABI of every submitted program. Set
-`XLA_FLAGS=--xla_gpu_enable_command_buffer=` before initializing XLA for these calls and coordinate other HIP
-users to prevent concurrent capture, including during teardown.
+`XLA_FLAGS=--xla_gpu_enable_command_buffer=` before initializing XLA for these calls and coordinate other HIP users
+to prevent concurrent capture, including during teardown.
 
 ## Native Source Contract
 
-The headers in AMD's [`therock-dist-linux-gfx908-7.13.0.tar.gz`][hip-archive] identify HIP `7.13.99004`, source
-revision `3309c6114a`. Only the archive prefix needed for the headers was downloaded. The following SHA-256 hashes
-cover the individual headers.
+The headers in AMD's [`therock-dist-linux-gfx908-7.13.0.tar.gz`][hip-archive] identify HIP `7.13.99004`, source revision
+`3309c6114a`. Only the archive prefix needed for the headers was downloaded. The following SHA-256 hashes cover the
+individual headers.
 
 - `hip_runtime_api.h`: `2b10f6e53712d7d6fdc09ad74f1b8eb7feb7bbb0a71598d60ee408d19446df07`
 - `hip_version.h`: `1b328b56af5a6779c8d0c1bdbd5deaa060e81aea574d28a25630bbdead9348e4`
@@ -175,9 +187,9 @@ offset and width against the [Rust declaration][ffi]. These checks run without l
 
 ## Artifact Admission and Fixtures
 
-The loader accepts the XLA subset of little-endian ELF64 AMD HSA code objects v5. Pass the base architecture
-(i.e., `gfx908`, `gfx90a` or `gfx942`) to the constructor. AMDGPU metadata version 1.2 must use the target prefix
-`amdgcn-unknown-amdhsa-amdgiz-`. Explicit XNACK and SRAM ECC requirements must match the ELF flags and device.
+The loader accepts images up to 64 MiB in the XLA subset of little-endian ELF64 AMD HSA code objects v5. Pass the base
+architecture (i.e., `gfx908`, `gfx90a` or `gfx942`) to the constructor. AMDGPU metadata version 1.2 must use the target
+prefix `amdgcn-unknown-amdhsa-amdgiz-`. Explicit XNACK and SRAM ECC requirements must match the ELF flags and device.
 
 The metadata must describe one wave64 kernel with `.kind` absent or set to `normal`, an explicit `.uses_dynamic_stack`
 of `false`, unsigned `.sgpr_count` and `.vgpr_count` values and 1 to 64 global pointer arguments. Hidden arguments and
@@ -188,17 +200,17 @@ introduce work on the default stream and device waits. The loader rejects these 
 object symbols and `.device_enqueue_symbol`, which asks HIP to initialize a runtime handle in device memory.
 
 The reader checks the global function and its 64-byte `.kd` descriptor against their sections and load segments,
-including alignment, permissions and relative entry address. When both the program and section tables describe
-AMDGPU metadata, the payloads must agree. The reader checks argument offsets, resource fields, block constraints
-and optional per-axis grid limits. The LLVM spelling `.max_num_workgroups_x` and the documented spelling
-`.max_num_work_groups_x` must agree when both occur. The same rule applies to the other axes.
+including alignment, permissions and relative entry address. When both the program and section tables describe AMDGPU
+metadata, the payloads must agree. The reader checks argument offsets, resource fields, block constraints and optional
+per-axis grid limits. The LLVM spelling `.max_num_workgroups_x` and the documented spelling `.max_num_work_groups_x`
+must agree when both occur. The same rule applies to the other axes.
 
 The image may specify only a maximum thread count and omit the required dynamic shared memory. Use the compiler's actual
 grid, block and memory requirements. Only execute trusted code whose accesses meet the bounds, alignment, permissions
 and aliasing rules of the supplied buffers.
 
-The optional [`ryft-xla-sys`][ryft-xla-sys] compiler worker generated the [vector addition][vector] and
-[IEEE matrix multiplication][dot] fixtures for `gfx942` with XLA `eb6b90ed013f511eca088c52f541f3c0819f919e`, JAX
+The optional [`ryft-xla-sys`][ryft-xla-sys] compiler worker generated the [vector addition][vector] and [IEEE matrix
+multiplication][dot] fixtures for `gfx942` with XLA `eb6b90ed013f511eca088c52f541f3c0819f919e`, JAX
 `a7606f995e1a92707cbeb257e487fa53e7abe84b`, and Triton `a77e7c793abc0d0c923a9afb275058e2fe57a198`. Both have three
 global pointers, a 256-thread workgroup and zero static LDS. Matrix multiplication additionally requires 4096 bytes of
 dynamic LDS, supplied by the compiler's launch metadata. The native target spelling
@@ -217,8 +229,8 @@ cargo test -p ryft-rocm --features xla
 ## Roadmap
 
 The first milestone is a verified path from a kernel compiled by Ryft's Triton backend to the same numerical result
-through both a direct HIP launch and an XLA custom call. Kernel compilation stays in [`ryft-triton`][ryft-triton].
-This crate owns the contract between the code object, the launch arguments and the runtime that submits the work.
+through both a direct HIP launch and an XLA custom call. Kernel compilation stays in [`ryft-triton`][ryft-triton]. This
+crate owns the contract between the code object, the launch arguments and the runtime that submits the work.
 
 1. **Qualify Execution on AMD Hardware:** Start with the two `gfx942` fixtures on HIP 7.17, which the Triton adapter
    currently requires. Test the direct launcher separately on HIP 7.13. Compare vector addition and matrix

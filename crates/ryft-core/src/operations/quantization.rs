@@ -8129,7 +8129,7 @@ mod tests {
     #[test]
     fn test_block_quantized_value_scaled_dot_batching() {
         // Mapped left elements and global scale give each batch item its own contraction and global scaling, while the
-        // left block scales and the right operand are shared.
+        // left block scales and the right input are shared.
         let lhs = BlockQuantizedValue::new(
             Array::from_elements::<f32>(
                 ArrayType::new_static(DataType::F32, [2, 1, 4]),
@@ -8203,7 +8203,7 @@ mod tests {
     #[test]
     fn test_block_quantized_value_scaled_dot_manual_variation() {
         // Inside a manual region whose left rows vary over `x`, each device contracts its own rows with the invariant
-        // right operand and scales them by the invariant global scales.
+        // right input and scales them by the invariant global scales.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let sharded_rows =
             Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])

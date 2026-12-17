@@ -4,8 +4,10 @@
 //! process-wide queue that callers can drain with [`Error::take_cleanup_errors`].
 
 use std::backtrace::Backtrace;
-use std::fmt::Display;
 use std::sync::{Mutex, PoisonError};
+
+#[cfg(any(test, feature = "xla"))]
+use std::fmt::Display;
 
 use thiserror::Error;
 

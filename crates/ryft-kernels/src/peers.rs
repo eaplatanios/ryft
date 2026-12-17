@@ -5,7 +5,7 @@
 //!
 //! Use `#[input(gather = local, ranks = 4)]` in a [`kernel`](ryft_macros::kernel) to read four devices' inputs as one
 //! array. The first axis contains each device's rows in rank order. Each device receives the complete gathered array as
-//! its first result, followed by the declared outputs. The group size defaults to two and can be as large as eight.
+//! its first output, followed by the declared outputs. The group size defaults to two and can be as large as eight.
 //! Without staging, each remote input must be copied before its first use. For example, a backend can multiply local
 //! rows during the copy if the remaining products write disjoint output rows.
 //!
@@ -13,7 +13,7 @@
 //! contribution. The sum has the same shape and element type as `local`. Both `I32` and `U32` sums wrap modulo 2³². A
 //! sum is the only peer binding in its kernel. The kernel returns only its declared outputs.
 //!
-//! Use `#[output(multicast, ranks = 4, ...)]` to give every device the results from all four devices. The declared
+//! Use `#[output(multicast, ranks = 4, ...)]` to give every device the outputs from all four devices. The declared
 //! shape describes one device's shard. Each device writes only its own rows. No program can read the output during the
 //! call. After all devices finish successfully, each receives the shards concatenated along the first axis in rank
 //! order. Other outputs stay local. A multicast output must be the only peer binding.
@@ -84,15 +84,15 @@ pub enum PeerBinding {
     GatheredInput { parameter: usize, source: usize, chunk_elements: Option<usize> },
 
     /// Read the elementwise sum of all devices' inputs at `source` through the window of `parameter`. Both
-    /// [`DataType::I32`] and [`DataType::U32`] use addition modulo 2³². This binding supplies no extra result.
+    /// [`DataType::I32`] and [`DataType::U32`] use addition modulo 2³². This binding supplies no extra output.
     SummedInput { parameter: usize, source: usize },
 
     /// Write the output at `parameter` into a separate buffer owned by the other device.
     Output { parameter: usize },
 
-    /// Write this device's shard at `parameter` to every device. The [published result](PeerKernel::multicast_output)
+    /// Write this device's shard at `parameter` to every device. The [published output](PeerKernel::multicast_output)
     /// combines the shards in rank order in the same output slot. Each device owns a disjoint range of rows on all
-    /// devices. The result becomes readable only after every device has finished writing successfully.
+    /// devices. The output becomes readable only after every device has finished writing successfully.
     MulticastOutput { parameter: usize },
 }
 
@@ -136,7 +136,7 @@ pub struct PeerStaging {
     /// Local input copied to the peer.
     source: usize,
 
-    /// Whether the staged copy and the local source together form the first result.
+    /// Whether the staged copy and the local source together form the first output.
     gathered: bool,
 
     /// Number of consecutive elements copied per producer.
@@ -235,7 +235,7 @@ impl PeerStaging {
         self.source
     }
 
-    /// Returns whether the staged parameter reads both sources and supplies the first result on each device.
+    /// Returns whether the staged parameter reads both sources and supplies the first output on each device.
     #[inline]
     pub fn is_gathered(&self) -> bool {
         self.gathered
@@ -359,10 +359,10 @@ impl PeerKernel {
     /// Binds references to inputs and outputs on the other device. Multiple inputs may share one source. Every peer
     /// output must have its own storage and may only be written. An [ordinary peer output](PeerBinding::Output) belongs
     /// to the other device. A [multicast output](PeerBinding::MulticastOutput) gives both devices the
-    /// [combined result](Self::multicast_output).
+    /// [combined output](Self::multicast_output).
     ///
     /// A [gathered input](PeerBinding::GatheredInput) has the [combined type](Self::gathered_type) and supplies the
-    /// first result on both devices. A [summed input](PeerBinding::SummedInput) has the same type as its local source
+    /// first output on both devices. A [summed input](PeerBinding::SummedInput) has the same type as its local source
     /// and reads the sum of both devices' contributions.
     ///
     /// # Errors
@@ -606,7 +606,7 @@ impl PeerKernel {
     }
 
     /// Returns the physical indices `(parameter, source)` of the gathered input and its local source, or [`None`] when
-    /// the kernel does not gather an input. Both the complete copy and staged forms supply the first result.
+    /// the kernel does not gather an input. Both the complete copy and staged forms supply the first output.
     #[inline]
     pub fn gathered_input(&self) -> Option<(usize, usize)> {
         self.gathered_input
@@ -660,10 +660,10 @@ impl PeerKernel {
         Some((parameter, source))
     }
 
-    /// Returns the physical parameter index and combined result type of a [multicast](PeerBinding::MulticastOutput), or
+    /// Returns the physical parameter index and combined output type of a [multicast](PeerBinding::MulticastOutput), or
     /// [`None`] when every output has one receiving device. The parameter's type describes one device's shard. A shard
     /// of `m` rows written by rank `r` occupies rows `r * m..(r + 1) * m` on every device. Backends must publish the
-    /// combined result only after all writes are complete and visible to every receiver.
+    /// combined output only after all writes are complete and visible to every receiver.
     #[inline]
     pub fn multicast_output(&self) -> Option<(usize, &ArrayType)> {
         self.multicast_output.as_ref().map(|(parameter, array)| (*parameter, array))
@@ -774,9 +774,9 @@ impl PeerKernel {
         // Resolve physical parameter indices only after collecting every local input. A peer may precede its source.
         let mut outputs = std::array::from_fn(|_| Vec::new());
         for (rank, output) in outputs.iter_mut().enumerate() {
-            let mut arguments = vec![None; self.definition.operation().parameters().len()];
+            let mut parameter_inputs = vec![None; self.definition.operation().parameters().len()];
             for (index, array) in self.local_inputs().zip(inputs[rank]) {
-                arguments[index] = Some(array.clone());
+                parameter_inputs[index] = Some(array.clone());
             }
 
             for &binding in &self.peers {
@@ -784,19 +784,19 @@ impl PeerKernel {
                     PeerBinding::Input { parameter, source } | PeerBinding::StagedInput { parameter, source, .. } => {
                         // These bindings are valid only on a pair.
                         let position = self.local.binary_search_by_key(&source, |pair| pair.0).unwrap();
-                        arguments[parameter] = Some(inputs[1 - rank][position].clone());
+                        parameter_inputs[parameter] = Some(inputs[1 - rank][position].clone());
                     }
-                    PeerBinding::GatheredInput { parameter, .. } => arguments[parameter] = gathered.clone(),
-                    PeerBinding::SummedInput { parameter, .. } => arguments[parameter] = summed.clone(),
+                    PeerBinding::GatheredInput { parameter, .. } => parameter_inputs[parameter] = gathered.clone(),
+                    PeerBinding::SummedInput { parameter, .. } => parameter_inputs[parameter] = summed.clone(),
                     PeerBinding::Output { .. } | PeerBinding::MulticastOutput { .. } => {}
                 }
             }
 
-            *output = self.definition.interpret(arguments.into_iter().flatten().collect(), maximum_programs)?;
+            *output = self.definition.interpret(parameter_inputs.into_iter().flatten().collect(), maximum_programs)?;
         }
 
         if let Some((parameter, array)) = self.multicast_output() {
-            // All shards have been initialized by their sole writers. Replace only the multicast result.
+            // All shards have been initialized by their sole writers. Replace only the multicast output.
             let slot = self.definition.operation().parameter_slots().nth(parameter).and_then(|(_, slot)| slot).unwrap();
             let result = Array::new(array.clone(), outputs.each_ref().map(|rank| rank[slot].storage_bytes()).concat())?;
             for output in &mut outputs {
@@ -1706,7 +1706,7 @@ mod tests {
 
     #[test]
     fn test_peer_kernel_interpret() {
-        // An interleaved output counts as a physical parameter but takes no argument on either device.
+        // An interleaved output counts as a physical parameter but takes no input on either device.
         #[kernel(crate = "crate", grid(i = 2))]
         fn difference(
             #[input(data_type = I32, rank = 1, block = [2], index = [i])] left: &Array,

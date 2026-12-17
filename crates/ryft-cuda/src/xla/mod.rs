@@ -101,10 +101,10 @@ impl From<Error> for XlaError {
 
 /// Adapts a ready [`CudaKernelArtifact`] to an XLA custom call with array pointers and static scalar arguments.
 ///
-/// Every logical array must appear exactly once in the physical [`CudaKernelParameterBinding`]s. Read-only arrays use
-/// custom call operands, write-only arrays use results, and read-write arrays retain their canonical in-place alias
-/// between an operand and a result. Static [`CudaScalarValue`](crate::CudaScalarValue) bindings expand an ABI owned by
-/// the compiler without adding logical array parameters or a second launch path.
+/// Every logical array must appear exactly once in the physical [`CudaKernelParameterBinding`]s. Read-only arrays are
+/// custom call inputs and write-only arrays are outputs. Each read-write array contributes an input and an output that
+/// alias the same buffer. Static [`CudaScalarValue`](crate::CudaScalarValue) bindings expand the compiler-owned ABI
+/// without adding logical array parameters or a second launch path.
 ///
 /// Enable [`Self::with_assertions`] exactly when the verified kernel requires [`KernelEffects::OrderedAssertion`],
 /// including checks in window mappings. Kernels with [`KernelEffects::Local`] need no token. The adapter rejects
@@ -179,7 +179,7 @@ impl CudaKernelCustomCallAdapter {
     /// Pass the canonical operation returned by [`KernelCustomCallAdapter::custom_call`] or
     /// [`KernelCustomCall::operation`](ryft_xla::KernelCustomCall::operation). Reconstruction uses the input types
     /// declared by the [`VerifiedKernel`]. [`KernelCustomCall::bind`](ryft_xla::KernelCustomCall::bind) can adapt an
-    /// aliased result to the placement of its input. If that changes the declared placement, reconstruction rejects the
+    /// aliased output to the placement of its input. If that changes the declared placement, reconstruction rejects the
     /// adapted operation.
     ///
     /// The call must match the verified array signature, effective input and output layouts, aliases, effects, and
@@ -338,7 +338,7 @@ impl CudaKernelCustomCallAdapter {
         self.assertions
     }
 
-    /// Resolves each logical array, in declaration order, to its custom call operand and result buffer slots.
+    /// Resolves each logical array, in declaration order, to its custom call input and output buffer slots.
     /// Read-write parameters record both slots so the handler can verify in-place aliasing at execution time.
     fn argument_bindings<Extension: KernelExtension>(
         &self,
@@ -611,18 +611,18 @@ type CudaCallSiteState = Result<CudaCallSite, FfiError>;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum CudaKernelBufferBinding {
-    /// Read-only custom call operand at the specified index.
+    /// Read-only custom call input at the specified index.
     Input(usize),
 
-    /// Write-only custom call result at the specified index.
+    /// Write-only custom call output at the specified index.
     Output(usize),
 
     /// Read-write custom call parameter aliased in place between `input` and `output`.
     ReadWrite {
-        /// Custom call operand index supplying the initial array contents.
+        /// Custom call input index supplying the initial array contents.
         input: usize,
 
-        /// Custom call result index receiving the updated array contents in place.
+        /// Custom call output index receiving the updated array contents in place.
         output: usize,
     },
 }

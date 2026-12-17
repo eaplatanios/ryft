@@ -13,7 +13,7 @@
 //!
 //! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
 //! The `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables
-//! `cuda` and `xla` and adds the cuTile compiler.
+//! `cuda` and `xla` and adds the cuTile compiler. The `mosaic` feature enables XLA and exposes `ryft::mosaic`.
 //!
 //! The `triton` feature exposes `ryft::triton`. Enable `cuda`, `rocm` or both to select the artifact backends and
 //! `xla` for their XLA integration. For example, `triton,cuda-13,rocm` lets the CUDA 13 archive compile both NVIDIA
@@ -40,6 +40,9 @@ pub use ryft_cuda as cuda;
 
 #[cfg(feature = "rocm")]
 pub use ryft_rocm as rocm;
+
+#[cfg(feature = "mosaic")]
+pub use ryft_mosaic as mosaic;
 
 #[cfg(feature = "triton")]
 pub use ryft_triton as triton;

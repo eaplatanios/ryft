@@ -495,7 +495,7 @@ pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOpe
     values
 }
 
-/// Propagates a scalar fact through one instruction. Returns `None` if the operation or its inputs leave the result
+/// Propagates a scalar fact through one instruction. Returns `None` if the operation or its inputs leave the output
 /// unknown, including when a conversion could fail its bounds check.
 fn known_scalar(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,

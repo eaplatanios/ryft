@@ -2832,7 +2832,7 @@ mod tests {
             )?;
             let bytes = values_to_bytes(&vec![0f32; 4 * length]);
             let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, bytes)?;
-            let executed = function.executable().execute(&session, input.clone()).map_err(Error::from);
+            let executed = function.executable().execute(&session, input.clone());
             let executed = executed.and_then(observe);
             let called = function.call(input.clone()).map_err(Error::from).and_then(observe);
             let caller: StagedFunction<ArrayType, ArrayType> =
@@ -2887,7 +2887,11 @@ mod tests {
         let call = CallOperation::new(0);
         let expected = "`call` carries reference state that XLA eager execution cannot lower; discharge references \
                         before lowering";
-        let bound = session.bind(Operation::Call(call.clone()), AttachedRegions::Callees(&[callee.clone()]), &inputs);
+        let bound = session.bind(
+            Operation::Call(call.clone()),
+            AttachedRegions::Callees(std::slice::from_ref(&callee)),
+            &inputs,
+        );
         assert!(matches!(bound, Err(ProgramError::UnsupportedOperation { message }) if message == expected));
         let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
         let interpreted = call.interpret(&session, &EagerInterpretationDriver::new(&regions), &inputs);
@@ -4284,7 +4288,7 @@ mod tests {
                     let observe = |output: Array| -> Result<(ArrayType, Vec<f32>), Error> {
                         Ok((output.r#type().into_owned(), values_from_bytes::<f32>(&output.copy_to_host_bytes()?)))
                     };
-                    let executed = identity.executable().execute(&session, input.clone()).map_err(Error::from);
+                    let executed = identity.executable().execute(&session, input.clone());
                     let executed = executed.and_then(observe);
                     let called = identity.call(input).map_err(Error::from).and_then(observe);
                     let expected = Ok((declared.clone(), values.to_vec()));
@@ -4331,7 +4335,11 @@ mod tests {
             let call = CallOperation::new(0);
             let mesh = DeviceMesh::new(logical_mesh, devices[..size].to_vec())?;
             let expected = (mesh, size > 1, true, vec![0, 1]);
-            let bound = session.bind(Operation::Call(call.clone()), AttachedRegions::Callees(&[callee.clone()]), &[]);
+            let bound = session.bind(
+                Operation::Call(call.clone()),
+                AttachedRegions::Callees(std::slice::from_ref(&callee)),
+                &[],
+            );
             assert_eq!(observe(bound)?, expected);
             assert_eq!(observe(call.interpret(&session, &EagerInterpretationDriver::new(&regions), &[]))?, expected);
         }
@@ -5669,12 +5677,12 @@ mod tests {
         assert_ne!(first_types, second_types);
         assert_ne!(first_types, vec![Type::from(output_type.clone())]);
         assert_eq!(first.infer_output_types(&input_types, &[])?, first_types);
-        assert_eq!(first.defined_type_identities().len(), 1);
-        let defined = first.defined_type_identities()[0].clone();
+        let defined = first.defined_type_identities();
+        assert_eq!(defined.len(), 1);
         let mut renaming = TypeIdentityRenaming::new();
-        let renamed = renaming.insert_fresh(defined.clone(), &[defined.clone()])?;
+        let renamed = renaming.insert_fresh(defined[0].clone(), &defined)?;
         let renamed_operation = first.rename_type_identities(&renaming)?;
-        assert_eq!(renamed_operation.defined_type_identities().as_ref(), [renamed.clone()]);
+        assert_eq!(renamed_operation.defined_type_identities().as_ref(), [renamed]);
         assert_eq!(
             renamed_operation.infer_output_types(&input_types, &[])?,
             first_types
@@ -7412,7 +7420,7 @@ mod tests {
         let mapped = StagedFunction::<ArrayType, ArrayType>::stage(
             |_, _, input| {
                 Ok(shard_map(
-                    |local_input| Ok(local_input.sin()?),
+                    |local_input| local_input.sin(),
                     input,
                     manual_mesh.clone(),
                     replicated.clone(),

@@ -160,7 +160,7 @@ mod tests {
         assert_eq!((&left * right.clone()).extent(), 21);
         assert_eq!((&left * &right).extent(), 21);
 
-        // Host arithmetic overflow reports operand roles rather than treating exact extents as variable names.
+        // Host arithmetic overflow reports input roles rather than treating exact extents as variable names.
         let left = DimensionValue::constant(MAX_DIMENSION_EXTENT).unwrap();
         let right = DimensionValue::constant(3).unwrap();
         assert_eq!(

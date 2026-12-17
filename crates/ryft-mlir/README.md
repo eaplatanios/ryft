@@ -12,19 +12,19 @@
 
 ---
 
-`ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
-a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.
-Each dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. They share
-a representation of operations and the values that flow between them, so compiler passes can work across dialects.
+`ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/), a
+compiler intermediate representation. In one program you can combine typed operations from several _dialects_. Each
+dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. All dialects share a
+representation of operations and the values that flow between them, so compiler passes can work across dialects.
 
 ## Example
 
-Suppose you're writing a compiler for a signal processor. It needs a function that squares three samples at a time.
-You know the shape and type of the samples. Can you build the function and check its result type before you have
-any data?
+Suppose you are writing a compiler for a signal processor. Each input is a sampled signal represented by a vector of
+three 32-bit floats. You can build a function that squares each sample and check its result type before you know any of
+the sample values.
 
-The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::mlir`. The first build may download
-the [native library][xla-sys-example], which includes MLIR and the StableHLO dialect.
+The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::mlir`. The first build may download the
+[native library][xla-sys-example], which includes MLIR and the StableHLO dialect.
 
 ```rust
 use ryft::mlir::dialects::{builtin, func, stable_hlo};
@@ -56,9 +56,9 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`samples` represents the argument of the function you're building. Passing it twice to `stable_hlo::multiply` squares
-each sample. MLIR infers the result type from the inputs. The example checks that type, verifies the module, and runs
-a simplification pass. Here is what `print!("{module}")` produces:
+`samples` stands for the vector that a caller will supply. Passing it as both operands of `stable_hlo::multiply` records
+a multiplication that squares each sample. MLIR infers the result type from the operands. The example checks that type,
+verifies the module, runs a simplification pass, and prints the resulting program.
 
 ```mlir
 module {
@@ -69,16 +69,16 @@ module {
 }
 ```
 
-The printer calls the argument `%arg0` and the product `%0`. Each is one value of type `tensor<3xf32>`, a vector of
-three 32-bit floats. When a caller supplies `[-2, 0, 3]`, the function will return `[4, 0, 9]`. The
-[PJRT example][pjrt-example] runs this program.
+The printer calls the argument `%arg0` and the product `%0`. Both have type `tensor<3xf32>`. The
+[PJRT example][pjrt-example] compiles this program for the CPU, supplies `[-2, 0, 3]`, and checks that the function
+returns `[4, 0, 9]`.
 
 ## How an MLIR Program Works
 
 ### Where Operations Live and How They Exchange Values
 
-You can read the program in two ways. **Containment** tells you which operations belong to the function.
-**Data flow** tells you what the function computes.
+You can read the program in two ways. **Containment** tells you which operations belong to the function. **Data flow**
+tells you what the function computes.
 
 ```text
 Containment                                                Data Flow
@@ -94,10 +94,12 @@ Containment                                                Data Flow
 
 An [operation][operations] can contain [regions][regions], each made up of [blocks][blocks]. A block has arguments and
 an ordered sequence of operations. Here the module's body block contains one function. The function's entry block
-contains the multiplication and the return. A [value][values] comes from a block argument or an operation result.
-`block.argument(0)?` gives you `%arg0`. Both inputs of the multiplication refer to that same value. `product.result(0)?`
-gives you the entire vector `%0`, which `func::r#return` passes back to the caller. The index counts results of the
-operation.
+contains the multiplication and the return.
+
+Each [value][values] comes from a block argument or an operation result. Follow `%arg0` from `block.argument(0)?` to
+both operands of the multiplication. The multiplication produces one result, so `product.result(0)?` gives you the
+entire vector `%0`. The index selects a result of the operation, even when that result contains many elements.
+`func::r#return` passes the vector back to the caller.
 
 ### How Dialects Fit Together
 
@@ -107,7 +109,7 @@ so they can exchange a value directly.
 
 The [`stable_hlo::multiply` constructor][stablehlo-arithmetic] loads the dialect and uses the generic `OperationBuilder`
 to request type inference. The typed operation exposes `lhs()` and `rhs()` through `MultiplyOperation`. The common
-`Operation` interface lets a tool visit operations and read their inputs, results, and attributes across dialects.
+`Operation` interface lets a tool visit operations and read their operands, results, and attributes across dialects.
 
 ### Who Owns the Program?
 
@@ -143,13 +145,13 @@ operations again after a pass that can replace or remove them.
 
 ## Further Examples
 
-- The [`dot_general` tests][stablehlo-dot] build a batched matrix multiplication and inspect which dimensions
-  identify the batch and which ones the operation contracts.
+- The [`dot_general` tests][stablehlo-dot] build a batched matrix multiplication and inspect which dimensions identify
+  the batch and which ones the operation contracts.
 - The [operation traversal tests][operations] show how to inspect a module in different orders. You can start with
   `context.parse_module` when you already have MLIR text. Keep `walk` callbacks read-only. Mutating the context during
   the walk can panic.
-- The [pass manager tests][pass-manager] build a pipeline and enable verification between passes. The
-  [dialect registry][dialect-registry] lets you choose which [dialects][dialects] a context can load.
+- The [pass manager tests][pass-manager] build a pipeline and enable verification between passes.
+  The [dialect registry][dialect-registry] lets you choose which [dialects][dialects] a context can load.
 
 [blocks]: https://docs.rs/crate/ryft-mlir/latest/source/src/blocks.rs
 [builtin-passes]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/builtin/passes.rs

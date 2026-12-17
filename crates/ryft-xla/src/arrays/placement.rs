@@ -2305,6 +2305,8 @@ fn validate_parameter_options<P: FnOnce() -> ParameterPath>(
     Ok(())
 }
 
+// Per-axis tile ranges are lists that often hold a single range, which this lint mistakes for a range to collect.
+#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -6481,7 +6483,7 @@ mod tests {
                     (memory, placed)
                 })
                 .collect::<Vec<_>>();
-            let expected: [Vec<(Memory, Result<Vec<(String, Vec<f32>)>, String>)>; 2] = [
+            let expected = [
                 vec![
                     (pinned, Ok(vec![("pinned_host".to_string(), vec![3.0, 4.0])])),
                     (unpinned, Ok(vec![("unpinned_host".to_string(), vec![3.0, 4.0])])),
@@ -6758,7 +6760,7 @@ mod tests {
                     .synchronize()
                     .unwrap_or_else(|error| panic!("rank {rank} failed to synchronize after the {step}: {error}"));
             }
-            let expected: [Vec<(usize, Option<(Vec<u64>, Vec<u64>, bool)>, Vec<(Vec<u64>, usize, usize, bool)>)>; 2] = [
+            let expected = [
                 vec![(2, Some((vec![2], vec![0], true)), vec![]), (1023, Some((vec![1023], vec![0], true)), vec![])],
                 vec![(2, None, vec![(vec![2], 8, 2, true)]), (1023, None, vec![(vec![1023], 4092, 1023, true)])],
             ];
@@ -7876,9 +7878,13 @@ mod tests {
             assert_eq!(placed.sharding(), &replicated);
             assert_eq!(
                 placed.r#type().into_owned(),
-                CoreOperation::infer_output_types(&PlaceOperation::new(device, None), &[r#type.clone()], &[])
-                    .unwrap()
-                    .remove(0),
+                CoreOperation::infer_output_types(
+                    &PlaceOperation::new(device, None),
+                    std::slice::from_ref(&r#type),
+                    &[],
+                )
+                .unwrap()
+                .remove(0),
             );
             assert_eq!(
                 placed.r#type().as_ref(),
@@ -10852,7 +10858,7 @@ mod tests {
                                 record_placement_error(&error, session.place(x.clone(), options())).unwrap_or(x)
                             },
                             input.r#type().into_owned(),
-                            &session,
+                            session,
                             CompilationOptions::new(input.mesh().clone()),
                         );
                         let compiled = match (error.take(), compiled) {
@@ -10860,7 +10866,7 @@ mod tests {
                             (None, Err(error)) => Err(error.to_string()),
                             (None, Ok(compiled)) => compiled
                                 .executable()
-                                .execute(&session, input.clone())
+                                .execute(session, input.clone())
                                 .map(|output| observe(&output))
                                 .map_err(|error| error.to_string()),
                         };
@@ -11911,7 +11917,7 @@ mod tests {
                 let source_mesh = committed.mesh().clone();
                 let bytes = [7u8, 9];
                 let target_type = r#type.clone().with_layout(layout.clone());
-                let dense = Array::from_host_buffer(&unchecked, target_type.clone(), source_mesh.clone(), None, &bytes);
+                let dense = Array::from_host_buffer(&unchecked, target_type.clone(), source_mesh.clone(), None, bytes);
                 let shard = (rank == 0).then_some((devices[0].id(), &bytes));
                 let sharded = Array::from_host_shards(&unchecked, target_type, source_mesh.clone(), None, shard);
                 let directly_placed = committed.to_placement(&unchecked, relayout.clone());
@@ -13096,7 +13102,10 @@ mod tests {
             })
         };
         let inferred = |target: PlacementRequest| {
-            PlaceOperation::new(target, None).infer_output_types(&[r#type.clone()], &[]).unwrap().remove(0)
+            PlaceOperation::new(target, None)
+                .infer_output_types(std::slice::from_ref(&r#type), &[])
+                .unwrap()
+                .remove(0)
         };
 
         // On its own device and on another device, the array keeps its logical mesh, its sharding without its pending
@@ -13168,7 +13177,10 @@ mod tests {
         assert_eq!(output.r#type().as_ref(), &r#type.clone().with_memory(pinned));
         assert_eq!(
             output.r#type().into_owned(),
-            PlaceOperation::new(target, None).infer_output_types(&[r#type.clone()], &[]).unwrap().remove(0),
+            PlaceOperation::new(target, None)
+                .infer_output_types(std::slice::from_ref(&r#type), &[])
+                .unwrap()
+                .remove(0),
         );
         assert_eq!(output.mesh(), &mesh);
         assert_eq!(output.sharding(), &sharding);

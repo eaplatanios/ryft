@@ -337,7 +337,7 @@ pub struct SessionCompilationOptions {
     /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
-    /// Default operand precision for ordinary `F32` dots, or `None` to inherit the session setting.
+    /// Default input precision for ordinary `F32` dots, or `None` to inherit the session setting.
     default_f32_dot_precision: Option<DotInputPrecision>,
 
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
@@ -359,7 +359,7 @@ impl SessionCompilationOptions {
     /// that it derives for each program (i.e., the replica and partition counts, the partitioner selection, the
     /// assignment of the program to the devices of its mesh, and the profile of
     /// [`CompilationOptions::with_feedback_directed_profile`]). On a session, use this function for settings that hold
-    /// across programs (e.g., operand precisions and environment option overrides) rather than settings of one specific
+    /// across programs (e.g., input precisions and environment option overrides) rather than settings of one specific
     /// program signature (e.g., argument layouts). Two [`SessionCompilationOptions`] are equal only if their PJRT
     /// compilation options have the same canonical encoding.
     #[inline]
@@ -400,13 +400,13 @@ impl SessionCompilationOptions {
         self
     }
 
-    /// Requests `precision` for both operands of ordinary [dots](ryft_core::DotOperation) with two `F32` inputs and
-    /// default precision. An explicit algorithm or a non-default precision on either operand takes precedence. A
+    /// Requests `precision` for both inputs of ordinary [dots](ryft_core::DotOperation) when both have type `F32` and
+    /// default precision. An explicit algorithm or a non-default precision on either input takes precedence. A
     /// session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering behavior,
     /// including when decomposed into dense dots.
     ///
     /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires full
-    /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching operand precision alone
+    /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching input precision alone
     /// does not fix the order in which a backend sums products.
     #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {

@@ -750,7 +750,7 @@ mod tests {
         let element_type = |shape: [usize; 3]| ArrayType::new_static(DataType::F4E2M1FN, shape);
         let scale_type = |shape: [usize; 3]| ArrayType::new_static(DataType::F8E4M3FN, shape);
         let input_types =
-            vec![element_type([1, 2, 32]), element_type([1, 32, 4]), scale_type([1, 2, 2]), scale_type([1, 2, 4])];
+            [element_type([1, 2, 32]), element_type([1, 32, 4]), scale_type([1, 2, 2]), scale_type([1, 2, 4])];
         let mut builder = ProgramBuilder::new();
         let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let output = builder.add_instruction(
@@ -852,7 +852,7 @@ mod tests {
         // accepts, so CUDA lowering keeps the named composite and its private decomposition.
         let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 32]);
         let scale_type = ArrayType::new_static(DataType::F8E8M0FNU, [2, 1]);
-        let input_types = vec![element_type.clone(), element_type, scale_type.clone(), scale_type];
+        let input_types = [element_type.clone(), element_type, scale_type.clone(), scale_type];
         let mut builder = ProgramBuilder::new();
         let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let output = builder.add_instruction(
@@ -924,7 +924,7 @@ mod tests {
         // `MXFP8` custom call, padding elements with zeros and scales with ones, and restores the logical row extent on
         // the result.
         let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(5))?));
-        let input_types = vec![
+        let input_types = [
             ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![rows.clone(), Dimension::Static(32)])),
             ArrayType::new_static(DataType::F8E4M3FN, [1, 32]),
             ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![rows, Dimension::Static(1)])),
@@ -1010,7 +1010,7 @@ mod tests {
                     if block_bound == 2 { Dimension::Static(1) } else { Dimension::Dynamic(blocks) },
                 ]),
             );
-            let input_types = vec![element_type.clone(), element_type, scale_type.clone(), scale_type];
+            let input_types = [element_type.clone(), element_type, scale_type.clone(), scale_type];
             let mut builder = ProgramBuilder::new();
             let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
             let output = builder.add_instruction(

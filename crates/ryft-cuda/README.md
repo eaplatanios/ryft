@@ -12,9 +12,10 @@
 
 ---
 
-`ryft-cuda` loads CUDA kernels from any producer that supplies the code, signature and launch dimensions. The framework
-calling the kernel owns the CUDA context, stream and device allocations. You can prepare artifacts on a host without
-CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linux or Windows.
+`ryft-cuda` lets you run a CUDA kernel on a stream your application already owns. The kernel can come from any compiler
+that supplies the code, signature and launch dimensions. You can package these together as a `CudaKernelArtifact` on a
+host without CUDA. To launch it, supply the CUDA context, stream and device allocations. Execution requires a CUDA 12.0
+or newer driver on 64-bit Linux or Windows.
 
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
@@ -24,10 +25,12 @@ CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linux or Windows.
 
 ## Introduction
 
-The following example describes a small PTX kernel that adds one to an unsigned integer and writes it to a device
-pointer, packaging the kernel with its argument signature and launch dimensions ready for execution. Run
-`cargo add ryft --no-default-features --features cuda` to use the launcher through `ryft::cuda`.
-This configuration requires neither PJRT nor XLA, and you can build it without the CUDA toolkit.
+Suppose you want to launch `add_one`, a PTX kernel that adds one to an unsigned integer and writes the result to device
+memory. First package the kernel so the launcher knows where to find the entry point, which arguments to expect and how
+many threads to start.
+
+Run `cargo add ryft --no-default-features --features cuda` in a Rust project to use the launcher through `ryft::cuda`.
+You can run this example without a GPU, the CUDA toolkit, PJRT or XLA. It prints `Kernel: add_one`.
 
 ```rust
 use ryft::cuda::{
@@ -73,43 +76,56 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-The artifact describes the computation. To execute it, the framework supplies the runtime resources.
+The first parameter of `add_one` holds an address. The second holds the number to increment. `CudaKernelAbi` records
+that order as a device pointer followed by a `U32` scalar. The name `example.add_one` and version `1` identify the
+producer's ABI schema. The launcher looks up the kernel by its PTX symbol `add_one`.
 
-1. **Describe the Kernel:** Construct a `CudaKernelArtifact` from cubin, fatbin, or PTX bytes, the entry point symbol,
-   target architecture, argument ABI, and grid, block, and dynamic shared memory requirements. Use
-   `with_launch_dimensions` to change those dimensions without copying or rehashing the compiled image.
-2. **Create a Launcher:** Select the required `CudaVersion` for `CudaKernelLauncher` (e.g., `CudaVersion::CUDA_12_0` or
+`CudaKernelLaunchDimensions::from_1d(1, 1)` requests one block with one thread. Every thread would write to the same
+address, so one thread is enough. For other kernels, choose the grid, block and dynamic shared memory requirements when
+you package the cubin, fatbin or PTX bytes with their entry point, target architecture and ABI. You can change the
+dimensions later with `with_launch_dimensions` without copying or rehashing the image.
+
+### Launching on an Existing Stream
+
+The [crate documentation][lib] shows how to enqueue a kernel with this signature, wait for it and shut down the
+launcher. With `add_one` and an input of `41u32`, the output allocation should contain `42u32` after the wait.
+
+1. Create a `CudaKernelLauncher` with the required `CudaVersion` (e.g., `CudaVersion::CUDA_12_0` or
    `CudaVersion::new(13, 0)?`). The launcher loads the driver dynamically and reuses cached modules and functions across
-   launches. It opts into larger per-block dynamic shared memory only when a kernel's combined static and dynamic shared
-   memory size exceeds the device's default per-block limit.
-3. **Supply Arguments and Launch:** Borrow an existing non-default stream and device allocations using `CudaStream`
-   and `CudaDevicePointer`, then build a `CudaKernelLaunch` using `From` conversions for device pointers and typed
-   `CudaScalarValue` arguments. Call the launcher's unsafe `launch` function with the artifact and launch frame.
-4. **Wait for Completion:** Synchronize through the framework that owns the stream before accessing results or releasing
-   allocations. Call `clear_context`, `clear_current_context`, or `clear` before retiring a context, or `shutdown`
-   before destroying all context owners. The [crate documentation][lib] includes an integration example showing enqueue,
-   synchronization, and shutdown.
+   launches. It opts into larger per-block dynamic shared memory only when the kernel's combined static and dynamic
+   shared memory exceeds the device's default per-block limit.
+2. Borrow an existing non-default stream and device allocation with `CudaStream` and `CudaDevicePointer`. Build a
+   `CudaKernelLaunch` with the stream and the arguments in ABI order. Use `From` conversions for device pointers and
+   typed `CudaScalarValue` arguments. Pass the artifact and frame to the launcher's unsafe `launch` function.
+3. Synchronize through the framework that owns the stream before accessing results or releasing allocations. Call
+   `clear_context`, `clear_current_context` or `clear` before retiring a context, or `shutdown` before destroying all
+   context owners.
 
 ### Execution and Ownership
 
-Artifact construction validates the declared metadata. For cubins, it checks the CUDA ELF64 header and requires both
-header tables and every file-backed segment and section to fit inside the image. For fatbins, it validates the fatbinary
-header and payload size. The producer must still vouch for the executable code and its actual kernel signature. Ordinary
-cubins support the same major and a greater or equal minor compute capability. Ordinary PTX targets require a device
-with at least the recorded compute capability and support forward Just-In-Time (JIT) compilation, and fatbins follow the
-target architecture contract declared on their `CudaKernelArtifact`. Architecture accelerated targets (i.e., `a` suffix)
-require an exact compute capability match, family targets (i.e., `f` suffix) require the same major and a greater or
-equal minor capability, and other restricted targets are delegated to CUDA. The [legacy PTX targets][targets] `sm_101`,
-`sm_101a` and `sm_101f` refer to `sm_110`, `sm_110a` and `sm_110f`, respectively. The PTX comparison also recognizes
-Thor devices that report compute capability 10.1. Refer to [NVIDIA's compatibility documentation](
-https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html) for more information.
+Artifact construction checks the declared metadata. For cubins, Ryft checks the CUDA ELF64 header and requires both
+header tables and every file-backed segment and section to fit inside the image. For fatbins, Ryft checks the fatbinary
+header and payload size. The producer must still vouch for the code and its actual signature.
+
+The device must meet the target's compute capability requirements. See [NVIDIA's compatibility guide][compatibility].
+
+- Ordinary cubins require the same major version and at least the recorded minor version.
+- Ordinary PTX supports forward just-in-time compilation on devices with at least the recorded compute capability.
+- Fatbins follow the target architecture declared on their `CudaKernelArtifact`.
+- Architecture-specific accelerated targets (suffix `a`) require an exact match. Family targets (suffix `f`) require the
+  same major version and at least the recorded minor version. CUDA handles other restricted targets.
+
+The [legacy PTX targets][targets] `sm_101`, `sm_101a` and `sm_101f` refer to `sm_110`, `sm_110a` and `sm_110f`,
+respectively. The PTX comparison also recognizes Thor devices that report compute capability 10.1.
 
 Framework integrations must provide an accurate ABI, valid memory extents, access permissions and aliasing, and correct
 stream ordering. Keep allocations and external resources alive until GPU completion. This includes a launch that returns
 `Error::Submission`, since the driver may have enqueued the kernel before reporting a failure. Retrying it could repeat
 its writes. Supported arguments are non-null device pointers and the scalar types in `CudaScalarType`. Default streams,
-optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration are outside
-this API.
+optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration are outside this
+API.
+
+### Preparing and Reusing a Launcher
 
 To reduce first-launch latency when you have a launch frame, call `unsafe { launcher.prepare(&artifact, &launch) }?`
 once during initialization. It warms the module cache, validates the arguments and uploads the private graph for
@@ -122,30 +138,37 @@ Preloading, preparation and launch reject a capturing stream before changing the
 in the context during module loading and unloading, including cleanup from a destructor. Keep modules owned by the
 launcher out of caller-owned graphs. These requirements apply across host threads.
 
-The launcher caches modules by context, device, image, symbol and dynamic shared memory size. It bounds their count and
-total image bytes per context and device. An optional trailing NUL in PTX affects neither cache identity nor the byte
-budget. Launches may retire idle modules at capacity. A capacity error means the launcher could not make space before
-enqueue. The launcher records a stream event even when CUDA reports a launch error. Once its stream events complete, the
-module is eligible for eviction. A failed event record keeps the module until explicit cleanup through `clear_context`,
-`clear_current_context`, `clear`, `shutdown`, or drop. Cold module loading and function lookup can synchronize inside
-the driver. Explicit cleanup can wait for device work and returns cleanup failures to its caller. If destroying a
-private graph or unloading a module fails, the launcher leaves remaining module storage for context teardown. Call
-`Error::take_cleanup_errors()` after teardown to inspect destructor failures.
+The launcher caches modules by context, device, image, symbol and dynamic shared memory size. It limits the number of
+modules and total image bytes per context and device. An optional trailing NUL in PTX affects neither cache identity nor
+the byte budget. At capacity, the launcher can evict idle modules. A capacity error means it could not make space before
+enqueue.
+
+The launcher records a stream event even when CUDA reports a launch error. Once all of a module's stream events
+complete, it becomes eligible for eviction. If recording fails, the module stays until explicit cleanup through
+`clear_context`, `clear_current_context`, `clear`, `shutdown`, or drop.
+
+Cold module loading and function lookup can synchronize inside the driver. Explicit cleanup can wait for device work and
+returns failures to its caller. If destroying a private graph or unloading a module fails, the launcher leaves the
+remaining module storage for context teardown. Call `Error::take_cleanup_errors()` after teardown to inspect destructor
+failures.
 
 ### Direct CUDA Graphs
 
-Use [`CudaKernelGraph::capture`][capture] when a sequence of kernel launches repeats on one explicit stream. The example
-records a gather followed by an update. Take exclusive control of the stream for capture. Both launch frames must use
-device memory from its current context. Managed, peer and host-mapped memory are unsupported. Each kernel must satisfy
-the ordinary launcher's image, ABI, memory access and ordering contracts.
+Use [`CudaKernelGraph::capture`][capture] to repeat a sequence of launches on one explicit stream. In the example, one
+kernel gathers values and a second adds them to a running total. Replaying the graph twice lets the second update see
+the total written by the first.
+
+Take exclusive control of the stream for capture. Both launch frames must use device memory from its current context.
+Managed, peer and host-mapped memory are unsupported. Each kernel must satisfy the ordinary launcher's image, ABI,
+memory access and ordering contracts.
 
 Capture prepares private modules and argument storage, records the commands, checks the node count, instantiates the
-graph, uploads it and waits on the stream. When a cuTile map needs [input snapshots](#artifact-and-abi), the graph
-reserves temporary storage once and records each copy immediately before its kernel. Each replay sees the latest values,
-including writes by earlier kernels in the graph. Each supplied launch counts once toward `kernel_count()`, even if the
-graph contains several sections and copies for it. The original artifacts and launch frames can then be released.
-Clearing the ordinary module cache leaves the graph intact. The XLA provider continues to use the ordinary launcher and
-cannot replay this graph.
+graph, uploads it and waits on the stream. When a cuTile map needs [input snapshots](#overlapping-inputs-and-outputs),
+the graph reserves temporary storage once and records each copy immediately before its kernel. Each replay sees the
+latest values, including writes by earlier kernels in the graph. Each supplied launch counts once toward
+`kernel_count()`, even if the graph contains several sections and copies for it. The original artifacts and launch
+frames can then be released. Clearing the ordinary module cache leaves the graph intact. The XLA provider continues to
+use the ordinary launcher and cannot replay this graph.
 
 Each `unsafe { graph.launch() }?` checks the context, stream and allocation identities before enqueuing work. Update
 metadata or weights at the same addresses in stream order. The caller must validate the contents, including indirect
@@ -162,8 +185,8 @@ failures during drop.
 ### Two-GPU Collectives
 
 Run `cargo add ryft --no-default-features --features cuda` to use `ryft::cuda::collectives` for a single-process
-all-gather and matrix product. If you depend on `ryft-cuda` directly, enable `collectives` on its own or through
-either `cutile` or `xla`.
+all-gather and matrix product. If you depend on `ryft-cuda` directly, enable `collectives` on its own or through either
+`cutile` or `xla`.
 
 The provider requires 64-bit Linux and loads CUDA 13, cuBLAS 13 and NCCL 2.10.3 or newer in the 2.x series on first use.
 Each GPU needs compute capability 8.0 or newer and peer access to the other. The provider retains both primary contexts
@@ -195,18 +218,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-One upload can serve repeated submissions. Awaiting publishes both results together. Cancelling or dropping the
+Here `upload([&a, &b], [&b, &a])` gives rank 0 a left shard of ones and a right shard of twos. Rank 1 gets the reverse.
+Gathering the left shards stacks 128 rows of ones above 128 rows of twos. Each rank multiplies that `[256, 128]` matrix
+by its own `[128, 128]` right shard. The first entry on rank 0 is the sum of 128 products of 1 and 2, or 256. Change the
+rank in `download` to 1 and the first entry becomes 128.
+
+One upload can serve repeated submissions. Awaiting publishes both results together. Canceling or dropping the
 submission waits and discards both results. A new upload invalidates earlier generations. If completion cannot be
 confirmed, discard the provider. It retains the affected resources until process exit. The 30-second progress limit
 covers polling after enqueue. It cannot interrupt a vendor call.
 
 ### Peer Access in cuTile Kernels
 
+Use the peer launcher when your own cuTile kernel needs data from another GPU. It uses the CUDA driver directly and
+requires 64-bit Linux, CUDA 13, NVLink peer access between every pair, virtual memory support and matching compute
+capability 10.0 or 10.3. Check the fabric before calling the unsafe constructor and supply only trusted code.
+
 With `cutile`, a `#[kernel]` can read another GPU's input with `#[input(peer = local)]` or write a complete result on
 that GPU with `#[output(peer, ...)]`. The two devices run the same body. Each input stays immutable and each output has
 one writer. A kernel cannot consume a result that its peer is still producing.
 
-For repeated reads, add `chunk_elements` to each peer input to stage. For example,
+For repeated reads, add `chunk_elements` to each peer input you want to stage. In this example, each chunk holds 4,096
+elements.
+
 `#[input(peer = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]` assigns one producer per row. A
 consumer checks the 16 flags for its complete window once. It uses the local copy only if all 16 are ready. Otherwise,
 it reads the immutable peer input immediately. For a window that spans parts of several rows, each contiguous run must
@@ -214,27 +248,31 @@ contain whole chunks. The consumer checks only the flags for those runs. When st
 only if every required chunk of every input is ready. Each GPU needs an extra copy of each staged input and one
 four-byte flag per chunk. Each copy tile and the combined set of flags checked by a consumer must fit in 64 KiB.
 
+#### Gathering Shards
+
 Use `#[input(gather = left)]` to read both shards in rank order. For a larger group, pass the number of GPUs explicitly,
-for example `#[input(gather = left, ranks = 4)]`. The leading dimension of the result is the shard's leading dimension
-times the number of GPUs. Each shard must occupy a multiple of 16 bytes. The launcher uploads the local input into its
+for example `#[input(gather = left, ranks = 4)]`. The leading extent of the result is the shard's leading extent times
+the number of GPUs. Each shard must occupy a multiple of 16 bytes. The launcher uploads the local input into its
 position in the gathered array. Each submission copies the missing shards before their first use. After completion,
 `download` returns the gathered array before the declared outputs on each GPU. Groups of three through eight GPUs
 support one such gather without any other peer bindings.
 
 For one unchunked gather, use `Options::with_per_shard_launches(true)` to overlap computation with communication.
 `PeerKernel::programs_per_shard()` checks that the parallel grid partitions into equal ranges in rank order and that
-each declared gather window stays inside its range's shard. Each GPU starts with its local range while a second
-stream copies missing shards. The launcher submits one copy per GPU per round. Each GPU starts with the next rank in
-device-list order and wraps around, so each round reads from every source once. Each remaining launch waits only for
-its own transfer and can run during the next copy. The gathered array keeps its original rank order.
+each declared gather window stays inside its range's shard. Each GPU starts with its local range while a second stream
+copies missing shards. The launcher submits one copy per GPU per round. Each GPU starts with the next rank in
+device-list order and wraps around, so each round reads from every source once. Each remaining launch waits only for its
+own transfer and can run during the next copy. The gathered array keeps its original rank order.
 
 Use `submit_with_schedule(inputs, CudaCollectiveSchedule::Serial)` to compare the same kernel with all copies issued
 first on each GPU. Compilation rejects per-shard launches if it cannot prove that the ranges are independent.
 
-On a pair, add `chunk_elements` to copy during execution, for example
+On two GPUs, add `chunk_elements` to a gathered input to copy data while the kernel runs. For instance, you can use
 `#[input(gather = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]`. Each shard must contain complete
 windows. Each chunk in the combined array needs a four-byte flag. The local half starts ready. If a remote window is
 late, the same elements are available in the peer's immutable half.
+
+#### Summing Inputs and Replicating Outputs
 
 To read an elementwise sum on two to eight GPUs, use `#[input(sum = counts, ranks = 4)]` with an `I32` or `U32` input
 named `counts`. Each load adds the corresponding values across the group modulo 2³². Each GPU receives only its declared
@@ -250,15 +288,15 @@ occupying a multiple of 16 bytes are supported. The multicast output must be the
 the output or alias its storage with an input. The launcher keeps each local mapping for readback and uses it only after
 all writing grids have completed.
 
+#### Running the Peer Kernel
+
 Pass the local input types to the kernel's `definition` function. Compile the resulting `PeerKernel` with
 `Compiler::compile_peer` for the default options or `Compiler::compile_peer_with_options` to supply the same cuTile
-settings for all ranks. Use `collectives::CudaPeerKernel` to upload the local arrays, submit work and download the
-results. Await completion before reading any rank's outputs. The launcher uses the CUDA driver directly and requires
-64-bit Linux, CUDA 13 and NVLink peer access between every pair, with virtual memory support and matching compute
-capability 10.0 or 10.3. Check the fabric before calling the unsafe constructor and supply only trusted code. Keep all
-primary contexts free of resets and stream capture until shutdown. Cancelling or dropping a submission drains all ranks
-and discards their results. If completion is unknown, discard the session. The launcher retains its allocations and
-mappings until process exit in that case.
+settings for all ranks. Use `collectives::CudaPeerKernel` to upload the local arrays, submit work and download results.
+
+Await completion before reading any rank's outputs. Keep all primary contexts free of resets and stream capture until
+shutdown. Canceling or dropping a submission drains all ranks and discards their results. If completion is unknown,
+discard the session. The launcher retains its allocations and mappings until process exit in that case.
 
 ### XLA Integration
 
@@ -267,8 +305,8 @@ Enable `cuda-12` or `cuda-13` on `ryft` to select the corresponding CUDA PJRT pl
 directly.
 
 For ordinary `#[kernel]` calls, the cuTile and Triton compiler bindings supply the CUDA launcher automatically. The
-[cuTile example][example] selects the compiler for one compilation. Use `Session::builder().kernel_compiler(binding)`
-to select it for the entire session.
+[cuTile example][example] selects the compiler for one compilation. Use `Session::builder().kernel_compiler(binding)` to
+select it for the entire session.
 
 Use `ryft::cuda::xla::CudaKernelCustomCallAdapter` to describe an existing artifact as an XLA custom call. For trusted
 raw calls and executables restored from bytes, install the handler through `RuntimeExtensions` using
@@ -290,29 +328,18 @@ destructor failures.
 
 ## cuTile Compilation
 
-`ryft::cuda::kernels::cutile` lowers verified portable `ryft::kernels` definitions to Tile IR bytecode and normally
-compiles it with `tileiras`, the CUDA toolkit's Tile IR assembler. A caller can also bind a complete PTX entry point
-to the same kernel and compile it with the companion `ptxas` assembler. The Tile IR lowering uses NVIDIA's
-[`cutile-ir`][cutile-ir] crate, so neither Python nor the cuTile Python distribution is involved. This optional module
-owns the lowering, compiler admission, tool isolation, and the Ryft manifest. It reuses this crate's producer-neutral
-artifacts and launcher without depending on XLA, PJRT, or MLIR.
+Use `ryft::cuda::kernels::cutile` to turn a verified `ryft::kernels` definition into a cubin and its argument bindings.
+By default, Ryft lowers the kernel to Tile IR bytecode with NVIDIA's [`cutile-ir`][cutile-ir] crate and invokes the CUDA
+toolkit's `tileiras` assembler. You can also [bind a complete PTX entry point](#binding-a-ptx-implementation) to the
+same kernel and compile it with `ptxas`. Both paths use the same artifacts and launcher. The cuTile module checks which
+kernels it can compile, isolates the tools and records the result in a manifest. It needs no Python, cuTile Python
+distribution, XLA, PJRT or MLIR.
 
 Run `cargo add ryft --features cutile` to compile new kernels and restore existing ones. This feature also enables
 `cuda` and `xla`, including `ryft::cuda::xla::CuTileCustomCallAdapter` for embedding cuTile artifacts in XLA programs.
 Building the crate, validating manifests, and loading or launching precompiled kernels require no toolkit. To compile a
 new cubin, use a [compatible assembler installation](#installation-and-identity) on Linux or 64-bit Windows. For
 standalone compilation without XLA, use `cargo add ryft-cuda --features cutile` and import `ryft_cuda::kernels::cutile`.
-
-The `cutile::blackwell` module helps build explicit PTX implementations. `Warps::compute` supports warp matrix
-instructions on `sm_100`, `sm_120` and `sm_121` with `F16` or `BF16` inputs and `F32` accumulation. `Warps::MATRIX`
-uses a separate issuer and copy warp for `sm_100a` tensor-memory pipelines. `Ring` manages shared tile offsets and
-completion barriers. Choose the layout, operand precision, synchronization and schedule for the target device.
-
-Use `PtxKernel::abi` to derive the argument types. Check the entire kernel definition, memory accesses, alignment
-and synchronization before calling unsafe `PtxKernel::bind` or `PtxKernel::bind_peer`. A matching signature alone
-cannot establish that the implementation computes the requested result. Pass the binding to `Options::with_ptx`
-and supply it again when restoring the binary. Keep ordinary Tile IR as a separate candidate when the device lacks
-the required instructions or another schedule performs better.
 
 For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.
@@ -373,13 +400,16 @@ in each case. Both implementations passed the same device checks for all four re
 Use CUDA 13.3 or newer for local kernels and CUDA 13.5 or newer for peer kernels. Install the toolkit or the matching
 `nvidia-cuda-tileiras`, `nvidia-cuda-nvcc` and `nvidia-nvvm` wheels in one Python environment. The assembler looks for
 `ptxas` beside it and NVVM in the same installation. On Windows, the toolkit provides `bin\tileiras.exe`,
-`bin\ptxas.exe` and `nvvm\bin\x64\nvvm64_40_0.dll`. The wheels place the DLL in `nvidia\cu13\bin\x86_64`.
-On Linux the library is in `nvvm/lib64` or `lib`.
+`bin\ptxas.exe` and `nvvm\bin\x64\nvvm64_40_0.dll`. The wheels place the DLL in `nvidia\cu13\bin\x86_64`. On Linux the
+library is in `nvvm/lib64` or `lib`.
 
-Pass the assembler path to `Compiler::new` or use `Compiler::from_env`. The latter honors `RYFT_CUTILE_TILEIRAS` and
-then `CUTILE_TILEIRAS_PATH` even if the file is missing. Otherwise, it searches active Python and Conda environments,
-then `CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH` (set by the Windows installer), then the default toolkit directory
-and finally `PATH`.
+Pass the path to `tileiras` to `Compiler::new` to select an installation. For automatic discovery, use
+`Compiler::from_env`. It checks `RYFT_CUTILE_TILEIRAS` first and `CUTILE_TILEIRAS_PATH` second. The first override wins
+even if the file is missing. If neither is set, the compiler searches active Python and Conda environments, then
+`CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH` (set by the Windows installer), then the default toolkit directory and
+finally `PATH`.
+
+#### Reusing a Compiler Configuration
 
 Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
 the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
@@ -390,21 +420,23 @@ any clone is in use. Subsequent probes compare the installed files with the meta
 Compilation checks again before returning the artifact. These checks can detect replacements but cannot make updates
 atomic. Construct a new `Compiler` after an update.
 
-`lowering_sha256()` hashes the Rust lowering sources, Tile IR contract, shared kernel analyses and block geometry.
-It ignores comments and whitespace between Rust tokens in both the lowering and the shared analyses. The compiler
-records this digest in every configuration key. A change to the digest invalidates cuTile manifests and ahead-of-time
-bindings and causes a cache miss for schedule measurements. An explicit PTX binding has its own digest covering the
-source, symbol, target, logical kernel, peer bindings, launch dimensions and tensor map arguments.
+`lowering_sha256()` hashes the Rust lowering sources, Tile IR contract, shared kernel analyses and block geometry. It
+ignores comments and whitespace between Rust tokens in both the lowering and the shared analyses. The compiler records
+this digest in every configuration key. A change to the digest invalidates cuTile manifests and ahead-of-time bindings
+and causes a cache miss for schedule measurements. An explicit PTX binding has its own digest covering the source,
+symbol, target, logical kernel, peer bindings, launch dimensions and tensor map arguments.
 
 To recreate a binding without an installed compiler, pass the saved configuration key or the key from a restored
 manifest's `CompiledKernel::configuration_key()` to `Compiler::from_configuration`. Both configuration and manifest
 restoration require an exact match with the current lowering digest.
 
-The configuration key records the persistent worker bound, shard policy and Tile IR options. Pipeline depth,
-buffering hints, process deadlines and cancellation leave the key unchanged. When [choosing a schedule][schedules],
-use the compiler report and code generation key to skip equivalent candidates. Each tool runs with a search path
-restricted to its own directory and a private temporary directory. Local kernels use Tile IR version `13.3` and peer
-kernels use version `13.5`.
+The configuration key records the persistent worker bound, shard policy and Tile IR options. Pipeline depth, buffering
+hints, process deadlines and cancellation leave the key unchanged. When [choosing a schedule][schedules], use the
+compiler report and code generation key to skip equivalent candidates. Each tool runs with a search path restricted to
+its own directory and a private temporary directory. Local kernels use Tile IR version `13.3` and peer kernels use
+version `13.5`.
+
+#### Choosing a Target
 
 The compiler admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
@@ -426,6 +458,8 @@ An array argument index refers to the canonical kernel parameter order. The exec
 parameters to inputs and writable parameters to results, retaining its ordinary input liveness and alias policy.
 Zero-sized external arrays are rejected before compilation because the shared runtime does not admit null CUDA pointers.
 A grid with a zero extent over non-empty arrays remains a valid no-op.
+
+#### Overlapping Inputs and Outputs
 
 Within a block, the Tile IR lowering treats all parameters as potentially aliased and uses tokens to order loads after
 the last store, atomic update or acquire. A staged producer uses system release after copying its chunk. The consumer
@@ -449,16 +483,17 @@ retains both graphs when alternating between two synchronized streams. Additiona
 idle graphs. Device buffers only need to outlive their own asynchronous work.
 
 The graph allocates temporary storage before the first copy and frees it after the last kernel. CUDA can reuse the
-backing memory across stream waits without changing the application's memory pool settings. The separate
-[CUDA graph memory pool][graph-memory] can retain memory after graph destruction. If the required graph operations are
-unavailable or a launch needs more storage than the graph provides, the launcher issues the ordered copies and kernels
-directly.
+backing memory across stream waits without changing the application's memory pool settings. The separate [CUDA graph
+memory pool][graph-memory] can retain memory after graph destruction. If the required graph operations are unavailable
+or a launch needs more storage than the graph provides, the launcher issues the ordered copies and kernels directly.
 
 Temporary copies require stream-ordered allocation. Keep conflicting submissions off the stream until the launcher has
 enqueued all copies and sections. Use the artifact from `CompiledKernel` so the runtime has the array bounds. A raw
 cubin and flattened ABI alone lack that information. Use a single virtual mapping of any shared storage because distinct
 device addresses can conceal physical aliases. For explicit grids, the caller still controls the partition and must
 order conflicting accesses across blocks.
+
+#### Tuning the Launch
 
 Dense row-major storage has no internal element aliases. Ordinary local Tile IR programs assume one-byte address
 alignment. CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation,
@@ -472,23 +507,13 @@ resource allocation.
 For an explicit nonempty grid without staged transfers, `KernelSchedule::with_persistent_workers` caps the number of
 blocks in each launch. Each block visits its original logical programs in cyclic order. For example, four workers
 processing six programs visit `[0, 4]`, `[1, 5]`, `[2]` and `[3]`. Per-shard launches add a final signed `i32` argument
-that gives the first logical program index in the shard. Check `compiled.artifact().launch_dimensions().grid()` for
-the actual block count.
+that gives the first logical program index in the shard. Check `compiled.artifact().launch_dimensions().grid()` for the
+actual block count.
 
-Use `#[kernel(extension = TileIntrinsic)]` with `fma(left, right, addend)` for a single rounded F32 operation or
-`mma(left, right, accumulator)` for F16 or BF16 matrices with native F32 accumulation. The helpers live in
+Use `#[kernel(extension = TileIntrinsic)]` with `fma(left, right, addend)` for a single rounded `F32` operation or
+`mma(left, right, accumulator)` for `F16` or `BF16` matrices with native `F32` accumulation. The helpers live in
 `ryft::cuda::kernels::cutile`. The compiler checks the types and effects of custom `CuTileExtension` implementations
 before emitting the same instructions.
-
-For a complete hand-written kernel, build a `CudaKernelArtifact` with `CudaArtifactFormat::Ptx`, the bytes from
-`include_bytes!("kernel.ptx")`, the entry symbol, target, launch dimensions and `PtxKernel::abi`. Bind it using
-`PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition. Both functions are unsafe.
-A per-shard entry can request tensor maps for read-only F16, BF16 or F32 matrices. Use
-`PtxTensorMap::new(parameter, [rows, columns])` for each transfer. The launcher supplies the map pointers in declaration
-order immediately before the shard offset. The caller must ensure that the implementation respects the declared ABI,
-memory accesses, synchronization and numerical semantics for every admitted input. Pass the binding to
-`Options::with_ptx` and keep the default Tile IR implementation as a separate candidate for qualification and tuning.
-Restore the native artifact with `from_manifest_with_ptx` and the same binding.
 
 For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive tile products per iteration and keeps
 their additions in order. An odd number of tiles leaves a final iteration with just one product. Try
@@ -501,6 +526,29 @@ a kernel whose first two parameters are the left and right matrices, `Options::w
 load the right matrix through element pointers. The left tile remains eligible for a partition load. This gives the
 assembler a choice of copy instructions that can overlap with independent products. Measure each combination on the
 target device. The compiler can choose a different occupancy, and larger groups can increase register pressure.
+
+#### Binding a PTX Implementation
+
+The `cutile::blackwell` module helps build explicit PTX implementations. `Warps::compute` supports warp matrix
+instructions on `sm_100`, `sm_120` and `sm_121` with `F16` or `BF16` inputs and `F32` accumulation. `Warps::MATRIX` uses
+a separate issuer and copy warp for `sm_100a` tensor-memory pipelines. `Ring` manages shared tile offsets and completion
+barriers. Choose the layout, operand precision, synchronization and schedule for the target device.
+
+To use a hand-written kernel, build a `CudaKernelArtifact` with `CudaArtifactFormat::Ptx`, the bytes from
+`include_bytes!("kernel.ptx")`, the entry symbol, target, launch dimensions and the ABI derived by `PtxKernel::abi`. A
+per-shard entry can request tensor maps for read-only `F16`, `BF16` or `F32` matrices. Create one map per transfer with
+`PtxTensorMap::new(parameter, [rows, columns])`. The launcher supplies the map pointers in declaration order immediately
+before the shard offset.
+
+Before calling unsafe `PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition, check the
+implementation against the entire kernel definition. A matching signature alone cannot establish that the implementation
+respects the declared ABI, memory accesses, alignment, synchronization and numerical semantics for every admitted input.
+
+Pass the binding to `Options::with_ptx`. Keep Tile IR as a separate candidate for qualification and tuning in case the
+device lacks the required instructions or another schedule performs better. To restore the native artifact, pass the
+same binding to `from_manifest_with_ptx`.
+
+#### Restoring an Artifact
 
 Manifest restoration derives logical parameter types from the supplied verified kernel. It reconstructs the physical
 ABI, admission and emitted Tile IR or PTX, then checks the semantic identity, source digest, producer metadata, launch
@@ -536,7 +584,7 @@ one row. The kernel still takes full arrays. An explicit grid gives the caller c
 
 | Area       | Operations and limits                                                                                   |
 |------------|---------------------------------------------------------------------------------------------------------|
-| Values     | `Boolean`, `I8`/`U8`, `I16`/`U16`, `I32`/`U32`, `I64`/`U64`.                                            |
+| Values     | Boolean, `I8`/`U8`, `I16`/`U16`, `I32`/`U32`, `I64`/`U64`.                                              |
 | Floats     | `F8E4M3FN`/`F8E5M2` on `sm_90`+, `F16`/`BF16`, `F32`/`F64`.                                             |
 | Arithmetic | Add, subtract, saturating subtract, multiply, total integer/float divide/remainder, negate, abs, sign.  |
 | Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
@@ -552,8 +600,8 @@ present, otherwise the lowest index of a maximum. Positive and negative zero tie
 Inclusive scans work in both directions. Floating-point sum scans use negative zero as the identity so a leading
 negative zero keeps its sign, including at the end of a reverse scan. Floating-point minimum and maximum scans and
 reductions over one or more axes propagate NaNs and return a canonical quiet NaN. An empty list of reduction axes
-preserves the input unchanged. The [paged attention example][decoder] uses `BF16` operands and requests `F32`
-accumulation explicitly for both matrix products.
+preserves the input unchanged. The [paged attention example][decoder] uses `BF16` inputs and requests `F32` accumulation
+explicitly for both matrix products.
 
 Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice. A
 negative index adds the axis extent once, then the index is clamped to the view's bounds. For example, choosing row `-1`
@@ -564,9 +612,9 @@ window.
 The compiler promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts whole
 reads and writes of dense row-major `F16`, `BF16` and `F32` device arrays without sharding, with alignment up to 16
 bytes and the same tile limits as other arrays. A copy from an in-bounds read-only parameter window can select static
-indices or unit-stride slices. The compiler applies the selections with the original strides at issue and publishes
-the snapshot at the matching wait. It masks padding and makes no guarantee of hardware overlap. It declines promotion
-for scratch views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets
+indices or unit-stride slices. The compiler applies the selections with the original strides at issue and publishes the
+snapshot at the matching wait. It masks padding and makes no guarantee of hardware overlap. It declines promotion for
+scratch views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets
 because the compiler cannot certify its physical allocation.
 
 Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
@@ -574,11 +622,13 @@ bounds. It checks the element type, recognizes a constant or uses a signed `i64`
 strict upper test and a safe unit increment. It also accepts `step * stride + offset` with constant `i64` coefficients
 when the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
 arithmetic. The compiler rejects unproved conversions and standalone assertions because native code cannot reliably
-propagate failure. XLA preserves ordered assertion tokens even for proved conversions. These tokens do not consume
-CUDA kernel arguments.
+propagate failure. XLA preserves ordered assertion tokens even for proved conversions. These tokens do not consume CUDA
+kernel arguments.
 
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
+
+#### Device Verification
 
 On December 13, 2026, the DGX Spark (`sm_121`) ran the experimental cuTile suite with `tileiras` 13.3.36 and the CUDA 13
 PJRT plugin. Device readback matched the host oracles, including the `FP8` overflow conversions, special values of
@@ -587,13 +637,14 @@ PJRT plugin. Device readback matched the host oracles, including the `FP8` overf
 manual shard map and execution after reloading a serialized program. Other admitted targets still need device
 qualification.
 
-The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
-[CUDA Tile launch contract][launch], and [cuTile data model][data].
+The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export], [CUDA Tile launch
+contract][launch], and [cuTile data model][data].
 
 ## Verification
 
-Portable unit tests exercise the real driver adapter through function pointer stubs, the bootstrap resolver, artifact
-validation, the layout of every scalar argument, and cache concurrency and cleanup failures.
+Run the following checks from a Ryft checkout. Portable unit tests exercise the real driver adapter through function
+pointer stubs, the bootstrap resolver, artifact validation, the layout of every scalar argument, and cache concurrency
+and cleanup failures.
 
 ```sh
 cargo test -p ryft-cuda --lib
@@ -604,8 +655,8 @@ cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D wa
 cargo +nightly fmt -p ryft-cuda --check
 ```
 
-To test discovery, assembly and manifest restoration with an installed toolkit on Linux or Windows, run this test.
-It targets `sm_121` and requires no GPU.
+To test discovery, assembly and manifest restoration with an installed toolkit on Linux or Windows, run this test. It
+targets `sm_121` and requires no GPU.
 
 ```sh
 cargo test -p ryft-cuda --features cutile --lib test_compiler_compile_installed_toolchain -- --ignored
@@ -647,18 +698,19 @@ Set `CUDA_NVCC` to the pinned compiler for the real driver cubin test above.
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
   cargo test -p ryft-cuda --features cutile,cuda-13 --lib xla::
 RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
-  cargo run -p ryft --features cutile,cuda-13 --example cutile_kernel
+  cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
 ```
 
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
+[compatibility]: https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html
 [cutile-ir]: https://crates.io/crates/cutile-ir
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
-[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
-[example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [graph-memory]:
   https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#physical-memory-footprint
 [launch]: https://github.com/NVIDIA/cuda-tile

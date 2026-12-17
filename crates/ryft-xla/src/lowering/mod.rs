@@ -594,7 +594,7 @@ pub(crate) mod tests {
         let lowered = staged.clone().into_inner().lower(&session).map_err(|error| error.to_string())?;
         let module = lowered.lowered_program().stable_hlo().to_string();
         let top_level = session.compile_staged_function(staged).map_err(|error| error.to_string())?;
-        let output_type = <&ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
+        let output_type = top_level.output_types()[0].clone();
         let scanned: CompiledFunction<Vec<ArrayType>, ArrayType> = compile(
             |inputs: Vec<ArrayCompilationTracer>| {
                 let carry = inputs.into_iter().map(ArrayCompilationTracer::into_value).collect::<Vec<_>>();

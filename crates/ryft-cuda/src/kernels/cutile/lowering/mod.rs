@@ -35,10 +35,10 @@
 //! retains the source's offsets and strides. Promotion requests no explicit device allocation and makes no guarantee of
 //! hardware overlap.
 //!
-//! A dot lowers to one rank-2 or batched rank-3 matrix multiply-accumulate after permuting its batching, result, and
+//! A dot lowers to one rank-2 or batched rank-3 matrix multiply-accumulate after permuting its batching, output, and
 //! contracting axes into canonical order and flattening power-of-two axis groups. Narrow floating-point contractions
 //! (e.g., `f8e4m3fn`, `f8e5m2`, `bf16`, and `f16`) accumulate in `f32` by default and round once to the output element
-//! type. Supported [`DotPrecision`] configurations select the operand precision (including `tf32`) and accumulator
+//! type. Supported [`DotPrecision`] configurations select the input precision (including `tf32`) and accumulator
 //! type. A request for `bf16` accumulation uses an `f32` accumulator and rounds the completed contraction to `bf16`
 //! before converting it to the output element type.
 //!
@@ -689,7 +689,7 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
         Self { region, producers }
     }
 
-    /// Returns the portable array operation producing `value` and its operands.
+    /// Returns the portable array operation producing `value` and its input IDs.
     fn array(&self, value: AtomId) -> Option<(&ArrayOperation<Array>, &[AtomId])> {
         let producer = self.producers[value.index()]?;
         let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = producer.operation() else {
@@ -747,11 +747,11 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
     /// clamp. A wrapped index could otherwise address an earlier tile.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
         let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
-            let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
+            let Some((ArrayOperation::Compare(compare), input_ids)) = self.array(*predicate) else {
                 return false;
             };
             if compare.direction() != ComparisonDirection::LessThan
-                || operands != [*left, *right]
+                || input_ids != [*left, *right]
                 || self.region.atoms()[left.index()].r#type() != self.region.atoms()[right.index()].r#type()
             {
                 return false;
@@ -792,7 +792,7 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
     }
 
     /// Evaluates a monotone chain of signed 64-bit operations at one endpoint of a counted range. Each operation
-    /// has a constant operand. Division also requires that the constant be a positive divisor. Check each
+    /// has a constant input. Division also requires that the constant be a positive divisor. Check each
     /// intermediate in program order before accepting the final value.
     fn induction_value(&self, index: AtomId, value: i64, remaining: usize) -> Option<i64> {
         if self.region.input_ids().first() == Some(&index) {
@@ -1936,8 +1936,7 @@ impl Lowering {
         let target = element(operation.name(), data_type)?;
         let physical = physical_shape(&shape);
 
-        // Core chooses the common element type of the operands of promoting operations, and each operand converts to it
-        // at every use.
+        // For operations that promote their inputs, convert each input to the common element type chosen by core.
         let sources = types.iter().map(ArrayType::data_type).collect::<Vec<_>>();
         let mut targets = sources.clone();
         if matches!(operation, ArrayOperation::Pow(_)) {
@@ -1973,7 +1972,7 @@ impl Lowering {
             }
         }
 
-        // The verifier checks arity. Convert operands in order only when an operation consumes them, after checking its
+        // The verifier checks arity. Convert inputs to Tile IR operands on demand after checking the operation's
         // attributes. Reductions and contractions apply their own conversions.
         let mut operands = inputs
             .iter()
@@ -2253,7 +2252,7 @@ impl Lowering {
             if maximum { self.function.or(left, right) } else { self.function.and(left, right) }
         } else if data_type.is_floating_point() {
             // Tile IR extrema return the non-NaN operand when one operand is NaN, whereas canonical extrema propagate
-            // NaN from either operand without re-emitting the inputs.
+            // NaN from either input without re-emitting it.
             let left_nan = self.function.compare(ComparisonDirection::NotEqual, left, left, sign)?;
             let right_nan = self.function.compare(ComparisonDirection::NotEqual, right, right, sign)?;
             let extremum = if maximum {
@@ -2465,17 +2464,17 @@ impl Lowering {
             return Err(unsupported(operation, "array operation or shape is outside the cuTile subset"));
         }
 
-        let (operand_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) =
+        let (input_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) =
             dot_precision(dot, sources, data_type)?;
 
         // Only physical padding needs a mask. A full tile already contains the author's chosen values for any
         // out-of-bounds loads. Preserve them and keep the contraction and accumulator precision unchanged.
         let mut operand = |index: usize, shape: &[usize]| {
-            let mut value = self.converted(operation, inputs[index], sources[index], operand_data_type)?;
+            let mut value = self.converted(operation, inputs[index], sources[index], input_data_type)?;
             if shape.iter().any(|extent| !extent.is_power_of_two()) {
                 let mask = self.shape_mask(shape)?;
                 let valid = self.emit(&mask)?;
-                let zero = self.function.scalar(element(operation, operand_data_type)?, 0)?;
+                let zero = self.function.scalar(element(operation, input_data_type)?, 0)?;
                 value = self.function.select(valid, value, zero)?;
             }
             if mma_input_scalar == ScalarType::TF32 {
@@ -2556,7 +2555,7 @@ impl Lowering {
     }
 }
 
-/// Returns the logical operand type, native operand and accumulator types, and rounding type for an admitted
+/// Returns the logical input type, native operand and accumulator types, and rounding type for an admitted
 /// contraction. Use the same precision policy for diagnostics and Tile IR construction.
 pub(super) fn dot_precision(
     dot: &DotOperation,
@@ -4970,7 +4969,7 @@ mod tests {
             assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 8 { 6 } else { 0 });
             assert_eq!(module.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 0 } else { 6 });
 
-            // The right operand uses pointers. An incomplete left tile must keep its mask too. Independent loads across
+            // The right input uses pointers. An incomplete left tile must keep its mask too. Independent loads across
             // the two products in the first group all depend on the same preceding store token.
             let options = Options::default().with_pointer_loads([1]);
             let verified = definition.verify().unwrap();
@@ -8348,7 +8347,7 @@ mod tests {
             "},
         );
 
-        // NaN-propagating floating-point extrema evaluate each operand expression once instead of re-emitting it.
+        // NaN-propagating floating-point extrema evaluate each input expression once instead of re-emitting it.
         let scalar_f32 = ArrayType::scalar(DataType::F32);
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),

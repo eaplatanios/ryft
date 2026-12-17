@@ -465,7 +465,7 @@ mod tests {
             destination.store([1i32], source.load([1i32]));
         }
 
-        /// The two `BF16` inputs and `F32` result must preserve their distinct logical types in physical order.
+        /// The two `BF16` inputs and `F32` output must preserve their distinct logical types in physical order.
         #[kernel(crate = "ryft_kernels")]
         fn product(
             #[input(data_type = BF16, rank = 2)] left: &Array,

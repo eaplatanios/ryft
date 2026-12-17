@@ -1414,7 +1414,7 @@ mod tests {
                                         let x = ValueProjection::<ArrayType>::into_projected(x)?;
                                         Ok((x.clone() + x).into_value())
                                     },
-                                    |x| Ok(x),
+                                    Ok,
                                     x.into_value(),
                                 )
                                 .unwrap();

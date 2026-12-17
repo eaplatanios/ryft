@@ -41,8 +41,8 @@ extents, or explicit dense-buffer kernel contracts. Use the owning transform's c
   required by the batching policy. Preserve the corresponding output identities and checks when adapting their boundary.
   Do not inline rematerialization or custom derivative regions merely to bypass a boundary limitation.
 - Arrays remain rectangular. Reject a shape that depends on mapped data before staging operations that would need
-  per-item extents. Explicit kernels may consume dense padded buffers and ordinary size arrays under their own contracts;
-  those size arrays do not become type-system or batching-carrier metadata.
+  per-item extents. Explicit kernels may consume dense padded buffers and ordinary size arrays under their own
+  contracts. Those size arrays do not become type-system or batching-carrier metadata.
 
 For generic transform-policy changes, also apply the custom-policy and operation-family compatibility checks in
 [Capabilities and providers](capabilities.md#domain-dispatch).

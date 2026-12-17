@@ -3140,8 +3140,8 @@ fn compute_agreement_key(profile_key: &[u8], mesh: &DeviceMesh) -> [u8; 32] {
     let devices = mesh.devices();
     hasher.update((devices.len() as u64).to_le_bytes());
     for device in devices {
-        hasher.update(&(device.id() as u64).to_le_bytes());
-        hasher.update(&(device.process_index() as u64).to_le_bytes());
+        hasher.update((device.id() as u64).to_le_bytes());
+        hasher.update((device.process_index() as u64).to_le_bytes());
     }
     hasher.finalize().into()
 }
@@ -6213,7 +6213,7 @@ mod tests {
             let follower_error =
                 follower.execute_async(&follower.state.creation_session, Vec::new()).r#await().unwrap_err();
             assert_eq!(
-                matches!(leader_error, Error::Execution(ExecutionError::ExecutableClientMismatch { .. })),
+                matches!(leader_error, Error::Execution(ExecutionError::ExecutableClientMismatch)),
                 !lookup_fails,
             );
             assert_eq!(follower_error, Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 }));
@@ -6242,7 +6242,7 @@ mod tests {
         // its earlier call will be submitted, so it stops the agreement at its next call. Without that, the processes
         // would commit at different calls, and the earlier call would fail only after they did.
         let (records, leader, follower) = warmed_up_processes(&|exchange| Arc::new(exchange));
-        let (dispatch, _, earlier_call) = follower.claim_execution_dispatch(false).unwrap();
+        let (dispatch, _, _earlier_call) = follower.claim_execution_dispatch(false).unwrap();
         assert_eq!(dispatch, ProfileGuidedProgramDispatch::Baseline);
         assert_eq!(unsubmitted_calls(&follower), 1);
         assert_eq!(leader.claim_submitted_dispatch(true).unwrap().0, ProfileGuidedProgramDispatch::ProfiledBaseline);
@@ -6256,7 +6256,6 @@ mod tests {
                 assert_eq!(program.claim_submitted_dispatch(true).unwrap().0, ProfileGuidedProgramDispatch::Baseline);
             }
         }
-        drop(earlier_call);
         assert!(stopped(&leader, 2) && stopped(&follower, 2));
 
         // A call that PJRT accepts before the next checkpoint at which its process exchanges records stops nothing,

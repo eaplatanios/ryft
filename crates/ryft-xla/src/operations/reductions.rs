@@ -1793,7 +1793,7 @@ mod tests {
             Array::from_host_buffer(&session, r#type, device_mesh.clone(), None, bytes)
         };
         let reduce = |input: &Array, kind: ReductionKind| -> Result<Vec<u8>, Error> {
-            Ok(input.reduce(&[0], kind)?.copy_to_host_bytes()?)
+            input.reduce(&[0], kind)?.copy_to_host_bytes()
         };
         let floats = sharded(DataType::F32, values_to_bytes(&[-0f32, -1.0, 0.0, -2.0]))?;
         assert_eq!(reduce(&floats, ReductionKind::Max)?, 0f32.to_ne_bytes());

@@ -753,7 +753,7 @@ where
         }
 
         // The kernel signature includes write-only parameters, but only readable parameters consume packed inputs.
-        // Record the batch axis of each mapped result and retain the input of each unchanged, replicated result.
+        // Record the batch axis of each mapped output and retain the input of each unchanged, replicated output.
         let mut packed = inputs.iter().enumerate();
         let mut unbatched = Cow::Borrowed(&definition);
         let mut batch_axes = Vec::with_capacity(definition.operation().parameters().len());
@@ -835,7 +835,7 @@ where
         )?;
         check_count!("output", values, output_count, ProgramError);
 
-        // Only mapped results cross the boundary. Restore the replicated inputs in their original result slots.
+        // Only mapped outputs cross the boundary. Restore the replicated inputs in their original output slots.
         let mut values = values.into_iter();
         outputs
             .into_iter()
@@ -987,7 +987,7 @@ impl KernelCall for XlaArray {
             .into_iter()
             .map(|value| match value {
                 XlaValue::Array(array) => Ok(array),
-                _ => Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result"))),
+                _ => Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array output"))),
             })
             .collect()
     }
@@ -1001,11 +1001,11 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
     /// Stages a [`PeerKernel`] inside a [`shard_map`](ryft_core::shard_map()) over the checked manual mesh axis `axis`.
     /// Each device supplies its local `inputs` in [`PeerKernel::local_inputs`] order. Its rank is its coordinate on
     /// `axis`. The outputs follow [`PeerKernel::interpret`] order, including the complete gathered input before the
-    /// declared outputs when present. Gathered inputs and multicast results are invariant on `axis`.
+    /// declared outputs when present. Gathered inputs and multicast outputs are invariant on `axis`.
     ///
     /// This is a portable fallback for native peer execution. Ordinary XLA collectives materialize remote inputs before
     /// their local uses and exchange completed outputs. A chunk size affects only native staging. The selected compiler
-    /// receives the ordinary [`KernelDefinition`] with all arguments supplied locally. XLA owns the buffers and the
+    /// receives the ordinary [`KernelDefinition`] with all inputs supplied locally. XLA owns the buffers and the
     /// dependencies between the collectives and the call. The whole program must run on an addressable mesh.
     /// As for any collective, every participant must reach the call in the same order.
     ///
@@ -1077,12 +1077,12 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         check_count!("input", inputs, kernel.local_inputs().len(), ProgramError);
         check_builders!(self.builder(), [inputs.iter().map(Tracer::builder)])?;
 
-        // A source can follow the binding that refers to it. Resolve all local arguments by parameter index before
+        // A source can follow the binding that refers to it. Resolve all local inputs by parameter index before
         // materializing any remote input, then drop the empty write-only slots to recover the local call signature.
         let operation = kernel.definition().operation();
-        let mut arguments = vec![None; operation.parameters().len()];
+        let mut parameter_inputs = vec![None; operation.parameters().len()];
         for (parameter, input) in kernel.local_inputs().zip(inputs) {
-            arguments[parameter] = Some(input.clone());
+            parameter_inputs[parameter] = Some(input.clone());
         }
 
         let mut received = HashMap::<usize, Self::Value>::new();
@@ -1094,29 +1094,30 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
                     if let Some(value) = received.get(&source) {
                         value.clone()
                     } else {
-                        let value = arguments[source].as_ref().unwrap().parallel_permute(axis, vec![(0, 1), (1, 0)])?;
+                        let value =
+                            parameter_inputs[source].as_ref().unwrap().parallel_permute(axis, vec![(0, 1), (1, 0)])?;
                         received.insert(source, value.clone());
                         value
                     }
                 }
                 PeerBinding::Output { .. } | PeerBinding::MulticastOutput { .. } => continue,
                 PeerBinding::GatheredInput { source, .. } => {
-                    let value = gather(arguments[source].as_ref().unwrap(), axis)?;
+                    let value = gather(parameter_inputs[source].as_ref().unwrap(), axis)?;
                     gathered = Some(value.clone());
                     value
                 }
                 PeerBinding::SummedInput { source, .. } => {
-                    arguments[source].as_ref().unwrap().parallel_reduce(ReductionKind::Sum, axis)?
+                    parameter_inputs[source].as_ref().unwrap().parallel_reduce(ReductionKind::Sum, axis)?
                 }
             };
-            arguments[binding.parameter()] = Some(value);
+            parameter_inputs[binding.parameter()] = Some(value);
         }
 
-        let arguments = arguments.into_iter().flatten().collect::<Vec<_>>();
-        let mut outputs = self.call_kernel(kernel.definition(), &arguments)?;
+        let inputs = parameter_inputs.into_iter().flatten().collect::<Vec<_>>();
+        let mut outputs = self.call_kernel(kernel.definition(), &inputs)?;
         check_count!("output", outputs, operation.parameter_output_types().count(), ProgramError);
 
-        // The producer owns a local output until the collective consumes it. The extra gather result shifts all
+        // The producer owns a local output until the collective consumes it. The extra gather output shifts all
         // output slots, so prepend it only after resolving the peer destinations.
         for (parameter, (_, output)) in operation.parameter_slots().enumerate() {
             if let Some(slot) = output
@@ -4362,9 +4363,9 @@ mod tests {
         let driver = CallBodyDriver { body: &body };
         let operation = KernelOperation::call(definition.operation().clone());
         let outer = TestContext::new();
-        let evaluate = |arguments: &[(bool, &ArrayType)]| {
+        let evaluate = |input_specs: &[(bool, &ArrayType)]| {
             let context = PartialEvaluationContext::new(outer.clone());
-            let inputs = arguments
+            let inputs = input_specs
                 .iter()
                 .enumerate()
                 .map(|(index, &(known, r#type))| {
@@ -4384,7 +4385,7 @@ mod tests {
         // Inputs that do not match the original signature are rejected before the prefetch values are split off,
         // whether the trailing input is known or not.
         let i64_type = ArrayType::scalar(DataType::I64);
-        for arguments in [
+        for input_specs in [
             &[][..],
             &[(true, &prefetch_type)],
             &[(false, &prefetch_type)],
@@ -4394,7 +4395,7 @@ mod tests {
             &[(false, &data_type), (false, &i64_type)],
             &[(true, &prefetch_type), (false, &data_type)],
         ] {
-            assert_eq!(evaluate(arguments).map(|_| ()), Err(mismatch.clone()), "{arguments:?}");
+            assert_eq!(evaluate(input_specs).map(|_| ()), Err(mismatch.clone()), "{input_specs:?}");
         }
 
         // A known prefetch value must be specialized on the host instead, whether the data input is known or not.
@@ -5516,7 +5517,7 @@ mod tests {
 
     #[test]
     fn test_kernel_operation_batch_rejects_sharded_replicated_input() {
-        // Splitting the unmapped input along `x` would leave each device with only part of the operand.
+        // Splitting the unmapped input along `x` would leave each device with only part of the array.
         let mesh = batch_mesh(MeshAxisType::Manual);
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let call = KernelCallOperation::new(

@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(sum.r#type().extent(), Some(10));
         assert_eq!(sum.extent(), 10);
 
-        // Concrete capability errors report operand roles and actual extents, independently of the static types.
+        // Concrete capability errors report input roles and actual extents, independently of the static types.
         let error = DimensionValue::new(left_type.clone(), 1).unwrap().sub(&right).unwrap_err();
         assert_eq!(
             error.downcast_custom::<DimensionError>(),

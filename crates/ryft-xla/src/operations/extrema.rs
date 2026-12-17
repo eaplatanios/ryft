@@ -842,7 +842,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let pjrt_devices = client.addressable_devices()?;
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
-        let devices = pjrt_devices.iter().map(|device| Device::from_pjrt(device)).collect::<Result<Vec<_>, _>>()?;
+        let devices = pjrt_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
         let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
         let single_device_mesh = DeviceMesh::new(
             LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit)?])?,
@@ -870,7 +870,7 @@ mod tests {
                     .zip(&contributions)
                     .map(|(device, contributions)| {
                         let bytes = contributions[input].as_slice();
-                        client.buffer(bytes, BufferType::F32, &[10], None, device.clone(), None)
+                        client.buffer(bytes, BufferType::F32, [10], None, device.clone(), None)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Array::from_addressable_buffers(&session, r#type.clone(), mesh.clone(), None, buffers)

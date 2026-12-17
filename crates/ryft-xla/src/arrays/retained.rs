@@ -1307,7 +1307,7 @@ mod tests {
         let place = |_| {
             submissions.fetch_add(1, Ordering::SeqCst);
             let (mesh, sharding) = (mesh.clone(), Some(sharding.clone()));
-            Ok::<_, Error>(Array::from_host_buffer(&session, r#type.clone(), mesh, sharding, 1f32.to_ne_bytes())?)
+            Array::from_host_buffer(&session, r#type.clone(), mesh, sharding, 1f32.to_ne_bytes())
         };
         let buffers = |array: &RetainedArray| {
             array.shards.iter().map(|shard| Arc::clone(shard.buffer().unwrap())).collect::<Vec<_>>()
@@ -1355,7 +1355,7 @@ mod tests {
         let place = |_| {
             submissions.fetch_add(1, Ordering::SeqCst);
             let (mesh, sharding) = (mesh.clone(), Some(sharding.clone()));
-            Ok::<_, Error>(Array::from_host_buffer(&session, r#type.clone(), mesh, sharding, 1f32.to_ne_bytes())?)
+            Array::from_host_buffer(&session, r#type.clone(), mesh, sharding, 1f32.to_ne_bytes())
         };
         let array = Array::from_host_buffer(&session, r#type.clone(), None, None, 1f32.to_ne_bytes()).unwrap();
         let retained = RetainedArray::new(&array);
@@ -1412,7 +1412,7 @@ mod tests {
                         scope.spawn(move || {
                             retained.placed(mesh, sharding, |_| {
                                 submissions.fetch_add(1, Ordering::SeqCst);
-                                Ok(upload()?)
+                                upload()
                             })
                         })
                     })
