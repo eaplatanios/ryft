@@ -1,14 +1,14 @@
 //! Inspect a checkpoint and restore all or part of its state.
 //!
-//! For a checkpoint written by [`Context::save`], use [`metadata()`] to see the parameter paths, data types and shapes
-//! without reading the arrays. Pass [`Context::load`] a parameterized structure of array types. The
+//! For a checkpoint written by [`Context::save`], use [`metadata()`] to see the parameter paths, data types
+//! and shapes without reading the arrays. Pass [`Context::load`] a parameterized structure of array types. The
 //! [`ParameterizedHandler`](crate::ParameterizedHandler) from your [`Context`] replaces each [`ArrayType`] with the
 //! corresponding parameter. To read the arrays in the background, pass the same structure to [`Context::load_async`]
 //! and collect the state with [`AsyncResponse::result`].
 //!
 //! A checkpoint can also contain other named values. For example, [`checkpointables_metadata`] might list `state` and
-//! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read a
-//! JSON `config` without loading the model. Each entry can have its own input and result types, so you choose the
+//! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read
+//! a JSON `config` without loading the model. Each entry can have its own input and result types, so you choose the
 //! loader for each name.
 //!
 //! These functions recognize a [finalized checkpoint](CheckpointPath::is_checkpoint_finalized) in either
@@ -26,8 +26,6 @@ use crate::{
     ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, StepMetadata,
 };
 
-// TODO(eaplatanios): Review this module.
-
 impl<H: ParameterHandler> Context<H> {
     /// Restores the `state` entry ([`STATE_CHECKPOINTABLE_NAME`]) written by [`Context::save`] at `path`. The result
     /// preserves the containers in `structure` and replaces each [`ArrayType`] with the parameter that the context's
@@ -44,6 +42,7 @@ impl<H: ParameterHandler> Context<H> {
     /// Returns [`CheckpointError::InvalidArray`] for a missing or incompatible array and
     /// [`CheckpointError::InvalidArgument`] for unrequested arrays when partial loading is disabled. Propagates other
     /// errors from [`load_checkpointable`], including failures to read the checkpoint or restore parameters.
+    #[inline]
     pub fn load<P: Into<CheckpointPath>, S: Parameterized<ArrayType>>(
         &self,
         path: P,
@@ -65,6 +64,7 @@ impl<H: ParameterHandler> Context<H> {
     ///
     /// Returns [`CheckpointError::Io`] if the thread cannot start. The response reports errors from [`Self::load`],
     /// including a missing or unfinished checkpoint and a mismatch between `structure` and the stored arrays.
+    #[inline]
     pub fn load_async<P: Into<CheckpointPath>, S>(
         &self,
         path: P,
@@ -112,12 +112,12 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
     handler.load(&path.join(name), input)
 }
 
-/// Reads the storage format and parameter descriptions for `state` ([`STATE_CHECKPOINTABLE_NAME`]) at `path` without
-/// loading the arrays. The returned [`CheckpointMetadata`] includes the step's timestamps, metrics and custom metadata
-/// alongside the [`ParameterizedMetadata`].
+/// Reads the storage format and parameter descriptions for `state` (i.e., [`STATE_CHECKPOINTABLE_NAME`]) at `path`
+/// without loading the arrays. The returned [`CheckpointMetadata`] includes the step's timestamps, metrics and custom
+/// metadata alongside the [`ParameterizedMetadata`].
 ///
-/// Use this function for checkpoints written by [`Context::save`] or for a parameterized structure saved as `state` by
-/// [`Context::save_checkpointables`]. To inspect a checkpoint without `state`, use [`checkpointables_metadata`].
+/// Use this function for checkpoints written by [`Context::save`] or for a parameterized structure saved as `state`
+/// by [`Context::save_checkpointables`]. To inspect a checkpoint without `state`, use [`checkpointables_metadata`].
 ///
 /// # Errors
 ///
@@ -175,8 +175,9 @@ mod tests {
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, DataType, ParameterPath};
     use serde_json::json;
+
+    use ryft_core::{Array, DataType, ParameterPath};
 
     use crate::contexts::tests::test_context;
     use crate::metadata::STEP_METADATA_FILE_NAME;

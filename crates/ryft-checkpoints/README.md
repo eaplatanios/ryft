@@ -85,6 +85,10 @@ try again. Dropping the response waits for the worker and discards the result, i
 If the worker returns an error, `response.result` passes it through unchanged. If the worker panics, `response.result`
 returns `CheckpointError::WorkerPanicked` without resuming the panic on the calling thread.
 
+For training runs, `checkpointer.save_async` returns `Ok(true)` if the save starts and `Ok(false)`
+if the checkpointer skips it. The checkpointer keeps the worker so it can update the checkpoint history.
+Call `checkpointer.check_for_errors()?` to collect a finished save without waiting for one in progress.
+
 A worker can outlive its caller, so values sent to or from the worker must be `Send` and `'static`. Both host and XLA
 arrays meet these requirements. With the `xla` feature, `XlaArrayHandler::new(&session, mesh)` clones the session
 handle. The worker uses the same XLA client and compilation cache.

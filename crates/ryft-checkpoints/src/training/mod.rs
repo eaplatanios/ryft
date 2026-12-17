@@ -46,7 +46,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
@@ -56,6 +55,7 @@ use crate::loading::state_metadata;
 use crate::metadata::{read_json, write_json};
 use crate::paths::read_step_metadata;
 use crate::saving::timestamp_nanoseconds;
+use crate::synchronization::Worker;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
     ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat,
@@ -426,6 +426,9 @@ impl Default for CheckpointerOptions {
 /// first to observe any save error. Each background load belongs to its [`AsyncResponse`] and can outlive the
 /// checkpointer.
 pub struct Checkpointer<H = HostArrayHandler> {
+    /// Join a pending save before releasing the context and policies it shares with the checkpointer.
+    pending: Option<PendingSave>,
+
     /// Root of the run, shared by all step directories.
     directory: CheckpointPath,
 
@@ -437,9 +440,6 @@ pub struct Checkpointer<H = HostArrayHandler> {
 
     /// Checkpoints in increasing step order. Only the last entry can be provisional.
     checkpoints: Vec<CheckpointMetadata>,
-
-    /// The checkpointer owns the worker until it joins the thread, even if the thread has already finished.
-    pending: Option<PendingSave>,
 
     /// A save can prune older steps, so it must let readers finish before any process can remove their files.
     loads: Arc<ActiveLoads>,
@@ -492,11 +492,11 @@ impl<H> Checkpointer<H> {
         }
 
         let mut checkpointer = Self {
+            pending: None,
             directory,
             context: Arc::new(context),
             options: Arc::new(options),
             checkpoints: Vec::new(),
-            pending: None,
             loads: Arc::default(),
         };
         checkpointer.reload()?;
@@ -543,7 +543,7 @@ impl<H> Checkpointer<H> {
     /// Returns `true` while the background thread is running. A finished thread may still have an error to report
     /// through [`Self::check_for_errors`] or [`Self::wait`].
     pub fn is_saving_in_progress(&self) -> bool {
-        self.pending.as_ref().is_some_and(|pending| !pending.thread.is_finished())
+        self.pending.as_ref().is_some_and(|pending| !pending.worker.is_finished())
     }
 
     /// Returns whether `step` exceeds the latest step and the policy would accept it for [`Self::save_async`] right
@@ -690,19 +690,16 @@ impl<H> Checkpointer<H> {
         let context = self.context.clone();
         let checkpointer_options = self.options.clone();
         let loads = self.loads.clone();
-        let thread = Builder::new()
-            .name("ryft-checkpointer-save".to_string())
-            .spawn(move || {
-                loads.wait();
-                context.save(&path, &state, &options)?;
-                let primary = context.multiprocessing_options().is_primary();
-                complete_save(&mut checkpoints, step, path, checkpointer_options.preservation_policy(), primary)?;
-                Ok(checkpoints)
-            })
-            .map_err(|error| CheckpointError::Io { path: self.directory.to_string(), message: error.to_string() })?;
+        let worker = Worker::spawn("ryft-checkpointer-save", &self.directory, move || {
+            loads.wait();
+            context.save(&path, &state, &options)?;
+            let primary = context.multiprocessing_options().is_primary();
+            complete_save(&mut checkpoints, step, path, checkpointer_options.preservation_policy(), primary)?;
+            Ok(checkpoints)
+        })?;
 
         self.checkpoints.push(provisional);
-        self.pending = Some(PendingSave { step, thread });
+        self.pending = Some(PendingSave { step, worker });
         Ok(true)
     }
 
@@ -718,11 +715,11 @@ impl<H> Checkpointer<H> {
     /// Reports the worker's error once, or [`CheckpointError::WorkerPanicked`] if the worker panicked. If reloading
     /// also fails, [`CheckpointError::Recovery`] reports both errors.
     pub fn wait(&mut self) -> Result<(), CheckpointError> {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
 
-        match pending.thread.join().map_err(CheckpointError::from_worker_panic).flatten() {
+        match pending.worker.join() {
             Ok(checkpoints) => {
                 self.checkpoints = checkpoints;
                 Ok(())
@@ -742,7 +739,7 @@ impl<H> Checkpointer<H> {
     /// Propagates errors from [`Self::wait`], including [`CheckpointError::WorkerPanicked`] if the worker panicked and
     /// [`CheckpointError::Recovery`] if reloading also failed.
     pub fn check_for_errors(&mut self) -> Result<(), CheckpointError> {
-        if self.pending.as_ref().is_some_and(|pending| pending.thread.is_finished()) { self.wait() } else { Ok(()) }
+        if self.pending.as_ref().is_some_and(|pending| pending.worker.is_finished()) { self.wait() } else { Ok(()) }
     }
 
     /// Waits for any pending save, then restores the state at `step` with [`Context::load`]. Pass [`None`] for the
@@ -947,7 +944,7 @@ impl<H> Checkpointer<H> {
         }
 
         // A finished thread no longer counts as a save in progress, even before it is joined.
-        let pending = self.pending.as_ref().filter(|pending| !pending.thread.is_finished());
+        let pending = self.pending.as_ref().filter(|pending| !pending.worker.is_finished());
         context.with_in_progress_step(pending.map(|pending| pending.step))
     }
 
@@ -987,23 +984,13 @@ impl<H> Checkpointer<H> {
     }
 }
 
-impl<H> Drop for Checkpointer<H> {
-    fn drop(&mut self) {
-        // A process may exit as soon as the checkpointer drops. Join here to let the worker finish even though dropping
-        // the checkpointer gives us no way to return its error.
-        if let Some(pending) = self.pending.take() {
-            pending.thread.join().ok();
-        }
-    }
-}
-
 /// A background save whose result the [`Checkpointer`] has yet to collect.
 struct PendingSave {
     /// Step that is being saved.
     step: u64,
 
     /// The worker returns its updated history after applying the preservation policy.
-    thread: JoinHandle<Result<Vec<CheckpointMetadata>, CheckpointError>>,
+    worker: Worker<Vec<CheckpointMetadata>>,
 }
 
 /// Counts readers on this process. Each process waits before entering the save or deletion barriers so the primary
@@ -1267,6 +1254,13 @@ mod tests {
         assert!(options.preemption_signal().is_some());
         assert!(!options.save_decision_policy().should_save(&step, &[], &context));
         assert_eq!(options.preservation_policy().should_preserve(&[checkpoint(1, 0, None)]), vec![false]);
+    }
+
+    #[test]
+    fn test_checkpointer_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<Checkpointer>();
     }
 
     #[test]
