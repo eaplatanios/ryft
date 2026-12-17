@@ -10,12 +10,12 @@
 //! library part holds the pieces that tests and other experiments reuse (e.g., a compiled training step), and the
 //! binary handles arguments and reporting.
 //!
-//!   - [`inkling2`] trains the Inkling 2 text decoder. Its [`Inkling2Trainer`](inkling2::Inkling2Trainer) compiles
-//!     one training step that computes the loss, its gradients, and the optimizer update on the device, with either
-//!     floating-point or mixed precision expert projections, and saves and loads its training state through
-//!     the training checkpointers of `ryft-checkpoints`. The `inkling2_training` binary times such steps on a selected
-//!     platform, optionally checkpointing and resuming the run, and the `inkling2_checkpoint` binary writes
-//!     synthetic checkpoints in the release layout.
+//!   - [`inkling2`] trains the Inkling 2 text decoder. Its [`Inkling2Trainer`](inkling2::Inkling2Trainer) compiles one
+//!     training step that computes the loss, its gradients and the optimizer update on the device with floating-point
+//!     or mixed precision expert projections. It saves and restores training state through a
+//!     [`Checkpointer`](ryft_checkpoints::Checkpointer). The `inkling2_training` binary times steps on a selected
+//!     platform and can checkpoint and resume the run. The `inkling2_checkpoint` binary writes synthetic checkpoints in
+//!     the release layout.
 //!   - The `inkling2_decode` binary measures one resident token step. With the `cutile` feature, the module of
 //!     the same name supplies CUDA kernels for updating the key and value caches and projecting the
 //!     selected experts directly from their stacked weights.

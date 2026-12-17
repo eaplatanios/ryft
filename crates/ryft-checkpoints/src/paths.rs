@@ -1,6 +1,6 @@
-//! A training run stores each saved step in its own directory. To find published checkpoints, call
-//! [`StepNameFormat::find_all`] on the run's root. It checks both the directory name and whether the writer finished
-//! publishing the checkpoint.
+//! A [`Checkpointer`](crate::Checkpointer) stores each saved step in its own directory. To find published checkpoints,
+//! call [`StepNameFormat::find_all`] on the run's root. It checks both the directory name and whether the writer
+//! finished publishing the checkpoint.
 //!
 //! With the prefix `checkpoint` and no padding, [`StepNameFormat::render_name`] turns step 42 into `checkpoint_42`.
 //! [`StepNameFormat::parse_name`] accepts `checkpoint_42` but rejects `42` and `checkpoint_042`. Even a directory with
@@ -316,7 +316,7 @@ impl<H> Context<H> {
     /// this function. Other processes return immediately without checking the path or waiting for deletion.
     ///
     /// Wait for any [background loads](Self::load_async) or [saves](Self::save_async) at `path` to finish first.
-    /// [`Checkpointer::delete`](crate::training::Checkpointer::delete) waits for its own workers automatically.
+    /// [`Checkpointer::delete`](crate::Checkpointer::delete) waits for its own workers automatically.
     ///
     /// # Errors
     ///

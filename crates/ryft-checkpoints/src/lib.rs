@@ -3,11 +3,14 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
 )]
 
-//! Save model parameters and training state, then restore them on the host or on a new device mesh.
+//! Save and restore model parameters, data loader positions and other state on the host or on a device mesh.
 //!
 //! A [`Context`] pairs a handler for the `state` entry with the settings for publishing a checkpoint. [`Context::save`]
 //! and [`Context::load`] use that handler. For example, choose [`JsonHandler`] to save a training configuration or
 //! [`ParameterizedHandler`] to save a model.
+//!
+//! To [manage a sequence of checkpoints](management), pass the context to a [`Checkpointer`]. You supply a step number
+//! each time you save. The checkpointer keeps track of which steps you can restore.
 //!
 //! The default context stores each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure.
 //! To restore it, supply the same structure with an [`ArrayType`](ryft_core::ArrayType) in place of each array. Ryft
@@ -18,12 +21,12 @@
 //!
 //! The state below pairs a vector of weights with a list of update counts, one per layer. This model has one layer.
 //! Its weights have path `$.0` and its counter has path `$.1[0]`. After a round trip with `context.save` and
-//! `context.load`, a [`training::Checkpointer`] saves three steps. We change only the counter so you can see
-//! which step [`training::Checkpointer::load_async`] restores.
+//! `context.load`, a [`Checkpointer`] saves three steps. We change only the counter so you can see which step
+//! [`Checkpointer::load_async`] restores.
 //!
 //! ```rust
-//! # use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-//! # use ryft_checkpoints::{Context, SaveOptions};
+//! # use ryft_checkpoints::management::{LatestN, StepMetadata};
+//! # use ryft_checkpoints::{Checkpointer, CheckpointerOptions, Context, SaveOptions};
 //! # use ryft_core::{Array, ArrayType, DataType};
 //! # #[cfg(feature = "safetensors")]
 //! # fn main() -> Result<(), ryft_checkpoints::CheckpointError> {
@@ -47,7 +50,7 @@
 //! // The counter changed, but the parameter paths, shapes and data types stayed the same.
 //! assert_eq!(checkpointer.state_metadata(3)?.metadata(), saved.metadata());
 //! let mut response = checkpointer.load_async(None, structure)?;
-//! assert_eq!(checkpointer.checkpoints().iter().map(|checkpoint| checkpoint.step()).collect::<Vec<_>>(), [2, 3]);
+//! assert_eq!(checkpointer.checkpoints().iter().map(StepMetadata::step).collect::<Vec<_>>(), [2, 3]);
 //! let restored = response.result(None)?;
 //! assert_eq!(restored.1[0], Array::scalar(3u8)?);
 //! assert_eq!(restored, state);
@@ -58,13 +61,13 @@
 //! ```
 //!
 //! Passing `None` selects the latest saved step. While the worker reads the arrays, we can check which steps
-//! [`training::LatestN`] kept. Passing `Some(2)` would restore the counter at 2. To keep the best steps by validation
-//! loss instead, record the loss with [`SaveOptions::with_metrics`] and select it by name with [`training::BestN`].
+//! [`management::LatestN`] kept. Passing `Some(2)` would restore the counter at 2. To keep the best steps by validation
+//! loss instead, record the loss with [`SaveOptions::with_metrics`] and select it by name with [`management::BestN`].
 //!
-//! [`training::CheckpointerOptions`] lets you choose [when to save](training::save_decision_policies) separately from
-//! [which steps to keep](training::preservation_policies). Each saved step has its own directory under `run`, named by
-//! [`StepNameFormat`]. [`training::CheckpointMetadata`] describes one step, while [`training::RootMetadata`] applies to
-//! the whole run.
+//! [`CheckpointerOptions`] lets you choose [when to save](management::save_decision_policies) separately from
+//! [which steps to keep](management::preservation_policies). Each saved step has its own directory under `run`, named
+//! by [`StepNameFormat`]. [`management::StepMetadata`] describes one step, while [`management::RootMetadata`] applies
+//! to the whole run.
 //!
 //! # What a Checkpoint Contains
 //!
@@ -131,10 +134,9 @@
 //! save succeeded. A timeout leaves the worker running. Dropping the response waits for the worker and discards its
 //! result.
 //!
-//! For a training run, [`Checkpointer::load_async`](training::Checkpointer::load_async) returns the same kind of
-//! response. The checkpointer manages its own [background save](training::Checkpointer::save_async) so it can update
-//! the step history. Collect that save with [`Checkpointer::wait`](training::Checkpointer::wait). Deleting a checkpoint
-//! and saving several named values together are synchronous.
+//! [`Checkpointer::load_async`] also returns an [`AsyncResponse`]. With [`Checkpointer::save_async`], the checkpointer
+//! manages the worker so it can update the step history. Call [`Checkpointer::wait`] to collect the result. Deleting a
+//! checkpoint and saving several named values together are synchronous.
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase
@@ -179,13 +181,13 @@ pub mod formats;
 pub mod handlers;
 pub mod importers;
 pub mod loading;
+pub mod management;
 pub mod manifests;
 pub mod metadata;
 pub mod multiprocessing;
 pub mod paths;
 pub mod saving;
 pub mod synchronization;
-pub mod training;
 
 #[cfg(feature = "safetensors")]
 pub mod safetensors;
@@ -208,6 +210,7 @@ pub use handlers::{
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata};
+pub use management::{Checkpointer, CheckpointerOptions};
 pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};

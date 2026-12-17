@@ -1,20 +1,19 @@
 //! Collect the result of a background save or load.
 //!
-//! [`Context::save_async`](crate::Context::save_async) moves the state to a worker thread so training can resume while
-//! the worker writes the checkpoint. The worker handles any conversion to host arrays. Cloning a host array to keep a
-//! copy for training shares the underlying storage.
+//! [`Context::save_async`](crate::Context::save_async) moves the state to a worker thread so you can continue computing
+//! while the worker writes the checkpoint. The worker handles any conversion to host arrays. If you clone a host array
+//! to keep a copy for the next step, both copies share the underlying storage.
 //!
 //! [`Context::load_async`](crate::Context::load_async) and
-//! [`Checkpointer::load_async`](crate::training::Checkpointer::load_async) move the loader's input to a worker and
-//! return its output through an [`AsyncResponse`]. Values that cross the thread boundary must be [`Send`] and
-//! `'static`.
+//! [`Checkpointer::load_async`](crate::Checkpointer::load_async) move the loader's input to a worker and return its
+//! output through an [`AsyncResponse`]. Values that cross the thread boundary must be [`Send`] and `'static`.
 //!
 //! Keep the response while you work. Call [`AsyncResponse::result`] when you need the outcome. A timed wait lets you
 //! check back later. Dropping the response waits for the worker and discards the outcome.
 //!
-//! With [`Checkpointer::save_async`](crate::training::Checkpointer::save_async), the checkpointer owns the worker.
-//! Call [`wait`](crate::training::Checkpointer::wait) to collect the result and update the history, or
-//! [`check_for_errors`](crate::training::Checkpointer::check_for_errors) to poll.
+//! With [`Checkpointer::save_async`](crate::Checkpointer::save_async), the checkpointer owns the worker. Call
+//! [`wait`](crate::Checkpointer::wait) to collect the result and update the history, or
+//! [`check_for_errors`](crate::Checkpointer::check_for_errors) to poll.
 
 use std::fmt::Display;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -88,7 +87,7 @@ impl<T> AsyncResponse<T> {
 }
 
 /// Joins a background operation on drop. Keeping the timeout channel in [`AsyncResponse`] lets
-/// [`Checkpointer`](crate::training::Checkpointer) stay [`Sync`] when its handler is [`Send`] and [`Sync`].
+/// [`Checkpointer`](crate::Checkpointer) stay [`Sync`] when its handler is [`Send`] and [`Sync`].
 #[derive(Debug)]
 pub(crate) struct Worker<T> {
     /// Taken once when the caller joins the worker or drops it.

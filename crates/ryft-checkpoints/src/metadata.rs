@@ -10,10 +10,10 @@
 //! `_METADATA` file without a handler. It contains [`ParameterizedMetadata`] describing the storage format and each
 //! parameter's path, shape and data type.
 //!
-//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
-//! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. For a training run,
-//! [`training::CheckpointMetadata`](crate::training::CheckpointMetadata) also identifies the step.
-//! [`training::RootMetadata`](crate::training::RootMetadata) describes the run as a whole.
+//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and
+//! return [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on a
+//! [`Checkpointer`](crate::Checkpointer) return [`management::StepMetadata`](crate::management::StepMetadata), which
+//! adds the step number. [`management::RootMetadata`](crate::management::RootMetadata) describes the whole run.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,7 +35,7 @@ pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 ///
 /// For a single entry, `M` is the inspector's metadata type, such as [`ParameterizedMetadata`] for a model.
 /// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names.
-/// The [training history](crate::training::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
+/// The [checkpoint history](crate::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
 ///
 /// The `with_*` methods consume this value and return updated metadata. They leave the saved checkpoint unchanged.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,8 +173,7 @@ impl<M> CheckpointMetadata<M> {
     }
 
     /// Returns the [commit time](Self::commit_time) if recorded, otherwise the [start time](Self::initialization_time)
-    /// of the save. Checkpoints published with a commit file and proposed or pending saves in a training run use the
-    /// start time.
+    /// of the save. Proposed or pending saves and checkpoints published with a commit file use the start time.
     #[inline]
     pub fn time(&self) -> SystemTime {
         self.commit_time().unwrap_or_else(|| self.initialization_time())
@@ -196,7 +195,7 @@ impl<M> CheckpointMetadata<M> {
 /// The record shared by all named values in a checkpoint.
 /// [`Context::save_checkpointables`](crate::Context::save_checkpointables) writes it to
 /// [`CHECKPOINT_METADATA_FILE_NAME`] after all handlers finish writing their data. The record omits the path so you can
-/// move the checkpoint. A training checkpointer gets the step number from the directory name.
+/// move the checkpoint. A [`Checkpointer`](crate::Checkpointer) gets the step number from the directory name.
 ///
 /// In the JSON file, `checkpointable_handlers` maps each saved name to its handler. The timestamps
 /// `initialization_timestamp_nanoseconds` and `commit_timestamp_nanoseconds` count nanoseconds since the Unix epoch.

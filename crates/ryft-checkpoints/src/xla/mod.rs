@@ -38,7 +38,7 @@ pub mod shards;
 ///
 /// The handler keeps a clone of the [`Session`] handle. You can use [`Context::save_async`](crate::Context::save_async)
 /// and [`Context::load_async`](crate::Context::load_async) or their counterparts on
-/// [`Checkpointer`](crate::training::Checkpointer) even after dropping the original handle.
+/// [`Checkpointer`](crate::Checkpointer) even after dropping the original handle.
 ///
 /// When you pass a clone of the training state to a background save, the worker shares the arrays' device buffers.
 /// Ryft skips [buffer donation](ryft_xla::CompilationOptions::with_donation_flags) for any array whose buffers are
@@ -364,8 +364,10 @@ mod tests {
     use ryft_xla::Platform;
 
     use crate::formats::tests::TestFormat;
-    use crate::training::{Checkpointer, CheckpointerOptions};
-    use crate::{ArraySpecification, Context, LocalProcessBarrier, ParameterizedHandler, SaveOptions};
+    use crate::{
+        ArraySpecification, Checkpointer, CheckpointerOptions, Context, LocalProcessBarrier, ParameterizedHandler,
+        SaveOptions,
+    };
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::HostArrayHandler;

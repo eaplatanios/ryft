@@ -1,26 +1,26 @@
 //! Choosing which checkpoints to keep after a save.
 //!
 //! Suppose you save every five steps and want to keep a checkpoint at every multiple of ten. With [`EveryNSteps`] set
-//! to ten, a [`training::Checkpointer`](crate::training::Checkpointer) keeps steps 10 and 15 after saving step 15. It
-//! always keeps the newest step, even when the policy would discard it. After saving step 20, it deletes step 15.
+//! to ten, a [`Checkpointer`](crate::Checkpointer) keeps steps 10 and 15 after saving step 15. It always keeps the
+//! newest step, even when the policy would discard it. After saving step 20, it deletes step 15.
 //!
-//! The checkpointer passes the [`CheckpointMetadata`] of all current checkpoints to the [`PreservationPolicy`] in
-//! increasing step order. To keep both the latest two checkpoints and every multiple of ten, combine [`LatestN`] and
+//! The checkpointer passes the [`StepMetadata`] for all current checkpoints to the [`PreservationPolicy`] in increasing
+//! step order. To keep both the latest two checkpoints and every multiple of ten, combine [`LatestN`] and
 //! [`EveryNSteps`] with [`AnyPreservationPolicy`]. You can also select checkpoints by elapsed time with
 //! [`EveryNSeconds`] or by a metric such as validation loss with [`BestN`].
 //!
 //! To change when the checkpointer saves in the first place, choose a
-//! [`SaveDecisionPolicy`](crate::training::SaveDecisionPolicy).
+//! [`SaveDecisionPolicy`](crate::management::SaveDecisionPolicy).
 
 use std::cmp::Ordering;
 use std::time::{Duration, SystemTime};
 
 use crate::CheckpointError;
-use crate::training::CheckpointMetadata;
+use crate::management::StepMetadata;
 
 // TODO(eaplatanios): Review this module.
 
-/// Selects checkpoints to keep after the [`Checkpointer`](crate::training::Checkpointer) publishes a new step.
+/// Selects checkpoints to keep after the [`Checkpointer`](crate::Checkpointer) publishes a new step.
 ///
 /// When processes save together, they must agree on which steps to keep. Each process updates its own history and only
 /// the primary deletes checkpoints from storage.
@@ -30,7 +30,7 @@ pub trait PreservationPolicy: Send + Sync {
     /// The input includes the new checkpoint so it can participate in comparisons. The checkpointer ignores the
     /// decision for that step and always keeps it. Missing decisions count as `true` and extra decisions have no
     /// effect.
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool>;
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool>;
 }
 
 /// The default [`PreservationPolicy`] keeps every checkpoint.
@@ -38,7 +38,7 @@ pub trait PreservationPolicy: Send + Sync {
 pub struct PreserveAll;
 
 impl PreservationPolicy for PreserveAll {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         vec![true; checkpoints.len()]
     }
 }
@@ -60,13 +60,13 @@ impl LatestN {
 }
 
 impl PreservationPolicy for LatestN {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         let first_kept = checkpoints.len().saturating_sub(self.count);
         (0..checkpoints.len()).map(|index| index >= first_kept).collect()
     }
 }
 
-/// [`PreservationPolicy`] that selects checkpoints by step number, regardless of how often the training loop saves.
+/// [`PreservationPolicy`] that keeps checkpoints at multiples of a fixed interval, regardless of how often you save.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EveryNSteps {
     /// A checkpoint qualifies when its step is a multiple of this interval.
@@ -90,7 +90,7 @@ impl EveryNSteps {
 }
 
 impl PreservationPolicy for EveryNSteps {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         checkpoints.iter().map(|checkpoint| checkpoint.step().is_multiple_of(self.interval)).collect()
     }
 }
@@ -116,7 +116,7 @@ impl EveryNSeconds {
 }
 
 impl PreservationPolicy for EveryNSeconds {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         let mut last_kept: Option<SystemTime> = None;
         checkpoints
             .iter()
@@ -196,7 +196,7 @@ impl BestN {
 }
 
 impl PreservationPolicy for BestN {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         let mut ranked = checkpoints
             .iter()
             .enumerate()
@@ -233,7 +233,7 @@ impl AnyPreservationPolicy {
 }
 
 impl PreservationPolicy for AnyPreservationPolicy {
-    fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
         let mut preserve = vec![false; checkpoints.len()];
         for policy in &self.policies {
             let mut decisions = policy.should_preserve(checkpoints).into_iter();
@@ -249,7 +249,7 @@ impl PreservationPolicy for AnyPreservationPolicy {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::training::tests::checkpoint;
+    use crate::management::tests::checkpoint;
 
     use super::*;
 
@@ -355,7 +355,7 @@ mod tests {
         struct Incomplete;
 
         impl PreservationPolicy for Incomplete {
-            fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+            fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
                 let _ = checkpoints;
                 vec![false]
             }

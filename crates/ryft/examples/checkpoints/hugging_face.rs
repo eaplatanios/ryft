@@ -18,13 +18,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft::checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
+use ryft::checkpoints::management::LatestN;
 use ryft::checkpoints::{
-    ArrayCheckpoint, ArraySpecification, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context,
+    SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
 
-/// Starts a new training run from a safetensors file and restores its latest checkpoint.
+/// Saves the imported arrays at three steps and restores the latest checkpoint.
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments = std::env::args().collect::<Vec<_>>();
     let [_, model_path, run_directory] = arguments.as_slice() else {

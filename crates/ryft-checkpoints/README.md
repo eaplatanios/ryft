@@ -17,11 +17,14 @@ inspect a single parameter on your laptop and resume training on a different dev
 loader on its own. The library draws on [Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized`
 trait from [`ryft-core`][ryft-core] for structures of arrays.
 
-For [one checkpoint](#example), call `save` and `load` on a [`Context`](#choosing-storage-and-placement). For a training
-run, [save by step](#importing-weights-and-saving-by-step) with `training::Checkpointer`. Its policies decide when to
-save and which steps to keep. Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or
-[store several named values together](#saving-and-loading-named-values). You can also [save across several
-processes](#saving-sharded-arrays) and [restore the arrays on a different mesh](#restoring-sharded-arrays).
+For [one checkpoint](#example), call `save` and `load` on a [`Context`](#choosing-storage-and-placement). To [save by
+step](#importing-weights-and-saving-by-step), pass the context to a `Checkpointer`. You choose what the step number
+counts, such as training updates or batches processed. The policies in `management` decide when to save and which
+checkpoints to keep.
+
+Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or [store several named values
+together](#saving-and-loading-named-values). You can also [save across several processes](#saving-sharded-arrays) and
+[restore the arrays on a different mesh](#restoring-sharded-arrays).
 
 ## Example
 
@@ -90,9 +93,9 @@ try again. Dropping the response waits for the worker and discards the result, i
 If the worker returns an error, `response.result` passes it through unchanged. If the worker panics, `response.result`
 returns `CheckpointError::WorkerPanicked` without resuming the panic on the calling thread.
 
-For training runs, `checkpointer.save_async` returns `Ok(true)` if the save starts and `Ok(false)`
-if the checkpointer skips it. The checkpointer keeps the worker so it can update the checkpoint history.
-Call `checkpointer.check_for_errors()?` to collect a finished save without waiting for one in progress.
+When you save by step, `checkpointer.save_async` returns `Ok(true)` if the save starts and `Ok(false)` if the
+checkpointer skips it. The checkpointer keeps the worker so it can update the checkpoint history. Call
+`checkpointer.check_for_errors()?` to collect a finished save without waiting for one in progress.
 
 A worker can outlive its caller, so values sent to or from the worker must be `Send` and `'static`. Both host and XLA
 arrays meet these requirements. With the `xla` feature, `XlaArrayHandler::new(&session, mesh)` clones the session
@@ -342,9 +345,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft::checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
+use ryft::checkpoints::management::LatestN;
 use ryft::checkpoints::{
-    ArrayCheckpoint, ArraySpecification, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context,
+    SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
 
@@ -414,9 +418,10 @@ After step 3, the run directory contains checkpoints for steps 2 and 3. Each has
 and a `<step>/state/` directory. Passing `None` to `checkpointer.load_async` selects step 3. Pass `Some(2)` to restore
 step 2, or use `checkpointer.load` if you need the arrays immediately.
 
-To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. You can call `step()`
-on the result and use the same accessors as for `context.state_metadata(&path)?`. If a function takes
-`&ryft::checkpoints::CheckpointMetadata<ParameterizedMetadata>`, you can pass a reference to either result.
+To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. The result is a
+`StepMetadata<ParameterizedMetadata>`. It adds `step()` to the accessors you get from `context.state_metadata(&path)?`.
+If a function takes `&ryft::checkpoints::CheckpointMetadata<ParameterizedMetadata>`, you can pass a reference to either
+result.
 
 Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and their handlers. To inspect one entry with
 your own handler, call `checkpointer.checkpointable_metadata(2, "state", &handler)?`. All three queries wait for a

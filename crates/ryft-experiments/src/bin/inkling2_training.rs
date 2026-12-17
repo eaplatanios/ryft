@@ -19,12 +19,12 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use ryft_checkpoints::ArrayFormat;
 #[cfg(feature = "safetensors")]
 use ryft_checkpoints::SafetensorsFormat;
 #[cfg(feature = "zarr")]
 use ryft_checkpoints::ZarrFormat;
-use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, FixedIntervalPolicy, LatestN};
+use ryft_checkpoints::management::{FixedIntervalPolicy, LatestN};
+use ryft_checkpoints::{ArrayFormat, Checkpointer, CheckpointerOptions};
 use ryft_core::DataType;
 use ryft_experiments::inkling2::{Inkling2Batch, Inkling2ExpertPrecision, Inkling2Trainer};
 use ryft_models::inkling2::{Inkling2Configuration, Inkling2Decoder};

@@ -208,8 +208,8 @@ rules][xla-accelerators].
   `parity` mode compares the losses and predictions for arrays and array IR values on each backend.
 - The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
 - The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
-- The [Hugging Face example][hugging-face] imports a safetensors file, keeps the two most recent training checkpoints
-  and restores the latest one.
+- The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
+  latest two checkpoints and restores the newest one.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
 - The [kernel selection example][kernel-selection] shows how Ryft selects an implementation on a CPU without a native

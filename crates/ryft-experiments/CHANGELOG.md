@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Use `--compare-gate-up` to isolate the single-row gate and up projection or `--compare-down` to also
   measure direct grouped down. Both require bitwise agreement with the ordinary step on logits, prefix
   and returned state.
-- Checkpoints of the Inkling 2 training state through the training checkpointer of `ryft-checkpoints`
-  (`Inkling2Trainer::save` and `Inkling2Trainer::load`), with leaves that move directly between the device and
-  storage, and checkpointing and resuming options in the `inkling2_training` binary.
+- `Inkling2Trainer::save` and `Inkling2Trainer::load` use `ryft_checkpoints::Checkpointer` to transfer training state
+  between the device and storage one parameter at a time. The `inkling2_training` binary can checkpoint and resume a
+  run.
 
 ### Changed
 

@@ -5,8 +5,8 @@
 //! stores a model as named arrays. Use [`Context::without_handler`] when each named value supplies its own handler.
 //!
 //! [`MultiprocessingOptions`] determines which processes write the checkpoint. [`PublicationMode`] determines when
-//! readers can see it. Pass the same context to a [`Checkpointer`](crate::training::Checkpointer) to apply those
-//! settings to every step of a training run.
+//! readers can see it. Pass the context to a [`Checkpointer`](crate::Checkpointer) to apply those settings to every
+//! step of a run.
 
 use crate::{CheckpointableHandler, MultiprocessingOptions, ParameterizedHandler, PublicationMode};
 
@@ -69,8 +69,7 @@ impl Context<()> {
     ///
     /// ```rust
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions};
-    /// use ryft_checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions};
+    /// use ryft_checkpoints::{Checkpointables, Checkpointer, CheckpointerOptions, Context, JsonHandler, SaveOptions};
     ///
     /// let run = tempfile::tempdir()?;
     /// let mut checkpointer = Checkpointer::new(run.path(), Context::without_handler(), CheckpointerOptions::new())?;

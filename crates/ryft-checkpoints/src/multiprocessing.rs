@@ -38,13 +38,13 @@
 //!
 //! # Choosing Steps and Handling Failures
 //!
-//! Each [`training::Checkpointer`](crate::training::Checkpointer) decides locally whether to save. The primary never
-//! broadcasts a decision. When processes save together, each waits for its previous asynchronous save before deciding
-//! on the next step. This keeps the default policy in agreement.
+//! Each [`Checkpointer`](crate::Checkpointer) decides locally whether to save. The primary never broadcasts a decision.
+//! When processes save together, each waits for its previous asynchronous save before deciding on the next step. This
+//! keeps the default policy in agreement.
 //!
-//! Custom policies must agree too. [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) depends only on the
-//! step. A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes. If only
-//! some processes skip a step, the others wait at a barrier.
+//! Custom policies must agree too. [`FixedIntervalPolicy`](crate::management::FixedIntervalPolicy) depends only on the
+//! step. A local clock or [`PreemptionSignal`](crate::management::PreemptionSignal) can differ between processes. If
+//! only some processes skip a step, the others wait at a barrier.
 //!
 //! Set a [timeout](MultiprocessingOptions::with_barrier_timeout) in production so peers can stop waiting when a process
 //! fails. End the job after a failed shared save. Processes may have completed different numbers of barrier rounds, so

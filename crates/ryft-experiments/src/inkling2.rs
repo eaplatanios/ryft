@@ -18,20 +18,20 @@
 //!
 //! # Checkpoints
 //!
-//! The training state of a run (i.e., the parameters and the optimizer state) is saved and loaded through a
-//! [`training::Checkpointer`] whose [`Context`] [`Inkling2Trainer::checkpoint_context`] creates for an array format.
-//! [`Inkling2Trainer::save`] offers the current step to the checkpointer, whose policies decide whether it is saved and
-//! which older checkpoints are kept, and [`Inkling2Trainer::load`] continues a run from a saved step. Arrays move
-//! between the device and storage one at a time through an [`XlaArrayHandler`], so neither direction holds the whole
-//! state in host memory.
+//! Use [`Inkling2Trainer::checkpoint_context`] to create a [`Context`] for your array format and pass it to
+//! [`Checkpointer::new`]. [`Inkling2Trainer::save`] offers the current step, parameters and optimizer state to the
+//! checkpointer. Its policies decide whether to save the step and which older checkpoints to keep.
+//! [`Inkling2Trainer::load`] resumes training from a saved step. An [`XlaArrayHandler`] transfers arrays between the
+//! device and storage one at a time, so the entire state need not fit in host memory.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ryft_checkpoints::management::StepMetadata;
 use ryft_checkpoints::{
-    ArrayFormat, CheckpointError, Context, ParameterHandler, ParameterizedHandler, SaveOptions, XlaArrayHandler,
-    training,
+    ArrayFormat, CheckpointError, Checkpointer, Context, ParameterHandler, ParameterizedHandler, SaveOptions,
+    XlaArrayHandler,
 };
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
@@ -363,7 +363,7 @@ impl<'o> Inkling2Trainer<'o> {
 
     /// Returns a [`Context`] that saves and restores training state on the trainer's device mesh. Its
     /// [`ParameterizedHandler`] pairs a clone of the trainer's [`XlaArrayHandler`] with `array_format`. Use this
-    /// context to create the [`training::Checkpointer`] for [`Self::save`] and [`Self::load`].
+    /// context to create the [`Checkpointer`] for [`Self::save`] and [`Self::load`].
     #[inline]
     pub fn checkpoint_context(
         &self,
@@ -387,7 +387,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// the checkpoint cannot be saved.
     pub fn save(
         &self,
-        checkpointer: &mut training::Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
+        checkpointer: &mut Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         loss: Option<f32>,
     ) -> Result<bool, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -414,7 +414,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// that structure.
     pub fn load(
         &mut self,
-        checkpointer: &mut training::Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
+        checkpointer: &mut Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         step: Option<u64>,
     ) -> Result<u64, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -422,7 +422,7 @@ impl<'o> Inkling2Trainer<'o> {
                 message: "the trainer has no parameters because an earlier step failed".to_string(),
             });
         };
-        let step = match step.or(checkpointer.latest().map(training::CheckpointMetadata::step)) {
+        let step = match step.or(checkpointer.latest().map(StepMetadata::step)) {
             Some(step) => step,
             None => {
                 return Err(CheckpointError::MissingCheckpoint {
@@ -494,9 +494,9 @@ mod tests {
     use ryft_xla::Platform;
 
     #[cfg(feature = "safetensors")]
-    use ryft_checkpoints::SafetensorsFormat;
+    use ryft_checkpoints::management::{FixedIntervalPolicy, LatestN};
     #[cfg(feature = "safetensors")]
-    use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, FixedIntervalPolicy, LatestN};
+    use ryft_checkpoints::{CheckpointerOptions, SafetensorsFormat};
 
     use super::*;
 

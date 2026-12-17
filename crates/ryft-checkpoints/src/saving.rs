@@ -21,11 +21,11 @@
 //! An error from a hook leaves the published checkpoint in place. Overwriting removes the previous checkpoint before
 //! writing begins, so a failure earlier in the save can leave no checkpoint at all.
 //!
-//! # Saving While Training Continues
+//! # Saving in the Background
 //!
 //! [`Context::save_async`] runs [`Context::save`] on a background thread. Each call starts an independent worker.
-//! Wait for its [`AsyncResponse`] before loading the checkpoint or starting another save at the same path.
-//! A [`Checkpointer`](crate::training::Checkpointer) manages this wait for you and keeps at most one save in flight.
+//! Wait for its [`AsyncResponse`] before loading the checkpoint or starting another save at the same path. A
+//! [`Checkpointer`](crate::Checkpointer) manages this wait for you and keeps at most one save in flight.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -44,13 +44,13 @@ pub const STATE_CHECKPOINTABLE_NAME: &str = "state";
 /// Controls one save and the metrics and custom metadata it records.
 ///
 /// [`Self::with_overwrite`] controls what happens if the destination exists. [`Self::with_force`] controls whether a
-/// [`training::Checkpointer`](crate::training::Checkpointer) consults its save policy. The two choices are independent.
+/// [`Checkpointer`](crate::Checkpointer) consults its save policy. The two choices are independent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SaveOptions {
     /// Whether to remove the existing destination before writing.
     overwrite: bool,
 
-    /// Whether a [`training::Checkpointer`](crate::training::Checkpointer) should bypass its save decision policy.
+    /// Whether a [`Checkpointer`](crate::Checkpointer) should bypass its save decision policy.
     force: bool,
 
     /// Named measurements to include in [`PersistedCheckpointMetadata`].
@@ -61,7 +61,7 @@ pub struct SaveOptions {
 }
 
 impl SaveOptions {
-    /// Creates options that preserve existing checkpoints and respect the training save policy. Metrics are absent and
+    /// Creates options that preserve existing checkpoints and respect the save decision policy. Metrics are absent and
     /// custom metadata is JSON `null`.
     #[inline]
     pub fn new() -> Self {
@@ -77,16 +77,16 @@ impl SaveOptions {
         self
     }
 
-    /// Sets whether a [`training::Checkpointer`](crate::training::Checkpointer) skips its save decision policy. Even a
-    /// forced save requires a step newer than the latest checkpoint. The functions in this module ignore this flag.
+    /// Sets whether a [`Checkpointer`](crate::Checkpointer) skips its save decision policy. Even a forced save requires
+    /// a step newer than the latest checkpoint. Saving directly through a [`Context`] ignores this flag.
     #[inline]
     pub fn with_force(mut self, force: bool) -> Self {
         self.force = force;
         self
     }
 
-    /// Records named measurements for this checkpoint. For example, [`training::BestN`](crate::training::BestN) can use
-    /// a loss metric to decide which checkpoints to keep.
+    /// Records named measurements for this checkpoint. For example, [`management::BestN`](crate::management::BestN) can
+    /// use a loss metric to decide which checkpoints to keep.
     #[inline]
     pub fn with_metrics(mut self, metrics: BTreeMap<String, f64>) -> Self {
         self.metrics = Some(metrics);
@@ -106,7 +106,7 @@ impl SaveOptions {
         self.overwrite
     }
 
-    /// Returns whether a [`training::Checkpointer`](crate::training::Checkpointer) bypasses its save decision policy.
+    /// Returns whether a [`Checkpointer`](crate::Checkpointer) bypasses its save decision policy.
     #[inline]
     pub fn force(&self) -> bool {
         self.force
