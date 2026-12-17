@@ -34,8 +34,6 @@ pub mod nvfp4;
 pub use mxfp8::{MXFP8_BLOCK_SIZE, decode_mxfp8, encode_mxfp8};
 pub use nvfp4::{NVFP4_BLOCK_SIZE, Nvfp4OuterScale, Nvfp4ScaleSelection, decode_nvfp4, encode_nvfp4};
 
-// TODO(eaplatanios): Review this module.
-
 /// Describes a mismatch in block lengths, an invalid byte encoding or a value the codec cannot represent.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CodecError {

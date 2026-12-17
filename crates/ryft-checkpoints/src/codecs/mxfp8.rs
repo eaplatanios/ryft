@@ -13,13 +13,11 @@ use ryft_core::f8e4m3fn;
 
 use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 
-// TODO(eaplatanios): Review this module.
-
 /// Number of values that share one block scale in the `MXFP8` format.
 pub const MXFP8_BLOCK_SIZE: usize = 32;
 
-/// Returns the decoded values in element order, computing `element · 2^(exponent − 127)` in `f32` for each value. A
-/// valid element and scale can still produce infinity if their product overflows `f32`.
+/// Returns the decoded values in element order, computing `element · 2^(exponent − 127)` in `f32` for each value.
+/// A valid element and scale can still produce infinity if their product overflows `f32`.
 ///
 /// # Parameters
 ///
@@ -34,9 +32,10 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
     if scale_exponents.len().checked_mul(MXFP8_BLOCK_SIZE) != Some(elements.len()) {
         return Err(CodecError::InvalidLayout {
             message: format!(
-                "{} MXFP8 values do not match {} block scales of {MXFP8_BLOCK_SIZE} values",
+                "{} MXFP8 values do not match {} block scales of {} values",
                 elements.len(),
                 scale_exponents.len(),
+                MXFP8_BLOCK_SIZE,
             ),
         });
     }
@@ -60,6 +59,7 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
             values.push(element * scale);
         }
     }
+
     Ok(values)
 }
 
@@ -70,8 +70,8 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
 /// large as `amax / 448`, clamped to `[2^-127, 2^127]`. An all-zero block uses `2^-127` (exponent byte `0`). A block
 /// containing infinity uses `2^127` (exponent byte `254`).
 ///
-/// The encoder multiplies each value by the reciprocal scale in `f32`, clamps the result to `[-448, 448]` and rounds to
-/// the nearest `F8E4M3FN` element with ties to even.
+/// The encoder multiplies each value by the reciprocal scale in `f32`, clamps the result to `[-448, 448]` and rounds
+/// to the nearest `F8E4M3FN` element with ties to even.
 ///
 /// # Errors
 ///
@@ -80,9 +80,10 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
 pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     if !values.len().is_multiple_of(MXFP8_BLOCK_SIZE) {
         return Err(CodecError::InvalidLayout {
-            message: format!("{} values do not form MXFP8 blocks of {MXFP8_BLOCK_SIZE} values", values.len()),
+            message: format!("{} values do not form MXFP8 blocks of {} values", values.len(), MXFP8_BLOCK_SIZE),
         });
     }
+
     if values.iter().any(|value| value.is_nan()) {
         return Err(CodecError::InvalidValue { message: "MXFP8 cannot encode NaN values".to_string() });
     }
@@ -111,6 +112,7 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
             }),
         );
     }
+
     Ok((elements, scale_exponents))
 }
 
