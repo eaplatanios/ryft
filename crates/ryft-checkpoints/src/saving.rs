@@ -1,9 +1,10 @@
-//! Save a parameterized structure on its own or alongside other named values.
+//! Save one value or publish several named values together.
 //!
-//! Use [`Context::save`] to write a model under [`STATE_CHECKPOINTABLE_NAME`] (`state`). The [`Context`] supplies the
-//! [`ParameterizedHandler`](crate::ParameterizedHandler) that stores the arrays. To keep a JSON training configuration
-//! with the model, add `state` and `config` to [`Checkpointables`] and call [`Context::save_checkpointables`]. Each
-//! entry pairs a borrowed value with a [`CheckpointableSaver`] that writes to a subdirectory of the same name.
+//! [`Context::save`] writes the `state` entry with the [default handler](Context::handler). For example,
+//! [`ParameterizedHandler`](crate::ParameterizedHandler) stores model parameters as arrays and
+//! [`JsonHandler`](crate::JsonHandler) writes a JSON value. To save a model and its configuration together, add `state`
+//! and `config` to [`Checkpointables`] and call [`Context::save_checkpointables`]. Each entry pairs a borrowed value
+//! with a [`CheckpointableSaver`] that writes to a subdirectory of the same name.
 //!
 //! # When Readers Can Load the Checkpoint
 //!
@@ -30,16 +31,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ryft_core::Parameterized;
-
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
 use crate::{
     AsyncResponse, CheckpointError, CheckpointPath, CheckpointableSaver, Context, MultiprocessingOptions,
-    ParameterHandler, PersistedCheckpointMetadata, PublicationMode,
+    PersistedCheckpointMetadata, PublicationMode,
 };
 
-/// Name of the parameterized structure written by [`Context::save`] and restored by [`Context::load`].
+/// Name of the entry written by [`Context::save`] and restored by [`Context::load`].
 pub const STATE_CHECKPOINTABLE_NAME: &str = "state";
 
 /// Controls one save and the metrics and custom metadata it records.
@@ -195,10 +194,10 @@ impl Debug for Checkpointables<'_> {
     }
 }
 
-impl<H: ParameterHandler> Context<H> {
-    /// Saves the parameterized structure `state` at `path` under [`STATE_CHECKPOINTABLE_NAME`].
-    /// [`Self::parameterized_handler`] writes the entire structure, even if the context enables partial loading.
-    /// Restore it with [`Self::load`].
+impl<H> Context<H> {
+    /// Saves `state` at `path` under [`STATE_CHECKPOINTABLE_NAME`] with the [default handler](Self::handler). Restore
+    /// it with [`Self::load`]. For a parameterized structure, saving includes all parameters even when the handler
+    /// allows partial loads.
     ///
     /// This call borrows `state` until the save finishes. Use [`Self::save_async`] to continue working while a worker
     /// writes the checkpoint. See [`Self::save_checkpointables`] for overwrite behavior and when readers can see the
@@ -206,18 +205,20 @@ impl<H: ParameterHandler> Context<H> {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::save_checkpointables`], including failures to convert or write parameters.
+    /// Propagates errors from [`Self::save_checkpointables`], including failures from the handler.
     #[inline]
-    pub fn save<P: Into<CheckpointPath>, S: Parameterized<H::Parameter>>(
+    pub fn save<P: Into<CheckpointPath>, S: ?Sized>(
         &self,
         path: P,
         state: &S,
         options: &SaveOptions,
-    ) -> Result<(), CheckpointError> {
-        let handler = self.parameterized_handler();
+    ) -> Result<(), CheckpointError>
+    where
+        H: CheckpointableSaver<S>,
+    {
         self.save_checkpointables(
             path,
-            &Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, &handler, state),
+            &Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, self.handler(), state),
             options,
         )
     }
@@ -244,22 +245,20 @@ impl<H: ParameterHandler> Context<H> {
         options: SaveOptions,
     ) -> Result<AsyncResponse<()>, CheckpointError>
     where
-        H: 'static + Clone + Send,
-        S: 'static + Send + Parameterized<H::Parameter>,
+        H: 'static + Clone + Send + CheckpointableSaver<S>,
+        S: 'static + Send,
     {
         let path = path.into();
         let context = self.clone();
         AsyncResponse::spawn("ryft-checkpoint-save", &path.to_string(), move || context.save(path, &state, &options))
     }
-}
 
-impl<H> Context<H> {
     /// Writes all `checkpointables` to `path` and waits for the save to finish. Each entry borrows a value and its
     /// handler. The primary creates one subdirectory per entry. Each process calls [`CheckpointableSaver::save`] in
     /// insertion order. The primary publishes the checkpoint after all writers finish. See [`crate::saving`] for the
     /// full sequence and [`crate::multiprocessing`] for the barriers between phases.
     ///
-    /// If you supply all handlers yourself, [`Context::without_arrays`] provides the publication and synchronization
+    /// If you supply all handlers yourself, [`Context::without_handler`] provides the publication and synchronization
     /// settings without requiring an array format.
     ///
     /// Choose a named directory and wait for any independent loads or saves at that path to finish first. By default,
@@ -287,12 +286,11 @@ impl<H> Context<H> {
     /// let directory = tempfile::tempdir()?;
     /// let path = directory.path().join("model");
     /// let context = Context::default();
-    /// let parameters = context.parameterized_handler();
     /// let json = JsonHandler::default();
     ///
     /// let weights = Array::vector(vec![2.0f32, -1.0])?;
     /// let config = serde_json::json!({"width": 2});
-    /// let entries = Checkpointables::new().with("state", &parameters, &weights).with("config", &json, &config);
+    /// let entries = Checkpointables::new().with("state", context.handler(), &weights).with("config", &json, &config);
     /// context.save_checkpointables(&path, &entries, &SaveOptions::new())?;
     ///
     /// let config = load_checkpointable(&path, "config", &json, ())?;
@@ -653,6 +651,17 @@ mod tests {
     }
 
     #[test]
+    fn test_context_save_async_json() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let context = Context::new(JsonHandler::new("position.json").unwrap());
+        let mut save = context.save_async(&path, json!({"batch": 42}), SaveOptions::new()).unwrap();
+        assert_eq!(save.result(Some(Duration::from_secs(10))), Ok(()));
+        assert!(path.join("state/position.json").is_file());
+        assert_eq!(context.load(path, ()), Ok(json!({"batch": 42})));
+    }
+
+    #[test]
     fn test_context_save_checkpointables() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
@@ -664,9 +673,8 @@ mod tests {
         let handler = JsonHandler::default();
         let config = json!([1, 2]);
         let state = vec![Array::scalar(1u8).unwrap()];
-        let parameterized = context.parameterized_handler();
         let checkpointables =
-            Checkpointables::new().with("config", &handler, &config).with("state", &parameterized, &state);
+            Checkpointables::new().with("config", &handler, &config).with("state", context.handler(), &state);
 
         assert_eq!(context.save_checkpointables(&directory, &checkpointables, &options), Ok(()));
         assert!(is_finalized(&directory));
@@ -768,7 +776,7 @@ mod tests {
         let checkpointables = Checkpointables::new().with("zero", &handler, &0u32).with("next", &handler, &1u32);
 
         assert_eq!(
-            Context::without_arrays().save_checkpointables(&directory, &checkpointables, &SaveOptions::new()),
+            Context::without_handler().save_checkpointables(&directory, &checkpointables, &SaveOptions::new()),
             Err(CheckpointError::InvalidArgument { message: "cannot finalize 0".to_string() }),
         );
         assert_eq!(
@@ -783,7 +791,7 @@ mod tests {
         // checkpoint before the marker was written.
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
-        let context = Context::without_arrays().with_publication_mode(PublicationMode::CommitFile);
+        let context = Context::without_handler().with_publication_mode(PublicationMode::CommitFile);
 
         assert_eq!(save_json(&directory, &json!("committed"), &SaveOptions::new(), &context), Ok(()));
         assert!(is_finalized(&directory));
@@ -802,7 +810,7 @@ mod tests {
     #[test]
     fn test_context_save_checkpointables_unsupported_rename() {
         let directory = test_object_store_root().join("1");
-        let context = Context::without_arrays().with_publication_mode(PublicationMode::AtomicRename);
+        let context = Context::without_handler().with_publication_mode(PublicationMode::AtomicRename);
         assert_eq!(
             save_json(&directory, &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
@@ -826,7 +834,7 @@ mod tests {
                         .unwrap()
                         .with_barrier(barrier.clone())
                         .with_barrier_timeout(Some(Duration::from_secs(60)));
-                    let context = Context::without_arrays()
+                    let context = Context::without_handler()
                         .with_publication_mode(publication_mode)
                         .with_multiprocessing_options(multiprocessing);
                     std::thread::spawn(move || {
@@ -856,7 +864,7 @@ mod tests {
             .unwrap()
             .with_barrier(Arc::new(LocalProcessBarrier::new(2)))
             .with_barrier_timeout(Some(Duration::from_millis(10)));
-        let context = Context::without_arrays().with_multiprocessing_options(multiprocessing);
+        let context = Context::without_handler().with_multiprocessing_options(multiprocessing);
 
         // A missing peer fails the first barrier before the primary process can write anything.
         assert_eq!(
@@ -874,7 +882,7 @@ mod tests {
         // Catch a missing barrier before creating the working directory.
         let root = tempfile::tempdir().unwrap();
         let context =
-            Context::without_arrays().with_multiprocessing_options(MultiprocessingOptions::new(0, 2).unwrap());
+            Context::without_handler().with_multiprocessing_options(MultiprocessingOptions::new(0, 2).unwrap());
         assert_eq!(
             save_json(root.path().join("1"), &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
@@ -889,7 +897,7 @@ mod tests {
     fn test_context_save_checkpointables_existing() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
-        let context = Context::without_arrays();
+        let context = Context::without_handler();
         save_json(&directory, &json!(1), &SaveOptions::new(), &context).unwrap();
 
         // A rejected overwrite must leave the old value readable.
@@ -928,7 +936,7 @@ mod tests {
     fn test_context_save_checkpointables_overwrite_symlink() {
         let root = tempfile::tempdir().unwrap();
         let (original, latest) = (root.path().join("1"), root.path().join("latest"));
-        let context = Context::without_arrays();
+        let context = Context::without_handler();
         save_json(&original, &json!(1), &SaveOptions::new(), &context).unwrap();
         symlink(&original, &latest).unwrap();
 
@@ -992,7 +1000,7 @@ mod tests {
             (PublicationMode::CommitFile, "config/metadata"),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let context = Context::without_arrays().with_publication_mode(publication_mode);
+            let context = Context::without_handler().with_publication_mode(publication_mode);
             let directory = root.path().join("1");
             save_json(&directory, &json!(1), &SaveOptions::new(), &context).unwrap();
 

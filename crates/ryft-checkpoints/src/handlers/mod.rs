@@ -27,7 +27,7 @@ pub mod parameterized;
 pub mod stateful;
 
 pub use json::JsonHandler;
-pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler};
+pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler, ParameterizedOptions};
 pub use stateful::{StatefulCheckpointable, StatefulHandler};
 
 /// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement

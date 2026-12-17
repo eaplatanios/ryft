@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ryft_checkpoints::{
-    ArrayFormat, CheckpointError, Context, ParameterHandler, SaveOptions, XlaArrayHandler, training,
+    ArrayFormat, CheckpointError, Context, ParameterHandler, ParameterizedHandler, SaveOptions, XlaArrayHandler, training,
 };
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
@@ -360,12 +360,12 @@ impl<'o> Inkling2Trainer<'o> {
         self.state.as_ref().map(|(decoder, _)| decoder)
     }
 
-    /// Returns a [`Context`] that uses the trainer's device mesh and `array_format` to save and restore training state.
-    /// The context owns a clone of the trainer's [`XlaArrayHandler`]. Use it to create the [`training::Checkpointer`]
-    /// for [`Self::save`] and [`Self::load`].
+    /// Returns a [`Context`] that saves and restores training state on the trainer's device mesh. Its
+    /// [`ParameterizedHandler`] pairs a clone of the trainer's [`XlaArrayHandler`] with `array_format`. Use this
+    /// context to create the [`training::Checkpointer`] for [`Self::save`] and [`Self::load`].
     #[inline]
-    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<XlaArrayHandler> {
-        Context::new(self.array_handler.clone(), array_format)
+    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<ParameterizedHandler<XlaArrayHandler>> {
+        Context::new(ParameterizedHandler::new(self.array_handler.clone(), array_format))
     }
 
     /// Saves the training state as the checkpoint of the current step through `checkpointer`, whose policies decide
@@ -383,7 +383,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// the checkpoint cannot be saved.
     pub fn save(
         &self,
-        checkpointer: &mut training::Checkpointer<XlaArrayHandler>,
+        checkpointer: &mut training::Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         loss: Option<f32>,
     ) -> Result<bool, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -410,7 +410,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// that structure.
     pub fn load(
         &mut self,
-        checkpointer: &mut training::Checkpointer<XlaArrayHandler>,
+        checkpointer: &mut training::Checkpointer<ParameterizedHandler<XlaArrayHandler>>,
         step: Option<u64>,
     ) -> Result<u64, Inkling2TrainingError> {
         let Some(state) = &self.state else {

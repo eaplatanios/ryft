@@ -33,7 +33,7 @@ following code in `src/main.rs` and run `cargo run`. The temporary directory let
 any data.
 
 ```rust
-use ryft::checkpoints::{Context, ParameterizedOptions, SaveOptions, state_metadata};
+use ryft::checkpoints::{Context, ParameterizedHandler, ParameterizedOptions, SaveOptions, state_metadata};
 use ryft::{Array, ArrayType, DataType};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The first element of the saved pair has path `$.0`. Allow the bias to remain unread.
     let options = ParameterizedOptions::new().with_prefix("$.0").with_partial_load(true);
-    let weights_only = context.with_parameterized_options(options);
+    let weights_only = Context::new(ParameterizedHandler::default().with_options(options));
     let mut response = weights_only.load_async(&path, weights_type)?;
     assert_eq!(response.result(None)?, layer.0);
 
@@ -72,9 +72,10 @@ Pass `context.load` a parameterized structure of array types. In the first call,
 vector at `$.0` and `bias_type` to check the scalar at `$.1`. If both shapes and data types match, the function returns
 the two arrays as a pair.
 
-The second load runs in the background. The prefix selects `$.0` and partial loading lets Ryft skip the bias. Change the
-prefix to `$.1` and `response.result(None)` returns an error because the bias is a scalar. To read the bias instead,
-request `ArrayType::scalar(DataType::F32)` with that prefix. Shapes must always match.
+The second context uses a `ParameterizedHandler` configured for partial loading. The prefix selects `$.0` and lets Ryft
+skip the bias. The load runs in the background. Change the prefix to `$.1` and `response.result(None)?` returns an error
+because the bias is a scalar. To read the bias instead, request `ArrayType::scalar(DataType::F32)` with that prefix.
+Shapes must always match.
 
 ## Saving and Loading in the Background
 
@@ -129,8 +130,9 @@ When you add the loader to `Checkpointables`, choose a `StatefulHandler` based o
 To resume, pass the entry name, the same handler and `&mut loader` to `load_checkpointable`.
 
 You can also store a model configuration as a separate file. Give `state` and `config` separate entries in
-`Checkpointables`. Use `context.parameterized_handler()` for the arrays and a `JsonHandler` for the configuration.
-The call to `context.save_checkpointables` borrows both values and waits for Ryft to publish them together.
+`Checkpointables`. With `Context::default()`, pass `context.handler()` for the arrays and a `JsonHandler` for the
+configuration. The call to `context.save_checkpointables` borrows both values and waits for Ryft to publish them
+together.
 
 On startup, use `load_checkpointable` with the JSON handler to read just `config`. Once you know which model to build,
 pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
@@ -153,35 +155,37 @@ Use `initialization_time()` to get the start of the save as a `SystemTime`. The 
 If you need a single time for either publication mode, `time()` returns the commit time when available and the start
 time otherwise.
 
-If you only need a shared batch number, you can save it as JSON without choosing an array handler or format. Add
-`serde_json` to the [example project](#example) and use the following program to save the next batch number.
+If you only need a shared batch number, use `JsonHandler` as the default handler for `state`. Add `serde_json` to the
+[example project](#example) and use the following program to save the next batch number. Pass `()` on load because the
+JSON file describes the whole value.
 
 ```rust
-use ryft::checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions, load_checkpointable};
+use ryft::checkpoints::{Context, JsonHandler, SaveOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("checkpoint");
-    let context = Context::without_arrays();
-    let json = JsonHandler::default();
+    let context = Context::new(JsonHandler::default());
     let position = serde_json::json!({"next_batch": 42});
-    let entries = Checkpointables::new().with("loader", &json, &position);
-    context.save_checkpointables(&path, &entries, &SaveOptions::new())?;
-
-    assert_eq!(load_checkpointable(&path, "loader", &json, ())?, position);
+    context.save(&path, &position, &SaveOptions::new())?;
+    assert_eq!(context.load(&path, ())?, position);
     Ok(())
 }
 ```
 
-You can also pass `Context::without_arrays()` to `Checkpointer::new` to save named values by step. The same policies
-decide when to save and which steps to keep. Use `checkpointer.load_checkpointable(None, "loader", &json, ())` to read
-the position from the latest step.
+Pass this context to `Checkpointer::new` to save the position by step. Call `checkpointer.load(None, ())` to read it
+from the latest step. If you want to keep the entry name `loader`, use `Context::without_handler()`, supply the JSON
+handler for `loader` in `save_checkpointables` and pass it to `checkpointer.load_checkpointable(None, "loader", &json,
+())`.
 
 ## Choosing Storage and Placement
 
-For `save`, `load` and their asynchronous counterparts, `Context::new` pairs a `ParameterHandler` with an `ArrayFormat`.
-The handler moves parameters to and from host arrays. The format determines how Ryft stores those arrays. The path
+`Context::new(handler)` uses `handler` for `save`, `load` and their asynchronous counterparts. Use
+`context.with_handler(other)` to change the handler while keeping the same process and publication settings. The path
 selects the file system for every checkpoint.
+
+For a model, `ParameterizedHandler::new(parameter_handler, format)` pairs a `ParameterHandler` that moves parameters to
+and from host arrays with an `ArrayFormat` that stores those arrays. Pass the resulting handler to `Context::new`.
 
 By default, the destination must be absent. Overwriting removes the old checkpoint before the replacement is ready.
 Use a fresh path for each step if you need to keep the previous checkpoint until the new one succeeds.
@@ -189,9 +193,9 @@ Use a fresh path for each step if you need to keep the previous checkpoint until
 With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system.
 The `ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
 
-- `safetensors` writes one file per structure. Without this feature, choose an array format explicitly with
-  `Context::new`. If you use `ryft-checkpoints` directly, `Context::without_arrays()` works with all optional features
-  disabled.
+- `safetensors` writes one file per structure. Without this feature, choose a format explicitly with
+  `ParameterizedHandler::new`. You can still use `JsonHandler`, `StatefulHandler` and `Context::without_handler()`
+  with all optional features disabled.
 - `xla` adds a dependency on [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh. A process
   barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
@@ -225,10 +229,11 @@ also accepts iterators that borrow data local to the calling thread.
 
 ## Restoring Sharded Arrays
 
-Pass `XlaArrayHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
-sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Background
-loads can call the same selector concurrently, so the closure must be `Send + Sync + 'static`. Without a sharding, the
-handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
+Pair `XlaArrayHandler::new(&session, mesh)` with either `SafetensorsFormat` or `ZarrFormat` in
+`ParameterizedHandler::new`. Set the sharding on each requested `ArrayType` or select it by parameter path with
+`XlaArrayHandler::with_shardings`. Background loads can call the same selector concurrently, so the closure must be
+`Send + Sync + 'static`. Without a sharding, the handler replicates the array. The mesh and sharding can differ from
+those used to save the checkpoint.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
@@ -261,8 +266,8 @@ let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
 let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.process_count())?
     .with_barrier(barrier)
     .with_barrier_timeout(Some(Duration::from_secs(600)));
-let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
-    .with_multiprocessing_options(processes);
+let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat));
+let context = Context::new(handler).with_multiprocessing_options(processes);
 let mut response = context.save_async(&path, state.clone(), SaveOptions::new())?;
 
 // Prepare the next batch here. Wait before the next step so the worker releases its share of the device buffers.

@@ -1320,10 +1320,7 @@ mod tests {
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::tests::RecordingFileSystem;
-    use crate::{
-        CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler, ParameterizedMetadata,
-        ParameterizedOptions,
-    };
+    use crate::{CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler, ParameterizedMetadata};
 
     use super::*;
 
@@ -1650,9 +1647,8 @@ mod tests {
 
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
-        let options = ParameterizedOptions::new();
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
-        let handler = ParameterizedHandler::new(&HostArrayHandler, &format, &options);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(format));
 
         assert_eq!(handler.save(&directory, &state, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(handler.load(&directory, structure), Ok(state));
@@ -1676,9 +1672,8 @@ mod tests {
     #[test]
     fn test_zarr_format_write_object_store() {
         let directory = test_object_store_root().join("state");
-        let options = ParameterizedOptions::new();
         let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
-        let handler = ParameterizedHandler::new(&HostArrayHandler, &format, &options);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(format));
 
         let state =
             (Array::matrix(3, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(), vec![Array::scalar(1i32).unwrap()]);

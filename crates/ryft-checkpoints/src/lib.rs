@@ -5,10 +5,14 @@
 
 //! Save model parameters and training state, then restore them on the host or on a new device mesh.
 //!
-//! [`Context::save`] names each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure. Pass
-//! [`Context::load`] the structure you want to restore with an [`ArrayType`](ryft_core::ArrayType) in place of each
-//! array. Ryft matches the paths to the stored arrays and replaces each array type with the restored parameter. For
-//! example, you can load a model saved during distributed training as a collection of host arrays on a laptop.
+//! A [`Context`] pairs a handler for the `state` entry with the settings for publishing a checkpoint. [`Context::save`]
+//! and [`Context::load`] use that handler. For example, choose [`JsonHandler`] to save a training configuration or
+//! [`ParameterizedHandler`] to save a model.
+//!
+//! The default context stores each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure.
+//! To restore it, supply the same structure with an [`ArrayType`](ryft_core::ArrayType) in place of each array. Ryft
+//! matches the paths to stored arrays and replaces each array type with the restored parameter. For example, you can
+//! load a model saved during distributed training as a collection of host arrays on a laptop.
 //!
 //! # Saving and Resuming a Run
 //!
@@ -85,27 +89,24 @@
 //! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps,
 //! metrics and custom metadata.
 //!
-//! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type
-//! for every array, including the counter. Use [`ParameterizedOptions`] to request the vector alone.
-//! Set [`with_prefix`](ParameterizedOptions::with_prefix) to `"$.0"` to select the weights and enable
-//! [partial loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also
-//! [map names](ParameterizedOptions::with_names) or
-//! [convert data types](ParameterizedOptions::with_data_type_conversion).
+//! Suppose you only need the weights for inference. By default, [`ParameterizedHandler`] expects a type
+//! for every array, including the counter. To request the vector alone, pass [`ParameterizedOptions`] to
+//! [`ParameterizedHandler::with_options`]. Set the [prefix](ParameterizedOptions::with_prefix) to `"$.0"` and enable
+//! [partial loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also [map
+//! names](ParameterizedOptions::with_names) or [convert data types](ParameterizedOptions::with_data_type_conversion).
 //! Every requested array must still exist and its shape must match exactly.
 //!
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
-//! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use the context's [`ParameterizedHandler`] for
-//! the arrays and [`JsonHandler`] for the configuration. To restore one of these values, look up its name with
-//! [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
+//! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use [`Context::handler`] for the model and
+//! [`JsonHandler`] for the configuration. To restore one value, look up its name with [`checkpointables_metadata`] and
+//! pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`]. If every entry has its own handler,
+//! [`Context::without_handler`] lets you omit the default.
 //!
-//! To resume reading a dataset without reopening connections, implement [`StatefulCheckpointable`] on your data
-//! loader. Save the cursor and read it back into the existing loader. Use [`StatefulHandler::PerProcess`] if each
-//! process reads a different shard or [`StatefulHandler::Replicated`] if all processes share one cursor. See the
-//! [data loader example](handlers::stateful) and the [`CheckpointableHandler`] contract in [`handlers`].
-//!
-//! If you only need the loader's position, [`Context::without_arrays`] lets you save it without choosing a parameter
-//! handler or array format. Pass that context to [`Checkpointer::new`](training::Checkpointer::new) to keep a history
-//! of positions by step.
+//! To resume reading a dataset without reopening connections, implement [`StatefulCheckpointable`] on your data loader.
+//! Use [`StatefulHandler::PerProcess`] if each process reads a different shard or [`StatefulHandler::Replicated`] if
+//! all processes share one cursor. Pass the handler to [`Context::new`] and restore the cursor into the existing loader
+//! with `context.load(&path, &mut loader)`. See the [data loader example](handlers::stateful) and the
+//! [`CheckpointableHandler`] contract in [`handlers`].
 //!
 //! # When a Save Becomes Visible
 //!
@@ -124,11 +125,11 @@
 //!
 //! # Saving and Loading in the Background
 //!
-//! To continue training while Ryft writes a checkpoint, pass ownership of the state to [`Context::save_async`].
-//! To start reading a checkpoint while you prepare the rest of a run, pass the requested structure to
-//! [`Context::load_async`]. Both return an [`AsyncResponse`]. Call [`AsyncResponse::result`] to collect the restored
-//! state or check that the save succeeded. A timeout leaves the worker running. Dropping the response waits for the
-//! worker and discards its result.
+//! To continue training while Ryft writes a checkpoint, pass ownership of the state to [`Context::save_async`]. To
+//! start reading a checkpoint while you prepare the rest of a run, pass the loader's input to [`Context::load_async`].
+//! Both return an [`AsyncResponse`]. Call [`AsyncResponse::result`] to collect the restored state or check that the
+//! save succeeded. A timeout leaves the worker running. Dropping the response waits for the worker and discards its
+//! result.
 //!
 //! For a training run, [`Checkpointer::load_async`](training::Checkpointer::load_async) returns the same kind of
 //! response. The checkpointer manages its own [background save](training::Checkpointer::save_async) so it can update
@@ -141,15 +142,14 @@
 //!
 //! # Restoring on Different Devices
 //!
-//! A [`ParameterHandler`] determines how to move each parameter between storage and the backend. The default
-//! [`HostArrayHandler`] restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler`
-//! reads the ranges needed by the local devices according to the requested sharding. Even a shard larger than host
-//! memory can pass through bounded buffers if the device supports partial uploads into dense row-major storage.
-//! Enabling `xla` adds `ryft-xla`. Its platform features (e.g., `cuda-13` and `mps`) are available under the
-//! same names and enable `xla`.
+//! A [`ParameterizedHandler`] pairs a [`ParameterHandler`] with an [`ArrayFormat`]. The default [`HostArrayHandler`]
+//! restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler` reads the ranges needed
+//! by the local devices according to the requested sharding. Even a shard larger than host memory can pass through
+//! bounded buffers if the device supports partial uploads into dense row-major storage. Enabling `xla` adds `ryft-xla`.
+//! Its platform features (e.g., `cuda-13` and `mps`) are available under the same names and enable `xla`.
 //!
-//! The same [`ArrayFormat`] works with either handler. `SafetensorsFormat` writes one file per structure. With the
-//! `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
+//! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
+//! the `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
 //! arrays on a regular chunk grid without OCDBT or sharded chunks.
 //!
 //! If several processes save one model together, give each process its role through [`MultiprocessingOptions`] and use
@@ -197,13 +197,13 @@ pub mod xla;
 
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
-pub use contexts::{Context, ParameterizedOptions};
+pub use contexts::Context;
 pub use errors::CheckpointError;
 pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SeekableFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, JsonHandler, ParameterHandler,
-    ParameterizedHandler, StatefulCheckpointable, StatefulHandler,
+    ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointables_metadata, load_checkpointable, state_metadata};

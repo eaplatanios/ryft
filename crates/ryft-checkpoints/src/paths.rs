@@ -641,14 +641,14 @@ mod tests {
 
         // A secondary process can call delete before the primary without affecting discovery.
         let secondary =
-            Context::without_arrays().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
+            Context::without_handler().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
         assert_eq!(secondary.delete(&checkpoint), Ok(()));
         assert_eq!(checkpoint.is_checkpoint_finalized(), Ok(true));
 
-        assert_eq!(Context::without_arrays().delete(&checkpoint), Ok(()));
+        assert_eq!(Context::without_handler().delete(&checkpoint), Ok(()));
         assert_eq!(checkpoint.exists(), Ok(false));
         assert_eq!(
-            Context::without_arrays().delete(&checkpoint),
+            Context::without_handler().delete(&checkpoint),
             Err(CheckpointError::MissingCheckpoint { message: format!("`{checkpoint}` does not exist") }),
         );
     }

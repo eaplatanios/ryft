@@ -3,9 +3,9 @@
 //! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr`
 //! to use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
 //!
-//! Select an [`ArrayFormat`] at runtime with [`Context::with_array_format`](crate::Context::with_array_format).
-//! The [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format from
-//! [`Context::array_format`](crate::Context::array_format) for both saving and loading.
+//! Pass a [`ParameterHandler`](crate::ParameterHandler) and an [`ArrayFormat`] to
+//! [`ParameterizedHandler::new`](crate::ParameterizedHandler::new). The resulting handler uses the format for both
+//! saving and loading. Pass the handler to [`Context::new`](crate::Context::new) to use it for `state`.
 //!
 //! On save, [`ArrayFormat::write`] receives all names and types up front so it can write a header. It then requests one
 //! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns an [`ArrayCheckpoint`] that lists the arrays and
@@ -39,8 +39,9 @@ use crate::arrays::array_byte_count;
 /// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] to let
 /// processes write their shards directly.
 ///
-/// A [`Context`](crate::Context) can share the format with a background save because every format implements [`Send`]
-/// and [`Sync`]. See the [module documentation](self) for how to select a format and how distributed saves use it.
+/// A [`ParameterizedHandler`](crate::ParameterizedHandler) can share its format with a background save because every
+/// format implements [`Send`] and [`Sync`]. See the [module documentation](self) for how to select a format and how
+/// distributed saves use it.
 pub trait ArrayFormat: Send + Sync {
     /// Returns the name that [`ParameterizedMetadata`](crate::ParameterizedMetadata) records for this format.
     fn name(&self) -> &'static str;

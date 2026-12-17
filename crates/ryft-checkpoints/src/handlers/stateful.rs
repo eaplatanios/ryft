@@ -40,7 +40,7 @@
 //!
 //! let directory = tempfile::tempdir()?;
 //! let path = directory.path().join("checkpoint");
-//! let context = Context::without_arrays();
+//! let context = Context::without_handler();
 //! let handler = StatefulHandler::per_process(context.multiprocessing_options());
 //!
 //! let mut loader = Loader { cursor: b"page-2".to_vec() };
@@ -274,7 +274,7 @@ mod tests {
                     .with_barrier(barrier.clone())
                     .with_barrier_timeout(Some(Duration::from_secs(10)));
                 scope.spawn(move || {
-                    let context = Context::without_arrays().with_multiprocessing_options(processes);
+                    let context = Context::without_handler().with_multiprocessing_options(processes);
                     let handler = StatefulHandler::per_process(context.multiprocessing_options());
                     let cursor = Counter(position);
                     let entries = Checkpointables::new().with("loader", &handler, &cursor);
@@ -345,7 +345,7 @@ mod tests {
 
         // Publishing would leave no way to distinguish this process's state from a missing partition.
         let path = test_object_store_root().join("1");
-        let context = Context::without_arrays();
+        let context = Context::without_handler();
         let handler = StatefulHandler::per_process(context.multiprocessing_options());
         let entries = Checkpointables::new().with("loader", &handler, &EmptyState);
         assert_eq!(

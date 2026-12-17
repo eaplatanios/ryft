@@ -1,10 +1,10 @@
 //! Save arrays from XLA devices and restore them on a different mesh or on the host. This module requires the `xla`
 //! feature.
 //!
-//! Give your [`Context`](crate::Context) an [`XlaArrayHandler`] and the same array format you would use for host
-//! arrays. The [`ArrayCheckpoint`] stores each parameter as one logical array, so you can choose its sharding when you
-//! load it. For example, you can save a matrix split by rows and restore it split by columns. Each process reads just
-//! the ranges its devices need from each row.
+//! Pair an [`XlaArrayHandler`] with an array format in [`ParameterizedHandler::new`](crate::ParameterizedHandler::new)
+//! and pass the result to [`Context::new`](crate::Context::new). The [`ArrayCheckpoint`] stores each parameter as one
+//! logical array, so you can choose its sharding when you load it. For example, you can save a matrix split by rows and
+//! restore it split by columns. Each process reads just the ranges its devices need from each row.
 //!
 //! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
@@ -370,7 +370,7 @@ mod tests {
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
     use crate::training::{Checkpointer, CheckpointerOptions};
-    use crate::{ArraySpecification, Context, LocalProcessBarrier, SaveOptions};
+    use crate::{ArraySpecification, Context, LocalProcessBarrier, ParameterizedHandler, SaveOptions};
 
     use super::*;
 
@@ -458,7 +458,7 @@ mod tests {
         for format in formats {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("checkpoint");
-            let context = Context::new(handler.clone(), format.clone());
+            let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()));
             let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
             assert_eq!(save.result(timeout), Ok(()));
             let mut load = context.load_async(&path, structure.clone()).unwrap();
@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(device.0.sharding(), &sharding);
         assert_eq!(device.1[0].sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
 
-        let context = Context::new(handler, Arc::new(TestFormat));
+        let context = Context::new(ParameterizedHandler::new(handler, Arc::new(TestFormat)));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         context.save(&path, &device, &SaveOptions::default()).unwrap();
@@ -661,7 +661,7 @@ mod tests {
 
                 // A six-byte readback can span rows or cross the boundary between two eight-byte Zarr chunks.
                 let context =
-                    Context::new(handler.clone(), format.clone()).with_multiprocessing_options(multiprocessing.clone());
+                    Context::new(ParameterizedHandler::new(handler.clone(), format.clone())).with_multiprocessing_options(multiprocessing.clone());
                 let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
                 assert_eq!(save.result(Some(Duration::from_secs(30))), Ok(()));
 
@@ -684,7 +684,7 @@ mod tests {
                 // The published files need no device mesh, with either atomic renames or commit files.
                 let check = |path: &CheckpointPath| {
                     assert_eq!(path.join("state/_shards").exists(), Ok(false));
-                    let host = Context::new(HostArrayHandler, format.clone());
+                    let host = Context::new(ParameterizedHandler::new(HostArrayHandler, format.clone()));
                     let types = (matrix.clone(), weights.clone(), scalar.clone(), empty.clone());
                     assert_eq!(
                         host.load(path, types),
@@ -721,7 +721,7 @@ mod tests {
                     bytes: Mutex::new(None),
                 });
                 let format = Arc::new(ZarrFormat::new().with_chunk_byte_size(size));
-                let context = Context::new(handler.clone(), format.clone())
+                let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()))
                     .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
                 assert_eq!(context.save(&path, &values, &SaveOptions::default()), Ok(()));
@@ -730,7 +730,7 @@ mod tests {
                     let metadata: serde_json::Value = read_json(&path.join("state/$.0/zarr.json")).unwrap();
                     assert_eq!(metadata["chunk_grid"]["configuration"]["chunk_shape"], serde_json::json!([rows, 2]));
 
-                    let host = Context::new(HostArrayHandler, format);
+                    let host = Context::new(ParameterizedHandler::new(HostArrayHandler, format));
                     let types = (weights.clone(), scalar.clone(), empty.clone());
                     let restored = host.load(&path, types).unwrap();
                     assert_eq!(restored.0, HostArray::matrix(5, 2, (0u16..10).collect()).unwrap());
@@ -743,7 +743,7 @@ mod tests {
             {
                 let path = directory.path().join("inconsistent");
                 let format = ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
-                let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(format))
+                let context = Context::new(ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(format)))
                     .with_multiprocessing_options(multiprocessing.clone());
                 let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
@@ -805,7 +805,7 @@ mod tests {
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
             let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(5);
-            let context = Context::new(handler, Arc::new(ZarrFormat::new())).with_multiprocessing_options(processes);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(ZarrFormat::new()))).with_multiprocessing_options(processes);
             assert_eq!(context.save(&path, &array, &SaveOptions::default()), Ok(()));
             assert_eq!(*barrier.bytes.lock().unwrap(), Some(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
@@ -845,7 +845,7 @@ mod tests {
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(5)));
             let handler = XlaArrayHandler::new(&session, mesh.clone());
-            let context = Context::new(handler, Arc::new(TestFormat)).with_multiprocessing_options(processes);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(TestFormat))).with_multiprocessing_options(processes);
             context.save(&path, &array, &SaveOptions::default())
         };
         thread::scope(|scope| {

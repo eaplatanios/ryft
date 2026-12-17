@@ -1,10 +1,12 @@
 //! Inspect a checkpoint and restore all or part of its state.
 //!
-//! For a checkpoint written by [`Context::save`], use [`state_metadata`] to see the parameter paths, data types
-//! and shapes without reading the arrays. Pass [`Context::load`] a parameterized structure of array types. The
-//! [`ParameterizedHandler`](crate::ParameterizedHandler) from your [`Context`] replaces each [`ArrayType`] with the
-//! corresponding parameter. To read the arrays in the background, pass the same structure to [`Context::load_async`]
-//! and collect the state with [`AsyncResponse::result`].
+//! Use [`Context::load`] to read the `state` entry with the context's [default handler](Context::handler).
+//! Pass the same input to [`Context::load_async`] to start a background read and collect the result with
+//! [`AsyncResponse::result`].
+//!
+//! For a model saved with [`ParameterizedHandler`](crate::ParameterizedHandler), [`state_metadata`] lists parameter
+//! paths, data types and shapes without reading the arrays. Supply a parameterized structure of
+//! [`ArrayType`](ryft_core::ArrayType) values to restore the corresponding parameters.
 //!
 //! A checkpoint can also contain other named values. For example, [`checkpointables_metadata`] might list `state` and
 //! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read
@@ -17,45 +19,38 @@
 
 use std::collections::BTreeMap;
 
-use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
-
 use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableLoader, Context,
-    ParameterHandler, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
+    ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
-impl<H: ParameterHandler> Context<H> {
-    /// Restores the `state` entry ([`STATE_CHECKPOINTABLE_NAME`]) written by [`Context::save`] at `path`. The result
-    /// preserves the containers in `structure` and replaces each [`ArrayType`] with the parameter that the context's
-    /// [`ParameterHandler`] restores at that path.
+impl<H> Context<H> {
+    /// Restores the `state` entry ([`STATE_CHECKPOINTABLE_NAME`]) at `path`. The [default handler](Self::handler)
+    /// determines both the `input` and the result. For example, pass `()` to [`JsonHandler`](crate::JsonHandler) to
+    /// read a JSON value or a mutable reference to [`StatefulHandler`](crate::StatefulHandler) to update an object in
+    /// place.
     ///
-    /// By default, [`Context::parameterized_handler`] requires all stored arrays to match the requested paths, data
-    /// types and shapes. Use [`ParameterizedOptions`](crate::ParameterizedOptions) to map names, convert data types or
-    /// allow extra stored arrays. For example, enabling [partial
-    /// loading](crate::ParameterizedOptions::with_partial_load) lets you restore just the first element of a saved pair
-    /// by passing a one-element tuple. Every requested array must still exist and its shape must match exactly.
+    /// For [`ParameterizedHandler`](crate::ParameterizedHandler), pass a structure with an
+    /// [`ArrayType`](ryft_core::ArrayType) in place of each parameter. By default, all names,
+    /// shapes and data types must match. To restore just the first element of a saved pair, enable
+    /// [partial loading](crate::ParameterizedOptions::with_partial_load) and pass a one-element tuple.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArray`] for a missing or incompatible array and
-    /// [`CheckpointError::InvalidArgument`] for unrequested arrays when partial loading is disabled. Propagates other
-    /// errors from [`load_checkpointable`], including failures to read the checkpoint or restore parameters.
+    /// Propagates errors from [`load_checkpointable`], including a missing or unfinished checkpoint, a missing `state`
+    /// entry or a handler that cannot restore the requested value.
     #[inline]
-    pub fn load<P: Into<CheckpointPath>, S: Parameterized<ArrayType>>(
-        &self,
-        path: P,
-        structure: S,
-    ) -> Result<S::To<H::Parameter>, CheckpointError>
+    pub fn load<P: Into<CheckpointPath>, Input>(&self, path: P, input: Input) -> Result<H::Output, CheckpointError>
     where
-        S::Family: ParameterizedFamily<H::Parameter>,
+        H: CheckpointableLoader<Input>,
     {
-        load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, &self.parameterized_handler(), structure)
+        load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, self.handler(), input)
     }
 
-    /// Runs [`Self::load`] on a worker thread. The worker owns `structure` and a clone of this context. Keep the
-    /// checkpoint at `path` intact until the worker finishes.
+    /// Runs [`Self::load`] on a worker thread. The worker owns `input` and a clone of this context. Keep the checkpoint
+    /// at `path` intact until the read finishes. Use [`Self::load`] to restore into a borrowed object.
     ///
     /// Call [`AsyncResponse::result`] with `None` to wait for the restored state. A timeout leaves the load running.
     /// Dropping the response waits for the worker and discards the result.
@@ -65,20 +60,19 @@ impl<H: ParameterHandler> Context<H> {
     /// Returns [`CheckpointError::Io`] if the thread cannot start. The response reports errors from [`Self::load`],
     /// including a missing or unfinished checkpoint and a mismatch between `structure` and the stored arrays.
     #[inline]
-    pub fn load_async<P: Into<CheckpointPath>, S>(
+    pub fn load_async<P: Into<CheckpointPath>, Input>(
         &self,
         path: P,
-        structure: S,
-    ) -> Result<AsyncResponse<S::To<H::Parameter>>, CheckpointError>
+        input: Input,
+    ) -> Result<AsyncResponse<H::Output>, CheckpointError>
     where
-        H: 'static + Clone + Send,
-        S: 'static + Send + Parameterized<ArrayType>,
-        S::Family: ParameterizedFamily<H::Parameter>,
-        S::To<H::Parameter>: 'static + Send,
+        H: 'static + Clone + Send + CheckpointableLoader<Input>,
+        Input: 'static + Send,
+        H::Output: 'static + Send,
     {
         let path = path.into();
         let context = self.clone();
-        AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), move || context.load(path, structure))
+        AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), move || context.load(path, input))
     }
 }
 
@@ -111,8 +105,9 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
 /// without loading the arrays. The returned [`CheckpointMetadata`] combines the [`ParameterizedMetadata`] from
 /// `state/_METADATA` with the path, timestamps, metrics and custom metadata for the checkpoint.
 ///
-/// Use this function for checkpoints written by [`Context::save`] or for a parameterized structure saved as `state`
-/// by [`Context::save_checkpointables`]. To inspect a checkpoint without `state`, use [`checkpointables_metadata`].
+/// Use this function when [`ParameterizedHandler`](crate::ParameterizedHandler) wrote `state`, either through
+/// [`Context::save`] or [`Context::save_checkpointables`]. For other handlers or a checkpoint without `state`,
+/// use [`checkpointables_metadata`].
 ///
 /// # Errors
 ///
@@ -167,7 +162,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use ryft_core::{Array, DataType, ParameterPath};
+    use ryft_core::{Array, ArrayType, DataType, ParameterPath};
 
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
@@ -188,7 +183,8 @@ mod tests {
 
         // A one-element tuple requests only the first parameter. Partial loading lets the saved scalar go unused.
         let first = (ArrayType::new_static(DataType::F32, [2]),);
-        let partial = context.with_parameterized_options(ParameterizedOptions::new().with_partial_load(true));
+        let options = ParameterizedOptions::new().with_partial_load(true);
+        let partial = Context::new(context.handler().clone().with_options(options));
         assert_eq!(partial.load(root.path().join("1"), first), Ok((state.0,)));
 
         assert_eq!(
@@ -213,13 +209,21 @@ mod tests {
             assert_ne!(thread::current().id(), caller);
             "$.1".to_string()
         });
-        let mut partial = context
-            .with_parameterized_options(options)
-            .load_async(path, ArrayType::scalar(DataType::U8))
-            .unwrap();
+        let handler = context.handler().clone().with_options(options);
+        let mut partial = context.with_handler(handler).load_async(path, ArrayType::scalar(DataType::U8)).unwrap();
 
         assert_eq!(partial.result(Some(Duration::from_secs(10))), Ok(state.1.clone()));
         assert_eq!(full.result(Some(Duration::from_secs(10))), Ok(state));
+    }
+
+    #[test]
+    fn test_context_load_async_json() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &json!(42), &SaveOptions::new()).unwrap();
+        let mut load = context.load_async(path, ()).unwrap();
+        assert_eq!(load.result(Some(Duration::from_secs(10))), Ok(json!(42)));
     }
 
     #[test]
@@ -314,7 +318,7 @@ mod tests {
         // This checkpoint lists only `config`, so there is no `state` to inspect.
         let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
-        Context::without_arrays()
+        Context::without_handler()
             .save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new())
             .unwrap();
 
@@ -335,7 +339,7 @@ mod tests {
         let handler = JsonHandler::default();
         let config = json!({"layers": 2});
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
-        Context::without_arrays()
+        Context::without_handler()
             .save_checkpointables(root.path().join("1"), &checkpointables, &SaveOptions::new())
             .unwrap();
 
