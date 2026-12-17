@@ -16,6 +16,8 @@ use std::ops::Range;
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
 use std::borrow::Cow;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, Parameter};
 
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
@@ -27,11 +29,21 @@ use crate::CheckpointError;
 /// range. The range locates the array in the checkpoint's logical data section. A format that splits arrays across
 /// files can assign virtual ranges in array order.
 ///
-/// For example, an Inkling 2 checkpoint can store a projection `w` as packed [`NVFP4`](crate::codecs::nvfp4) weights.
-/// Each byte holds two weights, so a row of 16 weights occupies 8 `U8` elements in `w`. The checkpoint has a separate
-/// descriptor for each of `w`, `w_scale`, `w_amax` and `w_outer_scale_denominator`. One [`ArraySpecification`]
-/// describes the parameter decoded from all four arrays.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// When Ryft saves a structure, it uses the displayed path from [`ParameterMetadata`](crate::ParameterMetadata) as the
+/// array name. For a vector of two weights named `$.0`, the descriptor might give the element type `DataType::F32`,
+/// shape `[2]` and byte range `0..8`.
+///
+/// The array format supplies these descriptors even if the checkpoint has no Ryft `_METADATA` file. For example, an
+/// Inkling 2 checkpoint can store a projection `w` as packed [`NVFP4`](crate::codecs::nvfp4) weights. Each byte holds
+/// two weights, so a row of 16 weights occupies 8 `U8` elements in `w`. The checkpoint has a separate descriptor for
+/// each of `w`, `w_scale`, `w_amax` and `w_outer_scale_denominator`. One [`ArraySpecification`] describes the parameter
+/// decoded from all four arrays.
+///
+/// In JSON, `data_type` is the [`DataType`] variant name and `byte_range` is `[start, end]`,
+/// with an exclusive end. Like [`Self::new`], deserialization leaves the byte range unchecked.
+/// [`Manifest::from_json`](crate::Manifest::from_json) checks that the range holds exactly the declared elements.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArrayDescriptor {
     /// Name of the array, which is unique within its checkpoint.
     name: String,
@@ -43,6 +55,7 @@ pub struct ArrayDescriptor {
     shape: Vec<usize>,
 
     /// Half-open byte range in the checkpoint's logical data section.
+    #[serde(serialize_with = "serialize_byte_range", deserialize_with = "deserialize_byte_range")]
     byte_range: Range<u64>,
 }
 
@@ -324,6 +337,17 @@ pub trait ArrayCheckpoint {
     }
 }
 
+/// Keeps each descriptor compact by writing just the two offsets.
+fn serialize_byte_range<S: Serializer>(range: &Range<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+    [range.start, range.end].serialize(serializer)
+}
+
+/// Reads the start and exclusive end of the byte range.
+fn deserialize_byte_range<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Range<u64>, D::Error> {
+    let [start, end] = <[u64; 2]>::deserialize(deserializer)?;
+    Ok(start..end)
+}
+
 /// Counts the elements of a shape. A zero extent makes the product zero even if an earlier partial product overflows.
 fn element_count(shape: &[usize]) -> Option<usize> {
     if shape.contains(&0) {
@@ -366,9 +390,9 @@ pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec
     bytes
 }
 
-/// [Safetensors tags](https://docs.rs/safetensors/latest/safetensors/tensor/enum.Dtype.html) also used in release
-/// manifests, parameter metadata and Zarr attributes. Keep the file format's spelling even when the Rust identifier
-/// differs. For example, safetensors stores [`DataType::F8E4M3FN`] as `F8_E4M3`.
+/// [Safetensors tags](https://docs.rs/safetensors/latest/safetensors/tensor/enum.Dtype.html) used in safetensors
+/// headers and Zarr attributes for raw data types. For example, safetensors stores [`DataType::F8E4M3FN`] as `F8_E4M3`.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
 const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
     (DataType::Boolean, "BOOL"),
     (DataType::I8, "I8"),
@@ -389,11 +413,13 @@ const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
 ];
 
 /// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
 pub(crate) fn data_type_from_tag(tag: &str) -> Option<DataType> {
     DATA_TYPE_TAGS.iter().find_map(|&(data_type, name)| (name == tag).then_some(data_type))
 }
 
-/// Returns the safetensors tag of `data_type`. Parameter metadata falls back to the Ryft name for types without a tag.
+/// Returns the safetensors tag of `data_type`, or [`None`] if the type has no tag.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
 pub(crate) fn data_type_tag(data_type: DataType) -> Option<&'static str> {
     DATA_TYPE_TAGS.iter().find_map(|&(r#type, tag)| (r#type == data_type).then_some(tag))
 }
@@ -406,11 +432,13 @@ pub(crate) mod tests {
     use std::io::Cursor;
 
     use pretty_assertions::assert_eq;
+
     #[cfg(feature = "safetensors")]
     use ryft_core::bf16;
 
     use crate::formats::tests::TestFormat;
     use crate::{ArrayFormat, CheckpointPath};
+
     #[cfg(feature = "safetensors")]
     use crate::{SafetensorsCheckpoint, write_safetensors};
 
@@ -479,6 +507,14 @@ pub(crate) mod tests {
         assert_eq!(descriptor.element_count(), Some(6));
         assert_eq!(descriptor.byte_count(), 12);
         assert_eq!(descriptor.array_type(), ArrayType::new_static(DataType::BF16, [2, 3]));
+    }
+
+    #[test]
+    fn test_array_descriptor_serialization() {
+        let descriptor = ArrayDescriptor::new("weights", DataType::F8E4M3FN, [2, 3], 4..10);
+        let json = r#"{"name":"weights","data_type":"F8E4M3FN","shape":[2,3],"byte_range":[4,10]}"#;
+        assert_eq!(serde_json::to_string(&descriptor).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ArrayDescriptor>(json).unwrap(), descriptor);
     }
 
     #[test]

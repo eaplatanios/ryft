@@ -183,7 +183,7 @@ impl ParameterHandler for XlaArrayHandler {
         Ok(true)
     }
 
-    fn restore(
+    fn load_parameter(
         &self,
         path: &ParameterPath,
         checkpoint: &dyn ArrayCheckpoint,
@@ -494,7 +494,7 @@ mod tests {
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root();
         assert_eq!(
-            handler.restore(&path, checkpoint.as_ref(), "vector", r#type.clone()).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone()).map(|_| ()),
             Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "restoring `i32` as `i32` requires at least 4 bytes per chunk".to_string(),
@@ -505,7 +505,7 @@ mod tests {
         directory.join("array_0").write(&1i32.to_le_bytes()).unwrap();
         let handler = handler.with_chunk_byte_size(4);
         assert_eq!(
-            handler.restore(&path, checkpoint.as_ref(), "vector", r#type).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type).map(|_| ()),
             Err(checkpoint.read_bytes("vector", 4..8).unwrap_err()),
         );
     }
@@ -558,7 +558,7 @@ mod tests {
         let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(3);
         let path = ParameterPath::root().field("step");
         let step = handler.deserialize(&path, HostArray::scalar(1i32).unwrap()).unwrap();
-        let parameters = [(ParameterMetadata::new(path, "I32", []), &step)];
+        let parameters = [(ParameterMetadata::new(path, DataType::I32, []), &step)];
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let options = MultiprocessingOptions::default();
@@ -633,7 +633,7 @@ mod tests {
 
             // A local job cannot claim ownership of shards that belong to the other runtime participant.
             let local = MultiprocessingOptions::default().with_barrier(Arc::new(LocalProcessBarrier::new(1)));
-            let parameters = [(ParameterMetadata::new(ParameterPath::root(), "U8", [3, 5]), &state.0)];
+            let parameters = [(ParameterMetadata::new(ParameterPath::root(), DataType::U8, [3, 5]), &state.0)];
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
             let local_path = CheckpointPath::local(directory.path().join(format!("local-{index}")));
             assert_eq!(
@@ -873,7 +873,7 @@ mod tests {
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     #[test]
-    fn test_xla_array_handler_restore() {
+    fn test_xla_array_handler_load_parameter() {
         let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
         let session = Session::builder()
             .platform(Platform::Cpu)
@@ -892,7 +892,7 @@ mod tests {
         // The larger shard has four columns. A 24-byte transfer fits six converted `F32` values but only three stored
         // `F64` values, so even one row of that shard must span multiple transfers.
         let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(24);
-        let restore = |format: &dyn ArrayFormat| {
+        let load_parameter = |format: &dyn ArrayFormat| {
             let directory = tempfile::tempdir().unwrap();
             let filesystem = Arc::new(RecordingFileSystem::default());
             let path = CheckpointPath::new(filesystem.clone(), directory.path());
@@ -904,7 +904,7 @@ mod tests {
             let path = ParameterPath::root();
             let wrong_shape = ArrayType::new_static(DataType::F32, [3, 2]);
             assert_eq!(
-                handler.restore(&path, checkpoint.as_ref(), "matrix", wrong_shape).map(|_| ()),
+                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", wrong_shape).map(|_| ()),
                 Err(CheckpointError::InvalidArray {
                     name: "matrix".to_string(),
                     message: "parameter `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
@@ -913,7 +913,7 @@ mod tests {
             );
             assert!(filesystem.take_reads().is_empty());
 
-            let restored = handler.restore(&path, checkpoint.as_ref(), "matrix", r#type.clone()).unwrap();
+            let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", r#type.clone()).unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix.convert_element_type(DataType::F32).unwrap());
 
@@ -928,9 +928,9 @@ mod tests {
         };
 
         #[cfg(feature = "safetensors")]
-        restore(&SafetensorsFormat);
+        load_parameter(&SafetensorsFormat);
         #[cfg(feature = "zarr")]
-        restore(&ZarrFormat::new().with_chunk_byte_size(Some(112)));
+        load_parameter(&ZarrFormat::new().with_chunk_byte_size(Some(112)));
 
         // With matching types an upload can gather the tail of one row and the start of the next concurrently.
         #[cfg(all(feature = "safetensors", feature = "object-store"))]
@@ -941,7 +941,8 @@ mod tests {
             SafetensorsFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
             let checkpoint = SafetensorsFormat.open(&directory).unwrap();
             let target = stored.with_sharding(sharding.clone()).unwrap();
-            let restored = handler.restore(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target).unwrap();
+            let restored =
+                handler.load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target).unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix);
         }

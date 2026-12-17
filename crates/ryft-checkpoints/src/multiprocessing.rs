@@ -18,10 +18,13 @@
 //!   | `write_complete`    | The primary writes step metadata and publishes by rename or commit file.       |
 //!   | `commit_complete`   | Peers return. The primary runs each handler's finalization hook.               |
 //!
-//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's role. By default,
-//! only the primary writes values and metadata. Peers can return before
-//! [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) finishes, so they may never see an error
-//! from a hook.
+//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's
+//! role. For a [replicated value](crate::StatefulHandler::replicated), only the primary writes. For
+//! [per-process state](crate::StatefulHandler::per_process), each process writes to its own subdirectory.
+//! Use the same process count and assign each process the same data shard when restoring that state.
+//!
+//! Peers can return before [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) finishes,
+//! so they may never see an error from a hook.
 //!
 //! # Writing Distributed Arrays
 //!

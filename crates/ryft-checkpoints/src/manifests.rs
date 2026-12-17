@@ -18,7 +18,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::arrays::{data_type_from_tag, data_type_tag};
 use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
@@ -74,72 +73,6 @@ impl FileRecord {
     }
 }
 
-/// JSON representation of an [`ArrayDescriptor`] in a [`Manifest`]. Each record stores the data type as a safetensors
-/// tag and the byte range as two offsets.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArrayRecord {
-    /// Name of the array.
-    name: String,
-
-    /// Safetensors data type tag of the array (e.g., `BF16`).
-    data_type: String,
-
-    /// Extent of each dimension in order.
-    shape: Vec<usize>,
-
-    /// Start and exclusive end of the array's byte range relative to the start of the data section.
-    byte_range: [u64; 2],
-}
-
-impl ArrayRecord {
-    /// Creates an [`ArrayRecord`] by checking the byte range of an [`ArrayDescriptor`] and encoding its data type as a
-    /// safetensors tag.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the data type of `descriptor` has no safetensors tag or if the
-    /// byte range does not match the data type and shape.
-    pub fn from_descriptor(descriptor: &ArrayDescriptor) -> Result<Self, CheckpointError> {
-        let data_type = data_type_tag(descriptor.data_type()).ok_or_else(|| CheckpointError::InvalidManifest {
-            message: format!(
-                "array `{}` has data type `{}`, which has no safetensors data type tag",
-                descriptor.name(),
-                descriptor.data_type(),
-            ),
-        })?;
-        validate_byte_range(descriptor)?;
-
-        let byte_range = descriptor.byte_range();
-        Ok(Self {
-            name: descriptor.name().to_string(),
-            data_type: data_type.to_string(),
-            shape: descriptor.shape().to_vec(),
-            byte_range: [byte_range.start, byte_range.end],
-        })
-    }
-
-    /// Decodes the safetensors tag and checks the byte range before returning the [`ArrayDescriptor`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the data type tag of this record is not supported or if the byte
-    /// range does not match the data type and shape.
-    pub fn to_descriptor(&self) -> Result<ArrayDescriptor, CheckpointError> {
-        let data_type = data_type_from_tag(&self.data_type).ok_or_else(|| CheckpointError::InvalidManifest {
-            message: format!("array `{}` has unsupported data type tag `{}`", self.name, self.data_type),
-        })?;
-        let descriptor = ArrayDescriptor::new(
-            self.name.clone(),
-            data_type,
-            self.shape.clone(),
-            self.byte_range[0]..self.byte_range[1],
-        );
-        validate_byte_range(&descriptor)?;
-        Ok(descriptor)
-    }
-}
-
 /// Identifies a release and records the files and arrays a model expects.
 ///
 /// To pin a known checkpoint, copy its array table with [`Self::from_checkpoint`] and add the release's [`FileRecord`]s
@@ -184,13 +117,10 @@ impl Manifest {
     /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, missing required fields, unknown fields,
     /// invalid array records, duplicate file paths or duplicate array names.
     pub fn from_json(json: &str) -> Result<Self, CheckpointError> {
-        let serialized: SerializedManifest = serde_json::from_str(json)
+        let SerializedManifest { repository, revision, files, arrays } = serde_json::from_str(json)
             .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
-        let arrays = serialized.arrays.iter().map(ArrayRecord::to_descriptor).collect::<Result<Vec<_>, _>>()?;
-        let manifest =
-            Self { repository: serialized.repository, revision: serialized.revision, files: serialized.files, arrays };
-
-        manifest.validate_names()?;
+        let manifest = Self { repository, revision, files, arrays };
+        manifest.validate_records()?;
         Ok(manifest)
     }
 
@@ -238,18 +168,17 @@ impl Manifest {
         &self.arrays
     }
 
-    /// Serializes the manifest to JSON. Each file or array record occupies its own line, so changing one record
-    /// produces a small diff.
+    /// Serializes the manifest to JSON with one file or array per line. Each [`ArrayDescriptor`] uses the Ryft
+    /// [`DataType`](ryft_core::DataType) variant name and a pair of byte offsets `[start, end]` with an exclusive end.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the manifest names a file or an array more than once, or if
-    /// [`ArrayRecord::from_descriptor`] cannot represent an array.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, or if an array's byte
+    /// range does not match its data type and shape.
     pub fn to_json(&self) -> Result<String, CheckpointError> {
-        self.validate_names()?;
+        self.validate_records()?;
 
-        // Serialize each record separately to keep it on one line. Once converted, the fields contain only strings,
-        // integers and arrays of those values, which always serialize to JSON.
+        // Strings, integers, unit variants and arrays of those values always serialize to JSON.
         let mut json = format!(
             "{{\n  \"repository\": {},\n  \"revision\": {},\n",
             serde_json::to_string(&self.repository).unwrap(),
@@ -266,7 +195,7 @@ impl Manifest {
         json.push_str("  \"arrays\": [");
         for (index, array) in self.arrays.iter().enumerate() {
             json.push_str(if index == 0 { "\n    " } else { ",\n    " });
-            json.push_str(&serde_json::to_string(&ArrayRecord::from_descriptor(array)?).unwrap());
+            json.push_str(&serde_json::to_string(array).unwrap());
         }
         json.push_str(if self.arrays.is_empty() { "]\n" } else { "\n  ]\n" });
         json.push_str("}\n");
@@ -284,9 +213,8 @@ impl Manifest {
     /// byte range. [`CheckpointError::ManifestMismatch`] identifies the first missing or different array in manifest
     /// order. If all recorded arrays match, it identifies the first extra array in checkpoint order.
     pub fn validate_checkpoint(&self, checkpoint: &dyn ArrayCheckpoint) -> Result<(), CheckpointError> {
-        let recorded = self.validate_names()?;
+        let recorded = self.validate_records()?;
         for expected in &self.arrays {
-            validate_byte_range(expected)?;
             match checkpoint.array(expected.name()) {
                 None => {
                     return Err(CheckpointError::ManifestMismatch {
@@ -391,8 +319,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// Checks that file paths and array names are unique and returns the recorded array names.
-    fn validate_names(&self) -> Result<HashSet<&str>, CheckpointError> {
+    /// Checks for duplicate paths, duplicate names and invalid byte ranges. Returns the recorded array names.
+    fn validate_records(&self) -> Result<HashSet<&str>, CheckpointError> {
         self.validate_file_paths()?;
 
         let mut names = HashSet::with_capacity(self.arrays.len());
@@ -402,6 +330,9 @@ impl Manifest {
                     message: format!("array `{}` is recorded more than once", array.name()),
                 });
             }
+            array.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
+                message: format!("array `{}`: {message}", array.name()),
+            })?;
         }
         Ok(names)
     }
@@ -420,7 +351,7 @@ impl Manifest {
     }
 }
 
-/// JSON fields of a [`Manifest`] before validation and conversion to [`ArrayDescriptor`]s.
+/// JSON fields of a [`Manifest`] before checking names and byte ranges.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SerializedManifest {
@@ -433,21 +364,16 @@ struct SerializedManifest {
     /// Files in the order they appear in the JSON document.
     files: Vec<FileRecord>,
 
-    /// Array records before checking their data type tags and ranges.
-    arrays: Vec<ArrayRecord>,
-}
-
-/// Checks that the byte range holds exactly the declared elements and identifies the array in any error.
-fn validate_byte_range(descriptor: &ArrayDescriptor) -> Result<(), CheckpointError> {
-    descriptor.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
-        message: format!("array `{}`: {message}", descriptor.name()),
-    })
+    /// Array descriptors in the order they appear in the JSON document.
+    arrays: Vec<ArrayDescriptor>,
 }
 
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+    use serde_json::{Value, json};
+
     use ryft_core::DataType;
 
     #[cfg(feature = "safetensors")]
@@ -485,55 +411,6 @@ mod tests {
     fn test_file_record_with_sha256() {
         let record = FileRecord::new("hello", 5).with_sha256(HELLO_SHA256);
         assert_eq!(record.sha256(), Some(HELLO_SHA256));
-    }
-
-    #[test]
-    fn test_array_record_from_descriptor() {
-        let descriptor = ArrayDescriptor::new("weights", DataType::F8E4M3FN, [2, 3], 4..10);
-        let record = ArrayRecord::from_descriptor(&descriptor).unwrap();
-        assert_eq!(
-            serde_json::to_string(&record).unwrap(),
-            r#"{"name":"weights","data_type":"F8_E4M3","shape":[2,3],"byte_range":[4,10]}"#,
-        );
-
-        assert_eq!(
-            ArrayRecord::from_descriptor(&ArrayDescriptor::new("narrow", DataType::F4E2M1FN, [1], 0..1)),
-            Err(CheckpointError::InvalidManifest {
-                message: "array `narrow` has data type `f4e2m1fn`, which has no safetensors data type tag".to_string(),
-            }),
-        );
-
-        assert_eq!(
-            ArrayRecord::from_descriptor(&ArrayDescriptor::new("a", DataType::F32, [2], 0..4)),
-            Err(CheckpointError::InvalidManifest {
-                message: "array `a`: byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes"
-                    .to_string(),
-            }),
-        );
-    }
-
-    #[test]
-    fn test_array_record_to_descriptor() {
-        let mut record: ArrayRecord =
-            serde_json::from_str(r#"{"name":"a","data_type":"U8","shape":[],"byte_range":[0,1]}"#).unwrap();
-        assert_eq!(record.to_descriptor(), Ok(ArrayDescriptor::new("a", DataType::U8, [], 0..1)));
-
-        record.byte_range = [2, 1];
-        assert_eq!(
-            record.to_descriptor(),
-            Err(CheckpointError::InvalidManifest {
-                message: "array `a`: byte range 2..1 ends before it starts".to_string(),
-            }),
-        );
-
-        let unknown: ArrayRecord =
-            serde_json::from_str(r#"{"name":"a","data_type":"F4","shape":[],"byte_range":[0,1]}"#).unwrap();
-        assert_eq!(
-            unknown.to_descriptor(),
-            Err(CheckpointError::InvalidManifest {
-                message: "array `a` has unsupported data type tag `F4`".to_string(),
-            }),
-        );
     }
 
     #[test]
@@ -582,6 +459,49 @@ mod tests {
             Manifest::from_json(repeated_array),
             Err(CheckpointError::InvalidManifest { message: "array `a` is recorded more than once".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_manifest_from_json_native_data_types() {
+        let manifest = Manifest::new("r", "v").with_arrays(vec![
+            ArrayDescriptor::new("mask", DataType::Boolean, [], 0..1),
+            ArrayDescriptor::new("weights", DataType::F4E2M1FN, [1], 1..2),
+        ]);
+        let json = manifest.to_json().unwrap();
+        let serialized: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(serialized["arrays"][0]["data_type"], "Boolean");
+        assert_eq!(serialized["arrays"][1]["data_type"], "F4E2M1FN");
+        assert_eq!(Manifest::from_json(&json), Ok(manifest));
+    }
+
+    #[test]
+    fn test_manifest_from_json_invalid_array() {
+        let mut manifest = json!({
+            "repository": "r",
+            "revision": "v",
+            "files": [],
+            "arrays": [{"name": "a", "data_type": "U8", "shape": [], "byte_range": [2, 1]}],
+        });
+        assert_eq!(
+            Manifest::from_json(&manifest.to_string()),
+            Err(CheckpointError::InvalidManifest {
+                message: "array `a`: byte range 2..1 ends before it starts".to_string(),
+            }),
+        );
+
+        manifest["arrays"][0]["byte_range"] = json!([0, 1]);
+        manifest["arrays"][0]["data_type"] = json!("BOOL");
+        assert!(matches!(
+            Manifest::from_json(&manifest.to_string()),
+            Err(CheckpointError::InvalidManifest { message }) if message.starts_with("unknown variant `BOOL`"),
+        ));
+
+        manifest["arrays"][0]["data_type"] = json!("Boolean");
+        manifest["arrays"][0]["extra"] = json!(true);
+        assert!(matches!(
+            Manifest::from_json(&manifest.to_string()),
+            Err(CheckpointError::InvalidManifest { message }) if message.starts_with("unknown field `extra`"),
+        ));
     }
 
     #[test]
@@ -651,6 +571,18 @@ mod tests {
         assert_eq!(
             manifest.with_arrays(arrays).to_json(),
             Err(CheckpointError::InvalidManifest { message: "array `a` is recorded more than once".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_manifest_to_json_invalid_byte_range() {
+        let manifest = Manifest::new("r", "v").with_arrays(vec![ArrayDescriptor::new("a", DataType::F32, [2], 0..4)]);
+        assert_eq!(
+            manifest.to_json(),
+            Err(CheckpointError::InvalidManifest {
+                message: "array `a`: byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes"
+                    .to_string(),
+            }),
         );
     }
 

@@ -1951,7 +1951,7 @@ mod tests {
         assert_eq!(metadata.step(), 1);
         assert_eq!(
             metadata.metadata(),
-            &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), "I64", [])]),
+            &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), DataType::I64, [])]),
         );
         assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
         assert_eq!(metadata.custom_metadata(), &json!("note"));

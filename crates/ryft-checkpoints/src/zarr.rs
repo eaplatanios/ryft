@@ -1659,7 +1659,8 @@ mod tests {
 
         let metadata = ParameterizedMetadata::read(&directory).unwrap();
         assert_eq!(metadata.format(), "zarr");
-        assert_eq!(metadata.parameters().last().unwrap().data_type(), "c128");
+        assert_eq!(metadata.parameters()[14].data_type(), DataType::F8E4M3FN);
+        assert_eq!(metadata.parameters().last().unwrap().data_type(), DataType::C128);
 
         // The Zarr name `r8` gives only the width. The Ryft tag identifies the elements as `F8E4M3FN`.
         let narrow = document(&temporary.path().join("$[14]").join("zarr.json"));

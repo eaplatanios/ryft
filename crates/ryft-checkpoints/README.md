@@ -60,7 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `context.save` writes both arrays to `layer/state/parameters.safetensors`. Their names, `$.0` and `$.1`, come from their
-positions in the pair. The checkpoint also records each array's shape and data type.
+positions in the pair. You can inspect the paths, shapes and data types of both parameters in `layer/state/_METADATA`
+without opening the safetensors file. The `data_type` field uses the Ryft `DataType` variant name. For example, a
+Boolean parameter appears as `"Boolean"` in `_METADATA` and `"BOOL"` in the safetensors header.
 
 Pass `context.load` a parameterized structure of array types. In the first call, Ryft uses `weights_type` to check the
 vector at `$.0` and `bias_type` to check the scalar at `$.1`. If both shapes and data types match, the function returns
@@ -99,9 +101,19 @@ For a model and its optimizer, `save` and `load` are usually enough. The two can
 which Ryft saves as `state`. To attach a small JSON value such as the current epoch, use
 `SaveOptions::with_custom_metadata`.
 
-Use `save_checkpointables` when part of the run needs its own handler. For example, a data loader can use
-`StatefulHandler` to save its position alongside the model. When you resume, `load_checkpointable` can update the loader
-in place while keeping its connections open.
+Use `save_checkpointables` to save a data loader's position alongside the model. Implement `StatefulCheckpointable`
+on the loader. In `save`, write the cursor to a file in the directory Ryft provides. In `load`, read the cursor back
+into the existing loader so it can resume with its worker threads running and its network connections open.
+
+When you add the loader to `Checkpointables`, choose a handler based on how the processes read the dataset:
+
+- If each process reads a different shard, use `StatefulHandler::per_process(context.multiprocessing_options())`.
+  For an entry named `loader`, two processes write to `loader/process-0-of-2/` and `loader/process-1-of-2/`. Restore
+  with the same shard assignment. Ryft rejects a different process count before updating the loader.
+- If every process has the same cursor, use `StatefulHandler::replicated()`. The primary writes one copy that all
+  processes read.
+
+To resume, pass the entry name, the same handler and `&mut loader` to `load_checkpointable`.
 
 You can also store a model configuration as a separate file. Give `state` and `config` separate entries in
 `Checkpointables`. Use `context.parameterized_handler()` for the arrays and a `JsonHandler` for the configuration.
@@ -111,7 +123,7 @@ On startup, use `load_checkpointable` with the JSON handler to read just `config
 pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
 and result types. To see which names and handlers are available, call `checkpointables_metadata(&path)?`.
 
-If you only need the data loader's position, you can skip the array handler and format entirely. For example, add
+If you only need a shared batch number, you can save it as JSON without choosing an array handler or format. Add
 `serde_json` to the [example project](#example) and use the following program to save the next batch number.
 
 ```rust
@@ -254,6 +266,11 @@ a time.
 Released weights often use different names from the fields of a Ryft model. A manifest can verify the files and an
 importer can map stored arrays to model parameters. The crate also provides codecs for packed `NVFP4` and `MXFP8`
 weights. If you want to inspect the arrays before choosing a model, you can keep the original names as map keys.
+
+Use `Manifest::from_checkpoint` to capture the array table of a known release and `to_json` to save it. Each
+`ArrayDescriptor` uses the same `DataType` variant names as `_METADATA`. For example, the manifest records `"F8E4M3FN"`
+for a safetensors array tagged `"F8_E4M3"`. To check another copy, load the manifest with `Manifest::from_json` and call
+`validate_checkpoint`. This checks the array names, data types, shapes and byte ranges without reading the elements.
 
 The [Hugging Face example][hugging-face] imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
 latest two, and reloads the last one. The run directory must be empty or absent so that the retention policy cannot

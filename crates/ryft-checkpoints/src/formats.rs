@@ -298,11 +298,10 @@ pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), Ch
 #[cfg(test)]
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
-    use serde::{Deserialize, Serialize};
 
     use ryft_core::Typed;
 
-    use crate::arrays::{data_type_from_tag, data_type_tag, little_endian_bytes};
+    use crate::arrays::little_endian_bytes;
     use crate::metadata::{read_json, write_json};
 
     #[cfg(feature = "safetensors")]
@@ -326,15 +325,7 @@ pub(crate) mod tests {
         }
 
         fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-            let entries: Vec<TestIndexEntry> = read_json(&directory.join(Self::INDEX_FILE_NAME))?;
-            let mut descriptors = Vec::with_capacity(entries.len());
-            let mut start = 0;
-            for entry in entries {
-                let data_type = data_type_from_tag(&entry.data_type).unwrap();
-                let end = start + entry.byte_count;
-                descriptors.push(ArrayDescriptor::new(entry.name, data_type, entry.shape, start..end));
-                start = end;
-            }
+            let descriptors = read_json(&directory.join(Self::INDEX_FILE_NAME))?;
             Ok(Box::new(TestCheckpoint { directory: directory.clone(), descriptors }))
         }
 
@@ -344,38 +335,25 @@ pub(crate) mod tests {
             specifications: &[ArraySpecification],
             produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
         ) -> Result<(), CheckpointError> {
-            let mut entries = Vec::with_capacity(specifications.len());
+            let mut descriptors = Vec::with_capacity(specifications.len());
+            let mut start = 0;
             for (index, specification) in specifications.iter().enumerate() {
                 let array = produce(index)?;
                 let bytes = little_endian_bytes(&array)?;
                 directory.join(format!("array_{index}")).write(&bytes)?;
 
                 let r#type = array.r#type();
-                entries.push(TestIndexEntry {
-                    name: specification.name().to_string(),
-                    data_type: data_type_tag(r#type.data_type()).unwrap().to_string(),
-                    shape: r#type.static_dimensions().unwrap(),
-                    byte_count: bytes.len() as u64,
-                });
+                let end = start + bytes.len() as u64;
+                descriptors.push(ArrayDescriptor::new(
+                    specification.name(),
+                    r#type.data_type(),
+                    r#type.static_dimensions().unwrap(),
+                    start..end,
+                ));
+                start = end;
             }
-            write_json(&directory.join(Self::INDEX_FILE_NAME), &entries)
+            write_json(&directory.join(Self::INDEX_FILE_NAME), &descriptors)
         }
-    }
-
-    /// Describes one file in the [`TestFormat`] index. Its position in the index determines the file name.
-    #[derive(Serialize, Deserialize)]
-    struct TestIndexEntry {
-        /// Name of the array.
-        name: String,
-
-        /// Tag used to recover the element type.
-        data_type: String,
-
-        /// Shape of the array.
-        shape: Vec<usize>,
-
-        /// File size in bytes, used to compute the next array's offset.
-        byte_count: u64,
     }
 
     /// Reads the files in a [`TestFormat`] directory by logical array name.

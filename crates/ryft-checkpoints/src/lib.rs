@@ -74,9 +74,12 @@
 //! ```
 //!
 //! The weights and counter share one file. To see their paths, shapes and data types without reading the array data,
-//! call [`metadata()`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA` with a
-//! [`ParameterMetadata`] entry for each array. [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote
-//! each named value, along with timestamps, metrics and custom metadata.
+//! call [`metadata()`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA` with
+//! one [`ParameterMetadata`] entry per parameter. Open `parameters.safetensors` to get the [`ArrayDescriptor`] for each
+//! stored array, including its byte range.
+//!
+//! [`StepMetadata`] in `_CHECKPOINT_METADATA` records which handler wrote each named value, along with timestamps,
+//! metrics and custom metadata.
 //!
 //! Suppose you only need the weights for inference. By default, [`Context::load`] expects a type
 //! for every array, including the counter. Use [`ParameterizedOptions`] to request the vector alone.
@@ -88,14 +91,17 @@
 //!
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
 //! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use the context's [`ParameterizedHandler`] for
-//! the arrays and [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can
-//! implement [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name
-//! with [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
+//! the arrays and [`JsonHandler`] for the configuration. To restore one of these values, look up its name with
+//! [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
 //!
-//! If you only need the data loader's position, [`Context::without_arrays`] lets you save it
-//! without choosing a parameter handler or array format. You can also pass that context to
-//! [`Checkpointer::new`](training::Checkpointer::new) to keep a history of positions by step.
-//! See [`handlers`] for the [`CheckpointableHandler`] contract.
+//! To resume reading a dataset without reopening connections, implement [`StatefulCheckpointable`] on your data
+//! loader. Save the cursor and read it back into the existing loader. Use [`StatefulHandler::per_process`] if each
+//! process reads a different shard or [`StatefulHandler::replicated`] if all processes share one cursor. See the
+//! [data loader example](handlers::stateful) and the [`CheckpointableHandler`] contract in [`handlers`].
+//!
+//! If you only need the loader's position, [`Context::without_arrays`] lets you save it without choosing a parameter
+//! handler or array format. Pass that context to [`Checkpointer::new`](training::Checkpointer::new) to keep a history
+//! of positions by step.
 //!
 //! # When a Save Becomes Visible
 //!
@@ -197,7 +203,7 @@ pub use handlers::{
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointables_metadata, load_checkpointable, metadata};
-pub use manifests::{ArrayRecord, FileRecord, Manifest};
+pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{Atomicity, StepNameFormat};

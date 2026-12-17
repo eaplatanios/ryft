@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use ryft_core::ParameterPath;
+use ryft_core::{DataType, ParameterPath};
 
 use crate::{CheckpointError, CheckpointPath};
 
@@ -235,25 +235,30 @@ impl StepMetadata {
     }
 }
 
-/// The saved path, data type and shape of one parameter. The displayed [`ParameterPath`] names the stored array.
+/// Describes one parameter in a saved structure. [`ParameterizedMetadata`] records its [`ParameterPath`], [`DataType`]
+/// and shape in `_METADATA` so you can inspect the structure without opening the array files.
+///
+/// For example, if the first element of a tuple is a vector of two `F32` weights, this entry records the tuple index
+/// `0`, the type [`DataType::F32`] and the shape `[2]`. Ryft uses the displayed path `$.0` as the array name. Pass that
+/// name to [`ArrayCheckpoint::array`](crate::ArrayCheckpoint::array) to look up the
+/// [`ArrayDescriptor`](crate::ArrayDescriptor) for the stored weights.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParameterMetadata {
     /// [`ParameterPath`] whose `Display` representation names the stored array (e.g., `$.layers[2].weight`).
     path: ParameterPath,
 
-    /// Data type tag of the stored parameter (see [`Self::data_type`]).
-    data_type: String,
+    /// Element type of the stored parameter.
+    data_type: DataType,
 
     /// Extents of the dimensions of the stored parameter.
     shape: Vec<usize>,
 }
 
 impl ParameterMetadata {
-    /// Describes the array named by `path` using its stored [data type tag](Self::data_type) and the extents in
-    /// `shape`, in dimension order.
+    /// Records the element type and shape of the array named by `path`. Supply the extents in dimension order.
     #[inline]
-    pub fn new<D: Into<String>, S: Into<Vec<usize>>>(path: ParameterPath, data_type: D, shape: S) -> Self {
-        Self { path, data_type: data_type.into(), shape: shape.into() }
+    pub fn new<S: Into<Vec<usize>>>(path: ParameterPath, data_type: DataType, shape: S) -> Self {
+        Self { path, data_type, shape: shape.into() }
     }
 
     /// Returns the original [`ParameterPath`] before any name mapping applied at load time.
@@ -262,11 +267,13 @@ impl ParameterMetadata {
         &self.path
     }
 
-    /// Returns the data type tag of the stored parameter. Types with a safetensors tag retain that tag (e.g., `BF16`).
-    /// Other types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
+    /// Returns the element type saved for this parameter, before any conversion during loading.
+    ///
+    /// In `_METADATA`, Serde writes the [`DataType`] variant name. For example, [`DataType::F8E4M3FN`] appears as
+    /// `"F8E4M3FN"` even when the safetensors header uses `"F8_E4M3"`.
     #[inline]
-    pub fn data_type(&self) -> &str {
-        &self.data_type
+    pub fn data_type(&self) -> DataType {
+        self.data_type
     }
 
     /// Returns the extent of each dimension in order. A scalar has an empty shape.
@@ -332,7 +339,7 @@ impl ParameterizedMetadata {
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
-    /// cannot be decoded as parameter metadata.
+    /// cannot be decoded as parameter metadata, including an unrecognized [`DataType`] variant.
     #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME))
@@ -351,15 +358,16 @@ impl ParameterizedMetadata {
     }
 }
 
-/// Stores non-finite metric values as JSON strings to distinguish a diverging loss from a missing metric.
+/// Stores non-finite metric values as JSON strings to distinguish a diverging loss from a missing metric. Serialization
+/// borrows string literals as `&str`. Deserialization uses `String` so it can also read escaped JSON strings.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum StoredMetric {
+enum StoredMetric<S> {
     /// Finite metric stored as a JSON number.
     Number(f64),
 
     /// Non-finite metric stored as `"NaN"`, `"Infinity"` or `"-Infinity"`.
-    String(String),
+    String(S),
 }
 
 /// Writes finite metric values as JSON numbers and non-finite values as strings.
@@ -370,9 +378,9 @@ fn serialize_metrics<S: Serializer>(metrics: &Option<BTreeMap<String, f64>>, ser
 
     serializer.collect_map(metrics.iter().map(|(name, value)| {
         let value = match *value {
-            value if value.is_nan() => StoredMetric::String("NaN".to_string()),
-            f64::INFINITY => StoredMetric::String("Infinity".to_string()),
-            f64::NEG_INFINITY => StoredMetric::String("-Infinity".to_string()),
+            value if value.is_nan() => StoredMetric::String("NaN"),
+            f64::INFINITY => StoredMetric::String("Infinity"),
+            f64::NEG_INFINITY => StoredMetric::String("-Infinity"),
             value => StoredMetric::Number(value),
         };
         (name, value)
@@ -382,7 +390,7 @@ fn serialize_metrics<S: Serializer>(metrics: &Option<BTreeMap<String, f64>>, ser
 /// Restores numeric metrics and the three non-finite values. Rejects any other string and identifies the offending
 /// metric in the error.
 fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error> {
-    let Some(stored) = Option::<BTreeMap<String, StoredMetric>>::deserialize(deserializer)? else {
+    let Some(stored) = Option::<BTreeMap<String, StoredMetric<String>>>::deserialize(deserializer)? else {
         return Ok(None);
     };
 
@@ -515,11 +523,12 @@ mod tests {
         assert!(metrics["loss"].is_nan());
         assert_eq!((metrics["norm"], metrics["score"], metrics["step"]), (f64::INFINITY, f64::NEG_INFINITY, 2.0));
 
+        // Report the decoded value even when the JSON string contains an escape.
         fs::write(
             &path,
             r#"{
                 "checkpointable_handlers": {},
-                "metrics": {"loss": "large"},
+                "metrics": {"loss": "N\/A"},
                 "initialization_timestamp_nanoseconds": 5
             }"#,
         )
@@ -528,7 +537,7 @@ mod tests {
             StepMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
                 if invalid == path.display().to_string()
-                    && message.starts_with("metric `loss` has the invalid value `large`"),
+                    && message.starts_with("metric `loss` has the invalid value `N/A`"),
         ));
     }
 
@@ -548,16 +557,17 @@ mod tests {
 
     #[test]
     fn test_parameter_metadata_new() {
-        let metadata = ParameterMetadata::new(ParameterPath::root().field("weights").index(0), "F32", [2, 3]);
+        let metadata =
+            ParameterMetadata::new(ParameterPath::root().field("weights").index(0), DataType::F8E4M3FN, [2, 3]);
         assert_eq!(metadata.path(), &ParameterPath::root().field("weights").index(0));
-        assert_eq!(metadata.data_type(), "F32");
+        assert_eq!(metadata.data_type(), DataType::F8E4M3FN);
         assert_eq!(metadata.shape(), &[2, 3]);
 
-        // The path is stored as a sequence of segments starting at the root.
+        // The path starts at the root and the data type uses its Rust variant name even for a safetensors array.
         let value = serde_json::to_value(&metadata).unwrap();
         assert_eq!(
             value,
-            json!({ "path": [{ "Field": "weights" }, { "Index": 0 }], "data_type": "F32", "shape": [2, 3] }),
+            json!({ "path": [{ "Field": "weights" }, { "Index": 0 }], "data_type": "F8E4M3FN", "shape": [2, 3] }),
         );
         assert_eq!(serde_json::from_value::<ParameterMetadata>(value).unwrap(), metadata);
     }
@@ -569,14 +579,23 @@ mod tests {
         let path = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
         path.write(br#"{"format":"raw","parameters":[]}"#).unwrap();
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(ParameterizedMetadata::new("raw", Vec::new())));
+
+        // Serde expects the variant name `Boolean` here, even for a safetensors checkpoint.
+        path.write(br#"{"format":"safetensors","parameters":[{"path":[],"data_type":"BOOL","shape":[]}]}"#)
+            .unwrap();
+        assert!(matches!(
+            ParameterizedMetadata::read(&directory),
+            Err(CheckpointError::InvalidFile { path: invalid, message })
+                if invalid == path.to_string() && message.starts_with("unknown variant `BOOL`"),
+        ));
     }
 
     #[test]
     fn test_parameterized_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
         let parameters = vec![
-            ParameterMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
-            ParameterMetadata::new(ParameterPath::root().tuple_index(1), "U8", []),
+            ParameterMetadata::new(ParameterPath::root().tuple_index(0), DataType::Boolean, [2]),
+            ParameterMetadata::new(ParameterPath::root().tuple_index(1), DataType::C128, []),
         ];
         let metadata = ParameterizedMetadata::new("raw", parameters.clone()).with_custom_metadata(json!("note"));
         assert_eq!(metadata.format(), "raw");
@@ -587,7 +606,14 @@ mod tests {
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(
             read_json::<serde_json::Value>(&directory.join(PARAMETERIZED_METADATA_FILE_NAME)).unwrap(),
-            json!({ "format": "raw", "parameters": parameters, "custom_metadata": "note" }),
+            json!({
+                "format": "raw",
+                "parameters": [
+                    {"path": [{"TupleIndex": 0}], "data_type": "Boolean", "shape": [2]},
+                    {"path": [{"TupleIndex": 1}], "data_type": "C128", "shape": []},
+                ],
+                "custom_metadata": "note",
+            }),
         );
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(metadata));
     }

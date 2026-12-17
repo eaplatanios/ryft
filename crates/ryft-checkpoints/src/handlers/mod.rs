@@ -10,10 +10,10 @@
 //! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
 //! handler name.
 //!
-//! A checkpointable is any value paired with a handler that can save it. Usually the handler defines the file format.
-//! If an object manages its own files, implement [`StatefulCheckpointable`] on the object and pair it with
-//! [`StatefulHandler`] to restore it in place. Save a synchronized counter with [`StatefulHandler::replicated`] or
-//! each data loader's position with [`StatefulHandler::per_process`].
+//! A checkpointable is any value paired with a handler that can save it. To update an existing object in place,
+//! implement [`StatefulCheckpointable`] on the object and pair it with [`StatefulHandler`]. The object chooses which
+//! state to write and how to read it back. The handler selects the directory. Use [`StatefulHandler::replicated`]
+//! for a synchronized counter or [`StatefulHandler::per_process`] for each data loader's position in its own shard.
 //!
 //! The compiler selects a [`CheckpointableSaver`] by the type of value to write and a [`CheckpointableLoader`] by the
 //! type of input you supply on load. One handler can serve many types. For example, the same [`ParameterHandler`] and

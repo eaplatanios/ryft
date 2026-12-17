@@ -306,7 +306,10 @@ mod tests {
         assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
         assert_eq!(
             checkpoint.metadata(),
-            &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root().index(0), "U8", [])]),
+            &ParameterizedMetadata::new(
+                "test",
+                vec![ParameterMetadata::new(ParameterPath::root().index(0), DataType::U8, [])],
+            ),
         );
         assert_eq!(checkpoint.custom_metadata(), &json!("note"));
         assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
