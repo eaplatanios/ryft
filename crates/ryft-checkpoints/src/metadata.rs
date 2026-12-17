@@ -1,24 +1,23 @@
 //! Inspect a checkpoint without reading its arrays.
 //!
 //! Start with [`checkpointables_metadata`](crate::checkpointables_metadata) to see what the checkpoint contains. It
-//! reads the [`StepMetadata`] in `_CHECKPOINT_METADATA`, which lists each named value and the handler that saved it. If
-//! the checkpoint includes model parameters under `state`, call [`metadata()`](crate::metadata()) to read
-//! `state/_METADATA` as well. Its [`ParameterizedMetadata`] tells you which format to open and what names, shapes and
-//! data types to request.
+//! reads the [`StepMetadata`] in `_CHECKPOINT_METADATA`, which lists each named value and the handler that saved it.
+//! If the checkpoint includes model parameters under `state`, call [`metadata()`](crate::metadata()) to read
+//! `state/_METADATA` as well. Its [`ParameterizedMetadata`] tells you which format to open and what names,
+//! shapes and data types to request.
 //!
-//! Both queries check that the checkpoint is [finalized](crate::CheckpointPath::is_checkpoint_finalized) and return
-//! [`CheckpointMetadata`] with the step's timestamps, metrics and custom metadata. For information that applies to the
-//! entire run, see [`training::RootMetadata`](crate::training::RootMetadata).
+//! Both queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
+//! [`CheckpointMetadata`] with the step's timestamps, metrics and custom metadata. For information that applies
+//! to the entire run, see [`training::RootMetadata`](crate::training::RootMetadata).
 
 use std::collections::BTreeMap;
 
-use ryft_core::ParameterPath;
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{CheckpointError, CheckpointPath};
+use ryft_core::ParameterPath;
 
-// TODO(eaplatanios): Review this module.
+use crate::{CheckpointError, CheckpointPath};
 
 /// Name of the file that holds [`StepMetadata`] at the root of a checkpoint.
 pub const STEP_METADATA_FILE_NAME: &str = "_CHECKPOINT_METADATA";
@@ -54,6 +53,7 @@ pub struct CheckpointMetadata<M> {
 impl<M> CheckpointMetadata<M> {
     /// Combines the result `metadata` for `path` with the timestamps, custom metadata and metrics from `step_metadata`.
     /// This function reads no files.
+    #[inline]
     pub fn new(path: CheckpointPath, metadata: M, step_metadata: &StepMetadata) -> Self {
         Self {
             path,
@@ -113,24 +113,26 @@ impl<M> CheckpointMetadata<M> {
 /// [`Context::save_checkpointables`](crate::Context::save_checkpointables) writes it to [`STEP_METADATA_FILE_NAME`]
 /// after all handlers finish writing their data.
 ///
-/// A metric can be nonfinite if training diverges. JSON has no numbers for these values, so the writer stores them as
-/// `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
+/// In the JSON file, `checkpointable_handlers` maps each saved name to its handler. The timestamps
+/// `initialization_timestamp_nanoseconds` and `commit_timestamp_nanoseconds` count nanoseconds since the Unix epoch.
+/// When a commit file marks publication, the commit timestamp is unset.
+///
+/// A metric can be non-finite if training diverges. JSON has no numbers for these values, so the writer stores
+/// them as `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepMetadata {
-    /// Handler names keyed by checkpointable name, stored under `item_handlers` in JSON.
-    #[serde(rename = "item_handlers")]
+    /// Handler names keyed by checkpointable name.
     checkpointable_handlers: BTreeMap<String, String>,
 
-    /// Optional metrics keyed by name. [`StoredMetric`] preserves nonfinite values in JSON.
+    /// Optional metrics keyed by name. [`StoredMetric`] preserves non-finite values in JSON.
     #[serde(default, serialize_with = "serialize_metrics", deserialize_with = "deserialize_metrics")]
     metrics: Option<BTreeMap<String, f64>>,
 
     /// Time at which saving started, in nanoseconds since the Unix epoch.
-    #[serde(rename = "init_timestamp_nsecs")]
     initialization_timestamp_nanoseconds: u64,
 
     /// Commit time in nanoseconds since the Unix epoch. Leave this unset when a commit file signals publication.
-    #[serde(default, rename = "commit_timestamp_nsecs")]
+    #[serde(default)]
     commit_timestamp_nanoseconds: Option<u64>,
 
     /// Free-form custom metadata.
@@ -182,7 +184,7 @@ impl StepMetadata {
         &self.checkpointable_handlers
     }
 
-    /// Returns the step's metrics by name, including nonfinite values, or [`None`] if no metrics were recorded.
+    /// Returns the step's metrics by name, including non-finite values, or [`None`] if no metrics were recorded.
     #[inline]
     pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
         self.metrics.as_ref()
@@ -208,17 +210,6 @@ impl StepMetadata {
         &self.custom_metadata
     }
 
-    /// Writes [`STEP_METADATA_FILE_NAME`] in `directory`, replacing any previous step record. The caller still needs to
-    /// rename the temporary directory or write the commit file to publish a new checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
-    /// written.
-    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        write_json(&directory.join(STEP_METADATA_FILE_NAME), self)
-    }
-
     /// Reads [`STEP_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized. Use
     /// [`checkpointables_metadata`](crate::checkpointables_metadata) to inspect only published checkpoints.
     ///
@@ -226,8 +217,21 @@ impl StepMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
     /// cannot be decoded as step metadata.
+    #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(STEP_METADATA_FILE_NAME))
+    }
+
+    /// Writes [`STEP_METADATA_FILE_NAME`] in `directory`, replacing any previous step record. The caller still needs to
+    /// rename the temporary directory or write the commit file to publish a new checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
+    /// written.
+    #[inline]
+    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        write_json(&directory.join(STEP_METADATA_FILE_NAME), self)
     }
 }
 
@@ -272,16 +276,15 @@ impl ParameterMetadata {
     }
 }
 
-/// Describes one saved structure. The file [`PARAMETERIZED_METADATA_FILE_NAME`] in that structure's directory records
-/// the array format, a [`ParameterMetadata`] entry for each parameter and any custom metadata specific to the
-/// structure.
+/// Describes one saved structure. The JSON file [`PARAMETERIZED_METADATA_FILE_NAME`] in its directory records the array
+/// format and any custom metadata for the structure. Its `parameters` array contains one [`ParameterMetadata`] entry
+/// per parameter in the order they were saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParameterizedMetadata {
     /// Name of the [`ArrayFormat`](crate::ArrayFormat) that stores the parameters (e.g., `safetensors`).
     format: String,
 
     /// Metadata in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters).
-    #[serde(rename = "leaves")]
     parameters: Vec<ParameterMetadata>,
 
     /// Free-form custom metadata.
@@ -323,17 +326,6 @@ impl ParameterizedMetadata {
         &self.custom_metadata
     }
 
-    /// Writes [`PARAMETERIZED_METADATA_FILE_NAME`] in `directory`, replacing any previous description of the parameter
-    /// structure. The array data stays unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
-    /// written.
-    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        write_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME), self)
-    }
-
     /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a checkpoint written by
     /// [`Context::save`](crate::Context::save), pass its `state` subdirectory.
     ///
@@ -341,40 +333,53 @@ impl ParameterizedMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
     /// cannot be decoded as parameter metadata.
+    #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME))
     }
+
+    /// Writes [`PARAMETERIZED_METADATA_FILE_NAME`] in `directory`, replacing any previous description of the parameter
+    /// structure. The array data stays unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
+    /// written.
+    #[inline]
+    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        write_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME), self)
+    }
 }
 
-/// JSON representation of a metric. Finite values remain numbers. Encoding other values by name preserves the
-/// difference between a missing metric and a loss that diverged.
+/// Stores non-finite metric values as JSON strings to distinguish a diverging loss from a missing metric.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredMetric {
     /// Finite metric stored as a JSON number.
     Number(f64),
 
-    /// String representation of a nonfinite metric.
-    Name(String),
+    /// Non-finite metric stored as `"NaN"`, `"Infinity"` or `"-Infinity"`.
+    String(String),
 }
 
-/// Writes finite metrics as numbers and encodes nonfinite values by name so they survive a JSON round trip.
+/// Writes finite metric values as JSON numbers and non-finite values as strings.
 fn serialize_metrics<S: Serializer>(metrics: &Option<BTreeMap<String, f64>>, serializer: S) -> Result<S::Ok, S::Error> {
     let Some(metrics) = metrics else {
         return serializer.serialize_none();
     };
+
     serializer.collect_map(metrics.iter().map(|(name, value)| {
         let value = match *value {
-            value if value.is_nan() => StoredMetric::Name("NaN".to_string()),
-            f64::INFINITY => StoredMetric::Name("Infinity".to_string()),
-            f64::NEG_INFINITY => StoredMetric::Name("-Infinity".to_string()),
+            value if value.is_nan() => StoredMetric::String("NaN".to_string()),
+            f64::INFINITY => StoredMetric::String("Infinity".to_string()),
+            f64::NEG_INFINITY => StoredMetric::String("-Infinity".to_string()),
             value => StoredMetric::Number(value),
         };
         (name, value)
     }))
 }
 
-/// Restores numeric metrics and the three nonfinite values. Rejects any other string and identifies the offending
+/// Restores numeric metrics and the three non-finite values. Rejects any other string and identifies the offending
 /// metric in the error.
 fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error> {
     let Some(stored) = Option::<BTreeMap<String, StoredMetric>>::deserialize(deserializer)? else {
@@ -385,7 +390,7 @@ fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
     for (name, value) in stored {
         let value = match value {
             StoredMetric::Number(value) => value,
-            StoredMetric::Name(value) => match value.as_str() {
+            StoredMetric::String(value) => match value.as_str() {
                 "NaN" => f64::NAN,
                 "Infinity" => f64::INFINITY,
                 "-Infinity" => f64::NEG_INFINITY,
@@ -394,7 +399,14 @@ fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
         };
         metrics.insert(name, value);
     }
+
     Ok(Some(metrics))
+}
+
+/// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
+pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
+    serde_json::from_slice(&path.read()?)
+        .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })
 }
 
 /// Serializes `value` as pretty-printed JSON before replacing the file at `path` so a serialization failure leaves the
@@ -403,12 +415,6 @@ pub(crate) fn write_json<T: Serialize + ?Sized>(path: &CheckpointPath, value: &T
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
     path.write(&bytes)
-}
-
-/// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
-pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
-    serde_json::from_slice(&path.read()?)
-        .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })
 }
 
 #[cfg(test)]
@@ -451,27 +457,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&metadata).unwrap(),
             json!({
-                "item_handlers": {"state": "Handler"},
+                "checkpointable_handlers": {"state": "Handler"},
                 "metrics": {"loss": 0.5},
-                "init_timestamp_nsecs": 10,
-                "commit_timestamp_nsecs": 20,
+                "initialization_timestamp_nanoseconds": 10,
+                "commit_timestamp_nanoseconds": 20,
                 "custom_metadata": {"epoch": 3},
             }),
         );
-    }
-
-    #[test]
-    fn test_step_metadata_write() {
-        let directory = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(directory.path());
-
-        // A one-bit loss of precision here can change which steps a metric-based policy keeps.
-        let loss = 1.0000000000000007f64;
-        let metadata = StepMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1)
-            .with_metrics(Some(BTreeMap::from([("loss".to_string(), loss)])));
-
-        assert_eq!(metadata.write(&directory), Ok(()));
-        assert_eq!(StepMetadata::read(&directory), Ok(metadata));
     }
 
     #[test]
@@ -480,7 +472,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let path = temporary.path().join(STEP_METADATA_FILE_NAME);
-        fs::write(&path, r#"{"item_handlers": {}, "init_timestamp_nsecs": 5}"#).unwrap();
+        fs::write(&path, r#"{"checkpointable_handlers": {}, "initialization_timestamp_nanoseconds": 5}"#).unwrap();
         assert_eq!(StepMetadata::read(&directory), Ok(StepMetadata::new(BTreeMap::new(), 5)));
 
         // Invalid and missing files are reported with their paths.
@@ -488,7 +480,8 @@ mod tests {
         assert!(matches!(
             StepMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
-                if invalid == path.display().to_string() && message.starts_with("missing field `item_handlers`"),
+                if invalid == path.display().to_string()
+                    && message.starts_with("missing field `checkpointable_handlers`"),
         ));
 
         fs::remove_file(&path).unwrap();
@@ -499,10 +492,11 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata_read_nonfinite_metrics() {
+    fn test_step_metadata_read_non_finite_metrics() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let path = temporary.path().join(STEP_METADATA_FILE_NAME);
+
         // A diverging loss must survive the round trip without turning into a missing metric.
         let metrics = BTreeMap::from([
             ("loss".to_string(), f64::NAN),
@@ -521,13 +515,35 @@ mod tests {
         assert!(metrics["loss"].is_nan());
         assert_eq!((metrics["norm"], metrics["score"], metrics["step"]), (f64::INFINITY, f64::NEG_INFINITY, 2.0));
 
-        fs::write(&path, r#"{"item_handlers": {}, "metrics": {"loss": "large"}, "init_timestamp_nsecs": 5}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "checkpointable_handlers": {},
+                "metrics": {"loss": "large"},
+                "initialization_timestamp_nanoseconds": 5
+            }"#,
+        )
+        .unwrap();
         assert!(matches!(
             StepMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
                 if invalid == path.display().to_string()
                     && message.starts_with("metric `loss` has the invalid value `large`"),
         ));
+    }
+
+    #[test]
+    fn test_step_metadata_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(directory.path());
+
+        // A one-bit loss of precision here can change which steps a metric-based policy keeps.
+        let loss = 1.0000000000000007f64;
+        let metadata = StepMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1)
+            .with_metrics(Some(BTreeMap::from([("loss".to_string(), loss)])));
+
+        assert_eq!(metadata.write(&directory), Ok(()));
+        assert_eq!(StepMetadata::read(&directory), Ok(metadata));
     }
 
     #[test]
@@ -547,6 +563,15 @@ mod tests {
     }
 
     #[test]
+    fn test_parameterized_metadata_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let path = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
+        path.write(br#"{"format":"raw","parameters":[]}"#).unwrap();
+        assert_eq!(ParameterizedMetadata::read(&directory), Ok(ParameterizedMetadata::new("raw", Vec::new())));
+    }
+
+    #[test]
     fn test_parameterized_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
         let parameters = vec![
@@ -562,18 +587,9 @@ mod tests {
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(
             read_json::<serde_json::Value>(&directory.join(PARAMETERIZED_METADATA_FILE_NAME)).unwrap(),
-            json!({ "format": "raw", "leaves": parameters, "custom_metadata": "note" }),
+            json!({ "format": "raw", "parameters": parameters, "custom_metadata": "note" }),
         );
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(metadata));
-    }
-
-    #[test]
-    fn test_parameterized_metadata_read() {
-        let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
-        let path = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
-        path.write(br#"{"format":"raw","leaves":[]}"#).unwrap();
-        assert_eq!(ParameterizedMetadata::read(&directory), Ok(ParameterizedMetadata::new("raw", Vec::new())));
     }
 
     #[test]

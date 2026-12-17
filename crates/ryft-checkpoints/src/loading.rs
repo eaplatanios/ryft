@@ -265,7 +265,7 @@ mod tests {
         fs::write(unfinalized.join("config").join("metadata"), "1").unwrap();
         fs::write(
             unfinalized.join(STEP_METADATA_FILE_NAME),
-            r#"{"item_handlers": {"config": "JsonHandler"}, "init_timestamp_nsecs": 0}"#,
+            r#"{"checkpointable_handlers": {"config": "JsonHandler"}, "initialization_timestamp_nanoseconds": 0}"#,
         )
         .unwrap();
 

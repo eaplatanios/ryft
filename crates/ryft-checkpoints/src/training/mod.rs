@@ -260,6 +260,16 @@ impl RootMetadata {
         &self.custom_metadata
     }
 
+    /// Reads the run metadata from `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if the file is missing or unreadable and [`CheckpointError::InvalidFile`] if the
+    /// contents do not decode as root metadata.
+    pub fn read(root: &CheckpointPath) -> Result<Self, CheckpointError> {
+        read_json(&Self::path(root))
+    }
+
     /// Writes the run metadata under `root`, creating [`ROOT_METADATA_DIRECTORY_NAME`] if needed. This replaces an
     /// existing file. [`Checkpointer::new`] writes only when the file is absent.
     ///
@@ -270,16 +280,6 @@ impl RootMetadata {
     pub fn write(&self, root: &CheckpointPath) -> Result<(), CheckpointError> {
         root.join(ROOT_METADATA_DIRECTORY_NAME).create_directory()?;
         write_json(&Self::path(root), self)
-    }
-
-    /// Reads the run metadata from `root`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::Io`] if the file is missing or unreadable and [`CheckpointError::InvalidFile`] if the
-    /// contents do not decode as root metadata.
-    pub fn read(root: &CheckpointPath) -> Result<Self, CheckpointError> {
-        read_json(&Self::path(root))
     }
 
     /// Returns the path to the run metadata file under `root`, whether or not it exists.
@@ -1218,18 +1218,6 @@ mod tests {
     }
 
     #[test]
-    fn test_root_metadata_write() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::from(directory.path());
-        let metadata = RootMetadata::new(json!({"model": "tiny"}));
-        assert_eq!(metadata.custom_metadata(), &json!({"model": "tiny"}));
-        assert_eq!(metadata.write(&root), Ok(()));
-        assert_eq!(RootMetadata::path(&root), root.join("metadata").join("_ROOT_METADATA"));
-        assert!(directory.path().join("metadata").join("_ROOT_METADATA").is_file());
-        assert_eq!(RootMetadata::read(&root), Ok(metadata));
-    }
-
-    #[test]
     fn test_root_metadata_read() {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
@@ -1244,6 +1232,18 @@ mod tests {
             RootMetadata::read(&root),
             Err(CheckpointError::InvalidFile { path: file, .. }) if file == path.to_string(),
         ));
+    }
+
+    #[test]
+    fn test_root_metadata_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let metadata = RootMetadata::new(json!({"model": "tiny"}));
+        assert_eq!(metadata.custom_metadata(), &json!({"model": "tiny"}));
+        assert_eq!(metadata.write(&root), Ok(()));
+        assert_eq!(RootMetadata::path(&root), root.join("metadata").join("_ROOT_METADATA"));
+        assert!(directory.path().join("metadata").join("_ROOT_METADATA").is_file());
+        assert_eq!(RootMetadata::read(&root), Ok(metadata));
     }
 
     #[test]
