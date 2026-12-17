@@ -164,7 +164,6 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::tests::{
@@ -178,18 +177,19 @@ mod tests {
 
     #[test]
     fn test_inject_learning_rate_state_with_learning_rate() {
-        // The next update uses the rate stored in the state, giving `-0.5 · 2` and then `-0.25 · 2`.
-        let optimizer = InjectLearningRate::new(Scale::new(1.0).unwrap(), 0.5).unwrap();
-        let parameters = vec![Array::scalar(0.0f32).unwrap()];
-        let gradients = vec![Array::scalar(2.0f32).unwrap()];
+        // Changing the learning rate must keep the trace from the first step.
+        let optimizer = InjectLearningRate::new(Trace::new(0.5).unwrap(), 0.5).unwrap();
+        let parameter = Array::scalar(0f32).unwrap();
         let arguments = UpdateArguments::new();
-        let state = optimizer.initialize(&parameters).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(0.5f32).unwrap());
-        let (updates, state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, vec![Array::scalar(-1.0f32).unwrap()]);
+        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(-1f32).unwrap());
+
         let state = state.with_learning_rate(Array::scalar(0.25f32).unwrap());
-        let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, vec![Array::scalar(-0.5f32).unwrap()]);
+        let (update, state) = optimizer.update(Array::scalar(1f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(-0.5f32).unwrap());
+        assert_eq!(state.inner_state().trace(), &Array::scalar(2f32).unwrap());
         assert_eq!(state.learning_rate(), &Array::scalar(0.25f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
     }
@@ -242,11 +242,11 @@ mod tests {
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[2.0], &[2.0]]),
             vec![vec![-2.0], vec![-1.5], vec![-1.0]],
         );
-        let parameters = vec![Array::scalar(0.0f32).unwrap()];
-        let state = optimizer.initialize(&parameters).unwrap().with_learning_rate(Array::scalar(10.0f32).unwrap());
-        let (updates, state) =
-            optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
-        assert_eq!(updates, vec![Array::scalar(-0.0f32).unwrap()]);
+
+        let parameter = Array::scalar(2f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap().with_learning_rate(Array::scalar(10f32).unwrap());
+        let (update, state) = optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::scalar(-2f32).unwrap());
         assert_eq!(state.learning_rate(), &Array::scalar(1.0f32).unwrap());
     }
 

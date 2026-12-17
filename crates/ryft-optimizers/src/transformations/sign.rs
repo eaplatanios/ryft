@@ -481,10 +481,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
@@ -549,7 +548,10 @@ mod tests {
         // -0.25]`. The gradient `[-0.5, 0.25]` then gives the interpolation `[0.25, 0]`.
         let lion = ScaleByLion::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
-        assert_eq!(vector_updates(&lion, &[0.0, 0.0], &gradients), vec![vec![1.0, -1.0], vec![1.0, 0.0]]);
+        let (updates, state) = vector_updates_with_state(&lion, &[0.0, 0.0], &gradients);
+        assert_eq!(updates, vec![vec![1.0, -1.0], vec![1.0, 0.0]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0], Array::vector(vec![0.25f32, 0.0]).unwrap());
 
         // The refined mode keeps interpolations of magnitude below `1`, and the smooth mode applies `tanh(2 · x)`.
         let refined = lion.clone().with_mode(LionMode::Refined).unwrap();
@@ -701,10 +703,12 @@ mod tests {
             .with_step_size_bounds(0.25, 0.75)
             .unwrap();
         let gradients: [&[f32]; 6] = [&[1.0], &[1.0], &[1.0], &[-1.0], &[-1.0], &[-1.0]];
-        assert_eq!(
-            vector_updates(&rprop, &[0.0], &gradients),
-            vec![vec![0.0], vec![0.5], vec![0.75], vec![0.0], vec![0.0], vec![-0.25]],
-        );
+        let (updates, state) = vector_updates_with_state(&rprop, &[0.0], &gradients);
+        assert_eq!(updates, vec![vec![0.0], vec![0.5], vec![0.75], vec![0.0], vec![0.0], vec![-0.25]]);
+
+        // The last update emits the old step size, while the next step already uses the larger magnitude.
+        assert_eq!(state.step_sizes()[0], Array::vector(vec![0.5f32]).unwrap());
+        assert_eq!(state.previous_updates()[0], Array::vector(vec![-0.5f32]).unwrap());
     }
 
     #[test]

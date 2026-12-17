@@ -403,7 +403,6 @@ fn evaluate_condition<P: OptimizerValue, C: StepCondition>(condition: &C, step: 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, Rem, bf16};
 
     use crate::tests::{
@@ -425,15 +424,6 @@ mod tests {
         fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError> {
             let remainder = Rem::rem(step, &step.fill_like(2i32)?)?;
             Ok(remainder.compare(&step.fill_like(0i32)?, ComparisonDirection::Equal)?)
-        }
-    }
-
-    /// [`StepCondition`] that holds at every step.
-    struct EveryStep;
-
-    impl StepCondition for EveryStep {
-        fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError> {
-            Ok(step.compare(step, ComparisonDirection::Equal)?)
         }
     }
 
@@ -472,33 +462,6 @@ mod tests {
 
     #[test]
     fn test_apply_if_finite_update() {
-        /// Test optimizer whose state is the last gradients in their own data types, so that its state changes its data
-        /// types when the gradients and the parameters have different data types. Its updates are the gradients.
-        struct LastGradients;
-
-        impl<P: OptimizerValue> Optimizer<P> for LastGradients {
-            type State<S: Parameterized<P>> = S;
-
-            fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-                filled_statistics(parameters, 0.0, None)
-            }
-
-            fn update<S: Parameterized<P>>(
-                &self,
-                gradients: S,
-                state: Self::State<S>,
-                parameters: &S,
-                arguments: &UpdateArguments<'_, P, S>,
-            ) -> Result<(S, Self::State<S>), OptimizerError> {
-                let _ = (state, parameters, arguments);
-                let updates = S::from_parameters(
-                    gradients.parameter_structure(),
-                    gradients.parameters().cloned().collect::<Vec<_>>(),
-                )?;
-                Ok((updates, gradients))
-            }
-        }
-
         // Finite gradients are delegated to the inner optimizer, which advances its step count.
         let optimizer = ApplyIfFinite::new(ScaleBySchedule::learning_rate(0.5f64), 5).unwrap();
         let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
@@ -532,9 +495,38 @@ mod tests {
         assert_eq!(state.not_finite_count(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.last_finite(), &Array::scalar(true).unwrap());
         assert_eq!(state.total_not_finite_count(), &Array::scalar(2i32).unwrap());
+    }
 
-        // `f64` parameters with `f32` gradients keep the data types of the inner state that `initialize` creates, even
-        // when the inner optimizer would change them.
+    #[test]
+    fn test_apply_if_finite_update_mixed_precision() {
+        /// Test optimizer whose state is the last gradients in their own data types, so that its state changes its data
+        /// types when the gradients and the parameters have different data types. Its updates are the gradients.
+        struct LastGradients;
+
+        impl<P: OptimizerValue> Optimizer<P> for LastGradients {
+            type State<S: Parameterized<P>> = S;
+
+            fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
+                filled_statistics(parameters, 0.0, None)
+            }
+
+            fn update<S: Parameterized<P>>(
+                &self,
+                gradients: S,
+                state: Self::State<S>,
+                parameters: &S,
+                arguments: &UpdateArguments<'_, P, S>,
+            ) -> Result<(S, Self::State<S>), OptimizerError> {
+                let _ = (state, parameters, arguments);
+                let updates = S::from_parameters(
+                    gradients.parameter_structure(),
+                    gradients.parameters().cloned().collect::<Vec<_>>(),
+                )?;
+                Ok((updates, gradients))
+            }
+        }
+
+        // The wrapper keeps the inner state in the original parameter precision.
         let (initial_data_types, updated_data_types) = state_data_types(&ApplyIfFinite::new(LastGradients, 5).unwrap());
         assert_eq!(updated_data_types, initial_data_types);
     }
@@ -650,15 +642,6 @@ mod tests {
 
     #[test]
     fn test_conditionally_transform_update() {
-        /// Invalid [`StepCondition`] that returns the step count itself rather than a boolean.
-        struct StepCount;
-
-        impl StepCondition for StepCount {
-            fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError> {
-                Ok(step.clone())
-            }
-        }
-
         // With `μ = 0.5`, the gradients `2`, `1`, and `1` give the traces `2` (step `0`), `2` (step `1`, which passes
         // the gradient `1` through and keeps the trace), and `1 + 0.5 · 2 = 2` (step `2`).
         let optimizer = ConditionallyTransform::new(Trace::new(0.5).unwrap(), EvenStep);
@@ -674,16 +657,24 @@ mod tests {
         let (_, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(state.step(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.inner_state().trace(), &vec![Array::vector(vec![2.0f32]).unwrap()]);
+    }
 
-        // Conditions must return rank-0 booleans.
+    #[test]
+    fn test_conditionally_transform_update_invalid_condition() {
+        /// Invalid [`StepCondition`] that returns the step count itself rather than a boolean.
+        struct StepCount;
+
+        impl StepCondition for StepCount {
+            fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError> {
+                Ok(step.clone())
+            }
+        }
+
         let optimizer = ConditionallyTransform::new(Scale::new(2.0).unwrap(), StepCount);
+        let parameter = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
         assert!(matches!(
-            optimizer.update(
-                parameters.clone(),
-                optimizer.initialize(&parameters).unwrap(),
-                &parameters,
-                &UpdateArguments::new(),
-            ),
+            optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "expected the step condition to return a rank-0 boolean array but got `i32[]`",
         ));
@@ -708,7 +699,7 @@ mod tests {
 
     #[test]
     fn test_conditionally_transform_update_arguments() {
-        let optimizer = ConditionallyTransform::new(ArgumentProbe, EveryStep);
+        let optimizer = ConditionallyTransform::new(ArgumentProbe, EvenStep);
         assert_eq!(argument_probe_update(&optimizer), Array::scalar(11.5f32).unwrap());
     }
 
@@ -755,12 +746,21 @@ mod tests {
 
     #[test]
     fn test_conditionally_mask_update() {
-        // As for `ConditionallyTransform`, except that the update of step `1` is zero.
         let optimizer = ConditionallyMask::new(Trace::new(0.5).unwrap(), EvenStep);
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0], &[1.0]]),
-            vec![vec![2.0], vec![0.0], vec![2.0]],
-        );
+        let parameter = Array::scalar(0f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(2f32).unwrap());
+
+        // The masked step advances the condition but leaves the trace at 2. The next trace is 3 + 0.5 × 2.
+        let (update, state) = optimizer.update(Array::scalar(7f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(0f32).unwrap());
+        assert_eq!(state.step(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.inner_state().trace(), &Array::scalar(2f32).unwrap());
+
+        let (update, _) = optimizer.update(Array::scalar(3f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(4f32).unwrap());
     }
 
     #[test]
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn test_conditionally_mask_update_arguments() {
-        let optimizer = ConditionallyMask::new(ArgumentProbe, EveryStep);
+        let optimizer = ConditionallyMask::new(ArgumentProbe, &EvenStep);
         assert_eq!(argument_probe_update(&optimizer), Array::scalar(11.5f32).unwrap());
     }
 

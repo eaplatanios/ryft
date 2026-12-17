@@ -462,10 +462,9 @@ impl<P: OptimizerValue> Optimizer<P> for Sm3 {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates_with_state};
 
     use super::*;
 
@@ -526,10 +525,25 @@ mod tests {
         // The gradient `1` gives `u = 1 · v^(-1/2)` with `v = β · 4 + (1 - β) · 1` and `β = 1 - 2^(-0.8)`.
         let decay = 1.0f32 - 2.0f32.powf(-0.8);
         let second = (decay * 4.0 + (1.0 - decay)).sqrt().recip();
-        assert_eq!(
-            vector_updates(&Adafactor::new(), &[3.0], &[&[2.0], &[1.0]]),
-            vec![vec![-3.0], vec![-(second * 3.0)]],
-        );
+        let (updates, state) = vector_updates_with_state(&Adafactor::new(), &[3.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-3.0], vec![-(second * 3.0)]]);
+        assert_eq!(state.factored_rms().count(), &Array::scalar(2i32).unwrap());
+    }
+
+    #[test]
+    fn test_adafactor_update_mismatched_state() {
+        let parameters = Array::scalar(1f32).unwrap();
+        let state = Adafactor::new().initialize(&parameters).unwrap();
+        assert!(state.learning_rate().is_none() && state.momentum().is_none());
+
+        let scheduled = Adafactor::new().with_learning_rate(0.5);
+        let momentum = Adafactor::new().with_momentum(0.9).unwrap();
+        let arguments = UpdateArguments::new();
+        let expected = Err(OptimizerError::StructureMismatch {
+            message: "the state of `Adafactor` does not match its configuration".to_string(),
+        });
+        assert_eq!(scheduled.update(parameters.clone(), state.clone(), &parameters, &arguments), expected);
+        assert_eq!(momentum.update(parameters.clone(), state, &parameters, &arguments), expected);
     }
 
     #[test]
@@ -725,10 +739,12 @@ mod tests {
         // The SM3 momenta of the transformation tests are scaled by `-0.5`.
         let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]);
         assert_eq!(
-            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]),
-            vec![vec![-0.25, -0.0], vec![-0.5 * (0.5 * second[0] + 0.5 * 0.5), -0.5 * (0.5 * second[1] + 0.5 * 0.0)],],
+            updates,
+            vec![vec![-0.25, -0.0], vec![-0.5 * (0.5 * second[0] + 0.5 * 0.5), -0.5 * (0.5 * second[1] + 0.5 * 0.0)]],
         );
+        assert_eq!(state.sm3().momenta()[0], Array::vector(vec![0.5 * second[0] + 0.25, 0.5]).unwrap());
     }
 
     #[test]

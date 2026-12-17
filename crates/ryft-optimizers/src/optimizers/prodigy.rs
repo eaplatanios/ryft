@@ -506,7 +506,6 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::tests::{
@@ -554,43 +553,51 @@ mod tests {
     }
 
     #[test]
-    fn test_prodigy_with_hyperparameters() {
-        let optimizer = Prodigy::new(1.0)
-            .with_beta1(0.8)
-            .unwrap()
-            .with_beta2(0.99)
-            .unwrap()
-            .with_beta3(Some(0.5))
-            .unwrap()
-            .with_epsilon(1e-6)
-            .unwrap()
-            .with_initial_learning_rate_estimate(1e-3)
-            .unwrap()
-            .with_learning_rate_estimate_coefficient(2.0)
-            .unwrap()
-            .with_weight_decay(0.1)
-            .unwrap()
-            .with_weight_decay_mask(|_| false)
-            .with_safeguard_warmup(true);
-
-        assert_eq!((optimizer.beta1(), optimizer.beta2(), optimizer.beta3()), (0.8, 0.99, 0.5));
-        assert_eq!(optimizer.epsilon(), 1e-6);
-        assert_eq!(optimizer.initial_learning_rate_estimate(), 1e-3);
-        assert_eq!(optimizer.learning_rate_estimate_coefficient(), 2.0);
-        assert_eq!(optimizer.weight_decay().rate(), 0.1);
-        assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
-        assert!(optimizer.safeguard_warmup());
-
+    fn test_prodigy_with_beta1() {
+        let optimizer = Prodigy::new(1.0).with_beta1(0.8).unwrap();
+        assert_eq!(optimizer.beta1(), 0.8);
         assert!(matches!(
-            Prodigy::new(1.0).with_beta1(1.0),
+            optimizer.with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta1` must be in `[0, 1)` but got `1`",
         ));
+    }
+
+    #[test]
+    fn test_prodigy_with_beta3() {
+        // An explicit third decay stays fixed until clearing it restores the dependence on the second decay.
+        let optimizer = Prodigy::new(1.0).with_beta3(Some(0.5)).unwrap().with_beta2(0.99).unwrap();
+        assert_eq!((optimizer.beta2(), optimizer.beta3()), (0.99, 0.5));
+        assert_eq!(optimizer.with_beta3(None).unwrap().beta3(), 0.99f64.sqrt());
+    }
+
+    #[test]
+    fn test_prodigy_with_epsilon() {
+        assert_eq!(Prodigy::new(1.0).with_epsilon(1e-6).unwrap().epsilon(), 1e-6);
+    }
+
+    #[test]
+    fn test_prodigy_with_initial_learning_rate_estimate() {
+        let optimizer = Prodigy::new(1.0).with_initial_learning_rate_estimate(1e-3).unwrap();
+        assert_eq!(optimizer.initial_learning_rate_estimate(), 1e-3);
         assert!(matches!(
-            Prodigy::new(1.0).with_initial_learning_rate_estimate(0.0),
+            optimizer.with_initial_learning_rate_estimate(0.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`initial_learning_rate_estimate` must be positive and finite but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_prodigy_with_learning_rate_estimate_coefficient() {
+        let optimizer = Prodigy::new(1.0).with_learning_rate_estimate_coefficient(2.0).unwrap();
+        assert_eq!(optimizer.learning_rate_estimate_coefficient(), 2.0);
+    }
+
+    #[test]
+    fn test_prodigy_with_weight_decay_mask() {
+        let optimizer = Prodigy::new(1.0).with_weight_decay_mask(|_| false).with_weight_decay(0.1).unwrap();
+        assert_eq!(optimizer.weight_decay().rate(), 0.1);
+        assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
     }
 
     #[test]
@@ -625,6 +632,9 @@ mod tests {
         let state = optimizer.initialize(&initial).unwrap();
         let (updates, state) = optimizer.update(gradients.clone(), state, &initial, &arguments).unwrap();
         assert!((element(&updates[0]) + 1e-6).abs() < 1e-10);
+        assert!((element(&state.first_moments()[0]) - 1e-7).abs() < 1e-12);
+        assert!((element(&state.second_moments()[0]) - 1e-15).abs() < 1e-20);
+        assert_eq!(element(state.weighted_numerator()), 0.0);
         assert_eq!(state.learning_rate_estimate(), &Array::scalar(1e-6f32).unwrap());
         assert!((element(&state.gradient_sum()[0]) - 3.16228e-7).abs() < 1e-11);
 
@@ -634,6 +644,7 @@ mod tests {
         // -5.1163e-7`.
         let parameters = vec![Array::scalar(-10.0f32).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
+        assert!((element(state.weighted_numerator()) - 2.35317e-6).abs() < 1e-10);
         assert!((element(state.learning_rate_estimate()) - 4.26774).abs() < 1e-3);
         assert!((element(&updates[0]) + 5.1163e-7).abs() < 1e-10);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
@@ -672,6 +683,15 @@ mod tests {
         let (update, state) = optimizer.update(gradient.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(element(&update), 0.0);
         assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+
+        // The safeguard keeps accumulating gradients even when the schedule sets the learning rate to zero.
+        assert_eq!(element(state.gradient_sum()), 0.0);
+        let guarded = optimizer.clone().with_safeguard_warmup(true);
+        assert!(guarded.safeguard_warmup());
+        let initial = guarded.initialize(&parameters).unwrap();
+        let (update, guarded_state) = guarded.update(gradient.clone(), initial, &parameters, &arguments).unwrap();
+        assert_eq!(element(&update), 0.0);
+        assert_eq!(element(guarded_state.gradient_sum()), 1e-6);
 
         // The warmup holds the parameters still on the first step, but both gradients enter the moments.
         let (update, state) = optimizer.update(gradient, state, &parameters, &arguments).unwrap();

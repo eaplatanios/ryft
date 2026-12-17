@@ -735,15 +735,17 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adadelta<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use ryft_core::Array;
 
     use crate::LinearSchedule;
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
     #[test]
     fn test_rms_prop_new() {
         let optimizer = RmsProp::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.rms(), &ScaleByRms::new());
         assert!(!optimizer.centered());
         assert_eq!(optimizer.momentum(), None);
@@ -821,7 +823,9 @@ mod tests {
             .with_epsilon_in_sqrt(false);
         let first = -0.5 * (1.0f32 / 2.0f32.sqrt() * 2.0);
         let second = -0.25 * (1.0f32 / 1.5f32.sqrt());
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![first], vec![second]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![first], vec![second]]);
+        assert_eq!(state.rms().unwrap().count(), state.learning_rate().count());
 
         let with_momentum = optimizer.clone().with_momentum(0.5).unwrap();
         assert_eq!(
@@ -835,6 +839,24 @@ mod tests {
             vector_updates(&centered, &[0.0], &[&[2.0], &[4.0]]),
             vec![vec![-1.0], vec![-0.25 * (1.0f32 / 2.75f32.sqrt() * 4.0)],],
         );
+    }
+
+    #[test]
+    fn test_rms_prop_update_mismatched_state() {
+        let parameters = Array::scalar(1f32).unwrap();
+        let optimizer = RmsProp::new(0.1);
+        let state = optimizer.initialize(&parameters).unwrap();
+        assert!(state.rms().is_some() && state.stddev().is_none() && state.momentum().is_none());
+
+        // Centering replaces the second moment estimator. Momentum requires a separate trace.
+        let centered = optimizer.clone().with_centered(true);
+        let momentum = optimizer.with_momentum(0.9).unwrap();
+        let arguments = UpdateArguments::new();
+        let expected = Err(OptimizerError::StructureMismatch {
+            message: "the state of `RmsProp` does not match its configuration".to_string(),
+        });
+        assert_eq!(centered.update(parameters.clone(), state.clone(), &parameters, &arguments), expected);
+        assert_eq!(momentum.update(parameters.clone(), state, &parameters, &arguments), expected);
     }
 
     #[test]
@@ -1106,6 +1128,7 @@ mod tests {
     #[test]
     fn test_adagrad_new() {
         let optimizer = Adagrad::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.rss(), &ScaleByRss::new());
         assert!(matches!(
             Adagrad::new(0.1f64).with_initial_accumulator_value(f64::NAN),
@@ -1119,10 +1142,10 @@ mod tests {
         // The Adagrad updates `[1, 0]` and `[3 / √13, 0]` of the transformation tests are scaled by `-0.5`.
         let optimizer = Adagrad::new(0.5f64).with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
         assert_eq!(state_paths(&optimizer)[0], "$.rss.sum_of_squares[\"bias\"]");
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
-            vec![vec![-0.5, -0.0], vec![-0.5 * (13.0f32.sqrt().recip() * 3.0), -0.0],],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]);
+        assert_eq!(updates, vec![vec![-0.5, -0.0], vec![-0.5 * (13.0f32.sqrt().recip() * 3.0), -0.0]]);
+        assert_eq!(state.rss().sum_of_squares()[0], Array::vector(vec![13f32, 0.0]).unwrap());
+        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]
@@ -1179,6 +1202,136 @@ mod tests {
     }
 
     #[test]
+    fn test_novo_grad_new() {
+        let optimizer = NovoGrad::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
+        assert_eq!(optimizer.novograd(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
+
+        let optimizer = optimizer.with_weight_decay(0.5).unwrap().with_epsilon_root(1e-3).unwrap();
+        assert_eq!((optimizer.novograd().weight_decay(), optimizer.novograd().epsilon_root()), (0.5, 1e-3));
+    }
+
+    #[test]
+    fn test_novo_grad_update() {
+        // The NovoGrad updates `[0.6, 0.8]` and `0.5 · [0.6, 0.8] + [0, 1] / √13` of the transformation tests are
+        // scaled by `-0.5`.
+        let optimizer =
+            NovoGrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(state_paths(&optimizer)[0], "$.novograd.count");
+        let (updates, state) = vector_updates_with_state(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]);
+        assert_eq!(
+            updates,
+            vec![
+                vec![-0.5 * (3.0f32 / 5.0), -0.5 * (4.0f32 / 5.0)],
+                vec![-0.5 * (0.5f32 * (3.0f32 / 5.0) + 0.0), -0.5 * (0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt())],
+            ],
+        );
+        assert_eq!(state.novograd().count(), state.learning_rate().count());
+    }
+
+    #[test]
+    fn test_novo_grad_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.novograd(0.1)`.
+        const NOVOGRAD: [[f32; 9]; 4] = [
+            [
+                -0.02672605,
+                0.0534521,
+                -0.08017816,
+                -0.041931346,
+                0.0104828365,
+                -0.020965673,
+                0.03144851,
+                -0.052414186,
+                0.06289702,
+            ],
+            [
+                -0.007501382,
+                -0.03465342,
+                -0.10526446,
+                -0.06412774,
+                -0.030149743,
+                0.033909958,
+                0.015108894,
+                -0.020783236,
+                0.010425641,
+            ],
+            [
+                -0.090665035,
+                -0.0032168177,
+                -0.03879549,
+                -0.03625561,
+                -0.03428789,
+                -0.033859108,
+                -0.022167588,
+                -0.07592986,
+                0.023689313,
+            ],
+            [
+                -0.13000554,
+                -0.03920039,
+                0.049796317,
+                -0.047563743,
+                0.013941991,
+                -0.037940044,
+                0.047250804,
+                -0.09820426,
+                -0.023480708,
+            ],
+        ];
+
+        // Optax 9ecde04b: `optax.novograd(0.1, weight_decay=0.01)`.
+        const NOVOGRAD_WEIGHT_DECAY: [[f32; 9]; 4] = [
+            [
+                -0.02722605,
+                0.0544521,
+                -0.08217815,
+                -0.042931344,
+                0.010982837,
+                -0.021215674,
+                0.033448514,
+                -0.053914186,
+                0.06214702,
+            ],
+            [
+                -0.0084241545,
+                -0.032807875,
+                -0.10898228,
+                -0.06598481,
+                -0.029210726,
+                0.033456173,
+                0.018875446,
+                -0.02357932,
+                0.008938496,
+            ],
+            [
+                -0.091959886,
+                -0.00057746813,
+                -0.043950364,
+                -0.038818058,
+                -0.032924544,
+                -0.034529757,
+                -0.016830014,
+                -0.079868846,
+                0.0215298,
+            ],
+            [
+                -0.13154328,
+                -0.035846047,
+                0.043392044,
+                -0.05072221,
+                0.015720155,
+                -0.03877134,
+                0.054019123,
+                -0.10309198,
+                -0.026266888,
+            ],
+        ];
+
+        assert_parity(&parity_updates(&NovoGrad::new(0.1)), &NOVOGRAD);
+        assert_parity(&parity_updates(&NovoGrad::new(0.1).with_weight_decay(0.01).unwrap()), &NOVOGRAD_WEIGHT_DECAY);
+    }
+
+    #[test]
     fn test_adadelta_new() {
         let optimizer = Adadelta::new(0.1f64);
         assert_eq!(optimizer.adadelta(), &ScaleByAdadelta::new());
@@ -1207,10 +1360,10 @@ mod tests {
         let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
         let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
         let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5 * first], vec![-0.5 * second]],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-0.5 * first], vec![-0.5 * second]]);
+        assert_eq!(state.adadelta().squared_gradient_averages()[0], Array::vector(vec![1.5f32]).unwrap());
+        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
 
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(vector_updates(&optimizer, &[2.0], &[&[1.0]]), vec![vec![-0.5 * first]]);
@@ -1327,132 +1480,5 @@ mod tests {
             ),
             &ADADELTA_WEIGHT_DECAY,
         );
-    }
-
-    #[test]
-    fn test_novo_grad_new() {
-        let optimizer = NovoGrad::new(0.1f64);
-        assert_eq!(optimizer.novograd(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
-
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap().with_epsilon_root(1e-3).unwrap();
-        assert_eq!((optimizer.novograd().weight_decay(), optimizer.novograd().epsilon_root()), (0.5, 1e-3));
-    }
-
-    #[test]
-    fn test_novo_grad_update() {
-        // The NovoGrad updates `[0.6, 0.8]` and `0.5 · [0.6, 0.8] + [0, 1] / √13` of the transformation tests are
-        // scaled by `-0.5`.
-        let optimizer =
-            NovoGrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.novograd.count");
-        assert_eq!(
-            vector_updates(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
-            vec![
-                vec![-0.5 * (3.0f32 / 5.0), -0.5 * (4.0f32 / 5.0)],
-                vec![-0.5 * (0.5f32 * (3.0f32 / 5.0) + 0.0), -0.5 * (0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt())],
-            ],
-        );
-    }
-
-    #[test]
-    fn test_novo_grad_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.novograd(0.1)`.
-        const NOVOGRAD: [[f32; 9]; 4] = [
-            [
-                -0.02672605,
-                0.0534521,
-                -0.08017816,
-                -0.041931346,
-                0.0104828365,
-                -0.020965673,
-                0.03144851,
-                -0.052414186,
-                0.06289702,
-            ],
-            [
-                -0.007501382,
-                -0.03465342,
-                -0.10526446,
-                -0.06412774,
-                -0.030149743,
-                0.033909958,
-                0.015108894,
-                -0.020783236,
-                0.010425641,
-            ],
-            [
-                -0.090665035,
-                -0.0032168177,
-                -0.03879549,
-                -0.03625561,
-                -0.03428789,
-                -0.033859108,
-                -0.022167588,
-                -0.07592986,
-                0.023689313,
-            ],
-            [
-                -0.13000554,
-                -0.03920039,
-                0.049796317,
-                -0.047563743,
-                0.013941991,
-                -0.037940044,
-                0.047250804,
-                -0.09820426,
-                -0.023480708,
-            ],
-        ];
-
-        // Optax 9ecde04b: `optax.novograd(0.1, weight_decay=0.01)`.
-        const NOVOGRAD_WEIGHT_DECAY: [[f32; 9]; 4] = [
-            [
-                -0.02722605,
-                0.0544521,
-                -0.08217815,
-                -0.042931344,
-                0.010982837,
-                -0.021215674,
-                0.033448514,
-                -0.053914186,
-                0.06214702,
-            ],
-            [
-                -0.0084241545,
-                -0.032807875,
-                -0.10898228,
-                -0.06598481,
-                -0.029210726,
-                0.033456173,
-                0.018875446,
-                -0.02357932,
-                0.008938496,
-            ],
-            [
-                -0.091959886,
-                -0.00057746813,
-                -0.043950364,
-                -0.038818058,
-                -0.032924544,
-                -0.034529757,
-                -0.016830014,
-                -0.079868846,
-                0.0215298,
-            ],
-            [
-                -0.13154328,
-                -0.035846047,
-                0.043392044,
-                -0.05072221,
-                0.015720155,
-                -0.03877134,
-                0.054019123,
-                -0.10309198,
-                -0.026266888,
-            ],
-        ];
-
-        assert_parity(&parity_updates(&NovoGrad::new(0.1)), &NOVOGRAD);
-        assert_parity(&parity_updates(&NovoGrad::new(0.1).with_weight_decay(0.01).unwrap()), &NOVOGRAD_WEIGHT_DECAY);
     }
 }

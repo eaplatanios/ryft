@@ -1677,12 +1677,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{
         Add, Array, ArrayOperations, Mul, ProgramError, ReductionKind, Sub, bf16, differentiate_at, trace,
     };
 
-    use crate::tests::{assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates};
+    use crate::tests::{
+        assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates, vector_updates_with_state,
+    };
     use crate::{Chain, apply_updates};
 
     use super::*;
@@ -2055,7 +2056,10 @@ mod tests {
         // gradient `1` gives `(1 / 0.75) / √(1.5 / 0.75)`, both scaled by `-0.5`.
         let optimizer = Adam::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = (1.0f32 / 0.75) / (1.5f32 / 0.75).sqrt();
-        assert_eq!(vector_updates(&optimizer, &[2.0], &[&[2.0], &[1.0]]), vec![vec![-0.5], vec![-0.5 * second]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[2.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-0.5], vec![-0.5 * second]]);
+        assert_eq!(state.adam().count(), state.learning_rate().count());
+        assert_eq!(state.adam().second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
 
         // The weight decay `0.5` adds `0.5 · 2` to the Adam update before the learning rate.
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
@@ -2357,10 +2361,10 @@ mod tests {
         let optimizer =
             Amsgrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         assert_eq!(state_paths(&optimizer).len(), 8);
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * (1.0f32 / 0.75 / 2.0)],],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-0.5], vec![-0.5 * (1.0f32 / 0.75 / 2.0)]]);
+        assert_eq!(state.amsgrad().count(), state.learning_rate().count());
+        assert_eq!(state.amsgrad().maximum_second_moments()[0], Array::vector(vec![4f32]).unwrap());
     }
 
     #[test]
@@ -2473,6 +2477,7 @@ mod tests {
     #[test]
     fn test_adamax_new() {
         let optimizer = Adamax::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.adamax(), &ScaleByAdamax::new());
         assert!(optimizer.weight_decay().is_none());
 
@@ -2500,10 +2505,9 @@ mod tests {
                 .map(|path| path.replace("$.adam", "$.adamax"))
                 .collect::<Vec<_>>(),
         );
-        assert_eq!(
-            vector_updates(&optimizer, &[2.0, 2.0], &gradients),
-            vec![vec![-0.5, -0.5], vec![-0.0, -0.5 * (1.5f32 / 0.75 / 2.0)],],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[2.0, 2.0], &gradients);
+        assert_eq!(updates, vec![vec![-0.5, -0.5], vec![-0.0, -0.5 * (1.5f32 / 0.75 / 2.0)]]);
+        assert_eq!(state.adamax().count(), state.learning_rate().count());
 
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -1.0]]);
@@ -2618,6 +2622,7 @@ mod tests {
     fn test_radam_new() {
         let optimizer =
             Radam::new(0.1f64).with_threshold(1.5).unwrap().with_nesterov(true).with_epsilon_root(1e-3).unwrap();
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.radam().threshold(), 1.5);
         assert!(optimizer.radam().nesterov());
         assert_eq!(optimizer.radam().epsilon_root(), 1e-3);
@@ -2630,13 +2635,23 @@ mod tests {
     }
 
     #[test]
+    fn test_radam_with_epsilon() {
+        let optimizer = Radam::new(0.1).with_epsilon(1e-5).unwrap();
+        assert_eq!(optimizer.radam().epsilon(), 1e-5);
+        assert!(matches!(
+            optimizer.with_epsilon(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `-1`",
+        ));
+    }
+
+    #[test]
     fn test_radam_update() {
         // Before rectification the learning rate scales the bias corrected first moment.
         let optimizer = Radam::new(0.5).with_beta1(0.5).unwrap();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-1.0], vec![-0.5 * (1.0f32 / 0.75)]],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-1.0], vec![-0.5 * (1.0f32 / 0.75)]]);
+        assert_eq!(state.radam().count(), state.learning_rate().count());
     }
 
     #[test]
@@ -2770,6 +2785,7 @@ mod tests {
     #[test]
     fn test_yogi_new() {
         let optimizer = Yogi::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.yogi(), &ScaleByYogi::new());
 
         let optimizer = optimizer.with_initial_accumulator_value(1.0).unwrap().with_epsilon_root(1e-3).unwrap();
@@ -2794,13 +2810,15 @@ mod tests {
             .unwrap()
             .with_initial_accumulator_value(1.0)
             .unwrap();
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            updates,
             vec![
                 vec![-0.5 * (2.0f32 / (3.0f32 / 0.5).sqrt())],
                 vec![-0.5 * ((1.0f32 / 0.75) / (2.5f32 / 0.75).sqrt())],
             ],
         );
+        assert_eq!(state.yogi().count(), state.learning_rate().count());
     }
 
     #[test]
@@ -2859,6 +2877,7 @@ mod tests {
     #[test]
     fn test_ada_belief_new() {
         let optimizer = AdaBelief::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.belief(), &ScaleByBelief::new());
         assert!(optimizer.weight_decay().is_none());
 
@@ -2880,10 +2899,9 @@ mod tests {
             .with_epsilon_root(0.0)
             .unwrap();
         assert_eq!(state_paths(&optimizer)[0], "$.belief.count");
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-1.0], vec![-0.5 * ((1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt())],],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-1.0], vec![-0.5 * ((1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt())]]);
+        assert_eq!(state.belief().count(), state.learning_rate().count());
 
         let masked = optimizer
             .with_weight_decay_mask(|path| *path != ParameterPath::root().index(0))
@@ -3000,6 +3018,7 @@ mod tests {
     #[test]
     fn test_adan_new() {
         let optimizer = Adan::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.adan().epsilon_root(), 1e-8);
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
 
@@ -3023,10 +3042,29 @@ mod tests {
             .unwrap()
             .with_epsilon_root(0.0)
             .unwrap();
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * ((1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt())],],
+            updates,
+            vec![vec![-0.5], vec![-0.5 * ((1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt())]],
         );
+        assert_eq!(state.adan().count(), state.learning_rate().count());
+        assert_eq!(state.adan().previous_gradients()[0], Array::vector(vec![1f32]).unwrap());
+    }
+
+    #[test]
+    fn test_adan_update_weight_decay_mask() {
+        let optimizer = Adan::new(0.5)
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().tuple_index(1))
+            .with_weight_decay(0.25)
+            .unwrap();
+        let parameters = (Array::scalar(2f32).unwrap(), Array::scalar(4f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        // With zero gradients, only the selected parameter changes, by -0.5 · 0.25 · 4.
+        let zero = Array::scalar(0f32).unwrap();
+        let gradients = (zero.clone(), zero.clone());
+        let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, (zero, Array::scalar(-0.5f32).unwrap()));
     }
 
     #[test]
@@ -3151,10 +3189,10 @@ mod tests {
         let optimizer = OptimisticAdam::new(0.5f64).with_adam(adam);
         assert_eq!(state_paths(&optimizer)[5], "$.optimistic.initial_step");
         let second = (1.0f32 / 0.75) / (1.5f32 / 0.75).sqrt();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * (2.0 * second - 1.0 * 1.0)],],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-0.5], vec![-0.5 * (2.0 * second - 1.0 * 1.0)]]);
+        assert_eq!(state.adam().count(), state.learning_rate().count());
+        assert_eq!(state.optimistic().initial_step(), &Array::scalar(false).unwrap());
     }
 
     #[test]

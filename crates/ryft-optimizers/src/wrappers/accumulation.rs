@@ -553,10 +553,9 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
-    use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_data_types, state_paths, vector_updates};
+    use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths, vector_updates};
     use crate::wrappers::tests::argument_probe_update;
     use crate::{Adam, Chain, LinearSchedule, Scale, ScaleBySchedule, Sgd};
 
@@ -767,8 +766,10 @@ mod tests {
 
     #[test]
     fn test_multi_steps_update_skip_large_updates() {
-        // The squared norm `3² + 4² = 25` is not less than `25`, so the mini-step is rejected, while `1² = 1` is less.
+        // The squared norm uses the statistic precision of the parameters even with a wider accumulator.
         let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 1)
+            .unwrap()
+            .with_accumulator_data_type(DataType::F64)
             .unwrap()
             .with_skip_criterion(Some(UpdateSkipCriterion::LargeUpdates { maximum_squared_norm: 25.0 }))
             .unwrap();
@@ -776,11 +777,20 @@ mod tests {
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&parameters).unwrap();
         assert_eq!(state.squared_norm(), Some(&Array::scalar(0.0f32).unwrap()));
+
+        // The squared norm must fall strictly below the limit. Both equality and NaN reject the mini-step.
         let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
         assert_eq!(state.squared_norm(), Some(&Array::scalar(25.0f32).unwrap()));
         assert_eq!(state.gradient_step(), &Array::scalar(0i32).unwrap());
+
+        let gradients = vec![Array::vector(vec![f32::NAN, 0.0]).unwrap()];
+        let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
+        assert_eq!(updates, parameters);
+        assert_eq!(state.should_skip(), Some(&Array::scalar(true).unwrap()));
+        assert_eq!(state.gradient_step(), &Array::scalar(0i32).unwrap());
+
         let gradients = vec![Array::vector(vec![1.0f32, 0.0]).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![1.0f32, 0.0]).unwrap()]);
@@ -894,16 +904,27 @@ mod tests {
 
     #[test]
     fn test_apply_every_update() {
-        // With `k = 2`, the first two updates emit `0` and `1 + 2 = 3`. The third update starts a new sum.
         let optimizer = ApplyEvery::new(2).unwrap();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[1.0], &[2.0], &[4.0], &[8.0]]),
-            vec![vec![0.0], vec![3.0], vec![0.0], vec![12.0]],
-        );
+        let parameter = Array::scalar(0f64).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&parameter).unwrap();
+        assert_eq!(state.accumulated_updates(), &parameter);
 
-        // `f64` parameters with `f32` gradients keep the `f64` accumulator that `initialize` creates.
-        let (initial_data_types, updated_data_types) = state_data_types(&optimizer);
-        assert_eq!(updated_data_types, initial_data_types);
+        // The sum stays in parameter precision while the emitted update uses gradient precision.
+        let (update, state) = optimizer.update(Array::scalar(1f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(0f32).unwrap());
+        assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(state.accumulated_updates(), &Array::scalar(1f64).unwrap());
+
+        // Emission resets the count. The sum stays available until the next window starts.
+        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(3f32).unwrap());
+        assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
+        assert_eq!(state.accumulated_updates(), &Array::scalar(3f64).unwrap());
+
+        let (update, state) = optimizer.update(Array::scalar(4f32).unwrap(), state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(0f32).unwrap());
+        assert_eq!(state.accumulated_updates(), &Array::scalar(4f64).unwrap());
     }
 
     #[test]

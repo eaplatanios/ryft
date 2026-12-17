@@ -33,7 +33,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::metadata::STEP_METADATA_FILE_NAME;
-use crate::{CheckpointError, CheckpointPath, Context, FileSystem, ParameterHandler, StepMetadata};
+use crate::{CheckpointError, CheckpointPath, Context, FileSystem, StepMetadata};
 
 // TODO(eaplatanios): Review this module.
 
@@ -298,7 +298,7 @@ impl CheckpointPath {
     }
 }
 
-impl<H: ParameterHandler> Context<H> {
+impl<H> Context<H> {
     /// Deletes `path` with [`CheckpointPath::remove_checkpoint`] only on the primary process. Every process can call
     /// this function. Other processes return immediately without checking the path or waiting for deletion.
     ///
@@ -371,7 +371,6 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::contexts::tests::test_context;
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::{LocalFileSystem, MultiprocessingOptions};
@@ -622,14 +621,15 @@ mod tests {
         checkpoint.join("state").create_directory().unwrap();
 
         // A secondary process can call delete before the primary without affecting discovery.
-        let secondary = test_context().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
+        let secondary =
+            Context::without_arrays().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
         assert_eq!(secondary.delete(&checkpoint), Ok(()));
         assert_eq!(checkpoint.is_checkpoint_finalized(), Ok(true));
 
-        assert_eq!(test_context().delete(&checkpoint), Ok(()));
+        assert_eq!(Context::without_arrays().delete(&checkpoint), Ok(()));
         assert_eq!(checkpoint.exists(), Ok(false));
         assert_eq!(
-            test_context().delete(&checkpoint),
+            Context::without_arrays().delete(&checkpoint),
             Err(CheckpointError::MissingCheckpoint { message: format!("`{checkpoint}` does not exist") }),
         );
     }

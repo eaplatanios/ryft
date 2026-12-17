@@ -341,7 +341,6 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, ArrayType, DataType, bf16, differentiate_at};
 
     use crate::tests::{assert_parity, parity_updates, vector_updates};
@@ -371,19 +370,16 @@ mod tests {
 
         // Gradients below the maximum norm are returned unchanged.
         let clip = ClipByGlobalNorm::new(10.0).unwrap();
-        let (updates, ()) = clip.update(gradients.clone(), (), &gradients, &arguments).unwrap();
-        assert_eq!(updates, gradients);
+        assert_eq!(clip.update(gradients.clone(), (), &gradients, &arguments), Ok((gradients.clone(), ())));
 
         // Gradients above the maximum norm are rescaled to it.
         let clip = ClipByGlobalNorm::new(2.5).unwrap();
-        let (updates, ()) = clip.update(gradients.clone(), (), &gradients, &arguments).unwrap();
-        assert_eq!(
-            updates,
-            (
-                Array::vector(vec![3.0f32 / 5.0 * 2.5, 0.0]).unwrap(),
-                Array::scalar(bf16::from_f32(4.0f32 / 5.0 * 2.5)).unwrap(),
-            ),
-        );
+        let expected = (Array::vector(vec![1.5f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(2.0)).unwrap());
+        assert_eq!(clip.update(gradients.clone(), (), &gradients, &arguments), Ok((expected, ())));
+
+        // A structure without leaves has no global norm and keeps its nesting.
+        let empty = vec![Vec::<Array>::new()];
+        assert_eq!(clip.update(empty.clone(), (), &empty, &UpdateArguments::new()), Ok((empty, ())));
     }
 
     #[test]
@@ -404,8 +400,10 @@ mod tests {
         // The norm of these four leaves is twice the largest finite `f32`, but the normalized direction is exact.
         let clip = ClipByGlobalNorm::new(1.0).unwrap();
         let gradients = vec![Array::scalar(f32::MAX).unwrap(); 4];
-        let (updates, ()) = clip.update(gradients.clone(), (), &gradients, &UpdateArguments::new()).unwrap();
-        assert_eq!(updates, vec![Array::scalar(0.5f32).unwrap(); 4]);
+        assert_eq!(
+            clip.update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
+            Ok((vec![Array::scalar(0.5f32).unwrap(); 4], ())),
+        );
 
         // Normalizing first would lose the small component before the clipping bound could restore its magnitude.
         let clip = ClipByGlobalNorm::new(2f64.powi(61)).unwrap();
@@ -419,8 +417,8 @@ mod tests {
         // A single `f64` leaf makes the global norm accumulate in `f64`, and every update keeps its data type.
         let gradients = (Array::scalar(3.0f32).unwrap(), Array::scalar(4.0f64).unwrap());
         let clip = ClipByGlobalNorm::new(1.0).unwrap();
-        let (updates, ()) = clip.update(gradients.clone(), (), &gradients, &UpdateArguments::new()).unwrap();
-        assert_eq!(updates, (Array::scalar((3.0f64 / 5.0) as f32).unwrap(), Array::scalar(4.0f64 / 5.0).unwrap()));
+        let expected = (Array::scalar(0.6f32).unwrap(), Array::scalar(0.8f64).unwrap());
+        assert_eq!(clip.update(gradients.clone(), (), &gradients, &UpdateArguments::new()), Ok((expected, ())));
     }
 
     #[test]
@@ -565,6 +563,13 @@ mod tests {
     }
 
     #[test]
+    fn test_adaptive_gradient_clip_with_epsilon() {
+        // A zero parameter norm still allows an update of norm `clipping · epsilon`.
+        let clip = AdaptiveGradientClip::new(0.5).unwrap().with_epsilon(0.25).unwrap();
+        assert_eq!(vector_updates(&clip, &[0.0], &[&[-1.0]]), vec![vec![-0.125]]);
+    }
+
+    #[test]
     fn test_adaptive_gradient_clip_with_axes() {
         // Reduce rows instead of columns. Only the first row has a nonzero parameter norm.
         let clip = AdaptiveGradientClip::new(0.5).unwrap().with_epsilon(0.0).unwrap().with_axes(vec![1]);
@@ -572,8 +577,10 @@ mod tests {
 
         let parameters = Array::matrix(2, 2, vec![3f32, 4.0, 0.0, 0.0]).unwrap();
         let gradients = Array::matrix(2, 2, vec![6f32, 8.0, 1.0, 1.0]).unwrap();
-        let (updates, ()) = clip.update(gradients, (), &parameters, &UpdateArguments::new()).unwrap();
-        assert_eq!(updates, Array::matrix(2, 2, vec![1.5f32, 2.0, 0.0, 0.0]).unwrap());
+        assert_eq!(
+            clip.update(gradients, (), &parameters, &UpdateArguments::new()),
+            Ok((Array::matrix(2, 2, vec![1.5f32, 2.0, 0.0, 0.0]).unwrap(), ())),
+        );
     }
 
     #[test]
@@ -585,15 +592,20 @@ mod tests {
             vector_updates(&clip, &[3.0, 4.0], &[&[0.0, 2.0], &[6.0, 8.0]]),
             vec![vec![0.0, 2.0], vec![6.0 * (2.5 / 10.0), 8.0 * (2.5 / 10.0)]],
         );
+    }
 
-        // For a matrix, the unit norms are the norms of its columns, so only the second column is clipped, to `0.5 ·
-        // max(1, 1e-3) = 0.5`.
-        let parameters = vec![Array::matrix(2, 2, vec![3.0f32, 1.0, 4.0, 0.0]).unwrap()];
-        let gradients = vec![Array::matrix(2, 2, vec![0.6f32, 2.0, 0.8, 0.0]).unwrap()];
-        assert_eq!(
-            clip.update(gradients, (), &parameters, &UpdateArguments::new()),
-            Ok((vec![Array::matrix(2, 2, vec![0.6f32, 2.0 * (0.5 / 2.0), 0.8, 0.0]).unwrap()], ())),
-        );
+    #[test]
+    fn test_adaptive_gradient_clip_update_default_axes() {
+        // Ranks 2 and 3 reduce the first axis. Convolution kernels reduce every axis except the output channel.
+        // In each layout the second column has norm 1 even though its first parameter is zero. It clips to norm 0.5.
+        let clip = AdaptiveGradientClip::new(0.5).unwrap();
+        for shape in [vec![2, 2], vec![2, 2, 1], vec![1, 1, 2, 2], vec![1, 1, 1, 2, 2]] {
+            let r#type = ArrayType::new_static(DataType::F32, shape);
+            let parameters = Array::from_elements(r#type.clone(), &[3.0f32, 0.0, 4.0, 1.0]).unwrap();
+            let gradients = Array::from_elements(r#type.clone(), &[0.6f32, 2.0, 0.8, 0.0]).unwrap();
+            let expected = Array::from_elements(r#type, &[0.6f32, 0.5, 0.8, 0.0]).unwrap();
+            assert_eq!(clip.update(gradients, (), &parameters, &UpdateArguments::new()), Ok((expected, ())));
+        }
 
         // A rank-6 leaf with two non-unit extents needs explicit axes.
         let parameters =

@@ -367,7 +367,6 @@ fn weight_data_type<P: OptimizerValue>(leaves: &[P]) -> DataType {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
@@ -469,19 +468,24 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_mixed_precision_history() {
-        // The gradients of (x - 16,777,215)² / 2 fit in `f32`, but the two positions round to the same `f32` value.
-        let optimizer = ScaleByLbfgs::new();
+        // The gradients of (x - 16,777,215)² fit in `f32`, but the two positions round to the same `f32` value.
+        let optimizer = ScaleByLbfgs::new().with_memory_size(2).unwrap();
         let first = Array::scalar(16_777_217f64).unwrap();
         let second = Array::scalar(16_777_216f64).unwrap();
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&first).unwrap();
 
-        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &first, &arguments).unwrap();
+        let (update, state) = optimizer.update(Array::scalar(4f32).unwrap(), state, &first, &arguments).unwrap();
         assert_eq!(update, Array::scalar(1f32).unwrap());
         assert_eq!(state.parameters(), &first);
 
-        let (update, _) = optimizer.update(Array::scalar(1f32).unwrap(), state, &second, &arguments).unwrap();
+        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &second, &arguments).unwrap();
         assert_eq!(update, Array::scalar(1f32).unwrap());
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.updates(), &Array::scalar(2f64).unwrap());
+        assert_eq!(state.parameter_difference_memory(), &Array::vector(vec![0f64, -1.0]).unwrap());
+        assert_eq!(state.update_difference_memory(), &Array::vector(vec![0f64, -2.0]).unwrap());
+        assert_eq!(state.weight_memory(), &Array::vector(vec![0f64, 0.5]).unwrap());
     }
 
     #[test]

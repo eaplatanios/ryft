@@ -550,11 +550,12 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for PolyakSgd<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::LinearSchedule;
-    use crate::tests::{assert_parity, parity_quadratic_updates, parity_updates, state_paths, vector_updates};
+    use crate::tests::{
+        assert_parity, parity_quadratic_updates, parity_updates, state_paths, vector_updates, vector_updates_with_state,
+    };
 
     use super::*;
 
@@ -596,16 +597,26 @@ mod tests {
     fn test_sgd_update() {
         let sgd = Sgd::new(LinearSchedule::new(0.5, 0.25, 1).unwrap());
         let gradients: [&[f32]; 2] = [&[2.0], &[1.0]];
-        assert_eq!(vector_updates(&sgd, &[0.0], &gradients), vec![vec![-1.0], vec![-0.25]]);
+        let (updates, state) = vector_updates_with_state(&sgd, &[0.0], &gradients);
+        assert_eq!(updates, vec![vec![-1.0], vec![-0.25]]);
+        assert!(state.momentum().is_none());
+        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
 
         // The second learning rate scales the entire trace, including the previous gradient's contribution.
         let optimizer = sgd.clone().with_momentum(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[0.0], &gradients), vec![vec![-1.0], vec![-0.5]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &gradients);
+        assert_eq!(updates, vec![vec![-1.0], vec![-0.5]]);
+        assert_eq!(state.momentum().unwrap().trace()[0], Array::vector(vec![2f32]).unwrap());
+
         let optimizer = optimizer.with_nesterov(true);
         assert_eq!(vector_updates(&optimizer, &[0.0], &gradients), vec![vec![-1.5], vec![-0.5]]);
+    }
 
-        // A state without momentum is rejected by an optimizer with momentum.
-        let parameters = vec![Array::scalar(1.0f32).unwrap()];
+    #[test]
+    fn test_sgd_update_mismatched_momentum_state() {
+        let sgd = Sgd::new(0.5);
+        let optimizer = sgd.clone().with_momentum(0.5).unwrap();
+        let parameters = Array::scalar(1f32).unwrap();
         let state = sgd.initialize(&parameters).unwrap();
         assert!(matches!(
             optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
@@ -744,7 +755,9 @@ mod tests {
         let noise = AddNoise::new(1.0, 0.55, 3).unwrap();
         let noisy_gradient = vector_updates(&noise, &[0.0], &[&[2.0]])[0][0];
         let optimizer = NoisySgd::new(0.5, noise);
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0]]), vec![vec![-0.5 * noisy_gradient]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0]]);
+        assert_eq!(updates, vec![vec![-0.5 * noisy_gradient]]);
+        assert_eq!(state.noise().count(), state.learning_rate().count());
 
         // With no noise this reduces to ordinary SGD.
         let optimizer = NoisySgd::new(0.5, AddNoise::new(0.0, 0.55, 3).unwrap());
@@ -754,6 +767,7 @@ mod tests {
     #[test]
     fn test_optimistic_gradient_descent_new() {
         let optimizer = OptimisticGradientDescent::new(0.1f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
 
         assert!(matches!(
@@ -766,7 +780,10 @@ mod tests {
     fn test_optimistic_gradient_descent_update() {
         // The optimistic steps `1` and `-1.5` of the transformation tests are scaled by `-0.5`.
         let optimizer = OptimisticGradientDescent::new(0.5f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-0.5], vec![0.75]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![-0.5], vec![0.75]]);
+        assert_eq!(state.optimistic().previous_gradients()[0], Array::vector(vec![1f32]).unwrap());
+        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]

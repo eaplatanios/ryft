@@ -71,7 +71,6 @@ impl<P: Parameter, A: Optimizer<P>, B: Optimizer<P>> Optimizer<P> for Chain<A, B
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Add, Array};
 
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates};
@@ -95,8 +94,8 @@ mod tests {
         let gradients = vec![Array::scalar(1.0f32).unwrap()];
         let state = chain.initialize(&gradients).unwrap();
         assert_eq!(
-            chain.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap().0,
-            vec![Array::scalar(24f32).unwrap()],
+            chain.update(gradients.clone(), state, &gradients, &UpdateArguments::new()),
+            Ok((vec![Array::scalar(24f32).unwrap()], state)),
         );
     }
 
@@ -117,12 +116,12 @@ mod tests {
         let clip_then_scale = Chain::new(ClipByGlobalNorm::new(1.0).unwrap(), Scale::new(2.0).unwrap());
 
         assert_eq!(
-            scale_then_clip.update(gradients.clone(), ((), ()), &gradients, &arguments).unwrap(),
-            (vec![Array::vector(vec![6.0f32 / 10.0, 8.0f32 / 10.0]).unwrap()], ((), ())),
+            scale_then_clip.update(gradients.clone(), ((), ()), &gradients, &arguments),
+            Ok((vec![Array::vector(vec![0.6f32, 0.8]).unwrap()], ((), ()))),
         );
         assert_eq!(
-            clip_then_scale.update(gradients.clone(), ((), ()), &gradients, &arguments).unwrap(),
-            (vec![Array::vector(vec![2.0 * (3.0f32 / 5.0), 2.0 * (4.0f32 / 5.0)]).unwrap()], ((), ())),
+            clip_then_scale.update(gradients.clone(), ((), ()), &gradients, &arguments),
+            Ok((vec![Array::vector(vec![1.2f32, 1.6]).unwrap()], ((), ()))),
         );
     }
 

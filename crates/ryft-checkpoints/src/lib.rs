@@ -91,6 +91,10 @@
 //! the arrays and [`JsonHandler`] for the configuration. A data loader that knows how to save its own position can
 //! implement [`StatefulCheckpointable`] and use [`StatefulHandler`]. To restore one of these values, look up its name
 //! with [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
+//!
+//! If you only need the data loader's position, [`Context::without_arrays`] lets you save it
+//! without choosing a parameter handler or array format. You can also pass that context to
+//! [`Checkpointer::new`](training::Checkpointer::new) to keep a history of positions by step.
 //! See [`handlers`] for the [`CheckpointableHandler`] contract.
 //!
 //! # When a Save Becomes Visible

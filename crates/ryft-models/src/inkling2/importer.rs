@@ -22,7 +22,7 @@ use ryft_checkpoints::codecs::{
     CodecError, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, Nvfp4OuterScale, decode_mxfp8, decode_nvfp4,
 };
 use ryft_checkpoints::{
-    ArraySpecification, Checkpoint, CheckpointError, FileRecord, Importer, Manifest, import_arrays,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, FileRecord, Importer, Manifest, import_arrays,
 };
 use ryft_core::{Array, ArrayType, DataType, Parameter, ParameterPath, Parameterized, Typed};
 
@@ -80,7 +80,7 @@ impl Inkling2Importer {
     /// # Errors
     ///
     /// Returns [`CheckpointError::Import`] that names the first missing, malformed, or unaccounted array.
-    pub fn validate(&self, checkpoint: &dyn Checkpoint) -> Result<(), CheckpointError> {
+    pub fn validate(&self, checkpoint: &dyn ArrayCheckpoint) -> Result<(), CheckpointError> {
         let specification = Inkling2Decoder::specification(&self.configuration);
         let mut expected = HashSet::new();
         for leaf in specification.parameters() {
@@ -104,7 +104,7 @@ impl Importer for Inkling2Importer {
 
     fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         place: F,
     ) -> Result<Self::Parameters<P>, CheckpointError> {
         self.validate(checkpoint)?;
@@ -171,7 +171,7 @@ fn import_error(specification: &ArraySpecification, message: String) -> Checkpoi
 /// Recognizes the storage format of the array of `specification` in `checkpoint` and checks the shapes and data
 /// types of the array and of the scale arrays that its format requires.
 fn storage_format(
-    checkpoint: &dyn Checkpoint,
+    checkpoint: &dyn ArrayCheckpoint,
     specification: &ArraySpecification,
 ) -> Result<StorageFormat, CheckpointError> {
     let name = specification.name();
@@ -236,7 +236,7 @@ fn storage_format(
 
 /// Returns the names of the checkpoint arrays that importing the leaf of `specification` reads.
 fn required_arrays(
-    checkpoint: &dyn Checkpoint,
+    checkpoint: &dyn ArrayCheckpoint,
     specification: &ArraySpecification,
 ) -> Result<Vec<String>, CheckpointError> {
     let name = specification.name();
@@ -249,7 +249,7 @@ fn required_arrays(
 }
 
 /// Reads the leaf of `specification` from `checkpoint` as an `f32` array, decoding packed projections.
-fn read_array(checkpoint: &dyn Checkpoint, specification: &ArraySpecification) -> Result<Array, CheckpointError> {
+fn read_array(checkpoint: &dyn ArrayCheckpoint, specification: &ArraySpecification) -> Result<Array, CheckpointError> {
     let name = specification.name();
     let format = storage_format(checkpoint, specification)?;
     if format == StorageFormat::Floating {
@@ -302,7 +302,7 @@ mod tests {
 
     use super::*;
 
-    /// [`Checkpoint`] that holds its arrays in memory, in the order in which they are provided.
+    /// [`ArrayCheckpoint`] that holds its arrays in memory, in the order in which they are provided.
     struct MemoryCheckpoint {
         /// Descriptors of the arrays, whose byte ranges follow each other.
         descriptors: Vec<ArrayDescriptor>,
@@ -311,7 +311,7 @@ mod tests {
         contents: Vec<Vec<u8>>,
     }
 
-    impl Checkpoint for MemoryCheckpoint {
+    impl ArrayCheckpoint for MemoryCheckpoint {
         fn arrays(&self) -> &[ArrayDescriptor] {
             &self.descriptors
         }

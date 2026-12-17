@@ -175,11 +175,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, differentiate_at};
 
+    use crate::Chain;
     use crate::tests::{assert_parity, parity_quadratic_updates};
-    use crate::{Chain, Scale};
+    use crate::transformations::scaling::Scale;
 
     use super::*;
 
@@ -227,19 +227,19 @@ mod tests {
         // The objective `50` gives the step size `2`, which is clamped to the maximum learning rate `1`.
         let value = Array::scalar(50.0f32).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
-        assert_eq!(polyak.update(gradients.clone(), (), &gradients, &arguments).unwrap().0, gradients);
+        assert_eq!(polyak.update(gradients.clone(), (), &gradients, &arguments), Ok((gradients.clone(), ())));
 
         // A negative gap gives a negative step size, unless the `sps+` variant clamps it to zero.
         let value = Array::scalar(-5.0f32).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
         assert_eq!(
-            polyak.update(gradients.clone(), (), &gradients, &arguments).unwrap().0,
-            vec![Array::vector(vec![(-5.0f32 / 25.0) * 3.0, (-5.0f32 / 25.0) * 4.0]).unwrap()],
+            polyak.update(gradients.clone(), (), &gradients, &arguments),
+            Ok((vec![Array::vector(vec![(-5.0f32 / 25.0) * 3.0, (-5.0f32 / 25.0) * 4.0]).unwrap()], ())),
         );
         let plus = polyak.clone().with_variant(PolyakVariant::SpsPlus);
         assert_eq!(
-            plus.update(gradients.clone(), (), &gradients, &arguments).unwrap().0,
-            vec![Array::vector(vec![0.0f32, 0.0]).unwrap()],
+            plus.update(gradients.clone(), (), &gradients, &arguments),
+            Ok((vec![Array::vector(vec![0.0f32, 0.0]).unwrap()], ())),
         );
 
         // The step size of `f64` gradients stays in `f64`, so `1 / 25` is not rounded to `f32`.
@@ -247,8 +247,8 @@ mod tests {
         let value = Array::scalar(1.0f64).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
         assert_eq!(
-            polyak.update(gradients.clone(), (), &gradients, &arguments).unwrap().0,
-            vec![Array::vector(vec![(1.0f64 / 25.0) * 3.0, (1.0f64 / 25.0) * 4.0]).unwrap()],
+            polyak.update(gradients.clone(), (), &gradients, &arguments),
+            Ok((vec![Array::vector(vec![(1.0f64 / 25.0) * 3.0, (1.0f64 / 25.0) * 4.0]).unwrap()], ())),
         );
     }
 
@@ -264,6 +264,23 @@ mod tests {
             .unwrap();
         assert_eq!(update, zero);
         assert_eq!(derivative, zero);
+    }
+
+    #[test]
+    fn test_scale_by_polyak_update_vanishing_norm() {
+        // A squared norm of exactly machine epsilon gives a zero step. Doubling the gradient allows a full step.
+        let polyak = ScaleByPolyak::new();
+        let value = Array::scalar(1f64).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+        let small = Array::scalar(f64::EPSILON.sqrt()).unwrap();
+        let larger = Array::scalar(2.0 * f64::EPSILON.sqrt()).unwrap();
+        assert_eq!(polyak.update(small.clone(), (), &small, &arguments), Ok((Array::scalar(0f64).unwrap(), ())));
+        assert_eq!(polyak.update(larger.clone(), (), &larger, &arguments), Ok((larger, ())));
+
+        // With no leaves there is no norm to divide by.
+        let empty = vec![Vec::<Array>::new()];
+        let arguments = UpdateArguments::new().with_value(&value);
+        assert_eq!(polyak.update(empty.clone(), (), &empty, &arguments), Ok((empty, ())));
     }
 
     #[test]

@@ -1768,10 +1768,7 @@ mod tests {
     fn test_warmup_cosine_decay_schedule_value() {
         // The warmup takes four of the fourteen steps, leaving ten for the decay.
         let schedule = WarmupCosineDecaySchedule::new(0.0, 2.0, 4, 14).unwrap().with_end_value(0.5).unwrap();
-        assert_eq!(value_at(&schedule, 0), 0.0);
-        assert_eq!(value_at(&schedule, 1), 0.5);
-        assert_eq!(value_at(&schedule, 3), 1.5);
-        assert_eq!(value_at(&schedule, 4), 2.0);
+        assert_eq!(values_at(&schedule, [0, 1, 3, 4]), [0.0, 0.5, 1.5, 2.0]);
         assert!((value_at(&schedule, 9) - 1.25).abs() <= f32::EPSILON);
         assert_eq!(value_at(&schedule, 14), 0.5);
         assert_eq!(value_at(&schedule, 100), 0.5);
@@ -1815,12 +1812,12 @@ mod tests {
 
     #[test]
     fn test_polynomial_schedule_new() {
-        let schedule = PolynomialSchedule::new(1.0, 0.0, 2.0, 4).unwrap().with_transition_begin(1);
+        let schedule = PolynomialSchedule::new(1.0, 0.0, 2.0, 4).unwrap();
         assert_eq!(schedule.initial_value(), 1.0);
         assert_eq!(schedule.end_value(), 0.0);
         assert_eq!(schedule.power(), 2.0);
         assert_eq!(schedule.transition_steps(), 4);
-        assert_eq!(schedule.transition_begin(), 1);
+        assert_eq!(schedule.transition_begin(), 0);
 
         assert!(matches!(
             PolynomialSchedule::new(1.0, 0.0, -1.0, 4),
@@ -1840,16 +1837,17 @@ mod tests {
     }
 
     #[test]
+    fn test_polynomial_schedule_with_transition_begin() {
+        let schedule = PolynomialSchedule::new(1.0, 0.0, 2.0, 4).unwrap().with_transition_begin(1);
+        assert_eq!(schedule.transition_begin(), 1);
+    }
+
+    #[test]
     fn test_polynomial_schedule_value() {
         // With `b = 1` and `T = 4`, the fraction at step `t` is `1 - (t - 1) / 4`, so the values at steps `2` and `3`
         // are `0.75² = 0.5625` and `0.5² = 0.25`.
         let schedule = PolynomialSchedule::new(1.0, 0.0, 2.0, 4).unwrap().with_transition_begin(1);
-        assert_eq!(value_at(&schedule, 0), 1.0);
-        assert_eq!(value_at(&schedule, 1), 1.0);
-        assert_eq!(value_at(&schedule, 2), 0.5625);
-        assert_eq!(value_at(&schedule, 3), 0.25);
-        assert_eq!(value_at(&schedule, 5), 0.0);
-        assert_eq!(value_at(&schedule, 9), 0.0);
+        assert_eq!(values_at(&schedule, [0, 1, 2, 3, 5, 9]), [1.0, 1.0, 0.5625, 0.25, 0.0, 0.0]);
     }
 
     #[test]
@@ -1921,10 +1919,7 @@ mod tests {
         // With `b = 1` and `T = 2`, the exponent at step `t` is `(t - 1) / 2`, so the value at step `2` is `2 ·
         // 0.5^0.5` and the value at step `3` is `2 · 0.5 = 1`.
         let schedule = ExponentialDecaySchedule::new(2.0, 2, 0.5).unwrap().with_transition_begin(1);
-        assert_eq!(value_at(&schedule, 0), 2.0);
-        assert_eq!(value_at(&schedule, 1), 2.0);
-        assert_eq!(value_at(&schedule, 2), 2.0 * 0.5f32.powf(0.5));
-        assert_eq!(value_at(&schedule, 3), 1.0);
+        assert_eq!(values_at(&schedule, 0..4), [2.0, 2.0, 2.0 * 0.5f32.powf(0.5), 1.0]);
 
         // A staircase rounds the exponent down, so the value at step `2` is still `2` and that at step `4` is `1`.
         let staircase = schedule.clone().with_staircase(true);
@@ -1997,12 +1992,7 @@ mod tests {
     fn test_piecewise_constant_schedule_value() {
         // Each boundary scales the previous value, giving `1 · 0.5` at step `2` and `1 · 0.5 · 0.1` at step `4`.
         let schedule = PiecewiseConstantSchedule::new(1.0, BTreeMap::from([(2, 0.5), (4, 0.1)])).unwrap();
-        assert_eq!(value_at(&schedule, 0), 1.0);
-        assert_eq!(value_at(&schedule, 1), 1.0);
-        assert_eq!(value_at(&schedule, 2), 0.5);
-        assert_eq!(value_at(&schedule, 3), 0.5);
-        assert_eq!(value_at(&schedule, 4), 0.1f32 * 0.5);
-        assert_eq!(value_at(&schedule, 100), 0.1f32 * 0.5);
+        assert_eq!(values_at(&schedule, [0, 1, 2, 3, 4, 100]), [1.0, 1.0, 0.5, 0.5, 0.1f32 * 0.5, 0.1f32 * 0.5]);
 
         assert_eq!(value_at(&PiecewiseConstantSchedule::new(3.0, BTreeMap::new()).unwrap(), 7), 3.0);
     }
@@ -2319,23 +2309,11 @@ mod tests {
 
     #[test]
     fn test_warmup_exponential_decay_schedule_new() {
-        let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 1, 0.5)
-            .unwrap()
-            .with_transition_begin(1)
-            .with_staircase(true)
-            .with_end_value(0.25)
-            .unwrap();
+        let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 1, 0.5).unwrap();
         assert_eq!(schedule.initial_value(), 0.0);
         assert_eq!(schedule.warmup_steps(), 2);
-        assert_eq!(
-            schedule.decay(),
-            &ExponentialDecaySchedule::new(1.0, 1, 0.5)
-                .unwrap()
-                .with_transition_begin(1)
-                .with_staircase(true)
-                .with_end_value(0.25)
-                .unwrap(),
-        );
+        assert_eq!(schedule.decay(), &ExponentialDecaySchedule::new(1.0, 1, 0.5).unwrap());
+
         assert!(matches!(
             WarmupExponentialDecaySchedule::new(f64::NAN, 1.0, 2, 1, 0.5),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -2344,14 +2322,31 @@ mod tests {
     }
 
     #[test]
+    fn test_warmup_exponential_decay_schedule_with_transition_begin() {
+        let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 1, 0.5).unwrap().with_transition_begin(1);
+        assert_eq!(schedule.decay().transition_begin(), 1);
+        assert_eq!(values_at(&schedule, 1..5), [0.5, 1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn test_warmup_exponential_decay_schedule_with_staircase() {
+        let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 2, 0.5).unwrap().with_staircase(true);
+        assert!(schedule.decay().staircase());
+        assert_eq!(values_at(&schedule, 2..6), [1.0, 1.0, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_warmup_exponential_decay_schedule_with_end_value() {
+        let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 1, 0.5).unwrap().with_end_value(0.25).unwrap();
+        assert_eq!(schedule.decay().end_value(), Some(0.25));
+        assert_eq!(values_at(&schedule, 2..6), [1.0, 0.5, 0.25, 0.25]);
+    }
+
+    #[test]
     fn test_warmup_exponential_decay_schedule_value() {
         // The warmup reaches `1` at step `2`, after which the decay halves the value every step.
         let schedule = WarmupExponentialDecaySchedule::new(0.0, 1.0, 2, 1, 0.5).unwrap();
-        assert_eq!(value_at(&schedule, 0), 0.0);
-        assert_eq!(value_at(&schedule, 1), 0.5);
-        assert_eq!(value_at(&schedule, 2), 1.0);
-        assert_eq!(value_at(&schedule, 3), 0.5);
-        assert_eq!(value_at(&schedule, 4), 0.25);
+        assert_eq!(values_at(&schedule, 0..5), [0.0, 0.5, 1.0, 0.5, 0.25]);
 
         assert_eq!(value_at(&WarmupExponentialDecaySchedule::new(0.0, 1.0, 0, 1, 0.5).unwrap(), 1), 0.5);
     }
@@ -2427,11 +2422,7 @@ mod tests {
         ])
         .unwrap();
         let half_decay = 0.5f32 * (1.0 + (PI as f32 * 1.0 / 2.0).cos());
-        assert_eq!(value_at(&schedule, 0), 1.0);
-        assert_eq!(value_at(&schedule, 1), half_decay);
-        assert_eq!(value_at(&schedule, 2), 0.5);
-        assert_eq!(value_at(&schedule, 3), 0.5 * half_decay);
-        assert_eq!(value_at(&schedule, 5), 0.0);
+        assert_eq!(values_at(&schedule, [0, 1, 2, 3, 5]), [1.0, half_decay, 0.5, 0.5 * half_decay, 0.0]);
     }
 
     #[test]
@@ -2463,12 +2454,7 @@ mod tests {
         let schedule = JoinedSchedule::new(LinearSchedule::new(0.0, 1.0, 2).unwrap(), 2, 0.5f64)
             .then(4, LinearSchedule::new(0.25, 0.0, 4).unwrap());
         assert_eq!(schedule.boundary(), 4);
-        assert_eq!(value_at(&schedule, 0), 0.0);
-        assert_eq!(value_at(&schedule, 1), 0.5);
-        assert_eq!(value_at(&schedule, 2), 0.5);
-        assert_eq!(value_at(&schedule, 3), 0.5);
-        assert_eq!(value_at(&schedule, 4), 0.25);
-        assert_eq!(value_at(&schedule, 6), 0.125);
+        assert_eq!(values_at(&schedule, [0, 1, 2, 3, 4, 6]), [0.0, 0.5, 0.5, 0.5, 0.25, 0.125]);
     }
 
     #[test]

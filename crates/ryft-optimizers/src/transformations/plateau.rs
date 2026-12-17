@@ -400,7 +400,6 @@ fn validate_count(name: &str, value: usize) -> Result<(), OptimizerError> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, DataType, Typed};
 
     use crate::apply_updates;
@@ -474,37 +473,34 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_on_plateau_with_hyperparameters() {
-        let optimizer = ReduceOnPlateau::new()
-            .with_factor(0.5)
-            .unwrap()
-            .with_patience(2)
-            .unwrap()
-            .with_tolerances(0.0, 0.1)
-            .unwrap()
-            .with_cooldown(1)
-            .unwrap()
-            .with_accumulation_size(3)
-            .unwrap()
-            .with_minimum_scale(0.2)
-            .unwrap();
+    fn test_reduce_on_plateau_with_factor() {
+        let optimizer = ReduceOnPlateau::new().with_factor(0.5).unwrap();
         assert_eq!(optimizer.factor(), 0.5);
-        assert_eq!(optimizer.patience(), 2);
-        assert_eq!((optimizer.relative_tolerance(), optimizer.absolute_tolerance()), (0.0, 0.1));
-        assert_eq!(optimizer.cooldown(), 1);
-        assert_eq!(optimizer.accumulation_size(), 3);
-        assert_eq!(optimizer.minimum_scale(), 0.2);
 
         assert!(matches!(
-            ReduceOnPlateau::new().with_factor(1.0),
+            optimizer.with_factor(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`factor` must be in `(0, 1)` but got `1`",
         ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_with_patience() {
+        let optimizer = ReduceOnPlateau::new().with_patience(2).unwrap();
+        assert_eq!(optimizer.patience(), 2);
+
         assert!(matches!(
-            ReduceOnPlateau::new().with_patience(0),
+            optimizer.with_patience(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`patience` must be positive but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_with_tolerances() {
+        let optimizer = ReduceOnPlateau::new().with_tolerances(0.0, 0.1).unwrap();
+        assert_eq!((optimizer.relative_tolerance(), optimizer.absolute_tolerance()), (0.0, 0.1));
+
         assert!(matches!(
             ReduceOnPlateau::new().with_tolerances(0.0, 0.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -516,12 +512,44 @@ mod tests {
                 if message == "`relative_tolerance` must be at most `1` but got `2`",
         ));
         assert!(matches!(
-            ReduceOnPlateau::new().with_accumulation_size(0),
+            optimizer.with_tolerances(0.0, f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`relative_tolerance` and `absolute_tolerance` must be finite and non-negative but got \
+                               `0` and `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_with_cooldown() {
+        let optimizer = ReduceOnPlateau::new().with_cooldown(1).unwrap();
+        assert_eq!(optimizer.cooldown(), 1);
+
+        assert!(matches!(
+            optimizer.with_cooldown(i32::MAX as usize + 1),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`cooldown` must be at most `2147483647` but got `2147483648`",
+        ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_with_accumulation_size() {
+        let optimizer = ReduceOnPlateau::new().with_accumulation_size(3).unwrap();
+        assert_eq!(optimizer.accumulation_size(), 3);
+
+        assert!(matches!(
+            optimizer.with_accumulation_size(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`accumulation_size` must be positive but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_with_minimum_scale() {
+        let optimizer = ReduceOnPlateau::new().with_minimum_scale(0.2).unwrap();
+        assert_eq!(optimizer.minimum_scale(), 0.2);
+
         assert!(matches!(
-            ReduceOnPlateau::new().with_minimum_scale(2.0),
+            optimizer.with_minimum_scale(2.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`minimum_scale` must be in `[0, 1]` but got `2`",
         ));

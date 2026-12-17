@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ryft_checkpoints::codecs::{Nvfp4OuterScale, Nvfp4ScaleSelection, encode_mxfp8, encode_nvfp4};
-use ryft_checkpoints::{Checkpoint, CheckpointError, FileRecord, Importer, SafetensorsCheckpoint};
+use ryft_checkpoints::{ArrayCheckpoint, CheckpointError, FileRecord, Importer, SafetensorsCheckpoint};
 use ryft_core::{Array, DataType, Parameterized, Typed};
 use ryft_models::inkling2::{
     INKLING_2_MINI_ARRAY_COUNT, INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Configuration, Inkling2Decoder,
@@ -62,7 +62,7 @@ struct Statistics {
 
 /// Encodes the imported values of expert `expert` of the packed projection `name` again and returns whether the
 /// result equals the stored element and scale bytes.
-fn round_trips<C: Checkpoint>(
+fn round_trips<C: ArrayCheckpoint>(
     checkpoint: &C,
     name: &str,
     expert: usize,

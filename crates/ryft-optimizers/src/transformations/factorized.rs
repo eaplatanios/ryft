@@ -595,10 +595,10 @@ fn static_dimensions<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, bf16};
 
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::transformations::tests::dynamic_matrix;
 
     use super::*;
 
@@ -662,6 +662,15 @@ mod tests {
         assert_eq!(state.row_second_moments(), &vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
         assert_eq!(state.column_second_moments(), &vec![Array::vector(vec![0.0f32, 0.0, 0.0]).unwrap()]);
         assert_eq!(state.second_moments(), &vec![Array::vector(vec![0.0f32]).unwrap()]);
+    }
+
+    #[test]
+    fn test_scale_by_factored_rms_initialize_dynamic_shape() {
+        assert!(matches!(
+            ScaleByFactoredRms::new().initialize(&dynamic_matrix()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleByFactoredRms` requires leaves with static shapes",
+        ));
     }
 
     #[test]
@@ -784,8 +793,22 @@ mod tests {
         // For a matrix, the new accumulators are the maxima of `v = g²` over the rows and over the columns.
         let gradients = vec![Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap()];
         let state = sm3.initialize(&gradients).unwrap();
-        let (_, state) = sm3.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
+        let (updates, state) = sm3.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
         assert_eq!(state.accumulators(), &vec![Array::vector(vec![4.0f32, 16.0, 9.0, 16.0]).unwrap()]);
+        assert_eq!(state.momenta(), &updates);
+    }
+
+    #[test]
+    fn test_scale_by_sm3_update_scalar() {
+        // The leaf path still matches if a vector is replaced by a scalar between steps.
+        let sm3 = ScaleBySm3::new();
+        let state = sm3.initialize(&Array::vector(vec![1.0f32]).unwrap()).unwrap();
+        let scalar = Array::scalar(1.0f32).unwrap();
+        assert!(matches!(
+            sm3.update(scalar.clone(), state, &scalar, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleBySm3` does not support rank-0 leaves",
+        ));
     }
 
     #[test]

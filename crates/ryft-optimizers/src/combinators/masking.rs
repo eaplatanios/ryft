@@ -249,8 +249,9 @@ pub type Freeze = Masked<SetToZero>;
 
 #[cfg(test)]
 mod tests {
-    use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
 
+    use pretty_assertions::assert_eq;
     use ryft_core::{Add, Array, Mul, Reduce, ReductionKind};
 
     use crate::combinators::chain::Chain;
@@ -266,6 +267,10 @@ mod tests {
         assert_eq!(leaf_path.path(), &path);
         assert_eq!(format!("{leaf_path:?}"), "$.weights");
         assert_eq!(leaf_path.to_string(), "$.weights");
+
+        let leaves = HashMap::from([(leaf_path.clone(), 1)]);
+        assert_eq!(leaves.get(&LeafPath::new(path)), Some(&1));
+        assert_ne!(leaf_path, LeafPath::new(ParameterPath::root().field("bias")));
     }
 
     #[test]
@@ -303,14 +308,14 @@ mod tests {
             [0.0, 0.0, 0.0, -0.010000001, 0.030000001, -0.0050000004, 0.044999998, -0.020000001, -0.030000001],
         ];
 
-        let optimizer = Chain::new(Sgd::new(0.1), Masked::freeze(|path| path.to_string().contains("bias")));
+        let optimizer = Chain::new(Sgd::new(0.1), Masked::freeze(|path| path == &ParameterPath::root().key("bias")));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 
     #[test]
     fn test_masked_initialize() {
         // The state of the wrapped optimizer holds statistics for the selected leaves only, named by their paths.
-        let masked = Masked::new(Trace::new(0.5).unwrap(), |path| path.to_string().contains("weights"));
+        let masked = Masked::new(Trace::new(0.5).unwrap(), |path| path == &ParameterPath::root().key("weights"));
         assert_eq!(state_paths(&masked), vec!["$.inner_state.trace[$[\"weights\"]]"]);
 
         let masked = Masked::new(ScaleBySchedule::new(1.0f64), |_| false);
@@ -325,8 +330,8 @@ mod tests {
     fn test_masked_initialize_duplicate_paths() {
         let masked = Masked::new(Trace::new(0.5).unwrap(), |_| true);
         let parameters = BTreeMap::from([
-            (RedactedKey(0), Array::scalar(1f32).unwrap()),
-            (RedactedKey(1), Array::scalar(2f32).unwrap()),
+            (RedactedKey::First, Array::scalar(1f32).unwrap()),
+            (RedactedKey::Second, Array::scalar(2f32).unwrap()),
         ]);
         assert_eq!(
             masked.initialize(&parameters),
@@ -399,6 +404,24 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_update_duplicate_argument_paths() {
+        let masked = Masked::new(ArgumentProbe, |_| true);
+        let parameters = BTreeMap::from([(RedactedKey::First, Array::scalar(1f32).unwrap())]);
+        let state = masked.initialize(&parameters).unwrap();
+
+        // Only the argument gradients contain two keys that render as the same path.
+        let mut gradients = parameters.clone();
+        gradients.insert(RedactedKey::Second, Array::scalar(2f32).unwrap());
+        let arguments = UpdateArguments::new().with_gradients(&gradients);
+        assert_eq!(
+            masked.update(parameters.clone(), state, &parameters, &arguments),
+            Err(OptimizerError::Parameter(ParameterError::DuplicateParameterPaths {
+                paths: vec!["$[[private]]".to_string()],
+            })),
+        );
+    }
+
+    #[test]
     fn test_masked_update_value_and_gradient_function() {
         // The zoom line search sees the objective `f(x) = x₀² + x₁₁² + x₁₂²` as a function of the selected leaf `$.1`,
         // with the selected gradients, so it finds the step size `0.5` along `-∇f = (-2, -4)` (refer to the tests of
@@ -438,8 +461,9 @@ mod tests {
             [0.2, 0.15, -0.35, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
 
-        let optimizer =
-            Masked::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), |path| path.to_string().contains("weights"));
+        let optimizer = Masked::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), |path| {
+            path == &ParameterPath::root().key("weights")
+        });
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 }

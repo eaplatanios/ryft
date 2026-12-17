@@ -305,3 +305,65 @@ macro_rules! parameterized_state {
 }
 
 pub(crate) use parameterized_state;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use pretty_assertions::assert_eq;
+    use ryft_core::{Array, ArrayType, DataType, FillLike, Parameterized, Typed};
+
+    use crate::{Optimizer, ScaleByAdam, ScaleByAdamState};
+
+    #[test]
+    fn test_parameterized_state() {
+        // Adam exercises both kinds of generated fields, a scalar count and two nested parameter structures.
+        let parameters = BTreeMap::from([
+            ("bias", Array::scalar(1.0f32).unwrap()),
+            ("weights", Array::vector(vec![2.0f32, 3.0]).unwrap()),
+        ]);
+        let mut state = ScaleByAdam::new().initialize(&parameters).unwrap();
+        assert_eq!(
+            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+        assert_eq!(
+            state.paths().iter().map(|path| path.to_string()).collect::<Vec<_>>(),
+            vec![
+                "$",
+                "$.count",
+                "$.first_moments",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+        assert_eq!(state.parameter_count(), 5);
+
+        // Distinguish the leaves so an exchange of equally shaped first and second moments is visible.
+        for (index, parameter) in state.parameters_mut().enumerate() {
+            *parameter = parameter.fill_like(index as i32).unwrap();
+        }
+        let named = state.named_parameters().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>();
+        assert_eq!(state.named_parameters_mut().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>(), named);
+        assert_eq!(state.clone().into_named_parameters().collect::<Vec<_>>(), named);
+
+        let rebuilt = ScaleByAdamState::from_parameters(state.parameter_structure(), state.clone().into_parameters());
+        assert_eq!(rebuilt, Ok(state.clone()));
+        // Checkpoint readers can return the leaves in a different order from the generated field iterators.
+        let rebuilt = ScaleByAdamState::from_named_parameters(state.parameter_structure(), named.into_iter().rev());
+        assert_eq!(rebuilt, Ok(state.clone()));
+
+        let types = state.map_parameters(|leaf| leaf.r#type().into_owned()).unwrap();
+        assert_eq!(types.count(), &ArrayType::scalar(DataType::I32));
+        assert_eq!(types.first_moments()["weights"], ArrayType::new_static(DataType::F32, [2]));
+    }
+}

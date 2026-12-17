@@ -133,8 +133,7 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
-    use ryft_core::{Array, ParameterPathSegment, bf16};
+    use ryft_core::{Array, bf16};
 
     use crate::tests::{assert_parity, parity_updates};
 
@@ -154,8 +153,8 @@ mod tests {
     fn test_add_decayed_weights_with_mask() {
         let unmasked = AddDecayedWeights::new(0.5).unwrap();
         let masked = unmasked.clone().with_mask(|path| path.to_string() != "$.1");
-        let first = ParameterPath::root().with_segment(ParameterPathSegment::TupleIndex(0));
-        let second = ParameterPath::root().with_segment(ParameterPathSegment::TupleIndex(1));
+        let first = ParameterPath::root().tuple_index(0);
+        let second = ParameterPath::root().tuple_index(1);
         assert!(unmasked.decays(&first));
         assert!(unmasked.decays(&second));
         assert!(masked.decays(&first));
@@ -170,20 +169,18 @@ mod tests {
         let updates = (Array::vector(vec![0.5f32, 0.5]).unwrap(), Array::scalar(bf16::from_f32(0.25)).unwrap());
         let decay = AddDecayedWeights::new(0.5).unwrap();
         let expected = (Array::vector(vec![1.0f32, 1.5]).unwrap(), Array::scalar(bf16::from_f32(2.25)).unwrap());
-        assert_eq!(decay.update(updates.clone(), (), &parameters, &UpdateArguments::new()).unwrap(), (expected, ()));
+        let arguments = UpdateArguments::new();
+        assert_eq!(decay.update(updates.clone(), (), &parameters, &arguments), Ok((expected, ())));
 
         // A zero rate keeps the updates even for parameters that are not finite.
         let infinite = (Array::vector(vec![f32::INFINITY, 2.0]).unwrap(), Array::scalar(bf16::from_f32(4.0)).unwrap());
         let zero = AddDecayedWeights::new(0.0).unwrap();
-        assert_eq!(
-            zero.update(updates.clone(), (), &infinite, &UpdateArguments::new()).unwrap(),
-            (updates.clone(), ()),
-        );
+        assert_eq!(zero.update(updates.clone(), (), &infinite, &arguments), Ok((updates.clone(), ())));
 
-        // Leaves that the mask excludes keep their updates.
-        let decay = decay.with_mask(|path| path.to_string() != "$.1");
+        // Changing the rate must preserve the mask.
+        let decay = zero.with_mask(|path| path.to_string() != "$.1").with_rate(0.5).unwrap();
         let expected = (Array::vector(vec![1.0f32, 1.5]).unwrap(), Array::scalar(bf16::from_f32(0.25)).unwrap());
-        assert_eq!(decay.update(updates, (), &parameters, &UpdateArguments::new()).unwrap(), (expected, ()));
+        assert_eq!(decay.update(updates, (), &parameters, &arguments), Ok((expected, ())));
     }
 
     #[test]

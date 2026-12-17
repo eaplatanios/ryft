@@ -1,13 +1,14 @@
-//! Choose how to store parameters and which ones to restore.
+//! Choose how to publish a checkpoint and, for model parameters, how to store and restore the arrays.
 //!
-//! For a single checkpoint, call [`Context::save`] and [`Context::load`] on the same context or use a different one to
-//! restore the model on other devices. The [`ParameterHandler`] moves each parameter to and from the backend. The
-//! [`ArrayFormat`] determines how Ryft reads and writes the stored arrays. For a training run, give the context to a
-//! [`training::Checkpointer`](crate::training::Checkpointer).
+//! Use a [`Context`] to [save named values](Context::save_checkpointables) or pass it to a
+//! [`training::Checkpointer`](crate::training::Checkpointer) to manage a run. [`MultiprocessingOptions`] determines
+//! which processes write the checkpoint and [`Atomicity`] determines when readers can see it. If each value has its own
+//! handler, start with [`Context::without_arrays`].
 //!
-//! For a save, [`MultiprocessingOptions`] determines which processes write the checkpoint and [`Atomicity`] determines
-//! when readers can see it. For a load, [`ParameterizedOptions`] determines how the requested structure matches the
-//! stored arrays. These options let you restore just the weights from a checkpoint that also contains optimizer state.
+//! For [`Context::save`] and [`Context::load`], a [`ParameterHandler`] moves parameters to and from the backend. The
+//! [`ArrayFormat`] determines how Ryft reads and writes the arrays. You can use a different context to restore the
+//! model on other devices. [`ParameterizedOptions`] lets you restore just the weights from a checkpoint that also
+//! contains optimizer state.
 
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
@@ -124,28 +125,65 @@ impl Debug for ParameterizedOptions {
     }
 }
 
-/// Saves and restores parameters using the chosen backend, array format and loading options. Use [`Self::save`] and
-/// [`Self::load`] for the `state` entry or [`Self::save_checkpointables`] to publish several entries together.
+/// Controls how Ryft publishes and deletes checkpoints. Use [`Self::without_arrays`] when you supply the handlers for
+/// all named values to [`Self::save_checkpointables`].
 ///
-/// With the `safetensors` feature, [`Context::default`](Default::default) pairs [`HostArrayHandler`] with
-/// `SafetensorsFormat` to store host arrays in one file per parameterized structure. Use [`Self::new`] to choose a
-/// different handler or format. Cloning a context clones the handler but shares the format and any name mapping.
+/// To save and restore a parameterized structure as `state`, use [`Self::new`] to pair a [`ParameterHandler`] with an
+/// [`ArrayFormat`]. With the `safetensors` feature, [`Context::default`](Default::default) uses [`HostArrayHandler`]
+/// and `SafetensorsFormat`. Cloning a context clones the handler but shares the format and any name mapping.
 #[derive(Clone)]
-pub struct Context<H: ParameterHandler = HostArrayHandler> {
-    /// Conversion between parameters and host arrays.
+pub struct Context<H = HostArrayHandler> {
+    /// Conversion between parameters and host arrays, or `()` when each entry supplies its own handler.
     parameter_handler: H,
 
     /// Options for matching stored arrays to the requested structure.
     parameterized_options: ParameterizedOptions,
 
-    /// Format for storing the arrays in each structure.
-    array_format: Arc<dyn ArrayFormat>,
+    /// Only [`Context::without_arrays`] omits the format.
+    array_format: Option<Arc<dyn ArrayFormat>>,
 
     /// Role of this process among the processes that save checkpoints together.
     multiprocessing_options: MultiprocessingOptions,
 
     /// How to publish a checkpoint. [`None`] lets the destination file system choose.
     atomicity: Option<Atomicity>,
+}
+
+impl Context<()> {
+    /// Creates a context for [saving named values](Self::save_checkpointables) and managing checkpoints without a
+    /// parameter handler or array format. This works with all optional features disabled.
+    ///
+    /// The returned `Context<()>` and any [`Checkpointer<()>`](crate::training::Checkpointer) built from it use the
+    /// handlers you supply for each entry. To use [`Context::save`], [`Context::load`] or their asynchronous
+    /// counterparts, choose a handler and format with [`Context::new`].
+    ///
+    /// For example, a training run can save a data loader's position as JSON and restore it from the latest step.
+    ///
+    /// ```rust
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions};
+    /// use ryft_checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions};
+    ///
+    /// let run = tempfile::tempdir()?;
+    /// let mut checkpointer = Checkpointer::new(run.path(), Context::without_arrays(), CheckpointerOptions::new())?;
+    /// let json = JsonHandler::default();
+    /// let position = serde_json::json!({"next_batch": 42});
+    /// let entries = Checkpointables::new().with("loader", &json, &position);
+    /// checkpointer.save_checkpointables(1, &entries, &SaveOptions::new())?;
+    /// assert_eq!(checkpointer.load_checkpointable(None, "loader", &json, ())?, position);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    pub fn without_arrays() -> Self {
+        Self {
+            parameter_handler: (),
+            parameterized_options: ParameterizedOptions::default(),
+            array_format: None,
+            multiprocessing_options: MultiprocessingOptions::default(),
+            atomicity: None,
+        }
+    }
 }
 
 impl<H: ParameterHandler> Context<H> {
@@ -156,7 +194,7 @@ impl<H: ParameterHandler> Context<H> {
         Self {
             parameter_handler,
             parameterized_options: ParameterizedOptions::default(),
-            array_format,
+            array_format: Some(array_format),
             multiprocessing_options: MultiprocessingOptions::default(),
             atomicity: None,
         }
@@ -173,23 +211,7 @@ impl<H: ParameterHandler> Context<H> {
     /// Uses `array_format` for both reading and writing parameter arrays. The parameter handler stays the same.
     #[inline]
     pub fn with_array_format(mut self, array_format: Arc<dyn ArrayFormat>) -> Self {
-        self.array_format = array_format;
-        self
-    }
-
-    /// Assigns this process its role in a shared save and configures how it waits for the other processes. See
-    /// [`multiprocessing`](crate::multiprocessing) for the order in which they must participate.
-    #[inline]
-    pub fn with_multiprocessing_options(mut self, multiprocessing_options: MultiprocessingOptions) -> Self {
-        self.multiprocessing_options = multiprocessing_options;
-        self
-    }
-
-    /// Overrides the file system's default publication mode. Saving with [`Atomicity::Rename`] requires atomic
-    /// directory renames. Readers recognize checkpoints written in either mode.
-    #[inline]
-    pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
-        self.atomicity = Some(atomicity);
+        self.array_format = Some(array_format);
         self
     }
 
@@ -208,7 +230,34 @@ impl<H: ParameterHandler> Context<H> {
     /// Returns the format used to save and load arrays.
     #[inline]
     pub fn array_format(&self) -> &dyn ArrayFormat {
-        self.array_format.as_ref()
+        // Only `Context<()>` can omit the format, and `()` does not implement `ParameterHandler`.
+        self.array_format.as_deref().unwrap()
+    }
+
+    /// Builds the [`ParameterizedHandler`] that [`Self::save`] and [`Self::load`] use for `state`. It borrows the
+    /// parameter handler, array format and loading options from this context. Use it to save parameters alongside other
+    /// named values with [`Self::save_checkpointables`].
+    #[inline]
+    pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, H> {
+        ParameterizedHandler::new(&self.parameter_handler, self.array_format(), &self.parameterized_options)
+    }
+}
+
+impl<H> Context<H> {
+    /// Assigns this process its role in a shared save and configures how it waits for the other processes. See
+    /// [`multiprocessing`](crate::multiprocessing) for the order in which they must participate.
+    #[inline]
+    pub fn with_multiprocessing_options(mut self, multiprocessing_options: MultiprocessingOptions) -> Self {
+        self.multiprocessing_options = multiprocessing_options;
+        self
+    }
+
+    /// Overrides the file system's default publication mode. Saving with [`Atomicity::Rename`] requires atomic
+    /// directory renames. Readers recognize checkpoints written in either mode.
+    #[inline]
+    pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
+        self.atomicity = Some(atomicity);
+        self
     }
 
     /// Returns this process's role and synchronization settings for a save.
@@ -222,14 +271,6 @@ impl<H: ParameterHandler> Context<H> {
     pub fn atomicity(&self) -> Option<Atomicity> {
         self.atomicity
     }
-
-    /// Builds the [`ParameterizedHandler`] that [`Self::save`] and [`Self::load`] use for `state`. It borrows the
-    /// parameter handler, array format and loading options from this context. Use it to save parameters alongside other
-    /// named values with [`Self::save_checkpointables`].
-    #[inline]
-    pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, H> {
-        ParameterizedHandler::new(&self.parameter_handler, self.array_format(), &self.parameterized_options)
-    }
 }
 
 #[cfg(feature = "safetensors")]
@@ -239,13 +280,16 @@ impl Default for Context {
     }
 }
 
-impl<H: ParameterHandler + Debug> Debug for Context<H> {
+impl<H: Debug> Debug for Context<H> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Context")
-            .field("parameter_handler", &self.parameter_handler)
-            .field("parameterized_options", &self.parameterized_options)
-            .field("array_format", &self.array_format.name())
+        let mut context = formatter.debug_struct("Context");
+        if let Some(format) = &self.array_format {
+            context
+                .field("parameter_handler", &self.parameter_handler)
+                .field("parameterized_options", &self.parameterized_options)
+                .field("array_format", &format.name());
+        }
+        context
             .field("multiprocessing_options", &self.multiprocessing_options)
             .field("atomicity", &self.atomicity)
             .finish()
@@ -326,6 +370,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_context_without_arrays() {
+        let context = Context::without_arrays();
+        assert!(context.multiprocessing_options().is_primary());
+        assert_eq!(context.atomicity(), None);
+        assert_eq!(
+            format!("{context:?}"),
+            concat!(
+                "Context { multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
+                "primary_process: Some(0), barrier: None, barrier_timeout: None }, atomicity: None }",
+            ),
+        );
+    }
+
+    #[test]
     fn test_context_new() {
         let context = test_context();
         assert_eq!(context.parameter_handler(), &HostArrayHandler);
@@ -351,24 +409,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_context_with_multiprocessing_options() {
-        let context = test_context().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
-        assert!(!context.multiprocessing_options().is_primary());
-    }
-
-    #[test]
-    fn test_context_with_atomicity() {
-        let context = test_context().with_atomicity(Atomicity::CommitFile);
-        assert_eq!(context.atomicity(), Some(Atomicity::CommitFile));
-    }
-
-    #[test]
     fn test_context_parameterized_handler() {
         let context = test_context();
         let handler = context.parameterized_handler();
         assert_eq!(handler.parameter_handler(), context.parameter_handler());
         assert!(ptr::addr_eq(handler.format(), context.array_format()));
         assert!(ptr::eq(handler.options(), context.parameterized_options()));
+    }
+
+    #[test]
+    fn test_context_with_multiprocessing_options() {
+        let context =
+            Context::without_arrays().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
+        assert!(!context.multiprocessing_options().is_primary());
+    }
+
+    #[test]
+    fn test_context_with_atomicity() {
+        let context = Context::without_arrays().with_atomicity(Atomicity::CommitFile);
+        assert_eq!(context.atomicity(), Some(Atomicity::CommitFile));
     }
 
     #[cfg(feature = "safetensors")]

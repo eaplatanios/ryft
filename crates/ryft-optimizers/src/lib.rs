@@ -771,14 +771,16 @@ mod tests {
     use std::fmt::{Debug, Formatter};
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, FillLike, Reduce, Sub, bf16, f16};
 
     use super::*;
 
     /// Map key whose [`Debug`] representation gives distinct keys the same parameter path.
     #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub(super) struct RedactedKey(pub(super) u32);
+    pub(super) enum RedactedKey {
+        First,
+        Second,
+    }
 
     impl Debug for RedactedKey {
         fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
@@ -786,15 +788,21 @@ mod tests {
         }
     }
 
-    /// Returns the `f32` elements of the updates that `optimizer` computes from its initial state for each gradient of
-    /// `gradients` in order, where the parameters are the single `f32` vector leaf `parameters`, which stays fixed, and
-    /// every gradient is a vector leaf of the same length. Transformations are tested with it on the values that their
-    /// update rules give for a few steps.
+    /// Applies each gradient to the same vector of parameters and carries the optimizer state between steps.
     pub(super) fn vector_updates<O: Optimizer<Array>>(
         optimizer: &O,
         parameters: &[f32],
         gradients: &[&[f32]],
     ) -> Vec<Vec<f32>> {
+        vector_updates_with_state(optimizer, parameters, gradients).0
+    }
+
+    /// Returns the updates and the state after the last step so tests can check the statistics behind each update.
+    pub(super) fn vector_updates_with_state<O: Optimizer<Array>>(
+        optimizer: &O,
+        parameters: &[f32],
+        gradients: &[&[f32]],
+    ) -> (Vec<Vec<f32>>, O::State<Vec<Array>>) {
         let parameters = vec![Array::vector(parameters.to_vec()).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut updates = Vec::new();
@@ -806,7 +814,7 @@ mod tests {
             updates.push(step_updates[0].elements::<f32>().unwrap());
             state = next_state;
         }
-        updates
+        (updates, state)
     }
 
     /// Returns the data types of the leaves of the state that `optimizer` creates for the single `f64` vector leaf `[1,
@@ -1030,14 +1038,6 @@ mod tests {
         let value = Array::scalar(2.5f32).unwrap();
         let arguments = UpdateArguments::<Array, Vec<Array>>::new().with_value(&value);
         assert_eq!(arguments.value(), Some(&value));
-        assert_eq!(arguments.validate_value("Probe"), Ok(&value));
-
-        let vector = Array::vector(vec![1f32, 2.0]).unwrap();
-        assert!(matches!(
-            arguments.with_value(&vector).validate_value("Probe"),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected `value` to be a rank-0 floating-point array but got `f32[2]`",
-        ));
     }
 
     #[test]
@@ -1050,8 +1050,8 @@ mod tests {
 
     #[test]
     fn test_update_arguments_with_objective() {
-        let objective = |parameters: &Vec<Array>| -> Result<Array, OptimizerError> { Ok(parameters[0].clone()) };
-        let arguments = UpdateArguments::<Array, Vec<Array>>::new().with_objective(&objective);
+        let arguments =
+            UpdateArguments::<Array, Vec<Array>>::new().with_objective(&|parameters| Ok(parameters[0].clone()));
         let parameters = vec![Array::scalar(3.0f32).unwrap()];
         assert_eq!(arguments.objective().unwrap()(&parameters), Ok(Array::scalar(3.0f32).unwrap()));
         assert_eq!(arguments.validate_objective("Probe").unwrap()(&parameters), Ok(Array::scalar(3.0f32).unwrap()));
@@ -1059,24 +1059,16 @@ mod tests {
 
     #[test]
     fn test_update_arguments_with_value_and_gradient_function() {
-        let objective = |parameters: &Vec<Array>| -> Result<(Array, Vec<Array>), OptimizerError> {
-            Ok((parameters[0].clone(), parameters.clone()))
-        };
-        let arguments = UpdateArguments::<Array, Vec<Array>>::new().with_value_and_gradient_function(&objective);
+        let arguments = UpdateArguments::<Array, Vec<Array>>::new()
+            .with_value_and_gradient_function(&|parameters| Ok((parameters[0].clone(), parameters.clone())));
         let parameters = vec![Array::scalar(3.0f32).unwrap()];
-
-        assert_eq!(
-            arguments.value_and_gradient_function().unwrap()(&parameters),
-            Ok((parameters[0].clone(), parameters.clone())),
-        );
-        assert_eq!(
-            arguments.validate_value_and_gradient_function("Probe").unwrap()(&parameters),
-            Ok((parameters[0].clone(), parameters.clone())),
-        );
+        let expected = (parameters[0].clone(), parameters.clone());
+        assert_eq!(arguments.value_and_gradient_function().unwrap()(&parameters), Ok(expected.clone()));
+        assert_eq!(arguments.validate_value_and_gradient_function("Probe").unwrap()(&parameters), Ok(expected));
     }
 
     #[test]
-    fn test_update_arguments_validate_missing() {
+    fn test_update_arguments_validate_value() {
         let arguments = UpdateArguments::<Array, Vec<Array>>::new();
         assert!(matches!(
             arguments.validate_value("Probe"),
@@ -1084,18 +1076,41 @@ mod tests {
                 if message == "`Probe` requires the `value` update argument, which was not provided",
         ));
 
+        let value = Array::scalar(2.5f32).unwrap();
+        let arguments = arguments.with_value(&value);
+        assert_eq!(arguments.validate_value("Probe"), Ok(&value));
+
+        let vector = Array::vector(vec![1f32, 2.0]).unwrap();
+        assert!(matches!(
+            arguments.with_value(&vector).validate_value("Probe"),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `value` to be a rank-0 floating-point array but got `f32[2]`",
+        ));
+    }
+
+    #[test]
+    fn test_update_arguments_validate_gradients() {
+        let arguments = UpdateArguments::<Array, Vec<Array>>::new();
         assert!(matches!(
             arguments.validate_gradients("Probe"),
             Err(OptimizerError::MissingArgument { message })
                 if message == "`Probe` requires the `gradients` update argument, which was not provided",
         ));
+    }
 
+    #[test]
+    fn test_update_arguments_validate_objective() {
+        let arguments = UpdateArguments::<Array, Vec<Array>>::new();
         assert!(matches!(
             arguments.validate_objective("Probe"),
             Err(OptimizerError::MissingArgument { message })
                 if message == "`Probe` requires the `objective` update argument, which was not provided",
         ));
+    }
 
+    #[test]
+    fn test_update_arguments_validate_value_and_gradient_function() {
+        let arguments = UpdateArguments::<Array, Vec<Array>>::new();
         assert!(matches!(
             arguments.validate_value_and_gradient_function("Probe"),
             Err(OptimizerError::MissingArgument { message })
@@ -1109,9 +1124,10 @@ mod tests {
         // The sums are returned in the data types of the parameters.
         let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(1.5)).unwrap());
         let updates = (Array::vector(vec![0.5f32, -0.25]).unwrap(), Array::scalar(0.25f32).unwrap());
-        let (first, second) = apply_updates(parameters.clone(), updates).unwrap();
-        assert_eq!(first, Array::vector(vec![1.5f32, 1.75]).unwrap());
-        assert_eq!(second, Array::scalar(bf16::from_f32(1.75)).unwrap());
+        assert_eq!(
+            apply_updates(parameters, updates),
+            Ok((Array::vector(vec![1.5f32, 1.75]).unwrap(), Array::scalar(bf16::from_f32(1.75)).unwrap())),
+        );
 
         // A `bf16` parameter and an `f32` update are added in `f32` and rounded once. Rounding the update `2⁻⁸ + 2⁻²⁰`
         // to `bf16` first gives `2⁻⁸`, whose sum with `1` is a tie that rounds to `1`, while the `f32` sum rounds up.
@@ -1123,6 +1139,15 @@ mod tests {
         let parameter = Array::scalar(f16::from_f32(-65504.0)).unwrap();
         let update = Array::scalar(bf16::from_f32(65536.0)).unwrap();
         assert_eq!(apply_updates(parameter, update), Ok(Array::scalar(f16::from_f32(32.0)).unwrap()));
+    }
+
+    #[test]
+    fn test_apply_updates_invalid_leaves() {
+        assert!(matches!(
+            apply_updates(Array::scalar(1f32).unwrap(), Array::scalar(1i32).unwrap()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected a real floating-point array but got `i32[]`",
+        ));
 
         // Matching paths alone must not permit broadcasting.
         assert!(matches!(
@@ -1204,6 +1229,10 @@ mod tests {
         assert_eq!(periodic_update(new.clone(), old.clone(), &Array::scalar(1i32).unwrap(), 2), Ok(old.clone()));
         assert_eq!(periodic_update(new.clone(), old.clone(), &Array::scalar(2i32).unwrap(), 2), Ok(new.clone()));
 
+        // The period must not wrap to 1 in the data type of the counter.
+        let steps = Array::scalar(1u8).unwrap();
+        assert_eq!(periodic_update(new.clone(), old.clone(), &steps, 257), Ok(old.clone()));
+
         // A count one past the `u32` range is not divisible by three.
         let steps = Array::scalar(1i64 << 32).unwrap();
         assert_eq!(periodic_update(new.clone(), old.clone(), &steps, 3), Ok(old.clone()));
@@ -1265,5 +1294,15 @@ mod tests {
         let moment = Array::scalar(1.0 - decay).unwrap();
         let estimate = bias_corrected(&moment, &correction).unwrap();
         assert!((estimate.elements::<f64>().unwrap()[0] - 1.0).abs() < f32::EPSILON as f64);
+    }
+
+    #[test]
+    fn test_inner_product() {
+        // The last leaf requires the entire reduction to use `f64`. Adding the first two products in `f32` loses 1.
+        let large = Array::scalar(16_777_216f32).unwrap();
+        let one = Array::scalar(1f32).unwrap();
+        let left = [large, one.clone(), Array::scalar(-16_777_216f64).unwrap()];
+        let right = [one.clone(), one.clone(), one];
+        assert_eq!(inner_product("gradients", &left, &right), Ok(Array::scalar(1f64).unwrap()));
     }
 }

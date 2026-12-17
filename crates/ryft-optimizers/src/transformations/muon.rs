@@ -1032,10 +1032,10 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, ArrayType, Shape, Typed};
 
     use crate::tests::{assert_parity_with_tolerance, state_paths};
+    use crate::transformations::tests::dynamic_matrix;
 
     use super::*;
 
@@ -1176,8 +1176,13 @@ pub(crate) mod tests {
     fn test_muon_dimension_numbers_new() {
         let numbers = MuonDimensionNumbers::new(vec![-2], vec![-1]);
         assert_eq!((numbers.reduction_axes(), numbers.output_axes()), (&[-2isize][..], &[-1isize][..]));
-        assert_eq!(numbers.resolve(&[4, 2, 3]).unwrap(), (vec![0], vec![1], vec![2]));
         assert_eq!(MuonDimensionNumbers::default(), MuonDimensionNumbers::new(vec![0], vec![1]));
+    }
+
+    #[test]
+    fn test_muon_dimension_numbers_resolve() {
+        let numbers = MuonDimensionNumbers::new(vec![-2], vec![-1]);
+        assert_eq!(numbers.resolve(&[4, 2, 3]), Ok((vec![0], vec![1], vec![2])));
 
         assert!(matches!(
             MuonDimensionNumbers::new(vec![0], vec![-2]).resolve(&[2, 3]),
@@ -1257,24 +1262,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_scale_by_muon_with_hyperparameters() {
-        let muon = ScaleByMuon::new()
-            .with_beta(0.9)
-            .unwrap()
-            .with_epsilon(1e-6)
-            .unwrap()
-            .with_first_moment_data_type(DataType::BF16)
-            .unwrap()
-            .with_nesterov(false)
-            .with_adaptive(true)
-            .with_preconditioning(MuonPreconditioning::Aol)
-            .with_dimension_numbers(|_| Some(MuonDimensionNumbers::default()));
-        assert_eq!((muon.beta(), muon.epsilon()), (0.9, 1e-6));
-        assert_eq!(muon.first_moment_data_type(), Some(DataType::BF16));
-        assert!(!muon.nesterov());
-        assert!(muon.adaptive());
-        assert_eq!(muon.preconditioning(), MuonPreconditioning::Aol);
-
+    fn test_scale_by_muon_with_beta() {
+        assert_eq!(ScaleByMuon::new().with_beta(0.9).unwrap().beta(), 0.9);
         assert!(matches!(
             ScaleByMuon::new().with_beta(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1283,8 +1272,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_scale_by_muon_with_epsilon() {
+        assert_eq!(ScaleByMuon::new().with_epsilon(1e-6).unwrap().epsilon(), 1e-6);
+        assert!(matches!(
+            ScaleByMuon::new().with_epsilon(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `-1`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_muon_with_first_moment_data_type() {
+        let muon = ScaleByMuon::new().with_first_moment_data_type(DataType::BF16).unwrap();
+        assert_eq!(muon.first_moment_data_type(), Some(DataType::BF16));
+        let state = muon.initialize(&Array::matrix(1, 2, vec![1.0f32, 2.0]).unwrap()).unwrap();
+        assert_eq!(state.first_moments().r#type().data_type(), DataType::BF16);
+        assert!(matches!(
+            ScaleByMuon::new().with_first_moment_data_type(DataType::I32),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`first_moment_data_type` must be a floating-point data type but got `i32`",
+        ));
+    }
+
+    #[test]
     fn test_scale_by_muon_debug() {
-        let muon = ScaleByMuon::new().with_dimension_numbers(|_| None);
+        let muon = ScaleByMuon::default().with_dimension_numbers(|_| None);
         assert_eq!(
             format!("{muon:?}"),
             "ScaleByMuon { newton_schulz_coefficients: Constant([3.4445, -4.775, 2.0315]), newton_schulz_steps: 5, \
@@ -1387,6 +1399,7 @@ pub(crate) mod tests {
         let parameters = vec![Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()];
         let gradients = vec![Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()];
         let muon = ScaleByMuon::new().with_preconditioning(MuonPreconditioning::Aol);
+        assert_eq!(muon.preconditioning(), MuonPreconditioning::Aol);
         let state = muon.initialize(&parameters).unwrap();
         let (updates, _) = muon.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
         let unit = iterate(1.0, &standard());
@@ -1397,6 +1410,23 @@ pub(crate) mod tests {
         let (updates, _) = muon.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         let root = 337f64.powf(0.25);
         assert_close(&updates[0], &[iterate(3.0 / root, &standard()), 0.0, 0.0, iterate(4.0 / root, &standard())]);
+    }
+
+    #[test]
+    fn test_scale_by_muon_update_without_iterations() {
+        // AOL preconditions the first iteration. With none, the bias-corrected momentum passes through unchanged.
+        let muon = ScaleByMuon::new()
+            .with_beta(0.5)
+            .unwrap()
+            .with_nesterov(false)
+            .with_preconditioning(MuonPreconditioning::Aol)
+            .with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 0)
+            .unwrap();
+        let parameter = Array::matrix(1, 2, vec![0.0f32, 0.0]).unwrap();
+        let gradient = Array::matrix(1, 2, vec![3.0f32, 4.0]).unwrap();
+        let state = muon.initialize(&parameter).unwrap();
+        let (update, _) = muon.update(gradient.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, gradient);
     }
 
     #[test]
@@ -1432,6 +1462,8 @@ pub(crate) mod tests {
         // Without Nesterov momentum, the first estimate is the gradient `diag(3, 4)` itself, so the adaptive scale is
         // `3 · p(0.6) + 4 · p(0.8)`.
         let muon = ScaleByMuon::new().with_nesterov(false).with_adaptive(true);
+        assert!(!muon.nesterov());
+        assert!(muon.adaptive());
         let parameters = vec![Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()];
         let gradients = vec![Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()];
         let state = muon.initialize(&parameters).unwrap();
@@ -1454,21 +1486,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_scale_by_dimuon_with_hyperparameters() {
-        let dimuon = ScaleByDimuon::new()
-            .with_beta1(0.8)
-            .unwrap()
-            .with_damping(0.01)
-            .unwrap()
-            .with_rank_scaling_exponent(None)
-            .unwrap();
-        assert_eq!((dimuon.beta1(), dimuon.damping(), dimuon.rank_scaling_exponent()), (0.8, 0.01, None));
+    fn test_scale_by_dimuon_with_beta1() {
         assert_eq!(ScaleByDimuon::new().with_beta1(0.0).unwrap().beta1(), 0.0);
-        assert_eq!(ScaleByDimuon::new().with_damping(0.0).unwrap().damping(), 0.0);
-        assert_eq!(
-            ScaleByDimuon::new().with_rank_scaling_exponent(Some(0.5)).unwrap().rank_scaling_exponent(),
-            Some(0.5),
-        );
         assert!(matches!(
             ScaleByDimuon::new().with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1479,6 +1498,11 @@ pub(crate) mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta1` must be in `[0, 1)` but got `-0.1`",
         ));
+    }
+
+    #[test]
+    fn test_scale_by_dimuon_with_damping() {
+        assert_eq!(ScaleByDimuon::new().with_damping(0.0).unwrap().damping(), 0.0);
         assert!(matches!(
             ScaleByDimuon::new().with_damping(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1489,6 +1513,13 @@ pub(crate) mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`damping` must be finite and non-negative but got `inf`",
         ));
+    }
+
+    #[test]
+    fn test_scale_by_dimuon_with_rank_scaling_exponent() {
+        let dimuon = ScaleByDimuon::new().with_rank_scaling_exponent(Some(0.5)).unwrap();
+        assert_eq!(dimuon.rank_scaling_exponent(), Some(0.5));
+        assert_eq!(dimuon.with_rank_scaling_exponent(None).unwrap().rank_scaling_exponent(), None);
         assert!(matches!(
             ScaleByDimuon::new().with_rank_scaling_exponent(Some(f64::NAN)),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1525,6 +1556,15 @@ pub(crate) mod tests {
         assert!(matches!(
             ScaleByDimuon::new().initialize(&vec![Array::vector(vec![1.0f32, 2.0]).unwrap()]),
             Err(OptimizerError::InvalidConfiguration { message: actual }) if actual == message("$[0]", 1),
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_dimuon_initialize_dynamic_shape() {
+        assert!(matches!(
+            ScaleByDimuon::new().initialize(&dynamic_matrix()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByDimuon` requires static shapes but got `f32[n, 2]`",
         ));
     }
 

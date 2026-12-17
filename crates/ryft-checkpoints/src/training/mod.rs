@@ -14,7 +14,8 @@
 //!
 //! Each saved step has its own directory. [`Checkpointer::save_checkpointables`] can store several named values
 //! together, such as the model state and a training configuration. Both save functions use
-//! [`Context::save_checkpointables`] to publish the step atomically.
+//! [`Context::save_checkpointables`] to publish the step atomically. If every entry supplies its own handler, use
+//! [`Context::without_arrays`] and restore each value with [`Checkpointer::load_checkpointable`].
 //!
 //! The root [`CheckpointPath`] can use any [`FileSystem`](crate::FileSystem), including an object store. The context
 //! selects the [`Atomicity`](crate::Atomicity) mode or defaults to the mode the file system supports. On storage
@@ -417,13 +418,15 @@ impl Default for CheckpointerOptions {
     }
 }
 
-/// Manages one training run in a root directory. See the [module documentation](crate::training) for the lifecycle of a
-/// save.
+/// Manages one training run in a root directory. With [`Context::without_arrays`], you can save and restore named
+/// values, inspect metadata and manage the step history. A context with a [`ParameterHandler`] also supports
+/// [`Self::save`], [`Self::load`] and their asynchronous counterparts. See the [module documentation](crate::training)
+/// for the lifecycle of a save.
 ///
 /// Dropping the checkpointer waits for any pending save and discards the result. Call [`Self::wait`] or [`Self::close`]
 /// first to observe any save error. Each background load belongs to its [`AsyncResponse`] and can outlive the
 /// checkpointer.
-pub struct Checkpointer<H: ParameterHandler = HostArrayHandler> {
+pub struct Checkpointer<H = HostArrayHandler> {
     /// Root of the run, shared by all step directories.
     directory: CheckpointPath,
 
@@ -443,7 +446,7 @@ pub struct Checkpointer<H: ParameterHandler = HostArrayHandler> {
     loads: Arc<ActiveLoads>,
 }
 
-impl<H: ParameterHandler> Checkpointer<H> {
+impl<H> Checkpointer<H> {
     /// Opens the run at `directory`, creating the root if needed. The checkpointer takes ownership of `context` and
     /// `options` and loads the metadata of the finalized steps that match the configured [`StepNameFormat`].
     ///
@@ -569,7 +572,10 @@ impl<H: ParameterHandler> Checkpointer<H> {
         step: u64,
         state: &S,
         options: &SaveOptions,
-    ) -> Result<bool, CheckpointError> {
+    ) -> Result<bool, CheckpointError>
+    where
+        H: ParameterHandler,
+    {
         let context = self.context.clone();
         let handler = context.parameterized_handler();
         self.save_checkpointables(
@@ -655,7 +661,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
     /// surface when the checkpointer joins it.
     pub fn save_async<S>(&mut self, step: u64, state: S, options: SaveOptions) -> Result<bool, CheckpointError>
     where
-        H: 'static + Send + Sync,
+        H: 'static + Send + Sync + ParameterHandler,
         S: 'static + Send + Parameterized<H::Parameter>,
     {
         if self.saves_together() {
@@ -757,6 +763,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
         structure: S,
     ) -> Result<S::To<H::Parameter>, CheckpointError>
     where
+        H: ParameterHandler,
         S::Family: ParameterizedFamily<H::Parameter>,
     {
         let path = self.checkpoint_path(step)?;
@@ -781,7 +788,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
         structure: S,
     ) -> Result<AsyncResponse<S::To<H::Parameter>>, CheckpointError>
     where
-        H: 'static + Send + Sync,
+        H: 'static + Send + Sync + ParameterHandler,
         S: 'static + Send + Parameterized<ArrayType>,
         S::Family: ParameterizedFamily<H::Parameter>,
         S::To<H::Parameter>: 'static + Send,
@@ -985,7 +992,7 @@ impl<H: ParameterHandler> Checkpointer<H> {
     }
 }
 
-impl<H: ParameterHandler> Drop for Checkpointer<H> {
+impl<H> Drop for Checkpointer<H> {
     fn drop(&mut self) {
         // A process may exit as soon as the checkpointer drops. Join here to let the worker finish even though dropping
         // the checkpointer gives us no way to return its error.
@@ -1181,7 +1188,7 @@ mod tests {
     }
 
     /// Returns the step numbers in the cached history, including any provisional entry.
-    fn steps<H: ParameterHandler>(checkpointer: &Checkpointer<H>) -> Vec<u64> {
+    fn steps<H>(checkpointer: &Checkpointer<H>) -> Vec<u64> {
         checkpointer.checkpoints().iter().map(CheckpointMetadata::step).collect()
     }
 
@@ -1291,7 +1298,7 @@ mod tests {
 
         // Cleanup must handle both an unfinished step directory and a temporary directory left by a rename.
         let options = CheckpointerOptions::new().with_cleanup_temporary_directories(true);
-        Checkpointer::new(root.path(), test_context(), options).unwrap();
+        Checkpointer::new(root.path(), Context::without_arrays(), options).unwrap();
         assert!(!root.path().join("8.ryft-checkpoint-tmp").exists());
         assert!(!root.path().join("6").exists());
     }
@@ -1303,7 +1310,7 @@ mod tests {
             .unwrap()
             .with_barrier(Arc::new(LocalProcessBarrier::new(2)))
             .with_barrier_timeout(Some(Duration::ZERO));
-        let context = test_context().with_multiprocessing_options(multiprocessing);
+        let context = Context::without_arrays().with_multiprocessing_options(multiprocessing);
         let options = CheckpointerOptions::new().with_custom_metadata(json!("run"));
         assert_eq!(
             Checkpointer::new(root.path(), context, options).map(|_| ()),
@@ -1318,7 +1325,7 @@ mod tests {
     fn test_checkpointer_new_missing_directory() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("nested").join("checkpoints");
-        let checkpointer = Checkpointer::new(&missing, test_context(), CheckpointerOptions::new()).unwrap();
+        let checkpointer = Checkpointer::new(&missing, Context::without_arrays(), CheckpointerOptions::new()).unwrap();
         assert!(missing.is_dir());
         assert_eq!(checkpointer.checkpoints(), &[]);
         assert_eq!(checkpointer.latest(), None);
@@ -1331,7 +1338,7 @@ mod tests {
         let options = CheckpointerOptions::new().with_step_name_format(StepNameFormat::new().with_prefix("a/b"));
 
         assert_eq!(
-            Checkpointer::new(&directory, test_context(), options).err(),
+            Checkpointer::new(&directory, Context::without_arrays(), options).err(),
             Some(CheckpointError::InvalidArgument {
                 message: "step prefix `a/b` must not contain a path separator".to_string(),
             }),
@@ -1549,6 +1556,28 @@ mod tests {
         assert_eq!(checkpointer.save_checkpointables(1, &checkpointables, &SaveOptions::new()), Ok(true));
         assert_eq!(checkpointer.load(Some(1), number_type()).as_ref(), Ok(&state));
         assert_eq!(checkpointer.load_checkpointable(None, "config", &json_handler, ()).as_ref(), Ok(&config));
+    }
+
+    #[test]
+    fn test_checkpointer_save_checkpointables_without_arrays() {
+        let root = tempfile::tempdir().unwrap();
+        let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
+        let mut checkpointer = Checkpointer::new(root.path(), Context::without_arrays(), options).unwrap();
+        let handler = JsonHandler::default();
+        for step in [1, 2] {
+            let position = json!({"next_batch": step * 10});
+            let entries = Checkpointables::new().with("loader", &handler, &position);
+            assert_eq!(checkpointer.save_checkpointables(step, &entries, &SaveOptions::new()), Ok(true));
+        }
+        assert_eq!(checkpointer.close(), Ok(()));
+
+        // Reopening the run checks which steps survived on disk, independently of the cached history.
+        let mut resumed =
+            Checkpointer::new(root.path(), Context::without_arrays(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(steps(&resumed), [2]);
+        assert_eq!(resumed.load_checkpointable(None, "loader", &handler, ()), Ok(json!({"next_batch": 20})));
+        assert_eq!(resumed.delete(2), Ok(()));
+        assert_eq!(resumed.latest(), None);
     }
 
     #[test]
@@ -1890,7 +1919,8 @@ mod tests {
     #[test]
     fn test_checkpointer_load_checkpointable() {
         let root = tempfile::tempdir().unwrap();
-        let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        let mut checkpointer =
+            Checkpointer::new(root.path(), Context::without_arrays(), CheckpointerOptions::new()).unwrap();
         let json_handler = JsonHandler::default();
         let config = json!({"layers": 2});
         let checkpointables = Checkpointables::new().with("config", &json_handler, &config);
@@ -1911,9 +1941,12 @@ mod tests {
     #[test]
     fn test_checkpointer_metadata() {
         let root = tempfile::tempdir().unwrap();
-        let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
-        checkpointer.save(1, &number(1), &with_loss(0.5).with_custom_metadata(json!("note"))).unwrap();
+        let options = with_loss(0.5).with_custom_metadata(json!("note"));
+        test_context().save(root.path().join("1"), &number(1), &options).unwrap();
 
+        // Inspecting the saved parameters requires no knowledge of the array format that wrote them.
+        let mut checkpointer =
+            Checkpointer::new(root.path(), Context::without_arrays(), CheckpointerOptions::new()).unwrap();
         let metadata = checkpointer.metadata(1).unwrap();
         assert_eq!(metadata.step(), 1);
         assert_eq!(

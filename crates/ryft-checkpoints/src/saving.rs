@@ -250,11 +250,16 @@ impl<H: ParameterHandler> Context<H> {
         let context = self.clone();
         AsyncResponse::spawn("ryft-checkpoint-save", &path.to_string(), move || context.save(path, &state, &options))
     }
+}
 
+impl<H> Context<H> {
     /// Writes all `checkpointables` to `path` and waits for the save to finish. Each entry borrows a value and its
     /// handler. The primary creates one subdirectory per entry. Each process calls [`CheckpointableSaver::save`] in
     /// insertion order. The primary publishes the checkpoint after all writers finish. See [`crate::saving`] for the
     /// full sequence and [`crate::multiprocessing`] for the barriers between phases.
+    ///
+    /// If you supply all handlers yourself, [`Context::without_arrays`] provides the publication and synchronization
+    /// settings without requiring an array format.
     ///
     /// Choose a named directory and wait for any independent loads or saves at that path to finish first. By default,
     /// the destination must be absent. [`SaveOptions::with_overwrite`] allows the primary to remove the previous
@@ -280,7 +285,7 @@ impl<H: ParameterHandler> Context<H> {
     /// # Example
     ///
     /// Save the weights and configuration together, then read the configuration without loading the weights.
-    /// [`Self::load`] restores the weights because the example names that entry `state`.
+    /// [`Context::load`] restores the weights because the example names that entry `state`.
     ///
     /// ```rust
     /// # #[cfg(feature = "safetensors")]
@@ -517,7 +522,7 @@ mod tests {
         path: P,
         value: &serde_json::Value,
         options: &SaveOptions,
-        context: &Context,
+        context: &Context<()>,
     ) -> Result<(), CheckpointError> {
         context.save_checkpointables(
             path,
@@ -749,7 +754,7 @@ mod tests {
         let checkpointables = Checkpointables::new().with("zero", &handler, &0u32).with("next", &handler, &1u32);
 
         assert_eq!(
-            test_context().save_checkpointables(&directory, &checkpointables, &SaveOptions::new()),
+            Context::without_arrays().save_checkpointables(&directory, &checkpointables, &SaveOptions::new()),
             Err(CheckpointError::InvalidArgument { message: "cannot finalize 0".to_string() }),
         );
         assert_eq!(
@@ -764,7 +769,7 @@ mod tests {
         // checkpoint before the marker was written.
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
-        let context = test_context().with_atomicity(Atomicity::CommitFile);
+        let context = Context::without_arrays().with_atomicity(Atomicity::CommitFile);
 
         assert_eq!(save_json(&directory, &json!("committed"), &SaveOptions::new(), &context), Ok(()));
         assert!(is_finalized(&directory));
@@ -783,7 +788,7 @@ mod tests {
     #[test]
     fn test_context_save_checkpointables_unsupported_rename() {
         let directory = test_object_store_root().join("1");
-        let context = test_context().with_atomicity(Atomicity::Rename);
+        let context = Context::without_arrays().with_atomicity(Atomicity::Rename);
         assert_eq!(
             save_json(&directory, &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
@@ -807,8 +812,9 @@ mod tests {
                         .unwrap()
                         .with_barrier(barrier.clone())
                         .with_barrier_timeout(Some(Duration::from_secs(60)));
-                    let context =
-                        test_context().with_atomicity(atomicity).with_multiprocessing_options(multiprocessing);
+                    let context = Context::without_arrays()
+                        .with_atomicity(atomicity)
+                        .with_multiprocessing_options(multiprocessing);
                     std::thread::spawn(move || {
                         save_json(&directory, &json!(process_index), &SaveOptions::new(), &context)
                     })
@@ -833,7 +839,7 @@ mod tests {
             .unwrap()
             .with_barrier(Arc::new(LocalProcessBarrier::new(2)))
             .with_barrier_timeout(Some(Duration::from_millis(10)));
-        let context = test_context().with_multiprocessing_options(multiprocessing);
+        let context = Context::without_arrays().with_multiprocessing_options(multiprocessing);
 
         // A missing peer fails the first barrier before the primary process can write anything.
         assert_eq!(
@@ -850,7 +856,8 @@ mod tests {
     fn test_context_save_checkpointables_multiprocessing_without_barrier() {
         // Catch a missing barrier before creating the working directory.
         let root = tempfile::tempdir().unwrap();
-        let context = test_context().with_multiprocessing_options(MultiprocessingOptions::new(0, 2).unwrap());
+        let context =
+            Context::without_arrays().with_multiprocessing_options(MultiprocessingOptions::new(0, 2).unwrap());
         assert_eq!(
             save_json(root.path().join("1"), &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
@@ -865,7 +872,7 @@ mod tests {
     fn test_context_save_checkpointables_existing() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
-        let context = test_context();
+        let context = Context::without_arrays();
         save_json(&directory, &json!(1), &SaveOptions::new(), &context).unwrap();
 
         // A rejected overwrite must leave the old value readable.
@@ -904,7 +911,7 @@ mod tests {
     fn test_context_save_checkpointables_overwrite_symlink() {
         let root = tempfile::tempdir().unwrap();
         let (original, latest) = (root.path().join("1"), root.path().join("latest"));
-        let context = test_context();
+        let context = Context::without_arrays();
         save_json(&original, &json!(1), &SaveOptions::new(), &context).unwrap();
         symlink(&original, &latest).unwrap();
 
@@ -968,7 +975,7 @@ mod tests {
             (Atomicity::CommitFile, "config/metadata"),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let context = test_context().with_atomicity(atomicity);
+            let context = Context::without_arrays().with_atomicity(atomicity);
             let directory = root.path().join("1");
             save_json(&directory, &json!(1), &SaveOptions::new(), &context).unwrap();
 

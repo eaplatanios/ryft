@@ -103,7 +103,7 @@ use std::thread::{self, Builder};
 use ryft_core::{Array, ArrayAddressing, DataType, Typed};
 use serde_json::{Value, json};
 
-use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, invalid_read_length, little_endian_bytes};
+use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
 use crate::filesystems::read_buffer;
 use crate::formats::{validate_shard_write, write_chunks};
 use crate::metadata::read_json;
@@ -927,7 +927,9 @@ impl ZarrArrayStorage {
                 continue;
             }
             if count > bytes.len() {
-                return Err(invalid_read_length());
+                return Err(CheckpointError::InvalidArgument {
+                    message: "the byte ranges must exactly fill the destination".to_string(),
+                });
             }
 
             // A row can itself cross chunk boundaries when the requested sharding differs from the stored grid.
@@ -984,7 +986,9 @@ impl ZarrArrayStorage {
             bytes = &mut bytes[length..];
         }
         if !bytes.is_empty() {
-            return Err(invalid_read_length());
+            return Err(CheckpointError::InvalidArgument {
+                message: "the byte ranges must exactly fill the destination".to_string(),
+            });
         }
         Ok(())
     }

@@ -12,9 +12,10 @@
 
 ---
 
-`ryft-checkpoints` saves and restores parameterized structures of arrays. You can save a model on a cluster,
-inspect a single parameter on your laptop and resume training on a different device mesh. The library draws on
-[Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized` trait from [`ryft-core`][ryft-core].
+`ryft-checkpoints` saves and restores model parameters and other training state. You can save a model on a cluster,
+inspect a single parameter on your laptop and resume training on a different device mesh. You can also checkpoint a data
+loader on its own. The library draws on [Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized`
+trait from [`ryft-core`][ryft-core] for structures of arrays.
 
 For [one checkpoint](#example), call `save` and `load` on a [`Context`](#choosing-storage-and-placement). For a training
 run, [save by step](#importing-weights-and-saving-by-step) with `training::Checkpointer`. Its policies decide when to
@@ -110,10 +111,35 @@ On startup, use `load_checkpointable` with the JSON handler to read just `config
 pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
 and result types. To see which names and handlers are available, call `checkpointables_metadata(&path)?`.
 
+If you only need the data loader's position, you can skip the array handler and format entirely. For example, add
+`serde_json` to the [example project](#example) and use the following program to save the next batch number.
+
+```rust
+use ryft::checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions, load_checkpointable};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("checkpoint");
+    let context = Context::without_arrays();
+    let json = JsonHandler::default();
+    let position = serde_json::json!({"next_batch": 42});
+    let entries = Checkpointables::new().with("loader", &json, &position);
+    context.save_checkpointables(&path, &entries, &SaveOptions::new())?;
+
+    assert_eq!(load_checkpointable(&path, "loader", &json, ())?, position);
+    Ok(())
+}
+```
+
+You can also pass `Context::without_arrays()` to `Checkpointer::new` to save named values by step. The same policies
+decide when to save and which steps to keep. Use `checkpointer.load_checkpointable(None, "loader", &json, ())` to read
+the position from the latest step.
+
 ## Choosing Storage and Placement
 
-A `Context` pairs a `ParameterHandler`, which moves individual parameters to and from host arrays, with an
-`ArrayFormat`, which determines how those arrays are stored. The path selects the file system.
+For `save`, `load` and their asynchronous counterparts, `Context::new` pairs a `ParameterHandler` with an `ArrayFormat`.
+The handler moves parameters to and from host arrays. The format determines how Ryft stores those arrays. The path
+selects the file system for every checkpoint.
 
 By default, the destination must be absent. Overwriting removes the old checkpoint before the replacement is ready.
 Use a fresh path for each step if you need to keep the previous checkpoint until the new one succeeds.
@@ -121,8 +147,9 @@ Use a fresh path for each step if you need to keep the previous checkpoint until
 With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system.
 The `ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
 
-- `safetensors` writes one file per structure. Without this feature, pass an `ArrayFormat` to `Context::new` to select
-  a format explicitly.
+- `safetensors` writes one file per structure. Without this feature, choose an array format explicitly with
+  `Context::new`. If you use `ryft-checkpoints` directly, `Context::without_arrays()` works with all optional features
+  disabled.
 - `xla` adds a dependency on [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh. A process
   barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.

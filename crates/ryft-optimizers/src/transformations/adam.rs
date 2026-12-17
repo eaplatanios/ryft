@@ -1747,61 +1747,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
+    use ryft_core::{Array, ArrayType, Typed, bf16, differentiate_at};
 
-    use ryft_core::{Array, ArrayType, FillLike, Typed, bf16, differentiate_at};
-
-    use crate::tests::{assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates};
+    use crate::tests::{
+        assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates, vector_updates_with_state,
+    };
 
     use super::*;
-
-    #[test]
-    fn test_scale_by_adam_state_parameterized() {
-        // The leaves of the state are named by the paths of the parameters, and the state can be rebuilt from its
-        // structure and leaves.
-        let parameters = BTreeMap::from([
-            ("bias", Array::scalar(1.0f32).unwrap()),
-            ("weights", Array::vector(vec![2.0f32, 3.0]).unwrap()),
-        ]);
-        let mut state = ScaleByAdam::new().initialize(&parameters).unwrap();
-        assert_eq!(
-            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec![
-                "$.count",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-            ],
-        );
-        assert_eq!(
-            state.paths().iter().map(|path| path.to_string()).collect::<Vec<_>>(),
-            vec![
-                "$",
-                "$.count",
-                "$.first_moments",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.second_moments",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-            ],
-        );
-        assert_eq!(state.parameter_count(), 5);
-
-        // Distinguish the leaves so an exchange of equally shaped first and second moments is visible.
-        for (index, parameter) in state.parameters_mut().enumerate() {
-            *parameter = parameter.fill_like(index as i32).unwrap();
-        }
-        let named = state.named_parameters().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>();
-        assert_eq!(state.named_parameters_mut().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>(), named,);
-        assert_eq!(state.clone().into_named_parameters().collect::<Vec<_>>(), named);
-
-        let rebuilt = ScaleByAdamState::from_parameters(state.parameter_structure(), state.clone().into_parameters());
-        assert_eq!(rebuilt, Ok(state.clone()));
-        let types = state.clone().map_parameters(|leaf| leaf.r#type().into_owned()).unwrap();
-        assert_eq!(types.count(), &ArrayType::scalar(DataType::I32));
-        assert_eq!(types.first_moments()["weights"], ArrayType::new_static(DataType::F32, [2]));
-    }
 
     #[test]
     fn test_scale_by_adam_new() {
@@ -2130,7 +2082,12 @@ mod tests {
         // maximum `4` is kept, so the second update is `(1 / 0.75) / √4`.
         let amsgrad =
             ScaleByAmsgrad::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(vector_updates(&amsgrad, &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![1.0f32 / 0.75 / 2.0]]);
+        let (updates, state) = vector_updates_with_state(&amsgrad, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1.0], vec![1.0f32 / 0.75 / 2.0]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0], Array::vector(vec![1.0f32]).unwrap());
+        assert_eq!(state.second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
+        assert_eq!(state.maximum_second_moments()[0], Array::vector(vec![4.0f32]).unwrap());
 
         // Without bias corrections, the gradient `2` gives `m = 1` and `v = 2`, so the first update is `1 / √2`.
         let amsgrad = amsgrad.with_first_moment_bias_correction(false).with_second_moment_bias_correction(false);
@@ -2591,6 +2548,14 @@ mod tests {
     }
 
     #[test]
+    fn test_scale_by_yogi_initialize() {
+        let yogi = ScaleByYogi::new().with_initial_accumulator_value(0.5).unwrap();
+        let state = yogi.initialize(&Array::scalar(2.0f64).unwrap()).unwrap();
+        assert_eq!(state.first_moments(), &Array::scalar(0.0f64).unwrap());
+        assert_eq!(state.second_moments(), &Array::scalar(0.5f64).unwrap());
+    }
+
+    #[test]
     fn test_scale_by_yogi_update() {
         // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and `v = 1 - 0.5 ·
         // sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives `m = 1` and `v
@@ -2716,10 +2681,11 @@ mod tests {
             .unwrap()
             .with_epsilon_root(0.0)
             .unwrap();
-        assert_eq!(
-            vector_updates(&belief, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![2.0], vec![(1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt()],],
-        );
+        let (updates, state) = vector_updates_with_state(&belief, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![2.0], vec![(1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt()]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0], Array::vector(vec![1.0f32]).unwrap());
+        assert_eq!(state.second_moments()[0], Array::vector(vec![0.25f32]).unwrap());
     }
 
     #[test]
@@ -2834,10 +2800,13 @@ mod tests {
             .unwrap()
             .with_epsilon(0.0)
             .unwrap();
-        assert_eq!(
-            vector_updates(&adan, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![1.0], vec![(1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt()],],
-        );
+        let (updates, state) = vector_updates_with_state(&adan, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1.0], vec![(1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt()]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0], Array::vector(vec![1.0f32]).unwrap());
+        assert_eq!(state.difference_moments()[0], Array::vector(vec![-0.5f32]).unwrap());
+        assert_eq!(state.second_moments()[0], Array::vector(vec![1.125f32]).unwrap());
+        assert_eq!(state.previous_gradients()[0], Array::vector(vec![1.0f32]).unwrap());
     }
 
     #[test]

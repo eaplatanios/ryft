@@ -150,7 +150,6 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, ArrayType, RandomAlgorithm};
 
     use super::*;
@@ -164,6 +163,10 @@ mod tests {
             AddNoise::new(-1.0, 0.55, 7),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`eta` must be finite and non-negative but got `-1`",
+        ));
+        assert!(matches!(
+            AddNoise::new(0.01, f64::NAN, 7),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == "`gamma` must be finite but got `NaN`",
         ));
     }
 
@@ -185,7 +188,7 @@ mod tests {
     #[test]
     fn test_add_noise_update() {
         let noise = AddNoise::new(16.0, 2.0, 7).unwrap();
-        let gradients = vec![Array::vector(vec![1.0f32, -1.0]).unwrap()];
+        let gradients = (Array::vector(vec![1.0f32, -1.0]).unwrap(), Array::scalar(0f64).unwrap());
         let state = noise.initialize(&gradients).unwrap();
 
         // Keep the first key for the next step and draw samples from the second.
@@ -197,10 +200,14 @@ mod tests {
         // At the second step the standard deviation is `√(16 / 2²) = 2` and sampling uses the advanced key.
         let (updates, _) = noise.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
         let (_, keys) = keys[0].split_rng_key(2).unwrap();
-        let (_, leaf_keys) = keys[1].split_rng_key(1).unwrap();
+        let (_, leaf_keys) = keys[1].split_rng_key(2).unwrap();
         let (_, samples) = leaf_keys[0].random_normal(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         let samples = samples.elements::<f32>().unwrap();
-        assert_eq!(updates, vec![Array::vector(vec![1.0 + 2.0 * samples[0], -1.0 + 2.0 * samples[1]]).unwrap()]);
+        assert_eq!(updates.0, Array::vector(vec![1.0 + 2.0 * samples[0], -1.0 + 2.0 * samples[1]]).unwrap());
+
+        // The second leaf uses its own key and samples directly in double precision.
+        let (_, sample) = leaf_keys[1].random_normal(&ArrayType::scalar(DataType::F64)).unwrap();
+        assert_eq!(updates.1, Array::scalar(2.0 * sample.elements::<f64>().unwrap()[0]).unwrap());
     }
 
     #[test]

@@ -193,7 +193,6 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, Complex, Typed, bf16};
 
     use crate::LinearSchedule;
@@ -214,12 +213,10 @@ mod tests {
     #[test]
     fn test_scale_update() {
         let gradients = (Array::vector(vec![1.0f32, -2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
+        let scale = Scale::new(-0.5).unwrap();
         assert_eq!(
-            Scale::new(-0.5)
-                .unwrap()
-                .update(gradients.clone(), (), &gradients, &UpdateArguments::new())
-                .unwrap(),
-            ((Array::vector(vec![-0.5f32, 1.0]).unwrap(), Array::scalar(bf16::from_f32(-1.5)).unwrap()), ()),
+            scale.update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
+            Ok(((Array::vector(vec![-0.5f32, 1.0]).unwrap(), Array::scalar(bf16::from_f32(-1.5)).unwrap()), ())),
         );
     }
 
@@ -251,8 +248,8 @@ mod tests {
     fn test_set_to_zero_update() {
         let gradients = (Array::vector(vec![1.0f32, f32::NAN]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
         assert_eq!(
-            SetToZero.update(gradients.clone(), (), &gradients, &UpdateArguments::new()).unwrap(),
-            ((Array::vector(vec![0f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(0.0)).unwrap()), ()),
+            SetToZero.update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
+            Ok(((Array::vector(vec![0f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(0.0)).unwrap()), ())),
         );
     }
 

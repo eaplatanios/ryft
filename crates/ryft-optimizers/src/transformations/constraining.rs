@@ -150,7 +150,6 @@ impl<P: OptimizerValue> Optimizer<P> for KeepParametersNonnegative {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, bf16};
 
     use crate::apply_updates;
@@ -171,12 +170,13 @@ mod tests {
 
     #[test]
     fn test_zero_nans_update() {
-        let gradients = (Array::vector(vec![1.0f32, f32::NAN]).unwrap(), Array::scalar(2.0f32).unwrap());
+        // Infinities must survive even when the same leaf contains a NaN.
+        let gradients = (Array::vector(vec![1.0, f32::NAN, f32::INFINITY]).unwrap(), Array::scalar(2.0f32).unwrap());
         let zero_nans = ZeroNans::new();
         let state = zero_nans.initialize(&gradients).unwrap();
 
         let (updates, state) = zero_nans.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
-        assert_eq!(updates, (Array::vector(vec![1.0f32, 0.0]).unwrap(), Array::scalar(2.0f32).unwrap()));
+        assert_eq!(updates, (Array::vector(vec![1.0, 0.0, f32::INFINITY]).unwrap(), Array::scalar(2.0f32).unwrap()));
         assert_eq!(state.found_nan(), &(Array::scalar(true).unwrap(), Array::scalar(false).unwrap()));
     }
 

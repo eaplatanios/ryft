@@ -242,7 +242,10 @@ pub trait ArrayCheckpoint {
         let array = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         for range in ranges {
             let count = array.validate_read_range(&range)?;
-            let (buffer, rest) = bytes.split_at_mut_checked(count).ok_or_else(invalid_read_length)?;
+            let (buffer, rest) = bytes.split_at_mut_checked(count).ok_or_else(|| CheckpointError::InvalidArgument {
+                message: "the byte ranges must exactly fill the destination".to_string(),
+            })?;
+
             let data = self.read_bytes(name, range)?;
             if data.len() != count {
                 return Err(CheckpointError::InvalidArray {
@@ -250,12 +253,16 @@ pub trait ArrayCheckpoint {
                     message: format!("expected to read {} bytes but received {}", count, data.len()),
                 });
             }
+
             buffer.copy_from_slice(&data);
+
             bytes = rest;
         }
 
         if !bytes.is_empty() {
-            return Err(invalid_read_length());
+            return Err(CheckpointError::InvalidArgument {
+                message: "the byte ranges must exactly fill the destination".to_string(),
+            });
         }
 
         Ok(())
@@ -325,11 +332,6 @@ fn element_count(shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
 }
 
-/// Reports a mismatch between the requested ranges and the destination of [`ArrayCheckpoint::read_ranges_into`].
-pub(crate) fn invalid_read_length() -> CheckpointError {
-    CheckpointError::InvalidArgument { message: "the byte ranges must exactly fill the destination".to_string() }
-}
-
 /// Returns the number of logical bytes of a dense array, or [`None`] if its element or byte count overflows.
 pub(crate) fn array_byte_count(data_type: DataType, shape: &[usize]) -> Option<u64> {
     (element_count(shape)? as u64).checked_mul(ArrayAddressing::element_byte_width_for_data_type(data_type) as u64)
@@ -364,7 +366,9 @@ pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec
     bytes
 }
 
-/// Safetensors tags shared by the file format, release manifests and parameter metadata.
+/// [Safetensors tags](https://docs.rs/safetensors/latest/safetensors/tensor/enum.Dtype.html) also used in release
+/// manifests, parameter metadata and Zarr attributes. Keep the file format's spelling even when the Rust identifier
+/// differs. For example, safetensors stores [`DataType::F8E4M3FN`] as `F8_E4M3`.
 const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
     (DataType::Boolean, "BOOL"),
     (DataType::I8, "I8"),

@@ -320,7 +320,9 @@ mod tests {
         // A checkpoint containing only JSON has step metadata but no parameterized structure named `state`.
         let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
-        context.save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new()).unwrap();
+        Context::without_arrays()
+            .save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new())
+            .unwrap();
 
         assert_eq!(
             metadata(root.path().join("3")),
@@ -339,7 +341,7 @@ mod tests {
         let handler = JsonHandler::default();
         let config = json!({"layers": 2});
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
-        test_context()
+        Context::without_arrays()
             .save_checkpointables(root.path().join("1"), &checkpointables, &SaveOptions::new())
             .unwrap();
 

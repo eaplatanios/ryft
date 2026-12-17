@@ -104,3 +104,18 @@ pub use scaling::{Scale, ScaleBySchedule, ScaleByScheduleState, SetToZero};
 pub use sign::{LionMode, ScaleByLion, ScaleByLionState, ScaleByRprop, ScaleByRpropState, ScaleBySign};
 
 // TODO(eaplatanios): Review this module.
+
+#[cfg(test)]
+mod tests {
+    use ryft_core::{
+        Array, ArrayOperation, ArrayType, DataType, DimensionBounds, DimensionVariable, Shape, StagingContext, Tracer,
+        TracingContext,
+    };
+
+    /// Returns a matrix with a symbolic row count so that initialization cannot assume a fixed number of rows.
+    pub(super) fn dynamic_matrix() -> Tracer<TracingContext<Array, ArrayOperation<Array>>> {
+        let rows = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let shape = Shape::new(vec![rows.into(), 2usize.into()]);
+        TracingContext::new().input(ArrayType::new(DataType::F32, shape))
+    }
+}

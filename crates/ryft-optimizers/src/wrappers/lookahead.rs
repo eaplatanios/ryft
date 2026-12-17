@@ -312,7 +312,6 @@ impl<O> Lookahead<O> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, bf16};
 
     use crate::tests::{
@@ -478,6 +477,22 @@ mod tests {
         let state = optimizer.initialize(&parameters).unwrap();
         let (updates, _) = optimizer.update(zero.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(updates, LookaheadParameters::synchronized(zero));
+    }
+
+    #[test]
+    fn test_lookahead_update_slow_step_size() {
+        // A zero weight must ignore an infinite proposal. Otherwise interpolate from 8 toward the fast proposal 4.
+        let parameters = LookaheadParameters::new(Array::scalar(2f32).unwrap(), Array::scalar(8f32).unwrap());
+        for (weight, gradient, target) in [(0.0, f32::INFINITY, 8f32), (0.75, 2.0, 5.0), (1.0, 2.0, 4.0)] {
+            let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, weight).unwrap();
+            let state = optimizer.initialize(&parameters).unwrap();
+            let gradient = Array::scalar(gradient).unwrap();
+            let (updates, _) = optimizer.update(gradient, state, &parameters, &UpdateArguments::new()).unwrap();
+            assert_eq!(
+                apply_updates(parameters.clone(), updates),
+                Ok(LookaheadParameters::synchronized(Array::scalar(target).unwrap())),
+            );
+        }
     }
 
     #[test]

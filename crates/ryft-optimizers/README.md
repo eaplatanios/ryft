@@ -28,8 +28,9 @@ returns the changes to apply to those parameters and the state to use on the nex
 Start with the vector `[0, 1]` and minimize the sum of `(x - 3)²` over its elements. The loss reaches zero at `[3, 3]`.
 Disable weight decay so that `AdamW` will not pull the parameters toward zero as they approach the target.
 
-To run this example on the host without XLA, run `cargo add ryft --no-default-features --features optimizers` in a Cargo
-project. Put the following in `src/main.rs` and run `cargo run`.
+Ryft includes `ryft::optimizers` by default. This example uses only host arrays, so you can skip XLA and checkpointing.
+Run `cargo add ryft --no-default-features --features optimizers` in a Cargo project, put the following code in
+`src/main.rs` and run `cargo run`.
 
 ```rust
 use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};

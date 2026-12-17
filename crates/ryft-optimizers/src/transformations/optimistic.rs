@@ -153,10 +153,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates_with_state};
 
     use super::*;
 
@@ -191,7 +190,10 @@ mod tests {
         // With `α = 0.5` and `β = 2`, the first gradient `2` is its own previous gradient, so the update is `2.5 · 2 -
         // 2 · 2 = 1`, and the second gradient `1` gives `2.5 · 1 - 2 · 2 = -1.5`.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
-        assert_eq!(vector_updates(&optimistic, &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![-1.5]]);
+        let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1.0], vec![-1.5]]);
+        assert_eq!(state.initial_step(), &Array::scalar(false).unwrap());
+        assert_eq!(state.previous_gradients()[0], Array::vector(vec![1.0f32]).unwrap());
     }
 
     #[test]

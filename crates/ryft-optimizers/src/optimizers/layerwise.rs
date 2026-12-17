@@ -517,7 +517,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::LinearSchedule;
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
@@ -563,10 +563,9 @@ mod tests {
         let first = 5.0f32 / 2.0f32.sqrt();
         let second_update = (1.0f32 / 0.75) / 2.0f32.sqrt();
         let second = second_update * (5.0 / (second_update * 2.0f32.sqrt()));
-        assert_eq!(
-            vector_updates(&optimizer, &[3.0, 4.0], &[&[2.0, 2.0], &[1.0, 1.0]]),
-            vec![vec![-0.5 * first, -0.5 * first], vec![-0.5 * second, -0.5 * second]],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[3.0, 4.0], &[&[2.0, 2.0], &[1.0, 1.0]]);
+        assert_eq!(updates, vec![vec![-0.5 * first, -0.5 * first], vec![-0.5 * second, -0.5 * second]]);
+        assert_eq!(state.adam().count(), state.learning_rate().count());
     }
 
     #[test]
@@ -730,10 +729,10 @@ mod tests {
         // is `-0.25 · 5 + 0.5 · (-2.5) = -2.5`.
         let schedule = LinearSchedule::new(0.5, 0.25, 1).unwrap();
         let optimizer = Lars::new(schedule).with_trust_coefficient(1.0).unwrap().with_momentum(0.5).unwrap();
-        assert_eq!(
-            vector_updates(&optimizer, &[3.0, 4.0], &[&[0.0, 2.0], &[0.0, 2.0]]),
-            vec![vec![-0.0, -2.5], vec![-0.0, -2.5]],
-        );
+        let (updates, state) = vector_updates_with_state(&optimizer, &[3.0, 4.0], &[&[0.0, 2.0], &[0.0, 2.0]]);
+        assert_eq!(updates, vec![vec![-0.0, -2.5], vec![-0.0, -2.5]]);
+        assert_eq!(state.momentum().trace()[0].elements::<f32>().unwrap(), updates[1]);
+        assert_eq!(state.learning_rate().count().elements::<i32>().unwrap(), [2]);
 
         // A trust ratio mask that excludes the leaf keeps its gradient.
         let optimizer = optimizer.with_trust_ratio_mask(|_| false);

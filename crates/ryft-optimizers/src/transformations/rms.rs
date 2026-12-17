@@ -1045,10 +1045,11 @@ fn inverse_root<P: OptimizerValue>(value: &P, epsilon: f64, epsilon_in_sqrt: boo
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, ArrayType, Typed, differentiate_at};
 
-    use crate::tests::{PARITY_GRADIENTS, assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{
+        PARITY_GRADIENTS, assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state,
+    };
 
     use super::*;
 
@@ -1091,10 +1092,10 @@ mod tests {
         // With `β = 0.5` and `ε = 0` outside the square root, the gradient `2` gives `v = 2` and the update `2 / √2`,
         // and the gradient `1` gives `v = 0.5 + 1 = 1.5` and the update `1 / √1.5`.
         let rms = ScaleByRms::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
-        assert_eq!(
-            vector_updates(&rms, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![1.0f32 / 2.0f32.sqrt() * 2.0], vec![1.0f32 / 1.5f32.sqrt()],],
-        );
+        let (updates, state) = vector_updates_with_state(&rms, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1.0f32 / 2.0f32.sqrt() * 2.0], vec![1.0f32 / 1.5f32.sqrt()]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
 
         // With bias correction and `ε` inside the square root, the gradient `2` gives `v̂ = 2 / 0.5 = 4`, so the update
         // is `2 / √4 = 1`.
@@ -1208,10 +1209,11 @@ mod tests {
         // variance of `0.5 · (1 + 0.5 · (4 − 1)²) = 2.75`.
         let stddev =
             ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
-        assert_eq!(
-            vector_updates(&stddev, &[0.0], &[&[2.0], &[4.0]]),
-            vec![vec![2.0], vec![1.0f32 / 2.75f32.sqrt() * 4.0],],
-        );
+        let (updates, state) = vector_updates_with_state(&stddev, &[0.0], &[&[2.0], &[4.0]]);
+        assert_eq!(updates, vec![vec![2.0], vec![1.0f32 / 2.75f32.sqrt() * 4.0]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0], Array::vector(vec![2.5f32]).unwrap());
+        assert_eq!(state.second_moments()[0], Array::vector(vec![2.75f32]).unwrap());
 
         // Bias correction also scales the contribution of a nonzero initial second moment.
         let stddev = stddev.with_initial_scale(4.0).unwrap().with_bias_correction(true);
@@ -1337,10 +1339,9 @@ mod tests {
         // Without an initial value or `ε`, the gradient `2` gives `s = 4` and the update `2 / √4 = 1`, and the gradient
         // `3` gives `s = 13` and the update `3 / √13`. An element whose sum is still zero gets a zero update.
         let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(
-            vector_updates(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
-            vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0],],
-        );
+        let (updates, state) = vector_updates_with_state(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]);
+        assert_eq!(updates, vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0]]);
+        assert_eq!(state.sum_of_squares()[0], Array::vector(vec![13.0f32, 0.0]).unwrap());
     }
 
     #[test]
@@ -1411,7 +1412,11 @@ mod tests {
         let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
         let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
         let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
-        assert_eq!(vector_updates(&adadelta, &[0.0], &[&[2.0], &[1.0]]), vec![vec![first], vec![second]]);
+        let (updates, state) = vector_updates_with_state(&adadelta, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![first], vec![second]]);
+        assert_eq!(state.squared_gradient_averages()[0], Array::vector(vec![1.5f32]).unwrap());
+        let average = 0.5 * (update_average + second * second);
+        assert_eq!(state.squared_update_averages()[0], Array::vector(vec![average]).unwrap());
     }
 
     #[test]
@@ -1527,13 +1532,17 @@ mod tests {
         // second update is `m = 0.5 · [0.6, 0.8] + [0, 1] / √13`.
         let novograd =
             ScaleByNovoGrad::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        let (updates, state) = vector_updates_with_state(&novograd, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]);
         assert_eq!(
-            vector_updates(&novograd, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
+            updates,
             vec![
                 vec![3.0f32 / 5.0, 4.0f32 / 5.0],
                 vec![0.5f32 * (3.0f32 / 5.0) + 0.0, 0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt()],
             ],
         );
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.first_moments()[0].elements::<f32>().unwrap(), updates[1]);
+        assert_eq!(state.second_moments()[0], Array::scalar(13.0f32).unwrap());
 
         // The weight decay adds `0.5 · θ` to the normalized gradients.
         let novograd = novograd.with_weight_decay(0.5).unwrap();

@@ -635,7 +635,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::tests::{RedactedKey, assert_parity, assert_parity_with_tolerance, parity_updates};
@@ -658,32 +657,69 @@ mod tests {
     }
 
     #[test]
-    fn test_muon_with_hyperparameters() {
-        let optimizer = Muon::new(0.02)
-            .with_muon(ScaleByMuon::new().with_beta(0.9).unwrap())
-            .with_adam(AdamW::new(0.01))
-            .with_epsilon(1e-6)
-            .unwrap()
-            .with_nesterov(false)
-            .with_first_moment_data_type(DataType::F32)
-            .unwrap()
-            .with_consistent_root_mean_square(Some(0.2))
-            .unwrap()
-            .with_weight_decay(0.1)
-            .unwrap()
-            .with_weight_decay_mask(|path| path.to_string().contains("weights"));
+    fn test_muon_with_adam() {
+        let optimizer =
+            Muon::new(0.02).with_muon(ScaleByMuon::new().with_beta(0.9).unwrap()).with_adam(AdamW::new(0.01));
         assert_eq!(optimizer.muon().beta(), 0.9);
-        assert_eq!((optimizer.muon().epsilon(), optimizer.adam().adam().epsilon()), (1e-6, 1e-6));
-        assert!(!optimizer.muon().nesterov() && !optimizer.adam().adam().nesterov());
+        assert_eq!(optimizer.learning_rate(), &0.02);
         assert_eq!(optimizer.adam().learning_rate(), &0.01);
-        assert_eq!(optimizer.consistent_root_mean_square(), Some(0.2));
-        assert_eq!(optimizer.weight_decay().rate(), 0.1);
+    }
 
+    #[test]
+    fn test_muon_with_epsilon() {
+        let optimizer = Muon::new(0.02).with_epsilon(1e-6).unwrap();
+        assert_eq!((optimizer.muon().epsilon(), optimizer.adam().adam().epsilon()), (1e-6, 1e-6));
+    }
+
+    #[test]
+    fn test_muon_with_nesterov() {
+        let optimizer = Muon::new(0.02).with_nesterov(false);
+        assert!(!optimizer.muon().nesterov() && !optimizer.adam().adam().nesterov());
+    }
+
+    #[test]
+    fn test_muon_with_first_moment_data_type() {
+        let optimizer = Muon::new(0.02).with_first_moment_data_type(DataType::F32).unwrap();
+        assert_eq!(optimizer.muon().first_moment_data_type(), Some(DataType::F32));
+        assert_eq!(optimizer.adam().adam().first_moment_data_type(), Some(DataType::F32));
+    }
+
+    #[test]
+    fn test_muon_with_consistent_root_mean_square() {
+        let optimizer = Muon::new(0.02).with_consistent_root_mean_square(Some(0.2)).unwrap();
+        assert_eq!(optimizer.consistent_root_mean_square(), Some(0.2));
         assert!(matches!(
-            Muon::new(0.02).with_consistent_root_mean_square(Some(-1.0)),
+            optimizer.with_consistent_root_mean_square(Some(-1.0)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`consistent_root_mean_square` must be finite and non-negative but got `-1`",
         ));
+    }
+
+    #[test]
+    fn test_muon_with_weight_decay_mask() {
+        let optimizer = Muon::new(0.02)
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().field("weights"))
+            .with_weight_decay(0.1)
+            .unwrap();
+        assert_eq!(optimizer.weight_decay().rate(), 0.1);
+        assert!(optimizer.weight_decay().decays(&ParameterPath::root().field("weights")));
+        assert!(!optimizer.weight_decay().decays(&ParameterPath::root().field("bias")));
+    }
+
+    #[test]
+    fn test_muon_debug() {
+        let optimizer = Muon::new(0.02);
+        assert_eq!(
+            format!("{optimizer:?}"),
+            format!(
+                "Muon {{ muon: {:?}, consistent_root_mean_square: None, weight_decay: {:?}, learning_rate: {:?}, \
+                 adam: {:?} }}",
+                optimizer.muon(),
+                optimizer.weight_decay(),
+                ScaleBySchedule::learning_rate(0.02),
+                optimizer.adam(),
+            ),
+        );
     }
 
     #[test]
@@ -716,8 +752,8 @@ mod tests {
     #[test]
     fn test_muon_initialize_duplicate_paths() {
         let parameters = BTreeMap::from([
-            (RedactedKey(1), Array::scalar(1f32).unwrap()),
-            (RedactedKey(2), Array::matrix(1, 1, vec![1f32]).unwrap()),
+            (RedactedKey::First, Array::scalar(1f32).unwrap()),
+            (RedactedKey::Second, Array::matrix(1, 1, vec![1f32]).unwrap()),
         ]);
         assert!(matches!(
             Muon::new(1.0).initialize(&parameters),
@@ -764,6 +800,29 @@ mod tests {
                 optimizer.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
             assert_close(&updates[0], &[1.0, 2.0, 2.0, 2.0, 4.0, 4.0].map(|element| -element * scale * shape_scale));
         }
+    }
+
+    #[test]
+    fn test_muon_update_mismatched_state() {
+        let optimizer = Muon::new(0.1);
+        let scalar = Array::scalar(1f32).unwrap();
+        let matrix = Array::matrix(1, 1, vec![1f32]).unwrap();
+
+        // Changing a leaf's rank can change its optimizer even when its path stays the same.
+        let state = optimizer.initialize(&scalar).unwrap();
+        assert!(matches!(
+            optimizer.update(matrix.clone(), state, &matrix, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the state of `Muon` to have a state for its matrix leaves",
+        ));
+
+        let state = optimizer.initialize(&vec![matrix.clone()]).unwrap();
+        let parameters = vec![matrix, scalar];
+        assert!(matches!(
+            optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the state of `Muon` to have a state for its leaves that are not matrices",
+        ));
     }
 
     #[test]
@@ -918,44 +977,43 @@ mod tests {
     }
 
     #[test]
-    fn test_dimuon_with_hyperparameters() {
-        let optimizer = Dimuon::new(0.02)
-            .with_beta1(0.8)
-            .unwrap()
-            .with_damping(0.01)
-            .unwrap()
-            .with_rank_scaling_exponent(None)
-            .unwrap()
-            .with_gradient_clipping_norm(Some(1.5))
-            .unwrap();
-        assert_eq!(
-            optimizer.dimuon(),
-            &ScaleByDimuon::new()
-                .with_beta1(0.8)
-                .unwrap()
-                .with_damping(0.01)
-                .unwrap()
-                .with_rank_scaling_exponent(None)
-                .unwrap(),
-        );
-        assert_eq!(optimizer.clipping(), Some(&ClipByGlobalNorm::new(1.5).unwrap()));
-        assert_eq!(optimizer.with_gradient_clipping_norm(None).unwrap().clipping(), None);
-
+    fn test_dimuon_with_beta1() {
+        let optimizer = Dimuon::new(0.02).with_beta1(0.8).unwrap();
+        assert_eq!(optimizer.dimuon().beta1(), 0.8);
         assert!(matches!(
             Dimuon::new(0.02).with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta1` must be in `[0, 1)` but got `1`",
         ));
+    }
+
+    #[test]
+    fn test_dimuon_with_damping() {
+        let optimizer = Dimuon::new(0.02).with_damping(0.01).unwrap();
+        assert_eq!(optimizer.dimuon().damping(), 0.01);
         assert!(matches!(
             Dimuon::new(0.02).with_damping(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`damping` must be finite and non-negative but got `-1`",
         ));
+    }
+
+    #[test]
+    fn test_dimuon_with_rank_scaling_exponent() {
+        let optimizer = Dimuon::new(0.02).with_rank_scaling_exponent(None).unwrap();
+        assert_eq!(optimizer.dimuon().rank_scaling_exponent(), None);
         assert!(matches!(
             Dimuon::new(0.02).with_rank_scaling_exponent(Some(f64::INFINITY)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`rank_scaling_exponent` must be finite but got `inf`",
         ));
+    }
+
+    #[test]
+    fn test_dimuon_with_gradient_clipping_norm() {
+        let optimizer = Dimuon::new(0.02).with_gradient_clipping_norm(Some(1.5)).unwrap();
+        assert_eq!(optimizer.clipping(), Some(&ClipByGlobalNorm::new(1.5).unwrap()));
+        assert_eq!(optimizer.with_gradient_clipping_norm(None).unwrap().clipping(), None);
         assert!(matches!(
             Dimuon::new(0.02).with_gradient_clipping_norm(Some(0.0)),
             Err(OptimizerError::InvalidConfiguration { message })

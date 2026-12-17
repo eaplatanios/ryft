@@ -284,10 +284,9 @@ impl<P: OptimizerValue> Optimizer<P> for Ema {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, Typed};
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
@@ -397,7 +396,11 @@ mod tests {
         // With `β = 0.5`, the gradients `2` and `1` give the averages `1` and `0.5 + 0.5 = 1`, which are debiased to `1
         // / 0.5 = 2` and `1 / 0.75`.
         let ema = Ema::new(0.5).unwrap();
-        assert_eq!(vector_updates(&ema, &[0.0], &[&[2.0], &[1.0]]), vec![vec![2.0], vec![1.0f32 / 0.75]]);
+        let (updates, state) = vector_updates_with_state(&ema, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![2.0], vec![1.0f32 / 0.75]]);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.ema()[0], Array::vector(vec![1.0f32]).unwrap());
+
         assert_eq!(vector_updates(&ema.with_debias(false), &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![1.0]]);
     }
 

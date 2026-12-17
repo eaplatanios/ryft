@@ -224,7 +224,6 @@ impl<P: OptimizerValue, Sc: Schedule, L: Optimizer<P>> Optimizer<P> for Lbfgs<Sc
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, Mul, Reduce, ReductionKind};
 
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
@@ -268,6 +267,7 @@ mod tests {
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = Lbfgs::new().initialize(&parameters).unwrap();
         assert!(state.linesearch().is_some());
+        assert_eq!(state.lbfgs().count(), state.learning_rate().count());
 
         let state = Lbfgs::new().without_linesearch().initialize(&parameters).unwrap();
         assert!(state.linesearch().is_none());
@@ -286,23 +286,23 @@ mod tests {
     }
 
     #[test]
-    fn test_lbfgs_with_hyperparameters() {
-        let optimizer = Lbfgs::new()
-            .with_learning_rate(0.5)
-            .with_memory_size(3)
-            .unwrap()
-            .with_scale_initial_preconditioner(false)
-            .with_linesearch(Some(ScaleByBacktrackingLinesearch::new(10)));
-        assert_eq!(optimizer.learning_rate(), &0.5);
+    fn test_lbfgs_with_memory_size() {
+        let optimizer = Lbfgs::new().with_memory_size(3).unwrap().with_scale_initial_preconditioner(false);
         assert_eq!(optimizer.lbfgs().memory_size(), 3);
         assert!(!optimizer.lbfgs().scale_initial_preconditioner());
-        assert_eq!(optimizer.linesearch(), Some(&ScaleByBacktrackingLinesearch::new(10)));
-
         assert!(matches!(
             Lbfgs::new().with_memory_size(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`memory_size` must be positive but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_lbfgs_with_linesearch() {
+        let search = ScaleByBacktrackingLinesearch::new(10);
+        let optimizer = Lbfgs::new().with_learning_rate(0.5).with_linesearch(Some(search.clone()));
+        assert_eq!(optimizer.learning_rate(), &0.5);
+        assert_eq!(optimizer.linesearch(), Some(&search));
     }
 
     #[test]

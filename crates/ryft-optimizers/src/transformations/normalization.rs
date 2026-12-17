@@ -535,7 +535,6 @@ pub(crate) fn safe_sqrt<P: OptimizerValue>(value: &P) -> Result<P, OptimizerErro
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Array, differentiate_at};
 
     use crate::tests::{assert_parity, parity_updates, vector_updates};
@@ -793,6 +792,9 @@ mod tests {
             normalize.update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
             Ok(((Array::vector(vec![(3.0f64 / 2.5) as f32]).unwrap(), Array::scalar(4.0f64 / 2.5).unwrap()), ())),
         );
+
+        let empty = vec![Vec::<Array>::new()];
+        assert_eq!(normalize.update(empty.clone(), (), &empty, &UpdateArguments::new()), Ok((empty, ())));
     }
 
     #[test]
@@ -809,7 +811,7 @@ mod tests {
         assert_eq!(derivative, Array::scalar(1e6f32).unwrap());
 
         let normalize = normalize.with_epsilon(0.0).unwrap();
-        assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()).unwrap().0, zero);
+        assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()), Ok((zero, ())));
     }
 
     #[test]

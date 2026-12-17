@@ -446,7 +446,6 @@ fn is_nan<P: OptimizerValue>(value: &P) -> Result<P, OptimizerError> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::Array;
 
     use crate::tests::{
@@ -621,6 +620,24 @@ mod tests {
         assert_eq!(state.z(), &vec![Array::scalar(-2.0f32).unwrap()]);
         assert_eq!(state.step_count(), &Array::scalar(3i32).unwrap());
         assert_eq!(state.maximum_learning_rate(), &Array::scalar(1.0f32).unwrap());
+    }
+
+    #[test]
+    fn test_schedule_free_update_zero_weight() {
+        // SGD uses the rate at step 0 and moves from 1 to −1. The wrapper uses the rate at step 1, so the new
+        // iterate has zero weight and the average stays at 1.
+        let schedule = LinearSchedule::new(1.0, 0.0, 1).unwrap();
+        let optimizer = ScheduleFree::sgd(schedule).with_beta1(0.5).unwrap();
+        let parameter = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let gradient = Array::scalar(2f32).unwrap();
+        let (update, state) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(state.base_optimizer_state().1.learning_rate().count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(state.z(), &Array::scalar(-1f32).unwrap());
+        assert_eq!(state.weight_sum(), &Array::scalar(0f32).unwrap());
+        assert_eq!(update, Array::scalar(-1f32).unwrap());
+        let parameter = apply_updates(parameter, update).unwrap();
+        assert_eq!(state.evaluation_parameters(&parameter), Ok(Array::scalar(1f32).unwrap()));
     }
 
     #[test]

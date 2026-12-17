@@ -479,8 +479,9 @@ impl<P: OptimizerValue> Optimizer<P> for Rprop {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use ryft_core::{Array, Typed};
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
 
@@ -528,7 +529,25 @@ mod tests {
 
         // Signum with the momentum `0.5` takes the signs of the averages `[1, -0.5]` and `[-1, -0.25]`.
         let optimizer = SignSgd::new(0.5f64).with_momentum(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[0.0, 0.0], &gradients), vec![vec![-0.5, 0.5], vec![0.5, 0.5]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &gradients);
+        assert_eq!(updates, vec![vec![-0.5, 0.5], vec![0.5, 0.5]]);
+        assert_eq!(state.momentum().unwrap().count(), state.learning_rate().count());
+        assert_eq!(state.momentum().unwrap().ema()[0], Array::vector(vec![-1f32, -0.25]).unwrap());
+    }
+
+    #[test]
+    fn test_sign_sgd_update_mismatched_momentum_state() {
+        let parameters = Array::scalar(1f32).unwrap();
+        let optimizer = SignSgd::new(0.5);
+        let state = optimizer.initialize(&parameters).unwrap();
+        assert!(state.momentum().is_none());
+
+        let optimizer = optimizer.with_momentum(0.5).unwrap();
+        assert!(matches!(
+            optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "the momentum state of `SignSgd` does not match its momentum configuration",
+        ));
     }
 
     #[test]
@@ -556,6 +575,7 @@ mod tests {
     #[test]
     fn test_lion_new() {
         let optimizer = Lion::new(0.1f64);
+        assert_eq!(optimizer.learning_rate(), &0.1);
         assert_eq!(optimizer.lion(), &ScaleByLion::new());
         assert_eq!(optimizer.weight_decay().rate(), 1e-3);
 
@@ -568,6 +588,14 @@ mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta2` must be in `[0, 1)` but got `-1`",
         ));
+    }
+
+    #[test]
+    fn test_lion_with_first_moment_data_type() {
+        let optimizer = Lion::new(0.1).with_first_moment_data_type(DataType::BF16).unwrap();
+        let parameters = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        assert_eq!(state.lion().first_moments().r#type().data_type(), DataType::BF16);
     }
 
     #[test]
@@ -590,7 +618,9 @@ mod tests {
         let optimizer =
             Lion::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_weight_decay(0.0).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
-        assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients), vec![vec![-0.5, 0.5], vec![-0.5, -0.0]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[2.0, 2.0], &gradients);
+        assert_eq!(updates, vec![vec![-0.5, 0.5], vec![-0.5, -0.0]]);
+        assert_eq!(state.lion().count(), state.learning_rate().count());
 
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -0.0]]);
@@ -707,6 +737,8 @@ mod tests {
         // The first emitted step negates the stored step, already clipped to the maximum at initialization.
         let optimizer = Rprop::new(1.0).unwrap().with_step_size_bounds(0.05, 0.1).unwrap();
         let gradients: [&[f32]; 2] = [&[1.0, -1.0], &[1.0, -1.0]];
-        assert_eq!(vector_updates(&optimizer, &[0.0, 0.0], &gradients), vec![vec![-0.0, -0.0], vec![-0.1, 0.1]]);
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &gradients);
+        assert_eq!(updates, vec![vec![-0.0, -0.0], vec![-0.1, 0.1]]);
+        assert_eq!(state.rprop().step_sizes()[0], Array::vector(vec![0.1f32, 0.1]).unwrap());
     }
 }

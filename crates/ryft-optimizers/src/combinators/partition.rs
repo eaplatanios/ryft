@@ -201,9 +201,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{Add, Array};
 
+    use crate::combinators::masking::LeafPath;
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths};
     use crate::{Adam, Scale, Sgd, Trace};
 
@@ -211,7 +211,7 @@ mod tests {
 
     /// Returns the label of a leaf of the parameters of [`state_paths`], which is the name of the leaf.
     fn leaf_name(path: &ParameterPath) -> String {
-        if path.to_string().contains("weights") { "weights" } else { "bias" }.to_string()
+        if path == &ParameterPath::root().key("weights") { "weights" } else { "bias" }.to_string()
     }
 
     #[test]
@@ -246,7 +246,7 @@ mod tests {
             [0.0, 0.0, 0.0, -0.05051261, 0.011251225, -0.025295947, 0.034904275, -0.063364856, -0.0042764237],
         ];
 
-        let optimizer = Partition::selective(Adam::new(0.1), |path| path.to_string().contains("bias"));
+        let optimizer = Partition::selective(Adam::new(0.1), |path| path == &ParameterPath::root().key("bias"));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 
@@ -317,7 +317,10 @@ mod tests {
             (Array::scalar(2.0f32).unwrap(), Array::scalar(1.0f32).unwrap(), Array::scalar(-1.0f32).unwrap()),
         );
 
-        let (updates, _) = partition.update(gradients, state, &parameters, &arguments).unwrap();
+        let (updates, state) = partition.update(gradients, state, &parameters, &arguments).unwrap();
+        let ((_, momentum), _) = state.inner_states();
+        let key = LeafPath::new(ParameterPath::root().tuple_index(1));
+        assert_eq!(momentum.inner_state().trace().get(&key), Some(&updates.1));
         assert_eq!(
             updates,
             (Array::scalar(2.0f32).unwrap(), Array::scalar(1.5f32).unwrap(), Array::scalar(-1.0f32).unwrap()),
@@ -385,7 +388,8 @@ mod tests {
             [-0.03868749, -0.009237449, 0.013068931, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
 
-        let labels = |path: &ParameterPath| if path.to_string().contains("weights") { "a" } else { "b" }.to_string();
+        let labels =
+            |path: &ParameterPath| if path == &ParameterPath::root().key("weights") { "a" } else { "b" }.to_string();
         let optimizer = Partition::new(labels, "a", Sgd::new(0.1).with_momentum(0.9).unwrap())
             .with_group("b", Adam::new(0.05))
             .unwrap();
