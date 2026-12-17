@@ -738,19 +738,23 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
-/// File assignments for a sharded checkpoint. Ignore unrelated release metadata such as parameter counts.
+/// A [Hugging Face index](https://huggingface.co/docs/transformers/en/models#sharded-checkpoints)
+/// for a set of safetensors shards.
 #[derive(Deserialize)]
 struct SafetensorsIndex {
+    /// Information about the checkpoint as a whole. If omitted, Ryft skips the total size check.
     #[serde(default)]
     metadata: IndexMetadata,
 
+    /// Maps each array name to a shard file in the index's directory. Each array must appear exactly once.
     #[serde(deserialize_with = "deserialize_weight_map")]
     weight_map: BTreeMap<String, String>,
 }
 
-/// Optional combined size of the data sections of the shard files, in bytes.
+/// Metadata that Ryft checks against the shard headers. Ryft ignores unrelated fields such as parameter counts.
 #[derive(Default, Deserialize)]
 struct IndexMetadata {
+    /// Expected size of the array data across all shards in bytes, excluding headers and their length prefixes.
     total_size: Option<u64>,
 }
 

@@ -876,8 +876,6 @@ impl Default for CheckpointerOptions {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Manages a sequence of numbered checkpoints in one root directory. The [default handler](Context::handler) determines
 /// how to save, load and inspect `state`. With [`Context::without_handler`], you can still save, restore and inspect
 /// named entries and manage the step history. See the [module overview](crate::management) for the lifecycle of a save.
@@ -906,8 +904,8 @@ pub struct Checkpointer<H = ParameterizedHandler> {
 }
 
 impl<H> Checkpointer<H> {
-    /// Opens the run at `directory`, creating the root if needed. The checkpointer takes ownership of `context` and
-    /// `options` and loads the metadata of the finalized steps that match the configured [`StepNameFormat`].
+    /// Opens the run at `directory`, creating the root if needed. The checkpointer takes ownership of `context`
+    /// and `options` and loads the metadata of the finalized steps that match the configured [`StepNameFormat`].
     ///
     /// At startup the primary process can remove interrupted saves and write [`RootMetadata`] if the run has none.
     /// Processes sharing a primary must agree on whether to request cleanup or metadata. When either is requested, the
@@ -943,6 +941,7 @@ impl<H> Checkpointer<H> {
             if options.cleanup_temporary_directories() {
                 directory.cleanup_temporary_paths(options.step_name_format())?;
             }
+
             if let Some(custom_metadata) = options.custom_metadata()
                 && !RootMetadata::path(&directory).exists()?
             {
@@ -964,7 +963,9 @@ impl<H> Checkpointer<H> {
             checkpoints: Vec::new(),
             loads: Arc::default(),
         };
+
         checkpointer.reload()?;
+
         Ok(checkpointer)
     }
 
@@ -1001,12 +1002,14 @@ impl<H> Checkpointer<H> {
     }
 
     /// Returns `true` while the configured [`PreemptionSignal`] is set. Without a signal this always returns `false`.
+    #[inline]
     pub fn reached_preemption(&self) -> bool {
         self.options.preemption_signal().is_some_and(PreemptionSignal::is_notified)
     }
 
     /// Returns `true` while the background thread is running. A finished thread may still have an error to report
     /// through [`Self::check_for_errors`] or [`Self::wait`].
+    #[inline]
     pub fn is_saving_in_progress(&self) -> bool {
         self.pending.as_ref().is_some_and(|worker| !worker.is_finished())
     }
@@ -1017,12 +1020,13 @@ impl<H> Checkpointer<H> {
     ///
     /// When processes save together, the policy sees no save in progress because each process will wait for the
     /// previous save before making the actual decision.
+    #[inline]
     pub fn should_save(&self, step: u64) -> bool {
         self.accepted_path(step, false, self.in_progress_step()).is_some()
     }
 
-    /// Saves `state` at `step` under [`STATE_CHECKPOINTABLE_NAME`] with the [default handler](Context::handler). This
-    /// waits for any pending save and applies the same rules as [`Self::save_checkpointables`].
+    /// Saves `state` at `step` under [`STATE_CHECKPOINTABLE_NAME`] with the [default handler](Context::handler).
+    /// This waits for any pending save and applies the same rules as [`Self::save_checkpointables`].
     ///
     /// Returns `Ok(true)` after saving and applying the preservation policy. Returns `Ok(false)` if `step` does not
     /// exceed the latest step or if the policy declines it and [`SaveOptions::force()`] is false.
@@ -1030,6 +1034,7 @@ impl<H> Checkpointer<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::save_checkpointables`], including any error from the previous background save.
+    #[inline]
     pub fn save<S: ?Sized>(&mut self, step: u64, state: &S, options: &SaveOptions) -> Result<bool, CheckpointError>
     where
         H: CheckpointableSaver<S>,
@@ -1086,6 +1091,7 @@ impl<H> Checkpointer<H> {
             self.checkpoints.truncate(previous_count);
             return Err(error.with_recovery(self.reload()));
         }
+
         Ok(true)
     }
 
@@ -1141,6 +1147,7 @@ impl<H> Checkpointer<H> {
 
         self.checkpoints.push(provisional);
         self.pending = Some(worker);
+
         Ok(true)
     }
 
@@ -1179,6 +1186,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Propagates errors from [`Self::wait`], including [`CheckpointError::WorkerPanicked`] if the worker panicked and
     /// [`CheckpointError::Recovery`] if reloading also failed.
+    #[inline]
     pub fn check_for_errors(&mut self) -> Result<(), CheckpointError> {
         if self.pending.as_ref().is_some_and(Worker::is_finished) {
             self.wait()?;
@@ -1194,6 +1202,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if the requested step is absent, the history is empty or the
     /// checkpoint lacks the state. Propagates errors from [`Self::wait`] and [`Context::load`].
+    #[inline]
     pub fn load<Input>(&mut self, step: Option<u64>, input: Input) -> Result<H::Output, CheckpointError>
     where
         H: CheckpointableLoader<Input>,
@@ -1215,6 +1224,7 @@ impl<H> Checkpointer<H> {
     /// Propagates errors from [`Self::wait`]. Returns [`CheckpointError::MissingCheckpoint`] if the requested step is
     /// absent or the history is empty, or [`CheckpointError::Io`] if the thread cannot start. The response reports
     /// errors from [`Context::load`].
+    #[inline]
     pub fn load_async<Input>(
         &mut self,
         step: Option<u64>,
@@ -1241,6 +1251,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] for an absent step, an empty history or a missing `name`.
     /// Propagates errors from [`Self::wait`] and [`load_checkpointable`].
+    #[inline]
     pub fn load_checkpointable<Input, L: CheckpointableLoader<Input>>(
         &mut self,
         step: Option<u64>,
@@ -1261,6 +1272,7 @@ impl<H> Checkpointer<H> {
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or its `state` entry is missing. Propagates errors from
     /// [`Self::wait`] and [`Context::state_metadata`], including [`CheckpointError::UnfinalizedCheckpoint`] if the
     /// cached step is no longer finalized.
+    #[inline]
     pub fn state_metadata(&mut self, step: u64) -> Result<StepMetadata<H::Metadata>, CheckpointError>
     where
         H: CheckpointableInspector,
@@ -1277,6 +1289,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or `name` is missing. Propagates errors from
     /// [`Self::wait`] and [`checkpointable_metadata`], including an invalid name or an unfinished checkpoint.
+    #[inline]
     pub fn checkpointable_metadata<I: CheckpointableInspector>(
         &mut self,
         step: u64,
@@ -1295,6 +1308,7 @@ impl<H> Checkpointer<H> {
     /// Returns [`CheckpointError::MissingCheckpoint`] if `step` is absent and
     /// [`CheckpointError::UnfinalizedCheckpoint`] if the cached step is no longer finalized. Propagates errors from
     /// [`Self::wait`] and [`PersistedCheckpointMetadata::read`].
+    #[inline]
     pub fn checkpointables_metadata(
         &mut self,
         step: u64,
@@ -1309,6 +1323,7 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::Io`] if checking for the file fails and propagates errors from
     /// [`RootMetadata::read`].
+    #[inline]
     pub fn root_metadata(&self) -> Result<Option<RootMetadata>, CheckpointError> {
         if RootMetadata::path(&self.directory).exists()? {
             RootMetadata::read(&self.directory).map(Some)
@@ -1350,6 +1365,7 @@ impl<H> Checkpointer<H> {
         }
 
         self.checkpoints.retain(|checkpoint| checkpoint.step() != step);
+
         Ok(())
     }
 
@@ -1376,6 +1392,7 @@ impl<H> Checkpointer<H> {
         }
 
         self.checkpoints = checkpoints;
+
         Ok(())
     }
 
@@ -1385,6 +1402,7 @@ impl<H> Checkpointer<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::wait`].
+    #[inline]
     pub fn close(mut self) -> Result<(), CheckpointError> {
         self.wait()
     }
@@ -1416,6 +1434,7 @@ impl<H> Checkpointer<H> {
                 return None;
             }
         }
+
         Some(path)
     }
 
@@ -1432,9 +1451,11 @@ impl<H> Checkpointer<H> {
         if in_progress_step.is_none() {
             self.wait()?;
         }
+
         let Some(path) = self.accepted_path(step, options.force(), in_progress_step) else {
             return Ok(None);
         };
+
         if in_progress_step.is_some() {
             self.wait()?;
         }
@@ -1442,6 +1463,7 @@ impl<H> Checkpointer<H> {
         if !options.overwrite() && path.exists()? {
             return Err(CheckpointError::ExistingCheckpoint { path: path.to_string() });
         }
+
         Ok(Some(path))
     }
 
@@ -1455,7 +1477,7 @@ impl<H> Checkpointer<H> {
                 .binary_search_by_key(&step, StepMetadata::step)
                 .map(|index| &self.checkpoints[index])
                 .map_err(|_| CheckpointError::MissingCheckpoint {
-                    message: format!("step {step} has no checkpoint in `{}`", self.directory),
+                    message: format!("step {} has no checkpoint in `{}`", step, self.directory),
                 })?,
             None => self.latest().ok_or_else(|| CheckpointError::MissingCheckpoint {
                 message: format!("`{}` holds no checkpoint", self.directory),
@@ -1509,8 +1531,8 @@ impl Drop for ActiveLoad {
 /// Reads the newly finalized step and applies the preservation policy to the full history. Only the primary removes
 /// checkpoints from storage. Each process removes the corresponding entries from its own history.
 ///
-/// Defer changes to older entries until all deletions succeed. On error the caller can restore the previous history by
-/// discarding just the new entry.
+/// Defer changes to older entries until all deletions succeed. On error the caller can restore the previous history
+/// by discarding just the new entry.
 fn complete_save(
     checkpoints: &mut Vec<StepMetadata>,
     step: u64,
@@ -1521,8 +1543,8 @@ fn complete_save(
     let persisted = PersistedCheckpointMetadata::read(&path)?;
     checkpoints.push(StepMetadata::from_persisted_metadata(step, path, &persisted));
 
-    // Include the new step in rankings, then exclude it from deletion. A short decision vector also protects every step
-    // without a decision.
+    // Include the new step in rankings, then exclude it from deletion. A short decision vector also protects every
+    // step without a decision.
     let mut preserve = policy.should_preserve(checkpoints);
     preserve.truncate(checkpoints.len() - 1);
     if primary {
@@ -1535,6 +1557,7 @@ fn complete_save(
 
     let mut preserve = preserve.into_iter();
     checkpoints.retain(|_| preserve.next().unwrap_or(true));
+
     Ok(())
 }
 
@@ -1551,8 +1574,6 @@ mod tests {
     use ryft_core::{Array, ArrayType, DataType, ParameterPath};
 
     use crate::contexts::tests::test_context;
-    #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::tests::RecordingFileSystem;
@@ -1560,6 +1581,9 @@ mod tests {
         CheckpointableHandler, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata,
         ParameterizedMetadata, ParameterizedOptions, ProcessBarrier, PublicationMode, parameterized_metadata,
     };
+
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::objects::tests::test_object_store_root;
 
     use super::*;
 
@@ -2959,7 +2983,6 @@ mod tests {
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
         assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
         drop(checkpointer);
-
         assert_eq!(test_context().load(root.path().join("1"), number_type()), Ok(number(1)));
     }
 }
