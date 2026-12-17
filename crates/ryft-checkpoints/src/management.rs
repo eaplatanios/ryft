@@ -88,8 +88,6 @@ use crate::{
     load_checkpointable,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Subdirectory for [`RootMetadata`]. Its name cannot match a step, so scanning the root always skips it.
 pub const ROOT_METADATA_DIRECTORY_NAME: &str = "metadata";
 
@@ -174,8 +172,8 @@ impl<M> Deref for StepMetadata<M> {
     }
 }
 
-/// Custom JSON shared by all checkpoints in a run. The [`Checkpointer`] stores it in [`ROOT_METADATA_FILE_NAME`] under
-/// [`ROOT_METADATA_DIRECTORY_NAME`], separately from the metadata of any one step.
+/// Custom JSON shared by all checkpoints in a run. The [`Checkpointer`] stores it in [`ROOT_METADATA_FILE_NAME`]
+/// under [`ROOT_METADATA_DIRECTORY_NAME`], separately from the metadata of any one step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RootMetadata {
     /// Run metadata. A missing field in an existing file defaults to JSON `null`.
@@ -202,6 +200,7 @@ impl RootMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file is missing or unreadable and [`CheckpointError::InvalidFile`] if the
     /// contents do not decode as root metadata.
+    #[inline]
     pub fn read(root: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&Self::path(root))
     }
@@ -213,6 +212,7 @@ impl RootMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if creating the directory or writing the file fails, or
     /// [`CheckpointError::InvalidFile`] if JSON serialization fails.
+    #[inline]
     pub fn write(&self, root: &CheckpointPath) -> Result<(), CheckpointError> {
         root.join(ROOT_METADATA_DIRECTORY_NAME).create_directory()?;
         write_json(&Self::path(root), self)
@@ -227,8 +227,8 @@ impl RootMetadata {
 
 /// What a [`SaveDecisionPolicy`] knows about an ongoing save and an upcoming preemption.
 ///
-/// When several processes synchronize at barriers, [`Checkpointer`] reports no save in progress. Each process waits for
-/// the previous save before deciding on the next one, so local completion times cannot affect the decision.
+/// When several processes synchronize at barriers, [`Checkpointer`] reports no save in progress. Each process waits
+/// for the previous save before deciding on the next one, so local completion times cannot affect the decision.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DecisionContext {
     /// Step of the asynchronous save in progress, if any.
@@ -1378,8 +1378,8 @@ impl<H> Checkpointer<H> {
     /// so their local completion times cannot affect the decision.
     fn in_progress_step(&self) -> Option<u64> {
         let multiprocessing = self.context.multiprocessing_options();
-        if !self.is_saving_in_progress() || (multiprocessing.process_count() > 1 && multiprocessing.barrier().is_some())
-        {
+        let coordinated = multiprocessing.process_count() > 1 && multiprocessing.barrier().is_some();
+        if coordinated || !self.is_saving_in_progress() {
             return None;
         }
         self.latest().map(StepMetadata::step)
