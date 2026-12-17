@@ -8,16 +8,9 @@
 //! [`Checkpointer::new`] finds finalized checkpoints whose directory names match the [`StepNameFormat`]. To resume,
 //! pass [`None`] to [`Checkpointer::load`] for the latest checkpoint or `Some(step)` for a particular step.
 //!
-//! # Choosing What to Save and Keep
-//!
-//! Call [`Checkpointer::save`] with the current step number and state. The [`SaveDecisionPolicy`] decides whether to
-//! save the step. After a save, the [`PreservationPolicy`] decides which older checkpoints to keep. For example, with
-//! [`FixedIntervalPolicy`] set to 10 and [`LatestN`] set to 2, offering steps 1 through 30 leaves steps 20 and 30
-//! available to restore.
-//!
-//! Each saved step has its own directory. [`Checkpointer::save_checkpointables`] can store several named values
-//! together, such as the model state and a training configuration. Both save functions use
-//! [`Context::save_checkpointables`] to publish the step atomically. If every entry supplies its own handler, use
+//! Each saved step has its own directory. [`Checkpointer::save`] stores the current state. To save several named values
+//! together, such as a model and its training configuration, use [`Checkpointer::save_checkpointables`]. Both methods
+//! call [`Context::save_checkpointables`] to publish the step atomically. If every entry supplies its own handler, use
 //! [`Context::without_handler`] and restore each value with [`Checkpointer::load_checkpointable`].
 //!
 //! The root [`CheckpointPath`] can use any [`FileSystem`](crate::FileSystem), including an object store. The context
@@ -28,6 +21,39 @@
 //! [`Checkpointer::checkpoints`] can inspect the history without reading storage. Call [`Checkpointer::reload`] to pick
 //! up changes from another process. Optional [`RootMetadata`] describes the run as a whole and survives deletion of
 //! individual steps.
+//!
+//! # Choosing When to Save
+//!
+//! Call [`Checkpointer::save`] or [`Checkpointer::save_async`] with the current step number and state. The
+//! [`SaveDecisionPolicy`] sees the proposed [`StepMetadata`], the checkpoint history and a [`DecisionContext`]. The
+//! default [`ContinuousCheckpointingPolicy`] lets a single process skip a step while a background save is running. If
+//! the policy accepts the step, the checkpointer waits for the previous save to finish.
+//!
+//! For a regular schedule, use [`FixedIntervalPolicy`]. An interval of 10 accepts steps 10 and 20 but skips step 11
+//! even if you missed step 10. To save the first available step as well, combine this policy with [`InitialSavePolicy`]
+//! in [`AnySavePolicy`]. Use [`SpecificStepsPolicy`] for an irregular schedule.
+//!
+//! To save before a scheduled preemption, give the checkpointer a [`PreemptionSignal`] and include
+//! [`PreemptionCheckpointingPolicy`] in the decision. Set the flag when the scheduler warns you, then offer the next
+//! step as usual. When several processes save together, configure
+//! [`MultiprocessingOptions`](crate::MultiprocessingOptions) and make sure every process agrees on the steps to save.
+//! See [`multiprocessing`](crate::multiprocessing) for the requirements on replicated parameters and the risks of
+//! relying on a local signal or clock.
+//!
+//! # Choosing Which Checkpoints to Keep
+//!
+//! After publishing a checkpoint, the checkpointer passes the [`StepMetadata`] for all current checkpoints to the
+//! [`PreservationPolicy`] in increasing step order. By default, [`PreserveAll`] keeps every checkpoint. With
+//! [`FixedIntervalPolicy`] set to 10 and [`LatestN`] set to 2, offering steps 1 through 30 leaves steps 20 and 30
+//! available to restore.
+//!
+//! The checkpointer always keeps the newest step. For example, suppose you save every five steps and use
+//! [`EveryNSteps`] to keep multiples of ten. After step 15, you can restore steps 10 and 15. Saving step 20 removes
+//! step 15.
+//!
+//! To keep both the latest two checkpoints and every multiple of ten, combine [`LatestN`] and [`EveryNSteps`] with
+//! [`AnyPreservationPolicy`]. You can also select checkpoints by elapsed time with [`EveryNSeconds`] or by a metric
+//! such as validation loss with [`BestN`].
 //!
 //! # Saving and Loading in the Background
 //!
@@ -41,15 +67,13 @@
 //! you can inspect the cached history or start another load. Call [`AsyncResponse::result`] on each response to
 //! retrieve its state. Saving and deleting wait for readers to finish so that a checkpoint stays available throughout
 //! the load.
-//!
-//! A [`PreemptionSignal`] lets the policy know when the process may have to stop. When several processes save together,
-//! configure [`MultiprocessingOptions`](crate::MultiprocessingOptions) and make sure every process agrees on the steps
-//! to save. See [`multiprocessing`](crate::multiprocessing) for the requirements on replicated parameters and save
-//! decisions.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,17 +86,6 @@ use crate::{
     CheckpointableSaver, Checkpointables, Context, ParameterizedHandler, PersistedCheckpointMetadata,
     STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointable_metadata, checkpointables_metadata,
     load_checkpointable,
-};
-
-pub mod preservation_policies;
-pub mod save_decision_policies;
-
-pub use preservation_policies::{
-    AnyPreservationPolicy, BestN, EveryNSeconds, EveryNSteps, LatestN, MetricMode, PreservationPolicy, PreserveAll,
-};
-pub use save_decision_policies::{
-    AnySavePolicy, ContinuousCheckpointingPolicy, DecisionContext, FixedIntervalPolicy, InitialSavePolicy,
-    PreemptionCheckpointingPolicy, PreemptionSignal, SaveDecisionPolicy, SpecificStepsPolicy,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -209,6 +222,522 @@ impl RootMetadata {
     #[inline]
     pub fn path(root: &CheckpointPath) -> CheckpointPath {
         root.join(ROOT_METADATA_DIRECTORY_NAME).join(ROOT_METADATA_FILE_NAME)
+    }
+}
+
+// TODO(eaplatanios): Review this module.
+
+/// What a [`SaveDecisionPolicy`] knows about an ongoing save and an upcoming preemption.
+///
+/// When several processes synchronize at barriers, [`Checkpointer`] reports no save in progress. Each process waits for
+/// the previous save before deciding on the next one, so local completion times cannot affect the decision.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DecisionContext {
+    /// Step of the asynchronous save in progress, if any.
+    in_progress_step: Option<u64>,
+
+    /// Whether the process has been notified that it is about to be preempted.
+    reached_preemption: bool,
+}
+
+impl DecisionContext {
+    /// Creates a context with no save in progress and no preemption notice.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `step` as the asynchronous save in progress. Pass [`None`] to report that no save is running.
+    #[inline]
+    pub fn with_in_progress_step(mut self, step: Option<u64>) -> Self {
+        self.in_progress_step = step;
+        self
+    }
+
+    /// Sets whether the process has received a preemption notice.
+    #[inline]
+    pub fn with_reached_preemption(mut self, reached_preemption: bool) -> Self {
+        self.reached_preemption = reached_preemption;
+        self
+    }
+
+    /// Returns whether an asynchronous save is in progress.
+    #[inline]
+    pub fn is_saving_in_progress(&self) -> bool {
+        self.in_progress_step.is_some()
+    }
+
+    /// Returns the step of the asynchronous save in progress, if any.
+    #[inline]
+    pub fn in_progress_step(&self) -> Option<u64> {
+        self.in_progress_step
+    }
+
+    /// Returns whether the process has been notified that it is about to be preempted.
+    #[inline]
+    pub fn reached_preemption(&self) -> bool {
+        self.reached_preemption
+    }
+}
+
+/// A flag that tells the [`Checkpointer`] about an upcoming preemption.
+///
+/// Pass a clone to [`CheckpointerOptions::with_preemption_signal`] and keep another in the code that receives the
+/// notice. Ryft installs no signal handler. Calling [`Self::notify`] on any clone sets
+/// [`DecisionContext::reached_preemption`] for subsequent save decisions until you call [`Self::reset`]. The flag alone
+/// never starts a save.
+#[derive(Clone, Debug, Default)]
+pub struct PreemptionSignal {
+    /// All clones observe the same notification and reset.
+    notified: Arc<AtomicBool>,
+}
+
+impl PreemptionSignal {
+    /// Creates a signal with its flag clear.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the flag on all clones. This function only performs an atomic store, so you can call it from a signal
+    /// handler (e.g., for `SIGTERM`).
+    #[inline]
+    pub fn notify(&self) {
+        self.notified.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Clears the flag on all clones (e.g., after the scheduler cancels a preemption).
+    #[inline]
+    pub fn reset(&self) {
+        self.notified.store(false, AtomicOrdering::SeqCst);
+    }
+
+    /// Returns `true` if any clone received a notification since creation or the last reset.
+    #[inline]
+    pub fn is_notified(&self) -> bool {
+        self.notified.load(AtomicOrdering::SeqCst)
+    }
+}
+
+/// Decides whether to save a proposed step.
+///
+/// A [`Checkpointer`] considers only steps greater than the largest step in its history. [`SaveOptions::with_force`]
+/// can bypass this policy for those steps.
+pub trait SaveDecisionPolicy: Send + Sync {
+    /// Returns `true` to save the proposed step. A caller can also query the policy without starting a save, so
+    /// acceptance does not imply that the step will appear in the history.
+    ///
+    /// # Parameters
+    ///
+    ///   - `step`: Proposed step number, destination and time of the decision. The checkpointer supplies [`None`] for
+    ///     the metrics even if the caller provided metrics to save.
+    ///   - `previous`: Checkpoints in increasing step order, including any provisional entry for a background save.
+    ///   - `context`: Whether a save is in progress and whether the process has received a preemption notice.
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool;
+}
+
+/// [`SaveDecisionPolicy`] that accepts multiples of a fixed interval, including step zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FixedIntervalPolicy {
+    /// Interval in steps.
+    interval: u64,
+}
+
+impl FixedIntervalPolicy {
+    /// Accepts each step divisible by `interval`. For example, an interval of five accepts step 10 regardless of when
+    /// the last save finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] if `interval` is zero.
+    pub fn new(interval: u64) -> Result<Self, CheckpointError> {
+        if interval == 0 {
+            return Err(CheckpointError::InvalidArgument { message: "save intervals must be positive".to_string() });
+        }
+        Ok(Self { interval })
+    }
+}
+
+impl SaveDecisionPolicy for FixedIntervalPolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        let _ = (previous, context);
+        step.step().is_multiple_of(self.interval)
+    }
+}
+
+/// [`SaveDecisionPolicy`] that accepts only the specified step numbers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpecificStepsPolicy {
+    /// Steps to save.
+    steps: BTreeSet<u64>,
+}
+
+impl SpecificStepsPolicy {
+    /// Accepts exactly the steps in `steps`. Order and duplicates have no effect.
+    #[inline]
+    pub fn new<S: IntoIterator<Item = u64>>(steps: S) -> Self {
+        Self { steps: steps.into_iter().collect() }
+    }
+}
+
+impl SaveDecisionPolicy for SpecificStepsPolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        let _ = (previous, context);
+        self.steps.contains(&step.step())
+    }
+}
+
+/// A [`SaveDecisionPolicy`] that accepts the first available step when the history is empty. If the run stops before
+/// the first scheduled save, you can restart from this checkpoint.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InitialSavePolicy;
+
+impl SaveDecisionPolicy for InitialSavePolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        let _ = (step, context);
+        previous.is_empty()
+    }
+}
+
+/// [`SaveDecisionPolicy`] that saves as often as possible between optional target steps.
+///
+/// By default the policy accepts a new step whenever no save is running. Use [`Self::with_target_interval_steps`] to
+/// give regularly spaced steps priority. For example, with a target every 10 steps and a deferral window of 2, the
+/// policy skips steps 8 and 9 if a checkpoint already exists. It accepts step 10 even if a save is still running. The
+/// checkpointer waits for that save to finish and never cancels it.
+///
+/// The first matching rule decides the outcome.
+///
+///   1. Accept a target step, even if the minimum time between saves has not elapsed.
+///   2. Skip the step if a save is running.
+///   3. Accept the step if there are no previous checkpoints.
+///   4. Skip the step if the next target is at most the deferral window away.
+///   5. Accept the step if there is no minimum time between saves.
+///   6. Otherwise, accept only if the minimum interval has elapsed since the
+///      [latest checkpoint's time](CheckpointMetadata::time). An earlier clock reading fails this check.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ContinuousCheckpointingPolicy {
+    /// Minimum time since the latest checkpoint for a step other than a target.
+    minimum_interval: Option<Duration>,
+
+    /// Every multiple of this interval is a target step.
+    target_interval_steps: Option<u64>,
+
+    /// Number of steps to skip before each target once the first checkpoint exists.
+    deferral_window_steps: Option<u64>,
+}
+
+impl ContinuousCheckpointingPolicy {
+    /// Sets the minimum time between checkpoints. Pass [`None`] to take the next step as soon as the previous save
+    /// finishes. The policy starts without target steps or a deferral window.
+    #[inline]
+    pub fn new(minimum_interval: Option<Duration>) -> Self {
+        Self { minimum_interval, target_interval_steps: None, deferral_window_steps: None }
+    }
+
+    /// Makes every multiple of `target_interval_steps` a target that takes priority over any time limit or ongoing
+    /// save. Passing `Some(0)` or [`None`] disables targets.
+    #[inline]
+    pub fn with_target_interval_steps(mut self, target_interval_steps: Option<u64>) -> Self {
+        self.target_interval_steps = target_interval_steps.filter(|interval| *interval > 0);
+        self
+    }
+
+    /// Skips up to `deferral_window_steps` steps before each target to avoid starting a save just before a scheduled
+    /// one. The window has no effect without targets or before the first checkpoint. Pass [`None`] to disable it.
+    #[inline]
+    pub fn with_deferral_window_steps(mut self, deferral_window_steps: Option<u64>) -> Self {
+        self.deferral_window_steps = deferral_window_steps;
+        self
+    }
+}
+
+impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        if self.target_interval_steps.is_some_and(|interval| step.step().is_multiple_of(interval)) {
+            return true;
+        }
+        if context.is_saving_in_progress() {
+            return false;
+        }
+
+        let Some(latest) = previous.last() else {
+            return true;
+        };
+
+        if let (Some(interval), Some(window)) = (self.target_interval_steps, self.deferral_window_steps) {
+            let steps_to_target = interval - step.step() % interval;
+            if steps_to_target <= window {
+                return false;
+            }
+        }
+
+        match self.minimum_interval {
+            None => true,
+            Some(minimum_interval) => {
+                step.time().duration_since(latest.time()).is_ok_and(|elapsed| elapsed >= minimum_interval)
+            }
+        }
+    }
+}
+
+/// [`SaveDecisionPolicy`] that accepts each step while [`DecisionContext::reached_preemption`] is true. Saving leaves
+/// the flag set until someone calls [`PreemptionSignal::reset`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PreemptionCheckpointingPolicy;
+
+impl SaveDecisionPolicy for PreemptionCheckpointingPolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        let _ = (step, previous);
+        context.reached_preemption()
+    }
+}
+
+/// [`SaveDecisionPolicy`] that accepts a step as soon as any of its policies accepts it. An empty list rejects every
+/// step.
+pub struct AnySavePolicy {
+    /// Policies to consult in order.
+    policies: Vec<Box<dyn SaveDecisionPolicy>>,
+}
+
+impl AnySavePolicy {
+    /// Combines `policies` in the given order. The first acceptance ends the search.
+    #[inline]
+    pub fn new(policies: Vec<Box<dyn SaveDecisionPolicy>>) -> Self {
+        Self { policies }
+    }
+}
+
+impl SaveDecisionPolicy for AnySavePolicy {
+    fn should_save(&self, step: &StepMetadata, previous: &[StepMetadata], context: &DecisionContext) -> bool {
+        self.policies.iter().any(|policy| policy.should_save(step, previous, context))
+    }
+}
+
+// TODO(eaplatanios): Review this module.
+
+/// Selects checkpoints to keep after the [`Checkpointer`] publishes a new step.
+///
+/// When processes save together, they must agree on which steps to keep. Each process updates its own history and only
+/// the primary deletes checkpoints from storage.
+pub trait PreservationPolicy: Send + Sync {
+    /// Returns one decision per checkpoint in increasing step order. A `true` at index `i` keeps `checkpoints[i]`.
+    ///
+    /// The input includes the new checkpoint so it can participate in comparisons. The checkpointer ignores the
+    /// decision for that step and always keeps it. Missing decisions count as `true` and extra decisions have no
+    /// effect.
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool>;
+}
+
+/// The default [`PreservationPolicy`] keeps every checkpoint.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PreserveAll;
+
+impl PreservationPolicy for PreserveAll {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        vec![true; checkpoints.len()]
+    }
+}
+
+/// [`PreservationPolicy`] that keeps the checkpoints with the largest step numbers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LatestN {
+    /// Number of checkpoints to keep.
+    count: usize,
+}
+
+impl LatestN {
+    /// Keeps up to `count` of the newest checkpoints. With a count of zero, the policy selects none and the
+    /// checkpointer keeps only the step it just saved.
+    #[inline]
+    pub fn new(count: usize) -> Self {
+        Self { count }
+    }
+}
+
+impl PreservationPolicy for LatestN {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        let first_kept = checkpoints.len().saturating_sub(self.count);
+        (0..checkpoints.len()).map(|index| index >= first_kept).collect()
+    }
+}
+
+/// [`PreservationPolicy`] that keeps checkpoints at multiples of a fixed interval, regardless of how often you save.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EveryNSteps {
+    /// A checkpoint qualifies when its step is a multiple of this interval.
+    interval: u64,
+}
+
+impl EveryNSteps {
+    /// Keeps each checkpoint whose step is a multiple of `interval`, including step zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] if `interval` is zero.
+    pub fn new(interval: u64) -> Result<Self, CheckpointError> {
+        if interval == 0 {
+            return Err(CheckpointError::InvalidArgument {
+                message: "preservation intervals must be positive".to_string(),
+            });
+        }
+        Ok(Self { interval })
+    }
+}
+
+impl PreservationPolicy for EveryNSteps {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        checkpoints.iter().map(|checkpoint| checkpoint.step().is_multiple_of(self.interval)).collect()
+    }
+}
+
+/// [`PreservationPolicy`] that keeps checkpoints at least a given time apart.
+///
+/// The policy starts with the lowest step. For each subsequent step, it compares the [checkpoint
+/// time](CheckpointMetadata::time) with the time of the last checkpoint it selected. A checkpoint with an earlier
+/// timestamp never qualifies, even if the interval is zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EveryNSeconds {
+    /// Minimum time between kept checkpoints.
+    interval: Duration,
+}
+
+impl EveryNSeconds {
+    /// Keeps the first checkpoint and selects the next one once at least `interval` has elapsed since the last
+    /// selection.
+    #[inline]
+    pub fn new(interval: Duration) -> Self {
+        Self { interval }
+    }
+}
+
+impl PreservationPolicy for EveryNSeconds {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        let mut last_kept: Option<SystemTime> = None;
+        checkpoints
+            .iter()
+            .map(|checkpoint| {
+                let keep = last_kept.is_none_or(|last_kept| {
+                    checkpoint.time().duration_since(last_kept).is_ok_and(|elapsed| elapsed >= self.interval)
+                });
+                if keep {
+                    last_kept = Some(checkpoint.time());
+                }
+                keep
+            })
+            .collect()
+    }
+}
+
+/// Direction in which a metric improves.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MetricMode {
+    /// Larger values are better (e.g., accuracy).
+    Maximize,
+
+    /// Smaller values are better (e.g., loss).
+    Minimize,
+}
+
+impl MetricMode {
+    /// Orders better values first. All nonfinite values tie for last place in either mode.
+    fn compare(self, left: f64, right: f64) -> Ordering {
+        match (left.is_finite(), right.is_finite(), self) {
+            (true, true, Self::Maximize) => right.partial_cmp(&left).unwrap(),
+            (true, true, Self::Minimize) => left.partial_cmp(&right).unwrap(),
+            (true, false, _) => Ordering::Less,
+            (false, true, _) => Ordering::Greater,
+            (false, false, _) => Ordering::Equal,
+        }
+    }
+}
+
+/// [`PreservationPolicy`] that ranks checkpoints by one metric, such as validation loss.
+///
+/// [`MetricMode`] determines whether higher or lower values win. Finite values always outrank `NaN` and both
+/// infinities, which tie for last place. The larger step number wins any tie, including a tie between `-0.0` and `0.0`.
+///
+/// Checkpoints without the [named metric](CheckpointMetadata::metric) stay out of the ranking. By default the policy
+/// keeps them all. Use [`Self::with_keep_checkpoints_without_metrics`] to change that behavior.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BestN {
+    /// Name of the metric.
+    metric: String,
+
+    /// Direction in which the metric improves.
+    mode: MetricMode,
+
+    /// Number of checkpoints with the metric to keep.
+    count: usize,
+
+    /// Whether to keep checkpoints that do not have the metric.
+    keep_checkpoints_without_metrics: bool,
+}
+
+impl BestN {
+    /// Selects up to `count` checkpoints with the best values of `metric` according to `mode`. Checkpoints missing that
+    /// metric are kept in addition to those `count` checkpoints.
+    #[inline]
+    pub fn new<M: Into<String>>(metric: M, mode: MetricMode, count: usize) -> Self {
+        Self { metric: metric.into(), mode, count, keep_checkpoints_without_metrics: true }
+    }
+
+    /// Sets whether to keep checkpoints missing the named metric. Passing `false` makes them eligible for deletion even
+    /// when they record other metrics.
+    #[inline]
+    pub fn with_keep_checkpoints_without_metrics(mut self, keep_checkpoints_without_metrics: bool) -> Self {
+        self.keep_checkpoints_without_metrics = keep_checkpoints_without_metrics;
+        self
+    }
+}
+
+impl PreservationPolicy for BestN {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        let mut ranked = checkpoints
+            .iter()
+            .enumerate()
+            .filter_map(|(index, checkpoint)| checkpoint.metric(&self.metric).map(|value| (index, value)))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|(left_index, left), (right_index, right)| {
+            self.mode.compare(*left, *right).then(right_index.cmp(left_index))
+        });
+
+        let mut preserve = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.metric(&self.metric).is_none() && self.keep_checkpoints_without_metrics)
+            .collect::<Vec<_>>();
+        for (index, _) in ranked.into_iter().take(self.count) {
+            preserve[index] = true;
+        }
+        preserve
+    }
+}
+
+/// [`PreservationPolicy`] that keeps a checkpoint if any of its policies selects it. An empty list selects none, so the
+/// checkpointer keeps only the newest checkpoint.
+pub struct AnyPreservationPolicy {
+    /// Policies that each see the full checkpoint history.
+    policies: Vec<Box<dyn PreservationPolicy>>,
+}
+
+impl AnyPreservationPolicy {
+    /// Combines `policies` so that each checkpoint stays if any policy selects it or omits its decision.
+    #[inline]
+    pub fn new(policies: Vec<Box<dyn PreservationPolicy>>) -> Self {
+        Self { policies }
+    }
+}
+
+impl PreservationPolicy for AnyPreservationPolicy {
+    fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+        let mut preserve = vec![false; checkpoints.len()];
+        for policy in &self.policies {
+            let mut decisions = policy.should_preserve(checkpoints).into_iter();
+            for keep in &mut preserve {
+                *keep |= decisions.next().unwrap_or(true);
+            }
+        }
+        preserve
     }
 }
 
@@ -1001,7 +1530,7 @@ fn complete_save(
 mod tests {
     use std::path::Path;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
@@ -1022,8 +1551,26 @@ mod tests {
 
     use super::*;
 
+    /// Holds one participant after it passes the barrier with `key` until the test releases it.
+    #[derive(Debug)]
+    struct DelayedBarrier {
+        barrier: Arc<LocalProcessBarrier>,
+        key: String,
+        release: LocalProcessBarrier,
+    }
+
+    impl ProcessBarrier for DelayedBarrier {
+        fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+            self.barrier.wait(key, timeout)?;
+            if key == self.key {
+                self.release.wait("release", timeout)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Builds a policy input for `step` at `seconds` since the Unix epoch, optionally recording a `loss` metric.
-    pub(super) fn checkpoint(step: u64, seconds: u64, loss: Option<f64>) -> StepMetadata {
+    fn checkpoint(step: u64, seconds: u64, loss: Option<f64>) -> StepMetadata {
         StepMetadata::new(step, CheckpointPath::local(step.to_string()), seconds * 1_000_000_000)
             .with_metrics(loss.map(|loss| BTreeMap::from([("loss".to_string(), loss)])))
     }
@@ -1072,24 +1619,6 @@ mod tests {
         let keys = failures.iter().map(|(phase, step)| format!("{phase}:{}", root.join(step).display())).collect();
         let options = MultiprocessingOptions::default().with_barrier(Arc::new(FailingBarrier { keys }));
         test_context().with_multiprocessing_options(options)
-    }
-
-    /// Holds one participant after it passes the barrier with `key` until the test releases it.
-    #[derive(Debug)]
-    struct DelayedBarrier {
-        barrier: Arc<LocalProcessBarrier>,
-        key: String,
-        release: LocalProcessBarrier,
-    }
-
-    impl ProcessBarrier for DelayedBarrier {
-        fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
-            self.barrier.wait(key, timeout)?;
-            if key == self.key {
-                self.release.wait("release", timeout)?;
-            }
-            Ok(())
-        }
     }
 
     /// Waits for the thread to finish without joining it or collecting its result.
@@ -1154,6 +1683,254 @@ mod tests {
         assert_eq!(RootMetadata::path(&root), root.join("metadata").join("_ROOT_METADATA"));
         assert!(directory.path().join("metadata").join("_ROOT_METADATA").is_file());
         assert_eq!(RootMetadata::read(&root), Ok(metadata));
+    }
+
+    #[test]
+    fn test_decision_context_new() {
+        let context = DecisionContext::new();
+        assert!(!context.is_saving_in_progress());
+        assert_eq!(context.in_progress_step(), None);
+        assert!(!context.reached_preemption());
+
+        let context = context.with_in_progress_step(Some(4)).with_reached_preemption(true);
+        assert!(context.is_saving_in_progress());
+        assert_eq!(context.in_progress_step(), Some(4));
+        assert!(context.reached_preemption());
+        assert!(!context.with_in_progress_step(None).is_saving_in_progress());
+    }
+
+    #[test]
+    fn test_preemption_signal_notify() {
+        let signal = PreemptionSignal::new();
+        let clone = signal.clone();
+        assert!(!signal.is_notified());
+
+        clone.notify();
+        assert!(signal.is_notified());
+
+        signal.reset();
+        assert!(!clone.is_notified());
+    }
+
+    #[test]
+    fn test_fixed_interval_policy_new() {
+        assert_eq!(
+            FixedIntervalPolicy::new(0),
+            Err(CheckpointError::InvalidArgument { message: "save intervals must be positive".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_fixed_interval_policy_should_save() {
+        let policy = FixedIntervalPolicy::new(5).unwrap();
+        assert_eq!(
+            [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [true, false, true, false, true],
+        );
+    }
+
+    #[test]
+    fn test_specific_steps_policy_should_save() {
+        let policy = SpecificStepsPolicy::new([7, 2, 7]);
+        assert_eq!(
+            [1, 2, 7, 8].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [false, true, true, false],
+        );
+    }
+
+    #[test]
+    fn test_initial_save_policy_should_save() {
+        assert!(InitialSavePolicy.should_save(&checkpoint(5, 0, None), &[], &DecisionContext::new()));
+        assert!(!InitialSavePolicy.should_save(
+            &checkpoint(5, 0, None),
+            &[checkpoint(1, 0, None)],
+            &DecisionContext::new(),
+        ));
+    }
+
+    #[test]
+    fn test_continuous_checkpointing_policy_should_save() {
+        let previous = [checkpoint(1, 100, None), checkpoint(2, 200, None)];
+        let unlimited = ContinuousCheckpointingPolicy::new(None);
+        assert!(unlimited.should_save(&checkpoint(3, 200, None), &previous, &DecisionContext::new()));
+
+        // The latest checkpoint is at 200 seconds. The next save qualifies at 260 seconds, and a clock that runs
+        // backward must never satisfy the minimum interval.
+        let limited = ContinuousCheckpointingPolicy::new(Some(Duration::from_secs(60)));
+        assert!(limited.should_save(&checkpoint(3, 0, None), &[], &DecisionContext::new()));
+        assert!(!limited.should_save(&checkpoint(3, 259, None), &previous, &DecisionContext::new()));
+        assert!(limited.should_save(&checkpoint(3, 260, None), &previous, &DecisionContext::new()));
+        assert!(!limited.should_save(&checkpoint(3, 150, None), &previous, &DecisionContext::new()));
+    }
+
+    #[test]
+    fn test_continuous_checkpointing_policy_should_save_target_interval() {
+        let previous = [checkpoint(1, 100, None)];
+        let idle = DecisionContext::new();
+        let busy = DecisionContext::new().with_in_progress_step(Some(1));
+        let policy = ContinuousCheckpointingPolicy::new(Some(Duration::from_secs(60)))
+            .with_target_interval_steps(Some(10))
+            .with_deferral_window_steps(Some(2));
+
+        // Target steps always save, even while a save is in progress and before the minimum interval has passed.
+        assert!(policy.should_save(&checkpoint(10, 101, None), &previous, &busy));
+        assert!(policy.should_save(&checkpoint(20, 101, None), &previous, &idle));
+
+        // Steps 8 and 9 fall inside the deferral window for step 10, except for the first save.
+        assert!(!policy.should_save(&checkpoint(5, 500, None), &previous, &busy));
+        assert!(policy.should_save(&checkpoint(8, 500, None), &[], &idle));
+        assert!(!policy.should_save(&checkpoint(8, 500, None), &previous, &idle));
+        assert!(!policy.should_save(&checkpoint(9, 500, None), &previous, &idle));
+        assert!(policy.should_save(&checkpoint(7, 500, None), &previous, &idle));
+        assert!(!policy.should_save(&checkpoint(7, 120, None), &previous, &idle));
+
+        // A zero target interval disables targets. A running save still blocks acceptance.
+        let unlimited = ContinuousCheckpointingPolicy::new(None).with_target_interval_steps(Some(0));
+        assert_eq!(unlimited, ContinuousCheckpointingPolicy::new(None));
+        assert!(unlimited.should_save(&checkpoint(7, 100, None), &previous, &idle));
+        assert!(!unlimited.should_save(&checkpoint(7, 100, None), &previous, &busy));
+    }
+
+    #[test]
+    fn test_preemption_checkpointing_policy_should_save() {
+        let context = DecisionContext::new();
+        assert!(!PreemptionCheckpointingPolicy.should_save(&checkpoint(3, 0, None), &[], &context));
+        assert!(PreemptionCheckpointingPolicy.should_save(
+            &checkpoint(3, 0, None),
+            &[],
+            &context.with_reached_preemption(true),
+        ));
+    }
+
+    #[test]
+    fn test_any_save_policy_should_save() {
+        let policy = AnySavePolicy::new(vec![
+            Box::new(FixedIntervalPolicy::new(10).unwrap()),
+            Box::new(SpecificStepsPolicy::new([3])),
+        ]);
+        assert_eq!(
+            [3, 4, 10].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [true, false, true],
+        );
+        assert!(!AnySavePolicy::new(Vec::new()).should_save(&checkpoint(0, 0, None), &[], &DecisionContext::new()));
+    }
+
+    #[test]
+    fn test_preserve_all_should_preserve() {
+        assert_eq!(PreserveAll.should_preserve(&[checkpoint(1, 0, None), checkpoint(2, 0, None)]), vec![true, true]);
+    }
+
+    #[test]
+    fn test_latest_n_should_preserve() {
+        let checkpoints = [checkpoint(1, 0, None), checkpoint(2, 0, None), checkpoint(3, 0, None)];
+        assert_eq!(LatestN::new(2).should_preserve(&checkpoints), vec![false, true, true]);
+        assert_eq!(LatestN::new(5).should_preserve(&checkpoints), vec![true, true, true]);
+        assert_eq!(LatestN::new(0).should_preserve(&checkpoints), vec![false, false, false]);
+    }
+
+    #[test]
+    fn test_every_n_steps_new() {
+        assert_eq!(
+            EveryNSteps::new(0),
+            Err(CheckpointError::InvalidArgument { message: "preservation intervals must be positive".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_every_n_steps_should_preserve() {
+        let checkpoints = [checkpoint(0, 0, None), checkpoint(5, 0, None), checkpoint(10, 0, None)];
+        assert_eq!(EveryNSteps::new(10).unwrap().should_preserve(&checkpoints), vec![true, false, true]);
+    }
+
+    #[test]
+    fn test_every_n_seconds_should_preserve() {
+        let checkpoints = [
+            checkpoint(1, 100, None),
+            checkpoint(2, 130, None),
+            checkpoint(3, 160, None),
+            checkpoint(4, 170, None),
+            checkpoint(5, 300, None),
+        ];
+        assert_eq!(
+            EveryNSeconds::new(Duration::from_secs(60)).should_preserve(&checkpoints),
+            vec![true, false, true, false, true],
+        );
+
+        // A zero interval permits equal times but never a clock reading earlier than the last selection.
+        let checkpoints = [checkpoint(1, 100, None), checkpoint(2, 90, None), checkpoint(3, 100, None)];
+        assert_eq!(EveryNSeconds::new(Duration::ZERO).should_preserve(&checkpoints), vec![true, false, true]);
+    }
+
+    #[test]
+    fn test_best_n_should_preserve() {
+        let checkpoints = [
+            checkpoint(1, 0, Some(0.5)),
+            checkpoint(2, 0, None),
+            checkpoint(3, 0, Some(-0.0)),
+            checkpoint(4, 0, Some(0.75)),
+            checkpoint(5, 0, Some(0.0)),
+        ];
+
+        assert_eq!(
+            BestN::new("loss", MetricMode::Minimize, 2).should_preserve(&checkpoints),
+            vec![false, true, true, false, true],
+        );
+        assert_eq!(
+            BestN::new("loss", MetricMode::Maximize, 2).should_preserve(&checkpoints),
+            vec![true, true, false, true, false],
+        );
+
+        // All nonfinite values tie behind finite values. Only the newest tied step gets the remaining slot.
+        let diverged = [
+            checkpoint(1, 0, Some(f64::NAN)),
+            checkpoint(2, 0, Some(0.5)),
+            checkpoint(3, 0, Some(f64::NEG_INFINITY)),
+            checkpoint(4, 0, Some(f64::INFINITY)),
+        ];
+        assert_eq!(
+            BestN::new("loss", MetricMode::Minimize, 2).should_preserve(&diverged),
+            vec![false, true, false, true],
+        );
+        assert_eq!(
+            BestN::new("loss", MetricMode::Maximize, 1).should_preserve(&diverged),
+            vec![false, true, false, false],
+        );
+
+        // Ties, including opposite signs of zero, prefer the newer checkpoint.
+        assert_eq!(
+            BestN::new("loss", MetricMode::Minimize, 1)
+                .with_keep_checkpoints_without_metrics(false)
+                .should_preserve(&checkpoints),
+            vec![false, false, false, false, true],
+        );
+        assert_eq!(
+            BestN::new("accuracy", MetricMode::Maximize, 1)
+                .with_keep_checkpoints_without_metrics(false)
+                .should_preserve(&checkpoints),
+            vec![false; 5],
+        );
+    }
+
+    #[test]
+    fn test_any_preservation_policy_should_preserve() {
+        /// A custom policy that supplies only the first decision.
+        struct Incomplete;
+
+        impl PreservationPolicy for Incomplete {
+            fn should_preserve(&self, checkpoints: &[StepMetadata]) -> Vec<bool> {
+                let _ = checkpoints;
+                vec![false]
+            }
+        }
+
+        let checkpoints = [checkpoint(10, 0, None), checkpoint(15, 0, None), checkpoint(17, 0, None)];
+        let policy =
+            AnyPreservationPolicy::new(vec![Box::new(LatestN::new(1)), Box::new(EveryNSteps::new(10).unwrap())]);
+        assert_eq!(policy.should_preserve(&checkpoints), vec![true, false, true]);
+        assert_eq!(AnyPreservationPolicy::new(Vec::new()).should_preserve(&checkpoints), vec![false; 3]);
+
+        let incomplete = AnyPreservationPolicy::new(vec![Box::new(Incomplete)]);
+        assert_eq!(incomplete.should_preserve(&checkpoints), vec![false, true, true]);
     }
 
     #[test]

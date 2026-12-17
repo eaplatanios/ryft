@@ -19,8 +19,8 @@ trait from [`ryft-core`][ryft-core] for structures of arrays.
 
 For [one checkpoint](#example), call `save` and `load` on a [`Context`](#choosing-storage-and-placement). To [save by
 step](#importing-weights-and-saving-by-step), pass the context to a `Checkpointer`. You choose what the step number
-counts, such as training updates or batches processed. The policies in `management` decide when to save and which
-checkpoints to keep.
+counts, such as training updates or batches processed. Set a `SaveDecisionPolicy` to choose when to save and a
+`PreservationPolicy` to choose which checkpoints to keep.
 
 Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or [store several named values
 together](#saving-and-loading-named-values). You can also [save across several processes](#saving-sharded-arrays) and
@@ -345,9 +345,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft::checkpoints::management::LatestN;
 use ryft::checkpoints::{
-    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context, LatestN,
     SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
@@ -427,6 +426,10 @@ Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and thei
 your own handler, call `checkpointer.checkpointable_metadata(2, "state", &handler)?`. All three queries wait for a
 pending save. For metrics alone, you can read the cached history with `checkpointer.checkpoints()` while a save is in
 progress.
+
+For metadata shared across steps, pass a JSON value to `CheckpointerOptions::with_custom_metadata`. The checkpointer
+writes it only if the run has no root metadata yet. Call `checkpointer.root_metadata()?` to read the saved
+`RootMetadata` without waiting for a pending save. It returns `None` if the file is absent.
 
 If a save is in progress, `checkpointer.load_async` waits for it before selecting a step. The call reports a failed save
 or a missing step before it starts a worker. Call `response.result` to collect the restored state or a read error. The

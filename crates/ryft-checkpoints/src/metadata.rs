@@ -10,10 +10,10 @@
 //! `_METADATA` file without a handler. It contains [`ParameterizedMetadata`] describing the storage format and each
 //! parameter's path, shape and data type.
 //!
-//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and
-//! return [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on a
-//! [`Checkpointer`](crate::Checkpointer) return [`management::StepMetadata`](crate::management::StepMetadata), which
-//! adds the step number. [`management::RootMetadata`](crate::management::RootMetadata) describes the whole run.
+//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
+//! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on a
+//! [`Checkpointer`](crate::Checkpointer) return [`StepMetadata`](crate::StepMetadata), which adds the step number.
+//! [`RootMetadata`](crate::RootMetadata) describes the whole run.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

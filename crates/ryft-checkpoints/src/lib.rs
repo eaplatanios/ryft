@@ -25,8 +25,7 @@
 //! [`Checkpointer::load_async`] restores.
 //!
 //! ```rust
-//! # use ryft_checkpoints::management::{LatestN, StepMetadata};
-//! # use ryft_checkpoints::{Checkpointer, CheckpointerOptions, Context, SaveOptions};
+//! # use ryft_checkpoints::{Checkpointer, CheckpointerOptions, Context, LatestN, SaveOptions, StepMetadata};
 //! # use ryft_core::{Array, ArrayType, DataType};
 //! # #[cfg(feature = "safetensors")]
 //! # fn main() -> Result<(), ryft_checkpoints::CheckpointError> {
@@ -61,13 +60,13 @@
 //! ```
 //!
 //! Passing `None` selects the latest saved step. While the worker reads the arrays, we can check which steps
-//! [`management::LatestN`] kept. Passing `Some(2)` would restore the counter at 2. To keep the best steps by validation
-//! loss instead, record the loss with [`SaveOptions::with_metrics`] and select it by name with [`management::BestN`].
+//! [`LatestN`] kept. Passing `Some(2)` would restore the counter at 2. To keep the best steps by validation loss,
+//! record the loss with [`SaveOptions::with_metrics`] and select it by name with [`BestN`].
 //!
-//! [`CheckpointerOptions`] lets you choose [when to save](management::save_decision_policies) separately from
-//! [which steps to keep](management::preservation_policies). Each saved step has its own directory under `run`, named
-//! by [`StepNameFormat`]. [`management::StepMetadata`] describes one step, while [`management::RootMetadata`] applies
-//! to the whole run.
+//! [`CheckpointerOptions`] lets you choose [when to save](management#choosing-when-to-save) separately from
+//! [which checkpoints to keep](management#choosing-which-checkpoints-to-keep). Each saved step has its own directory
+//! under `run`, named by [`StepNameFormat`]. [`StepMetadata`] describes one step, while [`RootMetadata`] applies to
+//! the whole run.
 //!
 //! # What a Checkpoint Contains
 //!
@@ -210,7 +209,12 @@ pub use handlers::{
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata};
-pub use management::{Checkpointer, CheckpointerOptions};
+pub use management::{
+    AnyPreservationPolicy, AnySavePolicy, BestN, Checkpointer, CheckpointerOptions, ContinuousCheckpointingPolicy,
+    DecisionContext, EveryNSeconds, EveryNSteps, FixedIntervalPolicy, InitialSavePolicy, LatestN, MetricMode,
+    PreemptionCheckpointingPolicy, PreemptionSignal, PreservationPolicy, PreserveAll, RootMetadata, SaveDecisionPolicy,
+    SpecificStepsPolicy, StepMetadata,
+};
 pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};

@@ -85,8 +85,8 @@ impl SaveOptions {
         self
     }
 
-    /// Records named measurements for this checkpoint. For example, [`management::BestN`](crate::management::BestN) can
-    /// use a loss metric to decide which checkpoints to keep.
+    /// Records named measurements for this checkpoint. For example, [`BestN`](crate::BestN) can use a loss metric to
+    /// decide which checkpoints to keep.
     #[inline]
     pub fn with_metrics(mut self, metrics: BTreeMap<String, f64>) -> Self {
         self.metrics = Some(metrics);

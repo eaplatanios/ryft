@@ -28,10 +28,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ryft_checkpoints::management::StepMetadata;
 use ryft_checkpoints::{
     ArrayFormat, CheckpointError, Checkpointer, Context, ParameterHandler, ParameterizedHandler, SaveOptions,
-    XlaArrayHandler,
+    StepMetadata, XlaArrayHandler,
 };
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
@@ -494,9 +493,7 @@ mod tests {
     use ryft_xla::Platform;
 
     #[cfg(feature = "safetensors")]
-    use ryft_checkpoints::management::{FixedIntervalPolicy, LatestN};
-    #[cfg(feature = "safetensors")]
-    use ryft_checkpoints::{CheckpointerOptions, SafetensorsFormat};
+    use ryft_checkpoints::{CheckpointerOptions, FixedIntervalPolicy, LatestN, SafetensorsFormat};
 
     use super::*;
 

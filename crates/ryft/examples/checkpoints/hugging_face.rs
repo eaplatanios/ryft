@@ -18,9 +18,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft::checkpoints::management::LatestN;
 use ryft::checkpoints::{
-    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context, LatestN,
     SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
