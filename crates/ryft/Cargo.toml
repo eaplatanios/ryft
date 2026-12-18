@@ -32,6 +32,7 @@ pre-release-replacements = [
 ]
 
 [dependencies]
+ryft-checkpoints = { workspace = true, optional = true, features = ["safetensors"] }
 ryft-core.workspace = true
 ryft-cuda = { workspace = true, optional = true, features = ["collectives"] }
 ryft-kernels.workspace = true
@@ -43,18 +44,27 @@ ryft-rocm = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
-default = ["xla"]
+default = ["xla", "checkpoints"]
 
 # The `?` enables XLA support in optional crates only when their features are selected.
 xla = [
     "ryft-mlir",
     "ryft-pjrt",
     "ryft-xla",
+    "ryft-checkpoints?/xla",
     "ryft-cuda?/xla",
     "ryft-rocm?/xla",
     "ryft-triton?/xla",
 ]
+
+checkpoints = ["dep:ryft-checkpoints"]
+object-store = ["checkpoints", "ryft-checkpoints/object-store"]
+zarr = ["checkpoints", "ryft-checkpoints/zarr"]
+zstd = ["zarr", "ryft-checkpoints/zstd"]
 
 cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]
 rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
@@ -71,6 +81,21 @@ mps = ["xla", "ryft-xla/mps"]
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
 mosaic = ["xla", "dep:ryft-mosaic"]
 triton = ["dep:ryft-triton"]
+
+[[example]]
+name = "checkpoints_hugging_face"
+path = "examples/checkpoints/hugging_face.rs"
+required-features = ["checkpoints"]
+
+[[example]]
+name = "checkpoints_recovery"
+path = "examples/checkpoints/recovery.rs"
+required-features = ["checkpoints"]
+
+[[example]]
+name = "checkpoints_timing"
+path = "examples/checkpoints/timing.rs"
+required-features = ["zarr"]
 
 [[example]]
 name = "kernels_cutile"

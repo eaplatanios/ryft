@@ -4,6 +4,7 @@ members = [
     "crates/ryft",
     "crates/ryft-core",
     "crates/ryft-cuda",
+    "crates/ryft-checkpoints",
     "crates/ryft-kernels",
     "crates/ryft-macros",
     "crates/ryft-macros-tests",
@@ -36,6 +37,7 @@ include = [
 
 [workspace.dependencies]
 ryft = { path = "crates/ryft", version = "0.0.4", default-features = false }
+ryft-checkpoints = { path = "crates/ryft-checkpoints", version = "0.0.1", default-features = false }
 ryft-core = { path = "crates/ryft-core", version = "0.0.4", default-features = false }
 ryft-cuda = { path = "crates/ryft-cuda", version = "0.0.1", default-features = false }
 ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-features = false }
@@ -58,6 +60,7 @@ dyn-hash = "1.0.0"
 fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
+futures-util = "0.3.34"
 getrandom = "0.4.1"
 half = "2.7.1"
 hex = "0.4.3"
@@ -96,6 +99,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", default-features = false, features = ["rt"] }
 trybuild = "1.0.127"
 zip = "9.9.0"
+zstd = "0.14.5"
 
 [profile.test]
 debug = 0

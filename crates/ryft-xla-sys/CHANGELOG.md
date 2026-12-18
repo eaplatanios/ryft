@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added distributed runtime bindings for atomic counter increments and recursive key deletion.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

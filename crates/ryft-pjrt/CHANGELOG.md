@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `DistributedRuntimeClient::key_value_increment` and `DistributedRuntimeClient::key_value_delete` to count
+  readers and reclaim coordination entries once all readers have finished.
+
 ### Changed
 
 - `ExecutionFence` now publishes one result after native cleanup so polling and blocking waiters can observe completion

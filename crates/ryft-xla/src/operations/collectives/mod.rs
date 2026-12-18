@@ -358,9 +358,10 @@ mod tests {
 
     use ryft_core::{
         Array as CoreArray, ArrayOperation, CollectiveOptions, DataType, Device, DeviceMesh, DomainTracingContext,
-        Error as CoreError, MeshAxis, MeshAxisType, ParallelAllGather, ParallelAllGatherOutputVariance,
-        ParallelAllToAll, ParallelPermute, ParallelSumScatter, Shape, ShardMapBoundary, ShardMapOptions, Sharding,
-        ShardingDimension, Typed, ValueProjection, shard_map,
+        Error as CoreError, LinearizationTracer, MeshAxis, MeshAxisType, ParallelAllGather,
+        ParallelAllGatherOutputVariance, ParallelAllToAll, ParallelPermute, ParallelSumScatter, ProjectedValue, Shape,
+        ShardMapBoundary, ShardMapOptions, Sharding, ShardingDimension, Typed, ValueProjection,
+        differentiate_in_parent_at, shard_map,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, Program};
@@ -369,6 +370,7 @@ mod tests {
     use crate::lowering::tests::{dynamic_dimension, static_sharded_array_type, test_manual_mesh};
     use crate::operations::Operation;
     use crate::operations::tests::execute_inputs_on_cpu_devices;
+    use crate::sessions::tests::read_sharded_f32_array;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayTracer, CompilationOptions, ExecutionArguments, FromPjrt, LowerableOperation, LoweringOptions,
@@ -445,6 +447,64 @@ mod tests {
             session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
         let output = session.execute_using_arrays(&program, vec![input])?.remove(0);
         Ok(CoreArray::from_logical_bytes(output.r#type().into_owned(), &output.copy_to_host_bytes()?)?)
+    }
+
+    /// Local array passed to a collective while linearizing its `shard_map` body.
+    type LinearizedArray = ProjectedValue<ArrayType, LinearizationTracer<DomainTracingContext<Session>>>;
+
+    /// Executes a tiled collective and its pullback over groups `[0, 2]` and `[3, 1]` on four CPU devices. Both global
+    /// arrays are sharded on the leading dimension. The primal and input cotangent are returned in mesh order.
+    fn execute_grouped_collective_vjp_on_cpu(
+        input_shape: &[usize],
+        output_shape: &[usize],
+        collective: fn(LinearizedArray, CollectiveOptions) -> Result<LinearizedArray, ProgramError>,
+    ) -> Result<(Vec<f32>, Vec<f32>), Error> {
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build()?;
+        let mesh = test_manual_mesh("x", 4);
+        let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?;
+        let device_mesh = DeviceMesh::new(mesh.clone(), devices)?;
+        let mut dimensions = vec![ShardingDimension::replicated(); input_shape.len()];
+        dimensions[0] = ShardingDimension::sharded(["x"]);
+        let sharding = Sharding::new(mesh.clone(), dimensions)?;
+        let input_type = static_sharded_array_type(DataType::F32, input_shape, sharding.clone());
+        let output_type = static_sharded_array_type(DataType::F32, output_shape, sharding.clone());
+        let (_, program) = DomainTracingContext::<Session>::trace(
+            |inputs: Vec<Tracer>| {
+                let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
+                let seed = ValueProjection::<ArrayType>::into_projected(inputs[1].clone())?;
+                let (primal, cotangent) = shard_map(
+                    |(input, seed): (ArrayTracer, ArrayTracer)| {
+                        let options = CollectiveOptions::tiled().with_axis_index_groups(vec![vec![0, 2], vec![3, 1]]);
+                        let (primal, pullback) = differentiate_in_parent_at(input).vjp(|x| collective(x, options))?;
+                        Ok((primal, pullback.apply_materialized(seed)?))
+                    },
+                    (input, seed),
+                    mesh,
+                    (sharding.clone(), sharding.clone()),
+                    (sharding.clone(), sharding),
+                    ShardMapOptions::new(),
+                )?;
+                Ok(vec![primal.into_value(), cotangent.into_value()])
+            },
+            vec![Type::Array(input_type.clone()), Type::Array(output_type.clone())],
+        )?;
+
+        // Give each rank distinct consecutive inputs and seeds so reversing the second group changes both results.
+        let inputs = [&input_type, &output_type]
+            .into_iter()
+            .map(|r#type| {
+                let values = (1..=r#type.element_count()?.unwrap()).map(|i| i as f32).collect::<Vec<_>>();
+                Array::from_host_buffer(&session, r#type.clone(), device_mesh.clone(), None, values_to_bytes(&values))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let program =
+            session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
+        let outputs = session.execute_using_arrays(&program, inputs)?;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].r#type().as_ref(), &output_type);
+        assert_eq!(outputs[1].r#type().as_ref(), &input_type);
+        Ok((read_sharded_f32_array(&outputs[0]), read_sharded_f32_array(&outputs[1])))
     }
 
     #[test]
@@ -924,6 +984,66 @@ mod tests {
                 ],
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowering_context_replica_groups_execute_all_gather_pullback() -> Result<(), Error> {
+        let (primal, cotangent) = execute_grouped_collective_vjp_on_cpu(&[8], &[16], |x, options| {
+            x.parallel_all_gather_with_options("x", 0, options, ParallelAllGatherOutputVariance::Varying)
+        })?;
+        assert_eq!(primal, [1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 3.0, 4.0, 1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 3.0, 4.0]);
+        assert_eq!(cotangent, [10.0, 12.0, 22.0, 24.0, 14.0, 16.0, 18.0, 20.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowering_context_replica_groups_execute_sum_scatter_pullback() -> Result<(), Error> {
+        let (primal, cotangent) = execute_grouped_collective_vjp_on_cpu(&[16, 2], &[8, 2], |x, options| {
+            x.parallel_sum_scatter_with_options("x", 0, options)
+        })?;
+        assert_eq!(
+            primal,
+            [18.0, 20.0, 22.0, 24.0, 42.0, 44.0, 46.0, 48.0, 26.0, 28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0]
+        );
+        assert_eq!(
+            cotangent,
+            [
+                [1.0, 2.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0],
+                [13.0, 14.0, 15.0, 16.0, 5.0, 6.0, 7.0, 8.0],
+                [1.0, 2.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0],
+                [13.0, 14.0, 15.0, 16.0, 5.0, 6.0, 7.0, 8.0],
+            ]
+            .as_flattened(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowering_context_replica_groups_execute_all_to_all_pullback() -> Result<(), Error> {
+        let (primal, cotangent) = execute_grouped_collective_vjp_on_cpu(&[16, 2], &[8, 4], |x, options| {
+            x.parallel_all_to_all_with_options("x", 0, 1, options)
+        })?;
+        assert_eq!(
+            primal,
+            [
+                [1.0, 2.0, 17.0, 18.0, 3.0, 4.0, 19.0, 20.0],
+                [29.0, 30.0, 13.0, 14.0, 31.0, 32.0, 15.0, 16.0],
+                [5.0, 6.0, 21.0, 22.0, 7.0, 8.0, 23.0, 24.0],
+                [25.0, 26.0, 9.0, 10.0, 27.0, 28.0, 11.0, 12.0],
+            ]
+            .as_flattened(),
+        );
+        assert_eq!(
+            cotangent,
+            [
+                [1.0, 2.0, 5.0, 6.0, 17.0, 18.0, 21.0, 22.0],
+                [27.0, 28.0, 31.0, 32.0, 11.0, 12.0, 15.0, 16.0],
+                [3.0, 4.0, 7.0, 8.0, 19.0, 20.0, 23.0, 24.0],
+                [25.0, 26.0, 29.0, 30.0, 9.0, 10.0, 13.0, 14.0],
+            ]
+            .as_flattened(),
+        );
         Ok(())
     }
 

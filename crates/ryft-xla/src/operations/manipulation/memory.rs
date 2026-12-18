@@ -45,9 +45,22 @@ mod tests {
         // A round trip to host memory and back, surrounded by computation, lowers to one `annotate_device_placement`
         // custom call per transfer, carrying the destination kind in the `_xla_buffer_placement` frontend attribute.
         // This includes the transfer back to device memory, which looks like an identity but which `HostOffloader`
-        // needs to see. The program mirrors the JAX example in
-        // `python/scripts/dump_transfer_to_memory_mlir_from_jax.py`, and the asserted custom calls are identical,
-        // byte for byte, to the ones JAX emits for it.
+        // needs to see. JAX 0.12.0.1 elides both transfers when lowering for CPU. To reproduce both calls on a CPU
+        // machine, lower for TPU. The multiplications keep JAX from folding transfers at the function boundary into
+        // `mhlo.memory_kind` attributes.
+        //
+        // ```python
+        // import jax
+        // import jax.numpy as jnp
+        //
+        // def round_trip(x):
+        //     on_host = jax.device_put(x * x, jax.memory.Space.Host)
+        //     back = jax.device_put(on_host, jax.memory.Space.Device)
+        //     return back * back
+        //
+        // traced = jax.jit(round_trip).trace(jnp.zeros((4,), jnp.float32))
+        // print(traced.lower(lowering_platforms=("tpu",)).as_text())
+        // ```
         let program = trace_with_context(
             |_, x: ArrayTracer| {
                 let y = x.clone() * x;

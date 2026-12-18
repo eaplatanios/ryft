@@ -39,7 +39,7 @@ upstream C API symbols are available through `ryft_xla_sys::bindings`; custom di
 - A dialect registration shim should follow existing `MLIR_DECLARE_CAPI_DIALECT_REGISTRATION` /
   `MLIR_DEFINE_CAPI_DIALECT_REGISTRATION` usage and feed the safe typed `DialectHandle` constructor.
 
-## Verify The Native Boundary
+## Verify the Native Boundary
 
 Build or otherwise obtain the artifact containing the new symbols before running the safe wrapper tests. Exercise
 registration and affected constructors/accessors through a downstream Rust consumer linked against that artifact,
