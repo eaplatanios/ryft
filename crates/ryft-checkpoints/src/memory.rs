@@ -122,34 +122,35 @@ pub(crate) enum Budget {
 
 impl Budget {
     /// Returns the total capacity of an empty pool.
-    pub(crate) fn capacity(self, operation: &CheckpointOperationContext) -> usize {
-        self.available(operation.memory_limits(), [0; 3])
+    pub(crate) fn capacity(self, context: &CheckpointOperationContext) -> usize {
+        self.available(context.memory_limits(), [0; 3])
     }
 
     /// Returns the largest buffer this worker can reserve while keeping its current buffers. Other workers' buffers
     /// affect when the reservation can succeed, never how a transfer is split.
-    pub(crate) fn limit(self, operation: &CheckpointOperationContext) -> usize {
-        if self.capacity(operation) == usize::MAX {
+    pub(crate) fn limit(self, context: &CheckpointOperationContext) -> usize {
+        if self.capacity(context) == usize::MAX {
             return usize::MAX;
         }
 
-        let limits = operation.memory_limits();
+        let limits = context.memory_limits();
         let usage = limits.pool.usage.lock().expect("the checkpoint memory pool was poisoned");
         self.available(limits, usage.held(thread::current().id()))
     }
 
-    /// Reserves all the temporary bytes for a unit of work before allocating any of them. Waiters periodically poll
-    /// for cancellation because a worker holding memory can still be blocked on I/O.
+    /// Reserves all the temporary bytes for a unit of work before allocating any of them. Keep the returned guard
+    /// alive while the buffers are in use. Dropping it returns the bytes to the pool and wakes waiting workers.
+    /// Waiters periodically poll for cancellation because a worker holding memory can still be blocked on I/O.
     pub(crate) fn reserve(
         self,
-        operation: &CheckpointOperationContext,
+        context: &CheckpointOperationContext,
         bytes: usize,
     ) -> Result<Reservation, CheckpointError> {
-        operation.check_cancellation()?;
-        let allocation = if bytes == 0 || self.capacity(operation) == usize::MAX {
+        context.check_cancellation()?;
+        let allocation = if bytes == 0 || self.capacity(context) == usize::MAX {
             None
         } else {
-            let limits = operation.memory_limits();
+            let limits = context.memory_limits();
             let owner = thread::current().id();
             let pool = &limits.pool;
             let mut usage = pool.usage.lock().expect("the checkpoint memory pool was poisoned");
@@ -169,7 +170,7 @@ impl Budget {
                     .released
                     .wait_timeout(usage, Duration::from_millis(20))
                     .expect("the checkpoint memory pool was poisoned");
-                operation.check_cancellation()?;
+                context.check_cancellation()?;
             }
 
             for &index in self.indices() {
@@ -180,7 +181,7 @@ impl Budget {
             Some((pool.clone(), owner, self, bytes))
         };
 
-        Ok(Reservation { allocation, _statistics: operation.statistics().reserve(bytes) })
+        Ok(Reservation { allocation, _statistics: context.statistics().reserve(bytes) })
     }
 
     /// Returns the applicable indices into [`MemoryLimits`].
@@ -287,29 +288,37 @@ mod tests {
     fn test_memory_limits_with_read_bytes() {
         let limits = MemoryLimits::new().with_read_bytes(8);
         assert_eq!(limits.read_bytes(), 8);
-        let operation = CheckpointOperationContext::from(limits);
-        let buffer = Budget::Read.reserve(&operation, 6).unwrap();
-        assert_eq!(Budget::Read.limit(&operation), 2);
-        assert_eq!(Budget::Write.limit(&operation), usize::MAX);
+        let context = CheckpointOperationContext::from(limits);
+
+        // Keep six bytes in use while checking how much space another read can claim.
+        let buffer = Budget::Read.reserve(&context, 6).unwrap();
+        assert_eq!(Budget::Read.limit(&context), 2);
+        assert_eq!(Budget::Write.limit(&context), usize::MAX);
         assert!(matches!(
-            Budget::Read.reserve(&operation, 3),
+            Budget::Read.reserve(&context, 3),
             Err(CheckpointError::InvalidArgument { message })
                 if message == "the checkpoint buffer needs 3 bytes but its limit allows 2",
         ));
+
+        // Release the buffer before checking that the full read budget is available again.
         drop(buffer);
-        assert_eq!(Budget::Read.limit(&operation), 8);
+        assert_eq!(Budget::Read.limit(&context), 8);
     }
 
     #[test]
     fn test_memory_limits_with_write_bytes() {
         let limits = MemoryLimits::new().with_read_bytes(8).with_write_bytes(6);
         assert_eq!(limits.write_bytes(), 6);
-        let operation = CheckpointOperationContext::from(limits);
-        let _part = Budget::Write.reserve(&operation, 2).unwrap();
-        let _staged = Budget::Staging.reserve(&operation, 4).unwrap();
-        assert_eq!(Budget::Write.limit(&operation), 0);
-        assert_eq!(Budget::Read.limit(&operation), 4);
-        assert_eq!(Budget::Staging.limit(&operation), 0);
+        let context = CheckpointOperationContext::from(limits);
+
+        // Keep the writer's current part in memory while staging the next chunk.
+        let _part = Budget::Write.reserve(&context, 2).unwrap();
+
+        // Staging uses both budgets. Hold both reservations while checking the remaining capacity.
+        let _staged = Budget::Staging.reserve(&context, 4).unwrap();
+        assert_eq!(Budget::Write.limit(&context), 0);
+        assert_eq!(Budget::Read.limit(&context), 4);
+        assert_eq!(Budget::Staging.limit(&context), 0);
     }
 
     #[test]
@@ -319,12 +328,16 @@ mod tests {
 
         #[cfg(feature = "xla")]
         {
-            let operation = CheckpointOperationContext::from(limits);
-            let _upload = Budget::Upload.reserve(&operation, 6).unwrap();
-            assert_eq!(Budget::Read.limit(&operation), 10);
-            assert_eq!(Budget::Download.limit(&operation), 2);
-            let _download = Budget::Download.reserve(&operation, 2).unwrap();
-            assert_eq!(Budget::Upload.limit(&operation), 0);
+            let context = CheckpointOperationContext::from(limits);
+
+            // An upload holds space in both the read and transfer budgets until the device has the data.
+            let _upload = Budget::Upload.reserve(&context, 6).unwrap();
+            assert_eq!(Budget::Read.limit(&context), 10);
+            assert_eq!(Budget::Download.limit(&context), 2);
+
+            // A concurrent download uses the last two bytes of the shared transfer budget.
+            let _download = Budget::Download.reserve(&context, 2).unwrap();
+            assert_eq!(Budget::Upload.limit(&context), 0);
         }
     }
 
@@ -332,8 +345,10 @@ mod tests {
     fn test_budget_reserve_panic() {
         let limits = MemoryLimits::new().with_read_bytes(8);
         let result = catch_unwind(|| {
-            let operation = CheckpointOperationContext::from(limits.clone());
-            let _buffer = Budget::Read.reserve(&operation, 8).unwrap();
+            let context = CheckpointOperationContext::from(limits.clone());
+
+            // Leave the entire budget reserved so unwinding must release it.
+            let _buffer = Budget::Read.reserve(&context, 8).unwrap();
             panic!("interrupted conversion")
         });
         assert!(result.is_err());
@@ -370,6 +385,8 @@ mod tests {
         let cancellation = canceled.cancel();
         let result = canceled.result(timeout);
         let blocked = first.result(Some(Duration::ZERO));
+
+        // Unblock both loads before the assertions. If one fails, dropping the responses joins the waiting workers.
         drop(held);
         assert_eq!(saved, Ok(()));
         assert_eq!(cancellation, Cancellation::Requested);
@@ -385,18 +402,24 @@ mod tests {
     #[test]
     fn test_budget_reserve_cancel_waiter() {
         let limits = MemoryLimits::new().with_read_bytes(8);
-        let operation = CheckpointOperationContext::from(limits.clone());
-        let held = Budget::Read.reserve(&operation, 8).unwrap();
+        let context = CheckpointOperationContext::from(limits.clone());
+
+        // Hold all eight bytes so the worker must wait for space or observe cancellation.
+        let held = Budget::Read.reserve(&context, 8).unwrap();
         let (signal, ready) = sync_channel(1);
-        let mut response = AsyncResponse::spawn("load", "weights", &operation, move |operation| {
+        let mut response = AsyncResponse::spawn("load", "weights", &context, move |context| {
             signal.send(()).unwrap();
-            Budget::Read.reserve(operation, 1).map(drop)
+
+            // The test only needs the result of waiting. Release the byte immediately if the request succeeds.
+            Budget::Read.reserve(context, 1).map(drop)
         })
         .unwrap();
 
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(response.cancel(), Cancellation::Requested);
         let result = response.result(Some(Duration::from_secs(10)));
+
+        // Release the test's reservation so any remaining allocation would belong to the canceled worker.
         drop(held);
         assert_eq!(result, Err(CheckpointError::Cancelled));
         assert!(limits.pool.usage.lock().unwrap().owners.is_empty());

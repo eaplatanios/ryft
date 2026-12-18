@@ -16,7 +16,8 @@
 //!
 //! If you already have all the arrays, call [`write_safetensors`]. To produce one array at a time, pass their names and
 //! types to [`stream_safetensors`] so it can write the header before requesting any data. [`SafetensorsFormat`] uses
-//! the same layout for a checkpointable in a Ryft checkpoint directory.
+//! the same layout for a checkpointable in a Ryft checkpoint directory. It writes dense little-endian data directly
+//! from the array and gathers other layouts in pieces that fit the [write budget](crate::MemoryLimits).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -32,13 +33,13 @@ use serde::de::{Error as DeserializationError, MapAccess, Visitor};
 
 use ryft_core::{Array, Typed};
 
-use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
+use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, write_little_endian_bytes};
 use crate::filesystems::{read_buffer, read_ranges};
 use crate::formats::{read_array_range, validate_shard_write};
 use crate::paths::is_child_name;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileReader,
-    MultiprocessingOptions, SeekableFileWriter, ShardWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
+    CheckpointPath, FileReader, MultiprocessingOptions, SeekableFileWriter, ShardWriter,
 };
 
 /// Header key reserved for the file's string metadata.
@@ -129,9 +130,8 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
     /// disagrees with the declared data type and shape, a gap in the ranges or an overlap.
     pub fn from_reader<S: Into<String>>(mut reader: R, source: S) -> Result<Self, CheckpointError> {
         let source = source.into();
-        let file_byte_count = reader
-            .seek(SeekFrom::End(0))
-            .map_err(|error| CheckpointError::Io { path: source.clone(), message: error.to_string() })?;
+        let file_byte_count =
+            reader.seek(SeekFrom::End(0)).map_err(|error| CheckpointError::from_stream_error(&source, error))?;
         if file_byte_count < 8 {
             return Err(CheckpointError::InvalidHeader {
                 message: format!(
@@ -144,7 +144,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         reader
             .seek(SeekFrom::Start(0))
             .and_then(|_| reader.read_exact(&mut header_byte_count))
-            .map_err(|error| CheckpointError::Io { path: source.clone(), message: error.to_string() })?;
+            .map_err(|error| CheckpointError::from_stream_error(&source, error))?;
         let header_byte_count = u64::from_le_bytes(header_byte_count);
         validate_header_size(header_byte_count)?;
         if header_byte_count > file_byte_count - 8 {
@@ -160,7 +160,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         let mut header_bytes = vec![0u8; header_byte_count as usize];
         reader
             .read_exact(&mut header_bytes)
-            .map_err(|error| CheckpointError::Io { path: source.clone(), message: error.to_string() })?;
+            .map_err(|error| CheckpointError::from_stream_error(&source, error))?;
         let header: Header = serde_json::from_slice(&header_bytes)
             .map_err(|error| CheckpointError::InvalidHeader { message: error.to_string() })?;
 
@@ -252,15 +252,22 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
     fn read_file_ranges(&self, ranges: &[Range<u64>], bytes: &mut [u8]) -> Result<(), CheckpointError> {
         let mut offsets = ranges.iter().cloned();
         match &self.reader {
-            SafetensorsReader::Path(path) if ranges.len() == 1 => path.read_range_into(ranges[0].start, bytes),
-            SafetensorsReader::Path(path) => path.read_ranges_into(&mut offsets, bytes),
+            SafetensorsReader::Path(path) => {
+                path.operation_context().check_cancellation()?;
+                if ranges.len() == 1 {
+                    path.read_range_into(ranges[0].start, bytes)
+                } else {
+                    path.read_ranges_into(&mut offsets, bytes)
+                }
+            }
             SafetensorsReader::Cursor(reader) => {
                 let mut reader = reader.lock().expect("the checkpoint reader lock was poisoned");
                 for request in read_ranges(Path::new(&self.source), &mut offsets, bytes) {
                     let (range, buffer) = request?;
-                    reader.seek(SeekFrom::Start(range.start)).and_then(|_| reader.read_exact(buffer)).map_err(
-                        |error| CheckpointError::Io { path: self.source.clone(), message: error.to_string() },
-                    )?;
+                    reader
+                        .seek(SeekFrom::Start(range.start))
+                        .and_then(|_| reader.read_exact(buffer))
+                        .map_err(|error| CheckpointError::from_stream_error(&self.source, error))?;
                 }
                 Ok(())
             }
@@ -403,6 +410,8 @@ impl IndexedSafetensorsCheckpoint {
         }
         let index: SafetensorsIndex = serde_json::from_slice(&bytes)
             .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
+
+        // The index owns its strings. Free the JSON buffer before allocating the shard and array tables.
         drop(bytes);
 
         // JSON key order must not change the logical offsets recorded by a manifest.
@@ -412,6 +421,7 @@ impl IndexedSafetensorsCheckpoint {
         let mut indices = HashMap::with_capacity(index.weight_map.len());
         let mut offset = 0u64;
         for file in files {
+            path.operation_context().check_cancellation()?;
             if !is_child_name(file) {
                 return Err(CheckpointError::InvalidFile {
                     path: path.to_string(),
@@ -542,36 +552,14 @@ pub fn write_safetensors<W: Write>(
 /// Once writing starts, any failure can leave a partial file. Errors from `produce` propagate unchanged. A type
 /// mismatch returns [`CheckpointError::InvalidArray`], an invalid element encoding returns [`CheckpointError::Program`]
 /// and a write or flush failure returns [`CheckpointError::Io`].
+#[inline]
 pub fn stream_safetensors<'o, W: Write, F: FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>>(
     mut writer: W,
     specifications: &[ArraySpecification],
     metadata: &BTreeMap<String, String>,
     mut produce: F,
 ) -> Result<(), CheckpointError> {
-    write_header(&mut writer, specifications, metadata)?;
-
-    for (index, specification) in specifications.iter().enumerate() {
-        let (name, array_type) = (specification.name(), specification.r#type());
-        let array = produce(index)?;
-        if array.r#type().as_ref() != array_type {
-            return Err(CheckpointError::InvalidArray {
-                name: name.to_string(),
-                message: format!(
-                    "the produced array has type `{}` but its specification has type `{}`",
-                    array.r#type(),
-                    array_type,
-                ),
-            });
-        }
-
-        writer
-            .write_all(&little_endian_bytes(&array)?)
-            .map_err(|error| CheckpointError::Io { path: "writer".to_string(), message: error.to_string() })?;
-    }
-
-    writer
-        .flush()
-        .map_err(|error| CheckpointError::Io { path: "writer".to_string(), message: error.to_string() })
+    write_arrays(&CheckpointOperationContext::detached(), &mut writer, specifications, metadata, &mut produce)
 }
 
 /// An [`ArrayFormat`] that stores all arrays of a checkpointable in one file named [`Self::FILE_NAME`].
@@ -605,7 +593,7 @@ impl ArrayFormat for SafetensorsFormat {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let mut writer = directory.join(Self::FILE_NAME).writer()?;
-        stream_safetensors(&mut writer, specifications, &BTreeMap::new(), produce)?;
+        write_arrays(directory.operation_context(), &mut writer, specifications, &BTreeMap::new(), produce)?;
         writer.finish()
     }
 
@@ -643,7 +631,7 @@ impl ArrayFormat for SafetensorsFormat {
         let data_offset = if primary {
             let mut header = path.shared_writer()?;
             let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
-            let offset = write_header(&mut header, &specifications, &BTreeMap::new())?;
+            let offset = write_header(directory.operation_context(), &mut header, &specifications, &BTreeMap::new())?;
             header.finish()?;
             Some(offset)
         } else {
@@ -670,12 +658,11 @@ impl ArrayFormat for SafetensorsFormat {
         // in the same order used to compute the header offsets.
         let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
         let mut writer = directory.join(Self::FILE_NAME).writer()?;
-        write_header(&mut writer, &specifications, &BTreeMap::new())?;
+        let context = directory.operation_context();
+        write_header(context, &mut writer, &specifications, &BTreeMap::new())?;
         for array in checkpoint.arrays() {
-            read_array_range(checkpoint, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
-                writer
-                    .write_all(bytes)
-                    .map_err(|error| CheckpointError::Io { path: array.name().to_string(), message: error.to_string() })
+            read_array_range(context, checkpoint, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
+                writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(array.name(), error))
             })?;
         }
 
@@ -776,6 +763,8 @@ struct SafetensorsShardWriter {
 
 impl ShardWriter for SafetensorsShardWriter {
     fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError> {
+        self.path.operation_context().check_cancellation()?;
+
         validate_shard_write(index, offset, bytes, self.ranges.get(index).map(|range| range.end - range.start))?;
 
         // A peer can open its writer before the primary writes the header. By the first write, preparation has finished
@@ -849,9 +838,32 @@ fn deserialize_weight_map<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(WeightMapVisitor)
 }
 
+/// Streams one file in specification order, using the checkpoint's memory limits when called by [`SafetensorsFormat`].
+fn write_arrays<'o>(
+    context: &CheckpointOperationContext,
+    writer: &mut dyn Write,
+    specifications: &[ArraySpecification],
+    metadata: &BTreeMap<String, String>,
+    produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
+) -> Result<(), CheckpointError> {
+    write_header(context, writer, specifications, metadata)?;
+
+    for (index, specification) in specifications.iter().enumerate() {
+        context.check_cancellation()?;
+        let array = produce(index)?;
+        specification.validate_array(&array)?;
+        write_little_endian_bytes(context, &array, |_, bytes| {
+            writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error("writer", error))
+        })?;
+    }
+
+    writer.flush().map_err(|error| CheckpointError::from_stream_error("writer", error))
+}
+
 /// Checks the specifications and padded header size before writing the length and JSON. Returns the file offset of the
 /// data section.
 fn write_header(
+    context: &CheckpointOperationContext,
     writer: &mut dyn Write,
     specifications: &[ArraySpecification],
     metadata: &BTreeMap<String, String>,
@@ -865,6 +877,7 @@ fn write_header(
     // before producing the first array.
     let mut offset = 0u64;
     for specification in specifications {
+        context.check_cancellation()?;
         let (name, array_type) = (specification.name(), specification.r#type());
         let data_type = array_type.data_type();
         let tag = data_type_tag(data_type).ok_or_else(|| CheckpointError::InvalidArray {
@@ -908,7 +921,7 @@ fn write_header(
     writer
         .write_all(&(header_bytes.len() as u64).to_le_bytes())
         .and_then(|_| writer.write_all(&header_bytes))
-        .map_err(|error| CheckpointError::Io { path: "writer".to_string(), message: error.to_string() })?;
+        .map_err(|error| CheckpointError::from_stream_error("writer", error))?;
 
     Ok(8 + header_byte_count as u64)
 }
@@ -937,6 +950,8 @@ mod tests {
     use crate::arrays::tests::test_checkpoint;
     use crate::tests::RecordingFileSystem;
 
+    #[cfg(feature = "object-store")]
+    use crate::MemoryLimits;
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
 
@@ -1553,5 +1568,20 @@ mod tests {
         assert_eq!(SafetensorsFormat.write_from_checkpoint(&directory, &valid, 2, &primary), Ok(()));
         let mask = SafetensorsFormat.open(&directory).unwrap().read("mask");
         assert_eq!(mask, Ok(Array::vector(vec![false, true, false]).unwrap()));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_safetensors_format_write_from_checkpoint_with_memory_limit() {
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
+        let directory = test_object_store_root().with_operation_context(&context);
+        let checkpoint = test_checkpoint();
+        let format = SafetensorsFormat;
+        let result = format.write_from_checkpoint(&directory, &checkpoint, 64, &MultiprocessingOptions::default());
+        assert_eq!(result, Ok(()));
+
+        let restored = format.open(&directory).unwrap();
+        assert_eq!(restored.read("stack"), checkpoint.read("stack"));
+        assert_eq!(restored.read("scalar"), Ok(Array::scalar(7u8).unwrap()));
     }
 }

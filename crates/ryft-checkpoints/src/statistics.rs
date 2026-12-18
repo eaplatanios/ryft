@@ -1,9 +1,9 @@
 //! Measure how much time a checkpoint takes and how much data this process transfers.
 //!
 //! Register a callback with [`Context::with_statistics`](crate::Context::with_statistics) to receive one
-//! [report](CheckpointStatistics) per operation. A checkpointer](crate::Checkpointer) includes the save decision,
-//! publication and retention in the same report. The operation's paths and workers share its counters. Any separate
-//! save or load that a handler starts has its own counters, even if the calls run on the same thread.
+//! [report](CheckpointStatistics) per operation. A [`Checkpointer`](crate::Checkpointer) includes the
+//! save decision, publication and retention in the same report. Paths and workers share counters through the
+//! [`CheckpointOperationContext`]. A nested save or load gets its own counters, even on the same thread.
 //!
 //! The callback runs once the caller and any worker have finished their work. Either thread may finish last. Keep the
 //! callback short, for example by sending the report to a channel. If the callback unwinds, Ryft catches the panic
@@ -338,7 +338,7 @@ impl Recorder {
         });
     }
 
-    /// Tracks this reservation alongside other allocations made by the same operation.
+    /// Counts these bytes toward the operation's memory usage until the returned guard is dropped.
     pub(crate) fn reserve(&self, bytes: usize) -> Reservation {
         self.update(|report| {
             report.reserved_bytes += bytes;
@@ -519,12 +519,12 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_operation() {
         let (sender, receiver) = channel();
-        let report = measure(|outer| {
+        let report = measure(|outer_context| {
             let nested = Statistics::new(move |report| sender.send(report).unwrap());
             nested
-                .measure(CheckpointOperation::Load, Some(4), &MemoryLimits::new(), |inner| {
-                    inner.statistics().record_read(1, 10);
-                    outer.statistics().record_write();
+                .measure(CheckpointOperation::Load, Some(4), &MemoryLimits::new(), |inner_context| {
+                    inner_context.statistics().record_read(1, 10);
+                    outer_context.statistics().record_write();
                     Ok(())
                 })
                 .unwrap();
@@ -542,13 +542,13 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_step() {
         assert_eq!(measure(|_| {}).step(), None);
-        assert_eq!(measure(|operation| operation.statistics().set_step(8)).step(), Some(8));
+        assert_eq!(measure(|context| context.statistics().set_step(8)).step(), Some(8));
     }
 
     #[test]
     fn test_checkpoint_statistics_outcome() {
         assert_eq!(measure(|_| {}).outcome(), CheckpointOutcome::Completed);
-        assert_eq!(measure(|operation| operation.statistics().skip()).outcome(), CheckpointOutcome::Skipped);
+        assert_eq!(measure(|context| context.statistics().skip()).outcome(), CheckpointOutcome::Skipped);
 
         let (sender, receiver) = channel();
         let statistics = Statistics::new(move |report| sender.send(report).unwrap());
@@ -558,8 +558,8 @@ mod tests {
         assert_eq!(result, Err(CheckpointError::Cancelled));
         assert_eq!(receiver.try_recv().unwrap().outcome(), CheckpointOutcome::Cancelled);
 
-        let result = statistics.measure(CheckpointOperation::Delete, Some(3), &MemoryLimits::new(), |operation| {
-            Worker::<()>::spawn("test", "path", operation, |_| panic!("worker failed"))
+        let result = statistics.measure(CheckpointOperation::Delete, Some(3), &MemoryLimits::new(), |context| {
+            Worker::<()>::spawn("test", "path", context, |_| panic!("worker failed"))
         });
         assert_eq!(
             result.unwrap().join(),
@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_blocking_time() {
         // Even when the worker finishes first, submission continues until the caller returns.
-        let report = measure(|operation| {
-            let work = operation.statistics().background(|| Ok(3));
+        let report = measure(|context| {
+            let work = context.statistics().background(|| Ok(3));
             assert_eq!(work(), Ok(3));
         });
         assert_eq!(report.blocking_time(), Duration::from_millis(2));
@@ -603,17 +603,17 @@ mod tests {
 
     #[test]
     fn test_checkpoint_statistics_barrier_time() {
-        let report = measure(|operation| {
-            operation.statistics().record_barrier(Duration::from_micros(100));
-            operation.statistics().record_barrier(Duration::from_micros(200));
+        let report = measure(|context| {
+            context.statistics().record_barrier(Duration::from_micros(100));
+            context.statistics().record_barrier(Duration::from_micros(200));
         });
         assert_eq!(report.barrier_time(), Duration::from_micros(300));
     }
 
     #[test]
     fn test_checkpoint_statistics_publication_time() {
-        let report = measure(|operation| {
-            let recorder = operation.statistics();
+        let report = measure(|context| {
+            let recorder = context.statistics();
             recorder.publication(|| recorder.record_barrier(Duration::from_micros(300)));
         });
         assert_eq!(report.publication_time(), Duration::from_millis(1));
@@ -622,8 +622,8 @@ mod tests {
 
     #[test]
     fn test_checkpoint_statistics_retention_time() {
-        let report = measure(|operation| {
-            let recorder = operation.statistics();
+        let report = measure(|context| {
+            let recorder = context.statistics();
             recorder.retention(|| assert!(recorder.enabled()));
         });
         assert_eq!(report.retention_time(), Duration::from_millis(1));
@@ -637,8 +637,8 @@ mod tests {
         path.write(b"01234567").unwrap();
 
         let mut bytes = [0; 6];
-        let report = measure(|operation| {
-            let path = path.clone().with_operation_context(operation);
+        let report = measure(|context| {
+            let path = path.clone().with_operation_context(context);
             path.read_ranges_into(&mut [0..2, 2..4, 6..8].into_iter(), &mut bytes).unwrap();
         });
         assert_eq!(&bytes, b"012367");
@@ -654,8 +654,8 @@ mod tests {
         let path = CheckpointPath::new(filesystem, temporary.path().join("failed"));
         let (sender, receiver) = channel();
         let statistics = Statistics::new(move |report| sender.send(report).unwrap());
-        let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |operation| {
-            path.clone().with_operation_context(operation).write(b"incomplete")
+        let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |context| {
+            path.clone().with_operation_context(context).write(b"incomplete")
         });
         assert_eq!(result, Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() }));
 
@@ -672,9 +672,9 @@ mod tests {
         path.write(b"1234").unwrap();
 
         // Only reads made through the operation's path contribute, even when a helper thread reads the file.
-        let report = measure(|operation| {
+        let report = measure(|context| {
             assert_eq!(path.read(), Ok(b"1234".to_vec()));
-            let path = path.with_operation_context(operation);
+            let path = path.with_operation_context(context);
             thread::scope(|scope| {
                 assert_eq!(scope.spawn(|| path.read()).join().unwrap(), Ok(b"1234".to_vec()));
             });
@@ -689,8 +689,8 @@ mod tests {
     fn test_checkpoint_statistics_bytes_written() {
         let temporary = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(temporary.path().join("numbers"));
-        let report = measure(|operation| {
-            let path = path.clone().with_operation_context(operation);
+        let report = measure(|context| {
+            let path = path.clone().with_operation_context(context);
             let mut writer = path.writer().unwrap();
             writer.write_all(b"01").unwrap();
             writer.write_all(b"23").unwrap();
@@ -711,8 +711,8 @@ mod tests {
     fn test_checkpoint_statistics_temporary_bytes_written() {
         let temporary = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(temporary.path());
-        let report = measure(|operation| {
-            let path = path.with_operation_context(operation);
+        let report = measure(|context| {
+            let path = path.with_operation_context(context);
             path.join("state").write(b"12").unwrap();
             path.join("other").temporary_path().write(b"345").unwrap();
             path.join("_shards").create_directory().unwrap();
@@ -724,11 +724,18 @@ mod tests {
 
     #[test]
     fn test_checkpoint_statistics_peak_reserved_bytes() {
-        let report = measure(|operation| {
-            let first = operation.statistics().reserve(10);
-            let _second = operation.statistics().reserve(20);
+        let report = measure(|context| {
+            // The first two buffers overlap, so both count toward the peak.
+            let first = context.statistics().reserve(10);
+
+            // Keep the second buffer live when the first one is replaced.
+            let _second = context.statistics().reserve(20);
+
+            // Release the first buffer before allocating its replacement.
             drop(first);
-            let _third = operation.statistics().reserve(4);
+
+            // The replacement brings current usage to 24 bytes, below the earlier peak of 30.
+            let _third = context.statistics().reserve(4);
         });
         assert_eq!(report.peak_reserved_bytes(), 30);
         assert_eq!(report.reserved_bytes, 0);
@@ -742,10 +749,10 @@ mod tests {
             nested.measure(CheckpointOperation::Delete, Some(7), &MemoryLimits::new(), |_| Ok(())).unwrap();
             panic!("observer failed");
         });
-        let saved = outer
-            .measure(CheckpointOperation::Load, None, &MemoryLimits::new(), |operation| Ok(operation.clone()))
+        let saved_context = outer
+            .measure(CheckpointOperation::Load, None, &MemoryLimits::new(), |context| Ok(context.clone()))
             .unwrap();
         assert_eq!(receiver.try_recv().unwrap().step(), Some(7));
-        assert!(!saved.statistics().enabled());
+        assert!(!saved_context.statistics().enabled());
     }
 }

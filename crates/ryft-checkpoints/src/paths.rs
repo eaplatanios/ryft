@@ -1,6 +1,7 @@
-//! A [`Checkpointer`](crate::Checkpointer) stores each saved step in its own directory. To find published checkpoints,
-//! call [`StepNameFormat::find_all`] on the run's root. It checks both the directory name and whether the writer
-//! finished publishing the checkpoint.
+//! A [`Checkpointer`](crate::Checkpointer) stores each saved step in its own directory. To inspect an existing run
+//! without creating directories or cleaning up unfinished saves, call [`StepNameFormat::find_latest`] on its root. This
+//! reads step records starting at the highest step number and stops at the first published checkpoint. To see every
+//! published step, use [`StepNameFormat::history`] for metadata or [`StepNameFormat::find_all`] for paths.
 //!
 //! With the prefix `checkpoint` and no padding, [`StepNameFormat::render_name`] turns step 42 into `checkpoint_42`.
 //! [`StepNameFormat::parse_name`] accepts `checkpoint_42` but rejects `42` and `checkpoint_042`. Even a directory with
@@ -34,7 +35,10 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-use crate::{CheckpointError, CheckpointPath, Context, FileSystem, PersistedCheckpointMetadata};
+use crate::{
+    CheckpointError, CheckpointOperation, CheckpointPath, Context, FileSystem, PersistedCheckpointMetadata,
+    StepMetadata,
+};
 
 /// Suffix that [`PublicationMode::AtomicRename`] appends to the final directory name while writing a checkpoint.
 pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
@@ -160,6 +164,73 @@ impl StepNameFormat {
         Ok(steps)
     }
 
+    /// Returns the highest finalized step, or [`None`] if the listing contains no published checkpoint.
+    ///
+    /// This lists names once, then checks matching steps in descending numeric order. It skips unfinished saves and
+    /// stops before reading any older records. Pass the returned [path](crate::CheckpointMetadata::path) to
+    /// [`Context::load`] to restore the state. A separate writer can still delete the step before you load it.
+    ///
+    /// ```rust
+    /// # use ryft_checkpoints::{CheckpointPath, Checkpointer, CheckpointerOptions, Context, JsonHandler, SaveOptions};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let directory = tempfile::tempdir()?;
+    /// let root = CheckpointPath::from(directory.path());
+    /// let options = CheckpointerOptions::new();
+    /// let context = Context::new(JsonHandler::default());
+    /// context.save(root.join("42"), &serde_json::json!(42), &SaveOptions::new())?;
+    ///
+    /// if let Some(latest) = options.step_name_format().find_latest(&root)? {
+    ///     let state = context.load(latest.path(), ())?;
+    ///     assert_eq!(state, serde_json::json!(42));
+    /// }
+    ///
+    /// // Resuming writes needs the complete history so that retention policies can see earlier steps.
+    /// let mut checkpointer = Checkpointer::new(root, context, options)?;
+    /// checkpointer.save(43, &serde_json::json!(43), &SaveOptions::new())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same listing errors as [`Self::find_all`], including [`CheckpointError::Io`] for a missing local
+    /// root. If a commit file marks corrupt metadata as published, [`PersistedCheckpointMetadata::read`] reports the
+    /// error instead of silently falling back to an older step.
+    pub fn find_latest(&self, root: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
+        for (step, path) in self.step_paths(root)?.rev() {
+            if let Some(metadata) = read_step(step, path)? {
+                return Ok(Some(metadata));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads the metadata at the [rendered name](Self::render_name) for `step` without listing the root.
+    /// Returns [`None`] if the checkpoint is missing or unfinished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix or [`CheckpointError::Io`] if inspecting
+    /// the path fails. Propagates errors from [`PersistedCheckpointMetadata::read`] for a published checkpoint.
+    #[inline]
+    pub fn find_step(&self, root: &CheckpointPath, step: u64) -> Result<Option<StepMetadata>, CheckpointError> {
+        self.validate()?;
+        read_step(step, root.join(self.render_name(step)))
+    }
+
+    /// Reads metadata for every finalized checkpoint in increasing step order. This is the same history that
+    /// [`Checkpointer::new`](crate::Checkpointer::new) reads before the first save. For a read-only lookup,
+    /// defer this scan by using [`Self::find_latest`] or [`Self::find_step`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same listing errors as [`Self::find_all`] and propagates errors from
+    /// [`PersistedCheckpointMetadata::read`] for any published checkpoint.
+    #[inline]
+    pub fn history(&self, root: &CheckpointPath) -> Result<Vec<StepMetadata>, CheckpointError> {
+        self.step_paths(root)?.filter_map(|(step, path)| read_step(step, path).transpose()).collect()
+    }
+
     /// Checks a complete step name because the prefix and step must form a single child of the root.
     pub(crate) fn validate(&self) -> Result<(), CheckpointError> {
         if let Some(prefix) = &self.prefix
@@ -172,16 +243,19 @@ impl StepNameFormat {
         Ok(())
     }
 
-    /// Lists matching names in numeric order. Callers still need to check whether each path is a published directory.
-    pub(crate) fn step_paths(&self, root: &CheckpointPath) -> Result<Vec<(u64, CheckpointPath)>, CheckpointError> {
+    /// Sorts matching names by step number and builds paths only for the steps the caller inspects.
+    fn step_paths(
+        &self,
+        root: &CheckpointPath,
+    ) -> Result<impl DoubleEndedIterator<Item = (u64, CheckpointPath)>, CheckpointError> {
         self.validate()?;
         let mut steps = root
             .list()?
             .into_iter()
-            .filter_map(|name| self.parse_name(&name).map(|step| (step, root.join(name))))
+            .filter_map(|name| self.parse_name(&name).map(|step| (step, name)))
             .collect::<Vec<_>>();
         steps.sort_unstable_by_key(|(step, _)| *step);
-        Ok(steps)
+        Ok(steps.into_iter().map(|(step, name)| (step, root.join(name))))
     }
 }
 
@@ -199,7 +273,7 @@ impl CheckpointPath {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(TEMPORARY_DIRECTORY_SUFFIX);
         path.set_file_name(name);
-        Self::new(self.filesystem().clone(), path)
+        Self::new(self.filesystem().clone(), path).with_operation_context(self.operation_context())
     }
 
     /// Returns `true` if the last path component ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. This checks the name alone.
@@ -323,11 +397,17 @@ impl<H> Context<H> {
     /// On the primary process, returns [`CheckpointError::MissingCheckpoint`] if `path` does not exist,
     /// [`CheckpointError::Io`] if the existence check fails, or an error from [`CheckpointPath::remove_checkpoint`].
     pub fn delete<P: Into<CheckpointPath>>(&self, path: P) -> Result<(), CheckpointError> {
+        self.measure(CheckpointOperation::Delete, None, |operation_context| {
+            self.delete_path(&path.into().with_operation_context(operation_context))
+        })
+    }
+
+    /// Removes a checkpoint on behalf of an existing deletion operation.
+    pub(crate) fn delete_path(&self, path: &CheckpointPath) -> Result<(), CheckpointError> {
         if !self.multiprocessing_options().is_primary() {
             return Ok(());
         }
 
-        let path = path.into();
         if !path.exists()? {
             return Err(CheckpointError::MissingCheckpoint { message: format!("`{path}` does not exist") });
         }
@@ -339,6 +419,15 @@ impl<H> Context<H> {
 /// Returns whether `name` identifies exactly one normal child on local and object storage.
 pub(crate) fn is_child_name(name: &str) -> bool {
     !name.contains(['/', '\\', '\0']) && matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
+}
+
+/// Skips an unpublished step and preserves any error reading a published record.
+fn read_step(step: u64, path: CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
+    match read_finalized_checkpoint_metadata(&path) {
+        Ok(metadata) => Ok(Some(StepMetadata::from_persisted_metadata(step, path, &metadata))),
+        Err(CheckpointError::UnfinalizedCheckpoint { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reads [`PersistedCheckpointMetadata`] for a published checkpoint. Reuses the record if the publication check already
@@ -379,10 +468,15 @@ fn validate_finalization(path: &CheckpointPath) -> Result<Option<PersistedCheckp
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
-    use crate::{LocalFileSystem, MultiprocessingOptions};
+    use crate::tests::RecordingFileSystem;
+    use crate::{
+        Checkpointer, CheckpointerOptions, JsonHandler, LatestN, LocalFileSystem, MultiprocessingOptions, SaveOptions,
+    };
 
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
@@ -494,6 +588,88 @@ mod tests {
                 message: "step prefix `a/b` must not contain a path separator".to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_step_name_format_find_latest() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let root = CheckpointPath::new(filesystem.clone(), directory.path());
+        let format = StepNameFormat::new().with_prefix("step").with_fixed_length(2);
+        assert_eq!(format.find_latest(&root), Ok(None));
+
+        // The listing sorts step_99 after step_100. Only the unfinished step and the newest finalized step need
+        // metadata reads, regardless of how many older checkpoints remain.
+        for step in 0..=100 {
+            create_checkpoint(&root, &format.render_name(step), true, false);
+        }
+        let unfinished = create_checkpoint(&root, "step_101", false, false);
+        create_checkpoint(&root, "step_0102", true, false);
+        let latest = StepMetadata::new(100, root.join("step_100"), 1).with_commit_timestamp_nanoseconds(2);
+        assert_eq!(format.find_latest(&root), Ok(Some(latest)));
+        assert_eq!(filesystem.whole_read_count(), 2);
+        assert_eq!(unfinished.exists(), Ok(true));
+
+        assert_eq!(format.history(&root).unwrap().len(), 101);
+        assert_eq!(filesystem.whole_read_count(), 104);
+    }
+
+    #[test]
+    fn test_step_name_format_find_latest_invalid_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path()).join("run");
+        let format = StepNameFormat::new();
+        assert!(matches!(format.find_latest(&root), Err(CheckpointError::Io { path, .. }) if path == root.to_string()));
+        assert_eq!(root.exists(), Ok(false));
+
+        // The commit file makes the second step visible. Its invalid record must not cause a fallback to step 1.
+        create_checkpoint(&root, "1", true, false);
+        let broken = create_checkpoint(&root, "2", false, true).join(CHECKPOINT_METADATA_FILE_NAME);
+        broken.write(b"{").unwrap();
+        assert!(matches!(
+            format.find_latest(&root),
+            Err(CheckpointError::InvalidFile { path, .. }) if path == broken.to_string(),
+        ));
+    }
+
+    #[test]
+    fn test_step_name_format_find_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let format = StepNameFormat::new().with_prefix("run").with_fixed_length(3);
+        let published = create_checkpoint(&root, "run_007", false, true);
+        create_checkpoint(&root, "run_008", false, false);
+        assert_eq!(format.find_step(&root, 7), Ok(Some(StepMetadata::new(7, published, 1))));
+        assert_eq!(format.find_step(&root, 8), Ok(None));
+        assert_eq!(format.find_step(&root, 9), Ok(None));
+        assert_eq!(
+            format.with_prefix("../run").find_step(&root, 7),
+            Err(CheckpointError::InvalidArgument {
+                message: "step prefix `../run` must not contain a path separator".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_step_name_format_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
+        let format = options.step_name_format();
+        create_checkpoint(&root, "8", false, true);
+        create_checkpoint(&root, "3", true, false);
+        create_checkpoint(&root, "9", false, false);
+        assert_eq!(format.find_latest(&root).unwrap().unwrap().step(), 8);
+        let history = format.history(&root).unwrap();
+        assert_eq!(history.iter().map(StepMetadata::step).collect::<Vec<_>>(), vec![3, 8]);
+
+        // The first save after read-only inspection must consider every older step when pruning.
+        let mut checkpointer = Checkpointer::new(&root, Context::new(JsonHandler::default()), options).unwrap();
+        assert_eq!(checkpointer.checkpoints(), history);
+        assert_eq!(checkpointer.save(10, &json!(10), &SaveOptions::new()), Ok(true));
+        let remaining = checkpointer.options().step_name_format().history(&root).unwrap();
+        assert_eq!(remaining.iter().map(StepMetadata::step).collect::<Vec<_>>(), vec![8, 10]);
+        assert_eq!(checkpointer.checkpoints(), remaining);
     }
 
     #[test]
