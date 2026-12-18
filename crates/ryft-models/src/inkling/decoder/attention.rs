@@ -7,6 +7,7 @@ use ryft_core::{
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
+use crate::DecoderOperations;
 use crate::inkling::configuration::Inkling2Configuration;
 use crate::inkling::decoder::{Inkling2Masks, Inkling2Step};
 use crate::layers::{clip_norm, delay, linear, rms_norm, scale, static_shape};
@@ -272,7 +273,7 @@ impl Inkling2Attention<ArraySpecification> {
     }
 }
 
-impl<V: ArrayOperations> Inkling2Attention<V>
+impl<V: DecoderOperations> Inkling2Attention<V>
 where
     V::Type: ArrayMemberType,
 {
@@ -289,7 +290,6 @@ where
         let compute_type = configuration.compute_type();
         let heads = configuration.head_count();
         let key_value_heads = configuration.key_value_head_count();
-        let group_size = heads / key_value_heads;
         let head_size = configuration.head_size();
         let relative_size = configuration.relative_size();
         let shape = static_shape(query_input)?;
@@ -391,52 +391,10 @@ where
         };
         let key = key.convert_element_type(DataType::F32)?;
         let value = value.convert_element_type(DataType::F32)?;
-        let query = query.reshape([batch, length, key_value_heads, group_size, head_size])?;
         let window = local.then(|| configuration.local_window_size());
         let extent = configuration.relative_extent().min(static_shape(&key)?[1]);
-        let table = rounded(&self.relative_table)?.slice_axis(1, 0, extent, 1)?;
-        let dimensions =
-            GatherDimensionNumbers::new(vec![2], vec![3], vec![3]).with_batching_dimensions(vec![(0, 0), (1, 1)]);
-        let context = masks.attention.attend(&query, &key, &value, window, |rows, scores, distances, visible| {
-            let length = rows.len();
-            let key_count = static_shape(&distances)?[2];
-            let scores = scale(&scores, 1.0 / (head_size as f64).sqrt())?;
-
-            // Project once per relative distance before gathering scores. Only visible keys at distances
-            // below the extent have a relative contribution. Clipping also keeps masked reads in bounds.
-            let relative = relative.slice_axis(1, rows.start, rows.end, 1)?;
-            let relative = rounded(&V::einsum("btnr,rs->btns", [&relative, &table])?)?;
-            let in_band = distances
-                .less_than(&distances.fill_like(extent as i32)?)?
-                .convert_element_type(DataType::F32)?
-                .reshape([batch, length, 1, key_count])?;
-            let indices = distances.clamp(&distances.zero_like()?, &distances.fill_like((extent - 1) as i32)?)?;
-            let relative = relative.gather(
-                &indices.reshape([batch, length, key_count, 1])?,
-                &dimensions,
-                &[1, 1, heads, 1],
-                &GatherOptions::new(),
-            )?;
-            let relative = Mul::mul(&relative, &in_band)?.transpose([0, 2, 1, 3])?.reshape([
-                batch,
-                key_value_heads,
-                group_size,
-                length,
-                key_count,
-            ])?;
-            let scores = Add::add(&scores, &relative)?;
-
-            // Include the learned sink exactly once per query. Its value is zero.
-            let sink = sink
-                .slice_axis(1, rows.start, rows.end, 1)?
-                .reshape([batch, length, key_value_heads, group_size, 1])?
-                .transpose([0, 2, 3, 1, 4])?;
-            let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
-            scores
-                .concatenate_with([&sink], 4)?
-                .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
-                .slice_axis(4, 0, key_count, 1)
-        })?;
+        let table = self.relative_table.convert_element_type(compute_type)?.slice_axis(1, 0, extent, 1)?;
+        let context = masks.attention.attend(&query, &key, &value, window, Some((&relative, &table, &sink)))?;
         let context = context.reshape([batch, length, heads * head_size])?;
         let context = Mul::mul(&context, &gate.logistic()?)?;
         let output = project(&context, &self.output)?;

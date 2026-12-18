@@ -13,7 +13,7 @@ use crate::inkling::configuration::Inkling2Configuration;
 use crate::inkling::decoder::attention::{Inkling2Attention, Inkling2Convolution};
 use crate::inkling::decoder::{Inkling2LoopMessages, Inkling2Masks, Inkling2Model, Inkling2State, Inkling2Step};
 use crate::layers::{linear, rms_norm, scale, softcap, static_shape};
-use crate::{ExpertProjection, ExpertProjector};
+use crate::{DecoderOperations, ExpertProjection, ExpertProjector};
 
 /// Routed experts of one Inkling 2 layer, which route every token to [`Inkling2Configuration::experts_per_token`]
 /// experts and sum their outputs.
@@ -382,7 +382,7 @@ impl<P: Parameter> Inkling2Layer<P> {
     }
 }
 
-impl<V: ArrayOperations + TopK> Inkling2Layer<V>
+impl<V: DecoderOperations> Inkling2Layer<V>
 where
     V::Type: ArrayMemberType,
 {

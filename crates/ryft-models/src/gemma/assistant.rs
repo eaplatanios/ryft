@@ -7,12 +7,12 @@
 
 use ryft_checkpoints::{ArrayCheckpoint, ArraySpecification, CheckpointError, import_arrays};
 use ryft_core::{
-    And, Array, ArrayMemberType, ArrayOperations, ArrayType, DataType, GatherMode, Parameter, ParameterPath,
-    Parameterized, ProgramError, ReductionKind, ScatterDimensionNumbers, ScatterOptions, ScatterReductionKind, Sub,
-    TopK,
+    And, Array, ArrayMemberType, ArrayType, DataType, GatherMode, Parameter, ParameterPath, Parameterized,
+    ProgramError, ReductionKind, ScatterDimensionNumbers, ScatterOptions, ScatterReductionKind, Sub,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
+use crate::DecoderOperations;
 use crate::gemma::attention::Positions;
 use crate::gemma::cache::Gemma4Cache;
 use crate::gemma::configuration::{Gemma4Configuration, Gemma4Variant};
@@ -128,7 +128,7 @@ impl Gemma4Importer {
     }
 }
 
-impl<V: ArrayOperations + TopK> Gemma4Assistant<V>
+impl<V: DecoderOperations> Gemma4Assistant<V>
 where
     V::Type: ArrayMemberType,
 {
@@ -252,7 +252,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     #[cfg(feature = "safetensors")]
     use ryft_checkpoints::{SafetensorsCheckpoint, write_safetensors};
-    use ryft_core::{AssertionError, Typed};
+    use ryft_core::{AssertionError, TopK, Typed};
 
     use crate::DecoderInputs;
     use crate::gemma::decoder::Gemma4Decoder;

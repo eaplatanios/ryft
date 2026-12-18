@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Compute text decoder attention in query blocks and stream Gemma image resizing to reduce peak memory.
+- Scan long attention inputs in blocks and recompute scores during differentiation to reduce peak memory.
+  Generic text decoder callers should replace `ArrayOperations + TopK` with `ryft_models::DecoderOperations`.
+- Stream Gemma image resizing to reduce peak memory.
 - Import model components from `ryft_models::inkling` or `ryft_models::gemma`. Versioned functions include
   `export_inkling_2_decoder` and `export_gemma_4_decoder`. The `ryft` package now owns the
   `models_inkling_2_import` example.

@@ -1,15 +1,24 @@
 //! Grouped-query attention shared by the text decoders. Construct pairwise distances and visibility
 //! only for the queries being evaluated.
 
-use std::ops::Range;
-
-use ryft_core::{Add, And, ArrayMemberType, ArrayOperations, DataType, Or, ProgramError, Rem, Sub};
+use ryft_core::{
+    Add, And, ArrayMemberType, ArrayOperations, CapturePlacementContext, Compare, Condition, ConvertElementType,
+    DataType, Div, Domain, DomainTracer, DotDimensionNumbers, FillLike, GatherDimensionNumbers, GatherOptions,
+    MeshContext, Mul, NamedAxes, NestedTracer, NestedTracingContext, Or, Parameter, Parameterized, ProgramError, Rem,
+    RematerializeOperation, Reshape, Scan, ScanOptions, Slice, Sub, TopK, Transpose, Typed, Value, ZeroLike,
+    rematerialize, scan,
+};
+use ryft_macros::Parameterized as ParameterizedDerive;
 
 use crate::DecoderInputs;
-use crate::layers::static_shape;
+use crate::layers::{scale, static_shape};
 
 /// Maximum number of queries in a score matrix. Each query still normalizes over all of its eligible keys.
 const QUERY_BLOCK_SIZE: usize = 128;
+
+/// Number of keys in a global score tile. Use a whole number of query blocks so a causal block
+/// can determine its last reachable tile from its index.
+const KEY_BLOCK_SIZE: usize = 1024;
 
 /// Position metadata for one attention layout. Negative positions denote padding or unwritten cache slots.
 pub(crate) struct AttentionMask<V> {
@@ -85,94 +94,493 @@ where
         Ok(Self { queries, keys, segments: None, groups, offset: Some(capacity) })
     }
 
-    /// Computes distances and visibility for one rectangle of the attention matrix.
-    fn block(&self, rows: Range<usize>, columns: Range<usize>, window: Option<usize>) -> Result<(V, V), ProgramError> {
-        let batch = static_shape(&self.queries)?[0];
-        let query = |array: &V| array.slice_axis(1, rows.start, rows.end, 1)?.reshape([batch, rows.len(), 1]);
-        let key = |array: &V| array.slice_axis(1, columns.start, columns.end, 1)?.reshape([batch, 1, columns.len()]);
-        let positions = query(&self.queries)?;
-        let keys = key(&self.keys)?;
-        let distance = Sub::sub(&positions, &keys)?;
-        let mut visible = distance.greater_than_or_equal(&distance.zero_like()?)?;
-        if let (Some(groups), Some(offset)) = (&self.groups, self.offset) {
-            let group =
-                groups.slice_axis(1, offset + rows.start, offset + rows.end, 1)?.reshape([batch, rows.len(), 1])?;
-            let visual = And::and(&group.greater_than(&group.zero_like()?)?, &group.equal(&key(groups)?)?)?;
-            visible = Or::or(&visible, &visual)?;
-        }
-        if let Some(window) = window {
-            visible = And::and(&visible, &distance.less_than(&distance.fill_like(window as i32)?)?)?;
-        }
-        if let Some(segments) = &self.segments {
-            visible = And::and(&visible, &query(segments)?.equal(&key(segments)?)?)?;
-        }
-        let valid = And::and(
-            &positions.greater_than_or_equal(&positions.zero_like()?)?,
-            &keys.greater_than_or_equal(&keys.zero_like()?)?,
-        )?;
-        Ok((distance, And::and(&visible, &valid)?))
-    }
-
-    /// Contracts grouped queries `[batch, queries, heads, group, size]` with keys and values of shape
-    /// `[batch, keys, heads, size]`. The model supplies its score adjustments, softmax and rounding.
-    /// The callback receives the query range, `f32` scores, signed query-to-key distances and visibility.
+    /// Reads the projected queries, keys and values. Inkling also supplies its relative features, table and sink.
     pub(crate) fn attend(
         &self,
         query: &V,
         key: &V,
         value: &V,
         window: Option<usize>,
-        weights: impl Fn(Range<usize>, V, V, V) -> Result<V, ProgramError>,
-    ) -> Result<V, ProgramError> {
-        let shape = static_shape(query)?;
-        let (batch, length, heads, group) = (shape[0], shape[1], shape[2], shape[3]);
-        let count = static_shape(key)?[1];
+        relative: Option<(&V, &V, &V)>,
+    ) -> Result<V, ProgramError>
+    where
+        V: DecoderOperations,
+    {
+        let groups = match (&self.groups, self.offset) {
+            (Some(groups), Some(offset)) if offset > 0 => {
+                Some(groups.slice_axis(1, offset, static_shape(groups)?[1], 1)?)
+            }
+            _ => self.groups.clone(),
+        };
+        let queries = Queries {
+            vectors: query.clone(),
+            positions: self.queries.clone(),
+            segments: self.segments.clone(),
+            groups,
+            relative: relative.map(|(features, _, sink)| (features.clone(), sink.clone())),
+        };
+        let keys = Keys {
+            vectors: key.clone(),
+            values: value.clone(),
+            positions: self.keys.clone(),
+            segments: self.segments.clone(),
+            groups: self.groups.clone(),
+        };
+        let table = relative.map(|(_, table, _)| table.clone());
+        V::attend(queries, keys, table, window, self.offset)?.reshape(static_shape(query)?.as_slice())
+    }
+}
 
-        // Read the cache directly when decoding a single token.
-        let slice = |array: &V, range: &Range<usize>, extent: usize| {
-            if range.len() == extent { Ok(array.clone()) } else { array.slice_axis(1, range.start, range.end, 1) }
+/// Array operations used by the text decoders, including structured loops and gradient checkpointing.
+/// Implemented automatically for Ryft's eager arrays and their tracing and differentiation contexts.
+pub trait DecoderOperations: ArrayOperations + TopK + BlockAttention {}
+
+impl<V: ArrayOperations + TopK + BlockAttention> DecoderOperations for V {}
+
+/// The query and key axes are independent. Stack every aligned input with its own axis so the body
+/// sees the same types on the short path and inside a scan.
+#[derive(Clone, PartialEq, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+pub struct Queries<P: Parameter> {
+    vectors: P,
+    positions: P,
+    segments: Option<P>,
+    groups: Option<P>,
+    relative: Option<(P, P)>,
+}
+
+#[derive(Clone, PartialEq, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+pub struct Keys<P: Parameter> {
+    vectors: P,
+    values: P,
+    positions: P,
+    segments: Option<P>,
+    groups: Option<P>,
+}
+
+#[derive(Clone, PartialEq, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+struct Memory<P: Parameter> {
+    keys: Keys<P>,
+    table: Option<P>,
+}
+
+/// Keep the tracing requirements on the operation that builds the loops.
+pub trait BlockAttention: ArrayOperations {
+    fn attend(
+        queries: Queries<Self>,
+        keys: Keys<Self>,
+        table: Option<Self>,
+        window: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Self, ProgramError>;
+}
+
+impl<V: ArrayOperations> BlockAttention for V
+where
+    V::Type: ArrayMemberType + 'static,
+    V::Domain: Scan
+        + NamedAxes
+        + MeshContext
+        + CapturePlacementContext
+        + Domain<Operation: From<RematerializeOperation<V::Type>>>,
+    DomainTracer<V::Domain>: ArrayOperations + Typed<Type = V::Type>,
+    Queries<V>: KeyAttention<V>,
+    Queries<DomainTracer<V::Domain>>: KeyAttention<DomainTracer<V::Domain>>,
+{
+    fn attend(
+        queries: Queries<V>,
+        keys: Keys<V>,
+        table: Option<V>,
+        window: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<V, ProgramError> {
+        let shape = static_shape(&queries.vectors)?;
+        let length = shape[1];
+        let heads = static_shape(&keys.vectors)?[2];
+        let count = static_shape(&keys.positions)?[1];
+        let (table, compute) = match table {
+            Some(table) => {
+                (Some(table.convert_element_type(DataType::F32)?), table.r#type().as_array_type()?.data_type())
+            }
+            None => (None, DataType::F32),
         };
 
-        let mut outputs = Vec::new();
-        for start in (0..length).step_by(QUERY_BLOCK_SIZE) {
-            let rows = start..(start + QUERY_BLOCK_SIZE).min(length);
-            let mut columns = 0..count;
-            if let Some(offset) = self.offset {
-                // Keep the entire ring until the window lies inside the new chunk. Visual groups can
-                // straddle a query block boundary, so they cannot use the causal upper bound.
-                if let Some(window) = window
-                    && start + 1 >= window
-                {
-                    columns.start = offset + start + 1 - window;
-                }
-                if self.groups.is_none() {
-                    columns.end = offset + rows.end;
-                }
-            }
+        // A local text block needs only the preceding window and its own keys. Keep enough extra slots
+        // for the original ring until the window lies inside the new chunk. Visual groups can extend
+        // beyond the block, so their upper bound is the end of the input.
+        let local = window.zip(offset).filter(|_| keys.groups.is_none());
+        let tiled = count > KEY_BLOCK_SIZE && local.is_none();
 
-            let (distance, visible) = self.block(rows.clone(), columns.clone(), window)?;
-            let shape = [batch, heads, group, rows.len(), columns.len()];
-            let visible = visible.reshape([batch, 1, 1, rows.len(), columns.len()])?.broadcast_to(shape)?;
-
-            let queries = slice(query, &rows, length)?;
-            let keys = slice(key, &columns, count)?;
-            let values = slice(value, &columns, count)?;
-            let scores = V::einsum("btkgd,bskd->bkgts", [&queries, &keys])?.convert_element_type(DataType::F32)?;
-            let weights = weights(rows, scores, distance, visible)?;
-            let output = V::einsum("bkgts,bskd->btkgd", [&weights, &values])?;
-            if length <= QUERY_BLOCK_SIZE {
-                return Ok(output);
+        if length <= QUERY_BLOCK_SIZE {
+            let queries = queries.project(heads, table.as_ref(), compute)?;
+            if tiled {
+                return queries.tiled(keys, window, None);
             }
-            outputs.push(output);
+            return queries.direct(&keys, window);
         }
-        V::concatenate(outputs.iter(), 1)
+
+        let inputs = queries.try_map_parameters(|array| stack(&array, QUERY_BLOCK_SIZE))?;
+        let block = rematerialize(
+            |(index, queries, Memory { keys, table }): (
+                DomainTracer<V::Domain>,
+                Queries<DomainTracer<V::Domain>>,
+                Memory<DomainTracer<V::Domain>>,
+            )| {
+                let queries = queries.project(heads, table.as_ref(), compute)?;
+                if tiled {
+                    return queries.tiled(keys, window, Some(index));
+                }
+
+                let keys = if let Some((window, offset)) = local
+                    && offset + window - 1 + QUERY_BLOCK_SIZE < count
+                {
+                    let start = Mul::mul(&index, &index.fill_like(QUERY_BLOCK_SIZE as i64)?)?;
+                    let start = Sub::sub(&start, &start.fill_like((window - 1) as i64)?)?;
+                    keys.try_map_parameters(|array| slice(&array, &start, offset + window - 1 + QUERY_BLOCK_SIZE))?
+                } else {
+                    keys
+                };
+                queries.direct(&keys, window)
+            },
+        );
+        let (_, output) = scan(
+            |index, memory, queries| {
+                let output = block.call((index, queries, memory.clone()))?;
+                Ok((memory, output))
+            },
+            Memory { keys, table },
+            inputs,
+            ScanOptions::new(),
+        )?;
+
+        // Undo the leading block axis and drop the padding of the final block.
+        let padded = [shape[0], length.next_multiple_of(QUERY_BLOCK_SIZE), heads, shape[2] / heads, shape[3]];
+        let output = output.transpose([1, 0, 2, 3, 4, 5])?.reshape(padded.as_slice())?;
+        if padded[1] == length { Ok(output) } else { output.slice_axis(1, 0, length, 1) }
+    }
+}
+
+/// Splits the sequence axis into blocks and moves the block index ahead of the batch.
+fn stack<V: ArrayOperations>(array: &V, size: usize) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let mut shape = static_shape(array)?;
+    let count = shape[1].div_ceil(size);
+    let padding = count * size - shape[1];
+    let array = if padding == 0 {
+        array.clone()
+    } else {
+        // Negative positions hide padded keys and queries. Features must be zero, including values
+        // multiplied by zero attention probabilities.
+        let ones = vec![1usize; shape.len()];
+        let scalar = array.slice(&vec![0; shape.len()], &ones, &ones)?.reshape([])?;
+        let fill = if array.r#type().as_array_type()?.data_type() == DataType::I32 {
+            scalar.fill_like(-1i32)?
+        } else {
+            scalar.zero_like()?
+        };
+        let zero = vec![0; shape.len()];
+        let mut high = zero.clone();
+        high[1] = padding as i64;
+        array.pad(&fill, &zero, &high, &vec![0; shape.len()])?
+    };
+    shape[1] = size;
+    shape.insert(1, count);
+    array.reshape(shape.as_slice())?.swap_axes(0, 1)
+}
+
+/// A negative start at the beginning of the sequence clamps to zero.
+fn slice<V: ArrayOperations>(array: &V, start: &V, size: usize) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let mut shape = static_shape(array)?;
+    shape[1] = size;
+    let mut starts = vec![start.zero_like()?; shape.len()];
+    starts[1] = start.clone();
+    array.dynamic_slice_with_negative_indices(&starts, &shape, false)
+}
+
+impl<V: ArrayOperations> Queries<V>
+where
+    V::Type: ArrayMemberType,
+{
+    /// Project Inkling features once per query and distance. The table is widened before the scan so
+    /// block gradients accumulate in f32 before being rounded back to the parameter precision.
+    fn project(mut self, heads: usize, table: Option<&V>, compute: DataType) -> Result<Self, ProgramError> {
+        let shape = static_shape(&self.vectors)?;
+        self.vectors = self.vectors.reshape([shape[0], shape[1], heads, shape[2] / heads, shape[3]])?;
+        if let (Some((relative, sink)), Some(table)) = (&mut self.relative, table) {
+            *relative = V::einsum("btnr,rs->btns", [&*relative, table])?
+                .convert_element_type(compute)?
+                .convert_element_type(DataType::F32)?;
+            let shape = static_shape(&self.vectors)?;
+            *sink = sink.reshape([shape[0], shape[1], shape[2], shape[3], 1])?.transpose([0, 2, 3, 1, 4])?;
+        }
+        Ok(self)
+    }
+
+    /// Computes scores and visibility for one rectangle of the attention matrix.
+    fn scores(&self, keys: &Keys<V>, window: Option<usize>) -> Result<(V, V), ProgramError> {
+        let shape = static_shape(&self.vectors)?;
+        let (batch, length, heads, group, size) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
+        let count = static_shape(&keys.positions)?[1];
+        let query = |array: &V| array.reshape([batch, length, 1]);
+        let key = |array: &V| array.reshape([batch, 1, count]);
+        let positions = query(&self.positions)?;
+        let slots = key(&keys.positions)?;
+        let distance = Sub::sub(&positions, &slots)?;
+        let mut visible = distance.greater_than_or_equal(&distance.zero_like()?)?;
+        if let (Some(groups), Some(other)) = (&self.groups, &keys.groups) {
+            let group = query(groups)?;
+            let visual = And::and(&group.greater_than(&group.zero_like()?)?, &group.equal(&key(other)?)?)?;
+            visible = Or::or(&visible, &visual)?;
+        }
+        if let Some(window) = window {
+            visible = And::and(&visible, &distance.less_than(&distance.fill_like(window as i32)?)?)?;
+        }
+        if let (Some(segments), Some(other)) = (&self.segments, &keys.segments) {
+            visible = And::and(&visible, &query(segments)?.equal(&key(other)?)?)?;
+        }
+        let valid = And::and(
+            &positions.greater_than_or_equal(&positions.zero_like()?)?,
+            &slots.greater_than_or_equal(&slots.zero_like()?)?,
+        )?;
+        let visible = And::and(&visible, &valid)?
+            .reshape([batch, 1, 1, length, count])?
+            .broadcast_to([batch, heads, group, length, count])?;
+
+        let scores =
+            V::einsum("btkgd,bskd->bkgts", [&self.vectors, &keys.vectors])?.convert_element_type(DataType::F32)?;
+        let Some((relative, _)) = &self.relative else {
+            return Ok((scores, visible));
+        };
+
+        // Only Inkling adds a relative score. Clip masked gathers and exclude distances beyond the table.
+        let scores = scale(&scores, 1.0 / (size as f64).sqrt())?;
+        let extent = static_shape(relative)?[3];
+        let dimensions =
+            GatherDimensionNumbers::new(vec![2], vec![3], vec![3]).with_batching_dimensions(vec![(0, 0), (1, 1)]);
+        let in_band = distance
+            .less_than(&distance.fill_like(extent as i32)?)?
+            .convert_element_type(DataType::F32)?
+            .reshape([batch, length, 1, count])?;
+        let indices = distance.clamp(&distance.zero_like()?, &distance.fill_like((extent - 1) as i32)?)?;
+        let relative = relative.gather(
+            &indices.reshape([batch, length, count, 1])?,
+            &dimensions,
+            &[1, 1, heads * group, 1],
+            &GatherOptions::new(),
+        )?;
+        let relative = Mul::mul(&relative, &in_band)?
+            .transpose([0, 2, 1, 3])?
+            .reshape([batch, heads, group, length, count])?;
+        Ok((Add::add(&scores, &relative)?, visible))
+    }
+
+    /// A single softmax suffices when all reachable keys fit in one block.
+    fn direct(&self, keys: &Keys<V>, window: Option<usize>) -> Result<V, ProgramError> {
+        let (scores, visible) = self.scores(keys, window)?;
+        let compute = keys.values.r#type().as_array_type()?.data_type();
+        let weights = if let Some((_, sink)) = &self.relative {
+            let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
+            scores
+                .concatenate_with([sink], 4)?
+                .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
+                .slice_axis(4, 0, static_shape(&keys.positions)?[1], 1)?
+        } else {
+            scores.masked_softmax(&visible, 4)?.convert_element_type(compute)?
+        };
+        V::einsum("bkgts,bskd->btkgd", [&weights, &keys.values])
+    }
+}
+
+#[derive(Clone, PartialEq, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+struct KeyBlocks<P: Parameter>(Option<Keys<P>>);
+
+impl<V: ArrayOperations> KeyBlocks<V>
+where
+    V::Type: ArrayMemberType,
+{
+    /// The last slice clamps to the end of the cache. Hide any overlap with the previous block
+    /// so that an incomplete block never requires padding the entire cache.
+    fn block(&self, index: &V, block: Self) -> Result<Keys<V>, ProgramError> {
+        if let Some(block) = block.0 {
+            return Ok(block);
+        }
+
+        let cache = self.0.as_ref().unwrap();
+        let count = static_shape(&cache.positions)?[1];
+        let start = Mul::mul(index, &index.fill_like(KEY_BLOCK_SIZE as i64)?)?;
+        let mut keys = cache.clone().try_map_parameters(|array| slice(&array, &start, KEY_BLOCK_SIZE))?;
+        let overlap = Sub::sub(&start, &start.fill_like((count - KEY_BLOCK_SIZE) as i64)?)?;
+        let slots = keys.positions.iota_like(1, DataType::I64)?;
+        let valid = slots.greater_than_or_equal(&overlap)?;
+        keys.positions = valid.select(&keys.positions, &keys.positions.fill_like(-1i32)?)?;
+        Ok(keys)
+    }
+}
+
+/// A predicate indicating whether this tile is reachable, followed by its queries and keys.
+type Tile<V> = (V, Queries<V>, Keys<V>);
+
+/// Scans the key dimension of one query block. Checkpoint each tile so that the reverse scan
+/// does not stack score matrices across iterations.
+trait KeyAttention<V: ArrayOperations> {
+    fn tiled(&self, keys: Keys<V>, window: Option<usize>, index: Option<V>) -> Result<V, ProgramError>;
+}
+
+impl<V: ArrayOperations> KeyAttention<V> for Queries<V>
+where
+    V::Type: ArrayMemberType + 'static,
+    V::Domain: Scan
+        + NamedAxes
+        + MeshContext
+        + CapturePlacementContext
+        + Domain<Operation: From<RematerializeOperation<V::Type>>>,
+    DomainTracer<V::Domain>: ArrayOperations + Typed<Type = V::Type>,
+    NestedTracer<V::Domain>: ArrayOperations + Typed<Type = V::Type> + Value<Domain = NestedTracingContext<V::Domain>>,
+    DomainTracer<V::Domain>: Condition,
+    NestedTracer<<DomainTracer<V::Domain> as Value>::Domain>: ArrayOperations + Typed<Type = V::Type>,
+{
+    fn tiled(&self, keys: Keys<V>, window: Option<usize>, index: Option<V>) -> Result<V, ProgramError> {
+        let count = static_shape(&keys.positions)?[1];
+        let blocks = count.div_ceil(KEY_BLOCK_SIZE);
+
+        // Feed disjoint blocks to the scan so that reverse mode writes their gradients directly.
+        // Stack them inside the query checkpoint to avoid saving a copy per query block. An unaligned
+        // cache would need a padded copy even for a single query, so slice it in place instead.
+        let (cache, inputs) = if keys.segments.is_none() && !count.is_multiple_of(KEY_BLOCK_SIZE) {
+            (KeyBlocks(Some(keys)), KeyBlocks(None))
+        } else {
+            (KeyBlocks(None), KeyBlocks(Some(keys.try_map_parameters(|array| stack(&array, KEY_BLOCK_SIZE))?)))
+        };
+
+        // Packed positions restart at document boundaries. Use the physical end of the query
+        // block there, and the largest occupied position for a cache in absolute slot order.
+        let last = if self.groups.is_some() {
+            self.positions
+                .reduce_max(&[0, 1])?
+                .fill_like((blocks - 1) as i32)?
+                .convert_element_type(DataType::I64)?
+        } else if let Some(index) = index
+            && self.segments.is_some()
+        {
+            Div::div(&index, &index.fill_like((KEY_BLOCK_SIZE / QUERY_BLOCK_SIZE) as i64)?)?
+        } else {
+            let end = self.positions.reduce_max(&[0, 1])?.convert_element_type(DataType::I64)?;
+            Div::div(&end, &end.fill_like(KEY_BLOCK_SIZE as i64)?)?
+        };
+
+        // Normalize each tile relative to its own maximum. Only these two scalars per row and tile
+        // survive the first pass. Combine them in the same coordinate system as the largest score.
+        let statistics = rematerialize(|(active, queries, keys): Tile<DomainTracer<V::Domain>>| {
+            active.condition(
+                |(queries, keys)| queries.statistics(&keys, window),
+                |(queries, _)| {
+                    let zero = queries
+                        .vectors
+                        .slice_axis(4, 0, 1, 1)?
+                        .squeeze([4])?
+                        .transpose([0, 2, 3, 1])?
+                        .convert_element_type(DataType::F32)?
+                        .zero_like()?;
+                    Ok((zero.fill_like(f32::MIN)?, zero))
+                },
+                (queries, keys),
+            )
+        });
+        let (_, (mut maxima, mut sums)) = scan(
+            |index, (queries, last, cache), block| {
+                let keys = cache.block(&index, block)?;
+                let result = statistics.call((index.less_than_or_equal(&last)?, queries.clone(), keys))?;
+                Ok(((queries, last, cache), result))
+            },
+            (self.clone(), last.clone(), cache.clone()),
+            inputs.clone(),
+            ScanOptions::new().with_iteration_count(blocks),
+        )?;
+
+        // A zero-valued sink adds one score to the denominator, independent of the number of blocks.
+        if let Some((_, sink)) = &self.relative {
+            let sink = sink.squeeze([4])?.expand_dimensions(0)?;
+            maxima = maxima.concatenate_with([&sink], 0)?;
+            sums = sums.concatenate_with([&sink.one_like()?], 0)?;
+        }
+        let maximum = maxima.reduce_max(&[0])?.stop_gradient()?;
+        let sum = Mul::mul(&sums, &Sub::sub(&maxima, &maximum)?.exp()?)?.reduce_sum(&[0], None)?;
+        let empty = sum.equal(&sum.zero_like()?)?;
+        let correction = empty.select(&sum.one_like()?, &sum)?.log()?;
+
+        // Gemma rounds each probability before the value contraction. A second pass applies that
+        // rounding with the final normalizer. Accumulate the partial contractions in f32.
+        let contract = rematerialize(
+            |((active, queries, keys), maximum, correction): (
+                Tile<DomainTracer<V::Domain>>,
+                DomainTracer<V::Domain>,
+                DomainTracer<V::Domain>,
+            )| {
+                active.condition(
+                    |(queries, keys, maximum, correction)| queries.contract(&keys, window, &maximum, &correction),
+                    |(queries, _, _, _)| queries.vectors.zero_like()?.convert_element_type(DataType::F32),
+                    (queries, keys, maximum, correction),
+                )
+            },
+        );
+        let zero = self.vectors.zero_like()?.convert_element_type(DataType::F32)?;
+        let ((_, _, _, _, _, output), ()) = scan(
+            |index, (queries, last, cache, maximum, correction, output), block| {
+                let keys = cache.block(&index, block)?;
+                let active = index.less_than_or_equal(&last)?;
+                let part = contract.call(((active, queries.clone(), keys), maximum.clone(), correction.clone()))?;
+                Ok(((queries, last, cache, maximum, correction, Add::add(&output, &part)?), ()))
+            },
+            (self.clone(), last, cache, maximum, correction, zero),
+            inputs,
+            ScanOptions::new().with_iteration_count(blocks),
+        )?;
+        output.convert_element_type(self.vectors.r#type().as_array_type()?.data_type())
+    }
+}
+
+impl<V: ArrayOperations> Queries<V>
+where
+    V::Type: ArrayMemberType,
+{
+    fn statistics(&self, keys: &Keys<V>, window: Option<usize>) -> Result<(V, V), ProgramError> {
+        let (scores, visible) = self.scores(keys, window)?;
+        let scores = visible.select(&scores, &scores.fill_like(f32::NEG_INFINITY)?)?;
+
+        // An entirely masked tile contributes zero. A finite lower bound avoids subtracting two infinities.
+        let maximum = scores.reduce_max(&[4])?;
+        let maximum = maximum.max(&maximum.fill_like(f32::MIN)?)?;
+        let sum = Sub::sub(&scores, &maximum.expand_dimensions(4)?)?.exp()?.reduce_sum(&[4], None)?;
+        Ok((maximum, sum))
+    }
+
+    fn contract(&self, keys: &Keys<V>, window: Option<usize>, maximum: &V, correction: &V) -> Result<V, ProgramError> {
+        let (scores, visible) = self.scores(keys, window)?;
+        let shifted = Sub::sub(&scores, &maximum.expand_dimensions(4)?)?;
+        let logits = Sub::sub(&shifted, &correction.expand_dimensions(4)?)?;
+        let weights = visible.select(&logits, &logits.fill_like(f32::NEG_INFINITY)?)?.exp()?;
+        let weights = weights.convert_element_type(keys.values.r#type().as_array_type()?.data_type())?;
+        let dimensions = DotDimensionNumbers::new(vec![4], vec![1], vec![0, 1], vec![0, 2]);
+        weights
+            .dot_with_accumulation_type(&keys.values, &dimensions, DataType::F32)?
+            .transpose([0, 3, 1, 2, 4])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, Einsum, OneLike, Softmax, Typed, differentiate_at};
+    use ryft_core::{
+        Array, ArrayOperation, ArrayType, Einsum, OneLike, Softmax, TracingContext, Typed, differentiate_at,
+    };
 
     use crate::RenderedConversation;
 
@@ -194,14 +602,12 @@ mod tests {
 
         // Zero logits average the visible positions. The final slot is padding even though it shares the group.
         let query =
-            Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, length, 1, 1, 1]), |_| Ok(0f32)).unwrap();
+            Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, length, 1, 1]), |_| Ok(0f32)).unwrap();
         let key = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, length + 4, 1, 1]), |i| {
             Ok(if i < 4 { [4., 5., 2., 3.][i] } else { (i + 2) as f32 })
         })
         .unwrap();
-        let output = mask
-            .attend(&query, &key, &key, Some(4), |_, scores, _, visible| scores.masked_softmax(&visible, 4))
-            .unwrap();
+        let output = mask.attend(&query, &key, &key, Some(4), None).unwrap();
         let output = output.elements::<f32>().unwrap();
         assert_eq!(output[0], 4.5);
         assert!((output[QUERY_BLOCK_SIZE - 1] - (QUERY_BLOCK_SIZE + 4) as f32).abs() < 1e-4);
@@ -217,7 +623,7 @@ mod tests {
         let second = RenderedConversation::new(vec![2, 3], vec![false; 2], vec![]).unwrap();
         let (inputs, _) = DecoderInputs::pack(&[first, second], length).unwrap();
 
-        let query = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, length, 1, 2, 1]), |i| {
+        let query = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, length, 2, 1]), |i| {
             Ok((i % 7) as f32 / 7.)
         })
         .unwrap();
@@ -244,16 +650,12 @@ mod tests {
                     .vjp(|(query, key, value), (inputs, visible)| {
                         if tiled {
                             let mask = AttentionMask::packed(&inputs, None)?;
-                            mask.attend(&query, &key, &value, window, |rows, scores, _, visible| {
-                                let columns = static_shape(&scores)?[4];
-                                assert!(rows.len() <= QUERY_BLOCK_SIZE);
-                                assert_eq!(columns, rows.end.min(rows.len() + window.unwrap_or(length) - 1));
-                                scores.masked_softmax(&visible, 4)
-                            })
+                            mask.attend(&query, &key, &value, window, None)
                         } else {
+                            let query = query.reshape([1, length, 1, 2, 1])?;
                             let scores = Einsum::einsum("btkgd,bskd->bkgts", [&query, &key])?;
                             let weights = scores.masked_softmax(&visible, 4)?;
-                            Einsum::einsum("bkgts,bskd->btkgd", [&weights, &value])
+                            Einsum::einsum("bkgts,bskd->btkgd", [&weights, &value])?.reshape([1, length, 2, 1])
                         }
                     })
                     .unwrap();
@@ -268,5 +670,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_attention_mask_attend_multiple_key_blocks() {
+        // Two equally likely keys straddle the block boundary. A third logit belongs to the sink.
+        // The earlier logits are far below the maximum. Exponentiating the raw scores would overflow.
+        let count = KEY_BLOCK_SIZE + 1;
+        let positions = Array::matrix(1, 2, vec![count as i32 - 1, 0i32]).unwrap();
+        let valid = Array::matrix(1, 2, vec![true, false]).unwrap();
+        let query = Array::matrix(1, 2, vec![1f32, 1.]).unwrap().reshape([1, 2, 1, 1]).unwrap();
+        let key = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, count, 1, 1]), |i| {
+            Ok(if i >= count - 2 { 1024f32 } else { -1024. })
+        })
+        .unwrap();
+        let value = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [1, count, 1, 1]), |i| {
+            Ok(if i == count - 1 { 6f32 } else { 3. })
+        })
+        .unwrap();
+        let relative = Array::matrix(1, 2, vec![1f32, 1.]).unwrap().reshape([1, 2, 1, 1]).unwrap();
+        let table = Array::matrix(1, 2, vec![0f32, 0.]).unwrap();
+        let sink = Array::matrix(1, 2, vec![1024f32, 1024.]).unwrap();
+
+        let (output, pullback) = differentiate_at((key, value, table, sink))
+            .with_captures((query, relative, positions, valid))
+            .vjp(|(key, value, table, sink), (query, relative, positions, valid)| {
+                let mask = AttentionMask::prefix(&positions, &valid, count)?;
+                mask.attend(&query, &key, &value, None, Some((&relative, &table, &sink)))
+            })
+            .unwrap();
+        let (key, value, table, sink) = pullback.apply_materialized(output.one_like().unwrap()).unwrap();
+        let close = |actual: f32, expected: f32| assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        close(output.elements::<f32>().unwrap()[0], 3.);
+        assert_eq!(output.elements::<f32>().unwrap()[1], 0.);
+
+        // The derivative of a logit is its probability times the difference from the mean.
+        for (i, expected) in [(count - 2, 0.), (count - 1, 1.)] {
+            close(key.elements::<f32>().unwrap()[i], expected);
+            close(value.elements::<f32>().unwrap()[i], 1. / 3.);
+            close(table.elements::<f32>().unwrap()[count - 1 - i], expected);
+        }
+        close(sink.elements::<f32>().unwrap()[0], -1.);
+        assert_eq!(sink.elements::<f32>().unwrap()[1], 0.);
+    }
+
+    #[test]
+    fn test_attention_mask_attend_staging() {
+        // Trace two long training steps without allocating their inputs. Moving key reshaping outside
+        // the checkpoint can silently retain one copy of every key for each query block in BF16.
+        let trace = |length| {
+            let query = ArrayType::new_static(DataType::BF16, [1, length, 2, 8]);
+            let key = ArrayType::new_static(DataType::BF16, [1, length, 1, 8]);
+            let positions = ArrayType::new_static(DataType::I32, [1, length]);
+            let valid = ArrayType::new_static(DataType::Boolean, [1, length]);
+            let inputs = DecoderInputs::new(positions.clone(), positions.clone(), positions, valid);
+            let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+                |((query, key, value), inputs, seed)| {
+                    let (_, pullback) = differentiate_at((query, key, value))
+                        .with_captures(inputs)
+                        .vjp(|(query, key, value), inputs| {
+                            AttentionMask::packed(&inputs, None)?.attend(&query, &key, &value, None, None)
+                        })
+                        .unwrap();
+                    let saved = pullback
+                        .residuals()
+                        .iter()
+                        .map(|x| x.r#type().element_count().unwrap().unwrap())
+                        .sum::<usize>();
+                    assert!(saved <= length * (2 * 8 + 2 * 8 + 4), "retained {saved} elements");
+                    Ok(pullback.apply_materialized(seed).unwrap())
+                },
+                ((query.clone(), key.clone(), key), inputs, query),
+            )
+            .unwrap();
+            program.instructions().len()
+        };
+        assert_eq!(trace(2 * KEY_BLOCK_SIZE), trace(8 * KEY_BLOCK_SIZE));
     }
 }

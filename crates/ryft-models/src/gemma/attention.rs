@@ -5,12 +5,12 @@ use ryft_checkpoints::ArraySpecification;
 use ryft_core::{Add, ArrayMemberType, ArrayOperations, DataType, Div, Mul, Parameter, ProgramError, Sub};
 use ryft_macros::Parameterized;
 
-use crate::DecoderInputs;
 use crate::attention::AttentionMask;
 use crate::gemma::cache::Gemma4Cache;
 use crate::gemma::configuration::Gemma4Configuration;
 use crate::gemma::decoder::specification;
 use crate::layers::{linear, rms_norm, scale, static_shape};
+use crate::{DecoderInputs, DecoderOperations};
 
 /// Query and output projections and the optional key and value producer of an attention layer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Parameterized)]
@@ -52,7 +52,7 @@ impl Gemma4Attention<ArraySpecification> {
     }
 }
 
-impl<V: ArrayOperations> Gemma4Attention<V>
+impl<V: DecoderOperations> Gemma4Attention<V>
 where
     V::Type: ArrayMemberType,
 {
@@ -70,7 +70,6 @@ where
         let (batch, length) = (positions.batch, positions.length);
         let heads = configuration.head_count();
         let keys = configuration.key_value_head_count(layer);
-        let group = heads / keys;
         let size = configuration.head_size(layer);
         let project = |weight: &V, count: usize| {
             linear(input, weight, compute, DataType::F32)?
@@ -113,10 +112,7 @@ where
         if configuration.shared_layer(layer) != Some(layer) {
             debug_assert_eq!(*producer, configuration.shared_layer(layer).unwrap_or(layer));
         }
-        let query = query.reshape([batch, length, keys, group, size])?;
-        let context = positions.mask.attend(&query, key, value, positions.window, |_, scores, _, visible| {
-            scores.masked_softmax(&visible, 4)?.convert_element_type(compute)
-        })?;
+        let context = positions.mask.attend(&query, key, value, positions.window, None)?;
         let context = context.reshape([batch, length, heads * size])?;
         linear(&context, &self.output, compute, DataType::F32)?.convert_element_type(compute)
     }

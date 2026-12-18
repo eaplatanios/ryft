@@ -141,11 +141,23 @@ Load a matched Inkling drafter or Gemma IT assistant from its separate checkpoin
 acceptance and recovery after a rejected draft. Gemma import currently targets floating-point Safetensors.
 GGUF and quantized Gemma containers need their own conversion.
 
-Both text decoders compute attention in blocks of up to 128 queries. Each block normalizes over all eligible
-keys, including later patches in the same bidirectional visual group. Global attention still takes quadratic
-work. Account for backend temporaries and blocks retained during differentiation when sizing a batch.
-Cache extension uses contiguous arrays and bounded local histories. Gemma image resizing caches at most one
-output image's worth of horizontally filtered rows, even for very tall inputs.
+Both text decoders evaluate short inputs directly. Longer inputs use a loop over blocks of 128 queries.
+Local text attention reads a bounded window. Long global reads and visual groups use blocks of 1,024 keys.
+The first pass computes a normalizer over all visible keys, including later patches in the same visual group.
+The second applies it before rounding Gemma probabilities and multiplying by values. Inkling includes its
+learned sink once per query.
+
+During training, the backward pass recomputes scores and masks to save memory. This trades execution time
+for smaller temporary buffers. For long packed sequences, prefer lengths divisible by 1,024 to avoid padded
+copies of queries, keys and values. Global attention still takes quadratic work. Cache extension uses
+contiguous arrays and bounded local histories. A partial final key block reads overlapping cache slots
+and masks the duplicates.
+
+When writing generic decoder code, use `V: DecoderOperations` and `V::Type: ArrayMemberType` to include
+the loop and differentiation operations.
+
+Gemma image resizing caches at most one output image's worth of horizontally filtered rows, even for very
+tall inputs.
 
 [decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling/decoder/mod.rs
 [experiments]:

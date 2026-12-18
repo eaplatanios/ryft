@@ -16,7 +16,7 @@ use crate::gemma::cache::Gemma4Cache;
 use crate::gemma::configuration::Gemma4Configuration;
 use crate::layers::{gelu, linear, random_array, rms_norm, scale, static_shape};
 use crate::sequences::{validate_array, validate_indices};
-use crate::{DecoderInputs, Targets, scoring};
+use crate::{DecoderInputs, DecoderOperations, Targets, scoring};
 
 /// Physical Gemma 4 weights. The embedding is also the output projection, so gradients from both uses accumulate
 /// in one parameter. The per-layer scalars are checkpoint buffers. Keep them fixed during optimizer updates.
@@ -219,7 +219,7 @@ impl Gemma4Configuration {
     }
 }
 
-impl<V: ArrayOperations + TopK> Gemma4Model<'_, V>
+impl<V: DecoderOperations> Gemma4Model<'_, V>
 where
     V::Type: ArrayMemberType,
 {
@@ -431,7 +431,7 @@ where
     }
 }
 
-impl<V: ArrayOperations + TopK> Gemma4Layer<V>
+impl<V: DecoderOperations> Gemma4Layer<V>
 where
     V::Type: ArrayMemberType,
 {

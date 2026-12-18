@@ -62,6 +62,7 @@ pub mod scoring;
 pub mod sequences;
 pub mod tokenizers;
 
+pub use attention::DecoderOperations;
 pub use errors::Error;
 pub use experts::{
     BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, ExpertProjection, ExpertProjector,

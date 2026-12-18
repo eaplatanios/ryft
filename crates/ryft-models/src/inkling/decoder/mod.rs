@@ -44,7 +44,7 @@ use crate::attention::AttentionMask;
 use crate::inkling::configuration::Inkling2Configuration;
 use crate::layers::{random_array, residual_mixture, residual_read, rms_norm, static_shape};
 use crate::sequences::{validate_array, validate_indices};
-use crate::{DecoderInputs, ExpertProjector, FloatingExpertProjector, Targets, scoring};
+use crate::{DecoderInputs, DecoderOperations, ExpertProjector, FloatingExpertProjector, Targets, scoring};
 
 pub mod attention;
 mod cache;
@@ -441,7 +441,7 @@ pub struct Inkling2Model<'o, V: Parameter, X = FloatingExpertProjector> {
     projector: X,
 }
 
-impl<V: ArrayOperations + TopK, X: ExpertProjector<V>> Inkling2Model<'_, V, X>
+impl<V: DecoderOperations, X: ExpertProjector<V>> Inkling2Model<'_, V, X>
 where
     V::Type: ArrayMemberType,
 {
