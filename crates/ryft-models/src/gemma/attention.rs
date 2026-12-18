@@ -97,8 +97,8 @@ where
                 }
                 Some(cache) => {
                     let (old_keys, old_values) = cache.history(layer).unwrap();
-                    let all_keys = old_keys.concatenate_with([&key], 1)?;
-                    let all_values = old_values.concatenate_with([&value], 1)?;
+                    let all_keys = positions.mask.extend_history(old_keys, &key)?;
+                    let all_values = positions.mask.extend_history(old_values, &value)?;
                     cache.store(layer, positions.slots.as_ref().unwrap(), &key, &value)?;
                     (all_keys, all_values)
                 }

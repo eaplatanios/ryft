@@ -30,8 +30,11 @@ pub(crate) struct AttentionMask<V> {
     /// Absolute positions within each document, of shape `[batch, queries]`.
     queries: V,
 
-    /// Positions of the keys in storage order, of shape `[batch, keys]`.
+    /// Positions of the keys in attention order, of shape `[batch, keys]`.
     keys: V,
+
+    /// Physical ring slots in chronological order for a multi-block causal read.
+    history_slots: Option<V>,
 
     /// Document identifiers for packed sequences. Each cached row holds only one document.
     segments: Option<V>,
@@ -53,6 +56,7 @@ where
         Ok(Self {
             queries: positions.clone(),
             keys: positions,
+            history_slots: None,
             segments: Some(inputs.segments().clone()),
             groups: groups.cloned(),
             offset: Some(0),
@@ -64,7 +68,7 @@ where
         let batch = static_shape(positions)?[0];
         let queries = valid.select(positions, &positions.fill_like(-1i32)?)?;
         let keys = queries.slice_axis(1, 0, 1, 1)?.broadcast_to([batch, capacity])?.iota_like(1, DataType::I32)?;
-        Ok(Self { queries, keys, segments: None, groups: None, offset: None })
+        Ok(Self { queries, keys, history_slots: None, segments: None, groups: None, offset: None })
     }
 
     /// Reads a circular cache. A single query can read the updated ring. Longer chunks read the original
@@ -79,24 +83,50 @@ where
         let shape = static_shape(positions)?;
         let (batch, length) = (shape[0], shape[1]);
         let queries = valid.select(positions, &positions.fill_like(-1i32)?)?;
-        let last = if length == 1 { queries.clone() } else { Sub::sub(lengths, &lengths.one_like()?)? };
+        let width = lengths.fill_like(capacity as i32)?;
+        let slots = lengths.broadcast_to([batch, capacity])?.iota_like(1, DataType::I32)?;
 
-        // Work modulo the capacity before subtracting slots to avoid overflow near the position limit.
-        let width = last.fill_like(capacity as i32)?;
-        let slots = last.broadcast_to([batch, capacity])?.iota_like(1, DataType::I32)?;
-        let distance = Sub::sub(&Rem::rem(&last, &width)?, &slots)?;
-        let zero = distance.zero_like()?;
-        let wrap = distance.less_than(&zero)?.select(&slots.fill_like(capacity as i32)?, &zero)?;
-        let distance = Add::add(&distance, &wrap)?;
-        let keys = Sub::sub(&last, &distance)?;
-        let keys = keys.max(&keys.fill_like(-1i32)?)?;
+        // A signed remainder can be negative. Wrap it without adding the capacity to a positive position.
+        let wrap = |index: &V| {
+            let zero = index.zero_like()?;
+            let adjustment = index.less_than(&zero)?.select(&slots.fill_like(capacity as i32)?, &zero)?;
+            Add::add(index, &adjustment)
+        };
+
+        // Only a causal scan can narrow each block to a slice of the history. Order the old ring once
+        // for that scan. Negative positions precede the first write and stay masked.
+        let (keys, history_slots) = if length > QUERY_BLOCK_SIZE && groups.is_none() {
+            let keys = Add::add(&Sub::sub(lengths, &width)?, &slots)?;
+            let indices = wrap(&Rem::rem(&keys, &width)?)?.reshape([batch, capacity, 1])?;
+            (keys, Some(indices))
+        } else {
+            // Work modulo the capacity before subtracting slots to avoid overflow near the position limit.
+            let last = if length == 1 { queries.clone() } else { Sub::sub(lengths, &lengths.one_like()?)? };
+            let distance = Sub::sub(&Rem::rem(&last, &width)?, &slots)?;
+            let keys = Sub::sub(&last, &wrap(&distance)?)?;
+            (keys.max(&keys.fill_like(-1i32)?)?, None)
+        };
         if length == 1 {
-            return Ok(Self { queries, keys, segments: None, groups: None, offset: None });
+            return Ok(Self { queries, keys, history_slots, segments: None, groups: None, offset: None });
         }
 
         let groups = groups.map(|groups| keys.zero_like()?.concatenate_with([groups], 1)).transpose()?;
         let keys = keys.concatenate_with([&queries], 1)?;
-        Ok(Self { queries, keys, segments: None, groups, offset: Some(capacity) })
+        Ok(Self { queries, keys, history_slots, segments: None, groups, offset: Some(capacity) })
+    }
+
+    /// Joins the original ring and the new chunk in the same order as their positions.
+    pub(crate) fn extend_history(&self, history: &V, chunk: &V) -> Result<V, ProgramError> {
+        let Some(slots) = &self.history_slots else {
+            return history.concatenate_with([chunk], 1);
+        };
+
+        let shape = static_shape(history)?;
+        let dimensions =
+            GatherDimensionNumbers::new(vec![2, 3], vec![1], vec![1]).with_batching_dimensions(vec![(0, 0)]);
+        history
+            .gather(slots, &dimensions, &[1, 1, shape[2], shape[3]], &GatherOptions::new())?
+            .concatenate_with([chunk], 1)
     }
 
     /// Reads the projected queries, keys and values. Inkling also supplies its relative features, table and sink.
@@ -215,9 +245,7 @@ where
             None => (None, DataType::F32),
         };
 
-        // A local text block needs only the preceding window and its own keys. Keep enough extra slots
-        // for the original ring until the window lies inside the new chunk. Visual groups can extend
-        // beyond the block, so their upper bound is the end of the input.
+        // A visual group can admit later keys beyond the causal block.
         let local = window.zip(offset).filter(|_| keys.groups.is_none());
         let tiled = local.is_none() && use_key_blocks(shape[0], length, shape[2], count, score_budget);
 
@@ -239,6 +267,11 @@ where
             return queries.direct(&keys, window);
         }
 
+        // Align the key dimension of the contractions. The position mask excludes the extra columns.
+        let local_slice = local.and_then(|(window, offset)| {
+            let width = (window - 1 + QUERY_BLOCK_SIZE).next_multiple_of(16);
+            (width < count).then_some((offset as i64 - (window - 1) as i64, width))
+        });
         let inputs = queries.try_map_parameters(|array| stack(&array, QUERY_BLOCK_SIZE))?;
         let block = rematerialize(
             |(index, queries, Memory { keys, table }): (
@@ -251,12 +284,10 @@ where
                     return queries.tiled(keys, window, Some(index));
                 }
 
-                let keys = if let Some((window, offset)) = local
-                    && offset + window - 1 + QUERY_BLOCK_SIZE < count
-                {
+                let keys = if let Some((offset, width)) = local_slice {
                     let start = Mul::mul(&index, &index.fill_like(QUERY_BLOCK_SIZE as i64)?)?;
-                    let start = Sub::sub(&start, &start.fill_like((window - 1) as i64)?)?;
-                    keys.try_map_parameters(|array| slice(&array, &start, offset + window - 1 + QUERY_BLOCK_SIZE))?
+                    let start = Add::add(&start, &start.fill_like(offset)?)?;
+                    keys.try_map_parameters(|array| slice(&array, &start, width))?
                 } else {
                     keys
                 };
@@ -378,8 +409,9 @@ where
             .reshape([batch, 1, 1, length, count])?
             .broadcast_to([batch, heads, group, length, count])?;
 
+        // Putting keys first lets XLA keep the key dimension contiguous through the softmax.
         let scores =
-            V::einsum("btkgd,bskd->bkgts", [&self.vectors, &keys.vectors])?.convert_element_type(DataType::F32)?;
+            V::einsum("bskd,btkgd->bkgts", [&keys.vectors, &self.vectors])?.convert_element_type(DataType::F32)?;
         let Some((relative, _)) = &self.relative else {
             return Ok((scores, visible));
         };
@@ -678,9 +710,49 @@ mod tests {
     }
 
     #[test]
+    fn test_attention_mask_extend_history() {
+        // The first ring has wrapped, while the second has only one valid slot.
+        let length = QUERY_BLOCK_SIZE + 17;
+        let lengths = Array::matrix(2, 1, vec![6i32, 1]).unwrap();
+        let positions = Array::from_fn_elements(ArrayType::new_static(DataType::I32, [2, length]), |i| {
+            Ok(if i < length { 6 + i as i32 } else { 1 + (i - length) as i32 })
+        })
+        .unwrap();
+        let valid = Array::matrix(2, length, vec![true; 2 * length]).unwrap();
+        let history = Array::matrix(2, 4, vec![4f32, 5., 2., 3., 0., 99., 99., 99.])
+            .unwrap()
+            .reshape([2, 4, 1, 1])
+            .unwrap();
+        let chunk = positions.convert_element_type(DataType::F32).unwrap().reshape([2, length, 1, 1]).unwrap();
+
+        // Zero scores average up to four positions, including across the final partial block.
+        let (output, pullback) = differentiate_at(history)
+            .with_captures((positions, valid, lengths, chunk))
+            .vjp(|history, (positions, valid, lengths, chunk)| {
+                let mask = AttentionMask::ring(&positions, &valid, &lengths, 4, None)?;
+                let values = mask.extend_history(&history, &chunk)?;
+                mask.attend(&chunk.zero_like()?, &values, &values, Some(4), 0, None)
+            })
+            .unwrap();
+        let output = output.elements::<f32>().unwrap();
+        assert_eq!(output[0], 4.5);
+        assert_eq!(output[length], 0.5);
+        assert_eq!(output[QUERY_BLOCK_SIZE], QUERY_BLOCK_SIZE as f32 + 4.5);
+        assert_eq!(output[2 * length - 1], length as f32 - 1.5);
+
+        // Only the first query in each row contributes. Gradients return to the original physical slots.
+        let gradient = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [2, length, 1, 1]), |i| {
+            Ok(if i == 0 || i == length { 1f32 } else { 0. })
+        })
+        .unwrap();
+        let history = pullback.apply_materialized(gradient).unwrap();
+        assert_eq!(history.elements::<f32>().unwrap(), vec![0.25, 0.25, 0., 0.25, 0.5, 0., 0., 0.]);
+    }
+
+    #[test]
     fn test_attention_mask_attend() {
-        // The second block has a short tail, a packed document boundary and a padding position.
-        let length = QUERY_BLOCK_SIZE + 4;
+        // Exceed the aligned local slice by one key. The second block spans a document boundary and padding.
+        let length = QUERY_BLOCK_SIZE + 17;
         let first = RenderedConversation::new(vec![1; length - 3], vec![false; length - 3], vec![]).unwrap();
         let second = RenderedConversation::new(vec![2, 3], vec![false; 2], vec![]).unwrap();
         let (inputs, _) = DecoderInputs::pack(&[first, second], length).unwrap();

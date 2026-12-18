@@ -379,7 +379,10 @@ where
             };
 
             let read = if circular && length > 1 {
-                (visit.keys.concatenate_with([&key], 1)?, visit.values.concatenate_with([&value], 1)?)
+                (
+                    masks.attention.extend_history(&visit.keys, &key)?,
+                    masks.attention.extend_history(&visit.values, &value)?,
+                )
             } else {
                 (keys.clone(), values.clone())
             };
