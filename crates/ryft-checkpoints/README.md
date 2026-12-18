@@ -679,17 +679,18 @@ on different nodes, either node can fail and the other still has the model, opti
 
 The [recovery example][recovery] simulates both failures in temporary directories. It compares every replayed batch,
 loss, weight and momentum value with uninterrupted training. Run it from the Ryft repository. The second command adds
-two 1024 × 2048 F32 arrays (16 MiB total) to each checkpoint and checks every restored element after each failure.
+two 1024 × 2048 `F32` arrays (16 MiB total) to each checkpoint and checks every restored element after each failure.
 
 ```sh
 cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery
 cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery -- --large
 ```
 
-Add `-- --async-replication` to the first command or `--async-replication` after `--large` in the second to overlap
-local replication with training. Each run compares 59 updates with durable saves alone and with both tiers. The timer
-includes waiting for the final worker. Restart time covers reopening the checkpointer through the first update. The
-larger example reuses the arrays across updates so the training computation stays the same.
+Append `-- --async-replication` to the first command to overlap local replication with training or `-- --async-save`
+to move the entire save to a worker. With the second command, add either flag after `--large`. Each run compares 59
+updates with synchronous durable saves alone and with both tiers. The timer includes the final wait. Restart time
+covers reopening the checkpointer through the first update. The larger example reuses the arrays across updates so
+the training computation stays the same.
 
 Use `MultiTierCheckpointer` when the reduction in lost work justifies the cost of copying and verifying every file.
 Set a target for lost updates and restart time, then measure both on your storage. On a tiny model the file operations
@@ -724,6 +725,8 @@ on the source. It reads each peer's files back independently and compares their 
 inventory. Only then does it publish the same `_SNAPSHOT` manifest on every mount. This name is reserved. Handlers must
 write self-contained entries and leave the files unchanged after publication.
 
+- `SaveOutcome::Saving` means a worker took ownership of the values. Use `save_async` or `save_checkpointables_async`
+  to [move the entire save to a worker](#saving-owned-state-in-the-background).
 - `SaveOutcome::Replicating` means all writers finished on the first mount and a worker is copying the files. The
   snapshot becomes a recovery point only after verification and publication.
 - `SaveOutcome::Local` means all local copies are ready. The durable history stays unchanged.
@@ -765,6 +768,36 @@ A cancellation on any writer before its publication vote prevents announcement. 
 `writer.wait()?` to learn the result. If a job fails after update 59 while step 55 is still unannounced, step 50 may be
 the newest surviving snapshot. That means repeating nine updates. The example waits for step 55 before simulating
 failure, so it repeats only four after losing one node.
+
+### Saving Owned State in the Background
+
+Use `save_async` when training can give the worker its own copy of the state. At step 20 the worker writes the first
+mount, verifies the replicas and promotes the snapshot. If a disk fills up or replication times out, the worker can
+still save the original values directly to durable storage. This works with the default `SnapshotOptions`.
+
+```rust
+use ryft::checkpoints::{SaveOptions, SaveOutcome};
+
+let outcome = writer.save_async(20, state.clone(), SaveOptions::new())?;
+assert_eq!(outcome, SaveOutcome::Saving);
+// Training can continue here while the worker saves step 20.
+writer.wait()?;
+```
+
+For named entries, pass `OwnedCheckpointables` to `writer.save_checkpointables_async`. Copy the data loader cursor
+for this step so the worker sees the same batch position even if training advances. The worker releases the values
+after staging a local-only snapshot or after verifying local copies when both tiers accept. Until then, cloned XLA
+arrays can prevent buffer donation and increase peak device memory. Use a borrowed save if the next update needs
+those buffers immediately.
+
+`Saving` confirms that the worker started. If the durable policy accepted the step, `writer.wait()?` confirms the
+durable commit. For a local-only step, call `writer.wait_for_replication()?` first to distinguish `Local` from
+`Skipped`. It returns `None` for a step accepted by both tiers. Canceling after the local vote can still stop the
+durable write while leaving the local snapshot available for recovery.
+
+Ryft runs one worker at a time. The next accepted save waits for it. All processes must use the same form of save
+for each step and a barrier that supports concurrent exchanges on different keys. Shared writers also wait for a
+pending durable save before deciding whether to skip the next step.
 
 ### Restarting From a Surviving Copy
 

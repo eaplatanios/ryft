@@ -4,8 +4,12 @@
 //! cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery
 //! ```
 //!
-//! Append `-- --large` to include two 1024 × 2048 F32 arrays (16 MiB total) in every checkpoint. Both runs reuse the
+//! Append `-- --large` to include two 1024 × 2048 `F32` arrays (16 MiB total) in every checkpoint. Both runs reuse the
 //! same arrays so the extra work measures storage and verification costs. Each restart checks all restored elements.
+//!
+//! Append `-- --async-replication` to overlap local replication with training on steps that skip durable storage. Use
+//! `-- --async-save` to let a worker write the first copy and replicate it even when a durable save is due. Either
+//! option works with `--large`. The durable-only baseline stays synchronous in all runs.
 //!
 //! One process saves locally every five updates and to durable storage every twenty. After update 59, losing one node
 //! should cost four updates. Losing both local copies should cost nineteen. Each restart checks the batches, losses,
@@ -20,13 +24,14 @@ use std::{array, env, fs};
 
 use ryft::checkpoints::{
     CheckpointError, CheckpointPath, Checkpointables, Checkpointer, CheckpointerOptions, Context, FixedIntervalPolicy,
-    MultiTierCheckpointer, SaveOptions, SnapshotOptions, StatefulCheckpointable, StatefulHandler,
+    MultiTierCheckpointer, OwnedCheckpointables, SaveOptions, SaveOutcome, SnapshotOptions, StatefulCheckpointable,
+    StatefulHandler,
 };
 use ryft::{Array, ArrayType, Concretizable, DataType, Typed};
 use tempfile::tempdir;
 
 /// Each process cycles through its own samples. The cursor identifies the next sample to read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Loader(u8);
 
 impl Loader {
@@ -86,13 +91,11 @@ type Update = ([f32; 2], f32, Model);
 
 /// Runs the same 59 updates with either checkpointer. The save policy decides which steps to keep.
 fn train<R>(
-    context: &Context,
     payload: &[Array],
-    mut save: impl FnMut(u64, &Checkpointables<'_>) -> Result<R, CheckpointError>,
+    mut save: impl FnMut(u64, &(Array, Array, Vec<Array>), &Loader) -> Result<R, CheckpointError>,
 ) -> Result<Vec<Update>, Box<dyn Error>> {
     let mut model = Model::default();
     let mut loader = Loader::default();
-    let handler = StatefulHandler::per_process(context.multiprocessing_options());
 
     // Array clones share their storage. Keep the payload in place and replace only the two scalars each step.
     let mut state = (Array::scalar(model.weight)?, Array::scalar(model.momentum)?, payload.to_vec());
@@ -101,36 +104,47 @@ fn train<R>(
         updates.push(model.update(&mut loader));
         state.0 = Array::scalar(model.weight)?;
         state.1 = Array::scalar(model.momentum)?;
-        let entries = Checkpointables::new().with("state", context.handler(), &state).with("loader", &handler, &loader);
-        save(step, &entries)?;
+        save(step, &state, &loader)?;
     }
     Ok(updates)
 }
 
 /// Compares training throughput, removes the simulated nodes and times each restart through its first update.
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut arguments = env::args().skip(1);
-    let mut payload = Vec::new();
-    match (arguments.next().as_deref(), arguments.next()) {
-        (None, None) => {}
-        (Some("--large"), None) => {
-            for sign in [-1.0f32, 1.0] {
-                let array_type = ArrayType::new_static(DataType::F32, [1024, 2048]);
-                payload.push(Array::from_fn_elements(array_type, |index| Ok(sign * index as f32))?);
-            }
+    let mut large = false;
+    let mut async_replication = false;
+    let mut async_save = false;
+    for argument in env::args().skip(1) {
+        match argument.as_str() {
+            "--large" if !large => large = true,
+            "--async-replication" if !async_replication && !async_save => async_replication = true,
+            "--async-save" if !async_replication && !async_save => async_save = true,
+            _ => return Err("usage: checkpoints_recovery [--large] [--async-replication | --async-save]".into()),
         }
-        _ => return Err("usage: checkpoints_recovery [--large]".into()),
+    }
+
+    let mut payload = Vec::new();
+    if large {
+        for sign in [-1.0f32, 1.0] {
+            let array_type = ArrayType::new_static(DataType::F32, [1024, 2048]);
+            payload.push(Array::from_fn_elements(array_type, |index| Ok(sign * index as f32))?);
+        }
     }
 
     let root = tempdir()?;
     let context = Context::default();
+    let handler = StatefulHandler::per_process(context.multiprocessing_options());
     let save = SaveOptions::new();
     let policy = FixedIntervalPolicy::new(20)?;
     let options = CheckpointerOptions::new().with_save_decision_policy(policy);
 
     let mut durable = Checkpointer::new(root.path().join("baseline"), context.clone(), options)?;
     let start = Instant::now();
-    let expected = train(&context, &payload, |step, entries| durable.save_checkpointables(step, entries, &save))?;
+    let expected = train(&payload, |step, state, loader| {
+        let entries = Checkpointables::new().with("state", context.handler(), state).with("loader", &handler, loader);
+        durable.save_checkpointables(step, &entries, &save)
+    })?;
+
     durable.wait()?;
     let durable_time = start.elapsed();
     let baseline = expected.len() as f64 / durable_time.as_secs_f64();
@@ -139,6 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let open = || {
         let snapshots = SnapshotOptions::new("run", nodes.clone(), 64 << 20)
             .with_interval(5)
+            .with_async_replication(async_replication)
             .with_max_to_keep(2)
             .with_timeout(Duration::from_secs(10));
         let options = CheckpointerOptions::new().with_save_decision_policy(policy);
@@ -149,9 +164,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut checkpointer = open()?;
         let start = Instant::now();
         let actual =
-            train(&context, &payload, |step, entries| checkpointer.save_checkpointables(step, entries, &save))?;
+            train(&payload, |step, state, loader| {
+                if async_save {
+                    // The worker needs the cursor for this step even after training moves on to the next batch.
+                    let entries = OwnedCheckpointables::new()
+                        .with("state", context.handler().clone(), state.clone())
+                        .with("loader", handler, loader.clone());
+                    checkpointer.save_checkpointables_async(step, entries, save.clone())
+                } else {
+                    let entries =
+                        Checkpointables::new().with("state", context.handler(), state).with("loader", &handler, loader);
+                    checkpointer.save_checkpointables(step, &entries, &save)
+                }
+            })?;
 
-        // Include the last background promotion in the throughput measurement.
+        // Let updates 56 through 59 overlap replication, then verify that both nodes hold a copy of step 55.
+        if async_replication || async_save {
+            assert_eq!(checkpointer.wait_for_replication()?, Some(SaveOutcome::Local));
+        }
         checkpointer.wait()?;
         let elapsed = start.elapsed();
         let rate = actual.len() as f64 / elapsed.as_secs_f64();
@@ -172,7 +202,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let context = checkpointer.context();
         let scalar = ArrayType::scalar(DataType::F32);
-        let handler = StatefulHandler::per_process(context.multiprocessing_options());
         let mut loader = Loader::default();
         let types = payload.iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
         let structure = (scalar.clone(), scalar, types);
@@ -195,9 +224,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         println!(
-            "{failure}, recovered step {expected_step}, replayed {} updates, first update in {latency:?}",
-            remaining.len()
+            "{}, recovered step {}, replayed {} updates, first update in {:?}",
+            failure,
+            expected_step,
+            remaining.len(),
+            latency,
         );
     }
+
     Ok(())
 }

@@ -206,8 +206,8 @@ rules][xla-accelerators].
   latest two checkpoints and restores the newest one.
 - The [checkpoint recovery example][checkpoint-recovery] measures how much training a job repeats after losing one local
   snapshot or all local copies. It checks replay against uninterrupted training. Pass `--large` to measure the cost of
-  saving and verifying an additional 16 MiB of arrays per checkpoint. Add `--async-replication` to overlap local
-  replication with training.
+  saving and verifying an additional 16 MiB of arrays per checkpoint. Use `--async-replication` to copy local-only
+  snapshots in the background or `--async-save` to let a worker write the entire checkpoint.
 - The [checkpoint timing example][checkpoint-timing] compares safetensors and Zarr. It shows how long each asynchronous
   save or load blocks the caller and how long it takes to finish.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
