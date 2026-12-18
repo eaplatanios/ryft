@@ -114,7 +114,7 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 ///   - Shazeer and Stern (2018). [Adafactor: Adaptive Learning Rates with Sublinear Memory
 ///     Cost](https://arxiv.org/abs/1804.04235).
 #[derive(Clone, Debug)]
-pub struct Adafactor<Sc: Schedule = f64> {
+pub struct Adafactor<LearningRate: Schedule = f64> {
     /// Estimates second moments and rescales the gradients.
     factored_rms: ScaleByFactoredRms,
 
@@ -122,7 +122,7 @@ pub struct Adafactor<Sc: Schedule = f64> {
     clipping: Option<ClipByBlockRms>,
 
     /// Optional schedule applied before parameter scaling and momentum.
-    learning_rate: Option<ScaleBySchedule<Sc>>,
+    learning_rate: Option<ScaleBySchedule<LearningRate>>,
 
     /// Whether to multiply each update by the corresponding parameter scale.
     multiply_by_parameter_scale: bool,
@@ -159,9 +159,9 @@ impl Default for Adafactor<f64> {
     }
 }
 
-impl<Sc: Schedule> Adafactor<Sc> {
+impl<LearningRate: Schedule> Adafactor<LearningRate> {
     /// Sets the learning rate applied after clipping and before parameter scaling. Pass an `f64` for a constant rate.
-    pub fn with_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> Adafactor<Learning> {
+    pub fn with_learning_rate<NewRate: Schedule>(self, learning_rate: NewRate) -> Adafactor<NewRate> {
         Adafactor {
             factored_rms: self.factored_rms,
             clipping: self.clipping,
@@ -255,7 +255,7 @@ impl<Sc: Schedule> Adafactor<Sc> {
 
     /// Returns the learning rate [`Schedule`], or [`None`] for an implicit factor of one.
     #[inline]
-    pub fn learning_rate(&self) -> Option<&Sc> {
+    pub fn learning_rate(&self) -> Option<&LearningRate> {
         self.learning_rate.as_ref().map(ScaleBySchedule::schedule)
     }
 
@@ -284,7 +284,7 @@ impl<Sc: Schedule> Adafactor<Sc> {
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adafactor<LearningRate> {
     type State<S: Parameterized<P>> = AdafactorState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

@@ -126,7 +126,8 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
         Ok(Self { count: initial_count(name, parameters)? })
     }
 
-    /// Evaluates the current step once for the whole model, then advances the count.
+    /// Evaluates the schedule once for the whole model at the current step. Incrementing the counter first
+    /// validates its type before a custom schedule can use it.
     pub(super) fn advance(self, schedule: &impl Schedule) -> Result<(P, Self), OptimizerError> {
         let count = increment_count(&self.count)?;
         let value = schedule.value(&self.count)?;
@@ -140,34 +141,33 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
 ///
 /// [`Optimizer::update`] evaluates the [`Schedule`] before incrementing the count, so the first step uses `0`. The
 /// schedule must return a rank-0 floating-point array or the update returns [`OptimizerError::InvalidConfiguration`]
-/// identifying `schedule_value`.
-/// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
-/// create the counter.
+/// identifying `schedule_value`. [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is
+/// no parameter leaf from which to create the counter.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScaleBySchedule<Sc: Schedule> {
+pub struct ScaleBySchedule<Factor: Schedule> {
     /// Source of the multiplier for each step.
-    schedule: Sc,
+    schedule: Factor,
 
     /// Whether to negate the scheduled value before multiplying.
     negated: bool,
 }
 
-impl<Sc: Schedule> ScaleBySchedule<Sc> {
+impl<Factor: Schedule> ScaleBySchedule<Factor> {
     /// Uses the value of `schedule` directly. A positive value preserves the direction of the incoming update.
     #[inline]
-    pub fn new(schedule: Sc) -> Self {
+    pub fn new(schedule: Factor) -> Self {
         Self { schedule, negated: false }
     }
 
     /// Negates each value of `learning_rate` so adding the scaled gradient to the parameter takes a descent step.
     #[inline]
-    pub fn learning_rate(learning_rate: Sc) -> Self {
+    pub fn learning_rate(learning_rate: Factor) -> Self {
         Self { schedule: learning_rate, negated: true }
     }
 
     /// Returns the original [`Schedule`] before any sign change.
     #[inline]
-    pub fn schedule(&self) -> &Sc {
+    pub fn schedule(&self) -> &Factor {
         &self.schedule
     }
 
@@ -178,7 +178,7 @@ impl<Sc: Schedule> ScaleBySchedule<Sc> {
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
+impl<P: OptimizerValue, Factor: Schedule> Optimizer<P> for ScaleBySchedule<Factor> {
     type State<S: Parameterized<P>> = ScaleByScheduleState<P>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -197,18 +197,22 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
         let (value, state) = state.advance(&self.schedule)?;
         let value = if self.negated { Neg::neg(&value)? } else { value };
 
-        let structure = gradients.parameter_structure();
-        let updates = gradients
-            .into_parameters()
-            .map(|gradient| {
-                let data_type = gradient.r#type().data_type();
-                let statistic_type = statistic_data_type(data_type);
-                let gradient = convert_to(&gradient, statistic_type)?;
-                Ok(convert_to(&Mul::mul(&convert_to(&value, statistic_type)?, &gradient)?, data_type)?)
-            })
-            .collect::<Result<Vec<_>, OptimizerError>>()?;
-        Ok((S::from_parameters(structure, updates)?, state))
+        Ok((scale_updates(gradients, &value)?, state))
     }
+}
+
+/// Applies a scalar schedule value in each leaf's statistic precision, rounding once to the original data type.
+pub(crate) fn scale_updates<P: OptimizerValue, S: Parameterized<P>>(
+    mut updates: S,
+    factor: &P,
+) -> Result<S, OptimizerError> {
+    for update in updates.parameters_mut() {
+        let data_type = update.r#type().data_type();
+        let precision = statistic_data_type(data_type);
+        let scaled = Mul::mul(&convert_to(factor, precision)?, &convert_to(update, precision)?)?;
+        *update = convert_to(&scaled, data_type)?;
+    }
+    Ok(updates)
 }
 
 #[cfg(test)]

@@ -162,12 +162,12 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
 /// which results to keep inside a compiled training step. Supply any [`UpdateArguments`] the inner optimizer requires
 /// on every call.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MultiSteps<O, Sc: Schedule = f64> {
+pub struct MultiSteps<O, Window: Schedule = f64> {
     /// Optimizer whose state advances once per completed window.
     inner: O,
 
     /// Window length as a function of the number of completed gradient steps.
-    every_k_schedule: Sc,
+    every_k_schedule: Window,
 
     /// Exact length of a fixed window. Evaluating its constant schedule would round integers above `2²⁴` to `f32`.
     fixed_every_k: Option<i32>,
@@ -199,11 +199,11 @@ impl<O> MultiSteps<O> {
     }
 }
 
-impl<O, Sc: Schedule> MultiSteps<O, Sc> {
+impl<O, Window: Schedule> MultiSteps<O, Window> {
     /// Averages gradients over a window whose length `every_k_schedule` sets at the number of completed gradient
     /// steps. The length rounds toward zero. A result outside `[1, i32::MAX]`, including NaN, selects a single
     /// mini-step. Use [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
-    pub fn scheduled(inner: O, every_k_schedule: Sc) -> Self {
+    pub fn scheduled(inner: O, every_k_schedule: Window) -> Self {
         Self {
             inner,
             every_k_schedule,
@@ -256,7 +256,7 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
     /// Returns the [`Schedule`] for the number of accepted mini-steps per gradient step. A fixed window has a constant
     /// schedule.
     #[inline]
-    pub fn every_k_schedule(&self) -> &Sc {
+    pub fn every_k_schedule(&self) -> &Window {
         &self.every_k_schedule
     }
 
@@ -321,7 +321,7 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
     }
 }
 
-impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSteps<O, Sc> {
+impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for MultiSteps<O, Window> {
     type State<S: Parameterized<P>> = MultiStepsState<P, S, O::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

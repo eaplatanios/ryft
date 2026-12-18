@@ -17,23 +17,29 @@
 //!
 //! # Objective Evaluations
 //!
-//! The objective accepts leaves of type `P`. It cannot accept the different tracer type that `ryft-core` uses inside a
-//! staged loop. Both searches therefore unroll their loops to the configured limit. After the search finishes,
-//! remaining iterations evaluate the selected point again and array selections preserve the result. The reported step
-//! count excludes these extra calls. Callback errors still propagate, so use a deterministic objective that can
-//! evaluate the same point repeatedly.
+//! Supply the same function to [`UpdateArguments::with_objective`] or
+//! [`UpdateArguments::with_value_and_gradient_function`] in eager and compiled steps. A search evaluates trials
+//! until it finishes or reaches the configured limit. Ryft compiles a single bounded loop. The bound lets
+//! reverse mode save intermediate values for the executed trials and can affect the memory needed for gradients.
+//!
+//! A closure can capture Rust settings such as a loss coefficient. When Ryft traces the [loop](ryft_core::While),
+//! the trial parameters belong to a nested trace. Pass arrays from the enclosing step, such as a training batch,
+//! through [`UpdateArguments::with_objective_and_inputs`] or [`UpdateArguments::with_value_and_gradient_inputs`].
+//! The search carries these inputs unchanged across trials so gradients can flow back to the enclosing step.
 
+use indexmap::IndexMap;
 use ryft_core::{
-    Add, ComparisonDirection, Concretizable, DataType, Div, Mul, NestedTracer, Not, Parameter, Parameterized,
-    ParameterizedFamily, ProgramError, Sub, While, WhileOptions,
+    Add, ComparisonDirection, Concretizable, DataType, Div, Mul, NestedTracer, NestedTracingContext, Not, Parameter,
+    ParameterPath, Parameterized, ParameterizedFamily, ProgramError, Sub, Value, ValueDirectDispatch, ValueDispatch,
+    ValueDomainDispatch, While, WhileOptions,
 };
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, apply_update, convert_to,
+    Objective, Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, apply_update, convert_to,
     filled_statistics, initial_count, inner_product, maximum_finite, statistic_data_type, statistic_type_for,
-    validate_count, validate_non_negative, validate_parameters, validate_positive, validate_scalar,
-    validate_statistics, validate_structure,
+    validate_count, validate_count_limit, validate_non_negative, validate_parameters, validate_positive,
+    validate_scalar, validate_statistics, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -44,56 +50,246 @@ pub(crate) type BacktrackingLoop<'o, P, S> = Box<
     dyn Fn(&ScaleByBacktrackingLinesearch, &S, BacktrackingTrial<P>) -> Result<BacktrackingTrial<P>, OptimizerError>
         + 'o,
 >;
+
+/// Traces the zoom search with its joint objective and gradient callback.
 pub(crate) type ZoomLoop<'o, P, S> =
     Box<dyn Fn(&ScaleByZoomLinesearch, &S, ZoomTrial<P>) -> Result<ZoomTrial<P>, OptimizerError> + 'o>;
 
-impl<'o, P, S> UpdateArguments<'o, P, S>
+/// Parameters, additional inputs and scalar result in the context that evaluates the objective.
+type Point<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Point;
+type Inputs<P, S, I> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Inputs;
+type Scalar<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Scalar;
+
+/// An objective that depends on additional arrays from the enclosing step.
+type ObjectiveWithInputs<'o, P, S, I, Output> =
+    dyn Fn(&Point<P, S, I>, &Inputs<P, S, I>) -> Result<Output, OptimizerError> + 'o;
+
+impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
+    /// Supplies the scalar objective at each trial point for [`ScaleByBacktrackingLinesearch`]. Return a rank-0
+    /// floating-point array. Use [`Self::with_objective_and_inputs`] to supply extra arrays.
+    pub fn with_objective(self, objective: &'o Objective<'o, Point<P, S>, Scalar<P, S>>) -> Self
+    where
+        P::Dispatch: ObjectiveDispatch<P, S, (), Inputs = ()>,
+    {
+        P::Dispatch::objective(self, &(), move |x, ()| objective(x))
+    }
+
+    /// Supplies the objective and its gradients for [`ScaleByZoomLinesearch`]. Return a scalar value and a gradient
+    /// for each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by `value_and_gradient`.
+    /// Use [`Self::with_value_and_gradient_inputs`] to supply extra arrays.
+    pub fn with_value_and_gradient_function(
+        self,
+        objective: &'o Objective<'o, Point<P, S>, (Scalar<P, S>, Point<P, S>)>,
+    ) -> Self
+    where
+        P::Dispatch: ObjectiveDispatch<P, S, (), Inputs = ()>,
+    {
+        P::Dispatch::value_and_gradient(self, &(), move |x, ()| objective(x))
+    }
+
+    /// Supplies an objective with extra array inputs such as the current batch.
+    pub fn with_objective_and_inputs<I>(
+        self,
+        inputs: &'o I,
+        objective: &'o ObjectiveWithInputs<'o, P, S, I, Scalar<P, S, I>>,
+    ) -> Self
+    where
+        P::Dispatch: ObjectiveDispatch<P, S, I>,
+    {
+        P::Dispatch::objective(self, inputs, objective)
+    }
+
+    /// Supplies the objective and its gradients with extra array inputs. The second argument of `objective`
+    /// receives `inputs` at each trial, in the same context as the trial parameters.
+    ///
+    /// # Examples
+    ///
+    /// Minimize `(x − target)²` with [`Lbfgs`](crate::Lbfgs). The target stays fixed during the search.
+    /// Passing it as an input lets an enclosing computation differentiate the update with respect to the target.
+    ///
+    /// ```
+    /// # use ryft_core::{Add, Array, Mul, Sub};
+    /// # use ryft_optimizers::{Lbfgs, Optimizer, OptimizerError, OptimizerValue, UpdateArguments};
+    /// # fn main() -> Result<(), OptimizerError> {
+    /// fn objective<P: OptimizerValue>(x: &P, target: &P) -> Result<(P, P), OptimizerError> {
+    ///     let difference = Sub::sub(x, target)?;
+    ///     Ok((Mul::mul(&difference, &difference)?, Add::add(&difference, &difference)?))
+    /// }
+    ///
+    /// let optimizer = Lbfgs::new();
+    /// let x = Array::scalar(3f32)?;
+    /// let target = Array::scalar(2f32)?;
+    /// let (value, gradient) = objective(&x, &target)?;
+    /// let arguments = UpdateArguments::new()
+    ///     .with_value(&value)
+    ///     .with_gradients(&gradient)
+    ///     .with_value_and_gradient_inputs(&target, &objective);
+    /// let (update, _) = optimizer.update(gradient.clone(), optimizer.initialize(&x)?, &x, &arguments)?;
+    /// assert_eq!(update, Array::scalar(-1f32)?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_value_and_gradient_inputs<I>(
+        self,
+        inputs: &'o I,
+        objective: &'o ObjectiveWithInputs<'o, P, S, I, (Scalar<P, S, I>, Point<P, S, I>)>,
+    ) -> Self
+    where
+        P::Dispatch: ObjectiveDispatch<P, S, I>,
+    {
+        P::Dispatch::value_and_gradient(self, inputs, objective)
+    }
+}
+
+/// Selects the trial values used by an objective. Host arrays call the Rust function directly. Values whose
+/// operations bind through a domain use the domain's bounded loop, including under differentiation and compilation.
+pub trait ObjectiveDispatch<P: Parameter, S, I>: ValueDispatch {
+    /// Leaf type in the objective.
+    type Scalar;
+
+    /// Trial parameters, with the same structure as the model.
+    type Point;
+
+    /// Additional inputs in the same context as the trial parameters.
+    type Inputs;
+
+    /// Supplies a value-only objective for backtracking.
+    fn objective<'o>(
+        arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&Self::Point, &Self::Inputs) -> Result<Self::Scalar, OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S>;
+
+    /// Supplies an objective with gradients for zoom.
+    fn value_and_gradient<'o>(
+        arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&Self::Point, &Self::Inputs) -> Result<(Self::Scalar, Self::Point), OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S>;
+}
+
+impl<P: Value<Dispatch = ValueDirectDispatch>, S, I> ObjectiveDispatch<P, S, I> for ValueDirectDispatch {
+    type Scalar = P;
+    type Point = S;
+    type Inputs = I;
+
+    fn objective<'o>(
+        mut arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&S, &I) -> Result<P, OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S> {
+        arguments.objective = Some(Box::new(move |point| run(point, inputs)));
+        arguments
+    }
+
+    fn value_and_gradient<'o>(
+        mut arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&S, &I) -> Result<(P, S), OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S> {
+        arguments.value_and_gradient_function = Some(Box::new(move |point| run(point, inputs)));
+        arguments
+    }
+}
+
+impl<P, S, I> ObjectiveDispatch<P, S, I> for ValueDomainDispatch
+where
+    P: OptimizerValue<Domain: While, Dispatch = ValueDomainDispatch>,
+    NestedTracer<P::Domain>: OptimizerValue,
+    S: Parameterized<P, Family: ParameterizedFamily<NestedTracer<P::Domain>>>,
+    I: Parameterized<P, ParameterStructure: PartialEq, Family: ParameterizedFamily<NestedTracer<P::Domain>>> + Clone,
+{
+    type Scalar = NestedTracer<P::Domain>;
+    type Point = S::To<Self::Scalar>;
+    type Inputs = <I::Family as ParameterizedFamily<Self::Scalar>>::To;
+
+    fn objective<'o>(
+        mut arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&Self::Point, &Self::Inputs) -> Result<Self::Scalar, OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S> {
+        arguments.objective = Some(Box::new(move |point| evaluate(point, inputs, run)));
+        arguments.backtracking = Some(Box::new(move |search, parameters, mut trial| {
+            trial.line.include_fixed(parameters)?;
+            let structure = parameters.parameter_structure();
+            let (trial, _) = ryft_core::r#while(
+                |(trial, _)| Ok(trial.active),
+                |(trial, inputs)| {
+                    let trial = search.advance(trial, &structure, &|point| run(point, &inputs))?;
+                    Ok((trial, inputs))
+                },
+                (trial, inputs.clone()),
+                WhileOptions::new().with_iteration_bound(search.maximum_backtracking_steps + 1)?,
+            )?;
+            Ok(trial)
+        }));
+        arguments
+    }
+
+    fn value_and_gradient<'o>(
+        mut arguments: UpdateArguments<'o, P, S>,
+        inputs: &'o I,
+        run: impl Fn(&Self::Point, &Self::Inputs) -> Result<(Self::Scalar, Self::Point), OptimizerError> + Copy + 'o,
+    ) -> UpdateArguments<'o, P, S> {
+        arguments.value_and_gradient_function = Some(Box::new(move |point| evaluate(point, inputs, run)));
+        arguments.zoom = Some(Box::new(move |search, parameters, mut trial| {
+            trial.line.include_fixed(parameters)?;
+            let structure = parameters.parameter_structure();
+            let (trial, _) = ryft_core::r#while(
+                |(trial, _)| Ok(trial.active),
+                |(trial, inputs)| {
+                    let trial = search.advance(trial, &structure, &|point| run(point, &inputs))?;
+                    Ok((trial, inputs))
+                },
+                (trial, inputs.clone()),
+                WhileOptions::new().with_iteration_bound(search.maximum_linesearch_steps)?,
+            )?;
+            Ok(trial)
+        }));
+        arguments
+    }
+}
+
+/// A custom optimizer can call the objective outside a search. Replay that single evaluation in the caller's
+/// context so the same function works both inside and outside a loop.
+fn evaluate<P, S, I, Output>(
+    point: &S,
+    inputs: &I,
+    objective: impl Fn(
+        &S::To<NestedTracer<P::Domain>>,
+        &<I::Family as ParameterizedFamily<NestedTracer<P::Domain>>>::To,
+    ) -> Result<Output, OptimizerError>,
+) -> Result<<Output::Family as ParameterizedFamily<P>>::To, OptimizerError>
 where
     P: OptimizerValue<Domain: While>,
     NestedTracer<P::Domain>: OptimizerValue,
     S: Parameterized<P, Family: ParameterizedFamily<NestedTracer<P::Domain>>>,
+    I: Parameterized<P, Family: ParameterizedFamily<NestedTracer<P::Domain>>>,
+    Output: Parameterized<NestedTracer<P::Domain>, Family: ParameterizedFamily<P>>,
 {
-    /// Traces the objective inside a bounded backtracking loop. Use this in a compiled step to stop evaluating
-    /// trial points as soon as one satisfies the decrease condition.
-    pub fn with_staged_objective(
-        mut self,
-        objective: impl Fn(&S::To<NestedTracer<P::Domain>>) -> Result<NestedTracer<P::Domain>, OptimizerError> + 'o,
-    ) -> Self {
-        self.objective = None;
-        self.backtracking = Some(Box::new(move |search, parameters, trial| {
-            let structure = parameters.parameter_structure();
-            let bound = search.maximum_backtracking_steps.saturating_add(1);
-            Ok(ryft_core::r#while(
-                |trial| Ok(trial.active),
-                |trial| search.advance(trial, &structure, &objective).map_err(trial_error),
-                trial,
-                WhileOptions::new().with_iteration_bound(bound)?,
-            )?)
-        }));
-        self
-    }
-
-    /// Traces the objective and its gradient inside a bounded zoom loop. Compiled steps evaluate only active
-    /// trials. The iteration bound also lets Ryft differentiate the loop in reverse mode.
-    pub fn with_staged_value_and_gradient_function(
-        mut self,
-        objective: impl Fn(
-            &S::To<NestedTracer<P::Domain>>,
-        ) -> Result<(NestedTracer<P::Domain>, S::To<NestedTracer<P::Domain>>), OptimizerError>
-        + 'o,
-    ) -> Self {
-        self.value_and_gradient_function = None;
-        self.zoom = Some(Box::new(move |search, parameters, trial| {
-            let structure = parameters.parameter_structure();
-            Ok(ryft_core::r#while(
-                |trial| Ok(trial.active),
-                |trial| search.advance(trial, &structure, &objective).map_err(trial_error),
-                trial,
-                WhileOptions::new().with_iteration_bound(search.maximum_linesearch_steps)?,
-            )?)
-        }));
-        self
-    }
+    let values = point.parameters().chain(inputs.parameters()).cloned().collect::<Vec<_>>();
+    let domain = values
+        .first()
+        .ok_or_else(|| OptimizerError::StructureMismatch {
+            message: "an objective needs at least one array to determine its domain".into(),
+        })?
+        .domain();
+    let types = values.iter().map(|value| value.r#type().into_owned()).collect();
+    let (structure, program) = NestedTracingContext::trace(
+        domain.clone(),
+        |mut values| {
+            let extra = values.split_off(point.parameter_count());
+            let point = S::To::<NestedTracer<P::Domain>>::from_parameters(point.parameter_structure(), values)?;
+            let inputs = <I::Family as ParameterizedFamily<NestedTracer<P::Domain>>>::To::from_parameters(
+                inputs.parameter_structure(),
+                extra,
+            )?;
+            objective(&point, &inputs).map_err(ProgramError::from)
+        },
+        types,
+    )?;
+    let result = program.interpret_in_context(&domain, values)?;
+    Ok(<Output::Family as ParameterizedFamily<P>>::To::from_parameters(structure, result)?)
 }
 
 /// Diagnostics for the last [`ScaleByBacktrackingLinesearch`]. Compare [`Self::decrease_error`] with the configured
@@ -109,8 +305,8 @@ pub struct BacktrackingLinesearchInfo<P: Parameter> {
 }
 
 impl<P: Parameter> BacktrackingLinesearchInfo<P> {
-    /// Returns the number of trials up to acceptance or exhaustion, including the first guess. This rank-0 `i32` count
-    /// excludes repeated evaluations after acceptance.
+    /// Returns the number of trials up to acceptance or exhaustion, including the first guess, as a rank-0
+    /// `i32` array.
     #[inline]
     pub fn linesearch_step_count(&self) -> &P {
         &self.linesearch_step_count
@@ -179,9 +375,7 @@ impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
 /// fallback.
 ///
 /// Use [`UpdateArguments`] to supply `value` and `gradients` at `w` and an `objective` callback returning a rank-0
-/// floating-point value. The search evaluates only values at trial points, so it has no trial gradients to reuse. Each
-/// update makes `1 + maximum_backtracking_steps` calls to the objective, even on early acceptance. See the [module
-/// documentation](self) for why the search is unrolled.
+/// floating-point value. The search permits up to `1 + maximum_backtracking_steps` trials.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByBacktrackingLinesearch {
     /// Number of retries allowed after the first trial.
@@ -210,6 +404,7 @@ impl ScaleByBacktrackingLinesearch {
     /// Allows `maximum_backtracking_steps` retries after the first trial. Zero tests only the initial guess. By
     /// default, the search multiplies the previous step by `1.5`, caps the guess at `1`, and multiplies by `0.8` after
     /// a rejection. The slope coefficient is `1e-4` and the absolute and relative tolerances are both zero.
+    /// An update rejects a budget of more than `i32::MAX` trials, including the initial guess.
     #[inline]
     pub fn new(maximum_backtracking_steps: usize) -> Self {
         Self {
@@ -338,17 +533,18 @@ impl ScaleByBacktrackingLinesearch {
     pub fn relative_tolerance(&self) -> f64 {
         self.relative_tolerance
     }
+
     /// Evaluates one Armijo trial. The initial guess already includes the increase factor.
     fn advance<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         mut trial: BacktrackingTrial<P>,
         structure: &S::ParameterStructure,
-        objective: crate::Objective<'_, S, P>,
+        objective: &Objective<'_, S, P>,
     ) -> Result<BacktrackingTrial<P>, OptimizerError> {
         let state = &mut trial.result;
         let steps = &state.info.linesearch_step_count;
         let previous = &state.learning_rate;
-        let retry = steps.greater_than(&steps.fill_like(0i32)?)?.and(&trial.active)?;
+        let retry = steps.greater_than(&steps.fill_like(0i32)?)?;
         let smaller = Mul::mul(&previous.fill_like(self.decrease_factor)?, previous)?;
         let rate = retry.select(&smaller, previous)?;
         let value = objective(&trial.line.candidate::<S>(structure, &rate)?)?;
@@ -358,10 +554,10 @@ impl ScaleByBacktrackingLinesearch {
         let error = search_error(&Sub::sub(&Sub::sub(&value, &trial.relative_value)?, &slope)?)?;
 
         state.learning_rate = rate;
-        state.value = trial.active.select(&value, &state.value)?;
-        state.info.decrease_error = trial.active.select(&error, &state.info.decrease_error)?;
-        state.info.linesearch_step_count = trial.active.select(&Add::add(steps, &steps.fill_like(1i32)?)?, steps)?;
-        trial.active = state.info.decrease_error.greater_than(&error.fill_like(self.absolute_tolerance)?)?;
+        state.value = value;
+        trial.active = error.greater_than(&error.fill_like(self.absolute_tolerance)?)?;
+        state.info.decrease_error = error;
+        state.info.linesearch_step_count = Add::add(steps, &steps.fill_like(1i32)?)?;
         Ok(trial)
     }
 }
@@ -389,11 +585,17 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let name = "ScaleByBacktrackingLinesearch";
+        if self.maximum_backtracking_steps >= i32::MAX as usize {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: format!(
+                    "`maximum_backtracking_steps` must be less than `{}` but got `{}`",
+                    i32::MAX,
+                    self.maximum_backtracking_steps,
+                ),
+            });
+        }
         let value = arguments.validate_value(name)?;
         let objective_gradients = arguments.validate_gradients(name)?;
-        if arguments.backtracking.is_none() {
-            arguments.validate_objective(name)?;
-        }
         let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("gradients", &paths, objective_gradients)?;
 
@@ -426,7 +628,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
         let steps = state.info.linesearch_step_count.fill_like(0i32)?;
         let mut trial = BacktrackingTrial {
             active: steps.equal(&steps)?,
-            line: SearchLine { parameters: parameters.parameters().cloned().collect(), updates },
+            line: SearchLine { paths, parameters: parameters.parameters().cloned().collect(), updates, selected: None },
             slope,
             relative_value: Mul::mul(&value.fill_like(1.0 + self.relative_tolerance)?, &value)?,
             result: ScaleByBacktrackingLinesearchState {
@@ -440,26 +642,20 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
             trial = run(self, parameters, trial)?;
         } else {
             let objective = arguments.validate_objective(name)?;
+            let parameter_structure = parameters.parameter_structure();
             for _ in 0..=self.maximum_backtracking_steps {
-                if finished(&trial.active)? {
+                trial = self.advance(trial, &parameter_structure, objective)?;
+                if !trial.active.concretize()? {
                     break;
                 }
-                trial = self.advance(trial, &structure, objective)?;
             }
         }
 
-        let updates = trial.line.updates;
-        let ScaleByBacktrackingLinesearchState { learning_rate, value: new_value, info } = trial.result;
-        let BacktrackingLinesearchInfo { linesearch_step_count: steps, decrease_error } = info;
-        let infinite = decrease_error.compare(&infinity, ComparisonDirection::Equal)?;
-        let learning_rate = infinite.select(&learning_rate.fill_like(0f64)?, &learning_rate)?;
-        let new_value = infinite.select(&value, &new_value)?;
-        let updates = scale_updates(updates, &learning_rate)?;
-        let state = ScaleByBacktrackingLinesearchState {
-            learning_rate,
-            value: new_value,
-            info: BacktrackingLinesearchInfo { linesearch_step_count: steps, decrease_error },
-        };
+        let mut state = trial.result;
+        let infinite = state.info.decrease_error.equal(&infinity)?;
+        state.learning_rate = infinite.select(&state.learning_rate.fill_like(0f64)?, &state.learning_rate)?;
+        state.value = infinite.select(&value, &state.value)?;
+        let updates = scale_updates(trial.line.updates, &state.learning_rate)?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }
@@ -490,8 +686,7 @@ pub struct ZoomLinesearchInfo<P: Parameter> {
 }
 
 impl<P: Parameter> ZoomLinesearchInfo<P> {
-    /// Returns the number of active trials across both phases as a rank-0 `i32` array. This excludes repeated
-    /// evaluations after the search finishes.
+    /// Returns the number of trials across both phases as a rank-0 `i32` array.
     #[inline]
     pub fn linesearch_step_count(&self) -> &P {
         &self.linesearch_step_count
@@ -568,8 +763,7 @@ impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
 ///
 /// Supply the current `value` and `gradients` at parameters `w` and a `value_and_gradient_function` in
 /// [`UpdateArguments`]. The function must return a rank-0 floating-point objective and gradients with the structure of
-/// the parameters. Each update evaluates the function `maximum_linesearch_steps` times, even after acceptance. See the
-/// [module documentation](self) for why the search is unrolled.
+/// the parameters.
 ///
 /// # Acceptance Conditions
 ///
@@ -650,13 +844,14 @@ impl ScaleByZoomLinesearch {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_linesearch_steps` is zero.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_linesearch_steps` is zero or exceeds `i32::MAX`.
     pub fn new(maximum_linesearch_steps: usize) -> Result<Self, OptimizerError> {
         if maximum_linesearch_steps == 0 {
             return Err(OptimizerError::InvalidConfiguration {
                 message: "`maximum_linesearch_steps` must be positive but got `0`".to_string(),
             });
         }
+        validate_count_limit("maximum_linesearch_steps", maximum_linesearch_steps)?;
         Ok(Self {
             maximum_linesearch_steps,
             maximum_learning_rate: None,
@@ -778,7 +973,7 @@ impl ScaleByZoomLinesearch {
         self
     }
 
-    /// Returns the number of objective and gradient evaluations per update across both phases.
+    /// Returns the maximum number of trials per update across both phases.
     #[inline]
     pub fn maximum_linesearch_steps(&self) -> usize {
         self.maximum_linesearch_steps
@@ -882,16 +1077,17 @@ impl ScaleByZoomLinesearch {
         let bound = Mul::mul(&slope.fill_like(tolerance)?, &slope.abs()?)?;
         Ok(convert_to(&bound, data_type)?.minimum(&maximum)?)
     }
+
     /// Advances either expansion or refinement and keeps the best sufficient-decrease fallback.
-    fn advance<P: OptimizerValue, S: Parameterized<P>>(
+    fn advance<P: OptimizerValue + Concretizable<bool>, S: Parameterized<P>>(
         &self,
         trial: ZoomTrial<P>,
         structure: &S::ParameterStructure,
-        value_and_gradient_function: crate::Objective<'_, S, (P, S)>,
+        value_and_gradient_function: &Objective<'_, S, (P, S)>,
     ) -> Result<ZoomTrial<P>, OptimizerError> {
         let ZoomTrial {
             line,
-            active,
+            active: _,
             bracketed,
             interval,
             previous_step_size,
@@ -925,16 +1121,24 @@ impl ScaleByZoomLinesearch {
             None
         };
 
-        let next = bracketed.select(&interval.middle()?, &search_step_size)?;
-        let step_size = active.select(&next, &result.learning_rate)?;
+        let step_size = if is_false(&bracketed)? {
+            search_step_size
+        } else {
+            bracketed.select(&interval.middle()?, &search_step_size)?
+        };
 
         let candidate = line.candidate::<S>(structure, &step_size)?;
         let (new_value, new_gradients) = value_and_gradient_function(&candidate)?;
         validate_scalar("objective", &new_value, ValidationSource::Input)?;
-        validate_structure("gradients", &candidate.parameter_paths().collect::<Vec<_>>(), &new_gradients)?;
+        validate_structure("gradients", &line.paths, &new_gradients)?;
 
         let new_value = convert_to(&new_value, data_type)?;
-        let new_gradients = new_gradients.into_parameters().collect::<Vec<_>>();
+        let new_gradients = if let Some(selected) = &line.selected {
+            let gradients = new_gradients.parameters().collect::<Vec<_>>();
+            selected.iter().map(|&index| gradients[index].clone()).collect::<Vec<_>>()
+        } else {
+            new_gradients.into_parameters().collect()
+        };
         let new_slope = convert_to(&inner_product("slope", &line.updates, &new_gradients, data_type)?, data_type)?;
         let decrease_error = self.decrease_error(&step_size, &new_value, &new_slope, &initial_value, &initial_slope)?;
         let curvature_error = search_error(&Sub::sub(&new_slope.abs()?, &curvature_bound)?)?;
@@ -948,13 +1152,12 @@ impl ScaleByZoomLinesearch {
         let better = new_value.compare(&result.value, ComparisonDirection::LessThan)?;
         let improve = sufficient.and(&no_safe_step.or(&better)?)?;
         let take = satisfied.or(&improve)?.or(&last.and(&no_safe_step)?.and(&finite)?)?;
-        let take = active.and(&take)?;
         result.learning_rate = take.select(&step_size, &result.learning_rate)?;
         result.value = take.select(&new_value, &result.value)?;
         result.info.decrease_error = take.select(&decrease_error, &result.info.decrease_error)?;
         result.info.curvature_error = take.select(&curvature_error, &result.info.curvature_error)?;
         let steps = &result.info.linesearch_step_count;
-        result.info.linesearch_step_count = active.select(&Add::add(steps, &one_trial)?, steps)?;
+        result.info.linesearch_step_count = Add::add(steps, &one_trial)?;
         for (gradient, best) in new_gradients.iter().zip(&mut result.gradients) {
             let gradient = convert_to(gradient, best.r#type().data_type())?;
             *best = take.select(&gradient, best)?;
@@ -989,7 +1192,7 @@ impl ScaleByZoomLinesearch {
         if let Some(reached) = maximum_reached {
             done = done.or(&reached.and(&Not::not(&bracketed.or(&found)?)?)?)?;
         }
-        let active = active.and(&Not::not(&done)?)?;
+        let active = Not::not(&done)?;
 
         // In the zoom phase, a rejection replaces the high endpoint. An improvement replaces the low endpoint. Use
         // the slope to choose the opposite endpoint and save the displaced point for cubic interpolation.
@@ -1053,9 +1256,6 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         let name = "ScaleByZoomLinesearch";
         let value = arguments.validate_value(name)?;
         let objective_gradients = arguments.validate_gradients(name)?;
-        if arguments.zoom.is_none() {
-            arguments.validate_value_and_gradient_function(name)?;
-        }
         let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("gradients", &paths, objective_gradients)?;
         validate_statistics("gradients", &paths, &state.gradients, parameters)?;
@@ -1097,7 +1297,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         let steps = state.info.linesearch_step_count.fill_like(0i32)?;
         let active = steps.equal(&steps)?;
         let mut trial = ZoomTrial {
-            line: SearchLine { parameters: parameters.parameters().cloned().collect(), updates },
+            line: SearchLine { paths, parameters: parameters.parameters().cloned().collect(), updates, selected: None },
             bracketed: Not::not(&active)?,
             active,
             interval: ZoomInterval::new(&zero, &initial_value, &initial_slope),
@@ -1124,11 +1324,12 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
             trial = run(self, parameters, trial)?;
         } else {
             let objective = arguments.validate_value_and_gradient_function(name)?;
+            let parameter_structure = parameters.parameter_structure();
             for _ in 0..self.maximum_linesearch_steps {
-                if finished(&trial.active)? {
+                trial = self.advance(trial, &parameter_structure, objective)?;
+                if !trial.active.concretize()? {
                     break;
                 }
-                trial = self.advance(trial, &structure, objective)?;
             }
         }
 
@@ -1149,24 +1350,62 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub(crate) struct SearchLine<P: Parameter> {
+    paths: Vec<ParameterPath>,
     parameters: Vec<P>,
     updates: Vec<P>,
+
+    /// Positions of the varying leaves in the full model when the search runs inside a mask or partition.
+    selected: Option<Vec<usize>>,
 }
 
 impl<P: OptimizerValue> SearchLine<P> {
+    /// A staged objective runs on the full model. Carry the fixed parameters through the loop alongside the
+    /// selected ones so the nested trace never has to capture a tracer from the enclosing step.
+    fn include_fixed<S: Parameterized<P>>(&mut self, parameters: &S) -> Result<(), OptimizerError> {
+        if parameters.parameter_count() == self.paths.len()
+            && parameters.parameter_paths().eq(self.paths.iter().cloned())
+        {
+            return Ok(());
+        }
+
+        let model = parameters.named_parameters().collect::<IndexMap<_, _>>();
+        let selected = self
+            .paths
+            .iter()
+            .map(|path| {
+                model.get_index_of(path).ok_or_else(|| OptimizerError::StructureMismatch {
+                    message: format!("expected the model to contain the selected leaf at `{path}`"),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.selected = Some(selected);
+        self.paths = model.keys().cloned().collect();
+        self.parameters = model.into_values().cloned().collect();
+        Ok(())
+    }
+
     /// Builds the trial point with the same rounding as [`apply_updates`](crate::apply_updates).
     fn candidate<S: Parameterized<P>>(
         &self,
         structure: &S::ParameterStructure,
         step_size: &P,
     ) -> Result<S, OptimizerError> {
-        let values = self
-            .parameters
-            .iter()
-            .zip(&self.updates)
-            .zip(structure.parameter_paths())
-            .map(|((parameter, update), path)| apply_update(&path, parameter, &scale_update(update, step_size)?))
-            .collect::<Result<Vec<_>, _>>()?;
+        let trial = |index: usize, update: &P| {
+            apply_update(&self.paths[index], &self.parameters[index], &scale_update(update, step_size)?)
+        };
+        let values = if let Some(selected) = &self.selected {
+            let mut values = self.parameters.clone();
+            for (&index, update) in selected.iter().zip(&self.updates) {
+                values[index] = trial(index, update)?;
+            }
+            values
+        } else {
+            self.updates
+                .iter()
+                .enumerate()
+                .map(|(index, update)| trial(index, update))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         Ok(S::from_parameters(structure.clone(), values)?)
     }
 }
@@ -1282,21 +1521,12 @@ impl<P: OptimizerValue> ZoomInterval<P> {
     }
 }
 
-/// A symbolic predicate cannot control a Rust loop. For ordinary callbacks on symbolic values, keep selecting
-/// the accepted result. A staged callback instead supplies the predicate to Ryft's bounded loop.
-fn finished<P: Concretizable<bool>>(active: &P) -> Result<bool, OptimizerError> {
-    match active.concretize() {
+/// Only skip work in Rust when the predicate is concretely false. Symbolic predicates use array selection.
+fn is_false<P: Concretizable<bool>>(predicate: &P) -> Result<bool, OptimizerError> {
+    match predicate.concretize() {
         Ok(value) => Ok(!value),
         Err(ProgramError::Concretization { .. }) => Ok(false),
         Err(error) => Err(error.into()),
-    }
-}
-
-/// Propagates array errors through the loop tracer and reports invalid objective outputs at the tracing boundary.
-fn trial_error(error: OptimizerError) -> ProgramError {
-    match error {
-        OptimizerError::Program(error) => error,
-        _ => ProgramError::InvalidArgument { message: error.to_string() },
     }
 }
 
@@ -1380,8 +1610,7 @@ fn cubic_minimum<P: OptimizerValue>(
     let square_c = Mul::mul(&offset_c, &offset_c)?;
     let denominator = Mul::mul(&Mul::mul(&square_b, &square_c)?, &Sub::sub(&offset_b, &offset_c)?)?;
 
-    // The unrolled search also evaluates unused fits. Guard each division and root before evaluating it so a
-    // discarded estimate cannot propagate NaN through a zero cotangent in reverse mode.
+    // Guard each division and root so a discarded fit cannot propagate NaN through a zero cotangent in reverse mode.
     let zero = a.fill_like(0f64)?;
     let one = a.fill_like(1f64)?;
     let infinity = a.fill_like(f64::INFINITY)?;
@@ -1571,7 +1800,8 @@ mod tests {
             Ok(Mul::mul(x, x)?)
         };
         let arguments = UpdateArguments::new().with_value(&x).with_gradients(&gradient).with_objective(&objective);
-        let (update, _) = search.update(Neg::neg(&gradient).unwrap(), search.initialize(&x).unwrap(), &x, &arguments).unwrap();
+        let (update, _) =
+            search.update(Neg::neg(&gradient).unwrap(), search.initialize(&x).unwrap(), &x, &arguments).unwrap();
         assert_eq!(update, Array::scalar(-1f32).unwrap());
         assert_eq!(calls.get(), 2);
     }
@@ -1579,18 +1809,28 @@ mod tests {
     #[test]
     fn test_scale_by_backtracking_linesearch_update_staged() {
         let search = ScaleByBacktrackingLinesearch::new(10).with_decrease_factor(0.5).unwrap();
-        let x = Array::scalar(1f32).unwrap();
-        let (_, program) = trace(|x| {
-            let gradient = Add::add(&x, &x)?;
-            let value = Mul::mul(&x, &x)?;
-            let arguments = UpdateArguments::new().with_value(&value).with_gradients(&gradient)
-                .with_staged_objective(|x| Ok(Mul::mul(x, x)?));
-            search.update(Neg::neg(&gradient)?, search.initialize(&x).unwrap(), &x, &arguments).map_err(trial_error)
-        }, x.clone()).unwrap();
+
+        // The scale in `f(x) = scale · x²` is an input to the enclosing program.
+        let inputs = (Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap());
+        let (_, program) = trace(
+            |(x, scale)| {
+                let gradient = Mul::mul(&Add::add(&x, &x)?, &scale)?;
+                let value = Mul::mul(&Mul::mul(&x, &x)?, &scale)?;
+                let arguments = UpdateArguments::new()
+                    .with_value(&value)
+                    .with_gradients(&gradient)
+                    .with_objective_and_inputs(&scale, &|x, scale| Ok(Mul::mul(&Mul::mul(x, x)?, scale)?));
+                search
+                    .update(Neg::neg(&gradient)?, search.initialize(&x).unwrap(), &x, &arguments)
+                    .map_err(ProgramError::from)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
         assert!(program.instructions().iter().any(|i| matches!(i.operation(), ArrayOperation::While(_))));
-        let (update, state) = program.interpret(x).unwrap();
+        let (update, state) = program.interpret(inputs).unwrap();
         assert_eq!(update, Array::scalar(-1f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
     }
 
     #[test]
@@ -1704,6 +1944,27 @@ mod tests {
         let objective_gradients = quadratic_gradients(&parameters);
         let state = linesearch.initialize(&parameters).unwrap();
 
+        let complete = UpdateArguments::new()
+            .with_value(&value)
+            .with_gradients(&objective_gradients)
+            .with_objective(&quadratic);
+
+        // The count includes the initial trial in addition to all permitted retries.
+        let excessive = ScaleByBacktrackingLinesearch::new(i32::MAX as usize);
+        assert!(matches!(
+            excessive.update(parameters.clone(), state.clone(), &parameters, &complete),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`maximum_backtracking_steps` must be less than `2147483647` but got `2147483647`",
+        ));
+
+        let mut malformed = state.clone();
+        malformed.learning_rate = Array::vector(vec![1f32]).unwrap();
+        assert!(matches!(
+            linesearch.update(parameters.clone(), malformed, &parameters, &complete),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
+        ));
+
         let arguments = UpdateArguments::new().with_gradients(&objective_gradients).with_objective(&quadratic);
         assert!(matches!(
             linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
@@ -1780,6 +2041,11 @@ mod tests {
             ScaleByZoomLinesearch::new(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`maximum_linesearch_steps` must be positive but got `0`",
+        ));
+        assert!(matches!(
+            ScaleByZoomLinesearch::new(i32::MAX as usize + 1),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`maximum_linesearch_steps` must be at most `2147483647` but got `2147483648`",
         ));
     }
 
@@ -1903,22 +2169,37 @@ mod tests {
 
     #[test]
     fn test_scale_by_zoom_linesearch_update_staged_derivative() {
-        // The first trial brackets the minimum. Differentiating the interpolated second trial gives d(−x)/dx = −1.
+        // With a fixed direction of `−2`, the update depends on the inputs only through the interpolated
+        // step size `(x − target) / 2`. Dropping its derivative would give zero for both inputs.
+        fn objective<P: OptimizerValue>(x: &P, target: &P) -> Result<(P, P), OptimizerError> {
+            let difference = Sub::sub(x, target)?;
+            Ok((Mul::mul(&difference, &difference)?, Add::add(&difference, &difference)?))
+        }
+
         let search = ScaleByZoomLinesearch::new(5).unwrap();
-        let x = Array::scalar(1f64).unwrap();
-        let (_, program) = trace(|x| {
-            Ok(differentiate_at(x).value_and_gradient(|x| {
-                let gradient = Add::add(&x, &x)?;
-                let value = Mul::mul(&x, &x)?;
-                let arguments = UpdateArguments::new().with_value(&value).with_gradients(&gradient)
-                    .with_staged_value_and_gradient_function(|x| Ok((Mul::mul(x, x)?, Add::add(x, x)?)));
-                Ok(search.update(Neg::neg(&gradient)?, search.initialize(&x).unwrap(), &x, &arguments).map_err(trial_error)?.0)
-            })?)
-        }, x.clone()).unwrap();
+        let inputs = (Array::scalar(3f64).unwrap(), Array::scalar(2f64).unwrap());
+        let (_, program) = trace(
+            |inputs| {
+                Ok(differentiate_at(inputs).value_and_gradient(|(x, target)| {
+                    let (value, gradient) = objective(&x, &target).map_err(ProgramError::from)?;
+                    let arguments = UpdateArguments::new()
+                        .with_value(&value)
+                        .with_gradients(&gradient)
+                        .with_value_and_gradient_inputs(&target, &objective);
+                    Ok(search
+                        .update(x.fill_like(-2f64)?, search.initialize(&x).unwrap(), &x, &arguments)
+                        .map_err(ProgramError::from)?
+                        .0)
+                })?)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
         assert!(program.instructions().iter().any(|i| matches!(i.operation(), ArrayOperation::While(_))));
-        let (update, derivative) = program.interpret(x).unwrap();
+        let (update, (dx, dtarget)) = program.interpret(inputs).unwrap();
         assert_eq!(update, Array::scalar(-1f64).unwrap());
-        assert_eq!(derivative, update);
+        assert_eq!(dx, update);
+        assert_eq!(dtarget, Array::scalar(1f64).unwrap());
     }
 
     #[test]
@@ -2212,6 +2493,18 @@ mod tests {
             Err(OptimizerError::MissingArgument { message })
                 if message == "`ScaleByZoomLinesearch` requires the `value_and_gradient_function` update argument, \
                                which was not provided",
+        ));
+
+        let mut malformed = state.clone();
+        malformed.learning_rate = Array::vector(vec![1f32]).unwrap();
+        let complete = UpdateArguments::new()
+            .with_value(&value)
+            .with_gradients(&objective_gradients)
+            .with_value_and_gradient_function(&quadratic_with_gradients);
+        assert!(matches!(
+            linesearch.update(parameters.clone(), malformed, &parameters, &complete),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
         ));
 
         let arguments = arguments.with_value_and_gradient_function(&|point| Ok((quadratic(point)?, Vec::new())));

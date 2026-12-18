@@ -105,8 +105,8 @@ impl ScaleByRms {
         Ok(self)
     }
 
-    /// Sets the offset in the denominator. A positive `epsilon` prevents division by zero.
-    /// [`Self::with_epsilon_in_sqrt`] controls where to add it.
+    /// Sets the offset in the denominator. Choose an `epsilon` that stays positive in the statistic type to prevent
+    /// division by zero. [`Self::with_epsilon_in_sqrt`] controls where to add it.
     ///
     /// # Errors
     ///
@@ -331,8 +331,8 @@ impl ScaleByStddev {
         Ok(self)
     }
 
-    /// Sets the offset in the denominator. A positive `epsilon` prevents division by zero when the gradient has no
-    /// variation. [`Self::with_epsilon_in_sqrt`] controls where to add it.
+    /// Sets the offset in the denominator. When the gradient has no variation, an `epsilon` that stays positive in
+    /// the statistic type prevents division by zero. [`Self::with_epsilon_in_sqrt`] controls where to add it.
     ///
     /// # Errors
     ///

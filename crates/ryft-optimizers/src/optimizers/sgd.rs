@@ -80,7 +80,7 @@ impl<P: Parameter, S> SgdState<P, S> {
 ///   - Sutskever et al. (2013). [On the importance of initialization and momentum in deep
 ///     learning](https://proceedings.mlr.press/v28/sutskever13.html).
 #[derive(Clone, Debug)]
-pub struct Sgd<Sc: Schedule> {
+pub struct Sgd<LearningRate: Schedule> {
     /// Trace decay, or [`None`] to follow only the current gradient.
     momentum: Option<f64>,
 
@@ -91,13 +91,13 @@ pub struct Sgd<Sc: Schedule> {
     accumulator_data_type: Option<DataType>,
 
     /// Applies the negative learning rate after any momentum calculation.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Sgd<Sc> {
+impl<LearningRate: Schedule> Sgd<LearningRate> {
     /// Creates [`Sgd`] without momentum. Pass an `f64` for a constant learning rate or a [`Schedule`] that varies it by
     /// step.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             momentum: None,
             nesterov: false,
@@ -157,12 +157,12 @@ impl<Sc: Schedule> Sgd<Sc> {
 
     /// Returns the learning rate [`Schedule`] applied after any momentum calculation.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Sgd<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Sgd<LearningRate> {
     type State<S: Parameterized<P>> = SgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -252,23 +252,23 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 ///   - Neelakantan et al. (2015). [Adding Gradient Noise Improves Learning for Very Deep
 ///     Networks](https://arxiv.org/abs/1511.06807).
 #[derive(Clone, Debug)]
-pub struct NoisySgd<Sc: Schedule> {
+pub struct NoisySgd<LearningRate: Schedule> {
     /// Draws noise for each leaf and adds it to the gradient.
     noise: AddNoise,
 
     /// Scales the noisy gradients by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> NoisySgd<Sc> {
+impl<LearningRate: Schedule> NoisySgd<LearningRate> {
     /// Creates [`NoisySgd`] with the given rate and noise settings. For example, use `0.1f64` for a constant learning
     /// rate and `AddNoise::new(0.01, 0.55, seed)?` for noise with initial standard deviation `0.1`.
-    pub fn new(learning_rate: Sc, noise: AddNoise) -> Self {
+    pub fn new(learning_rate: LearningRate, noise: AddNoise) -> Self {
         Self { noise, learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
     /// Creates [`NoisySgd`] with initial noise variance `0.01`, decay exponent `0.55` and the given seed.
-    pub fn from_seed(learning_rate: Sc, seed: u64) -> Self {
+    pub fn from_seed(learning_rate: LearningRate, seed: u64) -> Self {
         Self::new(learning_rate, AddNoise::new(0.01, 0.55, seed).unwrap())
     }
 
@@ -280,12 +280,12 @@ impl<Sc: Schedule> NoisySgd<Sc> {
 
     /// Returns the learning rate [`Schedule`] applied to the noisy gradients.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue + Random, Sc: Schedule> Optimizer<P> for NoisySgd<Sc> {
+impl<P: OptimizerValue + Random, LearningRate: Schedule> Optimizer<P> for NoisySgd<LearningRate> {
     type State<S: Parameterized<P>> = NoisySgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -358,18 +358,18 @@ impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
 ///   - Mokhtari, Ozdaglar, and Pattathil (2019). [A Unified Analysis of Extra-gradient and Optimistic Gradient Methods
 ///     for Saddle Point Problems: Proximal Point Approach](https://arxiv.org/abs/1901.08511).
 #[derive(Clone, Debug)]
-pub struct OptimisticGradientDescent<Sc: Schedule> {
+pub struct OptimisticGradientDescent<LearningRate: Schedule> {
     /// Combines the current gradient with its change since the previous step.
     optimistic: ScaleByOptimisticGradient,
 
     /// Applies the negative learning rate to the extrapolated direction.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
+impl<LearningRate: Schedule> OptimisticGradientDescent<LearningRate> {
     /// Creates [`OptimisticGradientDescent`] with `α = β = 1`. Pass an `f64` for a constant learning rate or a
     /// [`Schedule`] that varies it by step.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             optimistic: ScaleByOptimisticGradient::new(),
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
@@ -406,12 +406,12 @@ impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
 
     /// Returns the learning rate [`Schedule`] applied after extrapolation.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for OptimisticGradientDescent<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for OptimisticGradientDescent<LearningRate> {
     type State<S: Parameterized<P>> = OptimisticGradientDescentState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -491,18 +491,18 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 ///   - Berrada, Zisserman, and Kumar (2020). [Training Neural Networks for and by
 ///     Interpolation](https://arxiv.org/abs/1906.05661).
 #[derive(Clone, Debug)]
-pub struct PolyakSgd<Sc: Schedule> {
+pub struct PolyakSgd<LearningRate: Schedule> {
     /// Forms the descent direction before computing its squared norm.
-    scaling: ScaleBySchedule<Sc>,
+    scaling: ScaleBySchedule<LearningRate>,
 
     /// Scales the descent direction by the Polyak step size.
     polyak: ScaleByPolyak,
 }
 
-impl<Sc: Schedule> PolyakSgd<Sc> {
+impl<LearningRate: Schedule> PolyakSgd<LearningRate> {
     /// Creates a new [`PolyakSgd`] with the scaling schedule `scaling`. Use `1.0` to leave the gradient magnitude
     /// unchanged before computing the Polyak step size.
-    pub fn new(scaling: Sc) -> Self {
+    pub fn new(scaling: LearningRate) -> Self {
         Self { scaling: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
     }
 
@@ -552,12 +552,12 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
 
     /// Returns the [`Schedule`] applied to gradients before computing the Polyak step size.
     #[inline]
-    pub fn scaling(&self) -> &Sc {
+    pub fn scaling(&self) -> &LearningRate {
         self.scaling.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for PolyakSgd<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for PolyakSgd<LearningRate> {
     type State<S: Parameterized<P>> = PolyakSgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

@@ -179,12 +179,12 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
 ///
 ///   - Defazio et al. (2024). [The Road Less Scheduled](https://arxiv.org/abs/2405.15682).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScheduleFree<O, Sc: Schedule = f64> {
+pub struct ScheduleFree<O, LearningRate: Schedule = f64> {
     /// Optimizer whose iterates are averaged.
     base_optimizer: O,
 
     /// Learning rate [`Schedule`] that determines the weights of the iterates.
-    learning_rate: Sc,
+    learning_rate: LearningRate,
 
     /// Weight `β₁` of the average when forming the training parameters.
     beta1: f64,
@@ -196,11 +196,11 @@ pub struct ScheduleFree<O, Sc: Schedule = f64> {
     state_data_type: Option<DataType>,
 }
 
-impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
+impl<O, LearningRate: Schedule> ScheduleFree<O, LearningRate> {
     /// Wraps `base_optimizer` and weights each iterate using `learning_rate`. Supply the same schedule the base
     /// optimizer uses to compute its updates. The wrapper uses it for averaging only.
     #[inline]
-    pub fn new(base_optimizer: O, learning_rate: Sc) -> Self {
+    pub fn new(base_optimizer: O, learning_rate: LearningRate) -> Self {
         Self { base_optimizer, learning_rate, beta1: 0.9, weight_learning_rate_power: 2.0, state_data_type: None }
     }
 
@@ -256,7 +256,7 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
 
     /// Returns the learning rate [`Schedule`] that determines the weights of the iterates.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         &self.learning_rate
     }
 
@@ -279,14 +279,14 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
     }
 }
 
-impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
+impl<LearningRate: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<LearningRate>>, LearningRate> {
     /// Creates [`ScheduleFreeSgd`] with the supplied `learning_rate`, such as `1.0`, and no weight decay by default.
     /// The base optimizer applies [`AddDecayedWeights`] followed by [`Sgd`].
     ///
     /// At step `t ≥ 1`, the gradient `gₜ` at the training parameters `yₜ₋₁`, learning rate schedule `η` and weight
     /// decay `λ` give the base update `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)`. [`ScheduleFree`] uses `η(t)` to weight the
     /// new iterate.
-    pub fn sgd(learning_rate: Sc) -> Self {
+    pub fn sgd(learning_rate: LearningRate) -> Self {
         Self::new(Chain::new(AddDecayedWeights::new(0.0).unwrap(), Sgd::new(learning_rate.clone())), learning_rate)
     }
 
@@ -302,7 +302,9 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
     }
 }
 
-impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc> {
+impl<LearningRate: Schedule + Clone>
+    ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<LearningRate>>, LearningRate>
+{
     /// Creates [`ScheduleFreeAdamW`] with the supplied `learning_rate`, such as `0.0025`. The base optimizer applies
     /// [`ScaleByRms`] with decay `β₂ = 0.999`, bias correction and `ε = 1e-8` outside the square root, followed by
     /// [`AddDecayedWeights`] and [`ScaleBySchedule::learning_rate`]. Weight decay defaults to zero.
@@ -310,7 +312,7 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     /// At step `t ≥ 1`, let `gₜ` be the gradient at the training parameters `yₜ₋₁` and `v̂ₜ` the moving average of
     /// squared gradients after bias correction. With learning rate schedule `η` and weight decay `λ`, the base update
     /// is `Δₜ = −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. [`ScheduleFree`] uses `η(t)` to weight the new iterate.
-    pub fn adamw(learning_rate: Sc) -> Self {
+    pub fn adamw(learning_rate: LearningRate) -> Self {
         let rms = ScaleByRms::new()
             .with_decay(0.999)
             .unwrap()
@@ -360,7 +362,7 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     }
 }
 
-impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for ScheduleFree<O, Sc> {
+impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> for ScheduleFree<O, LearningRate> {
     type State<S: Parameterized<P>> = ScheduleFreeState<P, S, O::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -478,11 +480,11 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
 }
 
 /// Schedule-free SGD, constructed with [`ScheduleFree::sgd`].
-pub type ScheduleFreeSgd<Sc = f64> = ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc>;
+pub type ScheduleFreeSgd<LearningRate = f64> = ScheduleFree<Chain<AddDecayedWeights, Sgd<LearningRate>>, LearningRate>;
 
 /// Schedule-free AdamW, constructed with [`ScheduleFree::adamw`].
-pub type ScheduleFreeAdamW<Sc = f64> =
-    ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc>;
+pub type ScheduleFreeAdamW<LearningRate = f64> =
+    ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<LearningRate>>, LearningRate>;
 
 /// Recovers the weighted average `(y − (1 − β₁) · z) / β₁` from the training parameter `y`, base iterate `z` and rank-0
 /// interpolation coefficient `beta1`.
@@ -525,8 +527,8 @@ mod tests {
     use super::*;
 
     /// Returns the updates of `optimizer` for [`PARITY_GRADIENTS`] and the evaluation parameters after each update.
-    fn schedule_free_parity_updates<O: Optimizer<Array>, Sc: Schedule>(
-        optimizer: &ScheduleFree<O, Sc>,
+    fn schedule_free_parity_updates<O: Optimizer<Array>, LearningRate: Schedule>(
+        optimizer: &ScheduleFree<O, LearningRate>,
     ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();

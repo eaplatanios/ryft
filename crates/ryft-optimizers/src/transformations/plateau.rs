@@ -8,8 +8,8 @@ use ryft_core::{Mul, Not, Parameter, Parameterized, Sub};
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, increment_count,
-    initial_count, running_mean, statistic_data_type, statistic_type_for, validate_count, validate_parameters,
-    validate_scalar,
+    initial_count, running_mean, statistic_data_type, statistic_type_for, validate_count, validate_count_limit,
+    validate_parameters, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -415,16 +415,6 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
-}
-
-/// Checks that `value` fits in the `i32` counter for the configuration option `name`.
-fn validate_count_limit(name: &str, value: usize) -> Result<(), OptimizerError> {
-    if i32::try_from(value).is_err() {
-        return Err(OptimizerError::InvalidConfiguration {
-            message: format!("`{name}` must be at most `{}` but got `{value}`", i32::MAX),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

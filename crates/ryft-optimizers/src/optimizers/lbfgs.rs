@@ -2,8 +2,7 @@
 //!
 //! [`Lbfgs`] uses recent changes in the parameters and gradients to estimate a direction, then chooses how far to move
 //! along it. The default line search needs the current objective value, its gradients, and a function that evaluates
-//! both at trial parameters. Each default search evaluates the function 20 times in eager and compiled steps, even when
-//! the first trial succeeds. Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
+//! both at trial parameters. Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
 
 use ryft_core::{Parameter, Parameterized};
 
@@ -83,7 +82,7 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// ```
 ///
 /// On the first step, both differences are zero and `γ₁ = 1 / max(1, ‖g₁‖)`. Later, [`ScaleByLbfgs`] skips unusable
-/// pairs, including those with nonpositive curvature. If the newest pair is unusable, the scale falls back to `γₜ = 1`.
+/// pairs, including those with nonpositive curvature. It uses the newest retained pair for `γₜ`, or `1` if none remain.
 /// Use [`Self::with_memory_size`] to change `M` or [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1`
 /// throughout.
 ///
@@ -94,10 +93,11 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///
 /// # Choosing a Step Size
 ///
-/// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]). It evaluates the objective
-/// and gradients `20` times, repeating the selected point if the search finishes early. [`Self::with_learning_rate`]
-/// changes the scale of the direction before the search. To evaluate only objective values at trial points, use
-/// [`Self::with_linesearch`] with [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
+/// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]) and allows up to 20 trials.
+/// Supply the objective with [`UpdateArguments::with_value_and_gradient_function`]. The search stops early in
+/// both eager and compiled steps. [`Self::with_learning_rate`] scales the direction before the search. For a
+/// value-only search, use [`Self::with_linesearch`] with
+/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
 /// [`Self::without_linesearch`] fixes `αₜ = 1` and removes the need for objective evaluations in the optimizer.
 ///
 /// # Reusing a Search Result
@@ -107,24 +107,29 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// `x² / 2` in two steps.
 ///
 /// ```rust
-/// use ryft_core::{Array, Mul};
-/// use ryft_optimizers::{Lbfgs, Optimizer, OptimizerError, UpdateArguments, apply_updates};
+/// use ryft_core::{Array, FillLike, Mul};
+/// use ryft_optimizers::{Lbfgs, Optimizer, OptimizerError, OptimizerValue, UpdateArguments, apply_updates};
 ///
 /// # fn main() -> Result<(), OptimizerError> {
-/// let objective = |x: &Array| -> Result<_, OptimizerError> {
-///     Ok((Mul::mul(&Mul::mul(x, x)?, &Array::scalar(0.5f32)?)?, x.clone()))
-/// };
+/// fn objective<P: OptimizerValue>(x: &P) -> Result<(P, P), OptimizerError> {
+///     Ok((Mul::mul(&Mul::mul(x, x)?, &x.fill_like(0.5f32)?)?, x.clone()))
+/// }
+///
 /// let optimizer = Lbfgs::new();
 /// let mut x = Array::scalar(2f32)?;
 /// let mut state = optimizer.initialize(&x)?;
 /// let (mut value, mut gradient) = objective(&x)?;
 ///
 /// for _ in 0..2 {
-///     let arguments = UpdateArguments::new()
-///         .with_value(&value)
-///         .with_gradients(&gradient)
-///         .with_value_and_gradient_function(&objective);
-///     let (update, next_state) = optimizer.update(gradient.clone(), state, &x, &arguments)?;
+///     let (update, next_state) = optimizer.update(
+///         gradient.clone(),
+///         state,
+///         &x,
+///         &UpdateArguments::new()
+///             .with_value(&value)
+///             .with_gradients(&gradient)
+///             .with_value_and_gradient_function(&objective),
+///     )?;
 ///     x = apply_updates(x.clone(), update)?;
 ///     state = next_state;
 ///
@@ -144,12 +149,12 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///     optimization](https://doi.org/10.1007/BF01589116).
 ///   - Nocedal and Wright (2006). [Numerical Optimization](https://doi.org/10.1007/978-0-387-40065-5), second edition.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Lbfgs<Sc: Schedule = f64, L = ScaleByZoomLinesearch> {
+pub struct Lbfgs<LearningRate: Schedule = f64, L = ScaleByZoomLinesearch> {
     /// Preconditions the current gradient using recent parameter and gradient differences.
     lbfgs: ScaleByLbfgs,
 
     /// Multiplies the preconditioned gradient by the negative scheduled learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 
     /// Optional search along the scaled direction.
     linesearch: Option<L>,
@@ -157,7 +162,7 @@ pub struct Lbfgs<Sc: Schedule = f64, L = ScaleByZoomLinesearch> {
 
 impl Lbfgs {
     /// Creates an optimizer with a memory of ten pairs, a scaled initial preconditioner, and a constant learning rate
-    /// of `1`. The zoom search starts at `1` and evaluates the objective and gradients `20` times per update.
+    /// of `1`. The zoom search starts at `1` and allows up to 20 trials per update.
     pub fn new() -> Self {
         Self {
             lbfgs: ScaleByLbfgs::new(),
@@ -175,7 +180,7 @@ impl Default for Lbfgs {
     }
 }
 
-impl<Sc: Schedule, L> Lbfgs<Sc, L> {
+impl<LearningRate: Schedule, L> Lbfgs<LearningRate, L> {
     /// Sets the [`Schedule`] that scales the direction before the line search. Pass an `f64` for a constant rate. The
     /// default is `1`.
     #[inline]
@@ -210,7 +215,7 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
     /// optimizer needs. Use [`Self::without_linesearch`] to disable the search without specifying a new type.
     /// Passing [`None`] here requires a type for `T`.
     #[inline]
-    pub fn with_linesearch<T>(self, linesearch: Option<T>) -> Lbfgs<Sc, T> {
+    pub fn with_linesearch<T>(self, linesearch: Option<T>) -> Lbfgs<LearningRate, T> {
         Lbfgs { lbfgs: self.lbfgs, learning_rate: self.learning_rate, linesearch }
     }
 
@@ -230,7 +235,7 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
 
     /// Returns the [`Schedule`] that scales the direction before any line search.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 
@@ -241,7 +246,7 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule, L: Optimizer<P>> Optimizer<P> for Lbfgs<Sc, L> {
+impl<P: OptimizerValue, LearningRate: Schedule, L: Optimizer<P>> Optimizer<P> for Lbfgs<LearningRate, L> {
     type State<S: Parameterized<P>> = LbfgsState<P, S, L::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

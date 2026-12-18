@@ -4,12 +4,13 @@
 //! instead, the schedule sets the rate on every step and the state records the value used. The other hyperparameters of
 //! the transformation stay fixed at the host values you supplied at construction.
 
-use ryft_core::{Mul, Neg, Parameter, Parameterized};
+use ryft_core::{Neg, Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
+use crate::transformations::scaling::scale_updates;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, convert_to,
-    increment_count, initial_count, statistic_data_type, validate_finite_f32, validate_scalar,
+    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, increment_count,
+    initial_count, validate_finite_f32, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -101,12 +102,12 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
 /// # }
 /// ```
 #[derive(Clone, Debug, PartialEq)]
-pub struct InjectLearningRate<O, Sc: Schedule = f64> {
+pub struct InjectLearningRate<O, LearningRate: Schedule = f64> {
     /// Optimizer whose updates are scaled by the negated learning rate.
     inner: O,
 
     /// Initial rate for manual adjustments or the schedule that supplies the rate at each step.
-    learning_rate: Sc,
+    learning_rate: LearningRate,
 
     /// Whether to recompute the rate from the schedule on each step.
     scheduled: bool,
@@ -126,12 +127,12 @@ impl<O> InjectLearningRate<O> {
     }
 }
 
-impl<O, Sc: Schedule> InjectLearningRate<O, Sc> {
+impl<O, LearningRate: Schedule> InjectLearningRate<O, LearningRate> {
     /// Creates an optimizer that evaluates the `learning_rate` schedule at the number of completed updates, starting at
     /// zero. Each step multiplies the updates from `inner` by the negative of that rate and stores the rate in the
     /// state, overriding any manual change.
     #[inline]
-    pub fn scheduled(inner: O, learning_rate: Sc) -> Self {
+    pub fn scheduled(inner: O, learning_rate: LearningRate) -> Self {
         Self { inner, learning_rate, scheduled: true }
     }
 
@@ -144,7 +145,7 @@ impl<O, Sc: Schedule> InjectLearningRate<O, Sc> {
     /// Returns the initial learning rate or the configured schedule. For the rate stored in the state, use
     /// [`InjectLearningRateState::learning_rate`].
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         &self.learning_rate
     }
 
@@ -155,7 +156,7 @@ impl<O, Sc: Schedule> InjectLearningRate<O, Sc> {
     }
 }
 
-impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLearningRate<O, Sc> {
+impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> for InjectLearningRate<O, LearningRate> {
     type State<S: Parameterized<P>> = InjectLearningRateState<P, O::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -178,20 +179,9 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
         validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
 
         let (updates, inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
-        let factor = Neg::neg(&learning_rate)?;
-        let structure = updates.parameter_structure();
-        let updates = updates
-            .into_parameters()
-            .map(|update| {
-                let data_type = update.r#type().data_type();
-                let statistic_type = statistic_data_type(data_type);
-                let update = Mul::mul(&convert_to(&factor, statistic_type)?, &convert_to(&update, statistic_type)?)?;
-                Ok(convert_to(&update, data_type)?)
-            })
-            .collect::<Result<Vec<_>, OptimizerError>>()?;
-
+        let updates = scale_updates(updates, &Neg::neg(&learning_rate)?)?;
         let state = InjectLearningRateState { count: next_count, learning_rate, inner_state };
-        Ok((S::from_parameters(structure, updates)?, state))
+        Ok((updates, state))
     }
 }
 
@@ -234,6 +224,7 @@ mod tests {
         assert_eq!(optimizer.inner(), &Scale::new(2.0).unwrap());
         assert_eq!(optimizer.learning_rate(), &0.1);
         assert!(!optimizer.is_scheduled());
+
         assert!(matches!(
             InjectLearningRate::new(Scale::new(2.0).unwrap(), f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })

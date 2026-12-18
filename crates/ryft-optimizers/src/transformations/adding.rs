@@ -137,26 +137,26 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
 /// [`ScaleByAdam`](crate::ScaleByAdam) and [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate).
 /// For a constant rate, [`AddDecayedWeights`] needs no state.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScheduledWeightDecay<Sc> {
+pub struct ScheduledWeightDecay<Decay: Schedule> {
     /// Weight decay coefficient at each update.
-    schedule: Sc,
+    schedule: Decay,
 }
 
-impl<Sc: Schedule> ScheduledWeightDecay<Sc> {
+impl<Decay: Schedule> ScheduledWeightDecay<Decay> {
     /// Uses the value returned by `schedule` at the current step as the decay rate.
     #[inline]
-    pub fn new(schedule: Sc) -> Self {
+    pub fn new(schedule: Decay) -> Self {
         Self { schedule }
     }
 
     /// Returns the schedule for the decay rate.
     #[inline]
-    pub fn schedule(&self) -> &Sc {
+    pub fn schedule(&self) -> &Decay {
         &self.schedule
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScheduledWeightDecay<Sc> {
+impl<P: OptimizerValue, Decay: Schedule> Optimizer<P> for ScheduledWeightDecay<Decay> {
     type State<S: Parameterized<P>> = ScaleByScheduleState<P>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -180,6 +180,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScheduledWeightDecay<Sc> 
             let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
             let decay = Mul::mul(&convert_to(&rate, statistic_type)?, &convert_to(parameter, statistic_type)?)?;
             let update = convert_to(&Add::add(&convert_to(gradient, statistic_type)?, &decay)?, data_type)?;
+
             // Preserve the incoming update exactly at a zero rate, even for a non-finite parameter.
             *gradient = disabled.select(gradient, &update)?;
         }

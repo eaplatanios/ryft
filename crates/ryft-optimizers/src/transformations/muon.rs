@@ -212,8 +212,8 @@ impl<P: Parameter, S> ScaleByMuonState<P, S> {
 ///
 /// Every leaf needs a static shape and [`MuonDimensionNumbers`]. Without a custom selector, only rank-2 leaves have
 /// dimension numbers, given by [`MuonDimensionNumbers::default`]. To process a batch of matrices, supply a function of
-/// the [`ParameterPath`] and [`ArrayType`] with [`Self::with_dimension_numbers`]. The standalone transformation rejects leaves without
-/// dimension numbers at initialization. Muon routes them to [`AdamW`](crate::AdamW).
+/// the [`ParameterPath`] and [`ArrayType`] with [`Self::with_dimension_numbers`]. At initialization this transformation
+/// rejects leaves without dimension numbers. Muon routes them to [`AdamW`](crate::AdamW).
 ///
 /// # From Momentum to a Direction
 ///
@@ -401,7 +401,7 @@ impl ScaleByMuon {
 
     /// Uses each leaf’s [`ParameterPath`] and parameter [`ArrayType`] to choose its [`MuonDimensionNumbers`].
     /// The function replaces the rank-2 default. To retain it, return default axes for rank-2 types. Returning
-    /// [`None`] rejects the leaf when used standalone and routes it to [`AdamW`](crate::AdamW) in [`Muon`](crate::Muon).
+    /// [`None`] rejects the leaf in standalone use and routes it to [`AdamW`](crate::AdamW) in [`Muon`](crate::Muon).
     pub fn with_dimension_numbers<DimensionNumbers>(mut self, dimension_numbers: DimensionNumbers) -> Self
     where
         DimensionNumbers: 'static + Fn(&ParameterPath, &ArrayType) -> Option<MuonDimensionNumbers> + Send + Sync,
@@ -1392,7 +1392,8 @@ pub(crate) mod tests {
                 if message == "expected between 1 and 5 triples of Newton–Schulz coefficients but got 0",
         ));
         assert!(matches!(
-            ScaleByMuon::new().with_newton_schulz_coefficients(NewtonSchulzCoefficients::PerStep(vec![[f64::NAN; 3]]), 5),
+            ScaleByMuon::new()
+                .with_newton_schulz_coefficients(NewtonSchulzCoefficients::PerStep(vec![[f64::NAN; 3]]), 5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "the Newton–Schulz coefficients must be finite in `f32`",
         ));

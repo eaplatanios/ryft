@@ -75,7 +75,7 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 ///   - Bernstein et al. (2018). [signSGD: Compressed Optimisation for Non-Convex
 ///     Problems](https://arxiv.org/abs/1802.04434).
 #[derive(Clone, Debug)]
-pub struct SignSgd<Sc: Schedule> {
+pub struct SignSgd<LearningRate: Schedule> {
     /// Weight of the previous gradient average, or [`None`] for sign SGD.
     momentum: Option<f64>,
 
@@ -83,12 +83,12 @@ pub struct SignSgd<Sc: Schedule> {
     accumulator_data_type: Option<DataType>,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> SignSgd<Sc> {
+impl<LearningRate: Schedule> SignSgd<LearningRate> {
     /// Creates [`SignSgd`] without momentum. Pass a learning rate [`Schedule`] or an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             momentum: None,
             accumulator_data_type: None,
@@ -135,12 +135,12 @@ impl<Sc: Schedule> SignSgd<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for SignSgd<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for SignSgd<LearningRate> {
     type State<S: Parameterized<P>> = SignSgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -231,7 +231,7 @@ impl<P: Parameter, S> LionState<P, S> {
 ///
 ///   - Chen et al. (2023). [Symbolic Discovery of Optimization Algorithms](https://arxiv.org/abs/2302.06675).
 #[derive(Clone, Debug)]
-pub struct Lion<Sc: Schedule> {
+pub struct Lion<LearningRate: Schedule> {
     /// Combines the current gradient with the previous momentum to choose a direction.
     lion: ScaleByLion,
 
@@ -239,13 +239,13 @@ pub struct Lion<Sc: Schedule> {
     weight_decay: AddDecayedWeights,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Lion<Sc> {
+impl<LearningRate: Schedule> Lion<LearningRate> {
     /// Creates [`Lion`] with the given learning rate [`Schedule`] and weight decay of `1e-3`. Pass an `f64` for a
     /// constant learning rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             lion: ScaleByLion::new(),
             weight_decay: AddDecayedWeights::new(1e-3).unwrap(),
@@ -331,12 +331,12 @@ impl<Sc: Schedule> Lion<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lion<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lion<LearningRate> {
     type State<S: Parameterized<P>> = LionState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

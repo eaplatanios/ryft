@@ -427,11 +427,17 @@ pub(super) mod routing {
                 .transpose()?;
 
             let selected_arguments = UpdateArguments {
-            backtracking: None, zoom: None,
+                // Staged loops recover the varying leaves by path inside the full model.
+                backtracking: arguments.backtracking.as_ref().map(|run| {
+                    Box::new(move |search: &_, _: &SelectedLeaves<P>, trial| run(search, parameters, trial)) as _
+                }),
+                zoom: arguments.zoom.as_ref().map(|run| {
+                    Box::new(move |search: &_, _: &SelectedLeaves<P>, trial| run(search, parameters, trial)) as _
+                }),
                 value: arguments.value(),
                 gradients: selected_argument_gradients.as_ref(),
-                objective: selected_objective.as_ref().map(|objective| objective as _),
-                value_and_gradient_function: selected_value_and_gradient.as_ref().map(|objective| objective as _),
+                objective: selected_objective.map(|objective| Box::new(objective) as _),
+                value_and_gradient_function: selected_value_and_gradient.map(|objective| Box::new(objective) as _),
             };
 
             let (mut selected_updates, state) =
@@ -453,11 +459,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Add, Array, Mul, Reduce, ReductionKind};
+    use ryft_core::{Add, Array, Mul, ReductionKind, trace};
 
     use crate::combinators::chain::Chain;
     use crate::tests::{ArgumentProbe, RedactedKey, assert_parity, parity_updates, state_paths};
-    use crate::{AdamW, ScaleBySchedule, ScaleByZoomLinesearch, Sgd, Trace};
+    use crate::{AdamW, OptimizerValue, ScaleBySchedule, ScaleByZoomLinesearch, Sgd, Trace};
 
     use super::*;
 
@@ -720,14 +726,11 @@ mod tests {
             Masked::new(ScaleByZoomLinesearch::new(20).unwrap(), |path| path == &ParameterPath::root().tuple_index(1));
         let parameters = (Array::scalar(3.0f32).unwrap(), Array::vector(vec![1.0f32, 2.0]).unwrap());
 
-        let objective = |parameters: &(Array, Array)| -> Result<(Array, (Array, Array)), OptimizerError> {
-            let value = Add::add(
-                &Mul::mul(&parameters.0, &parameters.0)?,
-                &Mul::mul(&parameters.1, &parameters.1)?.reduce(&[0], ReductionKind::Sum)?,
-            )?;
-            let two = Array::scalar(2.0f32)?;
-            Ok((value, (Mul::mul(&two, &parameters.0)?, Mul::mul(&Array::vector(vec![2.0f32, 2.0])?, &parameters.1)?)))
-        };
+        fn objective<P: OptimizerValue>((x, y): &(P, P)) -> Result<(P, (P, P)), OptimizerError> {
+            let value = Add::add(&Mul::mul(x, x)?, &Mul::mul(y, y)?.reduce(&[0], ReductionKind::Sum)?)?;
+            Ok((value, (Add::add(x, x)?, Add::add(y, y)?)))
+        }
+
         let (value, gradients) = objective(&parameters).unwrap();
         let arguments = UpdateArguments::new()
             .with_value(&value)
@@ -736,9 +739,25 @@ mod tests {
 
         let direction = (Array::scalar(7.0f32).unwrap(), Array::vector(vec![-2.0f32, -4.0]).unwrap());
         let state = masked.initialize(&parameters).unwrap();
-        let (updates, state) = masked.update(direction, state, &parameters, &arguments).unwrap();
+        let (updates, result) = masked.update(direction.clone(), state.clone(), &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::scalar(7.0f32).unwrap(), Array::vector(vec![-1.0f32, -2.0]).unwrap()));
-        assert_eq!(state.inner_state().learning_rate(), &Array::scalar(0.5f32).unwrap());
+        assert_eq!(result.inner_state().learning_rate(), &Array::scalar(0.5f32).unwrap());
+
+        // The staged search must carry the fixed leaf into the loop and project the trial gradients back out.
+        let inputs = (parameters.clone(), direction, state);
+        let (_, program) = trace(
+            |(parameters, direction, state)| {
+                let (value, gradients) = objective(&parameters)?;
+                let arguments = UpdateArguments::new()
+                    .with_value(&value)
+                    .with_gradients(&gradients)
+                    .with_value_and_gradient_function(&objective);
+                Ok(masked.update(direction, state, &parameters, &arguments)?)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
+        assert_eq!(program.interpret(inputs).unwrap(), (updates, result));
     }
 
     #[test]

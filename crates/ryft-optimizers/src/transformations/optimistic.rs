@@ -219,7 +219,8 @@ mod tests {
         assert!(matches!(
             ScaleByOptimisticGradient::new().initialize(&Vec::<Array>::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleByOptimisticGradient` requires at least one parameter to create its first step flag",
+                if message == "`ScaleByOptimisticGradient` requires at least one parameter to create its first \
+                               step flag",
         ));
     }
 

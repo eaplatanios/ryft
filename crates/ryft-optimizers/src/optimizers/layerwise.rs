@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
+use crate::macros::{adam_builders, parameterized_state};
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Scale, ScaleByAdam, ScaleByAdamState,
     ScaleBySchedule, ScaleByScheduleState, ScaleByTrustRatio, Schedule, Trace, TraceState, UpdateArguments,
@@ -70,7 +70,7 @@ impl<P: Parameter, S> LambState<P, S> {
 ///
 /// [`ScaleByAdam`] starts both moments at zero and corrects for that initial bias to obtain `m̂ₜ` and `v̂ₜ`. The
 /// default decay rates are `β₁ = 0.9` and `β₂ = 0.999`. The stabilizers default to `ε = 1e-6` outside the square root
-/// and `ε̄ = 0` inside it. Use [`Self::with_adam`] to change these settings or enable Nesterov momentum.
+/// and `ε̄ = 0` inside it. Use [`Self::with_nesterov`] to enable Nesterov momentum.
 ///
 /// [`AddDecayedWeights`] adds the decay term after the moment calculation. Its rate `λ` defaults to zero.
 /// [`Self::with_weight_decay_mask`] limits decay to selected leaves. Because the trust ratio uses the resulting
@@ -86,7 +86,7 @@ impl<P: Parameter, S> LambState<P, S> {
 ///     minutes](https://arxiv.org/abs/1904.00962).
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
-pub struct Lamb<Sc: Schedule> {
+pub struct Lamb<LearningRate: Schedule> {
     /// Estimates gradient moments and forms the Adam direction.
     adam: ScaleByAdam,
 
@@ -97,13 +97,13 @@ pub struct Lamb<Sc: Schedule> {
     trust_ratio: ScaleByTrustRatio,
 
     /// Applies the negative learning rate after the trust ratio.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Lamb<Sc> {
+impl<LearningRate: Schedule> Lamb<LearningRate> {
     /// Creates [`Lamb`] with zero weight decay and an Adam denominator offset of `1e-6`. Pass an `f64` for a constant
     /// learning rate or a [`Schedule`] that varies it by step.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             adam: ScaleByAdam::new().with_epsilon(1e-6).unwrap(),
             weight_decay: AddDecayedWeights::new(0.0).unwrap(),
@@ -112,14 +112,7 @@ impl<Sc: Schedule> Lamb<Sc> {
         }
     }
 
-    /// Replaces the entire [`ScaleByAdam`] configuration. [`ScaleByAdam::new`] sets the denominator offset to `1e-8`,
-    /// while [`Lamb::new`] sets it to `1e-6`. To retain LAMB's offset when enabling Nesterov momentum, pass
-    /// `optimizer.adam().clone().with_nesterov(true)`.
-    #[inline]
-    pub fn with_adam(mut self, adam: ScaleByAdam) -> Self {
-        self.adam = adam;
-        self
-    }
+    adam_builders!(adam);
 
     /// Sets the weight decay rate without changing the mask. Decay contributes to the trust ratio but stays out of the
     /// Adam moments.
@@ -156,12 +149,12 @@ impl<Sc: Schedule> Lamb<Sc> {
 
     /// Returns the learning rate [`Schedule`] applied after the trust ratio.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lamb<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lamb<LearningRate> {
     type State<S: Parameterized<P>> = LambState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -246,7 +239,7 @@ impl<P: Parameter, S> LarsState<P, S> {
 ///   - You, Gitman, and Ginsburg (2017). [Large Batch Training of Convolutional
 ///     Networks](https://arxiv.org/abs/1708.03888).
 #[derive(Clone)]
-pub struct Lars<Sc: Schedule> {
+pub struct Lars<LearningRate: Schedule> {
     /// Adds weight decay before the trust ratio calculation.
     weight_decay: AddDecayedWeights,
 
@@ -257,16 +250,16 @@ pub struct Lars<Sc: Schedule> {
     trust_ratio_mask: Option<Arc<dyn Fn(&ParameterPath) -> bool + Send + Sync>>,
 
     /// Applies the negative learning rate before momentum.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 
     /// Accumulates the scaled directions across steps.
     momentum: Trace,
 }
 
-impl<Sc: Schedule> Lars<Sc> {
+impl<LearningRate: Schedule> Lars<LearningRate> {
     /// Creates [`Lars`] with a trust coefficient of `1e-3`, momentum decay `0.9` and no weight decay. Pass an `f64` for
     /// a constant learning rate or a [`Schedule`] that varies it by step.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             weight_decay: AddDecayedWeights::new(0.0).unwrap(),
             trust_ratio: ScaleByTrustRatio::new().with_trust_coefficient(1e-3).unwrap(),
@@ -364,7 +357,7 @@ impl<Sc: Schedule> Lars<Sc> {
 
     /// Returns the learning rate [`Schedule`] applied before momentum.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 
@@ -375,7 +368,7 @@ impl<Sc: Schedule> Lars<Sc> {
     }
 }
 
-impl<Sc: Schedule + Debug> Debug for Lars<Sc> {
+impl<LearningRate: Schedule + Debug> Debug for Lars<LearningRate> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The mask is an opaque function, so report only whether it is present.
         formatter
@@ -389,7 +382,7 @@ impl<Sc: Schedule + Debug> Debug for Lars<Sc> {
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lars<LearningRate> {
     type State<S: Parameterized<P>> = LarsState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -533,7 +526,7 @@ impl<P: OptimizerValue> Optimizer<P> for Fromage {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, f16};
+    use ryft_core::{Array, DataType, f16};
 
     use crate::LinearSchedule;
     use crate::macros::check_optimizer_builders;
@@ -561,7 +554,22 @@ mod tests {
 
     check_optimizer_builders! {
         let optimizer = Lamb::new(0.1);
-        test_lamb_with_adam => assert_eq!(optimizer.with_adam(ScaleByAdam::new()).adam(), &ScaleByAdam::new());
+        test_lamb_with_beta1 => assert_eq!(
+            optimizer.with_beta1(0.95).unwrap().adam(),
+            &ScaleByAdam::new().with_epsilon(1e-6).unwrap().with_beta1(0.95).unwrap(),
+        );
+        test_lamb_with_beta2 => assert_eq!(optimizer.with_beta2(0.8).unwrap().adam().beta2(), 0.8);
+        test_lamb_with_epsilon => assert_eq!(optimizer.with_epsilon(0.01).unwrap().adam().epsilon(), 0.01);
+        test_lamb_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().adam().epsilon_root(), 1e-3);
+        test_lamb_with_first_moment_data_type => assert_eq!(
+            optimizer.with_first_moment_data_type(DataType::F64).unwrap().adam().first_moment_data_type(),
+            Some(DataType::F64),
+        );
+        test_lamb_with_nesterov => assert_eq!(
+            optimizer.with_nesterov(true).adam(),
+            &ScaleByAdam::new().with_epsilon(1e-6).unwrap().with_nesterov(true),
+        );
         test_lamb_with_weight_decay => assert_eq!(optimizer.with_weight_decay(0.5).unwrap().weight_decay().rate(), 0.5);
     }
 

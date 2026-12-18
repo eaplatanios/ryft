@@ -22,10 +22,10 @@ use self::groups::Groups;
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State for each optimizer in a [`Partition`], in registration order. With two
-    /// labels, the state paths begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third label nests the
-    /// previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The labels themselves
-    /// are absent from these paths. Keep the group order and labeling function fixed when restoring a checkpoint.
+    /// State for each optimizer in a [`Partition`], in registration order. With two labels, the state paths begin
+    /// with `$.inner_states.0` and `$.inner_states.1`. Adding a third label nests the previous pair under
+    /// `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The paths omit the labels. Keep the
+    /// group order and labeling function fixed when restoring a checkpoint.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
         /// Group states in registration order.
@@ -195,6 +195,7 @@ type Labels = Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>;
 mod groups {
     use super::*;
 
+    /// Dispatches each selection to its optimizer in the nested tuple.
     pub trait Groups<P: Clone + Parameter> {
         /// States in the same order as the groups.
         type State: Parameterized<P>;
@@ -214,6 +215,7 @@ mod groups {
 
     impl<P: Clone + Parameter, O: Optimizer<P>> Groups<P> for (O,) {
         type State = O::State<SelectedLeaves<P>>;
+
         fn initialize_groups(&self, groups: &[SelectedLeaves<P>]) -> Result<Self::State, OptimizerError> {
             self.0.initialize(&groups[0])
         }
@@ -231,6 +233,7 @@ mod groups {
 
     impl<P: Clone + Parameter, G: Groups<P>, O: Optimizer<P>> Groups<P> for (G, O) {
         type State = (G::State, O::State<SelectedLeaves<P>>);
+
         fn initialize_groups(&self, groups: &[SelectedLeaves<P>]) -> Result<Self::State, OptimizerError> {
             let (last, previous) = groups.split_last().unwrap();
             Ok((self.0.initialize_groups(previous)?, self.1.initialize(last)?))

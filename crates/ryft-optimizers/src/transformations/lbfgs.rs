@@ -4,6 +4,8 @@
 //! and gradients. It leaves the sign and the step size to subsequent transformations. For a complete minimizer with a
 //! learning rate schedule and a line search, use [`Lbfgs`](crate::Lbfgs).
 
+use std::fmt::Display;
+
 use ryft_core::{Add, Concatenate, DataType, Dimension, Div, Mul, Neg, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
@@ -158,7 +160,13 @@ impl ScaleByLbfgs {
     }
 
     /// Drops the oldest entry and appends `entry` when the pair is usable.
-    fn push<P: OptimizerValue>(&self, memory: &P, entry: &P, usable: &P) -> Result<P, OptimizerError> {
+    fn push<P: OptimizerValue>(
+        &self,
+        name: impl Display,
+        memory: &P,
+        entry: &P,
+        usable: &P,
+    ) -> Result<P, OptimizerError> {
         let memory_type = memory.r#type();
         let dimensions = memory_type.shape().dimensions();
         if dimensions.first() != Some(&Dimension::Static(self.memory_size))
@@ -174,7 +182,16 @@ impl ScaleByLbfgs {
             });
         }
 
-        let entry = convert_to(entry, memory_type.data_type())?.expand_dimensions(0)?;
+        // Narrowing an accepted pair here could replace a finite difference by infinity.
+        let expected = entry.r#type().data_type();
+        let actual = memory_type.data_type();
+        if actual != expected {
+            return Err(OptimizerError::StructureMismatch {
+                message: format!("expected {name} to use `{expected}` but got `{actual}`"),
+            });
+        }
+
+        let entry = entry.expand_dimensions(0)?;
         let pushed = if self.memory_size == 1 {
             entry
         } else {
@@ -226,6 +243,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         validate_statistics("updates", &paths, &state.updates, parameters)?;
         validate_structure("parameter_difference_memory", &paths, &state.parameter_difference_memory)?;
         validate_structure("update_difference_memory", &paths, &state.update_difference_memory)?;
+        let storage_type = state.weight_memory.r#type().data_type();
+        if !matches!(storage_type, DataType::F32 | DataType::F64) {
+            return Err(OptimizerError::StructureMismatch {
+                message: format!("expected `weight_memory` to use `f32` or `f64` but got `{storage_type}`"),
+            });
+        }
 
         // Narrowing a parameter to the gradient data type before taking differences can make consecutive iterates
         // indistinguishable. Use parameter history precision for positions and the wider precision for the products.
@@ -272,8 +295,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let one = curvature.fill_like(1f64)?;
         let infinity = curvature.fill_like(f64::INFINITY)?;
         let started = state.count.greater_than(&state.count.fill_like(0i32)?)?;
-        let storage_type = state.weight_memory.r#type().data_type();
-        let maximum = maximum_finite(storage_type);
+        let maximum = maximum_finite(weight_type).min(maximum_finite(storage_type));
         let usable = started
             .and(&curvature.greater_than(&zero.fill_like(1.0 / maximum)?)?)?
             .and(&curvature.less_than(&infinity)?)?;
@@ -290,15 +312,21 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .parameter_difference_memory
             .into_parameters()
             .zip(&parameter_differences)
-            .map(|(memory, difference)| self.push(&memory, difference, &usable))
+            .zip(&paths)
+            .map(|((memory, difference), path)| {
+                self.push(format_args!("`parameter_difference_memory` at `{path}`"), &memory, difference, &usable)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let update_difference_memory = state
             .update_difference_memory
             .into_parameters()
             .zip(&update_differences)
-            .map(|(memory, difference)| self.push(&memory, difference, &usable))
+            .zip(&paths)
+            .map(|((memory, difference), path)| {
+                self.push(format_args!("`update_difference_memory` at `{path}`"), &memory, difference, &usable)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let weight_memory = self.push(&state.weight_memory, &weight, &usable)?;
+        let weight_memory = self.push("`weight_memory`", &state.weight_memory, &weight, &usable)?;
 
         // Visit the newest pair first. Save its slices with the coefficient for the second pass so each entry only
         // needs to be extracted once.
@@ -398,7 +426,7 @@ fn add_scaled<P: OptimizerValue>(updates: &[P], scale: &P, directions: &[P]) -> 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ProgramError, trace};
+    use ryft_core::{Array, ProgramError, f16, trace};
 
     use crate::Chain;
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
@@ -645,6 +673,41 @@ mod tests {
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected `ScaleByLbfgs` history with depth `1` and entry shape `[2]` but got shape \
                                `[2, 2]`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_lbfgs_update_restored_history_types() {
+        let parameter = Array::scalar(1f32).unwrap();
+        let optimizer = ScaleByLbfgs::new().with_memory_size(1).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let arguments = UpdateArguments::new();
+        let integer = Array::vector(vec![0i32]).unwrap();
+
+        for (weight, data_type) in [(integer.clone(), "i32"), (Array::vector(vec![f16::ZERO]).unwrap(), "f16")] {
+            let mut restored = state.clone();
+            restored.weight_memory = weight;
+            assert!(matches!(
+                optimizer.update(parameter.clone(), restored, &parameter, &arguments),
+                Err(OptimizerError::StructureMismatch { message })
+                    if message == format!("expected `weight_memory` to use `f32` or `f64` but got `{data_type}`"),
+            ));
+        }
+
+        let mut restored = state.clone();
+        restored.parameter_difference_memory = Array::vector(vec![f16::ZERO]).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), restored, &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `parameter_difference_memory` at `$` to use `f32` but got `f16`",
+        ));
+
+        let mut restored = state;
+        restored.update_difference_memory = integer;
+        assert!(matches!(
+            optimizer.update(parameter.clone(), restored, &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `update_difference_memory` at `$` to use `f32` but got `i32`",
         ));
     }
 

@@ -790,7 +790,10 @@ mod tests {
         assert!(matches!(
             ScaleByFactoredRms::new().initialize(&parameter),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == format!("`ScaleByFactoredRms` requires static shapes but got `{}` at `$`", parameter.r#type()),
+                if message == format!(
+                    "`ScaleByFactoredRms` requires static shapes but got `{}` at `$`",
+                    parameter.r#type(),
+                ),
         ));
     }
 
@@ -893,7 +896,8 @@ mod tests {
         assert!(matches!(
             factored.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected `row_second_moments` at `$[0]` to be a signed floating-point array but got `i32[2]`",
+                if message == "expected `row_second_moments` at `$[0]` to be a signed floating-point array but \
+                               got `i32[2]`",
         ));
     }
 

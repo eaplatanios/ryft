@@ -628,8 +628,8 @@ pub(super) fn split_scale<P: OptimizerValue>(scale: &P, gain: &P) -> Result<(P, 
     Ok((scale.div(&common)?, gain.div(&common)?))
 }
 
-/// Multiplies leaves by `factor / (scale · norm)`, with unit factors when the optional `passthrough` predicate holds. Keep the scale
-/// separate to avoid an overflowing norm, and cancel large common factors before dividing small components.
+/// Multiplies leaves by `factor / (scale · norm)`, using unit factors when `passthrough` holds. Keep the scale separate
+/// to avoid an overflowing norm and cancel large common factors before dividing small components.
 pub(super) fn scale_normalized_leaves<P: OptimizerValue>(
     leaves: Vec<P>,
     scale: &P,

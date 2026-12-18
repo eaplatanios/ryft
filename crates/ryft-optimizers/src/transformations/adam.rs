@@ -1397,7 +1397,7 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
 ///
 /// Following [Optax](https://github.com/google-deepmind/optax/blob/9ecde04b/optax/_src/transform.py#L678-L686), Adan
 /// squares the corrected gradient `g + (1 − β₂) · d` to update `n = β₃ · n + (1 − β₃) · (g + (1 − β₂) · d)²`. At step
-/// `t`, Adan divides each average by `1 − βᵗ` using its own decay rate. The estimates `m̂`, `v̂` and `n̂` give the update
+/// `t`, Adan divides each average by `1 − βᵗ` using its decay rate. The estimates `m̂`, `v̂` and `n̂` give the update
 /// `(m̂ + (1 − β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
 ///
 /// Algorithm 1 and the [authors' implementation][adan-source] use `β₂` as the coefficient on the gradient difference
@@ -2893,7 +2893,8 @@ mod tests {
         assert!(matches!(
             adan.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected `previous_gradients` at `$` to be a signed floating-point array but got `i32[]`",
+                if message == "expected `previous_gradients` at `$` to be a signed floating-point array but \
+                               got `i32[]`",
         ));
     }
 

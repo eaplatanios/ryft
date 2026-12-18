@@ -79,7 +79,7 @@ pub trait Schedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError>;
 }
 
-impl<Sc: Schedule> Schedule for &Sc {
+impl<S: Schedule> Schedule for &S {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
         (*self).value(count)
     }
@@ -1691,14 +1691,14 @@ mod tests {
     use super::*;
 
     /// Evaluates `schedule` at one count and checks the rank-0 `f32` result before reading its value.
-    fn value_at<Sc: Schedule>(schedule: &Sc, count: i32) -> f32 {
+    fn value_at<S: Schedule>(schedule: &S, count: i32) -> f32 {
         let value = schedule.value(&Array::scalar(count).unwrap()).unwrap();
         assert_eq!(value.r#type().as_ref(), &ArrayType::scalar(DataType::F32));
         value.elements::<f32>().unwrap()[0]
     }
 
     /// Evaluates `schedule` at each requested count in order.
-    fn values_at<Sc: Schedule>(schedule: &Sc, steps: impl IntoIterator<Item = i32>) -> Vec<f32> {
+    fn values_at<S: Schedule>(schedule: &S, steps: impl IntoIterator<Item = i32>) -> Vec<f32> {
         steps.into_iter().map(|step| value_at(schedule, step)).collect()
     }
 

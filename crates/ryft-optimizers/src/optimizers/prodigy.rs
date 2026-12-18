@@ -139,9 +139,9 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 ///   - Mishchenko and Defazio (2023). [Prodigy: An Expeditiously Adaptive Parameter-Free
 ///     Learner](https://arxiv.org/abs/2306.06101).
 #[derive(Clone, Debug)]
-pub struct Prodigy<Sc: Schedule = f64> {
+pub struct Prodigy<LearningRate: Schedule = f64> {
     /// Schedule of multipliers `ηₜ` for the shared estimate.
-    learning_rate: Sc,
+    learning_rate: LearningRate,
 
     /// Decay `β₁` of the first moments.
     beta1: f64,
@@ -168,10 +168,10 @@ pub struct Prodigy<Sc: Schedule = f64> {
     safeguard_warmup: bool,
 }
 
-impl<Sc: Schedule> Prodigy<Sc> {
+impl<LearningRate: Schedule> Prodigy<LearningRate> {
     /// Creates [`Prodigy`] with a learning rate multiplier and the default initial estimate `1e-6`. Pass `1.0` for
     /// `ηₜ = 1` at every step.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             learning_rate,
             beta1: 0.9,
@@ -238,7 +238,8 @@ impl<Sc: Schedule> Prodigy<Sc> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_learning_rate_estimate` is nonpositive or
-    /// nonfinite.
+    /// nonfinite. Initialization and updates also require the estimate to remain positive and finite in the
+    /// shared statistic data type.
     pub fn with_initial_learning_rate_estimate(
         mut self,
         initial_learning_rate_estimate: f64,
@@ -293,7 +294,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
 
     /// Returns the [`Schedule`] that multiplies the distance estimate.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         &self.learning_rate
     }
 
@@ -344,14 +345,29 @@ impl<Sc: Schedule> Prodigy<Sc> {
     pub fn safeguard_warmup(&self) -> bool {
         self.safeguard_warmup
     }
+
+    /// Checks the configured estimate before storing it or using it as a divisor.
+    fn validate_initial_estimate(&self, data_type: DataType) -> Result<(), OptimizerError> {
+        let estimate = self.initial_learning_rate_estimate;
+        let single_precision = estimate as f32;
+        if data_type == DataType::F32 && (single_precision == 0.0 || !single_precision.is_finite()) {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: format!(
+                    "`initial_learning_rate_estimate` must remain positive and finite in `f32` but got `{estimate:e}`",
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<LearningRate> {
     type State<S: Parameterized<P>> = ProdigyState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("Prodigy", parameters)?;
         let data_type = statistic_type_for(parameters);
+        self.validate_initial_estimate(data_type)?;
         let scalar = convert_to(&count, data_type)?;
         let initial_parameters = parameters
             .parameters()
@@ -392,6 +408,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                 message: format!("expected both shared statistics of `Prodigy` to use `{storage_type}`"),
             });
         }
+        self.validate_initial_estimate(storage_type)?;
 
         let ProdigyState {
             count,
@@ -575,7 +592,7 @@ mod tests {
 
     /// Runs four steps on [`parity_quadratic`](crate::tests::parity_quadratic) and records each update and its new
     /// learning rate estimate.
-    fn prodigy_parity_updates<Sc: Schedule>(optimizer: &Prodigy<Sc>) -> (Vec<Vec<f32>>, Vec<f32>) {
+    fn prodigy_parity_updates<LearningRate: Schedule>(optimizer: &Prodigy<LearningRate>) -> (Vec<Vec<f32>>, Vec<f32>) {
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
         let (mut updates, mut estimates) = (Vec::new(), Vec::new());
@@ -696,6 +713,28 @@ mod tests {
                 "$.weighted_numerator",
             ],
         );
+    }
+
+    #[test]
+    fn test_prodigy_initial_estimate_must_fit_shared_precision() {
+        let estimate = 1e-50;
+        let default_optimizer = Prodigy::new(1.0);
+        let optimizer = default_optimizer.clone().with_initial_learning_rate_estimate(estimate).unwrap();
+        let parameter = Array::scalar(0f32).unwrap();
+        let expected = "`initial_learning_rate_estimate` must remain positive and finite in `f32` but got `1e-50`";
+
+        assert!(matches!(
+            optimizer.initialize(&parameter),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == expected,
+        ));
+        let state = default_optimizer.initialize(&parameter).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == expected,
+        ));
+
+        let state = optimizer.initialize(&Array::scalar(0f64).unwrap()).unwrap();
+        assert_eq!(state.learning_rate_estimate(), &Array::scalar(estimate).unwrap());
     }
 
     #[test]

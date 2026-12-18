@@ -80,7 +80,8 @@
 //!
 //! The example passes empty [`UpdateArguments`] because Adam needs only the gradients, parameters and state. A line
 //! search also needs information about the objective. For example, [`ScaleByZoomLinesearch`] uses the current value and
-//! gradients and a function that evaluates both at trial parameters.
+//! gradients and a function that evaluates both at trial parameters. The search stops early in both eager and
+//! compiled steps.
 //!
 //! # Numerics
 //!
@@ -135,19 +136,19 @@ pub use transformations::{
     MuonDimensionNumbers, MuonPreconditioning, NewtonSchulzCoefficients, NormalizeByUpdateNorm, PolyakVariant,
     ReduceOnPlateau, ReduceOnPlateauState, Scale, ScaleByAdadelta, ScaleByAdadeltaState, ScaleByAdam, ScaleByAdamState,
     ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad, ScaleByAmsgradState, ScaleByBacktrackingLinesearch,
-    ScaleByBacktrackingLinesearchState, ScaleByBelief, ScaleByDimuon, ScaleByDimuonState,
-    ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByLbfgs, ScaleByLbfgsState, ScaleByLion, ScaleByLionState,
-    ScaleByMuon, ScaleByMuonState, ScaleByNovoGrad, ScaleByNovoGradState, ScaleByOptimisticGradient,
-    ScaleByOptimisticGradientState, ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByPolyak, ScaleByRadam,
-    ScaleByRms, ScaleByRmsState, ScaleByRprop, ScaleByRpropState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
-    ScaleByScheduleState, ScaleBySign, ScaleBySm3, ScaleBySm3State, ScaleByStddev, ScaleByStddevState,
-    ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLinesearch, ScaleByZoomLinesearchState, ScheduledWeightDecay, SetToZero,
-    Trace, TraceState, ZeroNans, ZeroNansState, ZoomLinesearchInfo, global_norm,
+    ScaleByBacktrackingLinesearchState, ScaleByBelief, ScaleByDimuon, ScaleByDimuonState, ScaleByFactoredRms,
+    ScaleByFactoredRmsState, ScaleByLbfgs, ScaleByLbfgsState, ScaleByLion, ScaleByLionState, ScaleByMuon,
+    ScaleByMuonState, ScaleByNovoGrad, ScaleByNovoGradState, ScaleByOptimisticGradient, ScaleByOptimisticGradientState,
+    ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByPolyak, ScaleByRadam, ScaleByRms, ScaleByRmsState,
+    ScaleByRprop, ScaleByRpropState, ScaleByRss, ScaleByRssState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign,
+    ScaleBySm3, ScaleBySm3State, ScaleByStddev, ScaleByStddevState, ScaleByTrustRatio, ScaleByYogi,
+    ScaleByZoomLinesearch, ScaleByZoomLinesearchState, ScheduledWeightDecay, SetToZero, Trace, TraceState, ZeroNans,
+    ZeroNansState, ZoomLinesearchInfo, global_norm,
 };
 pub use wrappers::{
-    ApplyEvery, ApplyEveryState, ApplyIfFinite, ApplyIfFiniteState, Conditional, ConditionalState, InjectLearningRate, InjectLearningRateState, Lookahead,
-    LookaheadParameters, LookaheadState, MultiSteps, MultiStepsState, ScheduleFree, ScheduleFreeAdamW, ScheduleFreeSgd,
-    ScheduleFreeState, StepCondition, UpdateSkipCriterion,
+    ApplyEvery, ApplyEveryState, ApplyIfFinite, ApplyIfFiniteState, Conditional, ConditionalState, InjectLearningRate,
+    InjectLearningRateState, Lookahead, LookaheadParameters, LookaheadState, MultiSteps, MultiStepsState, ScheduleFree,
+    ScheduleFreeAdamW, ScheduleFreeSgd, ScheduleFreeState, StepCondition, UpdateSkipCriterion,
 };
 
 use std::fmt::Display;
@@ -162,10 +163,10 @@ use thiserror::Error;
 
 /// Errors from configuring an optimizer, initializing its state or computing an update. Array operations and parameter
 /// traversal preserve the underlying [`ProgramError`] or [`ParameterError`].
-#[derive(Error, Clone, Debug, PartialEq)]
+#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OptimizerError {
     #[error(transparent)]
-    Program(#[from] ProgramError),
+    Program(ProgramError),
 
     #[error(transparent)]
     Parameter(#[from] ParameterError),
@@ -178,6 +179,28 @@ pub enum OptimizerError {
 
     #[error("{message}")]
     MissingArgument { message: String },
+}
+
+// A nested function returns `ProgramError`. Preserve the optimizer diagnostic across that boundary.
+impl From<ProgramError> for OptimizerError {
+    #[inline]
+    fn from(error: ProgramError) -> Self {
+        if let Some(optimizer) = error.downcast_custom::<OptimizerError>() {
+            optimizer.clone()
+        } else {
+            Self::Program(error)
+        }
+    }
+}
+
+impl From<OptimizerError> for ProgramError {
+    #[inline]
+    fn from(error: OptimizerError) -> Self {
+        match error {
+            OptimizerError::Program(error) => error,
+            error => Self::custom(error),
+        }
+    }
 }
 
 /// An array value that the built-in optimizers can update.
@@ -307,7 +330,13 @@ pub trait Optimizer<P: Parameter> {
 /// the current objective value with [`Self::with_value`]. For trial points, [`ScaleByBacktrackingLinesearch`] needs
 /// [`Self::with_objective`], while [`ScaleByZoomLinesearch`] needs [`Self::with_value_and_gradient_function`] to check
 /// curvature. The caller supplies the derivatives because an optimizer cannot differentiate an arbitrary function over
-/// `P`.
+/// `P`. Both searches stop evaluating trial points when they finish. Pass dynamic inputs such as a training batch
+/// with [`Self::with_objective_and_inputs`] or [`Self::with_value_and_gradient_inputs`] so they remain available
+/// inside a compiled loop.
+///
+/// A host [`Array`](ryft_core::Array) calls the function directly. For values that bind operations through a
+/// domain, Ryft traces the function with the loop body's array type. Let the closure infer its argument types
+/// or use a function generic over [`OptimizerValue`]. Use Ryft operations for effects that must run per trial.
 ///
 /// A chain passes the same arguments to each transformation. [`Masked`] restricts gradients to the selected leaves and
 /// holds the other parameters fixed during trial evaluations.
@@ -323,10 +352,10 @@ pub struct UpdateArguments<'o, P: Parameter, S> {
     gradients: Option<&'o S>,
 
     /// Evaluates the objective at trial parameters and returns a rank-0 array.
-    objective: Option<Objective<'o, S, P>>,
+    objective: Option<Box<Objective<'o, S, P>>>,
 
     /// Returns the rank-0 objective value and a gradient for each trial parameter.
-    value_and_gradient_function: Option<Objective<'o, S, (P, S)>>,
+    value_and_gradient_function: Option<Box<Objective<'o, S, (P, S)>>>,
 
     /// A bounded backtracking loop traced with its objective in the loop body.
     backtracking: Option<transformations::linesearch::BacktrackingLoop<'o, P, S>>,
@@ -339,7 +368,14 @@ impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
     /// Creates an empty set of arguments. Use this for rules such as [`AdamW`] that need no extra inputs.
     #[inline]
     pub fn new() -> Self {
-        Self { value: None, gradients: None, objective: None, value_and_gradient_function: None, backtracking: None, zoom: None }
+        Self {
+            value: None,
+            gradients: None,
+            objective: None,
+            value_and_gradient_function: None,
+            backtracking: None,
+            zoom: None,
+        }
     }
 
     /// Supplies the rank-0 floating-point objective value at the current parameters.
@@ -356,24 +392,6 @@ impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
         self
     }
 
-    /// Supplies a function that evaluates the objective at trial parameters and returns a rank-0 floating-point array.
-    #[inline]
-    pub fn with_objective(mut self, objective: Objective<'o, S, P>) -> Self {
-        self.objective = Some(objective);
-        self.backtracking = None;
-        self
-    }
-
-    /// Supplies a function that evaluates the objective and its gradients at trial parameters. Return a scalar value
-    /// and a gradient for each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by
-    /// `value_and_gradient`.
-    #[inline]
-    pub fn with_value_and_gradient_function(mut self, value_and_gradient_function: Objective<'o, S, (P, S)>) -> Self {
-        self.value_and_gradient_function = Some(value_and_gradient_function);
-        self.zoom = None;
-        self
-    }
-
     /// Returns the current objective value, or `None` if the caller omitted it.
     #[inline]
     pub fn value(&self) -> Option<&'o P> {
@@ -386,16 +404,16 @@ impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
         self.gradients
     }
 
-    /// Returns the function for evaluating trial parameters, or `None` if the caller omitted it.
+    /// Returns the objective for a single evaluation, or `None` if the caller omitted it.
     #[inline]
-    pub fn objective(&self) -> Option<Objective<'o, S, P>> {
-        self.objective
+    pub fn objective(&self) -> Option<&Objective<'o, S, P>> {
+        self.objective.as_deref()
     }
 
-    /// Returns the function for evaluating the objective and gradients together, or `None` if the caller omitted it.
+    /// Returns the joint value and gradient function, or `None` if the caller omitted it.
     #[inline]
-    pub fn value_and_gradient_function(&self) -> Option<Objective<'o, S, (P, S)>> {
-        self.value_and_gradient_function
+    pub fn value_and_gradient_function(&self) -> Option<&Objective<'o, S, (P, S)>> {
+        self.value_and_gradient_function.as_deref()
     }
 
     /// Checks that the current objective value is a floating-point scalar and returns a reference to it.
@@ -427,8 +445,8 @@ impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::MissingArgument`] naming `optimizer` when the function was not provided.
-    pub fn validate_objective(&self, optimizer: &str) -> Result<Objective<'o, S, P>, OptimizerError> {
-        self.objective.ok_or_else(|| missing_argument(optimizer, "objective"))
+    pub fn validate_objective(&self, optimizer: &str) -> Result<&Objective<'o, S, P>, OptimizerError> {
+        self.objective.as_deref().ok_or_else(|| missing_argument(optimizer, "objective"))
     }
 
     /// Requires a function that computes both the value and the gradients at trial parameters. Returns the function
@@ -440,8 +458,9 @@ impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
     pub fn validate_value_and_gradient_function(
         &self,
         optimizer: &str,
-    ) -> Result<Objective<'o, S, (P, S)>, OptimizerError> {
+    ) -> Result<&Objective<'o, S, (P, S)>, OptimizerError> {
         self.value_and_gradient_function
+            .as_deref()
             .ok_or_else(|| missing_argument(optimizer, "value_and_gradient_function"))
     }
 }
@@ -574,8 +593,8 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(structure, parameters)?)
 }
 
-/// Borrows an objective returning either the value alone or the value and gradients together.
-type Objective<'o, S, Output> = &'o dyn Fn(&S) -> Result<Output, OptimizerError>;
+/// An objective returning either the value alone or the value and gradients together.
+type Objective<'o, S, Output> = dyn Fn(&S) -> Result<Output, OptimizerError> + 'o;
 
 /// Distinguishes caller or callback inputs from values stored in optimizer state.
 #[derive(Copy, Clone)]
@@ -696,6 +715,16 @@ fn increment_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
     let maximum = count.fill_like(i32::MAX)?;
     let incremented = Add::add(count, &count.fill_like(1i32)?)?;
     Ok(count.compare(&maximum, ComparisonDirection::LessThan)?.select(&incremented, &maximum)?)
+}
+
+/// Checks that `value` fits in the `i32` counter for the configuration option `name`.
+fn validate_count_limit(name: &str, value: usize) -> Result<(), OptimizerError> {
+    if i32::try_from(value).is_err() {
+        return Err(OptimizerError::InvalidConfiguration {
+            message: format!("`{name}` must be at most `{}` but got `{value}`", i32::MAX),
+        });
+    }
+    Ok(())
 }
 
 /// Rejects restored counters that could broadcast into a statistic or change the step arithmetic.
@@ -1045,7 +1074,7 @@ mod tests {
     use std::fmt::{Debug, Formatter};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Complex, FillLike, Reduce, bf16, f8e3m4, f8e8m0fnu, f16};
+    use ryft_core::{Array, Complex, FillLike, Reduce, bf16, differentiate_at, f8e3m4, f8e8m0fnu, f16, trace};
 
     use super::*;
 
@@ -1305,6 +1334,16 @@ mod tests {
     }
 
     #[test]
+    fn test_optimizer_error_from() {
+        // Tracing an objective must preserve the original error in both directions.
+        let optimizer = OptimizerError::StructureMismatch { message: "missing gradient".into() };
+        assert_eq!(OptimizerError::from(ProgramError::from(optimizer.clone())), optimizer);
+
+        let program = ProgramError::InvalidArgument { message: "invalid shape".into() };
+        assert_eq!(ProgramError::from(OptimizerError::from(program.clone())), program);
+    }
+
+    #[test]
     fn test_update_arguments_new() {
         let arguments = UpdateArguments::<Array, Vec<Array>>::new();
         assert!(arguments.value().is_none());
@@ -1346,6 +1385,45 @@ mod tests {
         let expected = (parameters[0].clone(), parameters.clone());
         assert_eq!(arguments.value_and_gradient_function().unwrap()(&parameters), Ok(expected.clone()));
         assert_eq!(arguments.validate_value_and_gradient_function("Probe").unwrap()(&parameters), Ok(expected));
+    }
+
+    #[test]
+    fn test_update_arguments_with_objective_and_inputs() {
+        // A custom optimizer evaluates the objective outside a line search. The extra input must still receive
+        // its derivative through the nested trace.
+        let inputs = (Array::scalar(3f32).unwrap(), Array::scalar(2f32).unwrap());
+        let (_, program) = trace(
+            |inputs| {
+                Ok(differentiate_at(inputs).value_and_gradient(|(point, scale)| {
+                    let zero = point.fill_like(0f32)?;
+                    let arguments = UpdateArguments::new()
+                        .with_value(&zero)
+                        .with_gradients(&zero)
+                        .with_objective_and_inputs(&scale, &|x, scale| Ok(Mul::mul(x, scale)?));
+                    Ok(ArgumentProbe.update(zero.clone(), (), &point, &arguments).map_err(ProgramError::from)?.0)
+                })?)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
+        let (value, derivatives) = program.interpret(inputs.clone()).unwrap();
+        assert_eq!(value, Array::scalar(6f32).unwrap());
+        assert_eq!(derivatives, (inputs.1, inputs.0));
+    }
+
+    #[test]
+    fn test_update_arguments_with_value_and_gradient_inputs() {
+        let point = Array::scalar(3f32).unwrap();
+        let target = Array::scalar(2f32).unwrap();
+        let arguments = UpdateArguments::new()
+            .with_value(&point)
+            .with_gradients(&point)
+            .with_value_and_gradient_inputs(&target, &|x, target| {
+                let difference = Sub::sub(x, target)?;
+                Ok((Mul::mul(&difference, &difference)?, Add::add(&difference, &difference)?))
+            });
+        let objective = arguments.validate_value_and_gradient_function("Probe").unwrap();
+        assert_eq!(objective(&point), Ok((Array::scalar(1f32).unwrap(), target.clone())));
     }
 
     #[test]

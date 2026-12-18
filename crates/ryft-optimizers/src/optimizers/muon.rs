@@ -130,7 +130,7 @@ impl<P: Parameter, S> MuonState<P, S> {
 ///   - Bernstein and Newhouse (2024). [Old Optimizer, New Norm: An Anthology](https://arxiv.org/abs/2409.20325).
 ///   - Liu et al. (2025). [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982).
 #[derive(Clone, Debug)]
-pub struct Muon<Sc: Schedule = f64, AdamSchedule: Schedule = Sc> {
+pub struct Muon<LearningRate: Schedule = f64, AdamSchedule: Schedule = LearningRate> {
     /// Orthogonalizes momentum and determines which leaves count as matrices.
     muon: ScaleByMuon,
 
@@ -141,16 +141,16 @@ pub struct Muon<Sc: Schedule = f64, AdamSchedule: Schedule = Sc> {
     weight_decay: AddDecayedWeights,
 
     /// Learning rate schedule for the matrix group.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 
     /// Updates all leaves outside the matrix group.
     adam: AdamW<AdamSchedule>,
 }
 
-impl<Sc: Clone + Schedule> Muon<Sc> {
+impl<LearningRate: Clone + Schedule> Muon<LearningRate> {
     /// Creates a [`Muon`] optimizer with `learning_rate` for both groups. Pass an `f64` for a constant rate. Both
     /// groups use Nesterov momentum and start without weight decay.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         let adam = AdamW::new(learning_rate.clone()).with_weight_decay(0.0).unwrap().with_nesterov(true);
         Self {
             muon: ScaleByMuon::new(),
@@ -162,7 +162,7 @@ impl<Sc: Clone + Schedule> Muon<Sc> {
     }
 }
 
-impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
+impl<LearningRate: Schedule, AdamSchedule: Schedule> Muon<LearningRate, AdamSchedule> {
     /// Replaces the matrix transformation with `muon`, including its coefficients, matrix selector, epsilon,
     /// Nesterov setting and moment storage type. To retain existing settings, start from `optimizer.muon().clone()`
     /// and apply the desired changes. The matrix schedule and weight decay stay in place.
@@ -175,7 +175,7 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     /// Replaces the whole fallback for leaves outside the matrix group. Its weight decay mask sees the original
     /// paths. A fresh [`AdamW::new`] enables decay and disables Nesterov momentum, unlike [`Muon::new`].
     #[inline]
-    pub fn with_adam<Learning: Schedule>(self, adam: AdamW<Learning>) -> Muon<Sc, Learning> {
+    pub fn with_adam<NewRate: Schedule>(self, adam: AdamW<NewRate>) -> Muon<LearningRate, NewRate> {
         let Self { muon, consistent_root_mean_square, weight_decay, learning_rate, .. } = self;
         Muon { muon, consistent_root_mean_square, weight_decay, learning_rate, adam }
     }
@@ -184,7 +184,7 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     /// keeps Nesterov momentum enabled and weight decay disabled for both groups. The two schedules can have
     /// different types.
     #[inline]
-    pub fn with_adam_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> Muon<Sc, Learning> {
+    pub fn with_adam_learning_rate<NewRate: Schedule>(self, learning_rate: NewRate) -> Muon<LearningRate, NewRate> {
         let Self { muon, consistent_root_mean_square, weight_decay, learning_rate: schedule, adam } = self;
         let adam = adam.with_learning_rate(learning_rate);
         Muon { muon, consistent_root_mean_square, weight_decay, learning_rate: schedule, adam }
@@ -284,7 +284,7 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
 
     /// Returns the learning rate [`Schedule`] for the matrix group.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 
@@ -314,7 +314,9 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule, AdamSchedule: Schedule> Optimizer<P> for Muon<Sc, AdamSchedule> {
+impl<P: OptimizerValue, LearningRate: Schedule, AdamSchedule: Schedule> Optimizer<P>
+    for Muon<LearningRate, AdamSchedule>
+{
     type State<S: Parameterized<P>> = MuonState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -514,7 +516,7 @@ impl<P: Parameter, S> DimuonState<P, S> {
 ///   - Amsel, Persson, Musco, and Gower (2025). [The Polar Express: Optimal Matrix Sign Methods and Their Application
 ///     to the Muon Algorithm](https://arxiv.org/abs/2505.16932).
 #[derive(Clone, Debug)]
-pub struct Dimuon<Sc: Schedule = f64> {
+pub struct Dimuon<LearningRate: Schedule = f64> {
     /// Optional global clipping applied before updating momentum.
     clipping: Option<ClipByGlobalNorm>,
 
@@ -522,13 +524,13 @@ pub struct Dimuon<Sc: Schedule = f64> {
     dimuon: ScaleByDimuon,
 
     /// Multiplies the normalized directions by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Dimuon<Sc> {
+impl<LearningRate: Schedule> Dimuon<LearningRate> {
     /// Creates a [`Dimuon`] optimizer with `learning_rate` and the defaults of [`ScaleByDimuon`]. Pass an `f64` for a
     /// constant rate. Gradient clipping starts disabled.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             clipping: None,
             dimuon: ScaleByDimuon::new(),
@@ -593,12 +595,12 @@ impl<Sc: Schedule> Dimuon<Sc> {
 
     /// Returns the [`Schedule`] that supplies the learning rate.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Dimuon<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Dimuon<LearningRate> {
     type State<S: Parameterized<P>> = DimuonState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

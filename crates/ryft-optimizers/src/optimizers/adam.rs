@@ -20,7 +20,7 @@
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
+use crate::macros::{adam_builders, parameterized_state};
 use crate::optimizers::OptionalWeightDecay;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, ScaleByAdam, ScaleByAdamState, ScaleByAdamax,
@@ -80,77 +80,19 @@ impl<P: Parameter, S> AdamWState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 ///   - Dozat (2016). [Incorporating Nesterov Momentum into Adam](https://openreview.net/pdf?id=OM0jvwB8jIp57ZJjtNEZ).
 #[derive(Clone, Debug)]
-pub struct AdamW<Sc: Schedule> {
+pub struct AdamW<LearningRate: Schedule> {
     /// Adam with a weight decay rate set at construction.
-    optimizer: Adam<Sc>,
+    optimizer: Adam<LearningRate>,
 }
 
-impl<Sc: Schedule> AdamW<Sc> {
+impl<LearningRate: Schedule> AdamW<LearningRate> {
     /// Creates [`AdamW`] with the given learning rate [`Schedule`] and weight decay of `1e-4`. Pass an `f64` for a
     /// constant learning rate, as in `AdamW::new(1e-3)`.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self { optimizer: Adam::new(learning_rate).with_weight_decay(1e-4).unwrap() }
     }
 
-    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
-    pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
-        self.optimizer = self.optimizer.with_beta1(beta1)?;
-        Ok(self)
-    }
-
-    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
-    /// gradients for longer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
-    pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
-        self.optimizer = self.optimizer.with_beta2(beta2)?;
-        Ok(self)
-    }
-
-    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
-    pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        self.optimizer = self.optimizer.with_epsilon(epsilon)?;
-        Ok(self)
-    }
-
-    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
-    /// finite at a zero second moment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
-    pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
-        self.optimizer = self.optimizer.with_epsilon_root(epsilon_root)?;
-        Ok(self)
-    }
-
-    /// Stores first moments in `data_type` between steps. By default, `f64` parameters use `f64` storage and others use
-    /// `f32`. The second moments and the precision of the current calculation stay unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a signed floating-point data type.
-    pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
-        self.optimizer = self.optimizer.with_first_moment_data_type(data_type)?;
-        Ok(self)
-    }
-
-    /// Enables NAdamW when `nesterov` is `true`. Only the first moment estimate changes.
-    #[inline]
-    pub fn with_nesterov(mut self, nesterov: bool) -> Self {
-        self.optimizer = self.optimizer.with_nesterov(nesterov);
-        self
-    }
+    adam_builders!(optimizer);
 
     /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
@@ -173,7 +115,7 @@ impl<Sc: Schedule> AdamW<Sc> {
     }
 
     /// Replaces only the schedule so a Muon fallback can retain its decay mask and momentum settings.
-    pub(super) fn with_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> AdamW<Learning> {
+    pub(super) fn with_learning_rate<NewRate: Schedule>(self, learning_rate: NewRate) -> AdamW<NewRate> {
         let Adam { adam, weight_decay, .. } = self.optimizer;
         AdamW { optimizer: Adam { adam, weight_decay, learning_rate: ScaleBySchedule::learning_rate(learning_rate) } }
     }
@@ -192,12 +134,12 @@ impl<Sc: Schedule> AdamW<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.optimizer.learning_rate()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for AdamW<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for AdamW<LearningRate> {
     type State<S: Parameterized<P>> = AdamWState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -283,7 +225,7 @@ impl<P: Parameter, S> AdamState<P, S> {
 ///   - Dozat (2016). [Incorporating Nesterov Momentum into Adam](https://openreview.net/pdf?id=OM0jvwB8jIp57ZJjtNEZ).
 ///   - Loshchilov and Hutter (2019). [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101).
 #[derive(Clone, Debug)]
-pub struct Adam<Sc: Schedule> {
+pub struct Adam<LearningRate: Schedule> {
     /// Computes the direction from the bias-corrected gradient moments.
     adam: ScaleByAdam,
 
@@ -291,13 +233,13 @@ pub struct Adam<Sc: Schedule> {
     weight_decay: OptionalWeightDecay,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Adam<Sc> {
+impl<LearningRate: Schedule> Adam<LearningRate> {
     /// Creates [`Adam`] without Nesterov momentum or weight decay. Pass a learning rate [`Schedule`] or an `f64` for a
     /// constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             adam: ScaleByAdam::new(),
             weight_decay: OptionalWeightDecay::new(),
@@ -305,65 +247,7 @@ impl<Sc: Schedule> Adam<Sc> {
         }
     }
 
-    /// Sets the decay of the moving average of gradients. A larger `beta1` gives older gradients more influence.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
-    pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
-        self.adam = self.adam.with_beta1(beta1)?;
-        Ok(self)
-    }
-
-    /// Sets the decay of the moving average of squared gradients. A larger `beta2` retains the influence of large
-    /// gradients for longer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
-    pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
-        self.adam = self.adam.with_beta2(beta2)?;
-        Ok(self)
-    }
-
-    /// Adds `epsilon` to the denominator after taking the square root. A positive value prevents division by zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
-    pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        self.adam = self.adam.with_epsilon(epsilon)?;
-        Ok(self)
-    }
-
-    /// Adds `epsilon_root` before taking the square root. A positive value keeps the derivative of the square root
-    /// finite at a zero second moment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
-    pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
-        self.adam = self.adam.with_epsilon_root(epsilon_root)?;
-        Ok(self)
-    }
-
-    /// Stores first moments in `data_type` between steps. By default, `f64` parameters use `f64` storage and others use
-    /// `f32`. The second moments and the precision of the current calculation stay unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a signed floating-point data type.
-    pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
-        self.adam = self.adam.with_first_moment_data_type(data_type)?;
-        Ok(self)
-    }
-
-    /// Enables Nesterov momentum when `nesterov` is `true`, giving NAdam or, with decoupled weight decay, NAdamW.
-    #[inline]
-    pub fn with_nesterov(mut self, nesterov: bool) -> Self {
-        self.adam = self.adam.with_nesterov(nesterov);
-        self
-    }
+    adam_builders!(adam);
 
     /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
@@ -400,12 +284,12 @@ impl<Sc: Schedule> Adam<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adam<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adam<LearningRate> {
     type State<S: Parameterized<P>> = AdamState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -486,17 +370,17 @@ impl<P: Parameter, S> AmsgradState<P, S> {
 ///   - Reddi, Kale, and Kumar (2018). [On the Convergence of Adam and Beyond](https://arxiv.org/abs/1904.09237).
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
-pub struct Amsgrad<Sc: Schedule> {
+pub struct Amsgrad<LearningRate: Schedule> {
     /// Uses the largest second moment estimate seen for each element.
     amsgrad: ScaleByAmsgrad,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Amsgrad<Sc> {
+impl<LearningRate: Schedule> Amsgrad<LearningRate> {
     /// Creates [`Amsgrad`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self { amsgrad: ScaleByAmsgrad::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
@@ -580,12 +464,12 @@ impl<Sc: Schedule> Amsgrad<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Amsgrad<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Amsgrad<LearningRate> {
     type State<S: Parameterized<P>> = AmsgradState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -659,7 +543,7 @@ impl<P: Parameter, S> AdamaxState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 ///   - Loshchilov and Hutter (2019). [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101).
 #[derive(Clone, Debug)]
-pub struct Adamax<Sc: Schedule> {
+pub struct Adamax<LearningRate: Schedule> {
     /// Divides the corrected first moment by the decaying infinity norm estimate.
     adamax: ScaleByAdamax,
 
@@ -667,12 +551,12 @@ pub struct Adamax<Sc: Schedule> {
     weight_decay: OptionalWeightDecay,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Adamax<Sc> {
+impl<LearningRate: Schedule> Adamax<LearningRate> {
     /// Creates [`Adamax`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             adamax: ScaleByAdamax::new(),
             weight_decay: OptionalWeightDecay::new(),
@@ -747,12 +631,12 @@ impl<Sc: Schedule> Adamax<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adamax<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adamax<LearningRate> {
     type State<S: Parameterized<P>> = AdamaxState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -838,17 +722,17 @@ impl<P: Parameter, S> RadamState<P, S> {
 ///   - Liu et al. (2020). [On the Variance of the Adaptive Learning Rate and Beyond](https://arxiv.org/abs/1908.03265).
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
-pub struct Radam<Sc: Schedule> {
+pub struct Radam<LearningRate: Schedule> {
     /// Switches from momentum to adaptive scaling once the variance estimate is reliable.
     radam: ScaleByRadam,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Radam<Sc> {
+impl<LearningRate: Schedule> Radam<LearningRate> {
     /// Creates [`Radam`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self { radam: ScaleByRadam::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
@@ -923,12 +807,12 @@ impl<Sc: Schedule> Radam<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Radam<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Radam<LearningRate> {
     type State<S: Parameterized<P>> = RadamState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -1004,17 +888,17 @@ impl<P: Parameter, S> YogiState<P, S> {
 ///   - Zaheer et al. (2018). [Adaptive Methods for Nonconvex
 ///     Optimization](https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html).
 #[derive(Clone, Debug)]
-pub struct Yogi<Sc: Schedule> {
+pub struct Yogi<LearningRate: Schedule> {
     /// Limits changes to the second moment before normalizing the first moment.
     yogi: ScaleByYogi,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Yogi<Sc> {
+impl<LearningRate: Schedule> Yogi<LearningRate> {
     /// Creates [`Yogi`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self { yogi: ScaleByYogi::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
@@ -1081,12 +965,12 @@ impl<Sc: Schedule> Yogi<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Yogi<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Yogi<LearningRate> {
     type State<S: Parameterized<P>> = YogiState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -1168,7 +1052,7 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
 ///   - Zhuang et al. (2020). [AdaBelief Optimizer: Adapting Stepsizes by the Belief in Observed
 ///     Gradients](https://arxiv.org/abs/2010.07468).
 #[derive(Clone, Debug)]
-pub struct AdaBelief<Sc: Schedule> {
+pub struct AdaBelief<LearningRate: Schedule> {
     /// Normalizes the gradient mean using the size of recent prediction errors.
     belief: ScaleByBelief,
 
@@ -1176,12 +1060,12 @@ pub struct AdaBelief<Sc: Schedule> {
     weight_decay: OptionalWeightDecay,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> AdaBelief<Sc> {
+impl<LearningRate: Schedule> AdaBelief<LearningRate> {
     /// Creates [`AdaBelief`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             belief: ScaleByBelief::new(),
             weight_decay: OptionalWeightDecay::new(),
@@ -1275,12 +1159,12 @@ impl<Sc: Schedule> AdaBelief<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for AdaBelief<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for AdaBelief<LearningRate> {
     type State<S: Parameterized<P>> = AdaBeliefState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -1368,7 +1252,7 @@ impl<P: Parameter, S> AdanState<P, S> {
 ///   - Xie et al. (2022). [Adan: Adaptive Nesterov Momentum Algorithm for Faster Optimizing Deep
 ///     Models](https://arxiv.org/abs/2208.06677).
 #[derive(Clone, Debug)]
-pub struct Adan<Sc: Schedule> {
+pub struct Adan<LearningRate: Schedule> {
     /// Combines the gradient and its change since the previous step.
     adan: ScaleByAdan,
 
@@ -1376,12 +1260,12 @@ pub struct Adan<Sc: Schedule> {
     weight_decay: AddDecayedWeights,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Adan<Sc> {
+impl<LearningRate: Schedule> Adan<LearningRate> {
     /// Creates [`Adan`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             adan: ScaleByAdan::new().with_epsilon_root(1e-8).unwrap(),
             weight_decay: AddDecayedWeights::new(0.0).unwrap(),
@@ -1478,12 +1362,12 @@ impl<Sc: Schedule> Adan<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adan<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adan<LearningRate> {
     type State<S: Parameterized<P>> = AdanState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -1578,7 +1462,7 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 ///     for Saddle Point Problems: Proximal Point Approach](https://arxiv.org/abs/1901.08511).
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
-pub struct OptimisticAdam<Sc: Schedule> {
+pub struct OptimisticAdam<LearningRate: Schedule> {
     /// Computes the direction to extrapolate before learning rate scaling.
     adam: ScaleByAdam,
 
@@ -1586,12 +1470,12 @@ pub struct OptimisticAdam<Sc: Schedule> {
     optimistic: ScaleByOptimisticGradient,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> OptimisticAdam<Sc> {
+impl<LearningRate: Schedule> OptimisticAdam<LearningRate> {
     /// Creates [`OptimisticAdam`] with Nesterov momentum. Pass a [`Schedule`] or an `f64` for a constant learning rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             adam: ScaleByAdam::new().with_nesterov(true),
             optimistic: ScaleByOptimisticGradient::new(),
@@ -1641,12 +1525,12 @@ impl<Sc: Schedule> OptimisticAdam<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for OptimisticAdam<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for OptimisticAdam<LearningRate> {
     type State<S: Parameterized<P>> = OptimisticAdamState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

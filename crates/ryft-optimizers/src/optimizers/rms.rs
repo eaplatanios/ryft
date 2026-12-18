@@ -113,7 +113,7 @@ impl<P: Parameter, S> RmsPropState<P, S> {
 ///     *Neural Networks for Machine Learning*.
 ///   - Graves (2013). [Generating Sequences With Recurrent Neural Networks](https://arxiv.org/abs/1308.0850).
 #[derive(Clone, Debug)]
-pub struct RmsProp<Sc: Schedule> {
+pub struct RmsProp<LearningRate: Schedule> {
     /// Shares the same settings between root mean square and standard deviation scaling.
     rms: ScaleByRms,
 
@@ -121,7 +121,7 @@ pub struct RmsProp<Sc: Schedule> {
     centered: bool,
 
     /// Scales each new contribution before it enters the momentum trace.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 
     /// Weight of the previous trace, or [`None`] when momentum is disabled.
     momentum: Option<Trace>,
@@ -130,10 +130,10 @@ pub struct RmsProp<Sc: Schedule> {
     nesterov: bool,
 }
 
-impl<Sc: Schedule> RmsProp<Sc> {
+impl<LearningRate: Schedule> RmsProp<LearningRate> {
     /// Creates [`RmsProp`] without centering, bias correction, or momentum. Pass a learning rate [`Schedule`] or an
     /// `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             rms: ScaleByRms::new(),
             centered: false,
@@ -238,12 +238,12 @@ impl<Sc: Schedule> RmsProp<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for RmsProp<LearningRate> {
     type State<S: Parameterized<P>> = RmsPropState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -349,17 +349,17 @@ impl<P: Parameter, S> AdagradState<P, S> {
 ///   - Duchi, Hazan, and Singer (2011). [Adaptive Subgradient Methods for Online Learning and Stochastic
 ///     Optimization](https://jmlr.org/papers/v12/duchi11a.html).
 #[derive(Clone, Debug)]
-pub struct Adagrad<Sc: Schedule> {
+pub struct Adagrad<LearningRate: Schedule> {
     /// Divides each gradient by the root of its accumulated sum of squares.
     rss: ScaleByRss,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Adagrad<Sc> {
+impl<LearningRate: Schedule> Adagrad<LearningRate> {
     /// Creates [`Adagrad`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self { rss: ScaleByRss::new(), learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
@@ -392,12 +392,12 @@ impl<Sc: Schedule> Adagrad<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adagrad<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adagrad<LearningRate> {
     type State<S: Parameterized<P>> = AdagradState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -477,17 +477,17 @@ impl<P: Parameter, S> NovoGradState<P, S> {
 ///   - Ginsburg et al. (2019). [Stochastic Gradient Methods with Layer-wise Adaptive Moments for Training of Deep
 ///     Networks](https://arxiv.org/abs/1905.11286).
 #[derive(Clone, Debug)]
-pub struct NovoGrad<Sc: Schedule> {
+pub struct NovoGrad<LearningRate: Schedule> {
     /// Normalizes each leaf and accumulates the result with momentum.
     novo_grad: ScaleByNovoGrad,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> NovoGrad<Sc> {
+impl<LearningRate: Schedule> NovoGrad<LearningRate> {
     /// Creates [`NovoGrad`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             novo_grad: ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap(),
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
@@ -556,12 +556,12 @@ impl<Sc: Schedule> NovoGrad<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for NovoGrad<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for NovoGrad<LearningRate> {
     type State<S: Parameterized<P>> = NovoGradState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -639,7 +639,7 @@ impl<P: Parameter, S> AdadeltaState<P, S> {
 ///
 ///   - Zeiler (2012). [ADADELTA: An Adaptive Learning Rate Method](https://arxiv.org/abs/1212.5701).
 #[derive(Clone, Debug)]
-pub struct Adadelta<Sc: Schedule> {
+pub struct Adadelta<LearningRate: Schedule> {
     /// Adds L2 regularization to the gradients before rescaling.
     weight_decay: AddDecayedWeights,
 
@@ -647,12 +647,12 @@ pub struct Adadelta<Sc: Schedule> {
     adadelta: ScaleByAdadelta,
 
     /// Multiplies the update by the negative learning rate.
-    learning_rate: ScaleBySchedule<Sc>,
+    learning_rate: ScaleBySchedule<LearningRate>,
 }
 
-impl<Sc: Schedule> Adadelta<Sc> {
+impl<LearningRate: Schedule> Adadelta<LearningRate> {
     /// Creates [`Adadelta`] with the given learning rate [`Schedule`]. Pass `1.0f64` to use the original step size.
-    pub fn new(learning_rate: Sc) -> Self {
+    pub fn new(learning_rate: LearningRate) -> Self {
         Self {
             weight_decay: AddDecayedWeights::new(0.0).unwrap(),
             adadelta: ScaleByAdadelta::new(),
@@ -717,12 +717,12 @@ impl<Sc: Schedule> Adadelta<Sc> {
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
-    pub fn learning_rate(&self) -> &Sc {
+    pub fn learning_rate(&self) -> &LearningRate {
         self.learning_rate.schedule()
     }
 }
 
-impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adadelta<Sc> {
+impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adadelta<LearningRate> {
     type State<S: Parameterized<P>> = AdadeltaState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {

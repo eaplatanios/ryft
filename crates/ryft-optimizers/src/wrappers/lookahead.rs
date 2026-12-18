@@ -151,16 +151,16 @@ pub struct Lookahead<O> {
 }
 
 impl<O> Lookahead<O> {
-    /// Synchronizes the parameters every `synchronization_period` steps of `fast_optimizer`. The fast optimizer keeps its state
-    /// across synchronizations by default.
+    /// Synchronizes the parameters every `synchronization_period` steps of `fast_optimizer`. The fast optimizer
+    /// keeps its state across synchronizations by default.
     ///
     /// A `slow_step_size` of zero returns both sets to the previous slow values. A value of one accepts the fast
     /// proposal. Intermediate values interpolate, and finite values outside `[0, 1]` extrapolate.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `synchronization_period` is zero or greater than `i32::MAX`, or when
-    /// `slow_step_size` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `synchronization_period` is zero or greater than
+    /// `i32::MAX`, or when `slow_step_size` is not finite.
     pub fn new(fast_optimizer: O, synchronization_period: usize, slow_step_size: f64) -> Result<Self, OptimizerError> {
         if synchronization_period == 0 || i32::try_from(synchronization_period).is_err() {
             return Err(OptimizerError::InvalidConfiguration {
