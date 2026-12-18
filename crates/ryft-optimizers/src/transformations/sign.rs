@@ -473,8 +473,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
                 .compare(&zero, ComparisonDirection::GreaterThan)?
                 .select(&gradient.fill_like(self.eta_plus)?, &gradient.fill_like(self.eta_minus)?)?;
             let scaled = Mul::mul(&step_size, &factor)?
-                .max(&gradient.fill_like(self.minimum_step_size)?)?
-                .min(&gradient.fill_like(self.maximum_step_size)?)?;
+                .maximum(&gradient.fill_like(self.minimum_step_size)?)?
+                .minimum(&gradient.fill_like(self.maximum_step_size)?)?;
             let step_size = agreement.compare(&zero, ComparisonDirection::Equal)?.select(&step_size, &scaled)?;
 
             // A reversal cancels both the pending step and the one we would otherwise save. The next gradient then

@@ -716,8 +716,8 @@ impl Schedule for ExponentialDecaySchedule {
 
         match self.end_value {
             None => Ok(value),
-            Some(end_value) if self.decay_rate < 1.0 => Ok(value.max(&value.fill_like(end_value)?)?),
-            Some(end_value) => Ok(value.min(&value.fill_like(end_value)?)?),
+            Some(end_value) if self.decay_rate < 1.0 => Ok(value.maximum(&value.fill_like(end_value)?)?),
+            Some(end_value) => Ok(value.minimum(&value.fill_like(end_value)?)?),
         }
     }
 }
@@ -1551,7 +1551,7 @@ fn join<P: OptimizerValue, Sc: Schedule>(count: &P, value: P, boundary: usize, n
 fn transition_fraction<P: OptimizerValue>(elapsed: &P, duration: usize) -> Result<P, OptimizerError> {
     let elapsed = convert_to(elapsed, DataType::F32)?;
     let duration = elapsed.fill_like(duration as f64)?;
-    let elapsed = elapsed.max(&elapsed.fill_like(0f32)?)?.min(&duration)?;
+    let elapsed = elapsed.maximum(&elapsed.fill_like(0f32)?)?.minimum(&duration)?;
     Ok(Div::div(&elapsed, &duration)?)
 }
 
@@ -1581,7 +1581,7 @@ fn reached_boundary<P: OptimizerValue>(count: &P, boundary: usize) -> Result<P, 
 /// Returns the nonnegative offset from a boundary. Clamp before subtraction so negative counts cannot underflow.
 fn elapsed_steps<P: OptimizerValue>(count: &P, boundary: usize) -> Result<P, OptimizerError> {
     match step_boundary(count, boundary)? {
-        Some(boundary) => Ok(Sub::sub(&count.max(&boundary)?, &boundary)?),
+        Some(boundary) => Ok(Sub::sub(&count.maximum(&boundary)?, &boundary)?),
         None => Ok(count.fill_like(0i32)?),
     }
 }

@@ -1316,7 +1316,7 @@ mod tests {
             #[output(data_type = BF16, shape = [input.shape()[1], 1])] output: &mut Array,
         ) {
             let numerator = input.load().reshape([input.shape()[1]]);
-            output.store(((numerator / denominator.load().max(1.0)) as bf16).reshape([input.shape()[1], 1]));
+            output.store(((numerator / denominator.load().maximum(1.0)) as bf16).reshape([input.shape()[1], 1]));
         }
 
         /// Collapsing a padded inner dimension would move the second row into the first row's padding.

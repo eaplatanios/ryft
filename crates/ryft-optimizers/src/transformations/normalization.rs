@@ -526,7 +526,7 @@ pub(super) fn scaled_global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Res
         let magnitude = convert_to(&magnitude, statistic_data_type(leaf.r#type().data_type()))?;
         maximum = Some(match maximum {
             None => magnitude,
-            Some(maximum) => maximum.max(&magnitude)?,
+            Some(maximum) => maximum.maximum(&magnitude)?,
         });
     }
     let Some(maximum) = maximum else { return Ok(None) };
@@ -598,7 +598,7 @@ fn add_epsilon<P: OptimizerValue>(scale: P, norm: P, epsilon: f64) -> Result<(P,
     }
 
     let epsilon = scale.fill_like(epsilon)?;
-    let adjusted = scale.max(&epsilon)?;
+    let adjusted = scale.maximum(&epsilon)?;
     let norm = Mul::mul(&norm, &Div::div(&scale, &adjusted)?)?;
     let denominator = Add::add(&norm, &Div::div(&epsilon, &adjusted)?)?;
     Ok((adjusted, denominator))
@@ -621,16 +621,16 @@ pub(super) fn split_coefficient<P: OptimizerValue>(scale: P, coefficient: f64) -
         return Ok((scale, combine.select(&one, &factor)?));
     }
 
-    let larger = scale.max(&factor)?;
-    let smaller = scale.min(&factor)?;
-    Ok((Mul::mul(&larger, &smaller.min(&one)?)?, smaller.max(&one)?))
+    let larger = scale.maximum(&factor)?;
+    let smaller = scale.minimum(&factor)?;
+    Ok((Mul::mul(&larger, &smaller.minimum(&one)?)?, smaller.maximum(&one)?))
 }
 
 /// Returns a divisor and multiplier for `(update / scale) · gain`. Cancel any common factor above one before dividing
 /// so a small component survives when both factors are large. The common factor cancels algebraically, so it has no
 /// derivative contribution.
 pub(super) fn split_scale<P: OptimizerValue>(scale: &P, gain: &P) -> Result<(P, P), OptimizerError> {
-    let common = scale.min(&gain.abs()?)?.max(&scale.fill_like(1f64)?)?.stop_gradient()?;
+    let common = scale.minimum(&gain.abs()?)?.maximum(&scale.fill_like(1f64)?)?.stop_gradient()?;
     Ok((scale.div(&common)?, gain.div(&common)?))
 }
 

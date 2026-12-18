@@ -4035,23 +4035,23 @@ macro_rules! impl_tracer_operator {
             [__A: $crate::Value<Type = $crate::ArrayType>] $crate::ArrayIrValue<__A>);
     };
 
-    // Owned and borrowed inputs need no conversion. Each backend supplies its own scalar conversion.
+    // Owned and borrowed inputs pass through unchanged. Scalar operands are prepared by the receiver.
     (@arithmetic $mode:ident [$($generics:tt)*] $value:ty) => {
-        impl<$($generics)*> ArithmeticOperand<$value> for $value {
+        impl<$($generics)*> $crate::ArithmeticOperand<Self> for $value {
             type Operand = Self;
 
             #[inline]
-            fn into_operand(self, _: &$value) -> Result<Self, $crate::ProgramError> {
-                Ok(self)
+            fn operand(&self, other: Self) -> Result<Self, $crate::ProgramError> {
+                Ok(other)
             }
         }
 
-        impl<$($generics)*> ArithmeticOperand<$value> for &$value {
-            type Operand = Self;
+        impl<'a, $($generics)*> $crate::ArithmeticOperand<&'a Self> for $value {
+            type Operand = &'a Self;
 
             #[inline]
-            fn into_operand(self, _: &$value) -> Result<Self, $crate::ProgramError> {
-                Ok(self)
+            fn operand(&self, other: &'a Self) -> Result<&'a Self, $crate::ProgramError> {
+                Ok(other)
             }
         }
 
@@ -4063,23 +4063,23 @@ macro_rules! impl_tracer_operator {
     };
 
     (@arithmetic_binary $op:ident, $method:ident, $mode:ident [$($generics:tt)*] $value:ty) => {
-        impl<R: ArithmeticOperand<$value>, $($generics)*> std::ops::$op<R> for &$value
+        impl<R, $($generics)*> std::ops::$op<R> for &$value
         where
-            $value: $crate::$op,
+            $value: $crate::$op + $crate::ArithmeticOperand<R>,
         {
             type Output = $value;
 
             #[inline]
             fn $method(self, right: R) -> Self::Output {
-                let result = right.into_operand(self)
+                let result = $crate::ArithmeticOperand::operand(self, right)
                     .and_then(|right| $crate::$op::$method(self, std::borrow::Borrow::borrow(&right)));
                 $crate::impl_tracer_operator!(@result $mode self, result)
             }
         }
 
-        impl<R: ArithmeticOperand<$value>, $($generics)*> std::ops::$op<R> for $value
+        impl<R, $($generics)*> std::ops::$op<R> for $value
         where
-            Self: $crate::$op,
+            Self: $crate::$op + $crate::ArithmeticOperand<R>,
         {
             type Output = Self;
 
@@ -4098,14 +4098,13 @@ macro_rules! impl_tracer_operator {
     (@scalar [$op:ident, $method:ident, $mode:ident [$($generics:tt)*] $value:ty], $scalar:ty) => {
         impl<$($generics)*> std::ops::$op<&$value> for $scalar
         where
-            $value: $crate::$op,
-            Self: ArithmeticOperand<$value>,
+            $value: $crate::$op + $crate::ArithmeticOperand<$scalar>,
         {
             type Output = $value;
 
             #[inline]
             fn $method(self, right: &$value) -> Self::Output {
-                let result = self.into_operand(right)
+                let result = $crate::ArithmeticOperand::operand(right, self)
                     .and_then(|left| $crate::$op::$method(std::borrow::Borrow::borrow(&left), right));
                 $crate::impl_tracer_operator!(@result $mode right, result)
             }
@@ -4113,8 +4112,7 @@ macro_rules! impl_tracer_operator {
 
         impl<$($generics)*> std::ops::$op<$value> for $scalar
         where
-            $value: $crate::$op,
-            Self: ArithmeticOperand<$value>,
+            $value: $crate::$op + $crate::ArithmeticOperand<$scalar>,
         {
             type Output = $value;
 
@@ -4125,8 +4123,10 @@ macro_rules! impl_tracer_operator {
         }
     };
 
-    (@impl [arithmetic] $mode:ident $generics:tt $value:ty) => {
-        $crate::impl_tracer_operator!(@arithmetic $mode $generics $value);
+    (@impl [arithmetic] $mode:ident [$($generics:tt)*] $value:ty) => {
+        impl<$($generics)*> $crate::ScalarOperand for $value {}
+
+        $crate::impl_tracer_operator!(@arithmetic $mode [$($generics)*] $value);
     };
 
     (@impl [$trait:path, $method:ident, $capability:path, $capability_method:ident]

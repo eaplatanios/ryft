@@ -37,7 +37,7 @@ use crate::operations::constants::zero::{DynamicZero, Zero, ZeroOperation};
 use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::control_flow::select::Select;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
-use crate::operations::dimensions::dimension_min::DimensionMinimum;
+use crate::operations::dimensions::dimension_minimum::DimensionMinimum;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
 use crate::operations::dimensions::dimension_to_scalar::DimensionToScalar;
 use crate::operations::extrema::Clamp;

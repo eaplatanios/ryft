@@ -380,7 +380,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         let reduce = plateau_count.compare(&zero.fill_like(self.patience as i32)?, ComparisonDirection::Equal)?;
         let reduced_scale = reduce
             .select(&Mul::mul(&state.scale.fill_like(self.factor)?, &state.scale)?, &state.scale)?
-            .max(&state.scale.fill_like(self.minimum_scale)?)?;
+            .maximum(&state.scale.fill_like(self.minimum_scale)?)?;
         let scale = in_cooldown.select(&state.scale, &reduced_scale)?;
         let plateau_count = in_cooldown.or(&reduce)?.select(&zero, &plateau_count)?;
         let cooldown_count = in_cooldown.select(

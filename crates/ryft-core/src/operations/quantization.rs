@@ -67,7 +67,7 @@ use crate::operations::constants::constant::DimensionConstant;
 use crate::operations::constants::fill::{DynamicFill, Fill};
 use crate::operations::constants::iota::Iota;
 use crate::operations::control_flow::select::Select;
-use crate::operations::dimensions::dimension_max::DimensionMaximum;
+use crate::operations::dimensions::dimension_maximum::DimensionMaximum;
 use crate::operations::dimensions::dimension_size::DimensionSize;
 use crate::operations::dot::{
     Dot, DotDimensionNumbers, DotPrecision, infer_dot_output_type, validate_common_mapped_dimension,

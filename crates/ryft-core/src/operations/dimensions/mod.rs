@@ -95,8 +95,8 @@ use crate::programs::{
 pub mod dimension_add;
 pub mod dimension_div;
 pub mod dimension_from_scalar;
-pub mod dimension_max;
-pub mod dimension_min;
+pub mod dimension_maximum;
+pub mod dimension_minimum;
 pub mod dimension_mul;
 pub mod dimension_pow;
 pub mod dimension_rem;
@@ -109,8 +109,8 @@ pub use dimension_div::{DIMENSION_DIV_OPERATION_NAME, DimensionDivOperation};
 pub use dimension_from_scalar::{
     DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionFromScalar, DimensionFromScalarOperation,
 };
-pub use dimension_max::{DIMENSION_MAX_OPERATION_NAME, DimensionMaxOperation, DimensionMaximum};
-pub use dimension_min::{DIMENSION_MIN_OPERATION_NAME, DimensionMinOperation, DimensionMinimum};
+pub use dimension_maximum::{DIMENSION_MAX_OPERATION_NAME, DimensionMaxOperation, DimensionMaximum};
+pub use dimension_minimum::{DIMENSION_MIN_OPERATION_NAME, DimensionMinOperation, DimensionMinimum};
 pub use dimension_mul::{DIMENSION_MUL_OPERATION_NAME, DimensionMulOperation};
 pub use dimension_pow::{DIMENSION_POW_OPERATION_NAME, DimensionPow, DimensionPowOperation};
 pub use dimension_rem::{DIMENSION_REM_OPERATION_NAME, DimensionRemOperation};

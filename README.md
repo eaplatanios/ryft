@@ -101,7 +101,7 @@ use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, batch, differ
 
 /// Computes the energy of one signal.
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce_sum(&[0], None)
+    samples.mul(&samples)?.sum(&[0])
 }
 
 fn main() -> Result<(), Error> {
@@ -146,6 +146,9 @@ the energy.
 The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. With the built-in `Array`, the product and
 sum run immediately. During [`trace`][core-example], Ryft passes a tracer that records those operations for a given
 shape and element type. The program can replay them on the second signal because both signals have three `F32` samples.
+
+On concrete arrays and tracers, `(&samples * &samples).sum(&[0])?` computes the same energy without consuming `samples`.
+Use `.mean(&[0])?` in place of `.sum(&[0])?` for the mean square.
 
 In the last assertion, `[13, 9]` contains one energy per row. The first `rows` argument to `batch` identifies each row
 as a separate signal. The second stacks the scalar results into a vector. Because `batch` runs inside `jit`, the first

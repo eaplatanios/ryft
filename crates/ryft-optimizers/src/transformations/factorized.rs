@@ -279,7 +279,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         } else {
             let offset = i32::try_from(self.step_offset).unwrap_or(i32::MAX);
             let elapsed =
-                Sub::sub(&state.count, &state.count.fill_like(offset)?)?.max(&state.count.fill_like(0i32)?)?;
+                Sub::sub(&state.count, &state.count.fill_like(offset)?)?.maximum(&state.count.fill_like(0i32)?)?;
             convert_to(&increment_count(&elapsed)?, step_type)?
         };
 
@@ -610,7 +610,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                 offset += dimension;
                 minimum = Some(match minimum {
                     None => axis_accumulator,
-                    Some(minimum) => minimum.min(&axis_accumulator)?,
+                    Some(minimum) => minimum.minimum(&axis_accumulator)?,
                 });
             }
             let minimum = minimum.ok_or_else(|| OptimizerError::StructureMismatch {
@@ -659,7 +659,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
 /// each summand by one. The floor leaves small moments alone and avoids division by zero for all-zero rows.
 fn mean_second_moment<P: OptimizerValue>(value: &P, axis: usize) -> Result<P, OptimizerError> {
     let maximum = value.stop_gradient()?.reduce_max(&[axis])?;
-    let scale = maximum.max(&maximum.fill_like(1f64)?)?;
+    let scale = maximum.maximum(&maximum.fill_like(1f64)?)?;
     let kept_axes = (0..value.r#type().rank()).filter(|&other| other != axis).collect::<Vec<_>>();
     let scaled = Div::div(value, &scale.broadcast_like(value, &kept_axes)?)?;
     Ok(Mul::mul(&scaled.reduce(&[axis], ReductionKind::Mean)?, &scale)?)

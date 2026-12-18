@@ -404,7 +404,7 @@ mod tests {
 
     use ryft_core::{
         Array as CoreArray, ArrayOperation, CompiledFunction as CoreCompiledFunction, Cumulative, DimensionBounds,
-        DimensionVariable, Instruction, Max, Placeholder, Reduce, Shape, Sharding, associative_scan,
+        DimensionVariable, Instruction, Maximum, Placeholder, Reduce, Shape, Sharding, associative_scan,
     };
     use ryft_mlir::{Context as MlirContext, Location};
 
@@ -1377,7 +1377,7 @@ mod tests {
 
         // The traced closure cannot return errors, so a failed scan panics the test.
         let staged = stage::<ArrayType, ArrayType, _>(
-            |input| associative_scan(&input, 1, false, &|left, right| left.max(right)).unwrap(),
+            |input| associative_scan(&input, 1, false, &|left, right| left.maximum(right)).unwrap(),
             dynamic_type,
             CompilationOptions::new(mesh.clone()),
         )?

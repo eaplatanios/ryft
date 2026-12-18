@@ -57,7 +57,7 @@ use std::sync::Arc;
 use crate::arrays::{
     Array, ArrayAddressing, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation,
     ArrayType, Broadcastable, DataType, Dimension, DimensionBounds, DimensionOperation, DimensionType, DimensionValue,
-    FloatingPointArrayElement, NumericArrayElement, RealArrayElement, i1, i2, i4, u1, u2, u4,
+    FloatingPointArrayElement, NumericArrayElement, RealArrayElement, Sharding, i1, i2, i4, u1, u2, u4,
 };
 use crate::contexts::{Context, Domain, StagingContext};
 use crate::differentiation::{
@@ -1872,47 +1872,68 @@ impl<
 {
 }
 
-/// Supplies an array operand by reference, converting a numeric scalar to match the other input when needed.
+/// Prepares an arithmetic operand for use with this value. Owned and borrowed values pass through unchanged.
+/// Numeric scalars become rank-zero arrays with the element type and placement of this value.
+///
 /// A single right operand bound lets Rust infer the result before it knows the right input's type.
-trait ArithmeticOperand<V> {
-    /// Original value or reference, or a scalar materialized in the input's domain.
-    type Operand: Borrow<V>;
+pub trait ArithmeticOperand<Rhs>: Sized {
+    /// The original operand or a scalar materialized in this value's domain.
+    type Operand: Borrow<Self>;
 
-    /// Uses `input` to determine the scalar's element type and placement.
-    fn into_operand(self, input: &V) -> Result<Self::Operand, ProgramError>;
+    /// Returns an operand that can be borrowed for the arithmetic operation.
+    fn operand(&self, other: Rhs) -> Result<Self::Operand, ProgramError>;
 }
 
-impl<E: NumericArrayElement> ArithmeticOperand<Array> for E {
-    type Operand = Array;
+impl<E: NumericArrayElement> ArithmeticOperand<E> for Array {
+    type Operand = Self;
 
     #[inline]
-    fn into_operand(self, input: &Array) -> Result<Array, ProgramError> {
-        arithmetic_literal(&input.r#type(), self)
+    fn operand(&self, other: E) -> Result<Self, ProgramError> {
+        arithmetic_literal(&self.r#type(), other)
     }
 }
 
-impl<E: NumericArrayElement> ArithmeticOperand<ArrayIrValue<Array>> for E {
-    type Operand = ArrayIrValue<Array>;
+impl<E: NumericArrayElement> ArithmeticOperand<E> for ArrayIrValue<Array> {
+    type Operand = Self;
 
     #[inline]
-    fn into_operand(self, input: &ArrayIrValue<Array>) -> Result<Self::Operand, ProgramError> {
-        let array = <ArrayIrValue<Array> as ValueProjection<ArrayType>>::projected(input)?;
-        arithmetic_literal(&array.r#type(), self).map(ArrayIrValue::Array)
+    fn operand(&self, other: E) -> Result<Self, ProgramError> {
+        let array = <Self as ValueProjection<ArrayType>>::projected(self)?;
+        array.operand(other).map(Self::Array)
     }
 }
 
-impl<V, E: NumericArrayElement> ArithmeticOperand<V> for E
+impl<V, E: NumericArrayElement> ArithmeticOperand<E> for V
 where
-    V: Value<Type: ArrayMemberType, Dispatch = ValueDomainDispatch>,
+    V: ScalarOperand + Value<Type: ArrayMemberType, Dispatch = ValueDomainDispatch>,
     V::Domain: Context<Operation: OperationProjection<ArrayType, Projected: From<ConstantOperation<Array>>>>,
 {
-    type Operand = V;
+    type Operand = Self;
 
-    fn into_operand(self, input: &V) -> Result<V, ProgramError> {
-        let scalar = arithmetic_literal(input.r#type().as_array_type()?, self)?;
-        let constant: <<V::Domain as Domain>::Operation as OperationProjection<ArrayType>>::Projected =
-            ConstantOperation::new(scalar).into();
-        let mut outputs = input.domain().bind(constant, Vec::new(), &[])?;
+    #[inline]
+    fn operand(&self, other: E) -> Result<Self, ProgramError> {
+        let scalar = arithmetic_literal(self.r#type().as_array_type()?, other)?;
+        self.scalar_operand(ConstantOperation::new(scalar))
+    }
+}
+
+/// Materializes a numeric scalar for arithmetic with this value. [`ArithmeticOperand`] supplies a rank-zero
+/// literal with the receiver's element type, memory and logical sharding. Tracers bind it as a constant with no
+/// inputs. Eager backends can override [`Self::scalar_operand`] to preserve placement known only at runtime.
+pub trait ScalarOperand: Sized {
+    /// Returns `literal` in the receiver's domain, preserving its physical placement for eager arithmetic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the domain cannot bind the constant or the backend cannot place it.
+    fn scalar_operand(&self, literal: ConstantOperation<Array>) -> Result<Self, ProgramError>
+    where
+        Self: Value,
+        Self::Domain: Context<Operation: OperationProjection<ArrayType, Projected: From<ConstantOperation<Array>>>>,
+    {
+        let constant: <<Self::Domain as Domain>::Operation as OperationProjection<ArrayType>>::Projected =
+            literal.into();
+        let mut outputs = self.domain().bind(constant, Vec::new(), &[])?;
         check_count!("output", outputs, 1, ProgramError);
         Ok(outputs.remove(0))
     }
@@ -1930,20 +1951,8 @@ fn arithmetic_literal<S: NumericArrayElement>(input_type: &ArrayType, scalar: S)
         );
     }
 
-    // The constant shares the input's manual variation and is reduced over every reduction axis. This lets
-    // a coefficient scale partial sums while addition and subtraction still reject an unmatched partial sum.
-    let sharding = input_type
-        .sharding()
-        .map(|sharding| {
-            let reduced_axes = sharding.unreduced_axes().union(sharding.reduced_axes()).cloned().collect::<Vec<_>>();
-            sharding
-                .with_dimensions(Vec::new())?
-                .with_unreduced_axes(Vec::<String>::new())?
-                .with_reduced_axes(reduced_axes)
-        })
-        .transpose()
-        .map_err(|error| TypeError::invalid(error.to_string()))?;
-
+    // This constant has no tangent, so it can take the input's manual variation directly.
+    let sharding = input_type.sharding().map(Sharding::scalar_coefficient);
     let scalar_type = ArrayType::scalar(data_type)
         .with_memory(input_type.memory())
         .with_sharding(sharding)

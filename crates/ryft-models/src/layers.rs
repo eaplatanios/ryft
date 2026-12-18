@@ -10,7 +10,7 @@
 
 use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, Array, ArrayMemberType, ArrayOperations, DataType, Div, DotDimensionNumbers, Max, Mul, ProgramError,
+    Add, Array, ArrayMemberType, ArrayOperations, DataType, Div, DotDimensionNumbers, Maximum, Mul, ProgramError,
     ReductionKind, Sub,
 };
 
@@ -186,7 +186,7 @@ where
     let norm =
         positive.select(&positive.select(&squares, &squares.fill_like(1.0f32)?)?.sqrt()?, &squares.zero_like()?)?;
     let denominator = scale(&Add::add(&norm, &norm.fill_like(1e-6f64)?)?, 1.0 / threshold)?;
-    Div::div(&input, &Max::max(&denominator, &denominator.fill_like(1.0f64)?)?)
+    Div::div(&input, &Maximum::maximum(&denominator, &denominator.fill_like(1.0f64)?)?)
 }
 
 /// Reads a learned mixture of `sources`, which is how layers of a model with attention residuals read the states of

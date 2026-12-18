@@ -5,8 +5,8 @@ use ryft_core::macros::check_count;
 use ryft_core::{
     Add, ArrayIrType, ArrayType, Broadcast, BroadcastLike, Compare, ComparisonDirection, CompilationTracer,
     ConvertElementType, DataType, Div, DomainTracingContext, Dot, DotDimensionNumbers, Exp, Fill, FillLike, Gather,
-    GatherMode, Iota, Max, Mul, ParameterProjection, ProgramError, Reduce, ReductionKind, Reshape, Select, Slice, Sub,
-    Transpose, TypeError, Typed, Value, ZeroLike,
+    GatherMode, Iota, Maximum, Mul, ParameterProjection, ProgramError, Reduce, ReductionKind, Reshape, Select, Slice,
+    Sub, Transpose, TypeError, Typed, Value, ZeroLike,
 };
 use ryft_xla::{Session, Value as XlaValue};
 
@@ -67,7 +67,7 @@ pub(super) fn decode(inputs: Vec<CompilationTracer<Session>>) -> Result<Vec<Comp
         let mask = live.broadcast_like(&logits, &[1, 3, 4])?;
         let scores = mask.select(&logits, &logits.fill_like(f32::MIN)?)?;
         let value = live.broadcast_like(&value, &[1, 2, 3])?.select(&value, &value.zero_like()?)?;
-        let next = maximum.max(&scores.reduce(&[4], ReductionKind::Max)?.reshape(shape)?)?;
+        let next = maximum.maximum(&scores.reduce(&[4], ReductionKind::Max)?.reshape(shape)?)?;
         let scale = maximum.sub(&next)?.exp()?;
         let weights = scores.sub(&next)?.exp()?;
         // An empty split starts at the masking sentinel, so exp(score - next) alone would give each lane one.
@@ -87,7 +87,7 @@ pub(super) fn decode(inputs: Vec<CompilationTracer<Session>>) -> Result<Vec<Comp
     let scale = maximum.sub(&reference)?.exp()?;
     let numerator = weighted.mul(&scale)?.reduce(&[3], ReductionKind::Sum)?;
     let denominator = normalizer.mul(&scale)?.reduce(&[3], ReductionKind::Sum)?;
-    let output = numerator.div(&denominator.max(&denominator.fill_like(1f32)?)?)?;
+    let output = numerator.div(&denominator.maximum(&denominator.fill_like(1f32)?)?)?;
     let output = output.transpose([1, 0, 2, 3])?.reshape([rows, heads, width])?;
     Ok(vec![output.convert_element_type(DataType::BF16)?.into_value()])
 }

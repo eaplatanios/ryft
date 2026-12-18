@@ -69,6 +69,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+The array returned by `session.place` also supports eager arithmetic. For example,
+before passing `input` to `compiled.execute`, you can compute `let residuals = 3.0f32 - &input;` and then
+`let loss = (&residuals * &residuals).mean(&[0])?;`. The scalar follows the input's element type and device placement.
+These expressions also work inside the closure passed to `jit`.
+
 The second and third signals both have energy 9, yet they need different versions of `energy`. Each call to
 `compiled.execute` asks the _dispatcher_ returned by [`jit`][dispatcher] to select a version for the input type, called
 a _specialization_. The first two signals share one because both contain three `F32` samples. Appending zero changes the
@@ -224,7 +229,7 @@ use ryft::xla::{ArrayTracer, trace_with_context};
 use ryft::{ArrayType, DataType, composite};
 
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_jvp(|x, dx| Ok((&x * &x, (&x + &x) * dx)));
+    .with_jvp(|x, dx| Ok((&x * &x, 2.0f32 * &x * dx)));
 let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
 
 println!("{}", program.into_flat_program().jvp()?);
@@ -242,7 +247,7 @@ cotangent by `2 × x`. A VJP alone supports reverse mode only.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok((&x + &x) * dy));
+    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok(2.0f32 * x * dy));
 ```
 
 Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
@@ -274,7 +279,7 @@ let program = trace_with_context(
         let (definition, x, finish) = square::prepare(&x)?;
         let jvp = context.trace_projected_jvp(&x, |x, dx| {
             calls.set(calls.get() + 1);
-            Ok((&x * &x, (&x + &x) * dx))
+            Ok((&x * &x, 2.0f32 * &x * dx))
         })?;
         let outputs = context.stage_kernel_with_jvp(&definition, &jvp, &[x.into_value()])?;
         finish(outputs.project_parameters::<ArrayType>()?)

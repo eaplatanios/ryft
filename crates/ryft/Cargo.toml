@@ -138,3 +138,8 @@ path = "examples/models/mlp.rs"
 name = "models_transformer_benchmark"
 path = "examples/models/transformer_benchmark.rs"
 required-features = ["xla"]
+
+[[example]]
+name = "optimizers_composition"
+path = "examples/optimizers/composition.rs"
+required-features = ["optimizers"]

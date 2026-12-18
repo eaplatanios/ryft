@@ -11,7 +11,7 @@ use std::f64::consts::{E, LN_2, TAU};
 
 use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, And, Array, ArrayMemberType, ArrayOperations, ArrayType, DataType, Max, Mul, Parameter, ProgramError, Sub,
+    Add, And, Array, ArrayMemberType, ArrayOperations, ArrayType, DataType, Maximum, Mul, Parameter, ProgramError, Sub,
 };
 use ryft_macros::Parameterized;
 
@@ -257,7 +257,7 @@ where
 
         let gain = self.gain.convert_element_type(compute_type)?;
         let normalized = layer_norm(&convolved, &gain, &gain.zero_like()?, 1e-6)?;
-        Max::max(&normalized, &normalized.zero_like()?)?.convert_element_type(compute_type)
+        Maximum::maximum(&normalized, &normalized.zero_like()?)?.convert_element_type(compute_type)
     }
 }
 

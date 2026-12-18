@@ -293,8 +293,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             // The norm is the product of these factors. Apply the cap before division so a large finite gradient
             // cannot overflow its squared norm or a tiny gradient overflow its reciprocal.
             let (magnitude, norm) = scaled_global_norm(&updates)?.unwrap();
-            let capped = Mul::mul(&norm, &magnitude.min(&one)?)?.max(&one)?;
-            let initial = Div::div(&Div::div(&one, &capped)?, &magnitude.max(&one)?)?;
+            let capped = Mul::mul(&norm, &magnitude.minimum(&one)?)?.maximum(&one)?;
+            let initial = Div::div(&Div::div(&one, &capped)?, &magnitude.maximum(&one)?)?;
             started.select(&scale, &initial)?
         } else {
             one

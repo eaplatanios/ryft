@@ -504,7 +504,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             &Mul::mul(&weighted_numerator.fill_like(self.learning_rate_estimate_coefficient)?, &weighted_numerator)?,
             &zero.select(&denominator.fill_like(1f64)?, &denominator)?,
         )?;
-        let estimate = zero.select(&estimate, &estimate.max(&estimated)?)?;
+        let estimate = zero.select(&estimate, &estimate.maximum(&estimated)?)?;
 
         let ascent = next_first_moments
             .iter()

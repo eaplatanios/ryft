@@ -347,7 +347,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBacktrackingLinesearch {
 
         // Multiplying a zero step by a finite factor would keep the search at the current parameters forever.
         let previous = positive_guess(&state.learning_rate)?;
-        let mut learning_rate = Mul::mul(&previous.fill_like(self.increase_factor)?, &previous)?.min(&maximum)?;
+        let mut learning_rate = Mul::mul(&previous.fill_like(self.increase_factor)?, &previous)?.minimum(&maximum)?;
         let mut new_value = value.clone();
         let mut decrease_error = value.fill_like(f64::INFINITY)?;
         let mut steps = state.info.linesearch_step_count.fill_like(0i32)?;
@@ -778,7 +778,7 @@ impl ScaleByZoomLinesearch {
                 &Sub::sub(value, initial_value)?,
                 &Mul::mul(&value.fill_like(tolerance)?, &initial_value.abs()?)?,
             )?;
-            error = approximate_error.max(&value_difference)?.min(&error)?;
+            error = approximate_error.maximum(&value_difference)?.minimum(&error)?;
         }
         search_error(&error)
     }
@@ -800,7 +800,7 @@ impl ScaleByZoomLinesearch {
             initial_slope.clone()
         };
         let bound = Mul::mul(&slope.fill_like(tolerance)?, &slope.abs()?)?;
-        Ok(convert_to(&bound, data_type)?.min(&maximum)?)
+        Ok(convert_to(&bound, data_type)?.minimum(&maximum)?)
     }
 }
 
@@ -905,7 +905,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
             let maximum_reached = if let Some(maximum) = self.maximum_learning_rate {
                 let maximum = zero.fill_like(maximum)?;
                 let reached = search_step_size.compare(&maximum, ComparisonDirection::GreaterThanOrEqual)?;
-                search_step_size = search_step_size.min(&maximum)?;
+                search_step_size = search_step_size.minimum(&maximum)?;
                 Some(reached)
             } else {
                 None
@@ -931,7 +931,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
             let decrease_error =
                 self.decrease_error(&step_size, &new_value, &new_slope, &initial_value, &initial_slope)?;
             let curvature_error = search_error(&Sub::sub(&new_slope.abs()?, &curvature_bound)?)?;
-            let finite = decrease_error.max(&curvature_error)?.compare(&infinity, ComparisonDirection::LessThan)?;
+            let finite = decrease_error.maximum(&curvature_error)?.compare(&infinity, ComparisonDirection::LessThan)?;
             let sufficient = finite.and(&decrease_error.compare(&tolerance, ComparisonDirection::LessThanOrEqual)?)?;
             let satisfied =
                 sufficient.and(&curvature_error.compare(&tolerance, ComparisonDirection::LessThanOrEqual)?)?;
@@ -1078,8 +1078,8 @@ impl<P: OptimizerValue> ZoomInterval<P> {
     /// quadratic. Later refinements also try the cubic through the displaced point.
     fn middle(&self, has_reference: bool) -> Result<P, OptimizerError> {
         let delta = Sub::sub(&self.high, &self.low)?.abs()?;
-        let left = self.high.min(&self.low)?;
-        let right = self.high.max(&self.low)?;
+        let left = self.high.minimum(&self.low)?;
+        let right = self.high.maximum(&self.low)?;
 
         // A quadratic estimate must clear 10% of the interval at each end. Bisect if the estimate hugs an endpoint.
         let quadratic = quadratic_minimum(&self.low, &self.value_low, &self.slope_low, &self.high, &self.value_high)?;
@@ -1186,7 +1186,7 @@ fn trial_parameters<P: OptimizerValue, S: Parameterized<P>>(
 fn search_error<P: OptimizerValue>(residual: &P) -> Result<P, OptimizerError> {
     let infinity = residual.fill_like(f64::INFINITY)?;
     let finite = residual.abs()?.compare(&infinity, ComparisonDirection::LessThan)?;
-    Ok(finite.select(&residual.max(&residual.fill_like(0f64)?)?, &infinity)?)
+    Ok(finite.select(&residual.maximum(&residual.fill_like(0f64)?)?, &infinity)?)
 }
 
 /// Returns whether `left + margin < point < right − margin`.

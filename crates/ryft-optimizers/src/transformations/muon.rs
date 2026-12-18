@@ -629,7 +629,7 @@ impl ScaleByMuon {
         let epsilon = if frobenius { epsilon } else { Div::div(&epsilon, &scales)? };
 
         // A positive floor keeps zero matrices and rows finite even when the scaled bound rounds to zero.
-        let epsilon = epsilon.max(&scales.fill_like(smallest_normal(scales.r#type().data_type()))?)?;
+        let epsilon = epsilon.maximum(&scales.fill_like(smallest_normal(scales.r#type().data_type()))?)?;
 
         if frobenius {
             let norms = frobenius_norms(&matrices)?;
@@ -661,7 +661,7 @@ impl ScaleByMuon {
                     MuonPreconditioning::Frobenius => {}
                     MuonPreconditioning::Aol => {
                         let rescaling = squared.abs()?.reduce(&[2], ReductionKind::Sum)?;
-                        let scale = rescaling.max(&epsilon.broadcast_like(&rescaling, &[0])?)?.rsqrt()?;
+                        let scale = rescaling.maximum(&epsilon.broadcast_like(&rescaling, &[0])?)?.rsqrt()?;
                         matrices = Mul::mul(&matrices, &scale.broadcast_like(&matrices, &[0, 1])?)?;
                         squared = Mul::mul(
                             &Mul::mul(&squared, &scale.broadcast_like(&squared, &[0, 1])?)?,
@@ -670,7 +670,7 @@ impl ScaleByMuon {
                     }
                     MuonPreconditioning::Schatten => {
                         let rescaling = frobenius_norms(&squared)?;
-                        let scale = rescaling.max(&epsilon)?.rsqrt()?;
+                        let scale = rescaling.maximum(&epsilon)?.rsqrt()?;
                         matrices = Mul::mul(&matrices, &scale.broadcast_like(&matrices, &[0])?)?;
                         squared = Mul::mul(&squared, &Mul::mul(&scale, &scale)?.broadcast_like(&squared, &[0])?)?;
                     }
@@ -950,7 +950,7 @@ impl ScaleByDimuon {
         let direction = Mul::mul(&Mul::mul(&left, &polar(&conditioned, rows > columns)?)?, &right)?;
 
         let norms = frobenius_norms(&direction)?;
-        let norms = norms.max(&norms.fill_like(smallest_normal(norms.r#type().data_type()))?)?;
+        let norms = norms.maximum(&norms.fill_like(smallest_normal(norms.r#type().data_type()))?)?;
         let rank = rows.min(columns) as f64;
         let scale = rank.sqrt() * self.rank_scaling_exponent.map_or(1.0, |exponent| (rank / 32.0).powf(exponent));
         let update =
@@ -962,7 +962,7 @@ impl ScaleByDimuon {
     /// `(e / max e + δ)^(−1/4)`. If all energies of a matrix vanish, return ones for that matrix.
     fn conditioner<P: OptimizerValue>(&self, energies: &P) -> Result<P, OptimizerError> {
         let peaks = energies.reduce(&[1], ReductionKind::Max)?;
-        let denominators = peaks.max(&peaks.fill_like(smallest_normal(peaks.r#type().data_type()))?)?;
+        let denominators = peaks.maximum(&peaks.fill_like(smallest_normal(peaks.r#type().data_type()))?)?;
         let damped = Add::add(
             &Div::div(energies, &denominators.broadcast_like(energies, &[0])?)?,
             &energies.fill_like(self.damping)?,
@@ -1049,7 +1049,7 @@ fn transpose_matrices<P: OptimizerValue>(matrices: &P) -> Result<P, OptimizerErr
 fn rescale_matrices<P: OptimizerValue>(matrices: &P, minimum: f64) -> Result<(P, P), OptimizerError> {
     let peaks = matrices.stop_gradient()?.abs()?.reduce_max(&[1, 2])?;
     let minimum = minimum.max(smallest_normal(peaks.r#type().data_type()));
-    let scales = peaks.max(&peaks.fill_like(minimum)?)?;
+    let scales = peaks.maximum(&peaks.fill_like(minimum)?)?;
     Ok((Div::div(matrices, &scales.broadcast_like(matrices, &[0])?)?, scales))
 }
 
@@ -1137,7 +1137,8 @@ fn polar<P: OptimizerValue>(matrices: &P, transposed: bool) -> Result<P, Optimiz
     let mut matrices = if transposed { transpose_matrices(matrices)? } else { matrices.clone() };
     let data_type = matrices.r#type().data_type();
     let norms = frobenius_norms(&matrices)?;
-    let denominators = Mul::mul(&norms.fill_like(1.01)?, &norms)?.max(&norms.fill_like(smallest_normal(data_type))?)?;
+    let denominators =
+        Mul::mul(&norms.fill_like(1.01)?, &norms)?.maximum(&norms.fill_like(smallest_normal(data_type))?)?;
     matrices = Div::div(&matrices, &denominators.broadcast_like(&matrices, &[0])?)?;
     let scalar = convert_to(&zero_count_like(&matrices)?, data_type)?;
     for [a, b, c] in POLAR_EXPRESS_COEFFICIENTS {

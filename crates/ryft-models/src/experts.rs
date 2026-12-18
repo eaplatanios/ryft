@@ -758,10 +758,11 @@ where
 /// [`ExpertProjector::project_quantized`] to pass the weights with their scales. Selecting experts gathers the
 /// corresponding scales and element bytes together, before any `NVFP4` bytes are split into pairs of elements.
 ///
-/// Only the activations are quantized, using the same rules as [`BlockScaledExpertProjector`]. [`ScaledDot`] contracts
-/// them with the original weight codes and block scales, accumulates in `f32` and applies the global scales. The
-/// backend determines whether the contraction uses a native block-scaled matrix product. For gradients, train with
-/// floating-point master weights and [`BlockScaledExpertProjector`] instead.
+/// Only the activations are quantized. For `NVFP4`, the four-over-six decision follows the checkpoint
+/// [codec](ryft_checkpoints::codecs::encode_nvfp4), including the order of the `f32` reconstruction and error sums.
+/// [`ScaledDot`] contracts the activations with the original weight codes and block scales, accumulates in `f32` and
+/// applies the global scales. The backend determines whether the contraction uses a native block-scaled matrix
+/// product. For gradients, train with floating-point master weights and [`BlockScaledExpertProjector`] instead.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QuantizedExpertProjector {
     /// Data type of the projection after scaling.
@@ -862,20 +863,19 @@ where
         };
 
         let input = input.convert_element_type(DataType::F32)?;
-        let input_scale = if format.has_global_scale() {
-            Some(global_scales(&input, &[input_shape.len() - 1], NVFP4_ACTIVATION_DENOMINATOR)?)
+        let input = if format.has_global_scale() {
+            quantize_nvfp4_activations(&input, &input_shape)?
         } else {
-            None
+            input.block_quantize_with_options(
+                format.block_size(),
+                format.element_type(),
+                format.scale_type(),
+                format.scale_rule(),
+                -1,
+                None,
+                None,
+            )?
         };
-        let input = input.block_quantize_with_options(
-            format.block_size(),
-            format.element_type(),
-            format.scale_type(),
-            format.scale_rule(),
-            -1,
-            input_scale.as_ref(),
-            None,
-        )?;
 
         let output = if input_shape.len() == 2 {
             // Stacking the experts' rows makes this a single matrix product without replicating the shared input. Each
@@ -1168,7 +1168,76 @@ where
     let mut shape = static_shape(values)?;
     axes.iter().for_each(|&axis| shape[axis] = 1);
     let amax = values.abs()?.reduce(axes, ReductionKind::Max)?.reshape(shape)?;
-    Div::div(&amax, &amax.fill_like(denominator)?)?.max(&amax.fill_like(f32::MIN_POSITIVE)?)
+    Div::div(&amax, &amax.fill_like(denominator)?)?.maximum(&amax.fill_like(f32::MIN_POSITIVE)?)
+}
+
+/// Quantizes each row of a validated `f32` activation tensor in blocks of 16, following the checkpoint codec.
+fn quantize_nvfp4_activations<V: ArrayOperations>(
+    input: &V,
+    shape: &[usize],
+) -> Result<BlockQuantizedValue<V>, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let axis = shape.len() - 1;
+    let mut scales = shape.to_vec();
+    scales[axis] /= 16;
+    let mut blocks = scales.clone();
+    blocks.push(16);
+    let input = input.reshape(blocks.as_slice())?;
+    let maximum = input.abs()?.reduce(&[axis + 1], ReductionKind::Max)?;
+    let mut rows = shape.to_vec();
+    rows[axis] = 1;
+    let amax = maximum.reduce(&[axis], ReductionKind::Max)?.reshape(rows)?;
+
+    // These factors round separately. Reusing the outer scale as the decoder changes midpoint decisions.
+    let encoder = Div::div(&amax.fill_like(NVFP4_ACTIVATION_DENOMINATOR)?, &amax)?.minimum(&amax.fill_like(f32::MAX)?)?;
+    let decoder = Div::div(&encoder.one_like()?, &encoder)?.broadcast_to(scales.as_slice())?;
+    let outer = Mul::mul(&amax, &amax.fill_like(1.0 / NVFP4_ACTIVATION_DENOMINATOR)?)?;
+    let expand = |value: &V| {
+        let mut shape = static_shape(value)?;
+        shape.push(1);
+        value.reshape(shape)?.broadcast_to(blocks.as_slice())
+    };
+    let reconstruction = expand(&outer)?;
+    let candidate = |reciprocal: f32| -> Result<_, ProgramError> {
+        let factor = Mul::mul(&encoder, &encoder.fill_like(reciprocal)?)?.broadcast_to(scales.as_slice())?;
+        let scale = Mul::mul(&maximum, &factor)?.minimum(&maximum.fill_like(448f32)?)?;
+        let scale = round_nvfp4(&scale, 3, 64.)?;
+        let inverse = Div::div(&scale.one_like()?, &Mul::mul(&scale, &decoder)?)?.minimum(&scale.fill_like(f32::MAX)?)?;
+        let values = Mul::mul(&input, &expand(&inverse)?)?;
+        let elements = round_nvfp4(&values.clamp(&values.fill_like(-6f32)?, &values.fill_like(6f32)?)?, 1, 1.)?;
+
+        // Pair adjacent errors explicitly. A general reduction can regroup additions as the batch size changes.
+        let decoded = Mul::mul(&Mul::mul(&elements, &expand(&scale)?)?, &reconstruction)?;
+        let mut error = Sub::sub(&decoded, &input)?.abs()?;
+        for width in [16, 8, 4, 2] {
+            error = Add::add(&error.slice_axis(axis + 1, 0, width, 2)?, &error.slice_axis(axis + 1, 1, width, 2)?)?;
+        }
+        Ok((scale, elements, error))
+    };
+    let (six, six_elements, six_error) = candidate(1. / 6.)?;
+    let (four, four_elements, four_error) = candidate(0.25)?;
+    let choose_four = four_error.less_than(&six_error)?;
+    let elements = choose_four.broadcast_to(blocks)?.select(&four_elements, &six_elements)?.reshape(shape)?;
+    let scales = choose_four.reshape(scales)?.select(&four, &six)?;
+    Ok(BlockQuantizedValue {
+        elements: elements.convert_element_type(DataType::F4E2M1FN)?,
+        scales: scales.convert_element_type(DataType::F8E4M3FN)?,
+        global_scale: Some(outer),
+    })
+}
+
+/// Rounds saturated values to the element or scale grid in `f32`. Below the smallest normal magnitude
+/// the spacing is constant. Explicit rounding keeps the error calculation independent of cast folding.
+fn round_nvfp4<V: ArrayOperations>(values: &V, bits: u32, normal_reciprocal: f32) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let factor = values.fill_like(normal_reciprocal * (1 << bits) as f32)?;
+    let subnormal = Div::div(&Mul::mul(values, &factor)?.round()?, &factor)?;
+    let small = values.abs()?.less_than(&values.fill_like(normal_reciprocal.recip())?)?;
+    small.select(&subnormal, &values.reduce_precision(8, bits)?)
 }
 
 #[cfg(test)]
@@ -1848,5 +1917,28 @@ mod tests {
             .gradient(|scores, indices| selected_scores(&scores, &indices)?.reduce(&[0, 1], ReductionKind::Sum))
             .unwrap();
         assert_eq!(gradient.elements::<f32>().unwrap(), vec![1.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_quantize_nvfp4_activations() {
+        // The first block ties with adjacent pairs but favors four with a left fold. The next row favors four
+        // with adjacent pairs but ties with a left fold. Include a subnormal scale and an entirely masked row.
+        let mut values = [0f32; 96];
+        values[..8].copy_from_slice(&[8., 5., 6., 7., 1., 2., 5., 3.]);
+        values[16] = -0.000_1;
+        values[32..40].copy_from_slice(&[10., 2., 2., 5., 6., 1., 8., 1.]);
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 3, 32]), &values).unwrap();
+        let quantized = quantize_nvfp4_activations(&input, &[1, 3, 32]).unwrap();
+        let outer = quantized.global_scale.unwrap().elements::<f32>().unwrap();
+        let scales = quantized.scales.logical_bytes();
+        let elements = quantized.elements.logical_bytes();
+        for (index, row) in values.chunks_exact(32).enumerate() {
+            let scale = Nvfp4OuterScale::for_activations(row);
+            let (packed, expected) = encode_nvfp4(row, scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
+            assert_eq!(outer[index], scale.scale());
+            assert_eq!(&scales[2 * index..2 * index + 2], expected.as_slice());
+            let codes = packed.into_iter().flat_map(|pair| [pair & 15, pair >> 4]).collect::<Vec<_>>();
+            assert_eq!(&elements[32 * index..32 * index + 32], codes.as_slice());
+        }
     }
 }

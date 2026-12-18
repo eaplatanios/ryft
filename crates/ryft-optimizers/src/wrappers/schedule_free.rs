@@ -408,7 +408,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         let learning_rate = self.learning_rate.value(&step_count)?;
         validate_scalar("learning_rate", &learning_rate)?;
         let learning_rate = convert_to(&learning_rate, data_type)?;
-        let maximum_learning_rate = maximum_learning_rate.max(&learning_rate)?;
+        let maximum_learning_rate = maximum_learning_rate.maximum(&learning_rate)?;
         let power = maximum_learning_rate.fill_like(self.weight_learning_rate_power)?;
         let weight = if self.weight_learning_rate_power < 0.0 {
             // Before the first positive learning rate, exclude the iterate without raising zero to a negative power.

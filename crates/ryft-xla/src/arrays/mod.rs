@@ -38,13 +38,12 @@ use std::fmt::{Debug, Display};
 use std::sync::{Arc, OnceLock};
 
 use ryft_core::{
-    Add, And, Array as CoreArray, ArrayType, AssertionValue, Axis, Broadcast, Concretizable, DataType, DeviceId,
-    DeviceMesh, DimensionError, DimensionFromScalar, DimensionFromScalarOperation, DimensionSize,
-    DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, Div, ElementType, Layout, Memory, Mul,
-    Neg, Not, NumericArrayElement, Operation, Or, Parameter, ParameterPath, Parameterized, Placed, Placement,
-    ProgramError, ProjectedContext, Rem, Select, Shape, ShapeChangingCollectiveValue, Sharding, StaticShape, Sub,
-    Typed, UnreducedKind, Value, ValueDomainDispatch, WhilePredicate, Xor, dispatch_on_array_element_type,
-    encode_elements,
+    And, Array as CoreArray, ArrayType, AssertionValue, Axis, Broadcast, Concretizable, ConstantOperation, DataType,
+    DeviceId, DeviceMesh, DimensionError, DimensionFromScalar, DimensionFromScalarOperation, DimensionSize,
+    DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, ElementType, Layout, Memory, Neg, Not,
+    Operation, Or, Parameter, ParameterPath, Parameterized, Placed, Placement, ProgramError, ProjectedContext,
+    ScalarOperand, Select, Shape, ShapeChangingCollectiveValue, Sharding, StaticShape, TypeError, Typed, UnreducedKind,
+    Value, ValueDomainDispatch, WhilePredicate, Xor, impl_tracer_operator,
 };
 use ryft_macros::Parameter;
 use ryft_pjrt::{Buffer, Client, Error as PjrtError, ExecutionFence};
@@ -54,6 +53,7 @@ use crate::arrays::metadata::{ArrayMetadata, OutputArrayMetadata};
 use crate::arrays::retained::PlacementIndex;
 use crate::arrays::shards::validate_addressable_buffer;
 use crate::arrays::statistics::ArrayRegistration;
+use crate::sessions::effects::validate_effect_dispatch;
 use crate::{ArrayTypeExtension, Error, Session, Type};
 
 pub mod host;
@@ -1134,6 +1134,17 @@ impl Concretizable<i128> for Array {
     }
 }
 
+impl ScalarOperand for Array {
+    fn scalar_operand(&self, literal: ConstantOperation<CoreArray>) -> Result<Self, ProgramError> {
+        if literal.r#type().rank() != 0 || !literal.r#type().data_type().is_numeric() {
+            return Err(TypeError::invalid("expected a numeric scalar array constant").into());
+        }
+
+        validate_effect_dispatch()?;
+        self.session().upload_literal(&literal, Some(self))
+    }
+}
+
 impl AssertionValue for Array {
     fn assertion_observation(&self) -> Result<String, ProgramError> {
         // The host array keeps the full type of this array, including its sharding, so that errors name the type
@@ -1327,82 +1338,7 @@ impl std::ops::Neg for Array {
     }
 }
 
-impl std::ops::Add for Array {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, right: Self) -> Self {
-        Add::add(&self, &right).expect("`add` operation failed")
-    }
-}
-
-impl std::ops::Sub for Array {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, right: Self) -> Self {
-        Sub::sub(&self, &right).expect("`sub` operation failed")
-    }
-}
-
-impl std::ops::Mul for Array {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, right: Self) -> Self {
-        Mul::mul(&self, &right).expect("`mul` operation failed")
-    }
-}
-
-impl<S: NumericArrayElement> std::ops::Mul<S> for Array {
-    type Output = Self;
-
-    fn mul(self, right: S) -> Self {
-        // Convert before multiplying so the scalar follows the input dtype's rounding and saturation rules.
-        let data_type = self.data_type();
-        let factor_type = ArrayType::scalar(data_type).with_memory(self.r#type().memory());
-        let bytes = dispatch_on_array_element_type!(data_type, |Element| {
-            right.convert_to::<Element>().and_then(|element| encode_elements(&factor_type, &[element]))
-        })
-        .expect("`mul` operation failed");
-
-        // The scalar carries the input's manual variation and is reduced over both sets of reduction axes. This
-        // lets multiplication scale each pending partial sum while preserving the input's completed reductions.
-        let input = self.sharding();
-        let factor_sharding = Sharding::replicated(input.mesh().clone(), 0)
-            .with_varying_manual_axes(input.varying_manual_axes().iter().cloned())
-            .and_then(|sharding| {
-                sharding.with_reduced_axes(input.unreduced_axes().union(input.reduced_axes()).cloned())
-            })
-            .expect("`mul` operation failed");
-
-        // Upload on the input mesh and let the input's commitment and assignment govern eager placement.
-        let factor =
-            Self::from_host_buffer(self.session(), factor_type, self.mesh().clone(), Some(factor_sharding), bytes)
-                .expect("`mul` operation failed")
-                .with_committed(self.is_committed())
-                .with_locally_assigned(self.is_locally_assigned());
-        Mul::mul(&self, &factor).expect("`mul` operation failed")
-    }
-}
-
-impl std::ops::Div for Array {
-    type Output = Self;
-
-    #[inline]
-    fn div(self, right: Self) -> Self {
-        Div::div(&self, &right).expect("`div` operation failed")
-    }
-}
-
-impl std::ops::Rem for Array {
-    type Output = Self;
-
-    #[inline]
-    fn rem(self, right: Self) -> Self {
-        Rem::rem(&self, &right).expect("`rem` operation failed")
-    }
-}
+impl_tracer_operator!(@arithmetic panic [] Array);
 
 impl std::ops::Not for Array {
     type Output = Self;
@@ -1497,12 +1433,13 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayType, AssertionValue, Concretizable, DataType, Device,
-        DeviceMesh, Differentiate, DifferentiationDual, DifferentiationError, Dimension, DimensionBounds,
-        DimensionError, DimensionFromScalar, DimensionSize, DimensionVariable, Error as CoreError, Layout, LogicalMesh,
-        MaybeZero, Memory, MeshAxis, MeshAxisType, Neg, Place, Placed, Placement, PlacementRequest, ProgramError,
-        Reference, Shape, Sharding, ShardingDimension, StaticShape, StridedLayout, TiledLayout, TypeError, Typed,
-        UnreducedKind, Value as CoreValue, ValueProjection, WhilePredicate, differentiate_at,
+        ArithmeticOperand, Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayType, AssertionValue, Concretizable,
+        ConstantOperation, Context as CoreContext, DataType, Device, DeviceMesh, Differentiate, DifferentiationDual,
+        DifferentiationError, Dimension, DimensionBounds, DimensionError, DimensionFromScalar, DimensionSize,
+        DimensionVariable, Error as CoreError, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, Neg,
+        Place, Placed, Placement, PlacementRequest, ProgramError, Reduce, Reference, ScalarOperand, Shape, Sharding,
+        ShardingDimension, StaticShape, StridedLayout, TiledLayout, TypeError, Typed, UnreducedKind,
+        Value as CoreValue, ValueProjection, WhilePredicate, differentiate_at,
     };
     use ryft_pjrt::{
         BufferSpecification, BufferType, Client, ClientOptions, CpuClientOptions, Error as PjrtError, ExecutionFence,
@@ -1512,13 +1449,13 @@ mod tests {
     use crate::arrays::metadata::OutputArrayMetadata;
     use crate::arrays::shards::ArrayShard;
     use crate::arrays::statistics::ArrayStatistics;
-    use crate::sessions::tests::{domain_mesh, shares_effect_scope};
+    use crate::sessions::tests::{domain_mesh, f32_scalar, program_array, shares_effect_scope};
     use crate::tests::{
         assert_send_sync, cpu_client, execution_client, logical_mesh_2x2, other_cpu_client, replicated_array,
         session_with_remote_devices, values_from_bytes, values_to_bytes,
     };
     use crate::types::DataTypeExtension;
-    use crate::{Error, FromPjrt, PlacementOptions, RetainedArray, Session, ToPjrt, Value};
+    use crate::{Error, FromPjrt, PlacementOptions, RetainedArray, Session, SessionError, ToPjrt, Value};
 
     use super::{Array, ArrayError, block_until_ready, ready};
 
@@ -3267,6 +3204,98 @@ mod tests {
     }
 
     #[test]
+    fn test_array_scalar_operand() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[1]]).unwrap();
+        let input = f32_scalar(&session, &mesh, 2.0);
+        let literal = ConstantOperation::new(CoreArray::scalar(3f32).unwrap());
+
+        // Only the coefficient inherits the input's placement. The same standalone constant still uses device zero.
+        let coefficient = input.scalar_operand(literal.clone()).unwrap();
+        let standalone = session.bind(literal, Vec::new(), &[]).unwrap().remove(0);
+        assert_eq!(coefficient.mesh(), &mesh);
+        assert!(coefficient.is_committed());
+        assert!(!coefficient.is_locally_assigned());
+        assert_eq!(program_array(&standalone).mesh().devices(), [devices[0]]);
+        assert!(!program_array(&standalone).is_committed());
+        assert!(program_array(&standalone).is_locally_assigned());
+        assert_eq!(session.cached_program_count(), 0);
+    }
+
+    #[test]
+    fn test_array_scalar_arithmetic() {
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let input = Array::from_host_buffer(&session, r#type, None, None, values_to_bytes(&[1f32, 5.0])).unwrap();
+        let residuals = 3f32 - &input;
+        let loss = (&residuals * &residuals).mean(&[0]).unwrap();
+        assert_eq!(loss.copy_to_host().unwrap().elements::<f32>().unwrap(), [4.0]);
+
+        let value = Value::Array(input);
+        let result = (10i32 / &value - 1f32).max(&[0]).unwrap();
+        assert_eq!(result.as_array().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), [9.0]);
+    }
+
+    #[test]
+    fn test_array_scalar_arithmetic_preserves_device_order() {
+        let session = Session::builder().client(cpu_client(3)).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let mesh = explicit_mesh(&[devices[2], devices[1]]);
+        let input = replicated_array(&session, &mesh, DataType::F32, &[2], &values_to_bytes(&[1f32, 4.0]));
+
+        // A literal placed from its logical mesh alone would use the first two devices in client order.
+        let output = 3f32 - &input;
+        assert_eq!(output.mesh(), &mesh);
+        assert!(output.is_committed());
+        assert!(!output.is_locally_assigned());
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), [2.0, -1.0]);
+    }
+
+    #[test]
+    fn test_array_scalar_arithmetic_preserves_runtime_sharding() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let axis = MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices).unwrap();
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0).with_reduced_axes(["x"]).unwrap();
+        let input = Array::from_host_buffer(
+            &session,
+            ArrayType::scalar(DataType::F32),
+            mesh.clone(),
+            Some(sharding.clone()),
+            2f32.to_ne_bytes(),
+        )
+        .unwrap();
+
+        // Automatic axes are absent from the type. Inspect the coefficient before the binary operation can reshard it.
+        let coefficient = Value::Array(input).operand(3f32).unwrap();
+        let coefficient = coefficient.as_array().unwrap();
+        assert_eq!(coefficient.sharding(), &sharding);
+        assert_eq!(coefficient.mesh(), &mesh);
+        assert_eq!(coefficient.session().device_mesh(), Err(Error::Session(SessionError::MissingMesh)));
+        assert_eq!(coefficient.copy_to_host().unwrap().elements::<f32>().unwrap(), [3.0]);
+    }
+
+    #[test]
+    fn test_array_scalar_arithmetic_preserves_assignment() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let source = session.with_default_device(devices[1]).unwrap();
+        let input = Array::from_host_buffer(&source, ArrayType::scalar(DataType::F32), None, None, 2f32.to_ne_bytes())
+            .unwrap()
+            .with_session(&session)
+            .unwrap();
+
+        // Using the session default here would move both uncommitted inputs to the first device.
+        let output = &input * 3f32;
+        assert_eq!(output.mesh().devices(), [devices[1]]);
+        assert!(!output.is_committed());
+        assert!(output.is_locally_assigned());
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), [6.0]);
+    }
+
+    #[test]
     fn test_array_mul_scalar_preserves_dtype_and_memory() {
         let session = Session::builder().client(cpu_client(1)).build().unwrap();
         let memory = Memory::Host { pinned: true };
@@ -3302,7 +3331,7 @@ mod tests {
             unreduced_scalar(&session, DataType::F32, UnreducedKind::Sum, [&2f32.to_ne_bytes(), &3f32.to_ne_bytes()]);
         let mesh = array.mesh().clone();
         let pending = array.sharding().clone();
-        let scaled = array * 2.0f64;
+        let scaled = 2.0f64 * array;
         assert_eq!(scaled.mesh(), &mesh);
         assert_eq!(scaled.sharding(), &pending);
         assert!(scaled.is_committed());

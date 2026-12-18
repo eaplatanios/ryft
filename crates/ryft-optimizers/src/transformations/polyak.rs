@@ -166,8 +166,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
         // magnitude or storing a step too small to represent. Leave small norms unscaled for the epsilon test.
         let one = value.fill_like(1f64)?;
         let magnitude = convert_to(&magnitude, statistic_type)?;
-        let scale = magnitude.max(&one)?;
-        let small = magnitude.min(&one)?;
+        let scale = magnitude.maximum(&one)?;
+        let small = magnitude.minimum(&one)?;
         let squared_norm = Mul::mul(&Mul::mul(&convert_to(&squared_norm, statistic_type)?, &small)?, &small)?;
         let regularizer = Div::div(&Div::div(&value.fill_like(self.epsilon)?, &scale)?, &scale)?;
         let denominator = Add::add(&squared_norm, &regularizer)?;
@@ -188,18 +188,18 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
         let gap = Div::div(&gap, &scale)?;
         let gap = match self.variant {
             PolyakVariant::Sps => gap,
-            PolyakVariant::SpsPlus => gap.max(&zero)?,
+            PolyakVariant::SpsPlus => gap.maximum(&zero)?,
         };
 
         // Guard the division itself so the derivative of the inactive branch stays finite.
         let denominator = vanishing.select(&one, &denominator)?;
         let limit = Mul::mul(&gap.fill_like(self.maximum_learning_rate)?, &scale)?;
-        let step = Div::div(&vanishing.select(&zero, &gap)?, &denominator)?.min(&limit)?;
+        let step = Div::div(&vanishing.select(&zero, &gap)?, &denominator)?.minimum(&limit)?;
         let step = vanishing.select(&zero, &step)?;
 
         // Cancel common factors before scaling individual elements. Dividing by a large scale first can erase a
         // small component even at a unit step. The common factor cancels from the derivative as well.
-        let common = step.stop_gradient()?.abs()?.max(&one)?.min(&scale)?;
+        let common = step.stop_gradient()?.abs()?.maximum(&one)?.minimum(&scale)?;
         let step = Div::div(&step, &common)?;
         let scale = Div::div(&scale, &common)?;
         let updates = gradients

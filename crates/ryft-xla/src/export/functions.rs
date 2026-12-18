@@ -1492,7 +1492,7 @@ mod tests {
 
     use ryft_core::{
         CompilationTracer, ConstrainSharding, Device, Dimension, DimensionBounds, DimensionFromScalar, DimensionValue,
-        DimensionVariable, DynamicBroadcast, Max, MeshAxis, MeshAxisType, Parameter, Print, Reduce, ReductionKind,
+        DimensionVariable, DynamicBroadcast, Maximum, MeshAxis, MeshAxisType, Parameter, Print, Reduce, ReductionKind,
         ReferenceRead, ReferenceType, Shape, ShardMapOptions, ShardingDimension, Sin,
         StagedFunction as CoreStagedFunction, shard_map,
     };
@@ -1998,7 +1998,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
         let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
-            |(left, right)| left.max(&right).unwrap(),
+            |(left, right)| left.maximum(&right).unwrap(),
             (vector_type.clone(), vector_type),
             CompilationOptions::new(mesh.clone()),
         )
@@ -2519,7 +2519,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
         let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
-            |(left, right)| left.max(&right).unwrap(),
+            |(left, right)| left.maximum(&right).unwrap(),
             (vector_type.clone(), vector_type),
             CompilationOptions::new(mesh.clone()),
         )

@@ -195,7 +195,7 @@ where
         let positions = positions.convert_element_type(DataType::F32)?;
         let scaled =
             scale(&Add::add(&positions, &positions.fill_like(1.0f32)?)?, 1.0 / configuration.log_scaling_floor())?;
-        let log_scale = scale(&scaled.max(&scaled.fill_like(1.0f32)?)?.log()?, configuration.log_scaling_alpha())?;
+        let log_scale = scale(&scaled.maximum(&scaled.fill_like(1.0f32)?)?.log()?, configuration.log_scaling_alpha())?;
         let log_scale = Add::add(&log_scale, &log_scale.fill_like(1.0f32)?)?.reshape([batch, length, 1, 1])?;
         Ok(Self { active, valid, delays, attention, log_scale, slots: None, history_start: None })
     }

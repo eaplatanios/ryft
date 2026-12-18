@@ -613,7 +613,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             } else {
                 second_moment.clone()
             };
-            let maximum_second_moment = convert_to(&maximum_second_moment, statistic_type)?.max(&second_estimate)?;
+            let maximum_second_moment =
+                convert_to(&maximum_second_moment, statistic_type)?.maximum(&second_estimate)?;
             let denominator = root_denominator(&maximum_second_moment, self.epsilon_root, self.epsilon)?;
             updates.push(convert_to(&Div::div(&first_estimate, &denominator)?, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
@@ -756,7 +757,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let decayed_norm = Mul::mul(&gradient.fill_like(self.beta2)?, &convert_to(&norm, statistic_type)?)?;
-            let norm = Add::add(&gradient.abs()?, &gradient.fill_like(self.epsilon)?)?.max(&decayed_norm)?;
+            let norm = Add::add(&gradient.abs()?, &gradient.fill_like(self.epsilon)?)?.maximum(&decayed_norm)?;
             let update = Div::div(&bias_corrected(&first_moment, &first_correction)?, &norm)?;
 
             updates.push(convert_to(&update, data_type)?);

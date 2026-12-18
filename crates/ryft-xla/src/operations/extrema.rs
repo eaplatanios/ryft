@@ -336,7 +336,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Clamp, Device, DeviceMesh, LogicalMesh, Max, MeshAxis, MeshAxisType, Min, Placeholder, ProgramBuilder,
+        Clamp, Device, DeviceMesh, LogicalMesh, Maximum, MeshAxis, MeshAxisType, Minimum, Placeholder, ProgramBuilder,
         ProgramError, ScanOptions, Shape, Sharding, Typed, UnreducedKind, ValueProjection, scan,
     };
     use ryft_mlir::{Context as MlirContext, Location};
@@ -416,13 +416,13 @@ mod tests {
         // Boolean minima are conjunctions.
         let booleans = replicated_array(&session, &mesh, DataType::Boolean, &[2], &[0, 1]);
         let truth = replicated_array(&session, &mesh, DataType::Boolean, &[], &[1]);
-        assert_eq!(booleans.min(&truth)?.copy_to_host_bytes()?, values_to_bytes(&[false, true]));
+        assert_eq!(booleans.minimum(&truth)?.copy_to_host_bytes()?, values_to_bytes(&[false, true]));
 
         // Floating-point minima order negative zero below positive zero in both input orders, keep the sign of
         // equal zeros, and propagate a NaN of either input with its payload, preferring the left one.
         let (left, right) = real_inputs(&session, &mesh);
         assert_eq!(
-            left.min(&right)?.copy_to_host_bytes()?,
+            left.minimum(&right)?.copy_to_host_bytes()?,
             values_to_bytes(&[
                 1f32,
                 1.0,
@@ -449,11 +449,11 @@ mod tests {
         // Exact byte comparisons also check signed zeros and NaN payloads in both input orders.
         let (left, right, left_array, right_array) = complex_inputs(&session, &mesh);
         assert_eq!(
-            left_array.min(&right_array)?.copy_to_host_bytes()?,
+            left_array.minimum(&right_array)?.copy_to_host_bytes()?,
             values_to_bytes(&[left[0], left[1], right[2], right[3], right[4]]),
         );
         assert_eq!(
-            right_array.min(&left_array)?.copy_to_host_bytes()?,
+            right_array.minimum(&left_array)?.copy_to_host_bytes()?,
             values_to_bytes(&[left[0], left[1], left[2], left[3], left[4]]),
         );
 
@@ -466,7 +466,7 @@ mod tests {
             &values_to_bytes(&[Complex::new(1f64, 2.0), Complex::new(3.0, 4.0)]),
         );
         let real = replicated_array(&session, &mesh, DataType::F64, &[], &values_to_bytes(&[2f64]));
-        let output = complex.min(&real)?;
+        let output = complex.minimum(&real)?;
         assert_eq!(output.data_type(), DataType::C128);
         assert_eq!(output.shape().dimensions(), &[2]);
         assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&[Complex::new(1f64, 2.0), Complex::new(2.0, 0.0)]));
@@ -485,7 +485,7 @@ mod tests {
         {
             let left = replicated_array(&session, &mesh, data_type, &[4], &[0, 0, 1, 1]);
             let right = replicated_array(&session, &mesh, data_type, &[4], &[0, 1, 0, 1]);
-            assert_eq!(left.min(&right)?.copy_to_host_bytes()?, expected, "{data_type}");
+            assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, expected, "{data_type}");
         }
         Ok(())
     }
@@ -499,14 +499,14 @@ mod tests {
         // Boolean maxima are disjunctions.
         let booleans = replicated_array(&session, &mesh, DataType::Boolean, &[2], &[0, 1]);
         let truth = replicated_array(&session, &mesh, DataType::Boolean, &[], &[1]);
-        assert_eq!(booleans.max(&truth)?.copy_to_host_bytes()?, values_to_bytes(&[true, true]));
+        assert_eq!(booleans.maximum(&truth)?.copy_to_host_bytes()?, values_to_bytes(&[true, true]));
 
         // Floating-point maxima order negative zero below positive zero in both input orders, keep the sign of
         // equal zeros, and propagate a NaN of either input with its payload, preferring the left one. Exact byte
         // comparisons check the signs of the zeros and the payloads.
         let (left, right) = real_inputs(&session, &mesh);
         assert_eq!(
-            left.max(&right)?.copy_to_host_bytes()?,
+            left.maximum(&right)?.copy_to_host_bytes()?,
             values_to_bytes(&[
                 2f32,
                 3.0,
@@ -533,11 +533,11 @@ mod tests {
         // Exact byte comparisons also check signed zeros and NaN payloads in both input orders.
         let (left, right, left_array, right_array) = complex_inputs(&session, &mesh);
         assert_eq!(
-            left_array.max(&right_array)?.copy_to_host_bytes()?,
+            left_array.maximum(&right_array)?.copy_to_host_bytes()?,
             values_to_bytes(&[right[0], right[1], right[2], right[3], right[4]]),
         );
         assert_eq!(
-            right_array.max(&left_array)?.copy_to_host_bytes()?,
+            right_array.maximum(&left_array)?.copy_to_host_bytes()?,
             values_to_bytes(&[right[0], right[1], left[2], left[3], left[4]]),
         );
 
@@ -550,7 +550,7 @@ mod tests {
             &values_to_bytes(&[Complex::new(1f64, 2.0), Complex::new(3.0, 4.0)]),
         );
         let real = replicated_array(&session, &mesh, DataType::F64, &[], &values_to_bytes(&[2f64]));
-        let output = complex.max(&real)?;
+        let output = complex.maximum(&real)?;
         assert_eq!(output.data_type(), DataType::C128);
         assert_eq!(output.shape().dimensions(), &[2]);
         assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&[Complex::new(2f64, 0.0), Complex::new(3.0, 4.0)]));
@@ -569,7 +569,7 @@ mod tests {
         {
             let left = replicated_array(&session, &mesh, data_type, &[4], &[0, 0, 1, 1]);
             let right = replicated_array(&session, &mesh, data_type, &[4], &[0, 1, 0, 1]);
-            assert_eq!(left.max(&right)?.copy_to_host_bytes()?, expected, "{data_type}");
+            assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, expected, "{data_type}");
         }
         Ok(())
     }
@@ -737,14 +737,14 @@ mod tests {
         // A set signed one-bit input is -1 after promotion to a wider integer, on either side of the extremum.
         let bits = replicated_array(&session, &mesh, DataType::I1, &[2], &[1, 0]);
         let zero = replicated_array(&session, &mesh, DataType::I8, &[], &[0]);
-        assert_eq!(bits.max(&zero)?.copy_to_host()?.elements::<i8>()?, [0, 0]);
-        assert_eq!(zero.min(&bits)?.copy_to_host()?.elements::<i8>()?, [-1, 0]);
+        assert_eq!(bits.maximum(&zero)?.copy_to_host()?.elements::<i8>()?, [0, 0]);
+        assert_eq!(zero.minimum(&bits)?.copy_to_host()?.elements::<i8>()?, [-1, 0]);
 
         // An integer rounds once to the promoted `BF16` type, where this one lies just above a rounding midpoint.
         let integer = (1u64 << 60) + (1u64 << 52) + 1;
         let integer = replicated_array(&session, &mesh, DataType::U64, &[1], &values_to_bytes(&[integer]));
         let smaller = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[0x5d80u16]));
-        assert_eq!(integer.max(&smaller)?.copy_to_host_bytes()?, values_to_bytes(&[0x5d81u16]));
+        assert_eq!(integer.maximum(&smaller)?.copy_to_host_bytes()?, values_to_bytes(&[0x5d81u16]));
         Ok(())
     }
 
@@ -758,19 +758,19 @@ mod tests {
         // inputs are 0.5 and -0 against 1 and +0.
         let left = replicated_array(&session, &mesh, DataType::F6E2M3FN, &[2], &[0x04, 0x20]);
         let right = replicated_array(&session, &mesh, DataType::F6E2M3FN, &[2], &[0x08, 0x00]);
-        assert_eq!(left.max(&right)?.copy_to_host_bytes()?, [0x08, 0x00]);
-        assert_eq!(left.min(&right)?.copy_to_host_bytes()?, [0x04, 0x20]);
+        assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [0x08, 0x00]);
+        assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0x04, 0x20]);
         assert_eq!(left.clamp(&left, &right)?.copy_to_host_bytes()?, [0x04, 0x20]);
 
         // The four-bit and exponent-only formats need no carrier. The latter has neither a zero nor a sign.
         let left = replicated_array(&session, &mesh, DataType::F4E2M1FN, &[2], &[0x01, 0x08]);
         let right = replicated_array(&session, &mesh, DataType::F4E2M1FN, &[2], &[0x02, 0x00]);
-        assert_eq!(left.max(&right)?.copy_to_host_bytes()?, [0x02, 0x00]);
-        assert_eq!(left.min(&right)?.copy_to_host_bytes()?, [0x01, 0x08]);
+        assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [0x02, 0x00]);
+        assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0x01, 0x08]);
         let left = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[2], &[0, 128]);
         let right = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[2], &[127, 127]);
-        assert_eq!(left.max(&right)?.copy_to_host_bytes()?, [127, 128]);
-        assert_eq!(left.min(&right)?.copy_to_host_bytes()?, [0, 127]);
+        assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [127, 128]);
+        assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0, 127]);
         Ok(())
     }
 
@@ -834,8 +834,8 @@ mod tests {
         }
 
         // Returns the extremum of `left` and `right` through the operation of the kind `kind`.
-        fn extremum<V: Max + Min>(kind: UnreducedKind, left: &V, right: &V) -> Result<V, ProgramError> {
-            if kind == UnreducedKind::Max { left.max(right) } else { left.min(right) }
+        fn extremum<V: Maximum + Minimum>(kind: UnreducedKind, left: &V, right: &V) -> Result<V, ProgramError> {
+            if kind == UnreducedKind::Max { left.maximum(right) } else { left.minimum(right) }
         }
 
         let client = cpu_client(2);

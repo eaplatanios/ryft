@@ -104,7 +104,7 @@ where
             let last = if length == 1 { queries.clone() } else { Sub::sub(lengths, &lengths.one_like()?)? };
             let distance = Sub::sub(&Rem::rem(&last, &width)?, &slots)?;
             let keys = Sub::sub(&last, &wrap(&distance)?)?;
-            (keys.max(&keys.fill_like(-1i32)?)?, None)
+            (keys.maximum(&keys.fill_like(-1i32)?)?, None)
         };
         if length == 1 {
             return Ok(Self { queries, keys, history_slots, segments: None, groups: None, offset: None });
@@ -267,10 +267,11 @@ where
             return queries.direct(&keys, window);
         }
 
-        // Align the key dimension of the contractions. The position mask excludes the extra columns.
+        // Put the masked alignment columns before the visible keys. Otherwise the final full block's slice
+        // runs past the end and shifts left, changing the reduction order across prefill chunks.
         let local_slice = local.and_then(|(window, offset)| {
             let width = (window - 1 + QUERY_BLOCK_SIZE).next_multiple_of(16);
-            (width < count).then_some((offset as i64 - (window - 1) as i64, width))
+            (width < count).then_some((offset as i64 - (width - QUERY_BLOCK_SIZE) as i64, width))
         });
         let inputs = queries.try_map_parameters(|array| stack(&array, QUERY_BLOCK_SIZE))?;
         let block = rematerialize(
@@ -638,7 +639,7 @@ where
 
         // An entirely masked tile contributes zero. A finite lower bound avoids subtracting two infinities.
         let maximum = scores.reduce_max(&[4])?;
-        let maximum = maximum.max(&maximum.fill_like(f32::MIN)?)?;
+        let maximum = maximum.maximum(&maximum.fill_like(f32::MIN)?)?;
         let shift = maximum.stop_gradient()?.expand_dimensions(4)?;
         let sum = Sub::sub(&scores, &shift)?.exp()?.reduce_sum(&[4], None)?;
         Ok((maximum, sum))

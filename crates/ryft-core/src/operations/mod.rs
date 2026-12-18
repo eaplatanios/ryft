@@ -45,11 +45,12 @@ pub mod tagging;
 pub mod trigonometric;
 
 pub use arithmetic::{
-    ABS_OPERATION_NAME, ADD_OPERATION_NAME, Abs, AbsOperation, Add, AddOperation, ArithmeticOperations,
-    DIV_OPERATION_NAME, Div, DivOperation, MUL_OPERATION_NAME, Mul, MulOperation, NEG_OPERATION_NAME, Neg,
-    NegOperation, POW_OPERATION_NAME, Pow, PowOperation, REM_OPERATION_NAME, RSQRT_OPERATION_NAME, Rem, RemOperation,
-    Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME, SIGN_OPERATION_NAME, SQRT_OPERATION_NAME, SUB_OPERATION_NAME,
-    SaturatingSub, SaturatingSubOperation, Sign, SignOperation, Sqrt, SqrtOperation, Sub, SubOperation,
+    ABS_OPERATION_NAME, ADD_OPERATION_NAME, Abs, AbsOperation, Add, AddOperation, ArithmeticOperand,
+    ArithmeticOperations, DIV_OPERATION_NAME, Div, DivOperation, MUL_OPERATION_NAME, Mul, MulOperation,
+    NEG_OPERATION_NAME, Neg, NegOperation, POW_OPERATION_NAME, Pow, PowOperation, REM_OPERATION_NAME,
+    RSQRT_OPERATION_NAME, Rem, RemOperation, Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME, SIGN_OPERATION_NAME,
+    SQRT_OPERATION_NAME, SUB_OPERATION_NAME, SaturatingSub, SaturatingSubOperation, ScalarOperand, Sign, SignOperation,
+    Sqrt, SqrtOperation, Sub, SubOperation,
 };
 pub use assertions::{
     ASSERT_OPERATION_NAME, ArrayAssertionBatchingPolicy, Assert, AssertOperation, AssertionError, AssertionFailure,

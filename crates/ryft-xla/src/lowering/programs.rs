@@ -4636,8 +4636,8 @@ mod tests {
         CompilationCacheDomain, CompositeKey, CompositeOperation, ConditionOperation, ConstrainSharding, Context, Cos,
         CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, DomainTracingContext, Dot,
-        DotDimensionNumbers, EffectClass, FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max,
-        MaxOperation, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike,
+        DotDimensionNumbers, EffectClass, FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh,
+        MaxOperation, Maximum, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike,
         PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder, Placement, PlacementRequest, Print, PrintOperation,
         ProgramBuilder, Provenance, ProvenanceScope, ReferenceAccessMode, ReferenceFreezeOperation,
         ReferenceNewOperation, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
@@ -6097,9 +6097,11 @@ mod tests {
         // A floating-point maximum lowers to the native operation on CUDA and to arithmetic elsewhere, so the first and
         // the last platform share one body and CUDA has a body of its own. The entry function calls the body of the
         // platform that its last input selects, and each body is a private function over the same boundary.
-        let traced: TracedProgram<(ArrayType, ArrayType), ArrayType> =
-            trace(|(x, y): (ArrayTracer, ArrayTracer)| x.max(&y).unwrap(), (test_vector_type(4), test_vector_type(4)))
-                .unwrap();
+        let traced: TracedProgram<(ArrayType, ArrayType), ArrayType> = trace(
+            |(x, y): (ArrayTracer, ArrayTracer)| x.maximum(&y).unwrap(),
+            (test_vector_type(4), test_vector_type(4)),
+        )
+        .unwrap();
         let options = LoweringOptions::new().with_target_platforms(["cpu", "cuda", "rocm"]);
         let lowered = traced.to_mlir("main", &options).unwrap();
         assert_eq!(lowered.platforms(), ["cpu".to_string(), "cuda".to_string(), "rocm".to_string()]);

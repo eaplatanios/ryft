@@ -200,8 +200,8 @@ operation's element types and precision.
   correctly rounded results. Floating-point maximum propagates NaNs and orders negative zero below positive zero. The
   target may canonicalize NaN payloads.
 - Elementwise minimum and maximum compare `I32` inputs as signed and `U32` inputs as unsigned. Use matching element
-  types for both inputs. For example, `route.max(0i32).min(2i32) as u32` clips a signed route to one of three tiles.
-  Converting between `I32` and `U32` preserves the bits.
+  types for both inputs. For example, `route.maximum(0i32).minimum(2i32) as u32` clips a signed route to one of three
+  tiles. Converting between `I32` and `U32` preserves the bits.
 - A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask physical padding
   before combining values, even when an exponential has turned padded zeros into ones. A sum over one or more axes
   includes positive zero in its accumulator even when the tile needs no padding.

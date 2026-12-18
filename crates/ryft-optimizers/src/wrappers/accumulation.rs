@@ -585,7 +585,7 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
 /// Narrows a nonnegative `i64` count only after clamping it to the diagnostic range in [`MultiStepsState`].
 fn saturated_non_finite_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
     let maximum = count.fill_like(i32::MAX)?;
-    Ok(convert_to(&count.min(&maximum)?, DataType::I32)?)
+    Ok(convert_to(&count.minimum(&maximum)?, DataType::I32)?)
 }
 
 #[cfg(test)]

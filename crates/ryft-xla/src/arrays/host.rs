@@ -117,9 +117,9 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{
     Add, Array as CoreArray, ArrayAddressing, ArrayElement, ArrayType, Complex, ConvertElementType, DataType, Device,
-    DeviceMesh, Layout, LogicalMesh, Max, MeshAxis, MeshAxisType, Min, Or, Placement, PlacementRequest, ProgramError,
-    Sharding, Typed, UnreducedKind, decode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz,
-    f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    DeviceMesh, Layout, LogicalMesh, Maximum, MeshAxis, MeshAxisType, Minimum, Or, Placement, PlacementRequest,
+    ProgramError, Sharding, Typed, UnreducedKind, decode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3,
+    f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use ryft_pjrt::{
     Buffer, BufferSpecification, BufferType, Client, Device as PjrtDevice, DeviceId, Error as PjrtError,
@@ -1535,8 +1535,8 @@ fn combine_unreduced_contributions(
     Ok(match kind {
         UnreducedKind::Sum if tile.r#type().data_type() == DataType::Boolean => Or::or(tile, contribution)?,
         UnreducedKind::Sum => Add::add(tile, contribution)?,
-        UnreducedKind::Max => Max::max(tile, contribution)?,
-        UnreducedKind::Min => Min::min(tile, contribution)?,
+        UnreducedKind::Max => Maximum::maximum(tile, contribution)?,
+        UnreducedKind::Min => Minimum::minimum(tile, contribution)?,
     })
 }
 

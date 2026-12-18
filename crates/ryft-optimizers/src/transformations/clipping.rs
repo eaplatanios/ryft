@@ -148,7 +148,9 @@ impl<P: OptimizerValue> Optimizer<P> for Clip {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, _| {
-            Ok(update.max(&update.fill_like(-self.maximum_delta)?)?.min(&update.fill_like(self.maximum_delta)?)?)
+            Ok(update
+                .maximum(&update.fill_like(-self.maximum_delta)?)?
+                .minimum(&update.fill_like(self.maximum_delta)?)?)
         })
         .map(|updates| (updates, state))
     }
@@ -335,7 +337,7 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
 
             // Compare norms in common units, without constructing either potentially overflowing norm. The denominator
             // floor applies only to the clipped update, so it must not change this comparison.
-            let common = parameter_scale.max(&update_scale)?;
+            let common = parameter_scale.maximum(&update_scale)?;
             let magnitude = Mul::mul(&update_norm, &Div::div(&update_scale, &common)?)?;
             let bound = Mul::mul(&limit, &Div::div(&parameter_scale, &common)?)?;
             let unclipped = magnitude.less_than(&bound)?;
