@@ -7,6 +7,50 @@
 //! For an [`ArrayCheckpoint`](crate::ArrayCheckpoint), describe the result with one [`ArraySpecification`] per
 //! parameter and pass that structure to [`import_arrays`]. Your decoder looks up each array by its checkpoint name.
 //! The caller's placement function receives the [`ParameterPath`] in the result, which can differ from that name.
+//!
+//! # Combining Checkpoints
+//!
+//! Suppose one file stores the query and key biases together and another supplies the output bias. The new model also
+//! needs a gate bias. Give each result its own specification. The decoder below splits the combined vector, reads the
+//! output bias from the second file and initializes the gate bias to zero. [`import_arrays`] checks the type and shape
+//! of each result before handing it to the placement function.
+//!
+//! ```rust
+//! # use ryft_checkpoints::{ArrayCheckpoint, ArraySpecification, CheckpointError, Context, SaveOptions, import_arrays};
+//! # use ryft_core::{Array, ArrayType, DataType};
+//! # #[cfg(feature = "safetensors")]
+//! # fn main() -> Result<(), CheckpointError> {
+//! # let root = tempfile::tempdir().unwrap();
+//! # let context = Context::default();
+//! # let first = root.path().join("first");
+//! # let second = root.path().join("second");
+//! # context.save(&first, &Array::vector(vec![1f32, 2., 3., 4.])?, &SaveOptions::new())?;
+//! # context.save(&second, &Array::vector(vec![5f32, 6.])?, &SaveOptions::new())?;
+//! # let combined = context.handler().format().open(&first.join("state").into())?;
+//! # let output = context.handler().format().open(&second.join("state").into())?;
+//! // Both files store a single vector at the root path `$`.
+//! let biases = ["query", "key", "output", "gate"]
+//!     .map(|name| ArraySpecification::new(name, ArrayType::new_static(DataType::F32, [2])));
+//! let [query, key, output, gate] = import_arrays(
+//!     biases,
+//!     |bias| match bias.name() {
+//!         "query" => combined.read_leading("$", 0..2),
+//!         "key" => combined.read_leading("$", 2..4),
+//!         "output" => output.read("$"),
+//!         "gate" => Ok(Array::vector(vec![0f32, 0.])?),
+//!         name => Err(CheckpointError::UnknownArray { name: name.to_string() }),
+//!     },
+//!     |_, array| Ok(array),
+//! )?;
+//! # assert_eq!(query, Array::vector(vec![1f32, 2.])?);
+//! assert_eq!(key, Array::vector(vec![3f32, 4.])?);
+//! # assert_eq!(output, Array::vector(vec![5f32, 6.])?);
+//! assert_eq!(gate, Array::vector(vec![0f32, 0.])?);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "safetensors"))]
+//! # fn main() {}
+//! ```
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 

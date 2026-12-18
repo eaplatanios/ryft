@@ -36,8 +36,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use crate::paths::TEMPORARY_DIRECTORY_SUFFIX;
-use crate::statistics::Recorder;
+use crate::memory::Budget;
+use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
+use crate::statistics::StatisticsRecorder;
 use crate::{CheckpointError, CheckpointOperationContext};
 
 pub mod local;
@@ -154,6 +155,27 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Creates or replaces the file at `path` with `bytes`. On file systems with real directories, create the parent
     /// directory first.
     fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError>;
+
+    /// Atomically publishes a small metadata file if its current bytes equal `expected`. Pass [`None`] to require
+    /// that the file does not exist. Competing writers must all use this method to publish a new generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if the comparison fails, storage fails or the backend cannot guarantee a
+    /// conditional update. A lost response can leave the outcome unknown. Keep both generations until a reader can
+    /// confirm which one is current.
+    fn compare_and_swap(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+    ) -> Result<(), CheckpointError> {
+        let _ = (expected, replacement);
+        Err(CheckpointError::Io {
+            path: path.display().to_string(),
+            message: "the file system does not support conditional writes".to_string(),
+        })
+    }
 
     /// Starts writing a new file at `path`, replacing any existing contents. Only a successful [`FileWriter::finish`]
     /// confirms that the file is complete.
@@ -460,6 +482,17 @@ impl CheckpointPath {
         Ok(())
     }
 
+    /// Publishes a metadata record with the [conditional write](FileSystem::compare_and_swap) of this file system.
+    pub(crate) fn compare_and_swap(&self, expected: Option<&[u8]>, replacement: &[u8]) -> Result<(), CheckpointError> {
+        let recorder = self.context.recorder();
+        recorder.record_write();
+        self.filesystem.compare_and_swap(&self.path, expected, replacement)?;
+        if recorder.enabled() {
+            recorder.record_written(replacement.len() as u64, self.is_temporary());
+        }
+        Ok(())
+    }
+
     /// [Opens a writer](FileSystem::writer) to replace this file's contents. Call [`FileWriter::finish`] after the last
     /// write.
     #[inline]
@@ -484,6 +517,71 @@ impl CheckpointPath {
             return Ok(writer);
         }
         Ok(Box::new(MeasuredWriter::new(writer, self)))
+    }
+
+    /// Copies a file or directory tree into a fresh destination, using its operation context for both ends. The caller
+    /// supplies trusted parent directories, keeps the source unchanged and removes any partial copy on failure. Reject
+    /// links at either root or below it and validate every child name before joining it.
+    pub(crate) fn copy_to(&self, destination: &Self) -> Result<(), CheckpointError> {
+        if Arc::ptr_eq(&self.filesystem, &destination.filesystem) && destination.path.starts_with(&self.path) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("cannot copy `{self}` into itself at `{destination}`"),
+            });
+        }
+
+        let context = destination.context();
+        let mut pending = vec![(self.clone().with_context(context), destination.clone())];
+        while let Some((source, target)) = pending.pop() {
+            context.check_cancellation()?;
+
+            if source.filesystem.is_symlink(&source.path)? || target.filesystem.is_symlink(&target.path)? {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("cannot copy `{source}` to `{target}` through a symbolic link"),
+                });
+            }
+
+            if target.exists()? {
+                return Err(CheckpointError::Io {
+                    path: target.to_string(),
+                    message: "the destination already exists".to_string(),
+                });
+            }
+
+            if source.is_directory()? {
+                for name in source.list()? {
+                    if !is_child_name(&name) {
+                        return Err(CheckpointError::InvalidFile {
+                            path: source.to_string(),
+                            message: format!("invalid child name `{name}`"),
+                        });
+                    }
+                    pending.push((source.join(&name), target.join(&name)));
+                }
+                target.create_directory()?;
+                continue;
+            }
+
+            // Opening a multipart writer can reserve part of the write budget. Size the copy buffer afterwards.
+            let size = source.size()?;
+            let mut writer = target.writer()?;
+            let length = size.min(Budget::Staging.limit(context).clamp(1, 8 << 20) as u64) as usize;
+
+            let _reservation = Budget::Staging.reserve(context, length)?;
+
+            let mut buffer = read_buffer(&source, length)?;
+            let mut offset = 0;
+            while offset < size {
+                context.check_cancellation()?;
+                let bytes = &mut buffer[..(size - offset).min(length as u64) as usize];
+                source.read_range_into(offset, bytes)?;
+                writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(&target, error))?;
+                offset += bytes.len() as u64;
+            }
+
+            writer.finish()?;
+        }
+
+        Ok(())
     }
 
     /// Moves this file or directory tree to an unused path `to` on the same file system instance.
@@ -587,7 +685,7 @@ struct MeasuredWriter<W: ?Sized> {
     writer: Box<W>,
 
     /// Records bytes for the operation that opened this writer, even if another thread finishes it.
-    recorder: Recorder,
+    recorder: StatisticsRecorder,
 
     /// Whether these bytes contribute to the temporary storage count.
     temporary: bool,
@@ -709,10 +807,19 @@ fn validate_read_length(path: &Path, expected: usize, actual: usize) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use pretty_assertions::assert_eq;
 
     use crate::MemoryLimits;
     use crate::tests::RecordingFileSystem;
+
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::objects::tests::test_object_store_root;
 
     use super::*;
 
@@ -820,6 +927,43 @@ mod tests {
         });
         assert_eq!(path.read_ranges_into(&mut [1..3, 4..5].into_iter(), &mut [0; 2]), mismatch);
         assert_eq!(path.read_ranges_into(&mut [1..3, 4..5].into_iter(), &mut [0; 4]), mismatch);
+    }
+
+    /// Two writers start with the same published record. Exactly one can replace it.
+    pub(super) fn check_file_system_compare_and_swap(path: &CheckpointPath) {
+        assert!(matches!(
+            path.compare_and_swap(Some(b""), b"missing"),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.to_string(),
+        ));
+        assert_eq!(path.exists(), Ok(false));
+        assert_eq!(path.compare_and_swap(None, b"start"), Ok(()));
+        assert!(matches!(
+            path.compare_and_swap(None, b"again"),
+            Err(CheckpointError::Io { path: existing, .. }) if existing == path.to_string(),
+        ));
+        assert_eq!(
+            path.compare_and_swap(Some(b"stale"), b"wrong"),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "the file no longer matches the expected contents".to_string(),
+            }),
+        );
+        assert_eq!(path.read(), Ok(b"start".to_vec()));
+
+        let barrier = Barrier::new(2);
+        let [first, second] = thread::scope(|scope| {
+            let barrier = &barrier;
+            let writers = [b"first", b"other"].map(|replacement| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    path.compare_and_swap(Some(b"start"), replacement)
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+        let (winner, error) = if first.is_ok() { (b"first", second) } else { (b"other", first) };
+        assert!(matches!(error, Err(CheckpointError::Io { path: conflict, .. }) if conflict == path.to_string()));
+        assert_eq!(path.read(), Ok(winner.to_vec()));
     }
 
     #[test]
@@ -976,6 +1120,98 @@ mod tests {
         assert_eq!(reader.seek(SeekFrom::Start(3)).unwrap(), 3);
         assert_eq!(path.reader().unwrap().stream_position().unwrap(), 0);
         assert_eq!(reader.stream_position().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_checkpoint_path_compare_and_swap() {
+        // Shared writers and atomic directory renames alone do not guarantee conditional replacement.
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), directory.path().join("record"));
+        path.write(b"old").unwrap();
+        assert_eq!(
+            path.compare_and_swap(Some(b"old"), b"new"),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "the file system does not support conditional writes".to_string(),
+            }),
+        );
+        assert_eq!(path.read(), Ok(b"old".to_vec()));
+    }
+
+    #[test]
+    fn test_checkpoint_path_copy_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let source = CheckpointPath::new(filesystem.clone(), directory.path().join("source"));
+        source.join("nested").create_directory().unwrap();
+        let path = source.join("nested/data");
+        path.write(b"abcdefg").unwrap();
+        source.join("empty").write(b"").unwrap();
+
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(3).with_write_bytes(4));
+        let target = CheckpointPath::local(directory.path().join("target")).with_context(&context);
+        assert_eq!(source.copy_to(&target), Ok(()));
+        assert_eq!(target.join("empty").read(), Ok(Vec::new()));
+        assert_eq!(target.join("nested/data").read(), Ok(b"abcdefg".to_vec()));
+        assert_eq!(filesystem.whole_read_count(), 0);
+        let file = path.path().to_path_buf();
+        assert_eq!(filesystem.take_reads(), vec![(file.clone(), 0..3), (file.clone(), 3..6), (file, 6..7)]);
+        assert_eq!(Budget::Staging.limit(&context), 3);
+
+        let copy = target.join("single");
+        assert_eq!(path.copy_to(&copy), Ok(()));
+        assert_eq!(
+            source.join("empty").copy_to(&copy),
+            Err(CheckpointError::Io { path: copy.to_string(), message: "the destination already exists".to_string() }),
+        );
+        assert_eq!(copy.read(), Ok(b"abcdefg".to_vec()));
+        assert_eq!(path.read(), Ok(b"abcdefg".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_checkpoint_path_copy_to_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let source = root.join("source");
+        let target = root.join("target");
+        let outside = root.join("outside");
+        source.create_directory().unwrap();
+        outside.write(b"original").unwrap();
+        symlink(outside.path(), source.join("link").path()).unwrap();
+
+        assert_eq!(
+            source.copy_to(&target),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("cannot copy `{source}/link` to `{target}/link` through a symbolic link"),
+            }),
+        );
+        assert_eq!(target.list(), Ok(Vec::new()));
+        assert_eq!(
+            outside.copy_to(&source.join("link")),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("cannot copy `{outside}` to `{source}/link` through a symbolic link"),
+            }),
+        );
+        assert_eq!(outside.read(), Ok(b"original".to_vec()));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_checkpoint_path_copy_to_object_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let source = root.join("source");
+        source.write(b"abcdefg").unwrap();
+
+        // The multipart writer and the copy buffer each use two of the available bytes.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(4));
+        let target = test_object_store_root().with_context(&context).join("copy");
+        assert_eq!(source.copy_to(&target), Ok(()));
+        assert_eq!(Budget::Write.limit(&context), 4);
+        let restored = root.join("restored");
+        assert_eq!(target.copy_to(&restored), Ok(()));
+        assert_eq!(restored.read(), Ok(b"abcdefg".to_vec()));
     }
 
     #[test]

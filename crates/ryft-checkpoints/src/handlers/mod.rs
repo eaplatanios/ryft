@@ -44,7 +44,8 @@ pub trait CheckpointableHandler {
     fn name(&self) -> String;
 
     /// Runs on the primary process once per named value after publication. At this point `directory` is the value's
-    /// final directory. The default implementation does nothing.
+    /// final directory, which can be inside a generation. An [edit](crate::Context::begin_edit) runs this hook only
+    /// for entries the caller saved. The default implementation does nothing.
     ///
     /// # Errors
     ///
@@ -102,8 +103,9 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     /// Result of restoring the value, or `()` if the handler updates an existing object in place.
     type Output;
 
-    /// Reads the value from its `directory` in a finalized checkpoint using the supplied `input`. For a long read, use
-    /// [`CheckpointPath::context`] to check for cancellation between chunks.
+    /// Reads the value from its `directory` using the supplied `input`. Ordinary loads require a finalized checkpoint.
+    /// A [session](crate::CheckpointSession::load) can also read its own completed writes before finalization.
+    /// For a long read, use [`CheckpointPath::context`] to check for cancellation between chunks.
     ///
     /// # Errors
     ///
@@ -120,9 +122,9 @@ impl<Input, H: ?Sized + CheckpointableLoader<Input>> CheckpointableLoader<Input>
     }
 }
 
-/// Describes a saved value without restoring it. The same inspector can serve the `state` entry through
-/// [`Context::state_metadata`](crate::Context::state_metadata) or any named entry through
-/// [`checkpointable_metadata`](crate::checkpointable_metadata).
+/// Describes a saved value without restoring it. Use [`Context::state_metadata`](crate::Context::state_metadata)
+/// for `state`, [`checkpointable_metadata`](crate::checkpointable_metadata) for any named entry or
+/// [`Context::inspect_checkpointables`](crate::Context::inspect_checkpointables) to inspect several entries together.
 pub trait CheckpointableInspector: CheckpointableHandler {
     /// Details specific to this entry, such as the shapes and data types of a model's parameters.
     type Metadata;
@@ -134,6 +136,15 @@ pub trait CheckpointableInspector: CheckpointableHandler {
     ///
     /// Returns a [`CheckpointError`] if the metadata cannot be read or decoded.
     fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError>;
+}
+
+impl<H: ?Sized + CheckpointableInspector> CheckpointableInspector for &H {
+    type Metadata = H::Metadata;
+
+    #[inline]
+    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError> {
+        (*self).metadata(directory)
+    }
 }
 
 #[cfg(test)]

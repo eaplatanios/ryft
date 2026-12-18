@@ -15,7 +15,8 @@
 //! The default context stores each array by its path in a [`Parameterized`](ryft_core::Parameterized) structure.
 //! To restore it, supply the same structure with an [`ArrayType`](ryft_core::ArrayType) in place of each array. Ryft
 //! matches the paths to stored arrays and replaces each array type with the restored parameter. For example, you can
-//! load a model saved during distributed training as a collection of host arrays on a laptop.
+//! load a model saved during distributed training as a collection of host arrays on a laptop. Without the model
+//! definition, [`Context::load_parameters`] gives you a map from the saved paths to those arrays.
 //!
 //! # Saving and Resuming a Run
 //!
@@ -89,14 +90,17 @@
 //! Use [`checkpointables_metadata`] to list the saved names and their handlers. It reads the
 //! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps, metrics and custom
 //! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it holds
-//! a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name.
+//! a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name. Use
+//! [`Context::inspect_checkpointables`] to inspect several entries from one checkpoint record.
 //!
 //! Suppose you only need the weights for inference. By default, [`ParameterizedHandler`] expects a type
 //! for every array, including the counter. To request the vector alone, pass [`ParameterizedOptions`] to
-//! [`ParameterizedHandler::with_options`]. Set the [prefix](ParameterizedOptions::with_prefix) to `"$.0"` and enable
-//! [partial loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also [map
-//! names](ParameterizedOptions::with_names) or [convert data types](ParameterizedOptions::with_data_type_conversion).
-//! Every requested array must still exist and its shape must match exactly.
+//! [`ParameterizedHandler::with_options`]. Set the [prefix](ParameterizedOptions::with_prefix) to `"$.0"`
+//! and enable [partial loading](ParameterizedOptions::with_partial_load) to skip the counter. You can also
+//! [map names](ParameterizedOptions::with_names) or
+//! [convert data types](ParameterizedOptions::with_data_type_conversion).
+//! Shapes must match unless you [supply a scalar](ParameterizedOptions::with_shape_adjustment) to pad or truncate
+//! arrays of the same rank. An [`Importer`] can initialize missing layers or combine parameters from several sources.
 //!
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
 //! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use [`Context::handler`] for the model and
@@ -125,6 +129,12 @@
 //!
 //! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
+//!
+//! To save one layer at a time, start a [session](Context::begin_save) and call [`CheckpointSession::save_parameters`]
+//! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`].
+//! Both publish all changes together when you call [`CheckpointSession::finalize`]. An in-place edit switches the
+//! checkpoint record to a new generation. Readers that opened the old record keep their files until you explicitly
+//! [clean up](Context::cleanup_generations) after they finish.
 //!
 //! # Saving and Loading in the Background
 //!
@@ -158,7 +168,9 @@
 //! restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler` reads the ranges needed
 //! by the local devices according to the requested sharding. Even a shard larger than host memory can pass through
 //! bounded buffers if the device supports partial uploads into dense row-major storage. Enabling `xla` adds `ryft-xla`.
-//! Its platform features (e.g., `cuda-13` and `mps`) are available under the same names and enable `xla`.
+//! Use `XlaArrayHandler::with_saved_shardings` to reuse the recorded partitions on a compatible logical mesh. Choose
+//! a new sharding when the axes change. Its platform features (e.g., `cuda-13` and `mps`) are available under the same
+//! names and enable `xla`.
 //!
 //! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
 //! the `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
@@ -190,6 +202,7 @@ pub mod contexts;
 pub mod errors;
 pub mod filesystems;
 pub mod formats;
+pub mod generations;
 pub mod handlers;
 pub mod importers;
 pub mod loading;
@@ -198,8 +211,11 @@ pub mod manifests;
 pub mod memory;
 pub mod metadata;
 pub mod multiprocessing;
+pub mod parts;
 pub mod paths;
+pub mod resizing;
 pub mod saving;
+pub mod sessions;
 pub mod statistics;
 pub mod synchronization;
 
@@ -224,7 +240,8 @@ pub use handlers::{
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{
-    CheckpointableLoads, checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata,
+    CheckpointableInspections, CheckpointableLoads, checkpointable_metadata, checkpointables_metadata,
+    load_checkpointable, parameterized_metadata,
 };
 pub use management::{
     AnyPreservationPolicy, AnySavePolicy, BestN, Checkpointer, CheckpointerOptions, ContinuousCheckpointingPolicy,
@@ -238,6 +255,7 @@ pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata,
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
 pub use saving::{Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
+pub use sessions::CheckpointSession;
 pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};
 pub use synchronization::{AsyncResponse, Cancellation};
 

@@ -3,19 +3,19 @@
 //! Suppose you save a pair `(weights, biases)` of arrays. [`ParameterizedHandler`] uses the displayed [`ParameterPath`]
 //! of each parameter as its array name, so the checkpoint contains `$.0` and `$.1`. The same rule gives a nested
 //! parameter a name like `$.layers[2].weight`. [`ParameterizedMetadata`] records the format and each parameter's path,
-//! data type and shape alongside the arrays.
+//! data type, shape and available placement information alongside the arrays.
 //!
 //! To restore both arrays, pass a pair of [`ArrayType`] values, one for the weights and one for the biases. The handler
 //! checks every name, shape and data type before reading any array data. By default, the paths must be unique and
-//! account for every stored array, and the data types must match.
+//! account for every stored array, and the shapes and data types must match.
 //!
 //! To load just the biases, pass their type alone. Set the [prefix](ParameterizedOptions::with_prefix) to `$.1` to
 //! select the biases and enable [partial loading](ParameterizedOptions::with_partial_load) to ignore the weights.
 //!
 //! [`ParameterizedOptions`] also lets you [map distinct paths to one array](ParameterizedOptions::with_names) or
-//! [convert data types](ParameterizedOptions::with_data_type_conversion). Each requested path must still be unique and
-//! its shape must match exactly. The checkpoint stores logical elements in row-major order, so you can request a
-//! different layout on restore.
+//! [convert data types](ParameterizedOptions::with_data_type_conversion). To grow an embedding table, request the
+//! larger shape and [supply a scalar](ParameterizedOptions::with_shape_adjustment) for the new rows. The checkpoint
+//! stores logical elements in row-major order, so you can request a different layout on restore.
 //!
 //! A [`ParameterizedHandler`] owns a [`ParameterHandler`] for individual parameters, an [`ArrayFormat`] for storage
 //! and [`ParameterizedOptions`] for loading. Pass it to [`Context::new`](crate::Context::new) to save and restore the
@@ -30,14 +30,14 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use ryft_core::{
-    Array, ArrayAddressing, ArrayType, ConvertElementType, Parameter, ParameterError, ParameterPath, Parameterized,
-    ParameterizedFamily, Typed,
+    Array, ArrayAddressing, ArrayType, Parameter, ParameterError, ParameterPath, Parameterized, ParameterizedFamily,
+    Sharding, Typed,
 };
 
-use crate::arrays::convert_byte_order;
 use crate::filesystems::read_buffer;
 use crate::handlers::{CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver};
 use crate::memory::Budget;
+use crate::resizing::{conversion_bytes_per_element, read_elements};
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
     CheckpointPath, MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata,
@@ -63,6 +63,14 @@ pub trait ParameterHandler {
     ///
     /// Returns a [`CheckpointError`] if `parameter` cannot be stored as a host array.
     fn r#type(&self, path: &ParameterPath, parameter: &Self::Parameter) -> Result<ArrayType, CheckpointError>;
+
+    /// Returns the logical placement of `parameter` at save time. The default returns [`None`] for handlers that
+    /// have no device placement to record. A load can choose a different placement.
+    #[inline]
+    fn placement(&self, parameter: &Self::Parameter) -> Option<Sharding> {
+        let _ = parameter;
+        None
+    }
 
     /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](ParameterHandler#tymethod.type).
     /// Borrow an existing host array when possible. A handler that copies a device array to the host can return an
@@ -108,9 +116,10 @@ pub trait ParameterHandler {
         Ok(false)
     }
 
-    /// Loads the parameter at `path` from the array named `name` in `checkpoint`. The requested `r#type` must have the
-    /// stored shape. A direct call allows data type conversion. When loading a structure, [`ParameterizedHandler`]
-    /// checks the conversion policy for all parameters before loading any of them.
+    /// Loads the parameter at `path` from the array named `name` in `checkpoint`. Pass [`None`] for `fill` to require
+    /// the stored shape, or pass a scalar to [pad or truncate](ParameterizedOptions::with_shape_adjustment) the
+    /// array. A direct call allows data type conversion. When loading a structure, [`ParameterizedHandler`] checks
+    /// the conversion policy for all parameters before loading any of them.
     ///
     /// The default reads the array, converts its elements and layout as needed, then calls [`Self::deserialize`]. When
     /// a conversion would exceed the [read limit](crate::MemoryLimits::with_read_bytes) of `context`, it converts
@@ -119,55 +128,46 @@ pub trait ParameterHandler {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArray`] for a missing array, a dynamic or mismatched shape, or a change of
-    /// data type involving `Token` or `Zero`. Reading, converting and placing the parameter can also fail.
+    /// Returns [`CheckpointError::InvalidArray`] for a missing array, a dynamic or incompatible shape, an invalid
+    /// fill value, or a change of data type involving `Token` or `Zero`. Reading, converting and placing the parameter
+    /// can also fail.
     fn load_parameter(
         &self,
         path: &ParameterPath,
         checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
+        fill: Option<&Array>,
         context: &CheckpointOperationContext,
     ) -> Result<Self::Parameter, CheckpointError> {
-        let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
+        let descriptor = resolve_array(checkpoint, name, path, &r#type, true, fill)?;
+        let fill = fill.filter(|_| r#type.static_dimensions().as_deref() != Some(descriptor.shape()));
+        let addressing = ArrayAddressing::new(r#type.clone())?;
+        let count = addressing.element_count();
 
-        // A dense read in the requested data type returns the final buffer. Otherwise, the source is temporary,
-        // as is a dense conversion result that must be copied into a different layout.
-        let convert = descriptor.data_type() != r#type.data_type();
-        let layout = r#type.layout().is_some();
-        let scratch = if convert || layout {
-            let addressing = ArrayAddressing::new(r#type.clone())?;
-            let intermediate = if convert && layout { addressing.logical_byte_len() } else { 0 };
-            let scratch = (descriptor.byte_count() as usize).saturating_add(intermediate);
-            if scratch > Budget::Read.limit(context) {
-                let array = load_chunks(checkpoint, descriptor, addressing, context)?;
-                return self.deserialize(path, array);
-            }
-            scratch
-        } else {
-            0
-        };
-
-        // Hold space for any temporary arrays while converting the data type and layout.
-        let reservation = Budget::Read.reserve(context, scratch)?;
-
-        let mut array = checkpoint.read(name)?;
-        if convert {
-            array = array.convert_element_type(r#type.data_type())?;
+        // A dense result becomes the final host buffer. An explicit layout needs a separate dense intermediate.
+        let mut scratch = conversion_bytes_per_element(descriptor.data_type(), r#type.data_type(), fill);
+        if r#type.layout().is_some() {
+            scratch += addressing.element_byte_width();
         }
 
-        // The checkpoint and element conversion both produce dense row-major bytes. A change of placement alone can
-        // reuse those bytes. An explicit layout may need padding or different strides.
-        if array.r#type().as_ref() != &r#type {
-            array = if layout {
-                Array::from_logical_bytes(r#type, array.storage_bytes())?
+        let bytes = count.saturating_mul(scratch);
+        if bytes > Budget::Read.limit(context) {
+            let array = load_chunks(checkpoint, descriptor, addressing, fill, context)?;
+            return self.deserialize(path, array);
+        }
+
+        let array = {
+            // Release the dense intermediate and its reservation before a custom handler starts deserializing.
+            let _reservation = Budget::Read.reserve(context, bytes)?;
+            let mut ranges = std::iter::once(0..count);
+            let data = read_elements(checkpoint, descriptor, &r#type, fill, count, &mut ranges, context)?;
+            if r#type.layout().is_some() {
+                Array::from_logical_bytes(r#type, &data)?
             } else {
-                Array::new_unchecked(r#type, array.shared_storage_bytes().clone())
-            };
-        }
-
-        // Return the scratch space to the read budget so other readers can use it while `deserialize` runs.
-        drop(reservation);
+                Array::new(r#type, data)?
+            }
+        };
 
         self.deserialize(path, array)
     }
@@ -210,7 +210,8 @@ impl ParameterHandler for HostArrayHandler {
 /// By default, each stored name must match a [`ParameterPath`] in the requested structure, and each array must have
 /// the requested shape and data type. Use [`Self::with_prefix`] to select a subtree or [`Self::with_names`] to map
 /// individual paths. If the checkpoint contains other arrays, enable [`Self::with_partial_load`].
-/// [`Self::with_data_type_conversion`] lets you change the data type on load. Shapes must always match.
+/// You can also [convert data types](Self::with_data_type_conversion) and
+/// [pad or truncate arrays](Self::with_shape_adjustment) on load.
 #[derive(Clone, Default)]
 pub struct ParameterizedOptions {
     /// Whether to ignore stored arrays left over after matching all requested paths.
@@ -218,6 +219,9 @@ pub struct ParameterizedOptions {
 
     /// Whether to convert stored elements to the requested data types.
     convert_data_types: bool,
+
+    /// Scalar for newly added elements. [`None`] requires the stored shape.
+    shape_adjustment: Option<Array>,
 
     /// How to translate a requested path into a stored name. [`None`] uses the path as displayed.
     names: Option<NameMapping>,
@@ -240,10 +244,23 @@ impl ParameterizedOptions {
     }
 
     /// Converts stored elements to the requested data types when `convert` is `true`. Host arrays follow
-    /// [`ConvertElementType`]. With conversion disabled, a data type mismatch is an error.
+    /// [`ConvertElementType`](ryft_core::ConvertElementType). Otherwise, a data type mismatch is an error.
     #[inline]
     pub fn with_data_type_conversion(mut self, convert: bool) -> Self {
         self.convert_data_types = convert;
+        self
+    }
+
+    /// Allows each requested dimension to grow or shrink while preserving rank. Along each axis the load keeps
+    /// indices from zero up to the smaller extent and fills any new positions with `fill`. For example, loading
+    /// a `[2, 3]` matrix as `[3, 2]` keeps the upper left `[2, 2]` block and fills the last row.
+    ///
+    /// Each parameter whose shape changes requires a scalar `fill` in its requested data type. With
+    /// [conversion](Self::with_data_type_conversion) enabled, `fill` can have a value that the stored type cannot
+    /// represent. Parameters whose shape stays the same ignore `fill`.
+    #[inline]
+    pub fn with_shape_adjustment(mut self, fill: Array) -> Self {
+        self.shape_adjustment = Some(fill);
         self
     }
 
@@ -280,6 +297,12 @@ impl ParameterizedOptions {
         self.convert_data_types
     }
 
+    /// Returns the scalar for newly added elements, or [`None`] if every shape must match exactly.
+    #[inline]
+    pub fn shape_adjustment(&self) -> Option<&Array> {
+        self.shape_adjustment.as_ref()
+    }
+
     /// Returns the stored array name for `path` after applying the configured prefix or mapping, if any.
     pub fn array_name(&self, path: &ParameterPath) -> String {
         match &self.names {
@@ -304,6 +327,7 @@ impl Debug for ParameterizedOptions {
             .debug_struct("ParameterizedOptions")
             .field("partial_load", &self.partial_load)
             .field("convert_data_types", &self.convert_data_types)
+            .field("shape_adjustment", &self.shape_adjustment)
             .field("renamed", &self.names.is_some())
             .finish()
     }
@@ -416,7 +440,9 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
                     message: format!("type `{type}` does not have a static shape"),
                 })?;
 
-                parameters.push((ParameterMetadata::new(path, r#type.data_type(), shape), parameter));
+                let metadata = ParameterMetadata::new(path, r#type.data_type(), shape)
+                    .with_placement(self.parameter_handler.placement(parameter));
+                parameters.push((metadata, parameter));
                 specifications.push(ArraySpecification::new(name, r#type));
             }
 
@@ -465,7 +491,9 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
         }
 
         let metadata = parameters.into_iter().map(|(metadata, _)| metadata).collect();
-        ParameterizedMetadata::new(self.format.name(), metadata).write(directory)
+        ParameterizedMetadata::new(self.format.name(), metadata)
+            .with_structure::<H::Parameter>(checkpointable)
+            .write(directory)
     }
 }
 
@@ -487,9 +515,15 @@ where
 
         for (path, r#type) in parameters {
             let name = self.options.array_name(&path);
-            let descriptor =
-                resolve_array(checkpoint.as_ref(), &name, &path, r#type, self.options.convert_data_types())?;
-            if r#type.layout().is_some() {
+            let descriptor = resolve_array(
+                checkpoint.as_ref(),
+                &name,
+                &path,
+                r#type,
+                self.options.convert_data_types(),
+                self.options.shape_adjustment(),
+            )?;
+            if r#type.layout().is_some() || self.options.shape_adjustment().is_some() {
                 ArrayAddressing::new(r#type.clone())?;
             }
 
@@ -531,7 +565,9 @@ where
         structure.try_map_parameters(|r#type| {
             directory.context().check_cancellation()?;
             let (path, name) = names.next().unwrap();
-            self.parameter_handler.load_parameter(&path, checkpoint.as_ref(), name, r#type, directory.context())
+            let fill = self.options.shape_adjustment();
+            self.parameter_handler
+                .load_parameter(&path, checkpoint.as_ref(), name, r#type, fill, directory.context())
         })
     }
 }
@@ -563,16 +599,12 @@ fn load_chunks(
     checkpoint: &dyn ArrayCheckpoint,
     descriptor: &ArrayDescriptor,
     addressing: ArrayAddressing,
+    fill: Option<&Array>,
     context: &CheckpointOperationContext,
 ) -> Result<Array, CheckpointError> {
-    descriptor
-        .validate_byte_range()
-        .map_err(|message| CheckpointError::InvalidArray { name: descriptor.name().to_string(), message })?;
-    let source = descriptor.data_type();
-    let target = addressing.r#type().data_type();
-    let source_width = ArrayAddressing::element_byte_width_for_data_type(source);
     let target_width = addressing.element_byte_width();
-    let scratch = source_width + if source == target { 0 } else { target_width };
+    let scratch =
+        target_width + conversion_bytes_per_element(descriptor.data_type(), addressing.r#type().data_type(), fill);
     let count = addressing.element_count();
     let size = (Budget::Read.limit(context) / scratch).max(1).min(count);
 
@@ -581,16 +613,14 @@ fn load_chunks(
 
     let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
     for start in (0..count).step_by(size) {
-        context.check_cancellation()?;
         let end = start.saturating_add(size).min(count);
+        let mut ranges = std::iter::once(start..end);
         let bytes =
-            checkpoint.read_bytes(descriptor.name(), (start * source_width) as u64..(end * source_width) as u64)?;
-        let chunk = Array::new(ArrayType::new_static(source, [end - start]), convert_byte_order(bytes, source))?;
-        let converted = chunk.convert_element_type(target)?;
+            read_elements(checkpoint, descriptor, addressing.r#type(), fill, end - start, &mut ranges, context)?;
         if addressing.is_dense_row_major() {
-            storage[start * target_width..end * target_width].copy_from_slice(converted.storage_bytes());
+            storage[start * target_width..end * target_width].copy_from_slice(&bytes);
         } else {
-            for (index, element) in (start..end).zip(converted.storage_bytes().chunks_exact(target_width)) {
+            for (index, element) in (start..end).zip(bytes.chunks_exact(target_width)) {
                 storage[addressing.byte_range_for_flat_index(index)].copy_from_slice(element);
             }
         }
@@ -599,15 +629,15 @@ fn load_chunks(
     Ok(Array::new(addressing.r#type().clone(), storage)?)
 }
 
-/// Checks the descriptor without reading data. Both structural validation and [`ParameterHandler::load_parameter`]
-/// require an exact static shape. Allowing conversion relaxes only the data type check and excludes changes to or
-/// from `Token` and `Zero`. The conversion itself can still fail when the handler reads the elements.
+/// Validates the resolved name, shape and data types before any parameter data is read. A scalar fill permits
+/// same-rank shape changes. Conversion still excludes changes to or from `Token` and `Zero`.
 pub(crate) fn resolve_array<'o>(
     checkpoint: &'o dyn ArrayCheckpoint,
     name: &str,
     path: &ParameterPath,
     r#type: &ArrayType,
     convert_data_types: bool,
+    fill: Option<&Array>,
 ) -> Result<&'o ArrayDescriptor, CheckpointError> {
     let descriptor = checkpoint.array(name).ok_or_else(|| CheckpointError::InvalidArray {
         name: name.to_string(),
@@ -617,7 +647,10 @@ pub(crate) fn resolve_array<'o>(
     let (stored, target) = (descriptor.data_type(), r#type.data_type());
     let convertible =
         convert_data_types && !stored.is_token() && !stored.is_zero() && !target.is_token() && !target.is_zero();
-    if r#type.static_dimensions().as_deref() != Some(descriptor.shape()) || (stored != target && !convertible) {
+    let shape = r#type.static_dimensions();
+    let matches = shape.as_deref() == Some(descriptor.shape());
+    let adjustable = fill.is_some() && shape.is_some() && r#type.rank() == descriptor.shape().len();
+    if (!matches && !adjustable) || (stored != target && !convertible) {
         return Err(CheckpointError::InvalidArray {
             name: name.to_string(),
             message: format!(
@@ -628,6 +661,25 @@ pub(crate) fn resolve_array<'o>(
             ),
         });
     }
+
+    if let Some(fill) = fill
+        && !matches
+        && (fill.r#type().rank() != 0 || fill.r#type().data_type() != target)
+    {
+        return Err(CheckpointError::InvalidArray {
+            name: name.to_string(),
+            message: format!(
+                "resizing parameter `{}` requires a scalar of type `{}` but the fill value has type `{}`",
+                path,
+                target,
+                fill.r#type(),
+            ),
+        });
+    }
+
+    descriptor
+        .validate_byte_range()
+        .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?;
 
     Ok(descriptor)
 }
@@ -729,6 +781,11 @@ mod tests {
     }
 
     #[test]
+    fn test_host_array_handler_placement() {
+        assert_eq!(HostArrayHandler.placement(&Array::scalar(7u8).unwrap()), None);
+    }
+
+    #[test]
     fn test_host_array_handler_serialize() {
         let path = ParameterPath::root();
         let array = Array::scalar(7u8).unwrap();
@@ -756,14 +813,14 @@ mod tests {
         // A direct call permits conversion and applies the requested placement without an explicit layout.
         let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone(), &context),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone(), None, &context),
             Ok(Array::new(target, 7i32.to_ne_bytes().to_vec()).unwrap()),
         );
 
         let size = DimensionVariable::new("n", DimensionBounds::unbounded());
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![size.into()]));
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic, &context),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic, None, &context),
             Err(CheckpointError::InvalidArray {
                 name: "$.0".to_string(),
                 message: "parameter `$.weight` must have type `f32[n]` but the stored array has type `f32[2]`"
@@ -785,12 +842,14 @@ mod tests {
 
         // Two source elements and their converted values fit together. The last chunk has just one element.
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(12));
-        let dense = HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), &context).unwrap();
+        let dense = HostArrayHandler
+            .load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), None, &context)
+            .unwrap();
         assert_eq!(dense.elements::<i16>().unwrap(), vec![1, -2, 3, 4, 5]);
 
         let reversed = target.clone().with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
         let array = HostArrayHandler
-            .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), &context)
+            .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), None, &context)
             .unwrap();
         assert_eq!(array, Array::from_elements(reversed, &[1i16, -2, 3, 4, 5]).unwrap());
         assert_eq!(Budget::Read.limit(&context), 12);
@@ -798,9 +857,12 @@ mod tests {
         // The final host allocation is exempt. Converting even one element still requires both encodings.
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
         let original = values.r#type().into_owned();
-        assert_eq!(HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, &context), Ok(values));
+        assert_eq!(
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, None, &context),
+            Ok(values)
+        );
         assert!(matches!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, &context),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, None, &context),
             Err(CheckpointError::InvalidArgument { message })
                 if message == "the checkpoint buffer needs 6 bytes but its limit allows 5",
         ));
@@ -811,9 +873,11 @@ mod tests {
         let options = ParameterizedOptions::new();
         assert!(!options.partial_load());
         assert!(!options.convert_data_types());
+        assert_eq!(options.shape_adjustment(), None);
         assert_eq!(
             format!("{options:?}"),
-            "ParameterizedOptions { partial_load: false, convert_data_types: false, renamed: false }",
+            "ParameterizedOptions { partial_load: false, convert_data_types: false, shape_adjustment: None, \
+             renamed: false }",
         );
     }
 
@@ -831,6 +895,14 @@ mod tests {
         assert!(!options.partial_load());
         assert!(options.convert_data_types());
         assert!(!options.with_data_type_conversion(false).convert_data_types());
+    }
+
+    #[test]
+    fn test_parameterized_options_with_shape_adjustment() {
+        let fill = Array::scalar(0.5f32).unwrap();
+        let options = ParameterizedOptions::new().with_shape_adjustment(fill.clone());
+        assert_eq!(options.shape_adjustment(), Some(&fill));
+        assert!(!options.convert_data_types());
     }
 
     #[test]
@@ -902,7 +974,8 @@ mod tests {
                     ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(0), DataType::U8, []),
                     ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(1), DataType::I32, [1, 2]),
                 ],
-            )),
+            )
+            .with_structure::<Array>(&test_state())),
         );
 
         // The host handler declines shard writes, so only the primary writes the arrays and metadata.
@@ -1056,10 +1129,13 @@ mod tests {
         save_test_state(&directory);
 
         // A custom mapping can share an array between distinct parameters, but the original paths must be unique.
-        let options = ParameterizedOptions::new().with_partial_load(true).with_names(|_| "$.1[0]".to_string());
+        let options = ParameterizedOptions::new()
+            .with_partial_load(true)
+            .with_names(|_| "$.0".to_string())
+            .with_shape_adjustment(Array::scalar(0f32).unwrap());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(options);
-        let scalar = ArrayType::scalar(DataType::U8);
-        let structure = BTreeMap::from([(Key("a"), scalar.clone()), (Key("A"), scalar)]);
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let structure = BTreeMap::from([(Key("a"), vector.clone()), (Key("A"), vector)]);
         assert_eq!(
             handler.load(&directory, structure),
             Err(CheckpointError::Parameter(ParameterError::DuplicateParameterPaths {
@@ -1185,7 +1261,7 @@ mod tests {
         let options = ParameterizedOptions::new().with_partial_load(true).with_prefix("$.0");
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(options);
 
-        // Data types are converted only on request, while shapes must always match.
+        // Enabling data type conversion alone keeps the exact shape requirement.
         assert_eq!(
             handler.load(&directory, ArrayType::new_static(DataType::BF16, [2])),
             Err(CheckpointError::InvalidArray {
@@ -1206,6 +1282,107 @@ mod tests {
             Err(CheckpointError::InvalidArray {
                 name: "$.0".to_string(),
                 message: "parameter `$` must have type `bf16[1, 2]` but the stored array has type `f32[2]`".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_parameterized_handler_load_shape_adjustment() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        let table = Array::matrix(2, 3, vec![1i8, 2, 3, 4, 5, 6]).unwrap();
+        handler
+            .save(&directory, &(Array::scalar(8u8).unwrap(), table), &MultiprocessingOptions::default())
+            .unwrap();
+
+        // Map both requested parameters to the same table, resizing each independently. The fill value cannot
+        // round-trip through the stored integer type.
+        let options = ParameterizedOptions::new()
+            .with_names(|_| "$.1".to_string())
+            .with_partial_load(true)
+            .with_data_type_conversion(true)
+            .with_shape_adjustment(Array::scalar(0.5f32).unwrap());
+        let handler = handler.with_options(options);
+        let tall = ArrayType::new_static(DataType::F32, [3, 2]);
+        let wide = ArrayType::new_static(DataType::F32, [1, 4]);
+        assert_eq!(
+            handler.load(&directory, (tall.clone(), wide)),
+            Ok((
+                Array::matrix(3, 2, vec![1f32, 2.0, 4.0, 5.0, 0.5, 0.5]).unwrap(),
+                Array::matrix(1, 4, vec![1f32, 2.0, 3.0, 0.5]).unwrap(),
+            )),
+        );
+
+        // The limit fits one stored byte, one padding flag and one converted element. The explicit layout
+        // reverses the columns and leaves a gap between rows.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(6));
+        let target = tall.with_layout(Layout::Strided(StridedLayout::new(vec![12, -4])));
+        assert_eq!(
+            handler.load(&directory.with_context(&context), target.clone()),
+            Ok(Array::from_elements(target, &[1f32, 2.0, 4.0, 5.0, 0.5, 0.5]).unwrap()),
+        );
+        assert_eq!(Budget::Read.limit(&context), 6);
+    }
+
+    #[test]
+    fn test_parameterized_handler_load_shape_adjustment_empty_arrays() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let options = ParameterizedOptions::new().with_shape_adjustment(Array::scalar(-1i32).unwrap());
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(options);
+        let scalar = Array::scalar(7u8).unwrap();
+        let empty = Array::matrix(0, 3, Vec::<i32>::new()).unwrap();
+        let table = Array::matrix(2, 1, vec![1i32, 2]).unwrap();
+        let state = (scalar.clone(), empty.clone(), table.clone());
+        handler.save(&directory, &state, &MultiprocessingOptions::default()).unwrap();
+
+        // Neither matrix has any overlap to read. The unchanged scalar keeps its own data type.
+        fs::remove_file(temporary.path().join("array_1")).unwrap();
+        fs::remove_file(temporary.path().join("array_2")).unwrap();
+        let structure = (ArrayType::scalar(DataType::U8), table.r#type().into_owned(), empty.r#type().into_owned());
+        assert_eq!(
+            handler.load(&directory, structure),
+            Ok((scalar, Array::matrix(2, 1, vec![-1i32, -1]).unwrap(), empty)),
+        );
+    }
+
+    #[test]
+    fn test_parameterized_handler_load_shape_adjustment_errors() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        save_test_state(&directory);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        let options = ParameterizedOptions::new().with_partial_load(true).with_prefix("$.0");
+        let handler = handler.with_options(options.clone().with_shape_adjustment(Array::scalar(0f32).unwrap()));
+
+        // A scalar cannot replace a vector, even with explicit padding.
+        assert_eq!(
+            handler.load(&directory, ArrayType::scalar(DataType::F32)),
+            Err(CheckpointError::InvalidArray {
+                name: "$.0".to_string(),
+                message: "parameter `$` must have type `f32[]` but the stored array has type `f32[2]`".to_string(),
+            }),
+        );
+
+        let target = ArrayType::new_static(DataType::F32, [3]);
+        let handler = handler.with_options(options.clone().with_shape_adjustment(Array::scalar(0u8).unwrap()));
+        assert_eq!(
+            handler.load(&directory, target.clone()),
+            Err(CheckpointError::InvalidArray {
+                name: "$.0".to_string(),
+                message: "resizing parameter `$` requires a scalar of type `f32` but the fill value has type `u8[]`"
+                    .to_string(),
+            }),
+        );
+
+        let handler = handler.with_options(options.with_shape_adjustment(Array::vector(vec![0f32]).unwrap()));
+        assert_eq!(
+            handler.load(&directory, target),
+            Err(CheckpointError::InvalidArray {
+                name: "$.0".to_string(),
+                message: "resizing parameter `$` requires a scalar of type `f32` but the fill value has type `f32[1]`"
+                    .to_string(),
             }),
         );
     }

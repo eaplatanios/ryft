@@ -12,6 +12,9 @@
 //! together, such as a model and its training configuration, use [`Checkpointer::save_checkpointables`]. Both use the
 //! publication rules of [`Context::save_checkpointables`]. If every entry supplies its own handler, use
 //! [`Context::without_handler`] and restore each value with [`Checkpointer::load_checkpointable`].
+//! [`Checkpointer::inspect_checkpointables`] describes several entries from the same step. With a
+//! [`ParameterizedHandler`], [`Checkpointer::load_parameters`] restores the saved paths and arrays
+//! without a model definition.
 //!
 //! The root [`CheckpointPath`] can use any [`FileSystem`](crate::FileSystem), including an object store. The context
 //! selects the [publication mode](crate::PublicationMode) or uses the file system's default. On storage without real
@@ -21,6 +24,11 @@
 //! [`Checkpointer::checkpoints`] can inspect the history without reading storage. Call [`Checkpointer::reload`] to pick
 //! up changes from another process. Optional [`RootMetadata`] describes the run as a whole and survives deletion of
 //! individual steps.
+//!
+//! To edit a step in place, use `checkpointer.context().begin_edit(&path, &path, attempt_id)` with the step's
+//! [path](CheckpointMetadata::path). After [publishing the edit](crate::CheckpointSession::finalize), call
+//! [`Checkpointer::reload`] to refresh the history. Existing readers can finish using the old files. Once
+//! independent readers and editors have finished, [`Checkpointer::cleanup_generations`] can reclaim the space.
 //!
 //! # Choosing When to Save
 //!
@@ -74,8 +82,8 @@
 //!
 //! [`Checkpointer::load_async`] and [`Checkpointer::load_checkpointables_async`] wait for pending changes before
 //! selecting a step. Once the worker starts, you can inspect the cached history or start another load. Call
-//! [`AsyncResponse::result`] on each response to retrieve its state. Saves and deletions wait for readers
-//! so a checkpoint stays available throughout each load.
+//! [`AsyncResponse::result`] on each response to retrieve its state. Saves, deletions and generation cleanup
+//! wait for readers so a checkpoint stays available throughout each load.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,16 +95,18 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use ryft_core::ParameterPath;
+
 use crate::metadata::{read_json, write_json};
 use crate::saving::timestamp_nanoseconds;
-use crate::statistics::Recorder;
+use crate::statistics::StatisticsRecorder;
 use crate::synchronization::Worker;
 use crate::{
     AsyncResponse, Cancellation, CheckpointError, CheckpointMetadata, CheckpointOperation, CheckpointOperationContext,
-    CheckpointPath, CheckpointableInspector, CheckpointableLoader, CheckpointableLoads, CheckpointableSaver,
-    Checkpointables, Context, MultiprocessingOptions, OwnedCheckpointables, ParameterizedHandler,
-    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointable_metadata,
-    checkpointables_metadata, load_checkpointable,
+    CheckpointPath, CheckpointableInspections, CheckpointableInspector, CheckpointableLoader, CheckpointableLoads,
+    CheckpointableSaver, Checkpointables, Context, MultiprocessingOptions, OwnedCheckpointables, ParameterHandler,
+    ParameterizedHandler, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat,
+    checkpointable_metadata, checkpointables_metadata, load_checkpointable,
 };
 
 /// Subdirectory for [`RootMetadata`]. Its name cannot match a step, so scanning the root always skips it.
@@ -168,8 +178,9 @@ impl RootMetadata {
 /// before the writer creates [`PersistedCheckpointMetadata`].
 ///
 /// For [`Checkpointer::state_metadata`] and [`Checkpointer::checkpointable_metadata`], the [`CheckpointableInspector`]
-/// determines `M`. [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. All
-/// three queries wait for pending changes.
+/// determines `M`. [`Checkpointer::inspect_checkpointables`] returns a tuple of inspector outputs, while
+/// [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names.
+/// Each query waits for pending changes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepMetadata<M = ()> {
     /// Step number supplied by the caller or parsed from the directory name.
@@ -1543,8 +1554,8 @@ impl<H> Checkpointer<H> {
     /// into a borrowed object.
     ///
     /// Call [`AsyncResponse::result`] to collect the state or a read error. [`Self::wait`] collects only saves and
-    /// deletions. Loads can run together. Before saving or deleting a step, this checkpointer waits for the workers to
-    /// finish reading. You can collect their results later.
+    /// deletions. Loads can run together. Saves, deletions and [generation cleanup](Self::cleanup_generations) wait
+    /// for the workers to finish reading. You can collect their results later.
     ///
     /// # Errors
     ///
@@ -1681,6 +1692,24 @@ impl<H> Checkpointer<H> {
         Ok(StepMetadata { step, checkpoint: checkpointables_metadata(path)? })
     }
 
+    /// Waits for pending changes and inspects a [tuple of named entries](CheckpointableInspections) from the same
+    /// version of `step`. The result contains the step metadata and each inspector's output in request order.
+    /// Pass `()` to read just the step metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] if `step` is absent. Propagates errors from [`Self::wait`]
+    /// and [`Context::inspect_checkpointables`].
+    #[inline]
+    pub fn inspect_checkpointables<R: CheckpointableInspections>(
+        &mut self,
+        step: u64,
+        requests: R,
+    ) -> Result<StepMetadata<R::Output>, CheckpointError> {
+        let path = self.checkpoint_path(Some(step))?;
+        Ok(StepMetadata { step, checkpoint: self.context.inspect_checkpointables(path, requests)? })
+    }
+
     /// Reads the run's [`RootMetadata`] without waiting for a pending step. Returns [`None`] if the file is absent.
     ///
     /// # Errors
@@ -1740,6 +1769,20 @@ impl<H> Checkpointer<H> {
                 Ok(())
             })
         })
+    }
+
+    /// Reclaims old versions of `step` after an [in-place edit](Context::begin_edit). This checkpointer waits for
+    /// pending changes and all its background loads. Before calling this function, ensure that independent readers and
+    /// editors have finished. All processes sharing the checkpoint must participate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] if `step` is absent. Propagates errors from [`Self::wait`] and
+    /// [`Context::cleanup_generations`].
+    pub fn cleanup_generations(&mut self, step: u64) -> Result<(), CheckpointError> {
+        let path = self.checkpoint_path(Some(step))?;
+        self.loads.wait();
+        self.context.cleanup_generations(path)
     }
 
     /// Waits for pending changes and scans the root directory for finalized checkpoints. Use this to see steps
@@ -1891,7 +1934,7 @@ impl<H> Checkpointer<H> {
         step: u64,
         options: &SaveOptions,
         in_progress_step: Option<u64>,
-        recorder: &Recorder,
+        recorder: &StatisticsRecorder,
     ) -> Result<Option<CheckpointPath>, CheckpointError> {
         // Use the same observation for both decisions. If the policy sees no save in progress, it must also see the
         // completed history, even when the worker finishes between polling it and consulting the policy.
@@ -1938,7 +1981,7 @@ impl<H> Checkpointer<H> {
         &self,
         step: u64,
         options: &SaveOptions,
-        recorder: &Recorder,
+        recorder: &StatisticsRecorder,
     ) -> Result<Option<CheckpointPath>, CheckpointError> {
         let processes = self.context.multiprocessing_options();
         let name = self.options.step_name_format().render_name(step);
@@ -2005,6 +2048,28 @@ impl<H> Checkpointer<H> {
             })?,
         };
         Ok(checkpoint.path().clone())
+    }
+}
+
+impl<H: ParameterHandler> Checkpointer<ParameterizedHandler<H>> {
+    /// Restores the parameters of `name` at `step` by their original [paths](ParameterPath), shapes and data types.
+    /// Pass [`None`] for the latest checkpoint and [`STATE_CHECKPOINTABLE_NAME`] for the entry saved by [`Self::save`].
+    /// The [parameter handler](ParameterizedHandler::parameter_handler) determines where the arrays are placed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] for an absent step or an empty history. Propagates errors from
+    /// [`Self::wait`] and [`Context::load_parameters`].
+    #[inline]
+    pub fn load_parameters(
+        &mut self,
+        step: Option<u64>,
+        name: &str,
+    ) -> Result<BTreeMap<ParameterPath, H::Parameter>, CheckpointError> {
+        let context = self.context.clone();
+        context.measure(CheckpointOperation::Load, step, |operation_context| {
+            context.load_parameters_at(self.load_path(step, operation_context)?, name)
+        })
     }
 }
 
@@ -2190,7 +2255,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use ryft_core::{Array, ArrayType, DataType, ParameterPath};
+    use ryft_core::{Array, ArrayType, DataType};
 
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
@@ -2257,6 +2322,17 @@ mod tests {
     /// Returns the array type of the scalar created by [`number`].
     fn number_type() -> ArrayType {
         ArrayType::scalar(DataType::I64)
+    }
+
+    /// Pauses a scalar load after opening its checkpoint and before reading its array file.
+    fn paused_load_context(barrier: &Arc<LocalProcessBarrier>, timeout: Option<Duration>) -> Context {
+        let reader = barrier.clone();
+        let loading = ParameterizedOptions::new().with_names(move |path| {
+            reader.wait("reading", timeout).unwrap();
+            reader.wait("release", timeout).unwrap();
+            path.to_string()
+        });
+        Context::new(test_context().handler().clone().with_options(loading))
     }
 
     /// Builds the expected error for a barrier failure at `phase` of `step`.
@@ -3392,7 +3468,10 @@ mod tests {
         assert!(saved.barrier_time() > Duration::ZERO);
 
         // A worker finishing between the poll and the decision must not make a provisional entry look committed.
-        assert_eq!(checkpointer.prepare_save(2, &SaveOptions::new(), in_progress, &Recorder::default()), Ok(None));
+        assert_eq!(
+            checkpointer.prepare_save(2, &SaveOptions::new(), in_progress, &StatisticsRecorder::default()),
+            Ok(None)
+        );
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
         assert_eq!(checkpointer.wait(), Ok(()));
         assert_eq!(steps(&checkpointer), vec![1, 3]);
@@ -3649,14 +3728,8 @@ mod tests {
     fn test_checkpointer_load_async_preservation() {
         let root = tempfile::tempdir().unwrap();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
-        let reader = barrier.clone();
         let timeout = Some(Duration::from_secs(10));
-        let loading = ParameterizedOptions::new().with_names(move |path| {
-            reader.wait("reading", timeout).unwrap();
-            reader.wait("release", timeout).unwrap();
-            path.to_string()
-        });
-        let context = Context::new(test_context().handler().clone().with_options(loading));
+        let context = paused_load_context(&barrier, timeout);
         let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
         let mut checkpointer = Checkpointer::new(root.path(), context, options).unwrap();
         assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
@@ -3838,6 +3911,34 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpointer_inspect_checkpointables() {
+        let root = tempfile::tempdir().unwrap();
+        let mut checkpointer =
+            Checkpointer::new(root.path(), Context::without_handler(), CheckpointerOptions::new()).unwrap();
+        let inspector = test_context().handler().clone();
+        let entries = OwnedCheckpointables::new().with("model", inspector.clone(), vec![number(1)]).with(
+            "count",
+            inspector.clone(),
+            number(2),
+        );
+        assert_eq!(checkpointer.save_checkpointables_async(3, entries, with_loss(0.5)), Ok(true));
+
+        // Inspection waits for publication and returns the entries in request order.
+        let requests = (("count", &inspector), ("model", &inspector));
+        let metadata = checkpointer.inspect_checkpointables(3, requests).unwrap();
+        assert_eq!(metadata.step(), 3);
+        assert_eq!(metadata.metric("loss"), Some(0.5));
+        assert_eq!(metadata.metadata().0.parameters()[0].path(), &ParameterPath::root());
+        assert_eq!(metadata.metadata().1.parameters()[0].path(), &ParameterPath::root().index(0));
+        assert_eq!(
+            checkpointer.inspect_checkpointables(4, ()),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("step 4 has no checkpoint in `{}`", root.path().display()),
+            }),
+        );
+    }
+
+    #[test]
     fn test_checkpointer_root_metadata() {
         let root = tempfile::tempdir().unwrap();
         let checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
@@ -3957,6 +4058,42 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpointer_cleanup_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let timeout = Some(Duration::from_secs(10));
+        let context = paused_load_context(&barrier, timeout);
+        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+        let path = checkpointer.latest().unwrap().path().clone();
+        let editor = test_context();
+        let mut first = editor.begin_edit(&path, &path, "first").unwrap();
+        first.save("state", editor.handler(), &number(2)).unwrap();
+        first.finalize().unwrap();
+        let old = PersistedCheckpointMetadata::read(&path).unwrap().entry_directory(&path).unwrap();
+
+        // Hold the reader on the first edit while an independent context publishes a second one.
+        let mut response = checkpointer.load_async(None, number_type()).unwrap();
+        barrier.wait("reading", timeout).unwrap();
+        let mut second = editor.begin_edit(&path, &path, "second").unwrap();
+        second.save("state", editor.handler(), &number(3)).unwrap();
+        second.finalize().unwrap();
+        assert_eq!(checkpointer.reload(), Ok(()));
+        assert_eq!(editor.load(&path, number_type()), Ok(number(3)));
+
+        let (finished, completion) = sync_channel(1);
+        let cleanup = thread::spawn(move || finished.send(checkpointer.cleanup_generations(1)).unwrap());
+        let early = completion.recv_timeout(Duration::from_millis(50));
+        barrier.wait("release", timeout).unwrap();
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        assert_eq!(completion.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        cleanup.join().unwrap();
+        assert_eq!(response.result(timeout), Ok(number(2)));
+        assert_eq!(old.exists(), Ok(false));
+        assert_eq!(editor.load(&path, number_type()), Ok(number(3)));
+    }
+
+    #[test]
     fn test_checkpointer_reload() {
         let root = tempfile::tempdir().unwrap();
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
@@ -3989,5 +4126,32 @@ mod tests {
         // Verify that dropping the checkpointer waits for publication even without an explicit `wait` or `close`.
         drop(checkpointer);
         assert_eq!(test_context().load(root.path().join("1"), number_type()), Ok(number(1)));
+    }
+
+    #[test]
+    fn test_checkpointer_load_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, reports) = channel();
+        let context = test_context().with_statistics_reporter(move |report| sender.send(report).unwrap());
+        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+        let entries = OwnedCheckpointables::new().with("model", test_context().handler().clone(), vec![number(2)]);
+        assert_eq!(checkpointer.save_checkpointables_async(2, entries, SaveOptions::new()), Ok(true));
+
+        // Loading the latest step joins its save. Each load reports the actual step exactly once.
+        assert_eq!(
+            checkpointer.load_parameters(None, "model"),
+            Ok(BTreeMap::from([(ParameterPath::root().index(0), number(2))])),
+        );
+        assert_eq!(
+            checkpointer.load_parameters(Some(1), "state"),
+            Ok(BTreeMap::from([(ParameterPath::root(), number(1))])),
+        );
+        let loads = reports
+            .try_iter()
+            .filter(|report| report.operation() == CheckpointOperation::Load)
+            .map(|report| report.step())
+            .collect::<Vec<_>>();
+        assert_eq!(loads, vec![Some(2), Some(1)]);
     }
 }
