@@ -2,8 +2,9 @@
 //! read individual arrays or slices from it. Enable the `zarr` feature to use this format.
 //!
 //! [`ZarrFormat`] writes the group in the checkpointable directory. Each parameter has its own subdirectory with a
-//! `zarr.json` file for the array metadata and one file per chunk. The group's `zarr.json` lists the original parameter
-//! names in write order under `ryft.arrays`.
+//! `zarr.json` file for the array metadata. By default, each chunk occupies its own file. You can also group chunks
+//! into [indexed shards](#compression-and-indexed-shards). The group's `zarr.json` lists the original parameter names
+//! in write order under `ryft.arrays`.
 //!
 //! [`ZarrCheckpoint::open`] reads the metadata and builds an index in that order. To restore just a few rows, call
 //! [`ArrayCheckpoint::read_leading`] with the array name and the range of rows. The reader locates the bytes in the
@@ -13,7 +14,7 @@
 //! # Chunks
 //!
 //! By default, each non-empty array occupies one chunk. To split large arrays into smaller files, set a byte target
-//! with [`ZarrFormat::with_chunk_byte_size`]. The writer splits only the leading dimension and fits as many whole
+//! with [`ZarrFormat::with_chunk_byte_size`]. The default split uses the leading dimension and fits as many whole
 //! entries as possible into each chunk. A chunk always holds at least one entry, even if it exceeds the target.
 //!
 //! For example, a `3 × 3` matrix of `U16` values uses six bytes per row. A target of 13 bytes fits two rows. The first
@@ -21,7 +22,10 @@
 //! padding. Both chunks have shape `[2, 3]` because Zarr's `regular` grid requires a fixed chunk shape. Reads skip
 //! the padding.
 //!
-//! Distributed saves to object stores can split any combination of dimensions. Unless you set an explicit byte target,
+//! Use [`ZarrFormat::with_preferred_split_axes`] to split other dimensions first. For a known access pattern, set
+//! [`ZarrFormat::with_chunk_shape`] directly. Both take the original parameter name before [escaping](#names).
+//!
+//! Distributed saves to object stores can split any combination of dimensions. Unless you specify a shape or target,
 //! a regular grid of shards gets one chunk per distinct non-empty shard. The shard at the origin determines the chunk
 //! shape. Shards at the edges can be smaller in any dimension. For example, splitting a `3 × 5` matrix in half along
 //! both dimensions gives four `2 × 3` chunks.
@@ -31,6 +35,26 @@
 //! chunk extents and no chunks. For every other array, the writer stores every chunk. Although Zarr permits
 //! substituting the fill value for a missing chunk, [`ZarrCheckpoint`] treats it as a damaged checkpoint.
 //!
+//! # Compression and Indexed Shards
+//!
+//! Enable `zstd` and call `ZarrFormat::with_zstd` to store each padded chunk as one [Zstandard frame][zstd] with a
+//! checksum. A short read still decodes the entire chunk. The reader checks the decoded size and rejects trailing
+//! data. It accepts frames without checksums if the metadata does not require them. To bound allocations, a frame
+//! must fit Zstandard's compression bound for the padded chunk. Its window can be at most the larger of 8 MiB and
+//! the decoded chunk size.
+//!
+//! [`ZarrFormat::with_shard_shape`] groups whole chunks into one [`sharding_indexed`][sharding] object. Its trailing
+//! index stores little-endian offset and length pairs in row-major order, followed by a CRC32C checksum. On a read,
+//! Ryft validates the index and requests just the ranges it needs, including complete compressed frames. Chunks
+//! outside the logical array can be absent. A missing entry for requested data is always an error.
+//!
+//! Each gather holds at most one index and one decoded chunk. The read budget also covers index validation and
+//! compressed bytes. The write budget must fit one padded object, its index and the buffers for encoding one chunk.
+//! Leave room for input transfers and multipart uploads as well. A storage shard can span several device shards.
+//!
+//! [zstd]: https://extensions.zarr.dev/codecs/zstd/
+//! [sharding]: https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/
+//!
 //! # Concurrent Writes
 //!
 //! Writing each file requires a separate operation, such as a disk synchronization or a request to an object store.
@@ -38,24 +62,19 @@
 //! can write files in parallel, including the caller. Parallel writes help most when storage can batch them, as in the
 //! `ext4` journal.
 //!
-//! During [`ArrayFormat::write`], the calling thread writes the group metadata and produces arrays one at a time in
-//! order. When workers are available, the caller hands small files directly to them and writes files larger than
-//! [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. Workers can then overlap writes without queuing large arrays in memory.
-//! With a finite [write budget](crate::MemoryLimits), the caller streams each chunk and its padding directly so no
-//! worker needs a copy of the chunk. This leaves the stored layout unchanged.
+//! During [`ArrayFormat::write`], the caller produces arrays in order and hands small files to available workers.
+//! The caller writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] directly. With a finite write budget, splits
+//! across inner dimensions, compression or indexed shards, the caller writes one storage object at a time.
 //!
-//! For distributed saves, [`ArrayFormat::shard_writer`] lets processes fill disjoint ranges of the same chunk on a
-//! shared file system. An object store needs a single writer per chunk. If every chunk of an array lies within one
-//! shard, the shard owner streams its chunks directly. Otherwise, the processes stage the array's tiles and write the
-//! chunks in round-robin order. In both cases the primary writes the metadata. A chunk can exceed the transfer limit
-//! because its writer can fill it in several transfers.
+//! During a distributed save, processes can fill disjoint ranges of a plain chunk on a shared file system. Object
+//! stores, compression and indexed shards require one writer per storage object. Processes stage tiles that cross
+//! ownership boundaries and take turns assembling the final objects. The primary writes the metadata.
 //!
 //! # Data Types
 //!
 //! Each array's `zarr.json` records its data type and a fill value representing zero. The writer omits
-//! `dimension_names` and uses only the `bytes` codec in little-endian order. The reader requires this uncompressed
-//! representation. It accepts an omitted byte order for single-byte elements and rejects additional codecs such as
-//! `zstd` and any storage transformers.
+//! `dimension_names` and uses the `bytes` codec in little-endian order before any compression. The reader accepts an
+//! omitted byte order for single-byte elements and rejects unknown codec chains and storage transformers.
 //!
 //! The writer uses Zarr's core types `bool`, `int8` through `int64`, `uint8` through `uint64`, `float16`, `float32`,
 //! `float64`, `complex64` and `complex128`. It maps `BF16` to the registered extension type `bfloat16`.
@@ -86,37 +105,48 @@
 //! example, if a three-byte vector occupies `0..3`, an eight-byte scalar that follows it occupies `3..11`. Offsets
 //! passed to [`ArrayCheckpoint::read_bytes`] are relative to the named array, so use `0..8` to read the scalar.
 //!
-//! One contiguous run in a chunk takes one request. When rows of a logical range alternate between chunks, the reader
-//! groups rows from each chunk into bounded reads and copies them into logical order. Separate calls share no cache.
+//! In a plain chunk, one contiguous run takes one request. When rows of a logical range alternate between chunks,
+//! the reader groups rows from each chunk into bounded reads and copies them into logical order. Separate calls share
+//! no cache.
 //!
 //! [`ArrayCheckpoint::read_ranges_into`] can also combine strided rows that follow one another in a chunk. It reads
 //! across padding only if the padded rows fit in the remaining destination, then removes the padding in place. Neither
 //! read path combines rows if the resulting read would contain more padding than data.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::io::SeekFrom;
+use std::iter::once;
 use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, Builder};
 
-use serde_json::{Value, json};
+use serde_json::{Value, json, to_vec_pretty};
 
-use ryft_core::{Array, ArrayAddressing, DataType};
+use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, ParameterPath};
 
 use crate::arrays::{
-    array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes, write_little_endian_bytes,
+    array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes, write_little_endian_chunks,
 };
 use crate::filesystems::read_buffer;
-use crate::formats::{validate_shard_write, write_chunks};
+use crate::formats::{for_each_chunk_range, validate_shard_write, write_chunks};
 use crate::memory::{Budget, Reservation};
 use crate::metadata::read_json;
+use crate::zarr::sharding::ShardIndex;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileWriter,
     MultiprocessingOptions, SeekableFileWriter, ShardWriter,
 };
+
+#[cfg(feature = "zstd")]
+use crate::zarr::compression::{decode, encode, encoded_bound, validate_level};
+
+pub mod sharding;
+
+#[cfg(feature = "zstd")]
+pub mod compression;
 
 /// File name for both group and array metadata.
 pub const ZARR_METADATA_FILE_NAME: &str = "zarr.json";
@@ -131,13 +161,25 @@ pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
 
 /// An [`ArrayFormat`] that stores a checkpointable as a Zarr v3 group with one array per parameter.
 ///
-/// Use [`ArrayFormat::write`] to save the arrays and [`ArrayFormat::open`] to read them back. Chunk size and
-/// concurrency affect writes only. The reader uses the group and array metadata to determine the layout. The
-/// [module overview](self) covers the layout, data types, chunking, concurrent writes and names.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// Use [`ArrayFormat::write`] to save the arrays and [`ArrayFormat::open`] to read them back. The settings on this
+/// format affect writes only. The reader uses the group and array metadata to determine the layout and codecs. See
+/// the [module overview](self) for the storage layout and supported data types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ZarrFormat {
     /// Target bytes per chunk, or [`None`] to let the writer choose the grid.
     chunk_byte_size: Option<u64>,
+
+    /// Explicit inner chunk extents by logical array name.
+    chunk_shapes: BTreeMap<String, Vec<usize>>,
+
+    /// Outer shard extents in elements for arrays that pack several chunks into one object.
+    shard_shapes: BTreeMap<String, Vec<usize>>,
+
+    /// Dimensions the writer may split to meet the byte target, in priority order.
+    preferred_split_axes: BTreeMap<String, Vec<usize>>,
+
+    /// Zstandard compression level, or [`None`] to store uncompressed chunks.
+    zstd_level: Option<i32>,
 
     /// Maximum number of simultaneous writers, including the calling thread.
     write_concurrency: usize,
@@ -148,24 +190,74 @@ impl ZarrFormat {
     /// [`DEFAULT_WRITE_CONCURRENCY`] threads writing files.
     #[inline]
     pub fn new() -> Self {
-        Self { chunk_byte_size: None, write_concurrency: DEFAULT_WRITE_CONCURRENCY }
+        Self {
+            chunk_byte_size: None,
+            chunk_shapes: BTreeMap::new(),
+            shard_shapes: BTreeMap::new(),
+            preferred_split_axes: BTreeMap::new(),
+            zstd_level: None,
+            write_concurrency: DEFAULT_WRITE_CONCURRENCY,
+        }
     }
 
-    /// Sets a target size in bytes for each chunk. With `Some(n)`, the writer splits only the leading dimension and
-    /// keeps at least one whole entry per chunk. For a matrix with six bytes per row, both `Some(0)` and `Some(6)`
-    /// select one row per chunk.
+    /// Sets a target size in bytes for each uncompressed chunk, including edge padding. By default the writer splits
+    /// only the leading dimension and keeps at least one whole entry per chunk. For a matrix with six bytes per row,
+    /// both `Some(0)` and `Some(6)` select one row per chunk.
     ///
-    /// [`None`] restores the default. Distributed saves to object stores use one chunk per distinct shard when the
-    /// shards form a regular grid, allowing smaller shards at the edges. Other saves use one chunk per non-empty array.
+    /// For arrays with an [explicit chunk shape](Self::with_chunk_shape) or
+    /// [preferred split axes](Self::with_preferred_split_axes), the target is a hard limit. Empty arrays have no
+    /// chunks. [`None`] removes the target and restores the [default chunk layout](self#chunks) for arrays without
+    /// an explicit shape.
     #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: Option<u64>) -> Self {
         self.chunk_byte_size = chunk_byte_size;
         self
     }
 
+    /// Stores the array named `name` in chunks of `shape` elements. Use the logical name before any escaping, for
+    /// example `"$.weights"`. Supply one positive extent per dimension or `[]` for a scalar. The writer pads partial
+    /// chunks at the array edges and checks the [byte target](Self::with_chunk_byte_size) before writing any data. An
+    /// explicit shape takes precedence over [preferred split axes](Self::with_preferred_split_axes).
+    #[inline]
+    pub fn with_chunk_shape(mut self, name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        self.chunk_shapes.insert(name.into(), shape.into());
+        self
+    }
+
+    /// Packs chunks of `name` into indexed Zarr shards of `shape` elements. Each extent must be a positive multiple of
+    /// the corresponding [chunk extent](Self::with_chunk_shape). For example, chunks of `[2, 4]` and shards of `[8, 8]`
+    /// put up to eight chunks in each object. Storage shards are independent of how devices partition the array.
+    #[inline]
+    pub fn with_shard_shape(mut self, name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        self.shard_shapes.insert(name.into(), shape.into());
+        self
+    }
+
+    /// Chooses which dimensions of `name` to split to meet the [byte target](Self::with_chunk_byte_size). The writer
+    /// tries the axes in order and leaves unlisted axes intact. For example, `[1, 0]` splits a matrix into groups of
+    /// columns, then splits rows only if a single column still exceeds the target.
+    ///
+    /// Each axis must be in range and appear only once. Without a target the writer keeps the default grid. An
+    /// [explicit chunk shape](Self::with_chunk_shape) overrides this setting.
+    #[inline]
+    pub fn with_preferred_split_axes(mut self, name: impl Into<String>, axes: impl Into<Vec<usize>>) -> Self {
+        self.preferred_split_axes.insert(name.into(), axes.into());
+        self
+    }
+
+    /// Compresses each chunk with Zstandard and includes a content checksum. The writer accepts levels from `-131072`
+    /// through `22`, with `0` selecting the library default. A reader must decode the entire chunk even for a short
+    /// range, so use the [chunk shape](Self::with_chunk_shape) to bound the size of each decode.
+    #[cfg(feature = "zstd")]
+    #[inline]
+    pub fn with_zstd(mut self, level: i32) -> Self {
+        self.zstd_level = Some(level);
+        self
+    }
+
     /// Limits the number of threads that [`ArrayFormat::write`] can use, including the caller. Set this to one to write
-    /// every file on the calling thread. Zero also selects one. A single array or a finite write budget always uses the
-    /// calling thread, even if an array spans several chunks.
+    /// every file on the calling thread. Zero also selects one. A single array, a finite write budget, compression,
+    /// indexed shards, splits along inner axes or a chunk larger than its array all select the calling thread.
     #[inline]
     pub fn with_write_concurrency(mut self, write_concurrency: usize) -> Self {
         self.write_concurrency = write_concurrency.max(1);
@@ -173,7 +265,7 @@ impl ZarrFormat {
     }
 
     /// Returns the requested byte target, or [`None`] for the [default chunk layout](self#chunks). The stored chunk can
-    /// exceed the target when one leading entry is larger.
+    /// exceed the target when the default split keeps one leading entry intact.
     #[inline]
     pub fn chunk_byte_size(&self) -> Option<u64> {
         self.chunk_byte_size
@@ -185,17 +277,63 @@ impl ZarrFormat {
         self.write_concurrency
     }
 
-    /// Fits whole leading entries into the byte target. Replaces zero extents with one so even an empty array has a
-    /// valid grid. Scalars keep their empty shape.
-    fn chunk_shape(shape: &[usize], byte_count: u64, chunk_byte_size: Option<u64>) -> Vec<usize> {
-        let mut chunk_shape = shape.iter().map(|extent| (*extent).max(1)).collect::<Vec<_>>();
-        if let (Some(target), Some(leading)) = (chunk_byte_size, chunk_shape.first_mut())
+    /// Selects a chunk grid before grouping chunks into storage shards. Empty dimensions still need positive chunk
+    /// extents. Scalars keep their empty shape.
+    fn chunk_grid(
+        &self,
+        name: &str,
+        shape: &[usize],
+        data_type: DataType,
+        byte_count: u64,
+        shard_shape: impl FnOnce() -> Option<Vec<usize>>,
+    ) -> Result<ZarrGrid, String> {
+        let explicit = self.chunk_shapes.get(name);
+        let axes = self.preferred_split_axes.get(name);
+        let chunk_shape = if let Some(chunk_shape) = explicit {
+            chunk_shape.clone()
+        } else {
+            if let Some(axes) = axes {
+                let mut seen = HashSet::with_capacity(axes.len());
+                for &axis in axes {
+                    if axis >= shape.len() {
+                        return Err(format!("split axis `{}` is out of bounds for rank {}", axis, shape.len()));
+                    }
+                    if !seen.insert(axis) {
+                        return Err(format!("split axis `{axis}` appears more than once"));
+                    }
+                }
+            }
+
+            let mut extents = shape.iter().map(|&extent| extent.max(1)).collect::<Vec<_>>();
+            if let Some(target) = self.chunk_byte_size {
+                let mut bytes = byte_count;
+                for &axis in axes.map_or([0].as_slice(), Vec::as_slice) {
+                    if bytes <= target || shape.is_empty() {
+                        break;
+                    }
+
+                    // Keep as many slices as fit. If one slice is still too large, split it along the next axis.
+                    let slice = bytes / extents[axis] as u64;
+                    extents[axis] = (target / slice).max(1) as usize;
+                    bytes = slice * extents[axis] as u64;
+                }
+            } else if let Some(shard) = shard_shape() {
+                extents = shard;
+            }
+
+            extents
+        };
+
+        let grid = ZarrGrid::new(shape, chunk_shape, data_type)?;
+        if (explicit.is_some() || axes.is_some())
             && byte_count != 0
+            && let Some(target) = self.chunk_byte_size
+            && grid.chunk_byte_count > target
         {
-            let entry_byte_count = byte_count / *leading as u64;
-            *leading = (target / entry_byte_count).clamp(1, *leading as u64) as usize;
+            return Err(format!("the chunk needs {} bytes but the target allows {target}", grid.chunk_byte_count));
         }
-        chunk_shape
+
+        Ok(grid)
     }
 
     /// Checks all names, types, byte ranges and chunk grids before the primary writes the group metadata. Peers compute
@@ -207,6 +345,11 @@ impl ZarrFormat {
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Vec<ZarrArrayLayout>, CheckpointError> {
+        #[cfg(feature = "zstd")]
+        if let Some(level) = self.zstd_level {
+            validate_level(level).map_err(|message| CheckpointError::InvalidArgument { message })?;
+        }
+
         let mut layouts = Vec::with_capacity(specifications.len());
         let mut node_names = HashSet::with_capacity(specifications.len());
         let mut offset = 0u64;
@@ -243,17 +386,32 @@ impl ZarrFormat {
                 message: "array offset overflows".to_string(),
             })?;
 
-            let chunk_shape = if self.chunk_byte_size.is_none()
-                && let Some(chunk) = shard_shape(index)
-            {
-                chunk
-            } else {
-                Self::chunk_shape(&shape, byte_count, self.chunk_byte_size)
-            };
-
-            let grid = ZarrGrid::new(&shape, chunk_shape, data_type.data_type)
+            let chunks = self
+                .chunk_grid(name, &shape, data_type.data_type, byte_count, || shard_shape(index))
                 .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?;
-            layouts.push(ZarrArrayLayout { data_type, node_name, shape, byte_count, grid });
+            let shard = self.shard_shapes.get(name);
+            let grid = match shard {
+                Some(extents) => ZarrGrid::new(&shape, extents.clone(), data_type.data_type)
+                    .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?,
+                None => chunks.clone(),
+            };
+            let encoding = ZarrEncoding::new(&grid, chunks, shard.is_some(), self.zstd_level, true)
+                .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?;
+
+            let capacity = Budget::Write.capacity(directory.context());
+            if byte_count != 0
+                && let Some(encoding) = &encoding
+                && encoding.write_bytes > capacity
+            {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "writing array `{}` needs {} bytes but the write limit allows {}",
+                        name, encoding.write_bytes, capacity,
+                    ),
+                });
+            }
+
+            layouts.push(ZarrArrayLayout { data_type, node_name, shape, byte_count, grid, encoding });
         }
 
         if primary {
@@ -315,18 +473,29 @@ impl ArrayFormat for ZarrFormat {
         let context = directory.context();
         let layouts = self.prepare_group(directory, specifications, &|_| None, true)?;
 
-        // Stream directly to the same sequential writer used for distributed chunks. The writer pads the last chunk
-        // without allocating a chunk-sized buffer and closes it before producing the next array.
-        if Budget::Write.capacity(context) != usize::MAX {
+        // Visit each storage object once, even when its rows are not adjacent in the logical array. Stream padding
+        // when an explicit chunk shape would require a larger buffer than the entire array.
+        if Budget::Write.capacity(context) != usize::MAX
+            || layouts.iter().any(|layout| {
+                layout.encoding.is_some()
+                    || layout.grid.outer_rank != 0
+                    || (layout.byte_count != 0 && layout.grid.chunk_byte_count > layout.byte_count)
+            })
+        {
             let mut writer = ZarrShardWriter { directory: directory.clone(), layouts, shared: false, current: None };
             for (index, specification) in specifications.iter().enumerate() {
                 context.check_cancellation()?;
                 writer.layouts[index].write_metadata(directory, specification.name())?;
                 let array = produce(index)?;
                 specification.validate_array(&array)?;
-                write_little_endian_bytes(context, &array, |offset, bytes| writer.write_at(index, offset, bytes))?;
+                let shape = writer.layouts[index].grid.chunk_shape.clone();
+                let scratch = writer.write_scratch_bytes(index);
+                write_little_endian_chunks(context, &array, &shape, scratch, |offset, bytes| {
+                    writer.write_at(index, offset, bytes)
+                })?;
                 writer.finish_chunk()?;
             }
+
             return Ok(());
         }
 
@@ -407,8 +576,40 @@ impl ArrayFormat for ZarrFormat {
     }
 
     #[inline]
+    fn for_subtree(&self, prefix: &ParameterPath) -> Option<Box<dyn ArrayFormat>> {
+        if self.chunk_shapes.is_empty() && self.shard_shapes.is_empty() && self.preferred_split_axes.is_empty() {
+            return None;
+        }
+
+        let prefix = prefix.to_string();
+        let relative = |settings: &BTreeMap<String, Vec<usize>>| {
+            settings
+                .iter()
+                .filter_map(|(name, value)| {
+                    let suffix = name.strip_prefix(&prefix)?;
+                    (suffix.is_empty() || suffix.starts_with(['.', '['])).then(|| (format!("${suffix}"), value.clone()))
+                })
+                .collect()
+        };
+
+        Some(Box::new(Self {
+            chunk_shapes: relative(&self.chunk_shapes),
+            shard_shapes: relative(&self.shard_shapes),
+            preferred_split_axes: relative(&self.preferred_split_axes),
+            ..*self
+        }))
+    }
+
     fn distributed_write_key(&self) -> String {
-        format!("{}:{:?}", self.name(), self.chunk_byte_size)
+        format!(
+            "{}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            self.name(),
+            self.chunk_byte_size,
+            self.chunk_shapes,
+            self.shard_shapes,
+            self.preferred_split_axes,
+            self.zstd_level,
+        )
     }
 
     fn shard_writer(
@@ -418,9 +619,10 @@ impl ArrayFormat for ZarrFormat {
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
-        // Shared writers can fill one file directly. Splitting at shard boundaries would add files without avoiding a
-        // copy, so only an explicit byte target splits the array here.
-        let shared = directory.filesystem().supports_shared_writes();
+        // Compressing a chunk or indexing a shard requires one writer to see the entire object.
+        let shared = directory.filesystem().supports_shared_writes()
+            && self.zstd_level.is_none()
+            && self.shard_shapes.is_empty();
         let shard_shape = if shared { &|_| None } else { shard_shape };
         Ok(Some(Box::new(self.prepare_writer(directory, arrays, shard_shape, primary, shared)?)))
     }
@@ -443,17 +645,17 @@ impl ArrayFormat for ZarrFormat {
             chunk_byte_size.min((Budget::Write.capacity(context) / 2).max(1))
         };
 
-        // Continue the round-robin across arrays so single-chunk arrays do not all go to process zero.
+        // Continue the round-robin across arrays so single-chunk arrays do not all go to the first participant.
         // Without a designated primary each process writes a complete checkpoint to its own directory.
-        let (process_index, process_count) = if multiprocessing.primary_process().is_some() {
-            (multiprocessing.process_index(), multiprocessing.process_count())
+        let (participant_index, participant_count) = if multiprocessing.primary_process().is_some() {
+            (multiprocessing.participant_index(), multiprocessing.participant_count())
         } else {
             (0, 1)
         };
 
-        let mut owners = (0..process_count).cycle();
+        let mut owners = (0..participant_count).cycle();
         for index in 0..checkpoint.arrays().len() {
-            write_chunks(context, &mut writer, checkpoint, index, chunk_byte_size, process_index, &mut owners)?;
+            write_chunks(context, &mut writer, checkpoint, index, chunk_byte_size, participant_index, &mut owners)?;
         }
 
         Box::new(writer).finish()
@@ -593,6 +795,14 @@ impl ArrayCheckpoint for ZarrCheckpoint {
         self.indices.get(name).map(|&index| &self.arrays[index])
     }
 
+    fn read_scratch_bytes(&self, name: &str) -> usize {
+        self.indices
+            .get(name)
+            .filter(|&&index| self.arrays[index].byte_count() != 0)
+            .and_then(|&index| self.storages[index].encoding.as_ref())
+            .map_or(0, |encoding| encoding.read_bytes)
+    }
+
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
         let &index = self.indices.get(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         self.arrays[index].validate_read_range(&byte_range)?;
@@ -629,8 +839,8 @@ struct ZarrShardWriter {
 impl ZarrShardWriter {
     /// Finishes the previous chunk before opening another file or handing the memory budget to the next array.
     fn finish_chunk(&mut self) -> Result<(), CheckpointError> {
-        if let Some((_, _, writer)) = self.current.take() {
-            writer.finish()?;
+        if let Some((index, _, writer)) = self.current.take() {
+            writer.finish(&self.layouts[index])?;
         }
         Ok(())
     }
@@ -639,6 +849,24 @@ impl ZarrShardWriter {
 impl ShardWriter for ZarrShardWriter {
     fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
         if self.shared { None } else { Some(&self.layouts.get(index)?.grid.chunk_shape) }
+    }
+
+    fn write_scratch_bytes(&self, index: usize) -> usize {
+        self.layouts.get(index).map_or(0, |layout| {
+            let Some(encoding) = &layout.encoding else { return 0 };
+            let capacity = Budget::Write.capacity(self.directory.context());
+            if self.directory.filesystem().supports_shared_writes() || capacity == usize::MAX {
+                return encoding.write_bytes;
+            }
+
+            // The final input buffer stays live through the upload. Split the space left after encoding between
+            // input and output, favoring a 5 MiB part when possible for stores that require it.
+            let available = capacity.saturating_sub(encoding.write_bytes);
+            let minimum = 5 << 20;
+            let maximum = available.saturating_sub(layout.data_type.element_byte_count).max(1);
+            let part = available.div_ceil(2).min(maximum);
+            encoding.write_bytes + if maximum >= minimum { part.max(minimum) } else { part }
+        })
     }
 
     fn write_at(&mut self, index: usize, mut offset: u64, mut bytes: &[u8]) -> Result<(), CheckpointError> {
@@ -653,12 +881,15 @@ impl ShardWriter for ZarrShardWriter {
             let span = layout.grid.span(&layout.shape, layout.byte_count, offset);
             let chunk = span.chunk;
             if self.current.as_ref().is_none_or(|&(array, part, _)| (array, part) != (index, chunk)) {
-                if let Some((_, _, writer)) = self.current.take() {
-                    writer.finish()?;
+                if let Some((previous, _, writer)) = self.current.take() {
+                    writer.finish(&self.layouts[previous])?;
                 }
 
                 let path = layout.chunk_path(&self.directory.join(&layout.node_name), chunk)?;
-                let writer = if self.shared {
+                let writer = if let Some(encoding) = &layout.encoding {
+                    let reservation = Budget::Write.reserve(path.context(), encoding.write_bytes)?;
+                    ZarrChunkWriter::Encoded { path, bytes: Vec::with_capacity(size as usize), reservation }
+                } else if self.shared {
                     ZarrChunkWriter::Shared(path.shared_writer()?)
                 } else {
                     ZarrChunkWriter::Sequential { writer: path.writer()?, remaining: size }
@@ -692,6 +923,24 @@ impl ShardWriter for ZarrShardWriter {
                     }
                     *remaining -= count + padding;
                     writer.as_mut()
+                }
+                ZarrChunkWriter::Encoded { bytes, .. } => {
+                    if bytes.len() as u64 != start {
+                        return Err(CheckpointError::InvalidArgument {
+                            message: "a sequential Zarr chunk must be written in order".to_string(),
+                        });
+                    }
+
+                    bytes.extend_from_slice(part);
+                    bytes.resize(bytes.len() + padding as usize, 0);
+
+                    // Release the object before the next array reserves a device transfer or conversion buffer.
+                    if bytes.len() as u64 == size {
+                        let (_, _, writer) = self.current.take().unwrap();
+                        writer.finish(layout)?;
+                    }
+
+                    continue;
                 }
             };
 
@@ -730,18 +979,39 @@ enum ZarrChunkWriter {
         /// Bytes still required before publication, including any padding.
         remaining: u64,
     },
+
+    /// One padded object, assembled in logical order before encoding its chunks.
+    Encoded {
+        /// Destination opened only after receiving all the bytes.
+        path: CheckpointPath,
+
+        /// Uncompressed bytes, including edge padding.
+        bytes: Vec<u8>,
+
+        /// Covers the object, its index and one chunk of codec scratch space through publication.
+        reservation: Reservation,
+    },
 }
 
 impl ZarrChunkWriter {
     /// Finishes this process's writes to a shared file or publishes a complete object. Rejects a partial object before
     /// calling the underlying writer's finish function.
-    fn finish(self) -> Result<(), CheckpointError> {
+    fn finish(self, layout: &ZarrArrayLayout) -> Result<(), CheckpointError> {
         match self {
             Self::Shared(writer) => writer.finish(),
             Self::Sequential { writer, remaining: 0 } => writer.finish(),
             Self::Sequential { remaining, .. } => Err(CheckpointError::InvalidArgument {
                 message: format!("sequential Zarr chunk is missing {remaining} bytes"),
             }),
+            Self::Encoded { path, bytes, reservation: _reservation } => {
+                if bytes.len() as u64 != layout.grid.chunk_byte_count {
+                    let remaining = layout.grid.chunk_byte_count - bytes.len() as u64;
+                    return Err(CheckpointError::InvalidArgument {
+                        message: format!("sequential Zarr chunk is missing {remaining} bytes"),
+                    });
+                }
+                layout.encoding.as_ref().unwrap().write(&path, layout, &bytes)
+            }
         }
     }
 }
@@ -760,8 +1030,11 @@ struct ZarrArrayLayout {
     /// Logical size of the array, excluding padding.
     byte_count: u64,
 
-    /// Regular grid of the stored chunks.
+    /// Regular grid of the stored objects.
     grid: ZarrGrid,
+
+    /// How to encode each object, or `None` for plain little-endian bytes.
+    encoding: Option<ZarrEncoding>,
 }
 
 impl ZarrArrayLayout {
@@ -787,7 +1060,7 @@ impl ZarrArrayLayout {
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": self.grid.chunk_shape}},
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
             "fill_value": self.data_type.fill_value(),
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "codecs": ZarrEncoding::codecs(self.encoding.as_ref()),
             "attributes": attributes,
         }))
     }
@@ -900,6 +1173,9 @@ struct ZarrArrayStorage {
     /// Regular grid of the stored chunks.
     grid: ZarrGrid,
 
+    /// How to find the bytes of an inner chunk when the object contains an index or a compressed frame.
+    encoding: Option<ZarrEncoding>,
+
     /// Separator between chunk coordinates, either `/` or `.`.
     separator: char,
 }
@@ -930,14 +1206,7 @@ impl ZarrArrayStorage {
             .or_else(|| node.file_name())
             .ok_or("missing array name")?;
 
-        let extents = |value: Option<&Value>, field: &str| {
-            value
-                .and_then(Value::as_array)
-                .and_then(|extents| extents.iter().map(|extent| usize::try_from(extent.as_u64()?).ok()).collect())
-                .ok_or_else(|| format!("field `{field}` must be an array of non-negative integers"))
-        };
-
-        let shape: Vec<usize> = extents(metadata.get("shape"), "shape")?;
+        let shape = extents(metadata.get("shape"), "shape")?;
 
         let data_type_name =
             metadata.get("data_type").and_then(Value::as_str).ok_or("field `data_type` must be a string")?;
@@ -953,8 +1222,7 @@ impl ZarrArrayStorage {
             return Err("only the `regular` chunk grid is supported".to_string());
         }
 
-        let chunk_shape: Vec<usize> =
-            extents(metadata.pointer("/chunk_grid/configuration/chunk_shape"), "chunk_shape")?;
+        let chunk_shape = extents(metadata.pointer("/chunk_grid/configuration/chunk_shape"), "chunk_shape")?;
         let grid = ZarrGrid::new(&shape, chunk_shape, data_type.data_type)?;
         let byte_count = array_byte_count(data_type.data_type, &shape).ok_or("array byte count overflows")?;
         let end = offset.checked_add(byte_count).ok_or("array offset overflows")?;
@@ -969,25 +1237,8 @@ impl ZarrArrayStorage {
             _ => return Err("only the `default` chunk key encoding is supported".to_string()),
         };
 
-        // Direct byte-range reads rely on a single little-endian `bytes` codec. A one-byte element needs no explicit
-        // byte order.
         let codecs = metadata.get("codecs").and_then(Value::as_array).ok_or("field `codecs` must be an array")?;
-        for codec in codecs {
-            let name = codec.get("name").and_then(Value::as_str).unwrap_or_default();
-            if name != "bytes" {
-                return Err(format!("unsupported codec `{name}`"));
-            }
-
-            match codec.pointer("/configuration/endian") {
-                Some(endian) if endian == "little" => {}
-                None if data_type.element_byte_count == 1 => {}
-                _ => return Err("the `bytes` codec must use little-endian byte order".to_string()),
-            }
-        }
-
-        if codecs.len() != 1 {
-            return Err("exactly one `bytes` codec is supported".to_string());
-        }
+        let encoding = ZarrEncoding::from_codecs(&grid, &shape, &data_type, codecs)?;
 
         if let Some(transformers) = metadata.get("storage_transformers")
             && !matches!(transformers, Value::Array(entries) if entries.is_empty())
@@ -996,7 +1247,7 @@ impl ZarrArrayStorage {
         }
 
         let descriptor = ArrayDescriptor::new(name, data_type.data_type, shape, offset..end);
-        Ok((descriptor, Self { node, grid, separator }))
+        Ok((descriptor, Self { node, grid, encoding, separator }))
     }
 
     /// Returns the requested logical bytes without padding. A single contiguous run goes straight from storage to the
@@ -1005,6 +1256,12 @@ impl ZarrArrayStorage {
         self.node.context().check_cancellation()?;
         if range.is_empty() {
             return Ok(Vec::new());
+        }
+
+        if let Some(encoding) = &self.encoding {
+            let mut bytes = read_buffer(&self.node, (range.end - range.start) as usize)?;
+            encoding.read_ranges_into(self, array, &mut once(range), &mut bytes)?;
+            return Ok(bytes);
         }
 
         let shape = array.shape();
@@ -1027,6 +1284,10 @@ impl ZarrArrayStorage {
         ranges: &mut dyn Iterator<Item = Range<u64>>,
         mut bytes: &mut [u8],
     ) -> Result<(), CheckpointError> {
+        if let Some(encoding) = &self.encoding {
+            return encoding.read_ranges_into(self, array, ranges, bytes);
+        }
+
         let shape = array.shape();
         let byte_count = array.byte_count();
         let mut ranges = ranges.peekable();
@@ -1123,7 +1384,7 @@ impl ZarrArrayStorage {
             // A preceding run that overlaps the request has already filled these bytes.
             if span.previous_end <= range.start {
                 let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
-                self.grid.read_chunk(&path, shape, &range, span, bytes)?;
+                self.grid.read_chunk(&path, 0, shape, &range, span, bytes)?;
             }
 
             let start = span.start + span.length;
@@ -1133,6 +1394,440 @@ impl ZarrArrayStorage {
 
             span = self.grid.span(shape, range.end, start);
         }
+    }
+}
+
+/// The inner chunk grid and the buffers needed to transform one object. Plain chunks bypass this path so an
+/// uncompressed file of any size can still stream through a small buffer.
+#[derive(Clone, Debug)]
+struct ZarrEncoding {
+    /// Logical grid of independently readable chunks.
+    chunks: ZarrGrid,
+
+    /// Number of entries in the trailing index, or zero for a standalone frame.
+    entries: usize,
+
+    /// Compression level recorded in the chunk codec, if present.
+    level: Option<i32>,
+
+    /// Whether each frame must include its own checksum.
+    #[cfg(feature = "zstd")]
+    checksum: bool,
+
+    /// Maximum encoded size of a single inner chunk.
+    maximum_encoded_bytes: usize,
+
+    /// Space for a single index, validation scratch and one encoded and decoded chunk.
+    read_bytes: usize,
+
+    /// Space for one padded object, its index and the buffers to encode one chunk.
+    write_bytes: usize,
+}
+
+impl ZarrEncoding {
+    /// Validates the relationship between the object and chunk grids before computing any allocation sizes.
+    fn new(
+        grid: &ZarrGrid,
+        chunks: ZarrGrid,
+        indexed: bool,
+        level: Option<i32>,
+        checksum: bool,
+    ) -> Result<Option<Self>, String> {
+        if !indexed && level.is_none() {
+            return Ok(None);
+        }
+
+        if grid.chunk_shape.iter().zip(&chunks.chunk_shape).any(|(outer, inner)| outer % inner != 0) {
+            return Err("each shard extent must be a multiple of the corresponding chunk extent".to_string());
+        }
+
+        let overflow = "the Zarr codec buffers are too large";
+        let object = usize::try_from(grid.chunk_byte_count)
+            .ok()
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or(overflow)?;
+        let size = chunks.chunk_byte_count as usize;
+        let entries = if indexed { object / size } else { 0 };
+        let index = if indexed { ShardIndex::byte_count(entries)? } else { 0 };
+
+        #[cfg(feature = "zstd")]
+        let maximum_encoded_bytes = if level.is_some() { encoded_bound(size) } else { size };
+        #[cfg(not(feature = "zstd"))]
+        let maximum_encoded_bytes = {
+            let _ = checksum;
+            size
+        };
+
+        let compressed = if level.is_some() { maximum_encoded_bytes } else { 0 };
+        let scratch = index.checked_add(compressed).ok_or(overflow)?;
+        let read_bytes = scratch
+            .checked_add(if level.is_some() { size } else { 0 })
+            .and_then(|bytes| bytes.checked_add(entries * size_of::<usize>()))
+            .ok_or(overflow)?;
+        let write_bytes = scratch
+            .checked_add(object)
+            .and_then(|bytes| bytes.checked_add(if indexed { size } else { 0 }))
+            .ok_or(overflow)?;
+
+        Ok(Some(Self {
+            chunks,
+            entries,
+            level,
+            #[cfg(feature = "zstd")]
+            checksum,
+            maximum_encoded_bytes,
+            read_bytes,
+            write_bytes,
+        }))
+    }
+
+    /// Parses either a plain chunk codec chain or a single indexed shard containing that same chain.
+    fn from_codecs(
+        grid: &ZarrGrid,
+        shape: &[usize],
+        data_type: &ZarrDataType,
+        codecs: &[Value],
+    ) -> Result<Option<Self>, String> {
+        let indexed = codecs.len() == 1 && codecs[0]["name"] == "sharding_indexed";
+        let (chunks, codecs) = if indexed {
+            let configuration = &codecs[0]["configuration"];
+            let index_codecs = &configuration["index_codecs"];
+            if configuration.get("index_location").is_some_and(|location| location != "end")
+                || index_codecs.as_array().is_none_or(|chain| chain.len() != 2)
+                || index_codecs[0]["name"] != "bytes"
+                || index_codecs[0]["configuration"]["endian"] != "little"
+                || index_codecs[1]["name"] != "crc32c"
+            {
+                return Err("expected a trailing little-endian shard index with a CRC32C checksum".to_string());
+            }
+
+            let inner = extents(configuration.get("chunk_shape"), "chunk_shape")?;
+            let chunks = ZarrGrid::new(shape, inner, data_type.data_type)?;
+            let codecs = configuration["codecs"].as_array().ok_or("field `codecs` must be an array")?;
+            (chunks, codecs.as_slice())
+        } else {
+            (grid.clone(), codecs)
+        };
+
+        let Some((bytes, remaining)) = codecs.split_first() else {
+            return Err("exactly one `bytes` codec is supported".to_string());
+        };
+        if bytes["name"] != "bytes" {
+            return Err(format!("unsupported codec `{}`", bytes["name"].as_str().unwrap_or_default()));
+        }
+
+        match bytes.pointer("/configuration/endian") {
+            Some(endian) if endian == "little" => {}
+            None if data_type.element_byte_count == 1 => {}
+            _ => return Err("the `bytes` codec must use little-endian byte order".to_string()),
+        }
+
+        let (level, checksum) = match remaining {
+            [] => (None, false),
+            #[cfg(feature = "zstd")]
+            [codec] if codec["name"] == "zstd" => {
+                let configuration = &codec["configuration"];
+                let level = configuration["level"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or("the Zstandard level must be an integer")?;
+                validate_level(level)?;
+
+                let checksum = match configuration.get("checksum") {
+                    Some(value) => value.as_bool().ok_or("the Zstandard checksum flag must be a boolean")?,
+                    None => false,
+                };
+
+                (Some(level), checksum)
+            }
+            #[cfg(not(feature = "zstd"))]
+            [codec] if codec["name"] == "zstd" => {
+                return Err("reading Zstandard chunks requires the `zstd` feature".to_string());
+            }
+            [codec] => return Err(format!("unsupported codec `{}`", codec["name"].as_str().unwrap_or_default())),
+            _ => return Err("unsupported Zarr codec chain".to_string()),
+        };
+
+        Self::new(grid, chunks, indexed, level, checksum)
+    }
+
+    /// Describes the codecs in encoding order. A shard index always uses little-endian offsets and a CRC32C checksum.
+    fn codecs(encoding: Option<&Self>) -> Value {
+        let bytes = json!({"name": "bytes", "configuration": {"endian": "little"}});
+        let mut codecs = vec![bytes.clone()];
+        if let Some(encoding) = encoding {
+            if let Some(level) = encoding.level {
+                codecs.push(json!({"name": "zstd", "configuration": {"level": level, "checksum": true}}));
+            }
+
+            if encoding.entries != 0 {
+                return json!([{"name": "sharding_indexed", "configuration": {
+                    "chunk_shape": encoding.chunks.chunk_shape,
+                    "codecs": codecs,
+                    "index_codecs": [bytes, {"name": "crc32c"}],
+                    "index_location": "end",
+                }}]);
+            }
+        }
+
+        Value::Array(codecs)
+    }
+
+    /// Maps a row-major chunk number to its storage object and the chunk's index within that object.
+    fn location(&self, shape: &[usize], grid: &ZarrGrid, mut chunk: u64) -> (u64, usize) {
+        if self.entries == 0 {
+            return (chunk, 0);
+        }
+
+        let (mut object, mut index) = (0, 0);
+        let (mut stride, mut inner_stride) = (1, 1);
+        for ((&extent, &outer), &inner) in shape.iter().zip(&grid.chunk_shape).zip(&self.chunks.chunk_shape).rev() {
+            let count = extent.div_ceil(inner) as u64;
+            let coordinate = (chunk % count) as usize;
+            chunk /= count;
+
+            let per_shard = outer / inner;
+            object += (coordinate / per_shard) as u64 * stride;
+            index += (coordinate % per_shard) * inner_stride;
+            stride *= extent.div_ceil(outer) as u64;
+            inner_stride *= per_shard;
+        }
+
+        (object, index)
+    }
+
+    /// Reads only the index suffix. A damaged index fails the read before any offsets are used.
+    fn read_index(&self, path: &CheckpointPath) -> Result<Option<ShardIndex>, CheckpointError> {
+        if self.entries == 0 {
+            return Ok(None);
+        }
+
+        let end = path.size()?;
+        let length = ShardIndex::byte_count(self.entries).unwrap() as u64;
+        let start = end.checked_sub(length).ok_or_else(|| CheckpointError::InvalidFile {
+            path: path.to_string(),
+            message: "the Zarr shard is shorter than its index".to_string(),
+        })?;
+
+        ShardIndex::decode(path.read_range(start..end)?, start)
+            .map(Some)
+            .map_err(|message| CheckpointError::InvalidFile { path: path.to_string(), message })
+    }
+
+    /// Validates the encoded length before allocating a buffer for a frame or an uncompressed inner chunk.
+    fn stored_range(
+        &self,
+        path: &CheckpointPath,
+        index: Option<&ShardIndex>,
+        entry: usize,
+    ) -> Result<Range<u64>, CheckpointError> {
+        let range = match index {
+            Some(index) => index
+                .range(entry)
+                .map_err(|message| CheckpointError::InvalidFile { path: path.to_string(), message })?,
+            None => 0..path.size()?,
+        };
+
+        let length = range.end - range.start;
+        let size = self.chunks.chunk_byte_count;
+        if length > self.maximum_encoded_bytes as u64 || (self.level.is_none() && length != size) {
+            return Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: format!("invalid stored length of {length} bytes for a {size}-byte chunk"),
+            });
+        }
+
+        Ok(range)
+    }
+
+    /// Keeps one index and one decoded chunk for the duration of this gather. Copy all intersecting rows of a chunk
+    /// on the first visit, even when the next logical row starts in a different storage object.
+    fn read_ranges_into(
+        &self,
+        storage: &ZarrArrayStorage,
+        array: &ArrayDescriptor,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        mut bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let context = storage.node.context();
+        let shape = array.shape();
+        let mut reservation = None;
+        let mut current = None;
+
+        #[cfg(feature = "zstd")]
+        let mut decoded = None;
+
+        let mut ranges = ranges.peekable();
+        while let Some(range) = ranges.next() {
+            let count = array.validate_read_range(&range)?;
+            if count > bytes.len() {
+                return Err(CheckpointError::InvalidArgument {
+                    message: "the byte ranges must exactly fill the destination".to_string(),
+                });
+            }
+
+            // A column shard requests the same columns of successive rows. Process one band of rows together so
+            // that crossing several chunks per row still fetches each frame and index just once per band.
+            let mut rows = 1;
+            let stride = self.chunks.row_bytes;
+            if count != 0 && self.chunks.outer_rank > 0 && count as u64 <= stride - range.start % stride {
+                let axis = self.chunks.outer_rank - 1;
+                let row = (range.start / stride % shape[axis] as u64) as usize;
+                let height = self.chunks.chunk_shape[axis];
+                let remaining = (height - row % height).min(shape[axis] - row);
+                while rows < remaining && rows < bytes.len() / count {
+                    let start = range.start + rows as u64 * stride;
+                    if ranges.next_if_eq(&(start..start + count as u64)).is_none() {
+                        break;
+                    }
+
+                    rows += 1;
+                }
+            }
+
+            let (target, rest) = bytes.split_at_mut(rows * count);
+            bytes = rest;
+            let mut start = range.start;
+            while start < range.end {
+                context.check_cancellation()?;
+                let span = self.chunks.span(shape, range.end, start);
+                start += span.length;
+                if span.previous_end > range.start {
+                    continue;
+                }
+
+                // Charge scratch on the first nonempty read and keep it until the last cached index and
+                // decoded chunk are dropped. An empty gather never needs either buffer.
+                if reservation.is_none() {
+                    reservation = Some(Budget::Read.reserve(context, self.read_bytes)?);
+                }
+
+                let (object, entry) = self.location(shape, &storage.grid, span.chunk);
+                if current.as_ref().is_none_or(|(previous, _, _)| *previous != object) {
+                    // The read budget covers one index. Release it before fetching the next one.
+                    drop(current.take());
+                    let path = storage.grid.path(&storage.node, shape, storage.separator, object);
+                    let index = self.read_index(&path)?;
+                    current = Some((object, path, index));
+                }
+
+                let (_, path, index) = current.as_ref().unwrap();
+
+                #[cfg(feature = "zstd")]
+                if self.level.is_some() {
+                    if decoded.as_ref().is_none_or(|(chunk, _)| *chunk != span.chunk) {
+                        // The previous decoded buffer must be gone before the next frame arrives.
+                        drop(decoded.take());
+                        let stored = self.stored_range(path, index.as_ref(), entry)?;
+                        let frame = path.read_range(stored)?;
+                        let contents = decode(&frame, self.chunks.chunk_byte_count as usize, self.checksum)
+                            .map_err(|message| CheckpointError::InvalidFile { path: path.to_string(), message })?;
+                        decoded = Some((span.chunk, contents));
+                    }
+
+                    let (_, contents) = decoded.as_ref().unwrap();
+                    if rows > 1 {
+                        let width = self.chunks.chunk_row_bytes as usize;
+                        for (index, row) in target.chunks_exact_mut(count).enumerate() {
+                            let offset = span.offset as usize + index * width;
+                            row[span.destination(range.start)]
+                                .copy_from_slice(&contents[offset..offset + span.length as usize]);
+                        }
+                        continue;
+                    }
+
+                    let mut row = span;
+                    loop {
+                        let offset = row.offset as usize;
+                        target[row.destination(range.start)]
+                            .copy_from_slice(&contents[offset..offset + row.length as usize]);
+                        if row.next >= range.end {
+                            break;
+                        }
+
+                        row = self.chunks.span(shape, range.end, row.next);
+                    }
+
+                    continue;
+                }
+
+                let stored = self.stored_range(path, index.as_ref(), entry)?;
+                if rows == 1 {
+                    self.chunks.read_chunk(path, stored.start, shape, &range, span, target)?;
+                } else {
+                    for (index, row) in target.chunks_exact_mut(count).enumerate() {
+                        context.check_cancellation()?;
+                        let offset = stored.start + span.offset + index as u64 * self.chunks.chunk_row_bytes;
+                        path.read_range_into(offset, &mut row[span.destination(range.start)])?;
+                    }
+                }
+            }
+        }
+
+        if !bytes.is_empty() {
+            return Err(CheckpointError::InvalidArgument {
+                message: "the byte ranges must exactly fill the destination".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Streams complete inner chunks in grid order, followed by the index. Until the index and all data have been
+    /// written successfully the multipart writer must remain uncommitted.
+    fn write(&self, path: &CheckpointPath, layout: &ZarrArrayLayout, bytes: &[u8]) -> Result<(), CheckpointError> {
+        let mut writer = path.writer()?;
+        let mut index = (self.entries != 0).then(|| ShardIndex::new(self.entries));
+        let mut offset = 0;
+        let mut write_chunk = |chunk: &[u8]| -> Result<(), CheckpointError> {
+            path.context().check_cancellation()?;
+
+            #[cfg(feature = "zstd")]
+            let compressed;
+            #[cfg(feature = "zstd")]
+            let chunk = if let Some(level) = self.level {
+                compressed = encode(chunk, level)
+                    .map_err(|message| CheckpointError::InvalidArray { name: layout.node_name.clone(), message })?;
+                &compressed[..]
+            } else {
+                chunk
+            };
+
+            writer.write_all(chunk).map_err(|error| CheckpointError::from_stream_error(path, error))?;
+            if let Some(index) = &mut index {
+                index.push(offset, chunk.len() as u64);
+                offset += chunk.len() as u64;
+            }
+
+            Ok(())
+        };
+
+        if self.entries == 0 {
+            write_chunk(bytes)?;
+        } else {
+            let addressing = ArrayAddressing::new(ArrayType::new_static(
+                layout.data_type.data_type,
+                layout.grid.chunk_shape.clone(),
+            ))?;
+            let size = self.chunks.chunk_byte_count as usize;
+            let mut chunk = Vec::with_capacity(size);
+            for_each_chunk_range(&addressing, &self.chunks.chunk_shape, |_, range| {
+                chunk.extend_from_slice(&bytes[range.start as usize..range.end as usize]);
+                if chunk.len() == size {
+                    write_chunk(&chunk)?;
+                    chunk.clear();
+                }
+
+                Ok(())
+            })?;
+        }
+
+        if let Some(index) = index {
+            path.context().check_cancellation()?;
+            writer.write_all(&index.encode()).map_err(|error| CheckpointError::from_stream_error(path, error))?;
+        }
+
+        writer.finish()
     }
 }
 
@@ -1265,6 +1960,7 @@ impl ZarrGrid {
     fn read_chunk(
         &self,
         path: &CheckpointPath,
+        base: u64,
         shape: &[usize],
         range: &Range<u64>,
         mut first: ZarrSpan,
@@ -1288,13 +1984,13 @@ impl ZarrGrid {
             }
 
             if first.start == last.start {
-                path.read_range_into(first.offset, &mut bytes[first.destination(range.start)])?;
+                path.read_range_into(base + first.offset, &mut bytes[first.destination(range.start)])?;
             } else {
                 let end = last.offset + last.length;
 
                 // Count the whole read, including gaps between rows, until the last row reaches its destination.
                 let _reservation = Budget::Read.reserve(context, (end - first.offset) as usize)?;
-                let data = path.read_range(first.offset..end)?;
+                let data = path.read_range(base + first.offset..base + end)?;
                 let mut span = first;
                 loop {
                     let source = (span.offset - first.offset) as usize;
@@ -1317,7 +2013,7 @@ impl ZarrGrid {
 
 /// A run of bytes contiguous in both the logical array and one chunk. Logical offsets skip padding, while file offsets
 /// include it.
-#[derive(Clone, Copy)]
+#[derive(Copy, Clone)]
 struct ZarrSpan {
     /// Byte offset of the run in the logical array.
     start: u64,
@@ -1381,8 +2077,7 @@ fn write_arrays<'o>(
             continue;
         }
 
-        // This writer splits only the leading dimension. A non-empty array holds at least one complete chunk, so its
-        // chunk size fits in a host buffer.
+        // This path handles plain chunks split along the leading dimension. The final chunk may need padding.
         let chunk_byte_count = layout.grid.chunk_byte_count as usize;
         if bytes.len() == chunk_byte_count {
             // Let the writer reuse the allocation if converting to logical order already produced the whole chunk.
@@ -1410,9 +2105,17 @@ fn write_arrays<'o>(
     Ok(())
 }
 
+/// Parses an array shape or grid shape without truncating extents on platforms with smaller pointers.
+fn extents(value: Option<&Value>, field: &str) -> Result<Vec<usize>, String> {
+    value
+        .and_then(Value::as_array)
+        .and_then(|extents| extents.iter().map(|extent| usize::try_from(extent.as_u64()?).ok()).collect())
+        .ok_or_else(|| format!("field `{field}` must be an array of non-negative integers"))
+}
+
 /// Encodes group or array metadata as indented JSON for inspection on disk.
 fn encode_metadata(metadata: &Value) -> Vec<u8> {
-    serde_json::to_vec_pretty(metadata).unwrap()
+    to_vec_pretty(metadata).unwrap()
 }
 
 /// Maps a non-empty array name to one child directory as described in [Names](self#names). Escaping a literal `%` keeps
@@ -1445,11 +2148,13 @@ fn encode_node_name(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{read, remove_file};
     use std::path::{Path, PathBuf};
 
     use pretty_assertions::assert_eq;
+    use serde_json::from_slice;
 
-    use ryft_core::{ArrayType, Complex, Layout, StridedLayout, Typed, bf16, f4e2m1fn, f8e4m3fn, f16};
+    use ryft_core::{Complex, Layout, StridedLayout, Typed, bf16, f4e2m1fn, f8e4m3fn, f16};
 
     use crate::statistics::StatisticsReporter;
     use crate::tests::RecordingFileSystem;
@@ -1474,7 +2179,7 @@ mod tests {
 
     /// Reads a local `zarr.json` file independently of the Zarr reader.
     fn read_metadata(path: &Path) -> Value {
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        from_slice(&read(path).unwrap()).unwrap()
     }
 
     /// Replaces the group or array metadata and checks the path and error message reported by the reader.
@@ -1524,6 +2229,147 @@ mod tests {
         let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
         assert_eq!(format.chunk_byte_size(), Some(8));
         assert_eq!(format.with_chunk_byte_size(None), ZarrFormat::new());
+    }
+
+    #[test]
+    fn test_zarr_format_with_chunk_shape() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let rows = Array::matrix(3, 4, (1u8..=12).collect()).unwrap();
+        let scalar = Array::scalar(7u8).unwrap();
+        let format = ZarrFormat::new()
+            .with_chunk_byte_size(Some(6))
+            .with_chunk_shape("rows", [2, 3])
+            .with_preferred_split_axes("rows", [0])
+            .with_chunk_shape("scalar", []);
+        write(format, &directory, &[("rows", rows.clone()), ("scalar", scalar.clone())]).unwrap();
+
+        // Both dimensions have a partial last chunk. Only the logical elements belong in the restored array.
+        assert_eq!(directory.join("rows/c/0/0").read(), Ok(vec![1, 2, 3, 5, 6, 7]));
+        assert_eq!(directory.join("rows/c/1/1").read(), Ok(vec![12, 0, 0, 0, 0, 0]));
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(checkpoint.read("rows"), Ok(rows));
+        assert_eq!(checkpoint.read("scalar"), Ok(scalar));
+
+        let padded = directory.join("padded");
+        let vector = Array::vector(vec![1u8, 2, 3]).unwrap();
+        write(ZarrFormat::new().with_chunk_shape("v", [4]), &padded, &[("v", vector)]).unwrap();
+        assert_eq!(padded.join("v/c/0").read(), Ok(vec![1, 2, 3, 0]));
+    }
+
+    #[test]
+    fn test_zarr_format_with_chunk_shape_invalid() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let arrays = [("v", Array::vector(vec![1u16, 2, 3]).unwrap())];
+        let invalid = Err(CheckpointError::InvalidArray {
+            name: "v".to_string(),
+            message: "the chunk shape must have one positive extent per dimension".to_string(),
+        });
+        assert_eq!(write(ZarrFormat::new().with_chunk_shape("v", []), &directory, &arrays), invalid);
+        assert_eq!(write(ZarrFormat::new().with_chunk_shape("v", [0]), &directory, &arrays), invalid);
+
+        // The target includes padding even though the array itself occupies only six bytes.
+        let format = ZarrFormat::new().with_chunk_shape("v", [4]).with_chunk_byte_size(Some(6));
+        assert_eq!(
+            write(format, &directory, &arrays),
+            Err(CheckpointError::InvalidArray {
+                name: "v".to_string(),
+                message: "the chunk needs 8 bytes but the target allows 6".to_string(),
+            }),
+        );
+        assert_eq!(directory.join("zarr.json").exists(), Ok(false));
+    }
+
+    #[test]
+    fn test_zarr_format_with_shard_shape() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let format = ZarrFormat::new().with_chunk_shape("rows", [2, 4]).with_shard_shape("rows", [4, 8]);
+        let arrays = [ArraySpecification::new("rows", ArrayType::new_static(DataType::U8, [5, 9]))];
+        let layouts = format.prepare_group(&directory, &arrays, &|_| None, false).unwrap();
+        assert_eq!(layouts[0].grid.chunk_shape, [4, 8]);
+        assert!(layouts[0].encoding.is_some());
+
+        let format = format.with_shard_shape("rows", [3, 8]);
+        assert_eq!(
+            format.write(&directory, &arrays, &mut |_| unreachable!()),
+            Err(CheckpointError::InvalidArray {
+                name: "rows".to_string(),
+                message: "each shard extent must be a multiple of the corresponding chunk extent".to_string(),
+            }),
+        );
+        assert_eq!(directory.join("zarr.json").exists(), Ok(false));
+    }
+
+    #[test]
+    fn test_zarr_format_with_preferred_split_axes() {
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(16)).with_preferred_split_axes("x", [1, 0]);
+        let columns = format.chunk_grid("x", &[4, 8], DataType::U16, 64, || None).unwrap();
+        let rows = format.chunk_grid("y", &[4, 8], DataType::U16, 64, || None).unwrap();
+        assert_eq!(columns.chunk_shape, [4, 2]);
+        assert_eq!(rows.chunk_shape, [1, 8]);
+
+        // The next axis matters only when a single column no longer fits.
+        let format = format.with_chunk_byte_size(Some(6));
+        let grid = format.chunk_grid("x", &[4, 8], DataType::U16, 64, || None).unwrap();
+        assert_eq!(grid.chunk_shape, [3, 1]);
+        let empty = format.chunk_grid("x", &[0, 8], DataType::U16, 0, || None).unwrap();
+        assert_eq!(empty.chunk_shape, [1, 8]);
+    }
+
+    #[test]
+    fn test_zarr_format_with_preferred_split_axes_invalid() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let arrays = [("v", Array::vector(vec![1u16, 2, 3]).unwrap())];
+        assert_eq!(
+            write(ZarrFormat::new().with_preferred_split_axes("v", [1]), &directory, &arrays),
+            Err(CheckpointError::InvalidArray {
+                name: "v".to_string(),
+                message: "split axis `1` is out of bounds for rank 1".to_string(),
+            }),
+        );
+        assert_eq!(
+            write(ZarrFormat::new().with_preferred_split_axes("v", [0, 0]), &directory, &arrays),
+            Err(CheckpointError::InvalidArray {
+                name: "v".to_string(),
+                message: "split axis `0` appears more than once".to_string(),
+            }),
+        );
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(1)).with_preferred_split_axes("v", [0]);
+        assert_eq!(
+            write(format, &directory, &arrays),
+            Err(CheckpointError::InvalidArray {
+                name: "v".to_string(),
+                message: "the chunk needs 2 bytes but the target allows 1".to_string(),
+            }),
+        );
+        assert_eq!(directory.join("zarr.json").exists(), Ok(false));
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zarr_format_with_zstd() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let arrays = [("v", Array::vector(vec![1u8, 2, 3]).unwrap())];
+        assert_eq!(
+            write(ZarrFormat::new().with_zstd(23), &directory, &arrays),
+            Err(CheckpointError::InvalidArgument {
+                message: "expected a Zstandard compression level in `-131072..=22`, got `23`".to_string(),
+            }),
+        );
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(3));
+        let directory = directory.with_context(&context);
+        let bytes = 3 + encoded_bound(3);
+        assert_eq!(
+            write(ZarrFormat::new().with_zstd(0), &directory, &arrays),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("writing array `v` needs {bytes} bytes but the write limit allows 3"),
+            }),
+        );
+        assert_eq!(directory.join("zarr.json").exists(), Ok(false));
     }
 
     #[test]
@@ -1579,10 +2425,10 @@ mod tests {
 
         // Each array fits in one chunk. The matrix key has two coordinates and the rank-0 key has none.
         assert_eq!(
-            std::fs::read(temporary.path().join("$.weights").join("c").join("0").join("0")).unwrap(),
+            read(temporary.path().join("$.weights").join("c").join("0").join("0")).unwrap(),
             [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
         );
-        assert_eq!(std::fs::read(temporary.path().join("$.step").join("c")).unwrap(), 7i64.to_le_bytes().to_vec());
+        assert_eq!(read(temporary.path().join("$.step").join("c")).unwrap(), 7i64.to_le_bytes().to_vec());
     }
 
     #[test]
@@ -1689,7 +2535,7 @@ mod tests {
         assert!(sequential_writes.iter().all(|(_, thread)| *thread == thread::current().id()));
         for (path, _) in &sequential_writes {
             let path = path.strip_prefix(temporary.path().join("sequential")).unwrap();
-            assert_eq!(std::fs::read(root.join(path)).unwrap(), std::fs::read(directory.path().join(path)).unwrap());
+            assert_eq!(read(root.join(path)).unwrap(), read(directory.path().join(path)).unwrap());
         }
 
         // A worker failure must reach the caller even when all other writes succeed.
@@ -1858,12 +2704,43 @@ mod tests {
     }
 
     #[test]
+    fn test_zarr_format_for_subtree() {
+        let prefix = ParameterPath::root().tuple_index(1);
+        let format = ZarrFormat::new();
+        assert!(format.for_subtree(&prefix).is_none());
+
+        // A similarly named sibling and settings for the root do not apply to the staged subtree.
+        let format = format
+            .with_chunk_shape("$", [7])
+            .with_chunk_shape("$.10", [5])
+            .with_chunk_shape("$.1", [2])
+            .with_shard_shape("$.1", [4])
+            .with_preferred_split_axes("$.1[0]", [1, 0])
+            .with_chunk_byte_size(Some(8));
+        let expected = ZarrFormat::new()
+            .with_chunk_shape("$", [2])
+            .with_shard_shape("$", [4])
+            .with_preferred_split_axes("$[0]", [1, 0])
+            .with_chunk_byte_size(Some(8));
+        assert_eq!(format.for_subtree(&prefix).unwrap().distributed_write_key(), expected.distributed_write_key());
+    }
+
+    #[test]
     fn test_zarr_format_distributed_write_key() {
         let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
         let key = format.distributed_write_key();
         assert_ne!(key, ZarrFormat::new().distributed_write_key());
-        assert_ne!(key, format.with_chunk_byte_size(Some(4)).distributed_write_key());
+        assert_ne!(key, format.clone().with_chunk_byte_size(Some(4)).distributed_write_key());
+        assert_ne!(key, format.clone().with_chunk_shape("x", [2]).distributed_write_key());
+        assert_ne!(key, format.clone().with_shard_shape("x", [4]).distributed_write_key());
+        assert_ne!(key, format.clone().with_preferred_split_axes("x", [0]).distributed_write_key());
+        #[cfg(feature = "zstd")]
+        assert_ne!(key, format.clone().with_zstd(1).distributed_write_key());
         assert_eq!(key, format.with_write_concurrency(1).distributed_write_key());
+
+        let first = ZarrFormat::new().with_chunk_shape("x", [2]).with_chunk_shape("y", [4]);
+        let second = ZarrFormat::new().with_chunk_shape("y", [4]).with_chunk_shape("x", [2]);
+        assert_eq!(first.distributed_write_key(), second.distributed_write_key());
     }
 
     #[test]
@@ -1938,6 +2815,61 @@ mod tests {
         assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
     }
 
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_format_shard_writer_indexed() {
+        // The four-byte shard has two two-byte chunks and a 36-byte index. Leave one more byte for multipart uploads.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(43));
+        let directory = test_object_store_root().with_context(&context);
+        let format = ZarrFormat::new().with_chunk_shape("rows", [2]).with_shard_shape("rows", [4]);
+        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
+        let mut writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(writer.write_scratch_bytes(0), 43);
+
+        // Release each complete object immediately. An interrupted shard must leave no visible partial data.
+        writer.write_at(0, 0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(Budget::Write.limit(&context), 43);
+        assert_eq!(directory.join("rows/c/0").size(), Ok(40));
+        writer.write_at(0, 4, &[5, 6]).unwrap();
+        assert_eq!(Budget::Write.limit(&context), 1);
+        assert_eq!(
+            writer.finish(),
+            Err(CheckpointError::InvalidArgument { message: "sequential Zarr chunk is missing 2 bytes".to_string() }),
+        );
+        assert_eq!(Budget::Write.limit(&context), 43);
+        assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
+    }
+
+    #[test]
+    fn test_zarr_shard_writer_write_scratch_bytes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let format = ZarrFormat::new().with_chunk_shape("a", [2]).with_shard_shape("a", [4]);
+        let arrays = [ArrayDescriptor::new("a", DataType::U8, [4], 0..4)];
+        let writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(writer.write_scratch_bytes(0), 4 + 2 + 36);
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_shard_writer_write_scratch_bytes_multipart() {
+        let capacity = 24 << 20;
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(capacity));
+        let directory = test_object_store_root().with_context(&context);
+        let format = ZarrFormat::new().with_chunk_shape("a", [1 << 20]).with_shard_shape("a", [16 << 20]);
+        let arrays = [ArrayDescriptor::new("a", DataType::U8, [16 << 20], 0..16 << 20)];
+        let writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+
+        let input = capacity - writer.write_scratch_bytes(0);
+        assert!(input > 1 << 20);
+        // Retain the transfer while the encoder starts the upload.
+        let _download = Budget::Write.reserve(&context, input).unwrap();
+
+        // Hold the padded object, inner chunk and index while measuring the remaining upload space.
+        let _encoding = Budget::Write.reserve(&context, (17 << 20) + 260).unwrap();
+        assert_eq!(Budget::Write.limit(&context), 5 << 20);
+    }
+
     #[test]
     fn test_zarr_format_write_from_checkpoint() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1977,6 +2909,33 @@ mod tests {
         let restored = format.open(&local).unwrap();
         assert_eq!(restored.arrays(), checkpoint.arrays());
         assert_eq!(restored.read("rows"), Ok(rows));
+    }
+
+    #[test]
+    fn test_zarr_format_write_from_checkpoint_indexed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = CheckpointPath::from(temporary.path().join("source"));
+        let destination = CheckpointPath::from(temporary.path().join("destination"));
+        let rows = Array::matrix(5, 9, (0u8..45).collect::<Vec<_>>()).unwrap();
+        write(ZarrFormat::new(), &source, &[("rows", rows.clone())]).unwrap();
+        let checkpoint = ZarrCheckpoint::open(&source).unwrap();
+
+        // Split 15 logical chunks between four objects. Neither dimension divides evenly into shards.
+        let format = ZarrFormat::new().with_chunk_shape("rows", [2, 2]).with_shard_shape("rows", [4, 6]);
+        for process in [2, 0] {
+            let options = MultiprocessingOptions::new(process, 3).unwrap().with_participants([0, 2]).unwrap();
+            format.write_from_checkpoint(&destination, &checkpoint, 1, &options).unwrap();
+
+            for row in 0..2 {
+                let path = destination.join(format!("rows/c/{row}"));
+                assert_eq!(path.join("0").exists(), Ok(process == 0));
+                assert_eq!(path.join("1").exists(), Ok(true));
+                assert_eq!(path.join("2").exists(), Ok(false));
+            }
+        }
+
+        let checkpoint = ZarrCheckpoint::open(&destination).unwrap();
+        assert_eq!(checkpoint.read("rows"), Ok(rows));
     }
 
     #[cfg(feature = "object-store")]
@@ -2117,13 +3076,13 @@ mod tests {
             "the chunk shape must have one positive extent per dimension",
         );
 
-        // Direct range reads require a single little-endian bytes codec and no storage transformers.
+        // Reject unsupported codecs and storage transformers before reading any data.
         let mut transformed = original.clone();
         transformed["storage_transformers"] = json!({});
         check_invalid_metadata(&directory, &path, &transformed, "storage transformers are not supported");
         let mut encoded = original;
-        encoded["codecs"] = json!([{"name": "bytes"}, {"name": "zstd"}]);
-        check_invalid_metadata(&directory, &path, &encoded, "unsupported codec `zstd`");
+        encoded["codecs"] = json!([{"name": "bytes"}, {"name": "unknown"}]);
+        check_invalid_metadata(&directory, &path, &encoded, "unsupported codec `unknown`");
         encoded["codecs"] = json!([]);
         check_invalid_metadata(&directory, &path, &encoded, "exactly one `bytes` codec is supported");
         encoded["codecs"] = json!([{"name": "bytes", "configuration": {"endian": "big"}}]);
@@ -2134,12 +3093,48 @@ mod tests {
         encoded["chunk_key_encoding"] = json!({"name": "default"});
         path.write(&encode_metadata(&encoded)).unwrap();
         let chunk = temporary.path().join("a").join("c").join("0");
-        std::fs::remove_file(&chunk).unwrap();
+        remove_file(&chunk).unwrap();
         let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
         assert!(matches!(
             checkpoint.read("a"),
             Err(CheckpointError::Io { path, .. }) if path == chunk.display().to_string(),
         ));
+    }
+
+    #[test]
+    fn test_zarr_checkpoint_open_invalid_codecs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let path = directory.join("v/zarr.json");
+        let format = ZarrFormat::new().with_chunk_shape("v", [2]).with_shard_shape("v", [4]);
+        write(format, &directory, &[("v", Array::vector(vec![1u8, 2]).unwrap())]).unwrap();
+
+        let mut metadata = read_metadata(path.path());
+        metadata["codecs"][0]["configuration"]["index_location"] = json!("start");
+        check_invalid_metadata(
+            &directory,
+            &path,
+            &metadata,
+            "expected a trailing little-endian shard index with a CRC32C checksum",
+        );
+
+        metadata["codecs"][0]["configuration"]["index_location"] = json!("end");
+        metadata["codecs"][0]["configuration"]["codecs"] = json!([{"name": "bytes"}, {"name": "unknown"}]);
+        check_invalid_metadata(&directory, &path, &metadata, "unsupported codec `unknown`");
+
+        #[cfg(not(feature = "zstd"))]
+        {
+            metadata["codecs"] = json!([{"name": "bytes"}, {"name": "zstd", "configuration": {"level": 3}}]);
+            check_invalid_metadata(
+                &directory,
+                &path,
+                &metadata,
+                "reading Zstandard chunks requires the `zstd` feature",
+            );
+        }
+
+        metadata["codecs"] = json!([{"name": "bytes"}, {"name": "zstd"}, {"name": "crc32c"}]);
+        check_invalid_metadata(&directory, &path, &metadata, "unsupported Zarr codec chain");
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -2154,6 +3149,19 @@ mod tests {
         // An array can fit even though its padded chunk does not. Reject the overflow before any chunk reads.
         metadata["chunk_grid"]["configuration"]["chunk_shape"] = json!([1u64 << 62]);
         check_invalid_metadata(&directory, &path, &metadata, "chunk byte count overflows");
+    }
+
+    #[test]
+    fn test_zarr_checkpoint_read_scratch_bytes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let format = ZarrFormat::new().with_shard_shape("empty", [2]).with_shard_shape("a", [2]);
+        let empty = Array::vector(Vec::<u8>::new()).unwrap();
+        let values = Array::vector(vec![1u8]).unwrap();
+        write(format, &directory, &[("empty", empty), ("a", values)]).unwrap();
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(checkpoint.read_scratch_bytes("empty"), 0);
+        assert_eq!(checkpoint.read_scratch_bytes("a"), 36 + 2 * size_of::<usize>());
     }
 
     #[test]
@@ -2231,6 +3239,81 @@ mod tests {
     }
 
     #[test]
+    fn test_zarr_checkpoint_read_bytes_indexed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let rows = Array::matrix(3, 5, (1u8..=15).collect::<Vec<_>>()).unwrap();
+        let format = ZarrFormat::new().with_chunk_shape("rows", [2, 2]).with_shard_shape("rows", [4, 4]);
+        write(format, &directory, &[("rows", rows)]).unwrap();
+
+        // One index covers four padded chunks. Reading part of two adjacent chunks fetches that index only once.
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        let shard = directory.join("rows/c/0/0");
+        let path = shard.path().to_path_buf();
+        assert_eq!(checkpoint.read_bytes("rows", 1..3), Ok(vec![2, 3]));
+        assert_eq!(filesystem.take_reads(), vec![(path.clone(), 16..84), (path.clone(), 1..2), (path, 4..5)]);
+
+        let limit = checkpoint.read_scratch_bytes("rows");
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(limit));
+        let checkpoint = ZarrCheckpoint::open(&directory.with_context(&context)).unwrap();
+        let mut output = [0; 5];
+        checkpoint.read_ranges_into("rows", &mut [3..6, 13..15].into_iter(), &mut output).unwrap();
+        assert_eq!(output, [4, 5, 6, 14, 15]);
+        assert_eq!(Budget::Read.limit(&context), limit);
+
+        let mut bytes = shard.read().unwrap();
+        bytes[16] ^= 1;
+        shard.write(&bytes).unwrap();
+        assert_eq!(
+            checkpoint.read_bytes("rows", 0..1),
+            Err(CheckpointError::InvalidFile {
+                path: shard.to_string(),
+                message: "invalid Zarr shard index checksum".to_string(),
+            }),
+        );
+        assert_eq!(Budget::Read.limit(&context), limit);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zarr_checkpoint_read_bytes_compressed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let values = (1u16..=30).collect::<Vec<_>>();
+        let stack = Array::from_elements(ArrayType::new_static(DataType::U16, [2, 3, 5]), &values).unwrap();
+        let bytes = little_endian_bytes(&stack).unwrap();
+        let step = Array::scalar(7u32).unwrap();
+        let empty = Array::vector::<u8>(vec![]).unwrap();
+        let format = ZarrFormat::new()
+            .with_chunk_shape("stack", [1, 2, 3])
+            .with_shard_shape("stack", [2, 4, 3])
+            .with_zstd(3);
+        write(format, &directory, &[("stack", stack.clone()), ("step", step.clone()), ("empty", empty.clone())])
+            .unwrap();
+
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(checkpoint.read("step"), Ok(step));
+        assert_eq!(checkpoint.read("empty"), Ok(empty));
+        assert_eq!(checkpoint.array("stack").unwrap().byte_count(), 60);
+        for range in [0..60, 3..9, 7..25, 16..47, 27..32, 29..59, 57..60] {
+            let expected = &bytes[range.start as usize..range.end as usize];
+            assert_eq!(checkpoint.read_bytes("stack", range).unwrap(), expected);
+        }
+
+        let path = directory.join("step/c");
+        let frame = path.read().unwrap();
+        path.write(&frame[..frame.len() - 1]).unwrap();
+        assert_eq!(
+            checkpoint.read_bytes("step", 1..2),
+            Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: "expected exactly one complete Zstandard frame per chunk".to_string(),
+            }),
+        );
+    }
+
+    #[test]
     fn test_zarr_checkpoint_read_ranges_into() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
@@ -2275,6 +3358,25 @@ mod tests {
         });
         assert_eq!(checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 11]), mismatch);
         assert_eq!(checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 13]), mismatch);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zarr_checkpoint_read_ranges_into_columns() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let matrix = Array::matrix(5, 6, (0u8..30).collect()).unwrap();
+        let format = ZarrFormat::new().with_chunk_shape("w", [3, 2]).with_shard_shape("w", [6, 6]).with_zstd(1);
+        write(format, &directory, &[("w", matrix)]).unwrap();
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+
+        // Each group of rows crosses two frames. Read the index once and each frame just once.
+        let mut ranges = (0..5).map(|row| row * 6 + 1..row * 6 + 4);
+        let mut output = [0; 15];
+        checkpoint.read_ranges_into("w", &mut ranges, &mut output).unwrap();
+        assert_eq!(output, [1, 2, 3, 7, 8, 9, 13, 14, 15, 19, 20, 21, 25, 26, 27]);
+        assert_eq!(filesystem.take_reads().len(), 5);
     }
 
     #[test]

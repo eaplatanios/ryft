@@ -6,6 +6,11 @@
 //! selected columns from several rows into one buffer. If the arrays come with a `model.safetensors.index.json` file,
 //! open that file with [`IndexedSafetensorsCheckpoint`] to use the same functions across shards.
 //!
+//! On remote storage, one request for two nearby rows can cost less than two exact reads. The file system can
+//! [limit the extra bytes](crate::FileSystem::maximum_extra_read_bytes) allowed per call. The reader uses the
+//! [read budget](crate::MemoryLimits) for the combined buffer and copies only the requested bytes to the destination.
+//! By default, the reader skips every gap.
+//!
 //! The first eight bytes encode the JSON header's length as an unsigned little-endian integer. The header maps array
 //! names to data type tags, shapes and byte ranges relative to the data section that follows. The reserved key
 //! `__metadata__` can hold a map of strings to strings.
@@ -24,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Formatter;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::iter::once;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
@@ -34,7 +40,7 @@ use serde::de::{Error as DeserializationError, MapAccess, Visitor};
 use ryft_core::{Array, Typed};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, write_little_endian_bytes};
-use crate::filesystems::{read_buffer, read_ranges};
+use crate::filesystems::{read_buffer, read_range_batches, read_ranges};
 use crate::formats::{read_array_range, validate_shard_write};
 use crate::paths::is_child_name;
 use crate::{
@@ -247,22 +253,18 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         &self.metadata
     }
 
-    /// Reads validated file offsets directly into the destination. Keep single reads on the streaming path and lock a
-    /// shared cursor only once per batch.
-    fn read_file_ranges(&self, ranges: &[Range<u64>], bytes: &mut [u8]) -> Result<(), CheckpointError> {
-        let mut offsets = ranges.iter().cloned();
+    /// Advances the caller's iterator outside the cursor lock. A path can gather ranges in parallel and share
+    /// one allowance for gaps across the entire call.
+    fn read_file_ranges(
+        &self,
+        ranges: impl Iterator<Item = Result<Range<u64>, CheckpointError>>,
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
         match &self.reader {
-            SafetensorsReader::Path(path) => {
-                path.context().check_cancellation()?;
-                if ranges.len() == 1 {
-                    path.read_range_into(ranges[0].start, bytes)
-                } else {
-                    path.read_ranges_into(&mut offsets, bytes)
-                }
-            }
-            SafetensorsReader::Cursor(reader) => {
+            SafetensorsReader::Path(path) => path.read_validated_ranges_into(ranges, bytes),
+            SafetensorsReader::Cursor(reader) => read_range_batches(ranges, bytes, |batch, destination| {
                 let mut reader = reader.lock().expect("the checkpoint reader lock was poisoned");
-                for request in read_ranges(Path::new(&self.source), &mut offsets, bytes) {
+                for request in read_ranges(Path::new(&self.source), &mut batch.iter().cloned(), destination) {
                     let (range, buffer) = request?;
                     reader
                         .seek(SeekFrom::Start(range.start))
@@ -270,7 +272,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
                         .map_err(|error| CheckpointError::from_stream_error(&self.source, error))?;
                 }
                 Ok(())
-            }
+            }),
         }
     }
 }
@@ -294,7 +296,7 @@ impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
         if byte_count != 0 {
             let offset = self.data_offset + descriptor.byte_range().start;
             let range = offset + byte_range.start..offset + byte_range.end;
-            self.read_file_ranges(std::slice::from_ref(&range), &mut bytes)?;
+            self.read_file_ranges(once(Ok(range)), &mut bytes)?;
         }
 
         Ok(bytes)
@@ -304,53 +306,20 @@ impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
         &self,
         name: &str,
         ranges: &mut dyn Iterator<Item = Range<u64>>,
-        mut bytes: &mut [u8],
+        bytes: &mut [u8],
     ) -> Result<(), CheckpointError> {
         let array = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         let offset = self.data_offset + array.byte_range().start;
 
-        // Validate before adding the file offset so a range cannot reach the next array. A 4 KiB table keeps memory
-        // bounded even for millions of rows and lets us advance the caller's iterator outside the cursor lock.
-        let mut batch = [const { 0..0 }; 256];
-        let mut ranges = ranges.fuse();
-        loop {
-            let mut count = 0;
-            let mut length = 0;
-            while count < batch.len()
-                && let Some(range) = ranges.next()
-            {
-                let size = array.validate_read_range(&range)?;
-                if size == 0 {
-                    continue;
-                }
+        // Validate relative bounds before adding the file offset so a range cannot reach the next array.
+        let ranges = ranges.filter_map(|range| {
+            array
+                .validate_read_range(&range)
+                .map(|size| (size != 0).then(|| offset + range.start..offset + range.end))
+                .transpose()
+        });
 
-                length += size;
-                if length > bytes.len() {
-                    return Err(CheckpointError::InvalidArgument {
-                        message: "the byte ranges must exactly fill the destination".to_string(),
-                    });
-                }
-
-                batch[count] = offset + range.start..offset + range.end;
-                count += 1;
-            }
-
-            if count == 0 {
-                break;
-            }
-
-            let (destination, rest) = bytes.split_at_mut(length);
-            self.read_file_ranges(&batch[..count], destination)?;
-            bytes = rest;
-        }
-
-        if !bytes.is_empty() {
-            return Err(CheckpointError::InvalidArgument {
-                message: "the byte ranges must exactly fill the destination".to_string(),
-            });
-        }
-
-        Ok(())
+        self.read_file_ranges(ranges, bytes)
     }
 }
 
@@ -358,8 +327,8 @@ impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
 ///
 /// Open the index file (usually `model.safetensors.index.json`) to validate all the shard headers without reading any
 /// array elements. Each array belongs to one shard. [`ArrayDescriptor::byte_range`] refers to the concatenation of
-/// the shards' data sections in file name order. Reads remain relative to the named array, so a slice reads only the
-/// requested bytes from its shard. Keep the files unchanged until all reads finish.
+/// the shards' data sections in file name order. Reads remain relative to the named array, so a slice reads from
+/// just one shard. Keep the files unchanged until all reads finish.
 #[derive(Debug)]
 pub struct IndexedSafetensorsCheckpoint {
     /// Shards in file name order, with their original file offsets.
@@ -943,7 +912,13 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
+    #[cfg(feature = "object-store")]
+    use std::sync::mpsc::sync_channel;
+
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "object-store")]
+    use object_store::memory::InMemory;
 
     use ryft_core::{ArrayType, DataType, ProgramError, TypeError, f4e2m1fn};
 
@@ -951,9 +926,15 @@ mod tests {
     use crate::tests::RecordingFileSystem;
 
     #[cfg(feature = "object-store")]
-    use crate::MemoryLimits;
+    use crate::filesystems::RANGE_BATCH_SIZE;
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
+    #[cfg(feature = "object-store")]
+    use crate::memory::Budget;
+    #[cfg(feature = "object-store")]
+    use crate::statistics::StatisticsReporter;
+    #[cfg(feature = "object-store")]
+    use crate::{CheckpointOperation, MemoryLimits, ObjectStoreFileSystem};
 
     use super::*;
 
@@ -972,6 +953,40 @@ mod tests {
             SafetensorsCheckpoint::from_reader(reader, "memory"),
             Err(CheckpointError::InvalidArray { name, message }) if name == "a" && message == expected,
         ));
+    }
+
+    /// Checks the gathered bytes and returns the data request count, transferred bytes and peak scratch space.
+    #[cfg(feature = "object-store")]
+    fn measure_remote_read(
+        maximum_extra_read_bytes: usize,
+        read_budget: usize,
+        mut ranges: impl Iterator<Item = Range<u64>>,
+        expected: &[u8],
+    ) -> (u64, u64, usize) {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new()))
+            .unwrap()
+            .with_maximum_extra_read_bytes(maximum_extra_read_bytes);
+        let path = CheckpointPath::new(Arc::new(filesystem), "model.safetensors");
+        let header = r#"{"a":{"dtype":"U8","shape":[16],"data_offsets":[0,16]}}"#;
+        path.write(&file_bytes(header, b"0123456789abcdef")).unwrap();
+
+        let (sender, receiver) = sync_channel(1);
+        let statistics = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let limits = MemoryLimits::new().with_read_bytes(read_budget);
+        let mut bytes = vec![0; expected.len()];
+        let offset = statistics
+            .measure(CheckpointOperation::Load, None, &limits, |context| {
+                let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path.with_context(context))?;
+                checkpoint.read_ranges_into("a", &mut ranges, &mut bytes)?;
+                assert_eq!(Budget::Read.limit(context), read_budget);
+                Ok(checkpoint.data_offset())
+            })
+            .unwrap();
+        assert_eq!(bytes, expected);
+
+        // Opening the file reads the header length and then the JSON.
+        let report = receiver.try_recv().unwrap();
+        (report.read_requests() - 2, report.bytes_read() - offset, report.peak_reserved_bytes())
     }
 
     #[test]
@@ -1197,6 +1212,26 @@ mod tests {
             Err(CheckpointError::UnknownArray { name: "missing".to_string() }),
         );
         assert!(filesystem.take_reads().is_empty());
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_safetensors_checkpoint_read_ranges_into_nearby() {
+        // The first two gaps cost three bytes together. The last range goes backwards and must keep its position.
+        let ranges = [0..2, 4..6, 7..8, 8..9, 13..14, 3..5];
+        let expected = b"014578d34";
+        assert_eq!(measure_remote_read(0, 12, ranges.clone().into_iter(), expected), (5, 9, 0));
+        assert_eq!(measure_remote_read(3, 12, ranges.clone().into_iter(), expected), (3, 12, 12));
+
+        // A tighter read budget limits the gaps further or falls back to reading directly into the destination.
+        assert_eq!(measure_remote_read(3, 11, ranges.clone().into_iter(), expected), (4, 11, 11));
+        assert_eq!(measure_remote_read(3, 9, ranges.into_iter(), expected), (5, 9, 0));
+
+        // The second batch cannot spend the first batch's allowance again.
+        let count = RANGE_BATCH_SIZE + 2;
+        let ranges = [0..1, 2..3].into_iter().cycle().take(count);
+        let expected = b"02".repeat(count / 2);
+        assert_eq!(measure_remote_read(1, 512, ranges, &expected), (257, 259, 257));
     }
 
     #[test]

@@ -26,7 +26,9 @@ Both APIs can [save and load in the background](#saving-and-loading-in-the-backg
 together](#saving-and-loading-named-values). You can also [limit host memory](#limiting-and-measuring-transfers), [save
 across several processes](#saving-sharded-arrays), [restore on a different mesh](#restoring-sharded-arrays) and [resume
 after an interruption](#preemption-and-restart). You can [resize arrays](#changing-shapes-and-placement) on load or
-[edit individual entries](#saving-in-stages-and-editing-a-checkpoint).
+[edit individual entries](#saving-in-stages-and-editing-a-checkpoint). For large checkpoints, you can also
+[choose a Zarr layout](#choosing-a-zarr-layout) to match the slices you read. If durable saves are too far apart,
+[replicate local snapshots](#recovering-between-durable-saves) to limit how much work you repeat.
 
 ## Example
 
@@ -151,6 +153,27 @@ If you pass `state.clone()` to `save_async`, the XLA arrays share their device b
 can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
 memory usage.
+
+To release selected device buffers before submitting a save, stage a clone with the same `XlaArrayHandler` you used to
+construct the context. This example prioritizes parameters that the next update will donate. The application supplies
+`will_donate`.
+
+```rust
+let snapshot = arrays.stage_for_save(state.clone(), context.memory_limits(), |path, _| {
+    if will_donate(path) { 1 } else { 0 }
+})?;
+let mut response = context.save_async(&path, snapshot, SaveOptions::new())?;
+```
+
+Staging blocks the caller while it copies the selected parameters to host memory. Higher scores go first and zero skips
+the parameter. Each parameter's local shards must fit the handler's transfer size. Together, the staged copies must fit
+the configured write and transfer limits. They belong to the returned snapshot and stay live through the save.
+Parameters that do not fit or have no supported host placement keep sharing their device buffers. Staging happens before
+distributed assignment, so it can copy replicas that the save would otherwise skip.
+
+`XlaArrayHandler::with_pinned_staging(true)` requests pinned host memory. During a streamed save, Ryft reuses one
+download buffer per tile and falls back to ordinary host memory if the device cannot register it for direct access.
+Even after cancellation, Ryft waits for an outstanding copy before releasing the buffer and its reservation.
 
 If memory is tight, use `save` or wait for the worker before starting the next step. For `context.save_async`, call
 `response.result(None)?`. For `checkpointer.save_async`, call `checkpointer.wait()?`. A background load can allocate
@@ -328,8 +351,12 @@ replaces an entire named entry. To remove the last entry, use `context.delete` o
 Both forms copy every untouched entry byte for byte, including all of its chunks. Keep the source available until
 the edit completes. On object stores, publication also copies staged files into the final generation. If an object
 is also a directory prefix, as with `state/a` and `state/a/b`, Ryft rejects the copy to avoid losing an object.
-When using multiple prefixes in the same store, share the underlying `Arc` so Ryft can recognize nested destinations.
-Separate clients for the same bucket appear as distinct stores.
+
+Ryft recognizes two views of the same object store when they share an `Arc`. If you open separate clients for the
+same bucket, give both views the same identifier with `ObjectStoreFileSystem::with_storage_id("s3://my-bucket")`.
+Choose a unique name for the storage root, excluding any key prefix. Include the endpoint if bucket names can repeat.
+Ryft compares identifiers literally. Without a shared handle or matching identifiers, it cannot detect a destination
+nested inside the source across clients.
 
 Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local lock or
 with a conditional object-store update. If another editor publishes first, the stale edit fails. One grouped read
@@ -373,12 +400,14 @@ The `ryft-checkpoints` crate enables only `safetensors` by default and depends o
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
   Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
   To use a cloud backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
-- `zarr` stores each structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with one array per
-  parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
+- `zarr` stores each structure in a [Zarr](https://zarr.dev/) version 3 group with one array per parameter.
+  You can choose a chunk shape for each array and group several chunks into one indexed storage shard.
+- `zstd` enables `zarr` and adds Zstandard compression. The writer leaves chunks uncompressed unless you call
+  `ZarrFormat::with_zstd`. Reading compressed chunks also requires this feature.
 
 The `ryft` crate enables `checkpoints` and `xla` by default. Together they expose `ryft::checkpoints` with safetensors
-support, the XLA array handler and the process barrier. Enable `object-store` or `zarr` for the corresponding storage
-options.
+support, the XLA array handler and the process barrier. The `object-store`, `zarr` and `zstd` features have the same
+names in both crates.
 
 On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step
 (i.e., `PublicationMode::AtomicRename`). Object stores cannot rename directories atomically, so Ryft writes a commit
@@ -394,9 +423,52 @@ On an object store, `ObjectStoreFileSystem::with_concurrency` sets the maximum n
 batch and object copies per rename. The default is eight. Set it to one for sequential reads and copies. Each call has
 its own limit, even when several calls share the same store.
 
+For nearby ranges on a remote store, you can trade a few extra bytes for fewer requests. With
+`ObjectStoreFileSystem::with_maximum_extra_read_bytes(4096)`, `CheckpointPath::read_ranges_into` can fetch up to
+4 KiB of gaps across all batches in one call. Safetensors uses this same allowance for a whole gather. Ryft counts
+the extra bytes in the transfer report and charges the combined buffer to the read budget. If the buffer would
+exceed the budget, Ryft reads the requested ranges directly. Leave the allowance at zero for sparse access.
+
 When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
 batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into`
 also accepts iterators that borrow data local to the calling thread.
+
+## Choosing a Zarr Layout
+
+Suppose you often read 128 rows at a time from a matrix of 1,024 columns. A chunk of 128 × 1,024 elements lets you
+read an aligned batch in one request. If that creates too many files, pack four chunks per storage shard. This example
+also enables compression with the `zstd` feature. Pass the resulting format to `ParameterizedHandler::new`.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{HostArrayHandler, ParameterizedHandler, ZarrFormat};
+
+let format = ZarrFormat::new()
+    .with_chunk_shape("$.weights", [128, 1024])
+    .with_shard_shape("$.weights", [512, 1024])
+    .with_zstd(3);
+let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(format));
+```
+
+Use the final parameter name, including the leading `$`. For example, if you stage a layer under `$.model`, configure
+its weights as `$.model.weights`. Ryft uses that layout both when staging the layer and when assembling the checkpoint.
+You can still read the staged layer with its original structure.
+
+To choose chunks by size, set `with_chunk_byte_size(Some(bytes))`. The default split keeps whole rows. To split columns
+first, then rows if a single column is too large, add `with_preferred_split_axes("$.weights", [1, 0])`. An explicit
+chunk shape takes precedence. Both explicit shapes and preferred axes must meet the byte target, including edge padding.
+
+A storage shard groups chunks of **one array**. It is independent of the slices held by XLA devices. Each shard extent
+must be a multiple of the chunk extent. Ryft writes a little-endian index and a CRC32C checksum at the end of each
+`sharding_indexed` object. The reader fetches that index and the ranges it needs. With compression, it decodes each
+intersecting chunk in full, even for one element. The writer pads edges with zeros. Missing data inside the array
+causes a read error, even when the Zarr metadata specifies a fill value.
+
+When saving an indexed shard, allow space for one padded storage object, its index, one inner chunk and any compressed
+output. The input transfer and a multipart upload can overlap with these buffers. On load, the read budget covers index
+validation and one compressed and decoded chunk alongside any conversion or upload buffer. Expanding an empty array
+uses only the fill value and needs no decoder space. Logical byte offsets stay the same across layouts.
 
 ## Limiting and Measuring Transfers
 
@@ -423,21 +495,26 @@ let context = Context::default().with_memory_limits(limits).with_statistics_repo
 });
 ```
 
-The limits cover temporary array payloads managed by Ryft, including conversion buffers and multipart uploads. They
-exclude the original state, restored outputs, metadata, device memory and allocations inside third-party libraries.
-Custom handlers manage their own buffers. Ryft splits a transfer when possible and returns an error if even one required
-unit cannot fit. With a finite write limit, writers take turns holding temporary buffers and Zarr writes chunks
-sequentially.
-
 The callback receives one report for the operation, including a skipped step or an error. It can run on a worker thread.
 The byte and request counts describe logical file transfers and exclude storage retries. Compare `barrier_time()`,
 `publication_time()` and `retention_time()` to see where a save spent time. These intervals can overlap. Each operation
 reports its own time waiting for other processes, even when several operations share the same `MultiprocessingOptions`.
 
-If you write a custom handler, derive file paths from the directory Ryft gives you. These paths share its
-`CheckpointOperationContext`, so file transfers on helper threads count toward the same report. Between chunks, call
-`directory.context().check_cancellation()?`. Join any helpers before returning. Starting a separate save or load inside
-the handler gives it its own report and cancellation decision, even on the same thread.
+The limits cover temporary array payloads managed by Ryft, including conversion buffers and multipart uploads. They
+exclude the original state, restored outputs, metadata, device memory and allocations inside third-party libraries.
+With a finite write limit, writers take turns and Zarr writes chunks sequentially. A writer holding only its exclusive
+write space can wait for a load to release read or transfer space. Other nested reservations must fit immediately
+to prevent two workers from waiting on each other.
+
+Device transfers use fixed limits by default. With a finite transfer limit, add `with_adaptive_transfers(true)` to
+`MemoryLimits` to share space among competing workers. After a wait, Ryft uses the observed peak and number of active
+and waiting workers to size later transfers. A lone worker can grow back toward the configured cap. A shard that fits
+in one upload under the fixed limits still uses one upload, even if the adaptive target is smaller.
+
+If you write a custom handler, manage its buffers and derive file paths from the directory Ryft gives you. These paths
+share its `CheckpointOperationContext`, so transfers on helper threads count toward the same report. Between chunks,
+call `directory.context().check_cancellation()?`. Join any helpers before returning. Starting a separate save or load
+inside the handler gives it its own report and cancellation decision, even on the same thread.
 
 Run the [timing example][timing] from the workspace root to compare local safetensors and Zarr transfers.
 
@@ -447,7 +524,12 @@ cargo run --release -p ryft --no-default-features --features zarr --example chec
 
 The example verifies each round trip and prints CSV rows for 10,000 small arrays and a single 64 MiB array. Compare
 caller time, total time and throughput on the same machine and storage device. For a separate run with request counts,
-byte totals and peak reservations, replace `20` with `1 --statistics`.
+byte totals and peak reservations, replace `20` with `1 --statistics`. To compare plain and indexed chunks with and
+without compression on the same weights and two optimizer slots, run the layout comparison.
+
+```sh
+cargo run --release -p ryft --no-default-features --features zstd --example checkpoints_timing -- 20 --layouts
+```
 
 ## Restoring Sharded Arrays
 
@@ -463,27 +545,27 @@ partitions alongside each parameter. Physical devices can change. The axis names
 match. If placement is missing or the topology changes, choose a new sharding or load on the host. A name mapping
 selects the saved placement by the original array name.
 
-Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
-matrix by columns reads just the local columns of each row. Ryft gathers those ranges before converting the elements and
+Each process requests the elements its devices need. Local replicas share reads. For example, splitting a matrix by
+columns reads just the local columns of each row. Ryft gathers those ranges before converting the elements and
 waits for each upload before starting the next. `XlaArrayHandler::with_chunk_byte_size` limits each transfer to 64 MiB
 by default, independently of the Zarr chunk size.
 
 Converting from `F64` to `F32` with a 24-byte transfer size allows three elements per upload. A 24-byte shared memory
 limit allows only two because each element needs eight bytes of input and four bytes of output at the same time.
 
-- **Safetensors** reads ranges in batches, combining adjacent ranges and skipping unrequested columns. Local reads open
+- **Safetensors** reads ranges in batches, combining adjacent ranges and skipping gaps by default. Local reads open
   the file once per batch. On an object store, each response streams directly into its part of the upload buffer, so
   requests can finish in any order. As soon as one finishes, the next can start, even for large ranges.
 - **Zarr** combines rows of the same chunk. For example, the local columns of many rows can arrive in one request if the
   chunk boundaries follow the column sharding. The reader removes any intervening padding in place and skips gaps that
-  would make a request read more padding than data.
+  would make a request read more padding than data. Compression requires reading whole intersecting chunks.
 
 If either the stored or converted shard exceeds the upload size limit, loading requires dense row-major device storage
 and a PJRT plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 
-To save one checkpoint across processes, use the same path on shared storage and start the save on every process. This
+To save across processes, use the same path on shared storage and start the save on every participating process. This
 excerpt assumes you have a distributed XLA runtime, a session, a mesh and a training state of XLA arrays. The barrier
 supplies the process index and count and gives each process up to ten minutes to wait for the others at each
 synchronization point.
@@ -501,14 +583,28 @@ let mut response = context.save_async(&path, state.clone(), SaveOptions::new())?
 response.result(None)?;
 ```
 
-All processes must agree on the order of saves, the structure of the global state, the storage format and its options.
-Complete any pending reductions and resolve any manual variation within a slice before saving. Each distinct tile has
-one writer, even when several devices hold replicas. You can restore the checkpoint with a different mesh or on the
-host.
+All participants must agree on the order of saves, the global state structure, the storage format and its options.
+Complete any pending reductions and resolve any manual variation within a slice before saving.
 
-On a shared mount accessed through `LocalFileSystem`, each process writes its ranges directly into the safetensors file
-or Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This requires
-space for just one copy of the payload. Splitting a matrix by columns can require a separate write per row.
+By default, all processes participate. To use a subset, call `with_participants([0, 2])` on the multiprocessing options
+of processes 0 and 2 and start the save only on those processes. Include the primary and at least one replica of every
+nonempty slice. To use a different primary, set it before selecting participants. A participant can have no local data.
+Per-process state keeps the original indices. In a four-process job, process 2 still saves its loader cursor under
+`process-2-of-4`. Cursors on excluded processes are absent. Use a fresh attempt identifier when changing participants.
+
+A custom `ProcessBarrier::exchange` receives `&MultiprocessingOptions`. Return contributions in `participants()` order.
+Use `participant_index()` to locate the caller in that list and `process_index()` to identify its devices and data.
+
+Ryft assigns each replicated slice to the eligible process with the fewest bytes assigned so far. To divide large
+replicas among processes, set `XlaArrayHandler::with_replica_split_threshold(Some(64 << 20))`. This example splits
+slices of at least 64 MiB along the first dimension with more than one element. Each process downloads only its share.
+Partial readback requires dense row-major storage and a compatible PJRT plugin. Leave the threshold at `None` to keep
+each slice intact. When processes choose devices independently and each has a local value, only the primary supplies
+that value.
+
+On a shared mount accessed through `LocalFileSystem`, each process can write its ranges directly into the safetensors
+file or plain Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This
+requires space for just one copy of the payload. Splitting a matrix by columns can require a separate write per row.
 
 Object stores require one writer per object. With `ZarrFormat::new()`, each process streams its shards directly to the
 final chunk keys when they form a regular grid along any combination of dimensions. Each distinct nonempty shard gets
@@ -516,21 +612,22 @@ one chunk. For example, splitting a 3 × 5 matrix across a 2 × 2 mesh produces 
 edges include padding, which the reader skips. The array can be restored with a different sharding.
 
 Other layouts keep one chunk per nonempty array. For example, a split into three, two and two rows would require one
-object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence
-and splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
+object per row to align every boundary. An explicit [Zarr layout](#choosing-a-zarr-layout) takes precedence.
 
-If any chunk crosses a shard boundary, the processes stage just that array and divide its chunks among them. For
-safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
-copy of the staged arrays until the primary removes the temporary tiles before publication.
+Each compressed chunk or indexed storage shard needs one writer, even on a shared mount. When a tile covers whole
+objects in write order, its owner can write them directly. Otherwise the processes stage just that array and divide
+its objects among them. For safetensors on object stores, the processes stage all arrays and the primary streams the
+single output file. Allow space for one extra copy of staged arrays until the primary removes the tiles.
 
-On a single process, Ryft copies one whole array at a time when every array fits the transfer size and downloads have no
-shared limit. Otherwise, the same tile streaming rules apply as for a distributed save. A shard larger than the transfer
-limit requires dense row-major device storage and a PJRT plugin that supports partial readback. A format without a
-direct writer can require one temporary copy on disk.
+On a single process, Ryft copies one whole array at a time when every array fits the transfer size, downloads have no
+shared limit and pinned staging is off. Otherwise, the same tile streaming rules apply as for a distributed save. A
+shard larger than the transfer limit requires dense row-major device storage and a PJRT plugin that supports partial
+readback. A format without a direct writer can require one temporary copy on disk.
 
-A streaming object writer buffers up to 64 MiB for an upload part. With a finite write limit, Ryft allows up to half of
-that budget for the part so there is room for input buffers. Choose a limit large enough for your provider's minimum
-part size.
+A streaming object writer buffers up to 64 MiB for an upload part. With a finite write limit, Ryft allows up to half
+of that budget for the part. For encoded Zarr objects, Ryft accounts for encoding buffers first, then divides the rest
+between the input and upload, favoring a 5 MiB part when it fits. Leave enough space for your provider's minimum part
+size and at least one input element after encoding.
 
 ## Preemption and Restart
 
@@ -573,6 +670,93 @@ To inspect a run without creating or cleaning any directories, call `options.ste
 with a `CheckpointPath`. Ryft checks step numbers from highest to lowest and stops at the first finalized checkpoint.
 Use `find_step(&root, step)` for a known step or `history(&root)` for all finalized steps. Opening a `Checkpointer`
 loads the full history so its policies can consider earlier steps.
+
+## Recovering Between Durable Saves
+
+Suppose a job stops after update 59. It saves to durable storage every 20 updates, so restarting from step 40 means
+repeating 19 updates. A local snapshot every five updates can cut that to four. With two verified copies of step 55
+on different nodes, either node can fail and the other still has the model, optimizer and data loader cursors.
+
+The [recovery example][recovery] simulates both failures in temporary directories. It compares every replayed batch,
+loss, weight and momentum value with uninterrupted training. Run it from the Ryft repository. The second command adds
+two 1024 × 2048 F32 arrays (16 MiB total) to each checkpoint and checks every restored element after each failure.
+
+```sh
+cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery
+cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery -- --large
+```
+
+Each run compares the time and throughput of 59 updates with durable saves alone and with both tiers. The timer includes
+waiting for the final promotion. Restart time runs separately from reopening the checkpointer through the first update.
+The larger example reuses the arrays across updates so the training computation stays the same.
+
+Use `MultiTierCheckpointer` when the reduction in lost work justifies the cost of copying and verifying every file.
+Set a target for lost updates and restart time, then measure both on your storage. On a tiny model the file operations
+can take far longer than the updates themselves. Ordinary `Checkpointer` saves incur none of this replication work.
+
+### Choosing the Two Schedules
+
+In this example, each node can hold up to 64 GiB for the run. Use a different run name for each independent job.
+The run name becomes a directory under both mounts and the durable root.
+
+```rust
+use ryft::checkpoints::{
+    CheckpointerOptions, Context, FixedIntervalPolicy, LatestN, MultiTierCheckpointer, SnapshotOptions,
+};
+
+let nodes = [("a", "/mnt/node-a"), ("b", "/mnt/node-b")];
+let snapshots = SnapshotOptions::new("experiment-7", nodes, 64 << 30).with_interval(5).with_max_to_keep(2);
+let durable = CheckpointerOptions::new()
+    .with_save_decision_policy(FixedIntervalPolicy::new(20)?)
+    .with_preservation_policy(LatestN::new(3));
+let mut writer = MultiTierCheckpointer::new("/mnt/durable", Context::default(), durable, snapshots)?;
+```
+
+Every process needs access to the same ordered mounts. Give each node an independent failure domain. Two directories
+on one disk cannot protect against losing that disk. To tolerate losing two nodes, supply three mounts. Each must
+support conditional writes. Only one group of writers may own the run at a time.
+
+Offer every step to `writer.save(step, &state, &options)?` or use `save_checkpointables` for
+[named values](#saving-and-loading-named-values). The processes save their assigned tiles and loader state on the
+first mount. The primary computes SHA-256 digests while copying files to the first peer and checks logical array ranges
+on the source. It reads each peer's files back independently and compares their paths, sizes and digests with the source
+inventory. Only then does it publish the same `_SNAPSHOT` manifest on every mount. This name is reserved. Handlers must
+write self-contained entries and leave the files unchanged after publication.
+
+- `SaveOutcome::Local` means all local copies are ready. The durable history stays unchanged.
+- `SaveOutcome::Promoting` means a worker is copying that snapshot to durable storage. Call `writer.wait()?` to
+  confirm the durable commit before stopping. The worker reads files, so training can reuse its device buffers.
+  A new snapshot waits for the worker before pruning the local copies. Calling `writer.cancel(step)` can stop
+  promotion before the commit vote. Collect the result with `wait` even after requesting cancellation.
+- `SaveOutcome::Durable` means the durable policy accepted a step without a local snapshot and the direct save
+  committed. This also covers a forced durable save between local snapshots.
+- `SaveOutcome::Skipped` means neither tier saved the step.
+
+Local replication runs on the calling thread. Allow room for the retained snapshots and their replacement. The first
+mount needs workspace for one new checkpoint before Ryft knows its size. If local space runs out or replication exceeds
+its deadline, the durable policy still sees the step. A direct save can invoke the handlers again. Set `with_timeout`
+on `SnapshotOptions` to change the one-minute replication deadline. Ryft checks between transfers. Set separate storage
+and barrier timeouts for blocked calls. Copies share the [read and write budgets](#limiting-and-measuring-transfers).
+Allow additional memory for file digests and array inventories. For Zarr, Ryft reads the logical arrays on the source
+to detect missing chunks. Once the files match, peers and durable promotions can reuse that check. On restart Ryft
+checks logical coverage again because the inventory now comes from storage.
+
+### Restarting From a Surviving Copy
+
+Stop all old writers. Reopen the run with a fresh [attempt identifier](#preemption-and-restart) and replace failed
+mounts with empty ones. Keep the surviving mounts. Call `writer.recover()?` on every participant. For a fresh run it
+returns `None`. Otherwise the participants try the newest announced snapshots and committed durable steps first.
+They must all verify a complete copy of the same generation. If a file is missing or corrupt, Ryft tries another copy,
+then an older generation. It reports an error if none of the available candidates can be used.
+
+Pass `step.path()` from the returned `StepMetadata` to `writer.context().load` or `load_checkpointables` before
+resuming saves. Arrays can [change meshes](#restoring-sharded-arrays). Per-process loader state requires the original
+global process count, participating indices and assignment of data to indices. A replacement worker can take the
+failed worker's index. Ryft reports incompatible process mappings if no compatible generation survives.
+
+A crash can leave unannounced directories on the mounts. These count toward the space limit. With all workers stopped,
+remove only incomplete attempts you have identified under the run directory. Keep every announced generation until
+you have verified a replacement. A failed acknowledgment can leave a complete snapshot visible on another node.
 
 ## Importing Weights and Saving by Step
 
@@ -733,6 +917,7 @@ can reuse `import_arrays` to check each array's data type and shape before passi
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[recovery]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/recovery.rs
 [timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
 
 #### License

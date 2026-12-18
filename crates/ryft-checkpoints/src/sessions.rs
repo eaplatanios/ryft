@@ -95,12 +95,13 @@ impl<'h> CheckpointSession<'h> {
     ) -> Result<(), CheckpointError> {
         let directory = self.staging.join("data").join(name);
         self.start_change(name, Some(handler), None)?;
-        self.write(name, handler, value, &directory)
+        self.write(name, handler, &directory, |processes| handler.save(&directory, value, processes))
     }
 
     /// Saves one subtree under `prefix` in `name`. For example, saving a vector at `$.0` contributes `$.0[0]`,
     /// `$.0[1]` and so on. Every subtree of this entry must use the same format and a disjoint prefix. The subtrees
-    /// together replace the whole entry in an edit. Unspecified parameters from that entry are omitted.
+    /// use the final parameter paths for layout settings, including chunk shapes. Together they replace the whole
+    /// entry in an edit. Unspecified parameters from that entry are omitted.
     ///
     /// # Errors
     ///
@@ -116,10 +117,13 @@ impl<'h> CheckpointSession<'h> {
         self.start_change(name, Some(handler), Some(prefix.clone()))?;
         agree_plan(&self.processes, &self.staging, &handler.format().distributed_write_key())?;
         let parts = self.parts.entry(name.to_string()).or_insert_with(|| ParameterParts::new(handler.format()));
+        let format = handler.format().for_subtree(&prefix);
         let validated = parts.add(prefix, handler.format(), directory.clone(), value);
         self.processes
             .agree(&format!("session_parts:{}", self.staging), validated, directory.context().recorder())?;
-        self.write(name, handler, value, &directory)
+        self.write(name, handler, &directory, |processes| {
+            handler.save_with_format(&directory, value, processes, format.as_deref().unwrap_or(handler.format()))
+        })
     }
 
     /// Omits an entry from the edited checkpoint. The source stays intact until publication.
@@ -298,12 +302,12 @@ impl<'h> CheckpointSession<'h> {
     }
 
     /// A contribution becomes readable only after all writers have finished and the primary recorded it.
-    fn write<H: CheckpointableSaver<T>, T: ?Sized>(
+    fn write(
         &mut self,
         name: &str,
-        handler: &'h H,
-        value: &T,
+        handler: &'h dyn CheckpointableHandler,
         directory: &CheckpointPath,
+        save: impl FnOnce(&MultiprocessingOptions) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         primary(&self.processes, directory, "create", || {
             if !self.handlers.contains_key(name) {
@@ -325,7 +329,7 @@ impl<'h> CheckpointSession<'h> {
             Ok(())
         })?;
 
-        let result = handler.save(directory, value, &self.processes);
+        let result = save(&self.processes);
         self.processes
             .agree(&format!("session_write:{directory}"), result, directory.context().recorder())?;
         self.handlers.insert(name.to_string(), handler);
@@ -806,6 +810,8 @@ mod tests {
 
     #[cfg(feature = "object-store")]
     use crate::ObjectStoreFileSystem;
+    #[cfg(feature = "zarr")]
+    use crate::{HostArrayHandler, MemoryLimits, ZarrFormat};
 
     use super::*;
 
@@ -890,6 +896,28 @@ mod tests {
             Err(CheckpointError::InvalidArgument { message })
                 if message == "the edited checkpoint cannot be nested inside its source",
         ));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_context_begin_edit_nested_object_clients() {
+        let store = Arc::new(InMemory::new());
+        let first = ObjectStoreFileSystem::new(store.clone()).unwrap().with_storage_id("models");
+        let second = ObjectStoreFileSystem::new(Arc::new(store))
+            .unwrap()
+            .with_storage_id("models")
+            .with_prefix("run/1")
+            .unwrap();
+        let source = CheckpointPath::new(Arc::new(first), "run/1");
+        let destination = CheckpointPath::new(Arc::new(second), "child");
+        let context = Context::new(JsonHandler::default());
+        context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
+        assert!(matches!(
+            context.begin_edit(&source, &destination, "nested"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the edited checkpoint cannot be nested inside its source",
+        ));
+        assert_eq!(destination.exists(), Ok(false));
     }
 
     #[test]
@@ -1085,6 +1113,35 @@ mod tests {
         assert_eq!(session.finalize(), Ok(()));
         let scalar = ArrayType::scalar(DataType::U8);
         assert_eq!(context.load(&path, (scalar.clone(), scalar)), Ok(pair));
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn test_checkpoint_session_save_parameters_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let format = ZarrFormat::new()
+            .with_chunk_shape("$", vec![])
+            .with_chunk_shape("$.0", [4])
+            .with_shard_shape("$.0", [8]);
+        #[cfg(feature = "zstd")]
+        let format = format.with_zstd(1);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(format));
+        let limits = MemoryLimits::new().with_write_bytes(256).with_read_bytes(256);
+        let context = Context::new(handler).with_memory_limits(limits);
+        let mut session = context.begin_save(&path, "layout", SaveOptions::new()).unwrap();
+        let prefix = ParameterPath::root().tuple_index(0);
+        let weights = Array::vector(vec![7u8; 512]).unwrap();
+        let structure = ArrayType::new_static(DataType::U8, [512]);
+
+        // Only the final name has the right rank and fits the budget. A staged read still uses the local root.
+        session.save_parameters("state", prefix.clone(), context.handler(), &weights).unwrap();
+        assert_eq!(
+            session.load_parameters("state", &prefix, context.handler(), structure.clone()),
+            Ok(weights.clone())
+        );
+        session.finalize().unwrap();
+        assert_eq!(context.load(&path, (structure,)), Ok((weights,)));
     }
 
     #[test]

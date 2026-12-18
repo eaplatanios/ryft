@@ -1,14 +1,18 @@
 //! Coordinate processes writing one checkpoint to shared storage.
 //!
-//! Every process calls [`Context::save_checkpointables`](crate::Context::save_checkpointables) for the same steps,
-//! with the same destination and checkpointables in the same order. Give each process its own index in
-//! [`MultiprocessingOptions`] and configure the same primary process and [`ProcessBarrier`] in each
-//! [`Context`](crate::Context). The primary prepares the directory and publishes the checkpoint once all writers
-//! finish.
+//! Every participant calls [`Context::save_checkpointables`](crate::Context::save_checkpointables) for the
+//! same steps, with the same destination and checkpointables in the same order. Give each process its own
+//! index in [`MultiprocessingOptions`] and configure the same primary process and [`ProcessBarrier`] in each
+//! [`Context`](crate::Context). The primary creates the directory and publishes the checkpoint when all writers finish.
+//!
+//! By default, every process participates. If a [subset](MultiprocessingOptions::with_participants) holds a complete
+//! copy of the data, only those processes need to call save. Keep the original process indices and process count so
+//! each writer can identify its devices and restore its own data loader. Use a new [attempt
+//! identifier](MultiprocessingOptions::with_attempt_id) when changing the set of writers.
 //!
 //! # What Each Process Waits For
 //!
-//! A shared [`Checkpointer`](crate::Checkpointer) exchanges proposals even on steps it skips. Every process calls save
+//! A shared [`Checkpointer`](crate::Checkpointer) exchanges proposals even on steps it skips. All writers call save
 //! with the same step. The primary combines preemption notices and evaluates the policy once, using its own clock.
 //! Calling [`Checkpointer::should_save`](crate::Checkpointer::should_save) on just one process and skipping the save
 //! there could leave the others waiting for a proposal.
@@ -25,11 +29,12 @@
 //!
 //! # Writing Distributed Arrays
 //!
-//! With the `xla` feature, `XlaArrayHandler` assigns each distinct tile to one writer. Processes agree on format
-//! options, parameter order, shard assignments and how to write the arrays before filling the final files. On shared
-//! file systems, they write disjoint ranges directly. On object stores, each writer can write its Zarr chunks directly
-//! when every chunk belongs to one tile. For other arrays, the processes stage tiles during preparation and stream them
-//! into the final files. The primary removes the temporary files after every writer finishes.
+//! With the `xla` feature, `XlaArrayHandler` assigns each range to one writer. The participants must cover every tile.
+//! They agree on format options, parameter order and shard assignments before filling the final files. Shared file
+//! systems allow direct writes to disjoint ranges in safetensors files and plain Zarr chunks. Object stores,
+//! compression and indexed shards need one writer per object. A process can stream its tiles directly if each tile
+//! covers whole objects in write order. Otherwise, all processes stage their tiles for that array and the primary
+//! removes the temporary files after every writer finishes.
 //!
 //! Loading needs no save barriers. Each process reads the ranges its devices need.
 //!
@@ -47,6 +52,8 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::CheckpointError;
 use crate::statistics::StatisticsRecorder;
@@ -67,11 +74,12 @@ pub trait ProcessBarrier: Debug + Send + Sync {
     /// Returns [`CheckpointError::Barrier`] if the wait times out or coordination fails.
     fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError>;
 
-    /// Contributes one value and returns all contributions in process index order for this round of `key`.
+    /// Contributes one value and returns the values for this round of `key` in ascending order of global process index.
     ///
-    /// Implement this function for shared checkpoints. Each process contributes once. Use a separate round for each
-    /// reuse of the key, even when a previous wait timed out. A barrier that only implements [`Self::wait`] can still
-    /// synchronize independent saves.
+    /// Wait only for [`MultiprocessingOptions::participants`]. Each contributes once, at its
+    /// [position](MultiprocessingOptions::participant_index) in the result. Use a separate round for each reuse of the
+    /// key, even when a previous wait timed out. A barrier that only implements [`Self::wait`] can still synchronize
+    /// independent saves when all processes participate.
     ///
     /// # Errors
     ///
@@ -79,11 +87,11 @@ pub trait ProcessBarrier: Debug + Send + Sync {
     fn exchange(
         &self,
         key: &str,
-        process_index: usize,
+        processes: &MultiprocessingOptions,
         value: &[u8],
         timeout: Option<Duration>,
     ) -> Result<Vec<Vec<u8>>, CheckpointError> {
-        let _ = (process_index, value, timeout);
+        let _ = (processes, value, timeout);
         Err(CheckpointError::Barrier {
             key: key.to_string(),
             message: "the barrier cannot exchange values for a shared checkpoint".to_string(),
@@ -121,11 +129,11 @@ impl LocalProcessBarrier {
         self.participant_count
     }
 
-    /// Waits with an explicit process index for an exchange or an anonymous slot for a plain barrier.
+    /// Waits with an explicit participant index for an exchange or an anonymous slot for a plain barrier.
     fn arrive(
         &self,
         key: &str,
-        process_index: Option<usize>,
+        participant_index: Option<usize>,
         value: &[u8],
         timeout: Option<Duration>,
     ) -> Result<Vec<Vec<u8>>, CheckpointError> {
@@ -137,7 +145,7 @@ impl LocalProcessBarrier {
             completed: Arc::default(),
         });
 
-        let index = process_index.unwrap_or_else(|| round.values.iter().position(Option::is_none).unwrap());
+        let index = participant_index.unwrap_or_else(|| round.values.iter().position(Option::is_none).unwrap());
         let Some(slot @ None) = round.values.get_mut(index) else {
             if round.values.iter().all(Option::is_none) {
                 rounds.remove(key);
@@ -145,7 +153,7 @@ impl LocalProcessBarrier {
 
             return Err(CheckpointError::Barrier {
                 key: key.to_string(),
-                message: format!("invalid or duplicate process index {index}"),
+                message: format!("invalid or duplicate participant index {index}"),
             });
         };
 
@@ -210,11 +218,21 @@ impl ProcessBarrier for LocalProcessBarrier {
     fn exchange(
         &self,
         key: &str,
-        process_index: usize,
+        processes: &MultiprocessingOptions,
         value: &[u8],
         timeout: Option<Duration>,
     ) -> Result<Vec<Vec<u8>>, CheckpointError> {
-        self.arrive(key, Some(process_index), value, timeout)
+        if self.participant_count != processes.participant_count() {
+            return Err(CheckpointError::Barrier {
+                key: key.to_string(),
+                message: format!(
+                    "the barrier expects {} participants but the checkpoint has {}",
+                    self.participant_count,
+                    processes.participant_count(),
+                ),
+            });
+        }
+        self.arrive(key, Some(processes.participant_index()), value, timeout)
     }
 }
 
@@ -231,11 +249,14 @@ pub struct MultiprocessingOptions {
     /// Zero-based index of this process.
     process_index: usize,
 
-    /// Total number of processes, including this one.
+    /// Total number of processes, including those that do not participate.
     process_count: usize,
 
     /// Process responsible for the directory, or `None` when each process manages its own.
     primary_process: Option<usize>,
+
+    /// Sorted global process indices. `None` includes every process without allocating a list.
+    participants: Option<Arc<[usize]>>,
 
     /// Barrier required when several processes save one shared checkpoint.
     barrier: Option<Arc<dyn ProcessBarrier>>,
@@ -275,20 +296,74 @@ impl MultiprocessingOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if the supplied index is at least the process count.
+    /// Returns [`CheckpointError::InvalidArgument`] if the supplied process does not participate.
     pub fn with_primary_process(mut self, primary_process: Option<usize>) -> Result<Self, CheckpointError> {
-        if let Some(primary_process) = primary_process
-            && primary_process >= self.process_count
-        {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!(
-                    "primary process {} is not smaller than the process count {}",
-                    primary_process, self.process_count,
-                ),
-            });
+        if let Some(primary) = primary_process {
+            if primary >= self.process_count {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "primary process {primary} is not smaller than the process count {}",
+                        self.process_count,
+                    ),
+                });
+            }
+
+            if !self.is_participant(primary) {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("primary process {primary} must participate in the checkpoint"),
+                });
+            }
         }
+
         self.primary_process = primary_process;
         Ok(self)
+    }
+
+    /// Selects the processes that save this checkpoint. The default includes all processes. Only the selected processes
+    /// call save, and each supplies the same set of global indices in any order. If process 0 does not participate,
+    /// [choose a primary](Self::with_primary_process) before calling this method.
+    ///
+    /// Keep the original [process count](Self::process_count) even when only one process saves. For example, process 3
+    /// of 4 keeps its [data loader](crate::StatefulHandler::PerProcess) under `process-3-of-4` when processes 1 and 3
+    /// save together. A [local barrier](LocalProcessBarrier) for this example waits for two participants.
+    ///
+    /// ```rust
+    /// # use ryft_checkpoints::MultiprocessingOptions;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let processes = MultiprocessingOptions::new(3, 4)?
+    ///     .with_primary_process(Some(3))?
+    ///     .with_participants([1, 3])?;
+    /// assert_eq!(processes.process_index(), 3);
+    /// assert_eq!(processes.participant_index(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] for duplicate or out-of-range indices or if the set omits this
+    /// process or the designated primary.
+    pub fn with_participants(mut self, participants: impl IntoIterator<Item = usize>) -> Result<Self, CheckpointError> {
+        let mut participants = participants.into_iter().collect::<Vec<_>>();
+        participants.sort_unstable();
+        for (position, &index) in participants.iter().enumerate() {
+            validate_process_index(index, self.process_count)?;
+            if position > 0 && participants[position - 1] == index {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("process {index} appears more than once in the checkpoint participants"),
+                });
+            }
+        }
+
+        self.participants = (participants.len() != self.process_count).then(|| participants.into());
+        if !self.is_participant(self.process_index) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("process {} is missing from the checkpoint participants", self.process_index),
+            });
+        }
+
+        let primary = self.primary_process;
+        self.with_primary_process(primary)
     }
 
     /// Uses `barrier` to synchronize all participating processes at each phase of a save.
@@ -319,13 +394,13 @@ impl MultiprocessingOptions {
         self
     }
 
-    /// Returns this process's zero-based index.
+    /// Returns this process's global zero-based index, independent of the selected participants.
     #[inline]
     pub fn process_index(&self) -> usize {
         self.process_index
     }
 
-    /// Returns the total number of processes, including this one.
+    /// Returns the total number of processes, including those that do not participate.
     #[inline]
     pub fn process_count(&self) -> usize {
         self.process_count
@@ -335,6 +410,31 @@ impl MultiprocessingOptions {
     #[inline]
     pub fn primary_process(&self) -> Option<usize> {
         self.primary_process
+    }
+
+    /// Returns the global indices of the selected processes in ascending order.
+    #[inline]
+    pub fn participants(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
+        (0..self.participant_count()).map(|index| self.participants.as_ref().map_or(index, |indices| indices[index]))
+    }
+
+    /// Returns this process's zero-based position in [`Self::participants`]. Use this position to index the result of
+    /// [`ProcessBarrier::exchange`]. Use [`Self::process_index`] to identify a process's devices or data.
+    #[inline]
+    pub fn participant_index(&self) -> usize {
+        self.participant_position(self.process_index).unwrap()
+    }
+
+    /// Returns the number of processes that take part in each round.
+    #[inline]
+    pub fn participant_count(&self) -> usize {
+        self.participants.as_ref().map_or(self.process_count, |indices| indices.len())
+    }
+
+    /// Returns whether the process with the global index `process_index` participates in this checkpoint.
+    #[inline]
+    pub fn is_participant(&self, process_index: usize) -> bool {
+        self.participant_position(process_index).is_some()
     }
 
     /// Returns the configured [`ProcessBarrier`], if any.
@@ -364,7 +464,13 @@ impl MultiprocessingOptions {
     /// Returns whether this process needs its peers to publish a checkpoint.
     #[inline]
     pub(crate) fn is_shared(&self) -> bool {
-        self.process_count > 1 && self.primary_process.is_some()
+        self.participant_count() > 1 && self.primary_process.is_some()
+    }
+
+    /// Returns the position of the primary's contribution to a shared exchange.
+    #[inline]
+    pub(crate) fn primary_participant_index(&self) -> usize {
+        self.participant_position(self.primary_process.unwrap()).unwrap()
     }
 
     /// Returns the first transport error when it is no longer safe to start another round in this attempt.
@@ -376,7 +482,7 @@ impl MultiprocessingOptions {
     pub(crate) fn validate_barrier(&self) -> Result<(), CheckpointError> {
         if self.is_shared() && self.barrier.is_none() {
             return Err(CheckpointError::InvalidArgument {
-                message: format!("{} processes that share a primary process need a barrier", self.process_count),
+                message: format!("{} processes that share a primary process need a barrier", self.participant_count()),
             });
         }
         Ok(())
@@ -396,7 +502,12 @@ impl MultiprocessingOptions {
 
         if let Some(barrier) = &self.barrier {
             let start = Instant::now();
-            let result = barrier.wait(&self.attempt_key(key), self.barrier_timeout);
+            let key = self.attempt_key(key);
+            let result = if self.participants.is_some() {
+                barrier.exchange(&key, self, &[], self.barrier_timeout).map(|_| ())
+            } else {
+                barrier.wait(&key, self.barrier_timeout)
+            };
             recorder.record_barrier(start.elapsed());
             result?;
         }
@@ -404,7 +515,7 @@ impl MultiprocessingOptions {
         Ok(())
     }
 
-    /// Exchanges a phase's contributions, checking that every participant uses the same count and primary.
+    /// Exchanges a phase's contributions, checking that every writer agrees on the process count, subset and primary.
     pub(crate) fn exchange(
         &self,
         key: &str,
@@ -422,22 +533,32 @@ impl MultiprocessingOptions {
         }
 
         let barrier = self.barrier.as_ref().unwrap();
-        let header = format!("{}:{}:", self.process_count, self.primary_process.unwrap());
 
-        let mut contribution = header.as_bytes().to_vec();
+        // Keep the header a fixed size even when thousands of processes share the same checkpoint.
+        let mut header = Sha256::new();
+        header.update((self.process_count as u64).to_le_bytes());
+        header.update((self.primary_process.unwrap() as u64).to_le_bytes());
+        if let Some(participants) = &self.participants {
+            for &process in participants.iter() {
+                header.update((process as u64).to_le_bytes());
+            }
+        }
+        let header = header.finalize();
+
+        let mut contribution = header.to_vec();
         contribution.extend_from_slice(value);
 
         let start = Instant::now();
         let timeout = self.barrier_timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
-        let result = barrier.exchange(&self.attempt_key(key), self.process_index, &contribution, Some(timeout));
+        let result = barrier.exchange(&self.attempt_key(key), self, &contribution, Some(timeout));
 
         recorder.record_barrier(start.elapsed());
 
         let interruption = self.interruption.as_ref().unwrap();
         let mut contributions = result.map_err(|error| interruption.get_or_init(|| error).clone())?;
-        if contributions.len() != self.process_count
-            || contributions[self.process_index] != contribution
-            || contributions.iter().any(|bytes| !bytes.starts_with(header.as_bytes()))
+        if contributions.len() != self.participant_count()
+            || contributions[self.participant_index()] != contribution
+            || contributions.iter().any(|bytes| !bytes.starts_with(&header))
         {
             let error = CheckpointError::Barrier {
                 key: key.to_string(),
@@ -489,8 +610,8 @@ impl MultiprocessingOptions {
             Err(error) => return Err(error.with_recovery(contributions.map(|_| ()))),
         };
 
-        if let Some((index, bytes)) = contributions?.iter().enumerate().find(|(_, bytes)| !bytes.is_empty()) {
-            if bytes == &[0] {
+        if let Some((index, bytes)) = self.participants().zip(contributions?).find(|(_, bytes)| !bytes.is_empty()) {
+            if bytes == [0] {
                 return Err(CheckpointError::Cancelled);
             }
 
@@ -501,6 +622,14 @@ impl MultiprocessingOptions {
         }
 
         Ok(value)
+    }
+
+    /// Maps a stable process identity to a slot in a collective result.
+    fn participant_position(&self, process_index: usize) -> Option<usize> {
+        match &self.participants {
+            Some(indices) => indices.binary_search(&process_index).ok(),
+            None => (process_index < self.process_count).then_some(process_index),
+        }
     }
 
     /// Scopes a phase and destination to the current attempt. Prefix the length to keep arbitrary names unambiguous.
@@ -520,6 +649,7 @@ impl Default for MultiprocessingOptions {
             process_index: 0,
             process_count: 1,
             primary_process: Some(0),
+            participants: None,
             barrier: None,
             barrier_timeout: None,
             attempt_id: String::new(),
@@ -530,11 +660,15 @@ impl Default for MultiprocessingOptions {
 
 impl Debug for MultiprocessingOptions {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MultiprocessingOptions")
+        let mut options = formatter.debug_struct("MultiprocessingOptions");
+        options
             .field("process_index", &self.process_index)
             .field("process_count", &self.process_count)
-            .field("primary_process", &self.primary_process)
+            .field("primary_process", &self.primary_process);
+        if let Some(participants) = &self.participants {
+            options.field("participants", participants);
+        }
+        options
             .field("barrier", &self.barrier)
             .field("barrier_timeout", &self.barrier_timeout)
             .field("attempt_id", &self.attempt_id)
@@ -622,20 +756,28 @@ mod tests {
         let barrier = LocalProcessBarrier::new(2);
         let timeout = Some(Duration::from_secs(10));
         thread::scope(|scope| {
-            for index in 0..2 {
+            for index in [1, 3] {
                 let barrier = &barrier;
                 scope.spawn(move || {
-                    assert_eq!(barrier.exchange("value", index, &[index as u8], timeout), Ok(vec![vec![0], vec![1]]));
-                    assert_eq!(barrier.exchange("value", index, &[], timeout), Ok(vec![vec![], vec![]]));
+                    let processes = MultiprocessingOptions::new(index, 4)
+                        .unwrap()
+                        .with_primary_process(Some(3))
+                        .unwrap()
+                        .with_participants([3, 1])
+                        .unwrap();
+                    let values = barrier.exchange("value", &processes, &[index as u8], timeout);
+                    assert_eq!(values, Ok(vec![vec![1], vec![3]]));
+                    assert_eq!(barrier.exchange("value", &processes, &[], timeout), Ok(vec![vec![], vec![]]));
                 });
             }
         });
+
         assert!(barrier.rounds.lock().unwrap().is_empty());
         assert_eq!(
-            barrier.exchange("value", 2, &[], timeout),
+            barrier.exchange("value", &MultiprocessingOptions::new(2, 3).unwrap(), &[], timeout),
             Err(CheckpointError::Barrier {
                 key: "value".to_string(),
-                message: "invalid or duplicate process index 2".to_string(),
+                message: "the barrier expects 2 participants but the checkpoint has 3".to_string(),
             }),
         );
     }
@@ -667,11 +809,87 @@ mod tests {
     }
 
     #[test]
+    fn test_multiprocessing_options_with_participants() {
+        let options = MultiprocessingOptions::new(3, 4).unwrap();
+        let subset = options.clone().with_participants([3, 0]).unwrap();
+        assert_eq!((subset.process_index(), subset.process_count()), (3, 4));
+        assert_eq!(subset.primary_participant_index(), 0);
+        assert!(matches!(
+            subset.with_primary_process(Some(1)),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "primary process 1 must participate in the checkpoint",
+        ));
+
+        // A single writer needs no barrier, even if it belongs to a larger runtime.
+        let primary = options.with_primary_process(Some(3)).unwrap().with_participants([3]).unwrap();
+        assert!(primary.is_primary());
+        assert!(!primary.is_shared());
+        assert_eq!(primary.validate_barrier(), Ok(()));
+    }
+
+    #[test]
+    fn test_multiprocessing_options_with_participants_invalid() {
+        let options = MultiprocessingOptions::new(2, 3).unwrap();
+        assert!(matches!(
+            options.clone().with_participants([0, 2, 2]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "process 2 appears more than once in the checkpoint participants",
+        ));
+        assert!(matches!(
+            options.clone().with_participants([0, 2, 3]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "process index 3 is not smaller than the process count 3",
+        ));
+        assert!(matches!(
+            options.clone().with_participants([0]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "process 2 is missing from the checkpoint participants",
+        ));
+        assert!(matches!(
+            options.with_participants([1, 2]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "primary process 0 must participate in the checkpoint",
+        ));
+    }
+
+    #[test]
     fn test_multiprocessing_options_with_attempt_id() {
         let options = MultiprocessingOptions::default().with_attempt_id("second:run");
         assert_eq!(options.attempt_id(), "second:run");
         assert_eq!(options.attempt_key("vote"), "10:second:run:vote");
         assert_eq!(MultiprocessingOptions::default().attempt_id(), "");
+    }
+
+    #[test]
+    fn test_multiprocessing_options_participants() {
+        let options = MultiprocessingOptions::new(0, 4).unwrap();
+        let subset = options.clone().with_participants([3, 0, 1]).unwrap();
+        assert_eq!(options.participants().collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(subset.participants().collect::<Vec<_>>(), [0, 1, 3]);
+    }
+
+    #[test]
+    fn test_multiprocessing_options_participant_index() {
+        let options = MultiprocessingOptions::new(3, 4).unwrap().with_primary_process(Some(3)).unwrap();
+        assert_eq!(options.participant_index(), 3);
+        assert_eq!(options.clone().with_participants([3, 1]).unwrap().participant_index(), 1);
+        assert_eq!(options.with_participants([3]).unwrap().participant_index(), 0);
+    }
+
+    #[test]
+    fn test_multiprocessing_options_participant_count() {
+        let options = MultiprocessingOptions::new(0, 4).unwrap();
+        assert_eq!(options.participant_count(), 4);
+        assert_eq!(options.with_participants([0, 2]).unwrap().participant_count(), 2);
+    }
+
+    #[test]
+    fn test_multiprocessing_options_is_participant() {
+        let options = MultiprocessingOptions::new(0, 4).unwrap();
+        assert!(!options.is_participant(4));
+        let subset = options.with_participants([0, 3]).unwrap();
+        assert!(subset.is_participant(3));
+        assert!(!subset.is_participant(1));
     }
 
     #[test]
@@ -729,6 +947,31 @@ mod tests {
     }
 
     #[test]
+    fn test_multiprocessing_options_exchange_different_participants() {
+        let recorder = StatisticsRecorder::default();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+
+        // Both writers claim the same primary and fill distinct slots, but only one expects process 2.
+        let [first, second] = [(0, [0, 1]), (2, [0, 2])].map(|(index, participants)| {
+            MultiprocessingOptions::new(index, 3)
+                .unwrap()
+                .with_participants(participants)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)))
+        });
+        let error = CheckpointError::Barrier {
+            key: "vote".to_string(),
+            message: "writers disagree on the participants or primary process".to_string(),
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| first.exchange("vote", b"step", &recorder));
+            assert_eq!(second.exchange("vote", b"step", &recorder), Err(error.clone()));
+            assert_eq!(peer.join().unwrap(), Err(error));
+        });
+    }
+
+    #[test]
     fn test_multiprocessing_options_exchange_restart() {
         let recorder = StatisticsRecorder::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
@@ -764,8 +1007,12 @@ mod tests {
     fn test_multiprocessing_options_agree() {
         let recorder = StatisticsRecorder::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
-        let [first, second] = [0, 1].map(|index| {
-            MultiprocessingOptions::new(index, 2)
+        let [first, second] = [1, 3].map(|index| {
+            MultiprocessingOptions::new(index, 4)
+                .unwrap()
+                .with_primary_process(Some(3))
+                .unwrap()
+                .with_participants([1, 3])
                 .unwrap()
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(10)))
@@ -780,7 +1027,7 @@ mod tests {
                 second.agree("write", Ok(()), &recorder),
                 Err(CheckpointError::Barrier {
                     key: "write".to_string(),
-                    message: "process 0 failed: failed to access checkpoint file `model`: full".to_string(),
+                    message: "process 1 failed: failed to access checkpoint file `model`: full".to_string(),
                 }),
             );
             let cancelled = second.agree::<()>("cancel", Err(CheckpointError::Cancelled), &recorder);

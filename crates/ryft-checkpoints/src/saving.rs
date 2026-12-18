@@ -424,6 +424,32 @@ impl<H> Context<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
+        self.write_entries(directory, checkpointables, options, None::<fn(&_, &_) -> _>)
+    }
+
+    /// Lets the primary verify all entries in the working directory before the writers vote to publish. The metadata
+    /// includes the initialization time. Only a successful vote can add a commit time or publish a marker.
+    pub(crate) fn save_entries_with(
+        &self,
+        directory: CheckpointPath,
+        checkpointables: &Checkpointables<'_>,
+        options: &SaveOptions,
+        before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        self.write_entries(directory, checkpointables, options, Some(before_commit))
+    }
+
+    /// Coordinates preparation, writes and publication. Only saves with a verification hook need the extra barriers
+    /// that keep each writer's cancellation window open while the primary inspects the entries.
+    fn write_entries(
+        &self,
+        directory: CheckpointPath,
+        checkpointables: &Checkpointables<'_>,
+        options: &SaveOptions,
+        before_commit: Option<
+            impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+        >,
+    ) -> Result<(), CheckpointError> {
         let operation_context = directory.context();
         let recorder = operation_context.recorder();
         let multiprocessing = self.multiprocessing_options();
@@ -458,7 +484,7 @@ impl<H> Context<H> {
             let entries =
                 checkpointables.entries.iter().map(|(name, entry)| (name, entry.handler_name())).collect::<Vec<_>>();
             let rename = publication_mode == PublicationMode::AtomicRename;
-            let plan = serde_json::to_vec(&(rename, options.overwrite(), entries)).unwrap();
+            let plan = serde_json::to_vec(&(rename, options.overwrite(), before_commit.is_some(), entries)).unwrap();
             let plans = multiprocessing.exchange(&format!("save_plan:{directory}"), &plan, recorder)?;
             if plans.iter().any(|other| other != &plan) {
                 return Err(CheckpointError::InvalidArgument {
@@ -481,7 +507,12 @@ impl<H> Context<H> {
         };
 
         let created = primary && prepared.is_ok();
-        let initialization_timestamp_nanoseconds = timestamp_nanoseconds();
+        let metadata = created.then(|| {
+            PersistedCheckpointMetadata::new(checkpointables.handlers(), timestamp_nanoseconds())
+                .with_metrics(options.metrics().cloned())
+                .with_custom_metadata(options.custom_metadata().clone())
+        });
+
         let prepared = multiprocessing.agree(&format!("directory_created:{directory}"), prepared, recorder);
         let written = prepared.and_then(|()| {
             let mut result = Ok(());
@@ -493,6 +524,17 @@ impl<H> Context<H> {
                     ready?;
                 }
                 result = checkpointable.save(&working.join(name), multiprocessing);
+            }
+
+            if let Some(before_commit) = before_commit {
+                // Wait for every entry, then keep cancellation open on every writer until verification finishes.
+                let written = result.and_then(|()| operation_context.check_cancellation());
+                multiprocessing.agree(&format!("entries_written:{directory}"), written, recorder)?;
+                result = metadata.as_ref().map_or(Ok(()), |metadata| before_commit(&working, metadata));
+                if multiprocessing.is_shared() {
+                    multiprocessing.agree(&format!("verified:{directory}"), result, recorder)?;
+                    result = Ok(());
+                }
             }
 
             // Freeze cancellation on each writer before its vote. A single cancellation prevents publication.
@@ -522,22 +564,15 @@ impl<H> Context<H> {
         }
 
         let mut result = Ok(());
-        if primary {
-            result = recorder.publication(|| {
-                let metadata =
-                    PersistedCheckpointMetadata::new(checkpointables.handlers(), initialization_timestamp_nanoseconds)
-                        .with_metrics(options.metrics().cloned())
-                        .with_custom_metadata(options.custom_metadata().clone());
-
-                match publication_mode {
-                    PublicationMode::AtomicRename => {
-                        metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&working)?;
-                        working.rename(&directory)
-                    }
-                    PublicationMode::CommitFile => {
-                        metadata.write(&working)?;
-                        working.join(COMMIT_SUCCESS_FILE).write(&[])
-                    }
+        if let Some(metadata) = metadata {
+            result = recorder.publication(|| match publication_mode {
+                PublicationMode::AtomicRename => {
+                    metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&working)?;
+                    working.rename(&directory)
+                }
+                PublicationMode::CommitFile => {
+                    metadata.write(&working)?;
+                    working.join(COMMIT_SUCCESS_FILE).write(&[])
                 }
             });
 
@@ -679,10 +714,10 @@ pub(crate) fn timestamp_nanoseconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use std::{fs, thread};
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -1475,5 +1510,37 @@ mod tests {
             }),
         );
         assert_eq!(CheckpointPath::from(root.path()).list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_context_save_entries_with() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(root.path().join("checkpoint"));
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let operations = [CheckpointOperationContext::default(), CheckpointOperationContext::default()];
+        let save = |index| {
+            let processes = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            let context = Context::new(JsonHandler::default()).with_multiprocessing_options(processes);
+            let directory = path.clone().with_context(&operations[index]);
+            let value = json!(index);
+            let entries = Checkpointables::new().with("state", context.handler(), &value);
+            context.save_entries_with(directory, &entries, &SaveOptions::new(), |_, _| {
+                // Only the primary verifies the entries. A peer can still cancel during verification.
+                assert_eq!(index, 0);
+                assert_eq!(operations[1].cancel(), Cancellation::Requested);
+                Ok(())
+            })
+        };
+
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| save(1));
+            assert_eq!(save(0), Err(CheckpointError::Cancelled));
+            assert_eq!(peer.join().unwrap(), Err(CheckpointError::Cancelled));
+        });
+        assert_eq!(path.exists(), Ok(false));
+        assert_eq!(path.temporary_path().exists(), Ok(false));
     }
 }

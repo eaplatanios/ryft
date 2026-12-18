@@ -1233,8 +1233,20 @@ impl<H> Checkpointer<H> {
     /// Returns [`CheckpointError::InvalidArgument`] for an invalid step name format or a missing barrier when startup
     /// requires synchronization. Returns [`CheckpointError::Io`] for file system failures and propagates errors from
     /// the barrier, [`RootMetadata::write`] and [`PersistedCheckpointMetadata::read`].
+    #[inline]
     pub fn new<P: Into<CheckpointPath>>(
         directory: P,
+        context: Context<H>,
+        options: CheckpointerOptions,
+    ) -> Result<Self, CheckpointError> {
+        let mut checkpointer = Self::open(directory.into(), context, options)?;
+        checkpointer.reload()?;
+        Ok(checkpointer)
+    }
+
+    /// Prepares the root before the caller loads either the strict history or the readable recovery candidates.
+    pub(crate) fn open(
+        directory: CheckpointPath,
         context: Context<H>,
         options: CheckpointerOptions,
     ) -> Result<Self, CheckpointError> {
@@ -1247,7 +1259,6 @@ impl<H> Checkpointer<H> {
             multiprocessing.validate_barrier()?;
         }
 
-        let directory = directory.into();
         let ready = options.prepare_directory(&directory, multiprocessing.is_primary());
         if synchronize_root {
             multiprocessing.agree(&format!("root_ready:{directory}"), ready, directory.context().recorder())?;
@@ -1255,18 +1266,14 @@ impl<H> Checkpointer<H> {
             ready?;
         }
 
-        let mut checkpointer = Self {
+        Ok(Self {
             pending: None,
             directory,
             context: Arc::new(context),
             options: Arc::new(options),
             checkpoints: Vec::new(),
             loads: Arc::default(),
-        };
-
-        checkpointer.reload()?;
-
-        Ok(checkpointer)
+        })
     }
 
     /// Returns the root directory of the run.
@@ -1279,6 +1286,12 @@ impl<H> Checkpointer<H> {
     #[inline]
     pub fn context(&self) -> &Context<H> {
         &self.context
+    }
+
+    /// Shares this checkpointer's context with a worker that can outlive the call to [`Self::start_save`].
+    #[inline]
+    pub fn shared_context(&self) -> Arc<Context<H>> {
+        self.context.clone()
     }
 
     /// Returns the options of this checkpointer.
@@ -1374,43 +1387,27 @@ impl<H> Checkpointer<H> {
     /// A failure after publication can leave the new step in storage. If saving or applying the policy fails, the
     /// checkpointer reloads the history. If that also fails, [`CheckpointError::Recovery`] reports both errors and the
     /// previous history stays in memory.
+    #[inline]
     pub fn save_checkpointables(
         &mut self,
         step: u64,
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<bool, CheckpointError> {
-        let context = self.context.clone();
-        context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
-            let Some(path) = self.prepare_save(step, options, None, operation_context.recorder())? else {
-                return Ok(false);
-            };
+        self.save_step(step, options, None, |context, path| context.save_entries(path, checkpointables, options))
+    }
 
-            self.loads.wait();
-            let processes = context.multiprocessing_options();
-            let previous_count = self.checkpoints.len();
-            let result = context
-                .save_entries(path.clone().with_context(operation_context), checkpointables, options)
-                .and_then(|()| {
-                    self.checkpoints.push(saved_step(step, path, processes, operation_context)?);
-                    if self.options.background_deletion() && previous_count > 0 {
-                        let options = self.options.clone();
-                        let processes = processes.clone();
-                        self.start_deletion(operation_context, move |checkpoints, operation_context| {
-                            prune(checkpoints, options.preservation_policy(), &processes, operation_context)
-                        })
-                    } else {
-                        prune(&mut self.checkpoints, self.options.preservation_policy(), processes, operation_context)
-                    }
-                });
-
-            // Publication may have succeeded even when a later barrier or deletion failed.
-            if let Err(error) = result {
-                self.checkpoints.truncate(previous_count);
-                return Err(error.with_recovery(self.reload()));
-            }
-
-            Ok(true)
+    /// Lets the policy skip a step while a promotion runs. For an accepted step, the primary calls `before_commit`
+    /// after all writers finish. Failed verification prevents publication and pruning.
+    pub(crate) fn save_checkpointables_with(
+        &mut self,
+        step: u64,
+        checkpointables: &Checkpointables<'_>,
+        options: &SaveOptions,
+        before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+    ) -> Result<bool, CheckpointError> {
+        self.save_step(step, options, self.in_progress_step(), |context, path| {
+            context.save_entries_with(path, checkpointables, options, before_commit)
         })
     }
 
@@ -1442,7 +1439,7 @@ impl<H> Checkpointer<H> {
         H: 'static + Send + Sync + CheckpointableSaver<S>,
         S: 'static + Send,
     {
-        let context = self.context.clone();
+        let context = self.shared_context();
         self.start_save(step, options, move |path, options| {
             let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
             context.save_entries(path, &entries, options)
@@ -1801,6 +1798,23 @@ impl<H> Checkpointer<H> {
         Ok(())
     }
 
+    /// Leaves a corrupt record out of the policy history. Report it if recovery cannot find any usable copy.
+    /// A listing or storage failure still prevents a reliable scan.
+    pub(crate) fn reload_for_recovery(&mut self) -> Result<Option<CheckpointError>, CheckpointError> {
+        self.wait()?;
+        let mut invalid = None;
+        let mut checkpoints = Vec::new();
+        for entry in self.options.step_name_format().history_entries(&self.directory)? {
+            match entry {
+                Ok(step) => checkpoints.push(step),
+                Err(error @ CheckpointError::InvalidFile { .. }) => invalid = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        self.checkpoints = checkpoints;
+        Ok(invalid)
+    }
+
     /// Consumes the checkpointer and waits for pending changes. Call this at the end of a run to observe a final error
     /// that dropping the checkpointer would discard.
     ///
@@ -1812,8 +1826,48 @@ impl<H> Checkpointer<H> {
         self.wait()
     }
 
+    /// Publishes a step synchronously and updates the cached history only after all writers agree.
+    fn save_step(
+        &mut self,
+        step: u64,
+        options: &SaveOptions,
+        in_progress_step: Option<u64>,
+        save: impl FnOnce(&Context<H>, CheckpointPath) -> Result<(), CheckpointError>,
+    ) -> Result<bool, CheckpointError> {
+        let context = self.shared_context();
+        context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
+            let Some(path) = self.prepare_save(step, options, in_progress_step, operation_context.recorder())? else {
+                return Ok(false);
+            };
+
+            self.loads.wait();
+            let processes = context.multiprocessing_options();
+            let previous_count = self.checkpoints.len();
+            let result = save(&context, path.clone().with_context(operation_context)).and_then(|()| {
+                self.checkpoints.push(saved_step(step, path, processes, operation_context)?);
+                if self.options.background_deletion() && previous_count > 0 {
+                    let options = self.options.clone();
+                    let processes = processes.clone();
+                    self.start_deletion(operation_context, move |checkpoints, operation_context| {
+                        prune(checkpoints, options.preservation_policy(), &processes, operation_context)
+                    })
+                } else {
+                    prune(&mut self.checkpoints, self.options.preservation_policy(), processes, operation_context)
+                }
+            });
+
+            // Publication may have succeeded even when a later barrier or deletion failed.
+            if let Err(error) = result {
+                self.checkpoints.truncate(previous_count);
+                return Err(error.with_recovery(self.reload()));
+            }
+
+            Ok(true)
+        })
+    }
+
     /// Shares the decision, reader tracking and publication lifecycle between background saves.
-    fn start_save(
+    pub(crate) fn start_save(
         &mut self,
         step: u64,
         options: SaveOptions,
@@ -1894,7 +1948,7 @@ impl<H> Checkpointer<H> {
     /// so their local completion times cannot affect the decision.
     fn in_progress_step(&self) -> Option<u64> {
         let multiprocessing = self.context.multiprocessing_options();
-        let coordinated = multiprocessing.process_count() > 1 && multiprocessing.barrier().is_some();
+        let coordinated = multiprocessing.participant_count() > 1 && multiprocessing.barrier().is_some();
         if coordinated || !self.is_saving_in_progress() {
             return None;
         }
@@ -1927,8 +1981,8 @@ impl<H> Checkpointer<H> {
         Some(path)
     }
 
-    /// Collects the previous worker and checks the destination before starting a new one. Only an asynchronous caller
-    /// that observed a running worker can ask the policy to skip this step without waiting.
+    /// Collects the previous worker and checks the destination. Callers that observed a running worker can ask the
+    /// policy to skip this step without waiting.
     fn prepare_save(
         &mut self,
         step: u64,
@@ -2011,7 +2065,7 @@ impl<H> Checkpointer<H> {
         let accepted = processes.is_primary() && self.accepted_path(step, options.force(), None, preempted).is_some();
         let key = format!("decision:{}", self.directory);
         let decisions = processes.exchange(&key, &[u8::from(accepted)], recorder)?;
-        match decisions[processes.primary_process().unwrap()].as_slice() {
+        match decisions[processes.primary_participant_index()].as_slice() {
             [0] => Ok(None),
             [1] => Ok(Some(self.directory.join(name))),
             _ => Err(CheckpointError::Barrier { key, message: "invalid save decision from the primary".to_string() }),
@@ -2195,7 +2249,7 @@ fn prune(
             proposal.extend(keep.iter().copied().map(u8::from));
             let key = format!("preserve:{path}");
             let decisions = processes.exchange(&key, &proposal, recorder)?;
-            let primary = &decisions[processes.primary_process().unwrap()];
+            let primary = &decisions[processes.primary_participant_index()];
             if decisions.iter().any(|decision| !decision.starts_with(&digest))
                 || primary.len() != digest.len() + checkpoints.len() - 1
             {
@@ -2236,7 +2290,7 @@ fn prune(
 /// the primary reports the outcome.
 fn delete_step<H>(context: &Context<H>, path: &CheckpointPath) -> Result<(), CheckpointError> {
     let processes = context.multiprocessing_options();
-    if processes.process_count() == 1 {
+    if processes.participant_count() == 1 {
         return context.delete_path(path);
     }
 
@@ -2291,11 +2345,11 @@ mod tests {
         fn exchange(
             &self,
             key: &str,
-            process_index: usize,
+            processes: &MultiprocessingOptions,
             value: &[u8],
             timeout: Option<Duration>,
         ) -> Result<Vec<Vec<u8>>, CheckpointError> {
-            let values = self.barrier.exchange(key, process_index, value, timeout)?;
+            let values = self.barrier.exchange(key, processes, value, timeout)?;
             if key == self.key {
                 self.release.wait("release", timeout)?;
             }
@@ -2363,13 +2417,12 @@ mod tests {
             fn exchange(
                 &self,
                 key: &str,
-                process_index: usize,
+                processes: &MultiprocessingOptions,
                 value: &[u8],
                 timeout: Option<Duration>,
             ) -> Result<Vec<Vec<u8>>, CheckpointError> {
-                let _ = process_index;
                 self.wait(key, timeout)?;
-                Ok(vec![value.to_vec(); 2])
+                Ok(vec![value.to_vec(); processes.participant_count()])
             }
         }
 
@@ -3215,17 +3268,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         thread::scope(|scope| {
-            for index in 0..2 {
-                let processes = MultiprocessingOptions::new(index, 2)
+            // Process 3 makes both decisions from slot 1 of the collective.
+            for index in [0, 3] {
+                let processes = MultiprocessingOptions::new(index, 4)
                     .unwrap()
-                    .with_primary_process(Some(1))
+                    .with_primary_process(Some(3))
+                    .unwrap()
+                    .with_participants([0, 3])
                     .unwrap()
                     .with_barrier(barrier.clone())
                     .with_barrier_timeout(Some(Duration::from_secs(10)));
                 let context = test_context().with_multiprocessing_options(processes);
                 let signal = PreemptionSignal::new();
                 let mut options = CheckpointerOptions::new().with_preemption_signal(signal.clone());
-                if index == 1 {
+                if index == 3 {
                     options = options
                         .with_save_decision_policy(PreemptionCheckpointingPolicy)
                         .with_preservation_policy(LatestN::new(1));
@@ -3334,6 +3390,44 @@ mod tests {
         assert_eq!(resumed.load_checkpointable(None, "loader", &handler, ()), Ok(json!({"next_batch": 20})));
         assert_eq!(resumed.delete(2), Ok(()));
         assert_eq!(resumed.latest(), None);
+    }
+
+    #[test]
+    fn test_checkpointer_save_checkpointables_with() {
+        for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+            let root = tempfile::tempdir().unwrap();
+            let context = Context::new(JsonHandler::default()).with_publication_mode(mode);
+            let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
+            let mut checkpointer = Checkpointer::new(root.path(), context, options).unwrap();
+            assert_eq!(checkpointer.save(1, &json!(1), &SaveOptions::new()), Ok(true));
+
+            let path = checkpointer.directory().join("2");
+            let working = if mode == PublicationMode::AtomicRename { path.temporary_path() } else { path.clone() };
+            let handler = JsonHandler::default();
+            let value = json!(2);
+            let entries = Checkpointables::new().with("state", &handler, &value);
+            let options = with_loss(0.5).with_custom_metadata(json!("run"));
+            let error = CheckpointError::InvalidArgument { message: "verification failed".to_string() };
+            let result = checkpointer.save_checkpointables_with(2, &entries, &options, |directory, metadata| {
+                assert_eq!(directory, &working);
+                assert_eq!(handler.load(&directory.join("state"), ()), Ok(value.clone()));
+                assert_eq!(directory.join(CHECKPOINT_METADATA_FILE_NAME).exists(), Ok(false));
+                assert_eq!(directory.join(COMMIT_SUCCESS_FILE).exists(), Ok(false));
+                assert_eq!(metadata.checkpointable_handlers()["state"], "JsonHandler");
+                assert_eq!(metadata.metric("loss"), Some(0.5));
+                assert_eq!(metadata.custom_metadata(), &json!("run"));
+                assert!(metadata.initialization_timestamp_nanoseconds() > 0);
+                assert_eq!(metadata.commit_time(), None);
+                Err(error.clone())
+            });
+
+            // A failed verification must leave the previous step available even when retention keeps only one.
+            assert_eq!(result, Err(error));
+            assert_eq!(path.exists(), Ok(false));
+            assert_eq!(working.exists(), Ok(false));
+            assert_eq!(steps(&checkpointer), [1]);
+            assert_eq!(checkpointer.load(None, ()), Ok(json!(1)));
+        }
     }
 
     #[test]
@@ -3455,14 +3549,23 @@ mod tests {
         assert_eq!(in_progress, Some(1));
         assert_eq!(checkpointer.save_async(2, number(2), SaveOptions::new()), Ok(false));
 
+        // A direct fallback can also skip a step while a promotion runs, without invoking its verifier.
+        let skipped =
+            checkpointer.save_checkpointables_with(2, &Checkpointables::new(), &SaveOptions::new(), |_, _| {
+                panic!("the skipped step must never reach verification")
+            });
+        assert_eq!(skipped, Ok(false));
+
         delayed.release.wait("release", timeout).unwrap();
         wait_for_background_save(&checkpointer);
         assert_eq!(checkpointer.in_progress_step(), None);
 
-        // The skipped step finishes first and spends no time at the previous save's barrier.
-        let skipped = reports.try_recv().unwrap();
-        assert_eq!(skipped.step(), Some(2));
-        assert_eq!(skipped.barrier_time(), Duration::ZERO);
+        // Both skipped calls finish first and spend no time at the previous save's barrier.
+        for _ in 0..2 {
+            let skipped = reports.try_recv().unwrap();
+            assert_eq!(skipped.step(), Some(2));
+            assert_eq!(skipped.barrier_time(), Duration::ZERO);
+        }
         let saved = reports.try_recv().unwrap();
         assert_eq!(saved.step(), Some(1));
         assert!(saved.barrier_time() > Duration::ZERO);

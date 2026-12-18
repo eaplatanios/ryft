@@ -92,6 +92,11 @@ path = "examples/checkpoints/hugging_face.rs"
 required-features = ["checkpoints"]
 
 [[example]]
+name = "checkpoints_recovery"
+path = "examples/checkpoints/recovery.rs"
+required-features = ["checkpoints"]
+
+[[example]]
 name = "checkpoints_timing"
 path = "examples/checkpoints/timing.rs"
 required-features = ["zarr"]

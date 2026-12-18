@@ -460,7 +460,7 @@ pub(crate) mod tests {
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
                 "primary_process: Some(0), barrier: None, barrier_timeout: None, attempt_id: \"\" }, ",
                 "publication_mode: Some(CommitFile), memory_limits: MemoryLimits { read_bytes: None, ",
-                "write_bytes: None, transfer_bytes: None }, ",
+                "write_bytes: None, transfer_bytes: None, adaptive_transfers: false }, ",
                 "statistics_reporter: StatisticsReporter { enabled: false } }",
             ),
         );

@@ -21,10 +21,10 @@ use std::borrow::Cow;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
 
-use ryft_core::Array;
+use ryft_core::{Array, ParameterPath};
 
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
-use ryft_core::{ArrayAddressing, ArrayType, DataType};
+use ryft_core::{ArrayAddressing, ArraySliceAxis, ArrayType, DataType};
 
 use crate::memory::Budget;
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
 
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use crate::CheckpointOperationContext;
-#[cfg(any(feature = "zarr", feature = "xla"))]
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 use crate::arrays::array_byte_count;
 
 /// Writes the named arrays of one checkpointable to a directory and opens them for reading.
@@ -81,6 +81,15 @@ pub trait ArrayFormat: Send + Sync {
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError>;
+
+    /// Resolves name-based settings for a [staged subtree](crate::CheckpointSession::save_parameters).
+    /// The subtree stores local names so it can be read independently. For example, with prefix `$.model` the
+    /// local array `$.weights` uses settings for `$.model.weights`. Return `None` to reuse this format unchanged.
+    #[inline]
+    fn for_subtree(&self, prefix: &ParameterPath) -> Option<Box<dyn ArrayFormat>> {
+        let _ = prefix;
+        None
+    }
 
     /// Returns the key that processes compare before writing their shards. The default is [`Self::name`]. Include any
     /// options that affect the file layout or the assignment of files to processes so peers detect a mismatch.
@@ -165,12 +174,21 @@ pub trait ShardWriter {
     /// the chunks that each require a single writer. Stream one complete chunk at a time in logical row-major order.
     /// The writer supplies any padding at the edges.
     ///
-    /// Implementations must use the suggested shard shape or split only the leading dimension. Every chunk extent must
-    /// be positive and the shape must remain fixed for the lifetime of the writer.
+    /// Chunks can split any number of dimensions. The shape must have one positive extent per array dimension and
+    /// remain fixed for the lifetime of the writer. For example, the first `[2, 3]` chunk of a `[3, 5]` matrix contains
+    /// elements `0..3` and `5..8`. Finish both rows before starting the next chunk at element `3`.
     #[inline]
     fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
         let _ = index;
         None
+    }
+
+    /// Returns the temporary space the writer needs in addition to the source bytes of array `index`. Leave this much
+    /// of the write budget available when sizing a transfer. A streaming writer needs no extra space by default.
+    #[inline]
+    fn write_scratch_bytes(&self, index: usize) -> usize {
+        let _ = index;
+        0
     }
 
     /// Writes `bytes` in little-endian, row-major order. The byte `offset` starts at zero for each array `index` and
@@ -215,6 +233,61 @@ pub(crate) fn validate_shard_write(
     Ok(())
 }
 
+/// Visits chunks in row-major order. For each chunk, passes its index and each contiguous logical byte range to `visit`
+/// in row-major order, skipping padding at the edges. A scalar has one chunk. An empty array has none.
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
+pub(crate) fn for_each_chunk_range(
+    addressing: &ArrayAddressing,
+    chunk_shape: &[usize],
+    mut visit: impl FnMut(u64, Range<u64>) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    let shape = addressing.r#type().static_dimensions().unwrap();
+    if shape.len() != chunk_shape.len() || chunk_shape.contains(&0) {
+        return Err(CheckpointError::InvalidArgument {
+            message: format!("chunk shape `{chunk_shape:?}` needs one positive extent per axis of `{shape:?}`"),
+        });
+    }
+
+    if array_byte_count(addressing.r#type().data_type(), chunk_shape).is_none() {
+        return Err(CheckpointError::InvalidArgument {
+            message: format!("the byte count of a chunk with shape `{chunk_shape:?}` overflows"),
+        });
+    }
+
+    if addressing.logical_byte_len() == 0 {
+        return Ok(());
+    }
+
+    if shape == chunk_shape {
+        return visit(0, 0..addressing.logical_byte_len() as u64);
+    }
+
+    let width = addressing.element_byte_width() as u64;
+    let mut axes = shape
+        .iter()
+        .zip(chunk_shape)
+        .map(|(&extent, &size)| ArraySliceAxis::new(0, extent.min(size), 1))
+        .collect::<Vec<_>>();
+    let mut chunk = 0;
+    loop {
+        for range in addressing.logical_element_ranges(&axes)? {
+            visit(chunk, range.start as u64 * width..range.end as u64 * width)?;
+        }
+
+        // Advance the innermost axis that still has elements, then restart all axes to its right.
+        let Some(axis) = (0..axes.len()).rev().find(|&i| axes[i].start() + axes[i].size() < shape[i]) else {
+            return Ok(());
+        };
+
+        for i in axis..axes.len() {
+            let start = if i == axis { axes[i].start() + axes[i].size() } else { 0 };
+            axes[i] = ArraySliceAxis::new(start, chunk_shape[i].min(shape[i] - start), 1);
+        }
+
+        chunk += 1;
+    }
+}
+
 /// Streams the chunks of array `index` assigned to `process`. Each source read is at most `chunk_byte_size` bytes.
 ///
 /// Supply one process index in `owners` per chunk, including chunks that other processes write. Reuse the iterator
@@ -234,29 +307,36 @@ pub(crate) fn write_chunks(
         return Ok(());
     }
 
-    // A chunk matching a shard goes straight to its owner. The only chunks left to assemble from staged tiles split
-    // along the leading dimension, so each is one contiguous range in the logical array.
-    let size = writer
+    let addressing = ArrayAddressing::new(array.array_type())?;
+    let chunk_shape = writer
         .chunk_shape(index)
-        .filter(|shape| shape.get(1..) == array.shape().get(1..))
-        .and_then(|shape| array_byte_count(array.data_type(), shape))
-        .filter(|&size| size > 0)
         .ok_or_else(|| CheckpointError::InvalidArray {
             name: array.name().to_string(),
-            message: "staged writes require contiguous chunks with a positive byte count".to_string(),
-        })?;
+            message: "the writer did not specify a chunk shape".to_string(),
+        })?
+        .to_vec();
 
-    for (chunk, owner) in (0..array.byte_count().div_ceil(size)).zip(owners) {
-        if owner == process {
-            let start = chunk * size;
-            let end = start.saturating_add(size).min(array.byte_count());
-            read_array_range(context, checkpoint, array, start..end, chunk_byte_size, |offset, bytes| {
+    let limit = Budget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
+    let chunk_byte_size = chunk_byte_size.min(limit.max(1));
+    let mut previous = None;
+    let mut assigned = false;
+    for_each_chunk_range(&addressing, &chunk_shape, |chunk, range| {
+        if previous != Some(chunk) {
+            context.check_cancellation()?;
+            let owner = owners.next().ok_or_else(|| CheckpointError::InvalidArray {
+                name: array.name().to_string(),
+                message: format!("chunk {chunk} has no assigned writer"),
+            })?;
+            assigned = owner == process;
+            previous = Some(chunk);
+        }
+        if assigned {
+            read_array_range(context, checkpoint, array, range, chunk_byte_size, |offset, bytes| {
                 writer.write_at(index, offset, bytes)
             })?;
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Reads `byte_range` in pieces of at most `chunk_byte_size` bytes. Checks each piece's length and encoding before
@@ -275,14 +355,16 @@ pub(crate) fn read_array_range(
     }
 
     let name = array.name();
+    let scratch = checkpoint.read_scratch_bytes(name);
+    let read_limit = Budget::Read.limit(context).saturating_sub(scratch);
     let mut start = byte_range.start;
     while start < byte_range.end {
         // A multipart writer can acquire or release a part between chunks. Keep enough space for its active buffer.
-        let size = chunk_byte_size.min(Budget::Staging.limit(context)).max(1);
+        let size = chunk_byte_size.min(Budget::Staging.limit(context)).min(read_limit).max(1);
         let end = start.saturating_add(size as u64).min(byte_range.end);
 
         // Hold space in the read and write budgets until the writer consumes this chunk.
-        let _reservation = Budget::Staging.reserve(context, (end - start) as usize)?;
+        let _reservation = Budget::Staging.reserve_with_read_scratch(context, (end - start) as usize, scratch)?;
 
         let bytes = checkpoint.read_bytes(name, start..end)?;
         if bytes.len() as u64 != end - start {
@@ -313,6 +395,9 @@ pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), Ch
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "zarr")]
+    use std::iter::once;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::Typed;
@@ -321,6 +406,8 @@ pub(crate) mod tests {
     use crate::arrays::little_endian_bytes;
     use crate::metadata::{read_json, write_json};
 
+    #[cfg(feature = "zarr")]
+    use crate::ZarrFormat;
     #[cfg(feature = "safetensors")]
     use crate::arrays::tests::{ShortReadCheckpoint, test_checkpoint};
 
@@ -402,6 +489,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// Records the logical byte offset and contents of each write to a single chunked array.
+    struct TestWriter(Vec<(u64, Vec<u8>)>);
+
+    impl ShardWriter for TestWriter {
+        fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
+            assert_eq!(index, 0);
+            Some(&[2, 3])
+        }
+
+        fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError> {
+            assert_eq!(index, 0);
+            self.0.push((offset, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_array_format_for_subtree() {
+        assert!(TestFormat.for_subtree(&ParameterPath::root().tuple_index(1)).is_none());
+    }
+
     #[test]
     fn test_array_format_distributed_write_key() {
         assert_eq!(TestFormat.distributed_write_key(), TestFormat.name());
@@ -455,6 +567,82 @@ pub(crate) mod tests {
         assert_eq!(copy.arrays(), checkpoint.arrays());
         assert_eq!(copy.read("step").as_ref(), Ok(&arrays[0].1));
         assert_eq!(copy.read("rows").as_ref(), Ok(&arrays[1].1));
+    }
+
+    #[test]
+    fn test_shard_writer_write_scratch_bytes() {
+        assert_eq!(TestWriter(Vec::new()).write_scratch_bytes(0), 0);
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
+    #[test]
+    fn test_for_each_chunk_range() {
+        let array = ArrayAddressing::new(ArrayType::new_static(DataType::U8, [3, 5, 2])).unwrap();
+        let mut ranges = Vec::new();
+        for_each_chunk_range(&array, &[2, 3, 2], |chunk, range| {
+            ranges.push((chunk, range));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ranges, vec![(0, 0..6), (0, 10..16), (1, 6..10), (1, 16..20), (2, 20..26), (3, 26..30)]);
+
+        // A scalar has one element even though it has no axes. A zero extent leaves no elements to visit.
+        let scalar = ArrayAddressing::new(ArrayType::scalar(DataType::I32)).unwrap();
+        ranges.clear();
+        for_each_chunk_range(&scalar, &[], |chunk, range| {
+            ranges.push((chunk, range));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ranges, vec![(0, 0..4)]);
+
+        let empty = ArrayAddressing::new(ArrayType::new_static(DataType::U8, [0, 2])).unwrap();
+        assert_eq!(for_each_chunk_range(&empty, &[2, 2], |_, _| panic!("unexpected range")), Ok(()));
+        for shape in [&[1][..], &[0, 2]] {
+            assert!(matches!(
+                for_each_chunk_range(&empty, shape, |_, _| panic!("unexpected range")),
+                Err(CheckpointError::InvalidArgument { message })
+                    if message == format!("chunk shape `{shape:?}` needs one positive extent per axis of `[0, 2]`"),
+            ));
+        }
+        let shape = [usize::MAX, 2];
+        assert!(matches!(
+            for_each_chunk_range(&empty, &shape, |_, _| panic!("unexpected range")),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == format!("the byte count of a chunk with shape `{shape:?}` overflows"),
+        ));
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn test_write_chunks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let format = ZarrFormat::new().with_chunk_shape("a", [1, 2]).with_shard_shape("a", [2, 4]);
+        let specification = ArraySpecification::new("a", ArrayType::new_static(DataType::U8, [3, 5]));
+        let array = Array::new(specification.r#type().clone(), (0..15).collect()).unwrap();
+        format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&array))).unwrap();
+
+        // Only two bytes can be staged at once while the decoder holds its buffers.
+        let scratch = format.open(&directory).unwrap().read_scratch_bytes("a");
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 2));
+        let checkpoint = format.open(&directory.with_context(&context)).unwrap();
+        let mut writer = TestWriter(Vec::new());
+        let mut owners = [0, 1, 0, 1, 2].into_iter();
+        assert_eq!(write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 0, &mut owners), Ok(()));
+        assert_eq!(
+            writer.0,
+            vec![(0, vec![0, 1]), (2, vec![2]), (5, vec![5, 6]), (7, vec![7]), (10, vec![10, 11]), (12, vec![12])],
+        );
+        assert_eq!(owners.next(), Some(2));
+        assert_eq!(Budget::Read.limit(&context), scratch + 2);
+
+        // Exhausting the assignment early must fail even on a process that owns none of the preceding chunks.
+        assert!(matches!(
+            write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 1, &mut once(0)),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "a" && message == "chunk 1 has no assigned writer",
+        ));
     }
 
     #[cfg(feature = "safetensors")]

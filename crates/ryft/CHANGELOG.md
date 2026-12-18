@@ -10,7 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added the `zstd` feature for checkpoints with independently compressed Zarr chunks.
+- Added `ryft::checkpoints`, which re-exports the new `ryft-checkpoints` crate.
+- Added `ryft::mosaic`, which re-exports the new `ryft-mosaic` crate.
+- Added `ryft::triton`, which re-exports the new `ryft-triton` crate.
+- Added `ryft::cuda`, which re-exports the new `ryft-cuda` crate.
+- Added `ryft::rocm`, which re-exports the new `ryft-rocm` crate.
+- Added the `checkpoints` feature to expose the checkpointing API through `ryft::checkpoints`.
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers through `ryft::mosaic` and

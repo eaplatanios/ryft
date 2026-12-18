@@ -1,7 +1,7 @@
 //! Assemble the parameter subtrees of one staged checkpointable.
 //!
 //! Each part keeps its original paths so the session can load it with the handler that saved it. At finalization,
-//! [`ParameterParts`] prefixes the paths and presents the parts to the format as one [`ArrayCheckpoint`]. The format
+//! Ryft prefixes the paths and presents all the parts to the format as one [`ArrayCheckpoint`]. The format
 //! can compute all offsets before reading any array data.
 
 use std::collections::{HashMap, HashSet};
@@ -188,6 +188,12 @@ impl ArrayCheckpoint for PartArrays {
 
     fn array(&self, name: &str) -> Option<&ArrayDescriptor> {
         self.indices.get(name).map(|(index, _, _)| &self.arrays[*index])
+    }
+
+    fn read_scratch_bytes(&self, name: &str) -> usize {
+        self.indices
+            .get(name)
+            .map_or(0, |(_, part, original)| self.parts[*part].read_scratch_bytes(original))
     }
 
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {

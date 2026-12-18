@@ -232,7 +232,15 @@ impl StepNameFormat {
     /// [`PersistedCheckpointMetadata::read`] for any published checkpoint.
     #[inline]
     pub fn history(&self, root: &CheckpointPath) -> Result<Vec<StepMetadata>, CheckpointError> {
-        self.step_paths(root)?.filter_map(|(step, path)| read_step(step, path).transpose()).collect()
+        self.history_entries(root)?.collect()
+    }
+
+    /// Keeps errors attached to individual steps so recovery can try a different generation.
+    pub(crate) fn history_entries(
+        &self,
+        root: &CheckpointPath,
+    ) -> Result<impl Iterator<Item = Result<StepMetadata, CheckpointError>>, CheckpointError> {
+        Ok(self.step_paths(root)?.filter_map(|(step, path)| read_step(step, path).transpose()))
     }
 
     /// Checks a complete step name because the prefix and step must form a single child of the root.

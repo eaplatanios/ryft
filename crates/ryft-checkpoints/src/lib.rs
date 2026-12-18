@@ -173,15 +173,25 @@
 //! names and enable `xla`.
 //!
 //! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
-//! the `zarr` feature, `ZarrFormat` can write chunks concurrently in a Zarr version 3 group. It supports uncompressed
-//! arrays on a regular chunk grid without OCDBT or sharded chunks.
+//! the `zarr` feature, `ZarrFormat` stores a group of Zarr version 3 arrays. Choose a chunk shape for each parameter
+//! to match the slices you read. Group several chunks in one indexed storage shard to reduce the number of files.
+//! The `zstd` feature enables `ZarrFormat::with_zstd` for independently compressed chunks.
 //!
-//! If several processes save one model together, give each process its role through [`MultiprocessingOptions`] and use
-//! a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Offer the same steps on every process, including steps the
-//! primary might skip. The primary makes one decision using preemption notices from all participants. With
-//! `XlaArrayHandler`, writers fill disjoint ranges on shared file systems. On object stores they stream aligned Zarr
-//! chunks directly and stage other arrays. After losing a participant, stop the writers and restart with a fresh
+//! If several processes save one model together, give each process its role through
+//! [`MultiprocessingOptions`] and use a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Select the
+//! [participating processes](MultiprocessingOptions::with_participants) to cover every tile and include the primary.
+//! Offer the same steps on every participant, including steps the primary might skip. The primary makes one decision
+//! using preemption notices from all participants. With `XlaArrayHandler`, writers fill disjoint ranges on shared file
+//! systems when the format permits it. They can also stream whole storage objects or stage tiles for assembly.
+//! After losing a participant, stop the writers and restart with a fresh
 //! [attempt identifier](MultiprocessingOptions::with_attempt_id). See [`multiprocessing`] for the protocol.
+//!
+//! # Recovering Between Durable Saves
+//!
+//! Use a [`MultiTierCheckpointer`] when the job can afford to write to nearby disks more often than to durable storage.
+//! Each [snapshot](recovery) includes the model, optimizer and loader state for the same step. Ryft verifies the copies
+//! before announcing the step and can promote one in the background. On restart, [`MultiTierCheckpointer::recover`].
+//! checks the surviving copies and durable steps. Pass the returned path to the same loaders you normally use.
 //!
 //! # Importing Released Weights
 //!
@@ -213,6 +223,7 @@ pub mod metadata;
 pub mod multiprocessing;
 pub mod parts;
 pub mod paths;
+pub mod recovery;
 pub mod resizing;
 pub mod saving;
 pub mod sessions;
@@ -257,6 +268,7 @@ pub use memory::MemoryLimits;
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
+pub use recovery::{MultiTierCheckpointer, SaveOutcome, SnapshotOptions};
 pub use saving::{Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use sessions::CheckpointSession;
 pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};

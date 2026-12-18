@@ -25,12 +25,19 @@ use crate::{CheckpointError, CheckpointOperationContext};
 /// Shared limits in bytes for temporary host buffers. All three limits default to [`usize::MAX`].
 ///
 /// Use [`Context::with_memory_limits`](crate::Context::with_memory_limits) to apply these limits. Workers can split a
-/// large array into smaller transfers. A worker waits when another worker holds the required bytes. A zero limit allows
-/// only operations that require no space in that budget.
+/// large array into smaller transfers. A zero limit allows only operations that require no space in that budget.
+///
+/// Workers waiting for the same finite budget take turns in request order. When converting or transferring arrays,
+/// each reader leaves room for the [decoder](crate::ArrayCheckpoint::read_scratch_bytes) alongside its own buffers.
+/// A writer holding only its exclusive write space can wait for readers to release read or transfer space.
+/// Other nested requests must fit immediately so two workers cannot each hold the space the other needs.
 #[derive(Clone)]
 pub struct MemoryLimits {
     /// Maximum bytes for reads, writes and transfers in that order.
     limits: [usize; 3],
+
+    /// Whether device transfers adjust their chunk sizes to account for competing workers.
+    adaptive_transfers: bool,
 
     /// Shared by all contexts using these limits.
     pool: Arc<Pool>,
@@ -40,25 +47,37 @@ impl MemoryLimits {
     /// Creates an unlimited pool.
     #[inline]
     pub fn new() -> Self {
-        Self { limits: [usize::MAX; 3], pool: Arc::default() }
+        Self { limits: [usize::MAX; 3], adaptive_transfers: false, pool: Arc::default() }
     }
 
     /// Limits temporary buffers used for reading arrays, including conversion and uploads to a device.
     #[inline]
     pub fn with_read_bytes(self, bytes: usize) -> Self {
-        Self { limits: [bytes, self.write_bytes(), self.transfer_bytes()], pool: Arc::default() }
+        Self { limits: [bytes, self.write_bytes(), self.transfer_bytes()], pool: Arc::default(), ..self }
     }
 
     /// Limits temporary buffers used for writing arrays, including downloads and multipart uploads to storage.
     #[inline]
     pub fn with_write_bytes(self, bytes: usize) -> Self {
-        Self { limits: [self.read_bytes(), bytes, self.transfer_bytes()], pool: Arc::default() }
+        Self { limits: [self.read_bytes(), bytes, self.transfer_bytes()], pool: Arc::default(), ..self }
     }
 
     /// Limits temporary host buffers for both directions of device transfer together.
     #[inline]
     pub fn with_transfer_bytes(self, bytes: usize) -> Self {
-        Self { limits: [self.read_bytes(), self.write_bytes(), bytes], pool: Arc::default() }
+        Self { limits: [self.read_bytes(), self.write_bytes(), bytes], pool: Arc::default(), ..self }
+    }
+
+    /// Lets competing device transfers share a finite [transfer limit](Self::with_transfer_bytes) by using smaller
+    /// chunks. After contention, the next chunk size targets the peak simultaneous transfer bytes divided among the
+    /// competing workers. Uncontended transfers bring the target back toward the cap. The target never exceeds
+    /// the configured limits, and a chunk can always hold one element when the limits permit it.
+    ///
+    /// The pool tracks reservations even without a statistics reporter. Whole buffers that cannot be split still
+    /// use the fixed limits. Leave this disabled for reproducible chunk sizing.
+    #[inline]
+    pub fn with_adaptive_transfers(self, adaptive_transfers: bool) -> Self {
+        Self { adaptive_transfers, pool: Arc::default(), ..self }
     }
 
     /// Returns the shared limit for temporary read buffers.
@@ -78,6 +97,12 @@ impl MemoryLimits {
     pub fn transfer_bytes(&self) -> usize {
         self.limits[2]
     }
+
+    /// Returns whether device transfers can adjust their chunk sizes when workers compete for transfer space.
+    #[inline]
+    pub fn adaptive_transfers(&self) -> bool {
+        self.adaptive_transfers
+    }
 }
 
 impl Default for MemoryLimits {
@@ -95,6 +120,7 @@ impl Debug for MemoryLimits {
             .field("read_bytes", &read)
             .field("write_bytes", &write)
             .field("transfer_bytes", &transfer)
+            .field("adaptive_transfers", &self.adaptive_transfers)
             .finish()
     }
 }
@@ -112,11 +138,11 @@ pub(crate) enum Budget {
     Staging,
 
     /// Read from storage and upload to a device.
-    #[cfg(feature = "xla")]
+    #[cfg(any(feature = "xla", test))]
     Upload,
 
     /// Download from a device and write to storage.
-    #[cfg(feature = "xla")]
+    #[cfg(any(feature = "xla", test))]
     Download,
 }
 
@@ -126,8 +152,8 @@ impl Budget {
         self.available(context.memory_limits(), [0; 3])
     }
 
-    /// Returns the largest buffer this worker can reserve while keeping its current buffers. Other workers' buffers
-    /// affect when the reservation can succeed, never how a transfer is split.
+    /// Returns the largest buffer this worker can reserve while keeping its current buffers. This hard limit
+    /// stays independent of the reservations and requests of other workers.
     pub(crate) fn limit(self, context: &CheckpointOperationContext) -> usize {
         if self.capacity(context) == usize::MAX {
             return usize::MAX;
@@ -138,6 +164,24 @@ impl Budget {
         self.available(limits, usage.held(thread::current().id()))
     }
 
+    /// Chooses a chunk size for a splittable transfer. Always leave room for at least one element when possible,
+    /// including its conversion buffers. The caller still reserves the actual chunk size against the hard limits.
+    #[cfg(any(feature = "xla", test))]
+    pub(crate) fn transfer_limit(self, context: &CheckpointOperationContext, minimum: usize) -> usize {
+        let limits = context.memory_limits();
+        if !limits.adaptive_transfers() || limits.transfer_bytes() == usize::MAX {
+            return self.limit(context);
+        }
+
+        let usage = limits.pool.usage.lock().expect("the checkpoint memory pool was poisoned");
+        let limit = self.available(limits, usage.held(thread::current().id()));
+        if usage.transfer_workers > 1 {
+            limit.min((usage.transfer_peak / usage.transfer_workers).max(minimum))
+        } else {
+            limit
+        }
+    }
+
     /// Reserves all the temporary bytes for a unit of work before allocating any of them. Keep the returned guard
     /// alive while the buffers are in use. Dropping it returns the bytes to the pool and wakes waiting workers.
     /// Waiters periodically poll for cancellation because a worker holding memory can still be blocked on I/O.
@@ -146,6 +190,37 @@ impl Budget {
         context: &CheckpointOperationContext,
         bytes: usize,
     ) -> Result<Reservation, CheckpointError> {
+        self.reserve_with_read_scratch(context, bytes, 0)
+    }
+
+    /// Keeps `scratch` bytes available for the format to reserve while decoding. Another reader must leave room
+    /// for the buffer and the decoder together. Only live buffers contribute to the operation's statistics.
+    pub(crate) fn reserve_with_read_scratch(
+        self,
+        context: &CheckpointOperationContext,
+        bytes: usize,
+        scratch: usize,
+    ) -> Result<Reservation, CheckpointError> {
+        Ok(self.acquire(context, bytes, scratch, true)?.unwrap())
+    }
+
+    /// Returns [`None`] if optional scratch would exceed a limit or delay an earlier request.
+    pub(crate) fn try_reserve(
+        self,
+        context: &CheckpointOperationContext,
+        bytes: usize,
+    ) -> Result<Option<Reservation>, CheckpointError> {
+        self.acquire(context, bytes, 0, false)
+    }
+
+    /// Reserves a buffer immediately or, for required buffers, queues the request behind earlier competitors.
+    fn acquire(
+        self,
+        context: &CheckpointOperationContext,
+        bytes: usize,
+        scratch: usize,
+        wait: bool,
+    ) -> Result<Option<Reservation>, CheckpointError> {
         context.check_cancellation()?;
         let allocation = if bytes == 0 || self.capacity(context) == usize::MAX {
             None
@@ -155,33 +230,106 @@ impl Budget {
             let pool = &limits.pool;
             let mut usage = pool.usage.lock().expect("the checkpoint memory pool was poisoned");
             let held = usage.held(owner);
+            let reading = self.indices().contains(&0) && limits.read_bytes() != usize::MAX;
+            let scratch = if reading { scratch } else { 0 };
             let available = self.available(limits, held);
             if bytes > available {
+                if !wait {
+                    return Ok(None);
+                }
+
                 return Err(CheckpointError::InvalidArgument {
                     message: format!("the checkpoint buffer needs {bytes} bytes but its limit allows {available}"),
+                });
+            }
+
+            if scratch > limits.read_bytes().saturating_sub(held[0]).saturating_sub(bytes) {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "a {bytes}-byte checkpoint buffer and {scratch} bytes of decoder scratch exceed the read limit",
+                    ),
                 });
             }
 
             // Keep a writer's share until its last buffer leaves. Otherwise, two multipart writers can each hold
             // a partial upload while waiting for the remaining space to allocate their next input chunk.
             let writing = self.indices().contains(&1) && limits.write_bytes() != usize::MAX;
-            while bytes > self.available(limits, usage.total) || (writing && usage.total[1] > held[1]) {
+            let adaptive =
+                limits.adaptive_transfers() && limits.transfer_bytes() != usize::MAX && self.indices().contains(&2);
+            let nested = held != [0; 3];
+            let mut queued = false;
+            while bytes > self.available(limits, usage.total)
+                || (reading && bytes + scratch > limits.read_bytes() - usage.read_charge(owner))
+                || (writing && usage.total[1] > held[1])
+                || ((!nested || !wait) && usage.has_predecessor(limits, owner, self))
+            {
+                if !wait {
+                    return Ok(None);
+                }
+
+                // A multipart writer can wait for an independent read or upload. Only one worker owns finite write
+                // space, and no reader can wait for it while holding the bytes this writer needs. Never wait while
+                // holding read or transfer space, which several workers can share.
+                let exclusive_writer = writing && held[1] != 0 && held[0] == 0 && held[2] == 0;
+                if nested && !exclusive_writer {
+                    return Err(CheckpointError::InvalidArgument {
+                        message: "cannot wait for more space while holding a checkpoint buffer".to_string(),
+                    });
+                }
+
+                if !queued {
+                    usage.waiters.push((owner, self));
+                    queued = true;
+                    if adaptive {
+                        let active = usage.owners.values().filter(|used| used.bytes[2] != 0).count();
+                        if active != 0 {
+                            let waiting =
+                                usage.waiters.iter().filter(|(_, budget)| budget.indices().contains(&2)).count();
+                            usage.transfer_workers = active + waiting;
+                        }
+                    }
+                }
+
                 (usage, _) = pool
                     .released
                     .wait_timeout(usage, Duration::from_millis(20))
                     .expect("the checkpoint memory pool was poisoned");
-                context.check_cancellation()?;
+
+                if let Err(error) = context.check_cancellation() {
+                    usage.waiters.retain(|&(worker, _)| worker != owner);
+                    pool.released.notify_all();
+                    return Err(error);
+                }
+            }
+
+            if queued {
+                usage.waiters.retain(|&(worker, _)| worker != owner);
+                pool.released.notify_all();
             }
 
             for &index in self.indices() {
                 usage.total[index] += bytes;
-                usage.owners.entry(owner).or_default()[index] += bytes;
+                usage.owners.entry(owner).or_default().bytes[index] += bytes;
             }
 
-            Some((pool.clone(), owner, self, bytes))
+            let floor = (scratch != 0).then(|| held[0] + bytes + scratch);
+            if let Some(floor) = floor {
+                usage.owners.get_mut(&owner).unwrap().read_floors.push(floor);
+            }
+
+            if adaptive {
+                usage.transfer_peak = usage.transfer_peak.max(usage.total[2]);
+                if !queued && usage.total[2] == bytes {
+                    // A lone worker gets a larger share next time. Halve the previous demand so a brief lull
+                    // does not immediately undo the sizing learned from a large group of competing transfers.
+                    usage.transfer_workers = usage.transfer_workers.div_ceil(2);
+                }
+            }
+
+            Some((pool.clone(), owner, self, bytes, floor))
         };
 
-        Ok(Reservation { allocation, _statistics: context.recorder().reserve(bytes) })
+        Ok(Some(Reservation { allocation, _statistics: context.recorder().reserve(bytes) }))
     }
 
     /// Returns the applicable indices into [`MemoryLimits`].
@@ -190,9 +338,9 @@ impl Budget {
             Self::Read => &[0],
             Self::Write => &[1],
             Self::Staging => &[0, 1],
-            #[cfg(feature = "xla")]
+            #[cfg(any(feature = "xla", test))]
             Self::Upload => &[0, 2],
-            #[cfg(feature = "xla")]
+            #[cfg(any(feature = "xla", test))]
             Self::Download => &[1, 2],
         }
     }
@@ -206,8 +354,8 @@ impl Budget {
 /// Keeps the reservation live until the associated buffer is released, even on an error or panic.
 #[derive(Debug)]
 pub(crate) struct Reservation {
-    /// Pool, worker that made the reservation, budget and size.
-    allocation: Option<(Arc<Pool>, ThreadId, Budget, usize)>,
+    /// Pool, worker that made the reservation, budget, size and optional minimum read allocation.
+    allocation: Option<(Arc<Pool>, ThreadId, Budget, usize, Option<usize>)>,
 
     /// Counts the payload once in this operation's peak usage, even when no limits were set.
     _statistics: StatisticsReservation,
@@ -215,12 +363,17 @@ pub(crate) struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Some((pool, owner, budget, bytes)) = &self.allocation else { return };
+        let Some((pool, owner, budget, bytes, floor)) = &self.allocation else { return };
         let mut usage = pool.usage.lock().expect("the checkpoint memory pool was poisoned");
 
         for &index in budget.indices() {
             usage.total[index] -= bytes;
-            usage.owners.get_mut(owner).unwrap()[index] -= bytes;
+            usage.owners.get_mut(owner).unwrap().bytes[index] -= bytes;
+        }
+
+        if let Some(floor) = floor {
+            let floors = &mut usage.owners.get_mut(owner).unwrap().read_floors;
+            floors.swap_remove(floors.iter().position(|value| value == floor).unwrap());
         }
 
         if usage.held(*owner) == [0; 3] {
@@ -248,20 +401,65 @@ struct Usage {
     total: [usize; 3],
 
     /// Contributions of workers currently holding buffers.
-    owners: HashMap<ThreadId, [usize; 3]>,
+    owners: HashMap<ThreadId, WorkerUsage>,
+
+    /// Pending reservations in arrival order. Each thread waits on at most one synchronous reservation.
+    waiters: Vec<(ThreadId, Budget)>,
+
+    /// Largest simultaneous transfer reservation seen by this pool.
+    transfer_peak: usize,
+
+    /// Number of workers that shared or waited for transfer space at the most recent contention.
+    transfer_workers: usize,
 }
 
 impl Usage {
     /// Returns the charge for this worker, including any enclosing operation on the same pool.
     fn held(&self, owner: ThreadId) -> [usize; 3] {
-        self.owners.get(&owner).copied().unwrap_or_default()
+        self.owners.get(&owner).map(|usage| usage.bytes).unwrap_or_default()
     }
+
+    /// Counts each other worker's read buffers or its promised space, whichever is larger. The owner can reuse
+    /// its own space for each decoded chunk without charging it twice.
+    fn read_charge(&self, owner: ThreadId) -> usize {
+        self.owners
+            .iter()
+            .map(|(&worker, usage)| {
+                if worker == owner {
+                    usage.bytes[0]
+                } else {
+                    usage.read_floors.iter().copied().fold(usage.bytes[0], usize::max)
+                }
+            })
+            .sum()
+    }
+
+    /// An earlier request for an overlapping finite budget takes precedence even if a smaller request fits now.
+    fn has_predecessor(&self, limits: &MemoryLimits, owner: ThreadId, budget: Budget) -> bool {
+        self.waiters.iter().take_while(|(worker, _)| *worker != owner).any(|(_, earlier)| {
+            earlier
+                .indices()
+                .iter()
+                .any(|index| limits.limits[*index] != usize::MAX && budget.indices().contains(index))
+        })
+    }
+}
+
+/// Buffers owned by one worker in a shared memory pool.
+#[derive(Debug, Default)]
+struct WorkerUsage {
+    /// Live read, write and transfer buffers.
+    bytes: [usize; 3],
+
+    /// Minimum read bytes this worker needs until each enclosing reservation completes.
+    read_floors: Vec<usize>,
 }
 
 #[cfg(test)]
 mod tests {
     use std::panic::catch_unwind;
-    use std::sync::mpsc::{channel, sync_channel};
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
@@ -276,12 +474,22 @@ mod tests {
 
     use super::*;
 
+    /// Lets the caller arrange an exact queue order before releasing a held reservation.
+    fn wait_for_requests(limits: &MemoryLimits, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while limits.pool.usage.lock().unwrap().waiters.len() < count {
+            assert!(Instant::now() < deadline, "expected {count} waiting workers");
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn test_memory_limits_new() {
         let limits = MemoryLimits::new();
         assert_eq!(limits.read_bytes(), usize::MAX);
         assert_eq!(limits.write_bytes(), usize::MAX);
         assert_eq!(limits.transfer_bytes(), usize::MAX);
+        assert!(!limits.adaptive_transfers());
     }
 
     #[test]
@@ -326,19 +534,53 @@ mod tests {
         let limits = MemoryLimits::new().with_read_bytes(16).with_transfer_bytes(8);
         assert_eq!(limits.transfer_bytes(), 8);
 
-        #[cfg(feature = "xla")]
-        {
-            let context = CheckpointOperationContext::from(limits);
+        let context = CheckpointOperationContext::from(limits);
 
-            // An upload holds space in both the read and transfer budgets until the device has the data.
-            let _upload = Budget::Upload.reserve(&context, 6).unwrap();
-            assert_eq!(Budget::Read.limit(&context), 10);
-            assert_eq!(Budget::Download.limit(&context), 2);
+        // An upload holds space in both the read and transfer budgets until the device has the data.
+        let _upload = Budget::Upload.reserve(&context, 6).unwrap();
+        assert_eq!(Budget::Read.limit(&context), 10);
+        assert_eq!(Budget::Download.transfer_limit(&context, 4), 2);
 
-            // A concurrent download uses the last two bytes of the shared transfer budget.
-            let _download = Budget::Download.reserve(&context, 2).unwrap();
-            assert_eq!(Budget::Upload.limit(&context), 0);
-        }
+        // A concurrent download uses the last two bytes of the shared transfer budget.
+        let _download = Budget::Download.reserve(&context, 2).unwrap();
+        assert_eq!(Budget::Upload.limit(&context), 0);
+    }
+
+    #[test]
+    fn test_memory_limits_with_adaptive_transfers() {
+        let limits = MemoryLimits::new().with_adaptive_transfers(true).with_read_bytes(12).with_transfer_bytes(16);
+        let context = CheckpointOperationContext::from(limits.clone());
+        assert_eq!(Budget::Upload.transfer_limit(&context, 1), 12);
+
+        thread::scope(|scope| {
+            // Keep one upload live until a second worker requests the same space.
+            let first = Budget::Upload.reserve(&context, 12).unwrap();
+            let other = CheckpointOperationContext::from(limits.clone());
+            let second = scope.spawn(move || Budget::Upload.reserve(&other, 12).map(drop));
+            wait_for_requests(&limits, 1);
+
+            // Let the second transfer finish before reading the pool's next target.
+            drop(first);
+            assert_eq!(second.join().unwrap(), Ok(()));
+        });
+
+        // The observed peak was 12 bytes, even though the transfer cap was 16. Both workers get a six-byte
+        // target. A larger element can still fit, and neither limit can be exceeded.
+        assert_eq!(Budget::Download.transfer_limit(&context, 1), 6);
+        assert_eq!(Budget::Upload.transfer_limit(&context, 8), 8);
+        assert_eq!(Budget::Upload.transfer_limit(&context, 20), 12);
+        assert_eq!(Budget::Download.transfer_limit(&context, 20), 16);
+
+        // A lone download lets the next transfer use the full cap again.
+        assert_eq!(Budget::Download.reserve(&context, 6).map(drop), Ok(()));
+        assert_eq!(Budget::Download.transfer_limit(&context, 1), 16);
+    }
+
+    #[test]
+    fn test_memory_limits_adaptive_transfers() {
+        let limits = MemoryLimits::new().with_adaptive_transfers(true).with_transfer_bytes(64);
+        assert!(limits.adaptive_transfers());
+        assert!(!limits.with_adaptive_transfers(false).adaptive_transfers());
     }
 
     #[test]
@@ -401,28 +643,173 @@ mod tests {
     }
 
     #[test]
-    fn test_budget_reserve_cancel_waiter() {
-        let limits = MemoryLimits::new().with_read_bytes(8);
+    fn test_budget_reserve_fairness() {
+        let limits = MemoryLimits::new().with_read_bytes(8).with_write_bytes(8);
         let context = CheckpointOperationContext::from(limits.clone());
+        let (sender, receiver) = channel();
+        thread::scope(|scope| {
+            // Keep two bytes free. A later one-byte load would otherwise overtake the earlier full-buffer load.
+            let held = Budget::Read.reserve(&context, 6).unwrap();
+            scope.spawn(|| {
+                // Send while the entire budget is held, before another worker can begin reading.
+                let _large = Budget::Upload.reserve(&context, 8).unwrap();
+                sender.send(8).unwrap();
+            });
+            wait_for_requests(&limits, 1);
+            scope.spawn(|| {
+                // The smaller load must wait its turn even though it would fit.
+                let _small = Budget::Read.reserve(&context, 1).unwrap();
+                sender.send(1).unwrap();
+            });
+            wait_for_requests(&limits, 2);
 
-        // Hold all eight bytes so the worker must wait for space or observe cancellation.
-        let held = Budget::Read.reserve(&context, 8).unwrap();
-        let (signal, ready) = sync_channel(1);
-        let mut response = AsyncResponse::spawn("load", "weights", &context, move |context| {
-            signal.send(()).unwrap();
+            // Optional reads yield to the queue. An independent writer can proceed immediately.
+            assert!(Budget::Read.try_reserve(&context, 1).unwrap().is_none());
+            assert!(Budget::Write.try_reserve(&context, 8).unwrap().is_some());
 
-            // The test only needs the result of waiting. Release the byte immediately if the request succeeds.
+            // Allow both readers to finish in order.
+            drop(held);
+        });
+        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![8, 1]);
+        assert!(limits.pool.usage.lock().unwrap().waiters.is_empty());
+    }
+
+    #[test]
+    fn test_budget_reserve_nested() {
+        let limits = MemoryLimits::new().with_read_bytes(8);
+        let context = CheckpointOperationContext::from(limits);
+
+        // Keep half the shared capacity occupied until the second worker tries to grow its buffer.
+        let held = Budget::Read.reserve(&context, 4).unwrap();
+        let mut response = AsyncResponse::spawn("load", "weights", &context, |context| {
+            // Two workers must never each hold half the pool while waiting to grow their buffers.
+            let _read = Budget::Read.reserve(context, 4)?;
+            assert!(Budget::Read.try_reserve(context, 1)?.is_none());
             Budget::Read.reserve(context, 1).map(drop)
         })
         .unwrap();
-
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(response.cancel(), Cancellation::Requested);
         let result = response.result(Some(Duration::from_secs(10)));
 
-        // Release the test's reservation so any remaining allocation would belong to the canceled worker.
+        // Ensure that even a timed-out worker can finish before the response joins it.
         drop(held);
-        assert_eq!(result, Err(CheckpointError::Cancelled));
+        assert_eq!(
+            result,
+            Err(CheckpointError::InvalidArgument {
+                message: "cannot wait for more space while holding a checkpoint buffer".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_budget_reserve_multipart_writer() {
+        let limits = MemoryLimits::new().with_read_bytes(8).with_write_bytes(16).with_transfer_bytes(8);
+        let context = CheckpointOperationContext::from(limits.clone());
+        for input in [Budget::Download, Budget::Staging] {
+            thread::scope(|scope| {
+                let upload = Budget::Upload.reserve(&context, 8).unwrap();
+                let writer = scope.spawn(|| {
+                    // Keep the multipart output live while waiting for the input to become available.
+                    let _part = Budget::Write.reserve(&context, 8)?;
+                    input.reserve(&context, 8).map(drop)
+                });
+                wait_for_requests(&limits, 1);
+
+                // Free the read and transfer budgets so the writer can supply its next part.
+                drop(upload);
+                assert_eq!(writer.join().unwrap(), Ok(()));
+            });
+        }
+    }
+
+    #[test]
+    fn test_budget_reserve_cancel_waiter() {
+        let limits = MemoryLimits::new().with_read_bytes(8);
+        let first = CheckpointOperationContext::from(limits.clone());
+        let second = CheckpointOperationContext::from(limits.clone());
+        let (sender, receiver) = channel();
+        thread::scope(|scope| {
+            // Both loads must wait until the first request is canceled. The smaller request can then use
+            // the remaining two bytes without waiting for the original reservation to be released.
+            let held = Budget::Read.reserve(&second, 6).unwrap();
+            let large = scope.spawn(|| Budget::Read.reserve(&first, 8).map(drop));
+            wait_for_requests(&limits, 1);
+            scope.spawn(|| sender.send(Budget::Read.reserve(&second, 2).map(drop)).unwrap());
+            wait_for_requests(&limits, 2);
+
+            assert_eq!(first.cancel(), Cancellation::Requested);
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+            assert_eq!(large.join().unwrap(), Err(CheckpointError::Cancelled));
+
+            // Release the test's reservation before checking for leaked buffers.
+            drop(held);
+        });
         assert!(limits.pool.usage.lock().unwrap().owners.is_empty());
+        assert!(limits.pool.usage.lock().unwrap().waiters.is_empty());
+    }
+
+    #[test]
+    fn test_budget_reserve_with_read_scratch() {
+        let limits = MemoryLimits::new().with_read_bytes(12).with_transfer_bytes(4);
+        let first = CheckpointOperationContext::from(limits.clone());
+        let second = CheckpointOperationContext::from(limits.clone());
+        assert!(matches!(
+            Budget::Upload.reserve_with_read_scratch(&first, 4, 9),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "a 4-byte checkpoint buffer and 9 bytes of decoder scratch exceed the read limit",
+        ));
+
+        thread::scope(|scope| {
+            // Both destinations would fit, but the two decoders need more than the available space. Admit the
+            // second destination only when its decoder can run.
+            let upload = Budget::Upload.reserve_with_read_scratch(&first, 4, 8).unwrap();
+            let other = scope.spawn(|| {
+                // Keep the host destination live through the read, as in a chunked conversion.
+                let _destination = Budget::Read.reserve_with_read_scratch(&second, 4, 8)?;
+                Budget::Read.reserve(&second, 8).map(drop)
+            });
+            wait_for_requests(&limits, 1);
+
+            // The upload can reuse the promised space for successive chunks, even while a second reader waits.
+            assert_eq!(Budget::Upload.limit(&first), 0);
+            assert_eq!(Budget::Read.limit(&first), 8);
+            assert_eq!(Budget::Read.reserve(&first, 8).map(drop), Ok(()));
+            assert_eq!(Budget::Read.reserve(&first, 8).map(drop), Ok(()));
+
+            // The queued host reader can now use the entire read budget.
+            drop(upload);
+            assert_eq!(other.join().unwrap(), Ok(()));
+        });
+        assert!(limits.pool.usage.lock().unwrap().owners.is_empty());
+    }
+
+    #[test]
+    fn test_budget_reserve_with_read_scratch_parallel() {
+        let limits = MemoryLimits::new().with_read_bytes(24).with_write_bytes(4);
+        let first = CheckpointOperationContext::from(limits.clone());
+        let second = CheckpointOperationContext::from(limits);
+        let (sender, receiver) = channel();
+        thread::scope(|scope| {
+            // Staging charges four bytes against both budgets. Decoding uses only the read budget.
+            let _staged = Budget::Staging.reserve_with_read_scratch(&first, 4, 8).unwrap();
+            assert_eq!(Budget::Write.limit(&first), 0);
+
+            // A live decoder consumes its promised bytes once. A second reader can use the remaining twelve.
+            let _decoder = Budget::Read.reserve(&first, 8).unwrap();
+            scope.spawn(|| {
+                // Hold the second destination until the corresponding decoder has finished.
+                let _read = Budget::Read.reserve_with_read_scratch(&second, 4, 8).unwrap();
+                sender.send(Budget::Read.reserve(&second, 8).map(drop)).unwrap();
+            });
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn test_budget_try_reserve() {
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(8));
+        assert!(Budget::Read.try_reserve(&context, 9).unwrap().is_none());
+        assert!(Budget::Read.try_reserve(&context, 8).unwrap().is_some());
+        assert_eq!(context.cancel(), Cancellation::Requested);
+        assert!(matches!(Budget::Read.try_reserve(&context, 1), Err(CheckpointError::Cancelled)));
     }
 }

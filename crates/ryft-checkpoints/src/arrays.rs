@@ -30,6 +30,8 @@ use crate::CheckpointError;
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 use crate::CheckpointOperationContext;
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
+use crate::formats::for_each_chunk_range;
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
 use crate::memory::Budget;
 
 /// Describes one array as stored in an [`ArrayCheckpoint`], including its name, element [`DataType`], shape and byte
@@ -247,6 +249,15 @@ pub trait ArrayCheckpoint {
     /// Looks up an array's [`ArrayDescriptor`] by name. Returns [`None`] if the array is absent.
     fn array(&self, name: &str) -> Option<&ArrayDescriptor>;
 
+    /// Returns the temporary bytes that a read of `name` needs in addition to its destination. For example, decoding a
+    /// compressed chunk can require a whole chunk of scratch space even for a one-byte read. Callers leave this space
+    /// in the read budget for the format to reserve. The default is zero.
+    #[inline]
+    fn read_scratch_bytes(&self, name: &str) -> usize {
+        let _ = name;
+        0
+    }
+
     /// Reads a half-open byte range relative to the first byte of the named array. The logical bytes represent
     /// little-endian elements in row-major order, even if the format splits the array across files. The range
     /// can start or end inside an element. Use [`Self::read`] to decode a complete array.
@@ -400,12 +411,26 @@ pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, Checkp
     Ok(Cow::Owned(convert_byte_order(bytes, addressing.r#type().data_type())))
 }
 
-/// Streams logical bytes to a sequential writer. Dense little-endian arrays need no scratch space. Otherwise, gather
-/// whole elements in logical order and reuse one buffer. Leave half of the budget available for a multipart writer.
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
+/// Streams the entire array to a sequential writer in logical row-major order.
+#[cfg(any(feature = "safetensors", all(test, feature = "zarr")))]
 pub(crate) fn write_little_endian_bytes(
     context: &CheckpointOperationContext,
     array: &Array,
+    write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    let shape = array.r#type().static_dimensions().unwrap();
+    write_little_endian_chunks(context, array, &shape, 0, write)
+}
+
+/// Streams one chunk at a time, passing logical byte offsets to `write` and leaving edge padding to the writer. Dense
+/// little-endian arrays need no scratch space. Otherwise, gather whole elements in one reusable buffer, leaving room
+/// for the writer's scratch space and any multipart upload.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+pub(crate) fn write_little_endian_chunks(
+    context: &CheckpointOperationContext,
+    array: &Array,
+    chunk_shape: &[usize],
+    writer_scratch: usize,
     mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     const MAXIMUM_CHUNK_BYTES: usize = 8 << 20;
@@ -415,44 +440,57 @@ pub(crate) fn write_little_endian_bytes(
 
     addressing.validate_storage_bytes(bytes)?;
 
-    if cfg!(target_endian = "little") && addressing.is_dense_row_major() {
-        for (index, chunk) in bytes.chunks(MAXIMUM_CHUNK_BYTES).enumerate() {
-            context.check_cancellation()?;
-            write((index * MAXIMUM_CHUNK_BYTES) as u64, chunk)?;
-        }
-
-        return Ok(());
-    }
-
     if addressing.logical_byte_len() == 0 {
         return Ok(());
     }
 
+    let dense = cfg!(target_endian = "little") && addressing.is_dense_row_major();
     let width = addressing.element_byte_width();
-    let limit = Budget::Write
-        .limit(context)
-        .min(Budget::Write.capacity(context).div_ceil(2))
-        .min(MAXIMUM_CHUNK_BYTES);
-    let elements = (limit / width).max(1).min(addressing.element_count());
+    let limit = if dense {
+        MAXIMUM_CHUNK_BYTES
+    } else {
+        Budget::Write
+            .limit(context)
+            .saturating_sub(writer_scratch)
+            .min(Budget::Write.capacity(context).div_ceil(2))
+            .min(MAXIMUM_CHUNK_BYTES)
+    };
+
+    let elements = (limit / width).max(1).min(addressing.element_count()).min(element_count(chunk_shape).unwrap_or(0));
+    let scratch = if dense { 0 } else { elements * width };
 
     // Hold space for one scratch buffer across all writes. Each iteration refills the same allocation.
-    let _reservation = Budget::Write.reserve(context, elements * width)?;
-    let mut buffer = Vec::with_capacity(elements * width);
-    for start in (0..addressing.element_count()).step_by(elements) {
-        context.check_cancellation()?;
-        buffer.clear();
-        for element in start..start.saturating_add(elements).min(addressing.element_count()) {
-            buffer.extend_from_slice(&bytes[addressing.byte_range_for_flat_index(element)]);
+    let _reservation = Budget::Write.reserve(context, scratch)?;
+    let mut buffer = Vec::with_capacity(scratch);
+    for_each_chunk_range(&addressing, chunk_shape, |_, range| {
+        let range = range.start as usize / width..range.end as usize / width;
+        for start in (range.start..range.end).step_by(elements) {
+            context.check_cancellation()?;
+            let end = start.saturating_add(elements).min(range.end);
+            let chunk = if dense {
+                &bytes[start * width..end * width]
+            } else {
+                buffer.clear();
+                for element in start..end {
+                    buffer.extend_from_slice(&bytes[addressing.byte_range_for_flat_index(element)]);
+                }
+                convert_byte_order_in_place(&mut buffer, addressing.r#type().data_type());
+                &buffer
+            };
+            write((start * width) as u64, chunk)?;
         }
-        buffer = convert_byte_order(buffer, addressing.r#type().data_type());
-        write((start * width) as u64, &buffer)?;
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Converts between native and little-endian order in either direction.
 pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
+    convert_byte_order_in_place(&mut bytes, data_type);
+    bytes
+}
+
+/// Converts whole elements in a reusable buffer between native and little-endian order.
+pub(crate) fn convert_byte_order_in_place(bytes: &mut [u8], data_type: DataType) {
     if cfg!(target_endian = "big") {
         // Reverse the bytes of each component separately so the real component stays first.
         let width =
@@ -461,7 +499,6 @@ pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec
             bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
         }
     }
-    bytes
 }
 
 /// [Safetensors tags](https://docs.rs/safetensors/latest/safetensors/tensor/enum.Dtype.html) used in safetensors
@@ -628,6 +665,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_array_checkpoint_read_scratch_bytes() {
+        let checkpoint = ShortReadCheckpoint::new(ArrayDescriptor::new("a", DataType::U8, [2], 0..2));
+        assert_eq!(checkpoint.read_scratch_bytes("a"), 0);
+    }
+
+    #[test]
     fn test_array_checkpoint_read_ranges_into() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(directory.path());
@@ -755,5 +798,40 @@ pub(crate) mod tests {
                 message: "the checkpoint buffer needs 2 bytes but its limit allows 1".to_string(),
             }),
         );
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    #[test]
+    fn test_write_little_endian_chunks() {
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(16));
+        let dense = ArrayType::new_static(DataType::U16, [3, 4]);
+        let strided = dense.clone().with_layout(Layout::Strided(StridedLayout::new(vec![10, -2])));
+        let values = (1u16..=12).collect::<Vec<_>>();
+
+        // Both layouts must finish the left chunk before returning to column three of the first row.
+        for r#type in [dense, strided] {
+            let array = Array::from_elements(r#type, &values).unwrap();
+            let mut writes = Vec::new();
+            write_little_endian_chunks(&context, &array, &[2, 3], 10, |offset, bytes| {
+                // Keep the writer's ten bytes live while copying the gathered elements.
+                let _reservation = Budget::Write.reserve(&context, 10)?;
+                writes.push((offset, bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(
+                writes,
+                vec![
+                    (0, vec![1, 0, 2, 0, 3, 0]),
+                    (8, vec![5, 0, 6, 0, 7, 0]),
+                    (6, vec![4, 0]),
+                    (14, vec![8, 0]),
+                    (16, vec![9, 0, 10, 0, 11, 0]),
+                    (22, vec![12, 0]),
+                ],
+            );
+            assert_eq!(Budget::Write.limit(&context), 16);
+        }
     }
 }

@@ -41,11 +41,15 @@
 //! you can read the first few columns of each row of a matrix without fetching the intervening columns. On remote
 //! storage, [allowing a few extra bytes](FileSystem::maximum_extra_read_bytes) can reduce the number of requests.
 
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
 
 use crate::memory::Budget;
 use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
@@ -99,9 +103,14 @@ impl StorageLocation {
     /// Returns whether `other` lies strictly below this location in the same storage.
     #[inline]
     pub fn is_ancestor_of(&self, other: &Self) -> bool {
+        self.path != other.path && self.contains(other)
+    }
+
+    /// Includes the location itself so aliases of a single replica cannot count as separate copies.
+    pub(crate) fn contains(&self, other: &Self) -> bool {
         let shared = Arc::ptr_eq(&self.storage, &other.storage)
             || (self.storage_id.is_some() && self.storage_id == other.storage_id);
-        shared && self.path != other.path && other.path.starts_with(&self.path)
+        shared && other.path.starts_with(&self.path)
     }
 }
 
@@ -705,7 +714,19 @@ impl CheckpointPath {
     /// Copies a file or directory tree into a fresh destination, using its operation context for both ends. The caller
     /// supplies trusted parent directories, keeps the source unchanged and removes any partial copy on failure. Reject
     /// links at either root or below it and validate every child name before joining it.
+    #[inline]
     pub(crate) fn copy_to(&self, destination: &Self) -> Result<(), CheckpointError> {
+        self.copy_to_until(destination, None, None)
+    }
+
+    /// Checks the replication deadline between directory entries and between bounded transfers of a large file.
+    /// When requested, record the SHA-256 digest of each source file as its bytes pass through the copy buffer.
+    pub(crate) fn copy_to_until(
+        &self,
+        destination: &Self,
+        deadline: Option<Instant>,
+        mut digests: Option<&mut HashMap<PathBuf, [u8; 32]>>,
+    ) -> Result<(), CheckpointError> {
         if self.is_ancestor_of(destination)? {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("cannot copy `{self}` into itself at `{destination}`"),
@@ -713,9 +734,18 @@ impl CheckpointPath {
         }
 
         let context = destination.context();
+        let check = || {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(CheckpointError::Timeout {
+                    message: format!("copy to `{destination}` exceeded its deadline"),
+                });
+            }
+            context.check_cancellation()
+        };
+
         let mut pending = vec![(self.clone().with_context(context), destination.clone(), None)];
         while let Some((source, target, size)) = pending.pop() {
-            context.check_cancellation()?;
+            check()?;
 
             if source.filesystem.is_symlink(&source.path)? || target.filesystem.is_symlink(&target.path)? {
                 return Err(CheckpointError::InvalidArgument {
@@ -745,17 +775,24 @@ impl CheckpointPath {
             // Charge the copy buffer to both budgets until the last chunk reaches the writer.
             let _reservation = Budget::Staging.reserve(context, length)?;
 
+            let mut hasher = digests.as_ref().map(|_| Sha256::new());
             let mut buffer = read_buffer(&source, length)?;
             let mut offset = 0;
             while offset < size {
-                context.check_cancellation()?;
+                check()?;
                 let bytes = &mut buffer[..(size - offset).min(length as u64) as usize];
                 source.read_range_into(offset, bytes)?;
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&*bytes);
+                }
                 writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(&target, error))?;
                 offset += bytes.len() as u64;
             }
 
             writer.finish()?;
+            if let (Some(digests), Some(hasher)) = (&mut digests, hasher) {
+                digests.insert(source.path, hasher.finalize().into());
+            }
         }
 
         Ok(())
@@ -1591,6 +1628,20 @@ mod tests {
         let restored = root.join("restored");
         assert_eq!(target.copy_to(&restored), Ok(()));
         assert_eq!(restored.read(), Ok(b"abcdefg".to_vec()));
+    }
+
+    #[test]
+    fn test_checkpoint_path_copy_to_until() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = CheckpointPath::local(directory.path().join("source"));
+        let destination = CheckpointPath::local(directory.path().join("destination"));
+        source.write(b"snapshot").unwrap();
+
+        assert_eq!(
+            source.copy_to_until(&destination, Some(Instant::now()), None),
+            Err(CheckpointError::Timeout { message: format!("copy to `{destination}` exceeded its deadline") }),
+        );
+        assert_eq!(destination.exists(), Ok(false));
     }
 
     #[test]
