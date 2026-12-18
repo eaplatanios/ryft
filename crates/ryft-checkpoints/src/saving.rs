@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::generations::GENERATIONS;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
 use crate::{
@@ -657,7 +658,7 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE, crate::generations::GENERATIONS]
+    if [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE, GENERATIONS]
         .iter()
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
     {

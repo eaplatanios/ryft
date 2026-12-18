@@ -27,6 +27,7 @@ use crate::handlers::parameterized::resolve_array;
 use crate::memory::Budget;
 use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
 use crate::resizing::{conversion_bytes_per_element, read_elements};
+use crate::xla::shards::save;
 use crate::{
     ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MultiprocessingOptions,
     ParameterHandler, ParameterMetadata, ParameterizedMetadata, ProcessBarrier,
@@ -266,7 +267,7 @@ impl ParameterHandler for XlaArrayHandler {
         {
             return Ok(false);
         }
-        shards::save(directory, format, parameters, self.chunk_byte_size, multiprocessing)?;
+        save(directory, format, parameters, self.chunk_byte_size, multiprocessing)?;
         Ok(true)
     }
 

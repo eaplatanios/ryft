@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{ParameterPath, Parameterized};
 
+use crate::generations::{cleanup, publish};
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::parts::ParameterParts;
 use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX};
@@ -28,7 +29,7 @@ use crate::statistics::Scope;
 use crate::{
     CheckpointError, CheckpointOperation, CheckpointPath, CheckpointableHandler, CheckpointableLoader,
     CheckpointableSaver, Context, MultiprocessingOptions, ParameterHandler, ParameterizedHandler,
-    PersistedCheckpointMetadata, PublicationMode, SaveOptions, generations,
+    PersistedCheckpointMetadata, PublicationMode, SaveOptions,
 };
 
 /// One unpublished checkpoint. The session borrows the handlers until publication so their finalization hooks can
@@ -374,7 +375,7 @@ impl<'h> CheckpointSession<'h> {
                     metadata
                 };
 
-                return generations::publish(destination, Some(expected), metadata, &data, &self.id);
+                return publish(destination, Some(expected), metadata, &data, &self.id);
             }
 
             if destination.exists()? || destination.filesystem().is_symlink(destination.path())? {
@@ -388,7 +389,7 @@ impl<'h> CheckpointSession<'h> {
                     Ok(destination.clone())
                 }
                 PublicationMode::CommitFile => {
-                    let entries = generations::publish(destination, None, metadata, &data, &self.id)?;
+                    let entries = publish(destination, None, metadata, &data, &self.id)?;
                     destination.join(COMMIT_SUCCESS_FILE).compare_and_swap(None, &[])?;
                     Ok(entries)
                 }
@@ -470,7 +471,7 @@ impl<H> Context<H> {
             let path = path.into().with_context(context);
             let processes = self.multiprocessing_options();
             processes.synchronize(&format!("generation_readers:{path}"), context.recorder())?;
-            primary(processes, &path, "reclaim", || generations::cleanup(&path))
+            primary(processes, &path, "reclaim", || cleanup(&path))
         })
     }
 
