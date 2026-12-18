@@ -12,21 +12,77 @@
 
 ---
 
-Ryft is a Rust framework for numerical computing and machine learning inspired by [JAX][jax]. Write a function once
-using array operations. Ryft can run it directly, trace it into a reusable program, compute its derivatives, or apply it
-to a batch of inputs.
+Ryft is a Rust framework for numerical computing and machine learning. Like [JAX][jax], it lets you compose automatic
+differentiation, batching, and just-in-time compilation. **You can trace a generic Rust function and compile it for a
+CPU, GPU, TPU, etc. without needing a Python runtime.** Trait bounds tell the Rust compiler which array operations the
+function needs. Derive [`Parameterized`][macros-parameters] on a layer with `weight` and `bias` fields, and you can read
+its gradients as `gradients.weight` and `gradients.bias`.
 
-**These transformations compose.** Given a loss function for a single input, you can compute a gradient for each item in
-a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
+[Overview](#what-you-can-do-with-ryft) · [Example](#example) · [Feature Flags](#feature-flags) ·
+[Extending Ryft](#extending-ryft) · [Further Examples](#further-examples) · [Why "Ryft"?](#why-ryft)
 
-This document has the following sections:
+## What You Can Do with Ryft?
 
-- **[Example:](#example)** Trace, differentiate, and compile a function that computes the energy of a sampled signal.
-- **[Crates:](#crates)** Find the crates that handle array operations, compilation, custom kernels, and model training.
-- **[Feature Flags:](#feature-flags)** Choose which libraries and hardware backends to enable in Cargo.
-- **[Extending Ryft:](#extending-ryft)** Define your own model, optimizer, operation, or kernel.
-- **[Further Examples:](#further-examples)** Run a training loop, restore a checkpoint, or compare CPU and GPU results.
-- **[Why "Ryft"?](#why-ryft)** See how tracing inspired the name.
+Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
+transformations, and macros. It enables XLA, optimizers, and checkpointing by default. You can also depend directly on
+the crates below.
+
+### Transform a Function
+
+Write a loss function for one training example. Differentiate it, then apply the gradient function to a batch to get one
+gradient per example. You can [run these transformations on CPU arrays][core-example] without XLA or trace the
+computation into a reusable program.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-core`][ryft-core] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-macros`][ryft-macros]
+
+### Train and Run Models
+
+Load pretrained weights, tokenize a prompt, and generate text. To train a model, use an optimizer such as
+[AdamW][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
+can resume training from a checkpoint.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-models`][ryft-models] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-checkpoints`][ryft-checkpoints]
+
+### Compile for CPUs, GPUs and Other Accelerators
+
+Compile a training step with [XLA](https://openxla.org/xla). Batches with the same shapes and element types on the same
+device can [reuse the executable][xla-example]. You can also use Ryft's Rust bindings to [build a StableHLO
+program][stablehlo-matmul] in MLIR and run it through a PJRT device plugin.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla`][ryft-xla] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mlir`][ryft-mlir] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-pjrt`][ryft-pjrt] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla-sys`][ryft-xla-sys]
+
+### Write Custom GPU Kernels
+
+Write a [kernel in Rust][kernel-example] with `#[kernel]` and check its results on the CPU. Compile supported kernels
+for NVIDIA GPUs with cuTile or the experimental Mosaic GPU compiler. Triton targets both NVIDIA and AMD GPUs. You can
+also launch existing kernels on your own CUDA or HIP stream.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-kernels`][ryft-kernels] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-cuda`][ryft-cuda] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mosaic`][ryft-mosaic] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-triton`][ryft-triton] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-rocm`][ryft-rocm]
 
 ## Example
 
@@ -95,69 +151,6 @@ In the last assertion, `[13, 9]` contains one energy per row. The first `rows` a
 as a separate signal. The second stacks the scalar results into a vector. Because `batch` runs inside `jit`, the first
 call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
 element type on the same device can [reuse the compiled code][xla-example].
-
-## Crates
-
-Start with `ryft` for the array operations, transformations, and XLA integration shown above. You can also use the
-individual crates directly or add libraries for [models and training](#models-and-training).
-
-### Programs and Transformations
-
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft`](#feature-flags) re-exports the core APIs and macros. XLA, checkpointing, and optimizers are on by default.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-core`][ryft-core] provides CPU arrays, tracing, automatic differentiation, and batching.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-macros`][ryft-macros] generates Rust code for parameter traversal, operation dispatch, and kernels.
-
-### Compilation and Execution
-
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-xla`][ryft-xla] compiles traced programs with XLA and manages arrays on CPUs and accelerators.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-mlir`][ryft-mlir] lets you build and transform MLIR programs in dialects such as StableHLO.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-pjrt`][ryft-pjrt] uses device plugins to compile programs, manage buffers, and run executables.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-xla-sys`][ryft-xla-sys] provides the native libraries and C API bindings for MLIR and PJRT.
-
-### Custom Kernels
-
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-kernels`][ryft-kernels] verifies portable kernels and provides a reference interpreter and a compiler
-  interface.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-mosaic`][ryft-mosaic] provides an experimental compiler for Mosaic GPU.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-triton`][ryft-triton] compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-rocm`][ryft-rocm] loads AMD GPU kernels and launches them through HIP.
-
-### Models and Training
-
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-models`][ryft-models] provides neural networks, tokenizers, and importers for pretrained weights.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-optimizers`][ryft-optimizers] computes parameter updates from gradients and tracks optimizer state.
-- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
-    alt="" width="20" height="20" align="absmiddle">
-  [`ryft-checkpoints`][ryft-checkpoints] saves and restores model parameters and training state.
 
 ## Feature Flags
 
