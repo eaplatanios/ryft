@@ -145,7 +145,8 @@ Both text decoders evaluate short inputs directly. Longer inputs use a loop over
 Local text attention reads a bounded window. Long global reads and visual groups use blocks of 1,024 keys.
 The first pass computes a normalizer over all visible keys, including later patches in the same visual group.
 The second applies it before rounding Gemma probabilities and multiplying by values. Inkling includes its
-learned sink once per query.
+learned sink once per query. For packed inputs, both passes skip key blocks that precede the current
+documents in every batch row.
 
 During training, the backward pass recomputes scores and masks to save memory. This trades execution time
 for smaller temporary buffers. For long packed sequences, prefer lengths divisible by 1,024 to avoid padded

@@ -425,6 +425,24 @@ where
     }
 }
 
+/// Inclusive key block bounds shared by both passes. Only packed documents have a lower bound.
+#[derive(Clone, PartialEq, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+struct KeyBlockRange<P: Parameter> {
+    first: Option<P>,
+    last: P,
+}
+
+impl<V: Parameter + Compare + And> KeyBlockRange<V> {
+    fn contains(&self, index: &V) -> Result<V, ProgramError> {
+        let active = index.less_than_or_equal(&self.last)?;
+        match &self.first {
+            Some(first) => And::and(&index.greater_than_or_equal(first)?, &active),
+            None => Ok(active),
+        }
+    }
+}
+
 /// A predicate indicating whether this tile is reachable, followed by its queries and keys.
 type Tile<V> = (V, Queries<V>, Keys<V>);
 
@@ -460,21 +478,22 @@ where
             (KeyBlocks(None), KeyBlocks(Some(keys.try_map_parameters(|array| stack(&array, KEY_BLOCK_SIZE))?)))
         };
 
-        // Packed positions restart at document boundaries. Use the physical end of the query
-        // block there, and the largest occupied position for a cache in absolute slot order.
+        // A visual group can include later keys. Otherwise stop at the physical end of the query
+        // block for packed inputs or at the largest occupied position for a cache.
+        let packed_index = index.filter(|_| self.segments.is_some());
         let last = if self.groups.is_some() {
             self.positions
                 .reduce_max(&[0, 1])?
                 .fill_like((blocks - 1) as i32)?
                 .convert_element_type(DataType::I64)?
-        } else if let Some(index) = index
-            && self.segments.is_some()
-        {
-            Div::div(&index, &index.fill_like((KEY_BLOCK_SIZE / QUERY_BLOCK_SIZE) as i64)?)?
+        } else if let Some(index) = &packed_index {
+            Div::div(index, &index.fill_like((KEY_BLOCK_SIZE / QUERY_BLOCK_SIZE) as i64)?)?
         } else {
             let end = self.positions.reduce_max(&[0, 1])?.convert_element_type(DataType::I64)?;
             Div::div(&end, &end.fill_like(KEY_BLOCK_SIZE as i64)?)?
         };
+        let first = packed_index.map(|index| first_key_block(&index, &self.positions)).transpose()?;
+        let bounds = KeyBlockRange { first, last };
 
         // Normalize each tile relative to its own maximum. Only these two scalars per row and tile
         // survive the first pass. Combine them in the same coordinate system as the largest score.
@@ -494,16 +513,21 @@ where
                 (queries, keys),
             )
         });
-        let (_, (mut maxima, mut sums)) = scan(
-            |index, (queries, last, cache), block| {
+        let (_, (maxima, mut sums)) = scan(
+            |index, (queries, bounds, cache), block| {
                 let keys = cache.block(&index, block)?;
-                let result = statistics.call((index.less_than_or_equal(&last)?, queries.clone(), keys))?;
-                Ok(((queries, last, cache), result))
+                let result = statistics.call((bounds.contains(&index)?, queries.clone(), keys))?;
+                Ok(((queries, bounds, cache), result))
             },
-            (self.clone(), last.clone(), cache.clone()),
+            (self.clone(), bounds.clone(), cache.clone()),
             inputs.clone(),
             ScanOptions::new().with_iteration_count(blocks),
         )?;
+
+        // The shift in each tile sum cancels when we rescale it below. Stop its gradient at both
+        // uses. Eager differentiation needs the maximum returned by the conditional to remain
+        // differentiable, and the learned sink must still contribute to the gradient.
+        let mut maxima = maxima.stop_gradient()?;
 
         // A zero-valued sink adds one score to the denominator, independent of the number of blocks.
         if let Some((_, sink)) = &self.relative {
@@ -533,13 +557,13 @@ where
         );
         let zero = self.vectors.zero_like()?.convert_element_type(DataType::F32)?;
         let ((_, _, _, _, _, output), ()) = scan(
-            |index, (queries, last, cache, maximum, correction, output), block| {
+            |index, (queries, bounds, cache, maximum, correction, output), block| {
                 let keys = cache.block(&index, block)?;
-                let active = index.less_than_or_equal(&last)?;
+                let active = bounds.contains(&index)?;
                 let part = contract.call(((active, queries.clone(), keys), maximum.clone(), correction.clone()))?;
-                Ok(((queries, last, cache, maximum, correction, Add::add(&output, &part)?), ()))
+                Ok(((queries, bounds, cache, maximum, correction, Add::add(&output, &part)?), ()))
             },
-            (self.clone(), last, cache, maximum, correction, zero),
+            (self.clone(), bounds, cache, maximum, correction, zero),
             inputs,
             ScanOptions::new().with_iteration_count(blocks),
         )?;
@@ -558,7 +582,8 @@ where
         // An entirely masked tile contributes zero. A finite lower bound avoids subtracting two infinities.
         let maximum = scores.reduce_max(&[4])?;
         let maximum = maximum.max(&maximum.fill_like(f32::MIN)?)?;
-        let sum = Sub::sub(&scores, &maximum.expand_dimensions(4)?)?.exp()?.reduce_sum(&[4], None)?;
+        let shift = maximum.stop_gradient()?.expand_dimensions(4)?;
+        let sum = Sub::sub(&scores, &shift)?.exp()?.reduce_sum(&[4], None)?;
         Ok((maximum, sum))
     }
 
@@ -573,6 +598,18 @@ where
             .dot_with_accumulation_type(&keys.values, &dimensions, DataType::F32)?
             .transpose([0, 3, 1, 2, 4])
     }
+}
+
+/// Returns the first key block reachable from a packed query block. The first query in each row
+/// belongs to its earliest document. The largest position gives the earliest start across rows.
+fn first_key_block<V: ArrayOperations>(index: &V, positions: &V) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let start = Mul::mul(index, &index.fill_like(QUERY_BLOCK_SIZE as i64)?)?;
+    let position = positions.slice_axis(1, 0, 1, 1)?.reduce_max(&[0, 1])?.convert_element_type(DataType::I64)?;
+    let first = Sub::sub(&start, &position)?;
+    Div::div(&first, &first.fill_like(KEY_BLOCK_SIZE as i64)?)
 }
 
 #[cfg(test)]
@@ -746,5 +783,16 @@ mod tests {
             program.instructions().len()
         };
         assert_eq!(trace(2 * KEY_BLOCK_SIZE), trace(8 * KEY_BLOCK_SIZE));
+    }
+
+    #[test]
+    fn test_first_key_block() {
+        // The first query lies on a key block boundary. Only the second row can see the preceding block.
+        let index = Array::scalar((2 * KEY_BLOCK_SIZE / QUERY_BLOCK_SIZE) as i64).unwrap();
+        let positions = Array::matrix(3, 2, vec![0i32, 1, 1, 2, -1, -1]).unwrap();
+        assert_eq!(first_key_block(&index, &positions).unwrap(), Array::scalar(1i64).unwrap());
+
+        let positions = Array::matrix(2, 2, vec![0i32, 1, -1, -1]).unwrap();
+        assert_eq!(first_key_block(&index, &positions).unwrap(), Array::scalar(2i64).unwrap());
     }
 }

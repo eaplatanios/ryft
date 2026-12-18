@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for format in formats {
         let mut context = Context::new(ParameterizedHandler::new(HostArrayHandler, format));
         if statistics {
-            context = context.with_statistics(|report| eprintln!("{report:?}"));
+            context = context.with_statistics_reporter(|report| eprintln!("{report:?}"));
         }
 
         for (count, elements) in [(10_000, 1), (1, 16 * 1024 * 1024)] {
