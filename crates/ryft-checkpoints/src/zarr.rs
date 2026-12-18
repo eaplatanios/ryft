@@ -332,7 +332,7 @@ impl ArrayFormat for ZarrFormat {
 
         let mut write_directly = |path: CheckpointPath, bytes: Cow<'_, [u8]>| {
             // Count an owned buffer until the write returns. Borrowed bytes already belong to the source array.
-            let _reservation = matches!(bytes, Cow::Owned(_)).then(|| context.statistics().reserve(bytes.len()));
+            let _reservation = matches!(bytes, Cow::Owned(_)).then(|| context.recorder().reserve(bytes.len()));
             path.write(&bytes)
         };
 
@@ -1392,7 +1392,7 @@ fn write_arrays<'o>(
 
         // Count the conversion buffer once while its chunks borrow from it. A short final chunk needs a separate
         // buffer for zero padding.
-        let _conversion = matches!(bytes, Cow::Owned(_)).then(|| context.statistics().reserve(bytes.len()));
+        let _conversion = matches!(bytes, Cow::Owned(_)).then(|| context.recorder().reserve(bytes.len()));
         for (chunk, contents) in bytes.chunks(chunk_byte_count).enumerate() {
             context.check_cancellation()?;
             let contents = if contents.len() == chunk_byte_count {
@@ -1451,7 +1451,7 @@ mod tests {
 
     use ryft_core::{ArrayType, Complex, Layout, StridedLayout, Typed, bf16, f4e2m1fn, f8e4m3fn, f16};
 
-    use crate::statistics::Statistics;
+    use crate::statistics::StatisticsReporter;
     use crate::tests::RecordingFileSystem;
     use crate::{
         CheckpointOperation, CheckpointOperationContext, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
@@ -1652,10 +1652,11 @@ mod tests {
         let filesystem = Arc::new(RecordingFileSystem::default());
         let directory = CheckpointPath::new(filesystem.clone(), temporary.path().join("concurrent"));
         let (sender, receiver) = sync_channel(1);
-        let statistics = Statistics::new(move |report| sender.send(report).unwrap());
-        let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::default(), |context| {
-            write(ZarrFormat::new().with_write_concurrency(4), &directory.clone().with_context(context), &arrays)
-        });
+        let statistics_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let result =
+            statistics_reporter.measure(CheckpointOperation::Save, None, &MemoryLimits::default(), |context| {
+                write(ZarrFormat::new().with_write_concurrency(4), &directory.clone().with_context(context), &arrays)
+            });
         assert_eq!(result, Ok(()));
         let writes = filesystem.take_writes();
         assert_eq!(writes.len(), 2 * arrays.len() + 1);

@@ -209,7 +209,7 @@ impl LocalFileWriter {
         };
 
         // Keep the buffer in the memory statistics until the writer releases it, even between writes.
-        let reservation = context.statistics().reserve(writer.capacity());
+        let reservation = context.recorder().reserve(writer.capacity());
 
         Self { path: path.display().to_string(), writer, _reservation: reservation }
     }

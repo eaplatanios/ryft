@@ -141,7 +141,7 @@ impl<T: 'static + Send> Worker<T> {
         completion: Option<SyncSender<()>>,
     ) -> Result<Self, CheckpointError> {
         let worker_context = context.clone();
-        let run = context.statistics().background(move || {
+        let run = context.recorder().background(move || {
             let result = run(&worker_context)?;
 
             // Saves close cancellation before publication. Loads can discard their output until this point.

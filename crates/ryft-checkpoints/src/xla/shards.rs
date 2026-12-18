@@ -48,6 +48,7 @@ pub(super) fn save(
     let local = MultiprocessingOptions::default();
     let multiprocessing = if multiprocessing.is_shared() { multiprocessing } else { &local };
     let context = directory.context();
+    let recorder = context.recorder();
     let staging = directory.join("_shards");
 
     let mut digest = Sha256::new();
@@ -67,10 +68,10 @@ pub(super) fn save(
             Ok((checkpoint, writer))
         });
 
-    let (checkpoint, writer) = multiprocessing.agree(&format!("prepared:{staging}"), prepared, context)?;
+    let (checkpoint, writer) = multiprocessing.agree(&format!("prepared:{staging}"), prepared, recorder)?;
     if multiprocessing.is_shared() {
         let digest = digest.finalize();
-        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, context)?;
+        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, recorder)?;
         if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("processes disagree on the shards or storage layout for `{directory}`"),
@@ -91,7 +92,7 @@ pub(super) fn save(
         None => format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing),
     };
 
-    multiprocessing.agree(&format!("written:{staging}"), written, context)?;
+    multiprocessing.agree(&format!("written:{staging}"), written, recorder)?;
     if multiprocessing.is_primary() && staging.exists()? {
         staging.remove()?;
     }

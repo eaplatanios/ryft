@@ -144,9 +144,9 @@
 //! [`AsyncResponse::cancel`] or [`Checkpointer::cancel`]. Always collect the result to find out whether a save
 //! published its checkpoint.
 //!
-//! Use [`Context::with_statistics`] to compare the time on the calling thread with the time until completion. If
-//! workers compete for host memory, share a [`MemoryLimits`] value across them. Each save, load or deletion has its own
-//! [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::context`].
+//! Use [`Context::with_statistics_reporter`] to compare the time on the calling thread with the time until completion.
+//! If workers compete for host memory, share a [`MemoryLimits`] value across them. Each save, load or deletion has its
+//! own [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::context`].
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase

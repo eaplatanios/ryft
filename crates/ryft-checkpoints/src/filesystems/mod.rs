@@ -377,7 +377,7 @@ impl CheckpointPath {
     #[inline]
     pub fn read(&self) -> Result<Vec<u8>, CheckpointError> {
         let bytes = self.filesystem.read(&self.path);
-        self.context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
+        self.context.recorder().record_read(1, bytes.as_ref().map_or(0, Vec::len));
         bytes
     }
 
@@ -386,7 +386,7 @@ impl CheckpointPath {
     #[inline]
     pub fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
         let bytes = self.filesystem.read_range(&self.path, range);
-        self.context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
+        self.context.recorder().record_read(1, bytes.as_ref().map_or(0, Vec::len));
         bytes
     }
 
@@ -395,7 +395,7 @@ impl CheckpointPath {
     #[inline]
     pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         let result = self.filesystem.read_range_into(&self.path, offset, buffer, &self.context);
-        self.context.statistics().record_read(1, if result.is_ok() { buffer.len() } else { 0 });
+        self.context.recorder().record_read(1, if result.is_ok() { buffer.len() } else { 0 });
         result
     }
 
@@ -408,8 +408,8 @@ impl CheckpointPath {
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
-        let statistics = self.context.statistics();
-        if !statistics.enabled() {
+        let recorder = self.context.recorder();
+        if !recorder.enabled() {
             return self.filesystem.read_ranges_into(&self.path, ranges, buffer, &self.context);
         }
 
@@ -424,7 +424,7 @@ impl CheckpointPath {
             end = Some(range.end);
         });
         let result = self.filesystem.read_ranges_into(&self.path, &mut counted, buffer, &self.context);
-        statistics.record_read(requests, if result.is_ok() { buffer.len() } else { 0 });
+        recorder.record_read(requests, if result.is_ok() { buffer.len() } else { 0 });
         result
     }
 
@@ -451,11 +451,11 @@ impl CheckpointPath {
     /// file system.
     #[inline]
     pub fn write(&self, bytes: &[u8]) -> Result<(), CheckpointError> {
-        let statistics = self.context.statistics();
-        statistics.record_write();
+        let recorder = self.context.recorder();
+        recorder.record_write();
         self.filesystem.write(&self.path, bytes, &self.context)?;
-        if statistics.enabled() {
-            statistics.record_written(bytes.len() as u64, self.is_temporary());
+        if recorder.enabled() {
+            recorder.record_written(bytes.len() as u64, self.is_temporary());
         }
         Ok(())
     }
@@ -464,10 +464,10 @@ impl CheckpointPath {
     /// write.
     #[inline]
     pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        let statistics = self.context.statistics();
-        statistics.record_write();
+        let recorder = self.context.recorder();
+        recorder.record_write();
         let writer = self.filesystem.writer(&self.path, &self.context)?;
-        if !statistics.enabled() {
+        if !recorder.enabled() {
             return Ok(writer);
         }
         Ok(Box::new(MeasuredWriter::new(writer, self)))
@@ -477,10 +477,10 @@ impl CheckpointPath {
     /// writes among processes.
     #[inline]
     pub fn shared_writer(&self) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
-        let statistics = self.context.statistics();
-        statistics.record_write();
+        let recorder = self.context.recorder();
+        recorder.record_write();
         let writer = self.filesystem.shared_writer(&self.path, &self.context)?;
-        if !statistics.enabled() {
+        if !recorder.enabled() {
             return Ok(writer);
         }
         Ok(Box::new(MeasuredWriter::new(writer, self)))
@@ -586,8 +586,8 @@ struct MeasuredWriter<W: ?Sized> {
     /// File system writer, including any seek support.
     writer: Box<W>,
 
-    /// Record the completed bytes on the operation that opened this writer, even if another thread finishes it.
-    statistics: Recorder,
+    /// Records bytes for the operation that opened this writer, even if another thread finishes it.
+    recorder: Recorder,
 
     /// Whether these bytes contribute to the temporary storage count.
     temporary: bool,
@@ -599,7 +599,7 @@ struct MeasuredWriter<W: ?Sized> {
 impl<W: ?Sized> MeasuredWriter<W> {
     /// Counts bytes for this file without retaining the path or its file system.
     fn new(writer: Box<W>, path: &CheckpointPath) -> Self {
-        Self { writer, statistics: path.context.statistics().clone(), temporary: path.is_temporary(), bytes: 0 }
+        Self { writer, recorder: path.context.recorder().clone(), temporary: path.is_temporary(), bytes: 0 }
     }
 }
 
@@ -624,7 +624,7 @@ impl<W: ?Sized + Seek> Seek for MeasuredWriter<W> {
 impl<W: ?Sized + FileWriter> FileWriter for MeasuredWriter<W> {
     fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
         self.writer.finish()?;
-        self.statistics.record_written(self.bytes, self.temporary);
+        self.recorder.record_written(self.bytes, self.temporary);
         Ok(())
     }
 }

@@ -283,7 +283,7 @@ let limits = MemoryLimits::new()
     .with_read_bytes(128 << 20)
     .with_write_bytes(128 << 20)
     .with_transfer_bytes(64 << 20);
-let context = Context::default().with_memory_limits(limits).with_statistics(|report| {
+let context = Context::default().with_memory_limits(limits).with_statistics_reporter(|report| {
     println!(
         "{:?} {:?} took {:?}, blocked the caller for {:?} and reserved up to {} bytes",
         report.operation(),
@@ -515,7 +515,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Saving and retention are separate decisions. The default policy saves every step. Once step 3 is committed,
     // `LatestN` keeps steps 2 and 3 and removes step 1, regardless of the recorded loss.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2)).with_background_deletion(true);
-    let context = Context::default().with_statistics(|report| {
+    let context = Context::default().with_statistics_reporter(|report| {
         println!(
             "{:?} took {:?}, including {:?} for retention",
             report.operation(),

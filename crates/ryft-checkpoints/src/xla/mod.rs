@@ -418,6 +418,7 @@ mod tests {
     use ryft_xla::Platform;
 
     use crate::formats::tests::TestFormat;
+    use crate::statistics::Recorder;
     use crate::{
         ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, Checkpointer, CheckpointerOptions, Context,
         LocalProcessBarrier, MemoryLimits, ParameterizedHandler, SaveOptions,
@@ -663,7 +664,7 @@ mod tests {
             let context =
                 Context::new(ParameterizedHandler::new(handler.clone(), format.clone()).with_options(options))
                     .with_memory_limits(limits)
-                    .with_statistics(move |report| send.send(report.peak_reserved_bytes()).unwrap());
+                    .with_statistics_reporter(move |report| send.send(report.peak_reserved_bytes()).unwrap());
             assert_eq!(context.save(&path, &state, &SaveOptions::new()), Ok(()));
             assert_eq!(reports.try_recv(), Ok(16));
             assert!(!path.join("state/_shards").exists());
@@ -804,7 +805,7 @@ mod tests {
                     let (send, reports) = sync_channel(1);
                     let context = context
                         .with_memory_limits(limits)
-                        .with_statistics(move |report| send.send(report.peak_reserved_bytes()).unwrap());
+                        .with_statistics_reporter(move |report| send.send(report.peak_reserved_bytes()).unwrap());
                     assert_eq!(context.save(&path, &state, &SaveOptions::default()), Ok(()));
                     assert!(reports.try_recv().unwrap() <= 12);
                     if multiprocessing.is_primary() {
@@ -823,7 +824,7 @@ mod tests {
                 let (send, reports) = sync_channel(1);
                 let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()))
                     .with_multiprocessing_options(multiprocessing.clone())
-                    .with_statistics(move |report| send.send(report.temporary_bytes_written()).unwrap());
+                    .with_statistics_reporter(move |report| send.send(report.temporary_bytes_written()).unwrap());
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
                 assert_eq!(context.save(&path, &values, &SaveOptions::default()), Ok(()));
                 assert_eq!(reports.try_recv(), Ok(staged[index]));
@@ -903,7 +904,7 @@ mod tests {
             let (send, reports) = sync_channel(1);
             let context = Context::new(ParameterizedHandler::new(handler, Arc::new(ZarrFormat::new())))
                 .with_multiprocessing_options(processes)
-                .with_statistics(move |report| send.send(report.temporary_bytes_written()).unwrap());
+                .with_statistics_reporter(move |report| send.send(report.temporary_bytes_written()).unwrap());
             assert_eq!(context.save(&path, &array, &SaveOptions::default()), Ok(()));
             assert_eq!(reports.try_recv(), Ok(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
@@ -1154,18 +1155,18 @@ mod tests {
     #[test]
     fn test_xla_process_barrier_exchange() {
         with_two_processes(|index, runtime| {
-            let context = CheckpointOperationContext::default();
+            let recorder = Recorder::default();
             let first = MultiprocessingOptions::new(index, 2)
                 .unwrap()
                 .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
-            assert_eq!(first.exchange("proposal", &[index as u8], &context), Ok(vec![vec![0], vec![1]]));
-            assert_eq!(first.exchange("proposal", &[2, index as u8], &context), Ok(vec![vec![2, 0], vec![2, 1]]));
+            assert_eq!(first.exchange("proposal", &[index as u8], &recorder), Ok(vec![vec![0], vec![1]]));
+            assert_eq!(first.exchange("proposal", &[2, index as u8], &recorder), Ok(vec![vec![2, 0], vec![2, 1]]));
 
             // A replacement barrier starts its counters at zero while the store still holds old announcements.
             let replacement = Arc::new(XlaProcessBarrier::new(runtime.clone()));
             let restarted = first.with_barrier(replacement.clone()).with_attempt_id("restart");
-            assert_eq!(restarted.exchange("proposal", &[3, index as u8], &context), Ok(vec![vec![3, 0], vec![3, 1]]));
+            assert_eq!(restarted.exchange("proposal", &[3, index as u8], &recorder), Ok(vec![vec![3, 0], vec![3, 1]]));
 
             let wrong_index = 1 - index;
             assert_eq!(

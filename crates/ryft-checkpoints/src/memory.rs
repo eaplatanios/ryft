@@ -181,7 +181,7 @@ impl Budget {
             Some((pool.clone(), owner, self, bytes))
         };
 
-        Ok(Reservation { allocation, _statistics: context.statistics().reserve(bytes) })
+        Ok(Reservation { allocation, _statistics: context.recorder().reserve(bytes) })
     }
 
     /// Returns the applicable indices into [`MemoryLimits`].
@@ -367,11 +367,12 @@ mod tests {
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat))
             .with_options(ParameterizedOptions::new().with_data_type_conversion(true));
         let (sender, receiver) = channel();
-        let context = Context::new(handler).with_memory_limits(limits.clone()).with_statistics(move |report| {
-            if report.operation() == CheckpointOperation::Load {
-                sender.send(report.peak_reserved_bytes()).unwrap();
-            }
-        });
+        let context =
+            Context::new(handler).with_memory_limits(limits.clone()).with_statistics_reporter(move |report| {
+                if report.operation() == CheckpointOperation::Load {
+                    sender.send(report.peak_reserved_bytes()).unwrap();
+                }
+            });
         context.save(&source, &values, &SaveOptions::new()).unwrap();
 
         // Exhaust the shared read budget. A writer can still finish before either conversion begins.

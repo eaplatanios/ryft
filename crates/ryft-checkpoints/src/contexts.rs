@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use crate::statistics::{Recorder, Statistics};
+use crate::statistics::{Recorder, StatisticsReporter};
 use crate::{
     Cancellation, CheckpointError, CheckpointOperation, CheckpointStatistics, CheckpointableHandler, MemoryLimits,
     MultiprocessingOptions, ParameterizedHandler, PublicationMode,
@@ -37,8 +37,8 @@ pub struct Context<H = ParameterizedHandler> {
     /// Reservations shared across calls using this context or its clones.
     memory_limits: MemoryLimits,
 
-    /// Optional callback shared by clones of the context.
-    statistics: Statistics,
+    /// Sends each completed report to the callback shared by clones of this context.
+    statistics_reporter: StatisticsReporter,
 }
 
 impl<H: CheckpointableHandler> Context<H> {
@@ -100,7 +100,7 @@ impl Context<()> {
             multiprocessing_options: MultiprocessingOptions::default(),
             publication_mode: None,
             memory_limits: MemoryLimits::default(),
-            statistics: Statistics::default(),
+            statistics_reporter: StatisticsReporter::default(),
         }
     }
 }
@@ -114,7 +114,7 @@ impl<H> Context<H> {
             multiprocessing_options: self.multiprocessing_options,
             publication_mode: self.publication_mode,
             memory_limits: self.memory_limits,
-            statistics: self.statistics,
+            statistics_reporter: self.statistics_reporter,
         }
     }
 
@@ -126,7 +126,7 @@ impl<H> Context<H> {
             multiprocessing_options: self.multiprocessing_options.clone(),
             publication_mode: self.publication_mode,
             memory_limits: self.memory_limits.clone(),
-            statistics: self.statistics.clone(),
+            statistics_reporter: self.statistics_reporter.clone(),
         }
     }
 
@@ -154,12 +154,13 @@ impl<H> Context<H> {
         self
     }
 
-    /// Reports one [`CheckpointStatistics`] per save, load or deletion, including skipped or failed operations.
-    /// The callback can run on the calling thread or a background worker. Return promptly so a worker can finish.
-    /// A [`Checkpointer`](crate::Checkpointer) includes policy decisions and cleanup in the same report.
+    /// Calls `reporter` once with the [`CheckpointStatistics`] for each save, load or deletion, including skipped or
+    /// failed operations. The callback can run on the calling thread or a background worker. Return promptly so a
+    /// worker can finish. A [`Checkpointer`](crate::Checkpointer) includes policy decisions and cleanup in the same
+    /// report.
     #[inline]
-    pub fn with_statistics(mut self, report: impl 'static + Send + Sync + Fn(CheckpointStatistics)) -> Self {
-        self.statistics = Statistics::new(report);
+    pub fn with_statistics_reporter(mut self, reporter: impl 'static + Send + Sync + Fn(CheckpointStatistics)) -> Self {
+        self.statistics_reporter = StatisticsReporter::new(reporter);
         self
     }
 
@@ -188,7 +189,7 @@ impl<H> Context<H> {
         step: Option<u64>,
         run: impl FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
-        self.statistics.measure(operation, step, &self.memory_limits, run)
+        self.statistics_reporter.measure(operation, step, &self.memory_limits, run)
     }
 }
 
@@ -215,9 +216,9 @@ pub struct CheckpointOperationContext {
 }
 
 impl CheckpointOperationContext {
-    /// Starts an operation with the given budget and statistics destination.
-    pub(crate) fn new(memory_limits: MemoryLimits, statistics: Recorder) -> Self {
-        Self { state: Arc::new(OperationState { memory_limits, statistics, cancellation: OnceLock::new() }) }
+    /// Starts an operation with the given memory limits and recorder.
+    pub(crate) fn new(memory_limits: MemoryLimits, recorder: Recorder) -> Self {
+        Self { state: Arc::new(OperationState { memory_limits, recorder, cancellation: OnceLock::new() }) }
     }
 
     /// Standalone paths have no caller to cancel them or collect a report.
@@ -248,8 +249,8 @@ impl CheckpointOperationContext {
 
     /// Returns the recorder for this operation.
     #[inline]
-    pub(crate) fn statistics(&self) -> &Recorder {
-        &self.state.statistics
+    pub(crate) fn recorder(&self) -> &Recorder {
+        &self.state.recorder
     }
 
     /// Requests cancellation unless publication or delivery of the result already won the race.
@@ -278,7 +279,7 @@ struct OperationState {
     memory_limits: MemoryLimits,
 
     /// Records contributions without keeping the report alive.
-    statistics: Recorder,
+    recorder: Recorder,
 
     /// The first request to cancel or commit wins.
     cancellation: OnceLock<Cancellation>,
@@ -353,11 +354,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_context_with_statistics() {
+    fn test_context_with_statistics_reporter() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("checkpoint");
         let (send, receive) = channel();
-        let context = Context::without_handler().with_statistics(move |statistics| send.send(statistics).unwrap());
+        let context = Context::without_handler().with_statistics_reporter(move |report| send.send(report).unwrap());
         let group = OwnedCheckpointables::new().with("batch", JsonHandler::default(), serde_json::json!(17));
         let mut save = context.save_checkpointables_async(&path, group, SaveOptions::new()).unwrap();
         assert_eq!(save.result(None), Ok(()));
@@ -375,7 +376,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_context_with_statistics_nested_operations() {
+    fn test_context_with_statistics_reporter_nested_operations() {
         /// Publishes an independent checkpoint, then reloads it after the caller cancels the outer save.
         #[derive(Clone)]
         struct NestedSave {
@@ -413,10 +414,11 @@ pub(crate) mod tests {
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let (first, inner_reports) = channel();
         let (second, outer_reports) = channel();
-        let inner = Context::new(JsonHandler::default()).with_statistics(move |report| first.send(report).unwrap());
+        let inner =
+            Context::new(JsonHandler::default()).with_statistics_reporter(move |report| first.send(report).unwrap());
         let outer = Context::new(NestedSave { inner, barrier: barrier.clone() })
             .with_memory_limits(MemoryLimits::new().with_write_bytes(64))
-            .with_statistics(move |report| second.send(report).unwrap());
+            .with_statistics_reporter(move |report| second.send(report).unwrap());
         let timeout = Some(Duration::from_secs(10));
         let path = root.path().join("outer");
         let mut save = outer.save_async(&path, (), SaveOptions::new()).unwrap();
@@ -457,7 +459,8 @@ pub(crate) mod tests {
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
                 "primary_process: Some(0), barrier: None, barrier_timeout: None, attempt_id: \"\" }, ",
                 "publication_mode: Some(CommitFile), memory_limits: MemoryLimits { read_bytes: None, ",
-                "write_bytes: None, transfer_bytes: None }, statistics: Statistics { enabled: false } }",
+                "write_bytes: None, transfer_bytes: None }, ",
+                "statistics_reporter: StatisticsReporter { enabled: false } }",
             ),
         );
     }

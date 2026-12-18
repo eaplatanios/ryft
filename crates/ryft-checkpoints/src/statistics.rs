@@ -1,8 +1,8 @@
 //! Measure how much time a checkpoint takes and how much data this process transfers.
 //!
-//! Register a callback with [`Context::with_statistics`](crate::Context::with_statistics) to receive one
-//! [report](CheckpointStatistics) per operation. A [`Checkpointer`](crate::Checkpointer) includes the
-//! save decision, publication and retention in the same report. Paths and workers share counters through the
+//! Register a callback with [`Context::with_statistics_reporter`](crate::Context::with_statistics_reporter) to receive
+//! one [report](CheckpointStatistics) per operation. A [`Checkpointer`](crate::Checkpointer) includes the save
+//! decision, publication and retention in the same report. Paths and workers share counters through the
 //! [`CheckpointOperationContext`]. A nested save or load gets its own counters, even on the same thread.
 //!
 //! The callback runs once the caller and any worker have finished their work. Either thread may finish last. Keep the
@@ -19,7 +19,8 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let directory = tempfile::tempdir()?;
 //! let (sender, reports) = channel();
-//! let context = Context::new(JsonHandler::default()).with_statistics(move |report| sender.send(report).unwrap());
+//! let context = Context::new(JsonHandler::default())
+//!     .with_statistics_reporter(move |report| sender.send(report).unwrap());
 //! let path = directory.path().join("model");
 //! let mut save = context.save_async(&path, serde_json::json!({"width": 16}), SaveOptions::new())?;
 //! save.result(None)?;
@@ -234,11 +235,11 @@ impl CheckpointStatistics {
     }
 }
 
-/// Optional destination for completed measurements. Clones share the callback.
+/// Starts a measurement for each operation when a callback is configured. Clones share the callback.
 #[derive(Clone, Default)]
-pub(crate) struct Statistics(Option<Arc<dyn Fn(CheckpointStatistics) + Send + Sync>>);
+pub(crate) struct StatisticsReporter(Option<Arc<dyn Fn(CheckpointStatistics) + Send + Sync>>);
 
-impl Statistics {
+impl StatisticsReporter {
     /// Registers the callback for subsequent operations.
     pub(crate) fn new(callback: impl 'static + Send + Sync + Fn(CheckpointStatistics)) -> Self {
         Self(Some(Arc::new(callback)))
@@ -261,9 +262,9 @@ impl Statistics {
     }
 }
 
-impl Debug for Statistics {
+impl Debug for StatisticsReporter {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Statistics").field("enabled", &self.0.is_some()).finish()
+        formatter.debug_struct("StatisticsReporter").field("enabled", &self.0.is_some()).finish()
     }
 }
 
@@ -520,11 +521,11 @@ mod tests {
     fn test_checkpoint_statistics_operation() {
         let (sender, receiver) = channel();
         let report = measure(|outer_context| {
-            let nested = Statistics::new(move |report| sender.send(report).unwrap());
-            nested
+            let nested_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+            nested_reporter
                 .measure(CheckpointOperation::Load, Some(4), &MemoryLimits::new(), |inner_context| {
-                    inner_context.statistics().record_read(1, 10);
-                    outer_context.statistics().record_write();
+                    inner_context.recorder().record_read(1, 10);
+                    outer_context.recorder().record_write();
                     Ok(())
                 })
                 .unwrap();
@@ -542,25 +543,26 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_step() {
         assert_eq!(measure(|_| {}).step(), None);
-        assert_eq!(measure(|context| context.statistics().set_step(8)).step(), Some(8));
+        assert_eq!(measure(|context| context.recorder().set_step(8)).step(), Some(8));
     }
 
     #[test]
     fn test_checkpoint_statistics_outcome() {
         assert_eq!(measure(|_| {}).outcome(), CheckpointOutcome::Completed);
-        assert_eq!(measure(|context| context.statistics().skip()).outcome(), CheckpointOutcome::Skipped);
+        assert_eq!(measure(|context| context.recorder().skip()).outcome(), CheckpointOutcome::Skipped);
 
         let (sender, receiver) = channel();
-        let statistics = Statistics::new(move |report| sender.send(report).unwrap());
-        let result = statistics.measure(CheckpointOperation::Load, Some(3), &MemoryLimits::new(), |_| {
+        let statistics_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let result = statistics_reporter.measure(CheckpointOperation::Load, Some(3), &MemoryLimits::new(), |_| {
             Err::<(), _>(CheckpointError::Cancelled)
         });
         assert_eq!(result, Err(CheckpointError::Cancelled));
         assert_eq!(receiver.try_recv().unwrap().outcome(), CheckpointOutcome::Cancelled);
 
-        let result = statistics.measure(CheckpointOperation::Delete, Some(3), &MemoryLimits::new(), |context| {
-            Worker::<()>::spawn("test", "path", context, |_| panic!("worker failed"))
-        });
+        let result =
+            statistics_reporter.measure(CheckpointOperation::Delete, Some(3), &MemoryLimits::new(), |context| {
+                Worker::<()>::spawn("test", "path", context, |_| panic!("worker failed"))
+            });
         assert_eq!(
             result.unwrap().join(),
             Err(CheckpointError::WorkerPanicked { message: "worker failed".to_string() }),
@@ -573,7 +575,7 @@ mod tests {
     fn test_checkpoint_statistics_blocking_time() {
         // Even when the worker finishes first, submission continues until the caller returns.
         let report = measure(|context| {
-            let work = context.statistics().background(|| Ok(3));
+            let work = context.recorder().background(|| Ok(3));
             assert_eq!(work(), Ok(3));
         });
         assert_eq!(report.blocking_time(), Duration::from_millis(2));
@@ -604,8 +606,8 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_barrier_time() {
         let report = measure(|context| {
-            context.statistics().record_barrier(Duration::from_micros(100));
-            context.statistics().record_barrier(Duration::from_micros(200));
+            context.recorder().record_barrier(Duration::from_micros(100));
+            context.recorder().record_barrier(Duration::from_micros(200));
         });
         assert_eq!(report.barrier_time(), Duration::from_micros(300));
     }
@@ -613,7 +615,7 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_publication_time() {
         let report = measure(|context| {
-            let recorder = context.statistics();
+            let recorder = context.recorder();
             recorder.publication(|| recorder.record_barrier(Duration::from_micros(300)));
         });
         assert_eq!(report.publication_time(), Duration::from_millis(1));
@@ -623,7 +625,7 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_retention_time() {
         let report = measure(|context| {
-            let recorder = context.statistics();
+            let recorder = context.recorder();
             recorder.retention(|| assert!(recorder.enabled()));
         });
         assert_eq!(report.retention_time(), Duration::from_millis(1));
@@ -653,8 +655,8 @@ mod tests {
         let filesystem = Arc::new(RecordingFileSystem::default().with_failing_write("failed"));
         let path = CheckpointPath::new(filesystem, temporary.path().join("failed"));
         let (sender, receiver) = channel();
-        let statistics = Statistics::new(move |report| sender.send(report).unwrap());
-        let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |context| {
+        let statistics_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let result = statistics_reporter.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |context| {
             path.clone().with_context(context).write(b"incomplete")
         });
         assert_eq!(result, Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() }));
@@ -726,33 +728,35 @@ mod tests {
     fn test_checkpoint_statistics_peak_reserved_bytes() {
         let report = measure(|context| {
             // The first two buffers overlap, so both count toward the peak.
-            let first = context.statistics().reserve(10);
+            let first = context.recorder().reserve(10);
 
             // Keep the second buffer live when the first one is replaced.
-            let _second = context.statistics().reserve(20);
+            let _second = context.recorder().reserve(20);
 
             // Release the first buffer before allocating its replacement.
             drop(first);
 
             // The replacement brings current usage to 24 bytes, below the earlier peak of 30.
-            let _third = context.statistics().reserve(4);
+            let _third = context.recorder().reserve(4);
         });
         assert_eq!(report.peak_reserved_bytes(), 30);
         assert_eq!(report.reserved_bytes, 0);
     }
 
     #[test]
-    fn test_statistics_measure() {
+    fn test_statistics_reporter_measure() {
         let (sender, receiver) = channel();
-        let nested = Statistics::new(move |report| sender.send(report).unwrap());
-        let outer = Statistics::new(move |_| {
-            nested.measure(CheckpointOperation::Delete, Some(7), &MemoryLimits::new(), |_| Ok(())).unwrap();
+        let nested_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let outer_reporter = StatisticsReporter::new(move |_| {
+            nested_reporter
+                .measure(CheckpointOperation::Delete, Some(7), &MemoryLimits::new(), |_| Ok(()))
+                .unwrap();
             panic!("observer failed");
         });
-        let saved_context = outer
+        let saved_context = outer_reporter
             .measure(CheckpointOperation::Load, None, &MemoryLimits::new(), |context| Ok(context.clone()))
             .unwrap();
         assert_eq!(receiver.try_recv().unwrap().step(), Some(7));
-        assert!(!saved_context.statistics().enabled());
+        assert!(!saved_context.recorder().enabled());
     }
 }
