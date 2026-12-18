@@ -20,6 +20,11 @@ const QUERY_BLOCK_SIZE: usize = 128;
 /// can determine its last reachable tile from its index.
 const KEY_BLOCK_SIZE: usize = 1024;
 
+/// Default byte budget for one direct score matrix. Both decoders compute scores in F32 even with BF16
+/// projections. This allows 8,192 keys for 128 queries and 32 query heads in one batch row.
+/// Masks, probabilities and gradients can require additional workspace.
+pub(crate) const DEFAULT_ATTENTION_SCORE_BUDGET: usize = 128 * 1024 * 1024;
+
 /// Position metadata for one attention layout. Negative positions denote padding or unwritten cache slots.
 pub(crate) struct AttentionMask<V> {
     /// Absolute positions within each document, of shape `[batch, queries]`.
@@ -101,6 +106,7 @@ where
         key: &V,
         value: &V,
         window: Option<usize>,
+        score_budget: usize,
         relative: Option<(&V, &V, &V)>,
     ) -> Result<V, ProgramError>
     where
@@ -127,7 +133,7 @@ where
             groups: self.groups.clone(),
         };
         let table = relative.map(|(_, table, _)| table.clone());
-        V::attend(queries, keys, table, window, self.offset)?.reshape(static_shape(query)?.as_slice())
+        V::attend(queries, keys, table, window, self.offset, score_budget)?.reshape(static_shape(query)?.as_slice())
     }
 }
 
@@ -174,6 +180,7 @@ pub trait BlockAttention: ArrayOperations {
         table: Option<Self>,
         window: Option<usize>,
         offset: Option<usize>,
+        score_budget: usize,
     ) -> Result<Self, ProgramError>;
 }
 
@@ -195,6 +202,7 @@ where
         table: Option<V>,
         window: Option<usize>,
         offset: Option<usize>,
+        score_budget: usize,
     ) -> Result<V, ProgramError> {
         let shape = static_shape(&queries.vectors)?;
         let length = shape[1];
@@ -211,12 +219,22 @@ where
         // for the original ring until the window lies inside the new chunk. Visual groups can extend
         // beyond the block, so their upper bound is the end of the input.
         let local = window.zip(offset).filter(|_| keys.groups.is_none());
-        let tiled = count > KEY_BLOCK_SIZE && local.is_none();
+        let tiled = local.is_none() && use_key_blocks(shape[0], length, shape[2], count, score_budget);
 
         if length <= QUERY_BLOCK_SIZE {
             let queries = queries.project(heads, table.as_ref(), compute)?;
             if tiled {
                 return queries.tiled(keys, window, None);
+            }
+            if count > KEY_BLOCK_SIZE {
+                // A short chunk can read a long cache without entering the checkpointed query loop.
+                // Recompute its scores too, so the pullback only needs the projections and metadata.
+                return rematerialize(
+                    |(queries, keys): (Queries<DomainTracer<V::Domain>>, Keys<DomainTracer<V::Domain>>)| {
+                        queries.direct(&keys, window)
+                    },
+                )
+                .call((queries, keys));
             }
             return queries.direct(&keys, window);
         }
@@ -260,6 +278,13 @@ where
         let output = output.transpose([1, 0, 2, 3, 4, 5])?.reshape(padded.as_slice())?;
         if padded[1] == length { Ok(output) } else { output.slice_axis(1, 0, length, 1) }
     }
+}
+
+/// Select the schedule from the largest query block before tracing the loop. A key scan
+/// always allocates at least one full tile, even for a partial block.
+fn use_key_blocks(batch: usize, queries: usize, heads: usize, keys: usize, budget: usize) -> bool {
+    let scores = batch.saturating_mul(queries.min(QUERY_BLOCK_SIZE)).saturating_mul(heads).saturating_mul(keys);
+    keys > KEY_BLOCK_SIZE && scores > budget / size_of::<f32>()
 }
 
 /// Splits the sequence axis into blocks and moves the block index ahead of the batch.
@@ -381,7 +406,7 @@ where
         Ok((Add::add(&scores, &relative)?, visible))
     }
 
-    /// A single softmax suffices when all reachable keys fit in one block.
+    /// Normalize over all keys at once when the query block's scores fit.
     fn direct(&self, keys: &Keys<V>, window: Option<usize>) -> Result<V, ProgramError> {
         let (scores, visible) = self.scores(keys, window)?;
         let compute = keys.values.r#type().as_array_type()?.data_type();
@@ -644,7 +669,7 @@ mod tests {
             Ok(if i < 4 { [4., 5., 2., 3.][i] } else { (i + 2) as f32 })
         })
         .unwrap();
-        let output = mask.attend(&query, &key, &key, Some(4), None).unwrap();
+        let output = mask.attend(&query, &key, &key, Some(4), 0, None).unwrap();
         let output = output.elements::<f32>().unwrap();
         assert_eq!(output[0], 4.5);
         assert!((output[QUERY_BLOCK_SIZE - 1] - (QUERY_BLOCK_SIZE + 4) as f32).abs() < 1e-4);
@@ -687,7 +712,7 @@ mod tests {
                     .vjp(|(query, key, value), (inputs, visible)| {
                         if tiled {
                             let mask = AttentionMask::packed(&inputs, None)?;
-                            mask.attend(&query, &key, &value, window, None)
+                            mask.attend(&query, &key, &value, window, 0, None)
                         } else {
                             let query = query.reshape([1, length, 1, 2, 1])?;
                             let scores = Einsum::einsum("btkgd,bskd->bkgts", [&query, &key])?;
@@ -729,35 +754,41 @@ mod tests {
         let table = Array::matrix(1, 2, vec![0f32, 0.]).unwrap();
         let sink = Array::matrix(1, 2, vec![1024f32, 1024.]).unwrap();
 
-        let (output, pullback) = differentiate_at((key, value, table, sink))
-            .with_captures((query, relative, positions, valid))
-            .vjp(|(key, value, table, sink), (query, relative, positions, valid)| {
-                let mask = AttentionMask::prefix(&positions, &valid, count)?;
-                mask.attend(&query, &key, &value, None, Some((&relative, &table, &sink)))
-            })
-            .unwrap();
-        let (key, value, table, sink) = pullback.apply_materialized(output.one_like().unwrap()).unwrap();
-        let close = |actual: f32, expected: f32| assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
-        close(output.elements::<f32>().unwrap()[0], 3.);
-        assert_eq!(output.elements::<f32>().unwrap()[1], 0.);
+        let parameters = (key, value, table, sink);
+        let captures = (query, relative, positions, valid);
+        for budget in [0, DEFAULT_ATTENTION_SCORE_BUDGET] {
+            let (output, pullback) = differentiate_at(parameters.clone())
+                .with_captures(captures.clone())
+                .vjp(|(key, value, table, sink), (query, relative, positions, valid)| {
+                    let mask = AttentionMask::prefix(&positions, &valid, count)?;
+                    mask.attend(&query, &key, &value, None, budget, Some((&relative, &table, &sink)))
+                })
+                .unwrap();
+            let (key, value, table, sink) = pullback.apply_materialized(output.one_like().unwrap()).unwrap();
+            let close =
+                |actual: f32, expected: f32| assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+            close(output.elements::<f32>().unwrap()[0], 3.);
+            assert_eq!(output.elements::<f32>().unwrap()[1], 0.);
 
-        // The derivative of a logit is its probability times the difference from the mean.
-        for (i, expected) in [(count - 2, 0.), (count - 1, 1.)] {
-            close(key.elements::<f32>().unwrap()[i], expected);
-            close(value.elements::<f32>().unwrap()[i], 1. / 3.);
-            close(table.elements::<f32>().unwrap()[count - 1 - i], expected);
+            // The derivative of a logit is its probability times the difference from the mean.
+            for (i, expected) in [(count - 2, 0.), (count - 1, 1.)] {
+                close(key.elements::<f32>().unwrap()[i], expected);
+                close(value.elements::<f32>().unwrap()[i], 1. / 3.);
+                close(table.elements::<f32>().unwrap()[count - 1 - i], expected);
+            }
+            close(sink.elements::<f32>().unwrap()[0], -1.);
+            assert_eq!(sink.elements::<f32>().unwrap()[1], 0.);
         }
-        close(sink.elements::<f32>().unwrap()[0], -1.);
-        assert_eq!(sink.elements::<f32>().unwrap()[1], 0.);
     }
 
     #[test]
     fn test_attention_mask_attend_staging() {
-        // Trace two long training steps without allocating their inputs. Moving key reshaping outside
+        // Trace both schedules without allocating inputs. Moving key reshaping outside
         // the checkpoint can silently retain one copy of every key for each query block in BF16.
-        let trace = |length| {
-            let query = ArrayType::new_static(DataType::BF16, [1, length, 2, 8]);
-            let key = ArrayType::new_static(DataType::BF16, [1, length, 1, 8]);
+        let trace = |length, capacity: Option<usize>| {
+            let count = capacity.unwrap_or(length);
+            let query = ArrayType::new_static(DataType::BF16, [1, length, 32, 8]);
+            let key = ArrayType::new_static(DataType::BF16, [1, count, 1, 8]);
             let positions = ArrayType::new_static(DataType::I32, [1, length]);
             let valid = ArrayType::new_static(DataType::Boolean, [1, length]);
             let inputs = DecoderInputs::new(positions.clone(), positions.clone(), positions, valid);
@@ -766,7 +797,11 @@ mod tests {
                     let (_, pullback) = differentiate_at((query, key, value))
                         .with_captures(inputs)
                         .vjp(|(query, key, value), inputs| {
-                            AttentionMask::packed(&inputs, None)?.attend(&query, &key, &value, None, None)
+                            let mask = match capacity {
+                                Some(count) => AttentionMask::prefix(inputs.positions(), inputs.valid(), count)?,
+                                None => AttentionMask::packed(&inputs, None)?,
+                            };
+                            mask.attend(&query, &key, &value, None, DEFAULT_ATTENTION_SCORE_BUDGET, None)
                         })
                         .unwrap();
                     let saved = pullback
@@ -774,7 +809,8 @@ mod tests {
                         .iter()
                         .map(|x| x.r#type().element_count().unwrap().unwrap())
                         .sum::<usize>();
-                    assert!(saved <= length * (2 * 8 + 2 * 8 + 4), "retained {saved} elements");
+                    let limit = length * (32 * 8 + 2) + count * (2 * 8 + 2);
+                    assert!(saved <= limit, "retained {saved} elements");
                     Ok(pullback.apply_materialized(seed).unwrap())
                 },
                 ((query.clone(), key.clone(), key), inputs, query),
@@ -782,7 +818,23 @@ mod tests {
             .unwrap();
             program.instructions().len()
         };
-        assert_eq!(trace(2 * KEY_BLOCK_SIZE), trace(8 * KEY_BLOCK_SIZE));
+        trace(QUERY_BLOCK_SIZE, Some(4 * KEY_BLOCK_SIZE));
+        assert_eq!(trace(2 * KEY_BLOCK_SIZE, None), trace(8 * KEY_BLOCK_SIZE, None));
+        assert_eq!(trace(16 * KEY_BLOCK_SIZE, None), trace(64 * KEY_BLOCK_SIZE, None));
+    }
+
+    #[test]
+    fn test_use_key_blocks() {
+        let budget = DEFAULT_ATTENTION_SCORE_BUDGET;
+        let limit = budget / (size_of::<f32>() * 32 * QUERY_BLOCK_SIZE);
+        assert!(!use_key_blocks(1, limit, 32, limit, budget));
+        assert!(use_key_blocks(1, limit, 32, limit + 1, budget));
+        assert!(use_key_blocks(1, limit, 32, limit, budget - 1));
+        assert!(use_key_blocks(2, limit, 32, limit, budget));
+        assert!(!use_key_blocks(2, limit, 16, limit, budget));
+        assert!(!use_key_blocks(16, 1, 32, 32_768, budget));
+        assert!(use_key_blocks(1 << (usize::BITS - 1), 1, 2, KEY_BLOCK_SIZE + 1, usize::MAX));
+        assert!(!use_key_blocks(1, 1, 1, KEY_BLOCK_SIZE, 0));
     }
 
     #[test]

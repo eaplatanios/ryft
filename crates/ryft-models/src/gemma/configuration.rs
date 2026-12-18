@@ -8,6 +8,8 @@ use ryft_core::DataType;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::attention::DEFAULT_ATTENTION_SCORE_BUDGET;
+
 /// Failure to read a Gemma 4 configuration or select a supported decoder layout.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Gemma4ConfigurationError {
@@ -47,6 +49,7 @@ pub enum Gemma4Variant {
 pub struct Gemma4Configuration {
     variant: Gemma4Variant,
     compute_type: DataType,
+    attention_score_budget: usize,
     hidden_size: usize,
     vocabulary_size: usize,
     head_count: usize,
@@ -87,6 +90,7 @@ impl Gemma4Configuration {
         Self {
             variant,
             compute_type: DataType::BF16,
+            attention_score_budget: DEFAULT_ATTENTION_SCORE_BUDGET,
             hidden_size,
             vocabulary_size: 262_144,
             head_count,
@@ -113,6 +117,7 @@ impl Gemma4Configuration {
         Self {
             variant,
             compute_type: DataType::F32,
+            attention_score_budget: DEFAULT_ATTENTION_SCORE_BUDGET,
             hidden_size: 16,
             vocabulary_size: 32,
             head_count: 2,
@@ -241,6 +246,14 @@ impl Gemma4Configuration {
         Ok(self)
     }
 
+    /// Sets the byte budget for direct attention scores (refer to [`Self::attention_score_budget`]).
+    /// Set it to zero to tile every eligible read longer than 1,024 keys.
+    #[inline]
+    pub fn with_attention_score_budget(mut self, bytes: usize) -> Self {
+        self.attention_score_budget = bytes;
+        self
+    }
+
     /// Returns the architecture, including for a reduced layout.
     #[inline]
     pub fn variant(&self) -> Gemma4Variant {
@@ -251,6 +264,14 @@ impl Gemma4Configuration {
     #[inline]
     pub fn compute_type(&self) -> DataType {
         self.compute_type
+    }
+
+    /// Returns the byte budget for the `f32` scores of one query block across all batch rows and query
+    /// heads. The default is 128 MiB. Local text windows and reads of at most 1,024 keys always use a
+    /// single softmax. Other buffers and gradients can require additional memory.
+    #[inline]
+    pub fn attention_score_budget(&self) -> usize {
+        self.attention_score_budget
     }
 
     /// Returns the number of decoder layers, including consumers of shared keys and values.
@@ -634,6 +655,13 @@ mod tests {
             Err(Gemma4ConfigurationError::Invalid { message })
                 if message == "expected `f32` or `bf16` computation but got `i32`",
         ));
+    }
+
+    #[test]
+    fn test_gemma_4_configuration_with_attention_score_budget() {
+        let configuration = Gemma4Configuration::new(Gemma4Variant::Dense31B);
+        assert_eq!(configuration.attention_score_budget(), 128 * 1024 * 1024);
+        assert_eq!(configuration.with_attention_score_budget(0).attention_score_budget(), 0);
     }
 
     #[test]

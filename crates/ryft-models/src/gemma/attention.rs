@@ -112,7 +112,14 @@ where
         if configuration.shared_layer(layer) != Some(layer) {
             debug_assert_eq!(*producer, configuration.shared_layer(layer).unwrap_or(layer));
         }
-        let context = positions.mask.attend(&query, key, value, positions.window, None)?;
+        let context = positions.mask.attend(
+            &query,
+            key,
+            value,
+            positions.window,
+            configuration.attention_score_budget(),
+            None,
+        )?;
         let context = context.reshape([batch, length, heads * size])?;
         linear(&context, &self.output, compute, DataType::F32)?.convert_element_type(compute)
     }

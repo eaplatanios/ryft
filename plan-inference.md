@@ -1975,6 +1975,23 @@ expand their exit gates. No MAX performance result has been reproduced.
 
 ## 18. Benchmark and acceptance strategy
 
+### B200 Performance Goals
+
+Start with [the measured Fleet controls](plan-inference-performance-metrics.md#targets-for-ordinary-decoding) on one
+B200 per replica. Keep GPU prefix caching enabled and disable speculative decoding and host KV offloading. For 64-token
+completions, target 10% more output than the faster engine at each load while matching the better p95 first-token,
+inter-token and end-to-end latencies at equivalent quality.
+
+| Model | One request | 16 concurrent requests | Same 16-slot trace repeated |
+|---|---|---|---|
+| Inkling 2 Mini | 238 output tokens/s | 714 output tokens/s | 2,155 output tokens/s |
+| Gemma 4 31B | 89 output tokens/s | 432 output tokens/s | 431 output tokens/s |
+
+For Mini, keep p95 time to first token within 55 ms at concurrency one and 1,117.4 ms at concurrency 16 on fresh
+prefixes. Keep p95 visible gaps within 3.9 and 7.0 ms respectively. Repeat the controls to establish variance before
+using them as release gates. Test drafting and host KV separately. Assess the
+[session and RL goals](#quantitative-targets-and-cost-budgets) on end-to-end workloads.
+
 ### Reproducible Mini baseline
 
 Reproduce the launch team's SGLang test if a B300 is available, with 1,024 input and 1,024 output tokens, concurrency

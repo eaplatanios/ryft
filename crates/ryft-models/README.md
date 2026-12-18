@@ -142,17 +142,26 @@ acceptance and recovery after a rejected draft. Gemma import currently targets f
 GGUF and quantized Gemma containers need their own conversion.
 
 Both text decoders evaluate short inputs directly. Longer inputs use a loop over blocks of 128 queries.
-Local text attention reads a bounded window. Long global reads and visual groups use blocks of 1,024 keys.
-The first pass computes a normalizer over all visible keys, including later patches in the same visual group.
-The second applies it before rounding Gemma probabilities and multiplying by values. Inkling includes its
-learned sink once per query. For packed inputs, both passes skip key blocks that precede the current
-documents in every batch row.
+Local text attention reads a bounded window. Global attention and visual groups use one softmax over
+all keys when the F32 scores for a block fit in the budget or there are at most 1,024 keys. The estimate counts
+all batch rows and query heads. A single query can therefore read a longer cache directly than a full
+query block. Masks, probabilities, cache layout conversions and gradients can require additional memory.
 
-During training, the backward pass recomputes scores and masks to save memory. This trades execution time
-for smaller temporary buffers. For long packed sequences, prefer lengths divisible by 1,024 to avoid padded
-copies of queries, keys and values. Global attention still takes quadratic work. Cache extension uses
-contiguous arrays and bounded local histories. A partial final key block reads overlapping cache slots
-and masks the duplicates.
+Larger reads use two passes over blocks of 1,024 keys. The first computes a normalizer over all visible
+keys, including later patches in the same visual group. The second applies it before rounding Gemma
+probabilities and multiplying by values. Inkling includes its learned sink once per query. For packed
+inputs, both passes skip key blocks that precede the current documents in every batch row.
+
+Both configurations default to 128 MiB per score matrix. Use `configuration.with_attention_score_budget(bytes)`
+before binding the decoder to tune this trade-off. For packed training or long caches on CPU, start with
+`with_attention_score_budget(0)` to skip unreachable blocks and avoid copying a whole cache for one query.
+On a GPU, reading more keys at once can reduce the cost of launching kernels.
+
+During training, the backward pass recomputes scores and masks for query blocks and short chunks that
+read more than 1,024 keys. This trades execution time for fewer saved activations. For long packed
+sequences, prefer lengths divisible by 1,024 to avoid padded copies of queries, keys and values. Global
+attention still takes quadratic work. Cache extension uses contiguous arrays and bounded local histories.
+A partial final key block reads overlapping cache slots and masks the duplicates.
 
 When writing generic decoder code, use `V: DecoderOperations` and `V::Type: ArrayMemberType` to include
 the loop and differentiation operations.

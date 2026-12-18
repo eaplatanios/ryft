@@ -394,7 +394,14 @@ where
         let window = local.then(|| configuration.local_window_size());
         let extent = configuration.relative_extent().min(static_shape(&key)?[1]);
         let table = self.relative_table.convert_element_type(compute_type)?.slice_axis(1, 0, extent, 1)?;
-        let context = masks.attention.attend(&query, &key, &value, window, Some((&relative, &table, &sink)))?;
+        let context = masks.attention.attend(
+            &query,
+            &key,
+            &value,
+            window,
+            configuration.attention_score_budget(),
+            Some((&relative, &table, &sink)),
+        )?;
         let context = context.reshape([batch, length, heads * head_size])?;
         let context = Mul::mul(&context, &gate.logistic()?)?;
         let output = project(&context, &self.output)?;

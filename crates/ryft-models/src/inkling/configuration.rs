@@ -7,6 +7,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::BlockScaledFormat;
+use crate::attention::DEFAULT_ATTENTION_SCORE_BUDGET;
 
 // TODO(eaplatanios): Review this module.
 
@@ -164,6 +165,9 @@ pub struct Inkling2Configuration {
     /// Data type at which the decoder computes its projections and stores the residual stream between layers.
     /// Normalizations, residual reads, attention reductions, routing, and the loss always compute in `f32`.
     compute_type: DataType,
+
+    /// Maximum bytes for one direct attention score matrix.
+    attention_score_budget: usize,
 }
 
 impl Inkling2Configuration {
@@ -200,6 +204,7 @@ impl Inkling2Configuration {
             r#loop: Some(Inkling2LoopConfiguration::new(6, 18, 3, 64)),
             nvfp4_layer_count: 20,
             compute_type: DataType::BF16,
+            attention_score_budget: DEFAULT_ATTENTION_SCORE_BUDGET,
         }
     }
 
@@ -336,6 +341,7 @@ impl Inkling2Configuration {
             r#loop,
             nvfp4_layer_count: text.num_hidden_layers,
             compute_type: DataType::BF16,
+            attention_score_budget: DEFAULT_ATTENTION_SCORE_BUDGET,
         };
         configuration.local_layers.sort_unstable();
         configuration.validate()?;
@@ -469,6 +475,14 @@ impl Inkling2Configuration {
     #[inline]
     pub fn with_compute_type(mut self, compute_type: DataType) -> Self {
         self.compute_type = compute_type;
+        self
+    }
+
+    /// Sets the byte budget for direct attention scores (refer to [`Self::attention_score_budget`]).
+    /// Set it to zero to tile every eligible read longer than 1,024 keys.
+    #[inline]
+    pub fn with_attention_score_budget(mut self, bytes: usize) -> Self {
+        self.attention_score_budget = bytes;
         self
     }
 
@@ -652,6 +666,14 @@ impl Inkling2Configuration {
     #[inline]
     pub fn compute_type(&self) -> DataType {
         self.compute_type
+    }
+
+    /// Returns the byte budget for the `f32` scores of one query block across all batch rows and query
+    /// heads. The default is 128 MiB. Local text windows and reads of at most 1,024 keys always use a
+    /// single softmax. Other buffers and gradients can require additional memory.
+    #[inline]
+    pub fn attention_score_budget(&self) -> usize {
+        self.attention_score_budget
     }
 
     /// Returns whether `layer` is one of the core layers of the loop.
@@ -1207,6 +1229,13 @@ mod tests {
     #[test]
     fn test_inkling_2_configuration_with_compute_type() {
         assert_eq!(Inkling2Configuration::reduced().with_compute_type(DataType::F32).compute_type(), DataType::F32);
+    }
+
+    #[test]
+    fn test_inkling_2_configuration_with_attention_score_budget() {
+        let configuration = Inkling2Configuration::inkling_2_mini();
+        assert_eq!(configuration.attention_score_budget(), 128 * 1024 * 1024);
+        assert_eq!(configuration.with_attention_score_budget(0).attention_score_budget(), 0);
     }
 
     #[test]
