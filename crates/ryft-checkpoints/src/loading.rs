@@ -4,28 +4,34 @@
 //! Pass the same input to [`Context::load_async`] to start a background read and collect the result with
 //! [`AsyncResponse::result`].
 //!
-//! For a model saved with [`ParameterizedHandler`](crate::ParameterizedHandler), [`Context::state_metadata`] lists
-//! parameter paths, data types and shapes without reading the arrays. If you have only the checkpoint path, call
-//! [`parameterized_metadata`] with the entry name. To restore the parameters, supply a structure of
-//! [`ArrayType`](ryft_core::ArrayType) values to [`Context::load`].
+//! For a model saved with [`ParameterizedHandler`], [`Context::state_metadata`] lists parameter paths, data types and
+//! shapes without reading the arrays. If you have only the checkpoint path, call [`parameterized_metadata`] with the
+//! entry name. To restore a model, supply a structure of [`ArrayType`] values to [`Context::load`]. If you do not have
+//! the model definition, [`Context::load_parameters`] returns the arrays keyed by their original [`ParameterPath`].
 //!
 //! A checkpoint can also contain other named values. For example, [`checkpointables_metadata`] might list `state` and
 //! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read
 //! a JSON `config` without loading the model. To load the two together, pass a tuple of [requests](CheckpointableLoads)
 //! to [`Context::load_checkpointables`] or [`Context::load_checkpointables_async`]. Ryft checks both names against one
-//! checkpoint record before either loader runs.
+//! checkpoint record before either loader runs. Use [`Context::inspect_checkpointables`] to inspect several entries
+//! from the same checkpoint record without loading their values.
 //!
 //! These functions recognize a [finalized checkpoint](CheckpointPath::is_checkpoint_finalized) in either
 //! [publication mode](crate::PublicationMode), regardless of the current save settings. A missing path and a save
 //! interrupted before publication both yield [`CheckpointError::UnfinalizedCheckpoint`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
+use ryft_core::{ArrayType, ParameterError, ParameterPath};
+
+use crate::handlers::parameterized::resolve_array;
+use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
 use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointOperation, CheckpointPath, CheckpointableInspector,
-    CheckpointableLoader, Context, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
+    CheckpointableLoader, Context, ParameterHandler, ParameterizedHandler, ParameterizedMetadata,
+    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
 /// A tuple of zero to twelve `(name, handler, input)` requests for [`Context::load_checkpointables`]. Each handler
@@ -38,35 +44,49 @@ use crate::{
 /// Synchronous requests can borrow their handlers and inputs. For a background read, move the handlers and inputs into
 /// the tuple so the worker can outlive the caller. A loader that updates a borrowed object in place, such as
 /// [`StatefulHandler`](crate::StatefulHandler), returns `()` in the corresponding position.
-pub trait CheckpointableLoads: private::Requests<Self::Output> {
+pub trait CheckpointableLoads: private::Loads<Self::Output> {
     /// Tuple of the values returned by the loaders.
     type Output;
 }
 
-/// Keeps the read protocol internal so every supported group checks its names before running any loader.
+/// A tuple of zero to twelve `(name, inspector)` pairs for [`Context::inspect_checkpointables`]. Each
+/// [`CheckpointableInspector`] chooses the metadata type at its position in the result. Pass `()` to read only the
+/// checkpoint's timestamps, metrics and custom metadata.
+pub trait CheckpointableInspections: private::Inspections<Self::Output> {
+    /// Tuple of the metadata returned by the inspectors, in request order.
+    type Output;
+}
+
+/// Keeps the read protocol internal so every supported group checks its names before running any handler.
 mod private {
-    use crate::{CheckpointError, CheckpointPath};
+    use crate::{CheckpointError, CheckpointMetadata, CheckpointPath};
 
     /// A group of requests that can restore `T` from one checkpoint.
-    pub trait Requests<T> {
+    pub trait Loads<T> {
         /// Validates all names against the same checkpoint and calls each handler in order.
         fn load_entries(self, path: &CheckpointPath) -> Result<T, CheckpointError>;
     }
+
+    /// A group of requests that can inspect the metadata of several entries.
+    pub trait Inspections<T> {
+        /// Reads each entry's metadata from the same published version of the checkpoint.
+        fn inspect_entries(self, path: CheckpointPath) -> Result<CheckpointMetadata<T>, CheckpointError>;
+    }
 }
 
-macro_rules! impl_checkpointable_loads {
+macro_rules! impl_checkpointable_loads_and_inspections {
     // Group each position with its name, handler and input types. Start with an empty prefix to include `()`.
     ($($index:tt: $name:ident $handler:ident $input:ident),* $(,)?) => {
-        impl_checkpointable_loads!(@impl [] $(($index: $name $handler $input))*);
+        impl_checkpointable_loads_and_inspections!(@impl [] $(($index: $name $handler $input))*);
     };
 
     // Implement the current tuple before appending the next request to the prefix.
     (@impl [$($prefix:tt)*] $next:tt $($rest:tt)*) => {
-        impl_checkpointable_loads!(@impl [$($prefix)*]);
-        impl_checkpointable_loads!(@impl [$($prefix)* $next] $($rest)*);
+        impl_checkpointable_loads_and_inspections!(@impl [$($prefix)*]);
+        impl_checkpointable_loads_and_inspections!(@impl [$($prefix)* $next] $($rest)*);
     };
 
-    // Implement both traits for the accumulated tuple, keeping the results in request order.
+    // Load values or inspect metadata in request order after resolving the whole tuple against one generation.
     (@impl [$(($index:tt: $name:ident $handler:ident $input:ident))*]) => {
         impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),*> CheckpointableLoads
             for ($(($name, $handler, $input),)*)
@@ -75,21 +95,44 @@ macro_rules! impl_checkpointable_loads {
         }
 
         impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),*>
-            private::Requests<($($handler::Output,)*)> for ($(($name, $handler, $input),)*)
+            private::Loads<($($handler::Output,)*)> for ($(($name, $handler, $input),)*)
         {
             fn load_entries(self, path: &CheckpointPath) -> Result<($($handler::Output,)*), CheckpointError> {
                 let names = [$(self.$index.0.as_ref(),)*];
-                require_checkpointables(path, &names)?;
+                let (_, directory) = require_checkpointables(path, &names)?;
+                directory.context().check_cancellation()?;
                 Ok(($({
-                    path.context().check_cancellation()?;
-                    self.$index.1.load(&path.join(names[$index]), self.$index.2)?
+                    let value = self.$index.1.load(&directory.join(names[$index]), self.$index.2)?;
+                    directory.context().check_cancellation()?;
+                    value
                 },)*))
+            }
+        }
+
+        impl<$($name: AsRef<str>, $handler: CheckpointableInspector),*> CheckpointableInspections
+            for ($(($name, $handler),)*)
+        {
+            type Output = ($($handler::Metadata,)*);
+        }
+
+        impl<$($name: AsRef<str>, $handler: CheckpointableInspector),*>
+            private::Inspections<($($handler::Metadata,)*)> for ($(($name, $handler),)*)
+        {
+            fn inspect_entries(
+                self,
+                path: CheckpointPath,
+            ) -> Result<CheckpointMetadata<($($handler::Metadata,)*)>, CheckpointError> {
+                let names = [$(self.$index.0.as_ref(),)*];
+                let (persisted, directory) = require_checkpointables(&path, &names)?;
+                directory.context().check_cancellation()?;
+                let metadata = ($(self.$index.1.metadata(&directory.join(names[$index]))?,)*);
+                Ok(CheckpointMetadata::new(path, metadata, &persisted))
             }
         }
     };
 }
 
-impl_checkpointable_loads!(
+impl_checkpointable_loads_and_inspections!(
     0: N0 H0 I0,
     1: N1 H1 I1,
     2: N2 H2 I2,
@@ -110,9 +153,8 @@ impl<H> Context<H> {
     /// read a JSON value or a mutable reference to [`StatefulHandler`](crate::StatefulHandler) to update an object in
     /// place.
     ///
-    /// For [`ParameterizedHandler`](crate::ParameterizedHandler), pass a structure with an
-    /// [`ArrayType`](ryft_core::ArrayType) in place of each parameter. By default, all names,
-    /// shapes and data types must match. To restore just the first element of a saved pair, enable
+    /// For [`ParameterizedHandler`], pass a structure with an [`ArrayType`] in place of each parameter. By default,
+    /// all names, shapes and data types must match. To restore just the first element of a saved pair, enable
     /// [partial loading](crate::ParameterizedOptions::with_partial_load) and pass a one-element tuple.
     ///
     /// # Errors
@@ -225,9 +267,9 @@ impl<H> Context<H> {
         })
     }
 
-    /// Inspects `state` at `path` with the [default handler](Self::handler). For example,
-    /// [`ParameterizedHandler`](crate::ParameterizedHandler) returns [`ParameterizedMetadata`] describing the stored
-    /// arrays. Use [`checkpointable_metadata`] to inspect a different entry or supply a different inspector.
+    /// Inspects `state` at `path` with the [default handler](Self::handler). For example, [`ParameterizedHandler`]
+    /// returns [`ParameterizedMetadata`] describing the stored arrays. Use [`checkpointable_metadata`] to inspect a
+    /// different entry or supply a different inspector.
     ///
     /// # Errors
     ///
@@ -242,6 +284,132 @@ impl<H> Context<H> {
         H: CheckpointableInspector,
     {
         checkpointable_metadata(path, STATE_CHECKPOINTABLE_NAME, self.handler())
+    }
+
+    /// Inspects a [tuple of named entries](CheckpointableInspections) using one checkpoint record. Each inspector
+    /// receives the directory of its entry in the selected version, even if another writer publishes an edit during the
+    /// inspection. The result reports the original checkpoint path and the metadata in request order.
+    ///
+    /// # Errors
+    ///
+    /// Checks all names as [`checkpointable_metadata`] does before calling any inspector. Propagates errors from
+    /// reading the checkpoint record or the first inspector that fails.
+    #[inline]
+    pub fn inspect_checkpointables<P: Into<CheckpointPath>, R: CheckpointableInspections>(
+        &self,
+        path: P,
+        requests: R,
+    ) -> Result<CheckpointMetadata<R::Output>, CheckpointError> {
+        requests.inspect_entries(path.into())
+    }
+}
+
+impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
+    /// Restores every parameter of `name` without a model definition. For a checkpoint written by [`Self::save`], pass
+    /// [`STATE_CHECKPOINTABLE_NAME`]. The result preserves the original [`ParameterPath`] keys, shapes and data types.
+    /// An empty structure yields an empty map.
+    ///
+    /// The [parameter handler](ParameterizedHandler::parameter_handler) controls placement. Name mappings and
+    /// conversions for a caller-supplied structure do not apply. Use [`Self::load`] to request different paths, shapes
+    /// or data types.
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "safetensors")]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ryft_checkpoints::{Context, SaveOptions};
+    /// use ryft_core::{Array, ParameterPath};
+    ///
+    /// # let directory = tempfile::tempdir()?;
+    /// # let path = directory.path().join("step");
+    /// let context = Context::default();
+    /// let state = (Array::vector(vec![1.0f32, 2.0])?, Array::scalar(3.0f32)?);
+    /// context.save(&path, &state, &SaveOptions::new())?;
+    ///
+    /// let parameters = context.load_parameters(&path, "state")?;
+    /// assert_eq!(parameters[&ParameterPath::root().tuple_index(0)], state.0);
+    /// assert_eq!(parameters[&ParameterPath::root().tuple_index(1)], state.1);
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "safetensors"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`parameterized_metadata`], opening the array format and loading each parameter. Rejects
+    /// duplicate array names and discrepancies between the parameter descriptions and the stored arrays before loading
+    /// any parameter.
+    #[inline]
+    pub fn load_parameters<P: Into<CheckpointPath>>(
+        &self,
+        path: P,
+        name: &str,
+    ) -> Result<BTreeMap<ParameterPath, H::Parameter>, CheckpointError> {
+        self.measure(CheckpointOperation::Load, None, |operation_context| {
+            self.load_parameters_at(path.into().with_context(operation_context), name)
+        })
+    }
+
+    /// Loads the saved parameter paths using the operation context already attached to `path`.
+    pub(crate) fn load_parameters_at(
+        &self,
+        path: CheckpointPath,
+        name: &str,
+    ) -> Result<BTreeMap<ParameterPath, H::Parameter>, CheckpointError> {
+        let (_, directory) = require_checkpointables(&path, &[name])?;
+        let directory = directory.join(name);
+        let handler = self.handler();
+        let metadata = handler.metadata(&directory)?;
+        if metadata.format() != handler.format().name() {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!(
+                    "checkpointable `{}` uses format `{}`, but the handler uses `{}`",
+                    name,
+                    metadata.format(),
+                    handler.format().name(),
+                ),
+            });
+        }
+
+        let checkpoint = handler.format().open(&directory)?;
+        let mut parameters = Vec::with_capacity(metadata.parameters().len());
+        let mut names = HashSet::with_capacity(metadata.parameters().len());
+        for parameter in metadata.parameters() {
+            let path = parameter.path();
+            let name = path.to_string();
+            let r#type = ArrayType::new_static(parameter.data_type(), parameter.shape());
+            let descriptor = resolve_array(checkpoint.as_ref(), &name, path, &r#type, false, None)?;
+
+            // Distinct paths can have the same display name, for example a sequence index and an integer map key.
+            if !names.insert(descriptor.name()) {
+                return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
+            }
+
+            parameters.push((path, descriptor));
+        }
+
+        if parameters.len() != checkpoint.arrays().len() {
+            return Err(CheckpointError::InvalidFile {
+                path: directory.join(PARAMETERIZED_METADATA_FILE_NAME).to_string(),
+                message: "parameter metadata does not describe every stored array".to_string(),
+            });
+        }
+
+        let mut values = BTreeMap::new();
+        for (path, descriptor) in parameters {
+            directory.context().check_cancellation()?;
+            let value = handler.parameter_handler().load_parameter(
+                path,
+                checkpoint.as_ref(),
+                descriptor.name(),
+                descriptor.array_type(),
+                None,
+                directory.context(),
+            )?;
+            values.insert(path.clone(), value);
+        }
+
+        Ok(values)
     }
 }
 
@@ -258,6 +426,7 @@ impl<H> Context<H> {
 /// path or an unfinished save yields [`CheckpointError::UnfinalizedCheckpoint`]. A finalized checkpoint that omits
 /// `name` yields [`CheckpointError::MissingCheckpoint`]. Propagates file system errors and errors from
 /// [`PersistedCheckpointMetadata::read`] and [`CheckpointableLoader::load`].
+#[inline]
 pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoader<Input>>(
     path: P,
     name: &str,
@@ -266,8 +435,8 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
 ) -> Result<H::Output, CheckpointError> {
     let path = path.into();
     path.context().check_cancellation()?;
-    require_checkpointables(&path, &[name])?;
-    handler.load(&path.join(name), input)
+    let (_, directory) = require_checkpointables(&path, &[name])?;
+    handler.load(&directory.join(name), input)
 }
 
 /// Inspects the value named `name` in the finalized checkpoint at `path`. Supply a [`CheckpointableInspector`] that
@@ -283,6 +452,7 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
 /// [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint and
 /// [`CheckpointError::MissingCheckpoint`] if the checkpoint omits `name`. Propagates file system errors and errors
 /// from [`PersistedCheckpointMetadata::read`] and [`CheckpointableInspector::metadata`].
+#[inline]
 pub fn checkpointable_metadata<P: Into<CheckpointPath>, H: CheckpointableInspector>(
     path: P,
     name: &str,
@@ -302,6 +472,7 @@ pub fn checkpointable_metadata<P: Into<CheckpointPath>, H: CheckpointableInspect
 ///
 /// Checks the checkpoint and entry name as [`checkpointable_metadata`] does and propagates errors from
 /// [`ParameterizedMetadata::read`].
+#[inline]
 pub fn parameterized_metadata<P: Into<CheckpointPath>>(
     path: P,
     name: &str,
@@ -318,6 +489,7 @@ pub fn parameterized_metadata<P: Into<CheckpointPath>>(
 ///
 /// Returns [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint. Propagates file system
 /// errors and errors from [`PersistedCheckpointMetadata::read`].
+#[inline]
 pub fn checkpointables_metadata<P: Into<CheckpointPath>>(
     path: P,
 ) -> Result<CheckpointMetadata<BTreeMap<String, String>>, CheckpointError> {
@@ -333,16 +505,17 @@ fn inspect_checkpointable<M>(
     name: &str,
     inspect: impl FnOnce(&CheckpointPath) -> Result<M, CheckpointError>,
 ) -> Result<CheckpointMetadata<M>, CheckpointError> {
-    let persisted = require_checkpointables(&path, &[name])?;
-    let metadata = inspect(&path.join(name))?;
+    let (persisted, directory) = require_checkpointables(&path, &[name])?;
+    let metadata = inspect(&directory.join(name))?;
     Ok(CheckpointMetadata::new(path, metadata, &persisted))
 }
 
-/// Reads the checkpoint record once and checks every requested name before opening an entry's directory.
+/// Checks every name and resolves the directory of the published entries once for the entire read. The returned
+/// metadata and directory always describe the same version, even if another writer publishes an edit.
 fn require_checkpointables(
     path: &CheckpointPath,
     names: &[&str],
-) -> Result<PersistedCheckpointMetadata, CheckpointError> {
+) -> Result<(PersistedCheckpointMetadata, CheckpointPath), CheckpointError> {
     for name in names {
         validate_checkpointable_name(name)?;
     }
@@ -356,7 +529,9 @@ fn require_checkpointables(
         }
     }
 
-    Ok(persisted)
+    let directory = persisted.entry_directory(path)?;
+
+    Ok((persisted, directory))
 }
 
 #[cfg(test)]
@@ -369,7 +544,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use ryft_core::{Array, ArrayType, DataType, ParameterPath};
+    use ryft_core::{Array, DataType};
 
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
@@ -578,6 +753,47 @@ mod tests {
     }
 
     #[test]
+    fn test_context_load_checkpointables_during_edit() {
+        struct PublishEdit;
+
+        impl CheckpointableHandler for PublishEdit {
+            fn name(&self) -> String {
+                "PublishEdit".to_string()
+            }
+        }
+
+        impl CheckpointableLoader<&CheckpointPath> for PublishEdit {
+            type Output = ();
+
+            fn load(&self, directory: &CheckpointPath, path: &CheckpointPath) -> Result<(), CheckpointError> {
+                assert_eq!(directory, &path.join("state"));
+                let editor = test_context();
+                let mut edit = editor.begin_edit(path, path, "new")?;
+                edit.save("state", editor.handler(), &Array::scalar(2u8).unwrap())?;
+                edit.finalize()?;
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(root.path().join("step"));
+        let context = test_context();
+        let original = Array::scalar(1.0f32).unwrap();
+        context.save(&path, &original, &SaveOptions::new()).unwrap();
+
+        // Both loaders must see the original checkpoint. Only a new request should see the edit.
+        let requests = (("state", PublishEdit, &path), ("state", context.handler(), ArrayType::scalar(DataType::F32)));
+        assert_eq!(context.load_checkpointables(&path, requests), Ok(((), original)));
+        let checkpoint = context.inspect_checkpointables(&path, (("state", context.handler()),)).unwrap();
+        assert_eq!(checkpoint.path(), &path);
+        assert_eq!(checkpoint.metadata().0.parameters()[0].data_type(), DataType::U8);
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Ok(BTreeMap::from([(ParameterPath::root(), Array::scalar(2u8).unwrap())])),
+        );
+    }
+
+    #[test]
     fn test_context_load_checkpointables_async() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("checkpoint");
@@ -657,7 +873,8 @@ mod tests {
         let options = SaveOptions::new()
             .with_custom_metadata(json!("note"))
             .with_metrics(BTreeMap::from([("loss".to_string(), 0.5)]));
-        context.save(root.path().join("1"), &vec![Array::scalar(3u8).unwrap()], &options).unwrap();
+        let state = vec![Array::scalar(3u8).unwrap()];
+        context.save(root.path().join("1"), &state, &options).unwrap();
 
         let checkpoint = context.state_metadata(root.path().join("1")).unwrap();
         assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
@@ -666,7 +883,8 @@ mod tests {
             &ParameterizedMetadata::new(
                 "test",
                 vec![ParameterMetadata::new(ParameterPath::root().index(0), DataType::U8, [])],
-            ),
+            )
+            .with_structure(&state),
         );
         assert_eq!(checkpoint.custom_metadata(), &json!("note"));
         assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
@@ -693,6 +911,137 @@ mod tests {
                 ),
             }),
         );
+    }
+
+    #[test]
+    fn test_context_inspect_checkpointables() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let path = CheckpointPath::new(filesystem.clone(), root.path().join("step"));
+        let context = test_context();
+        let handler = context.handler();
+        let model = Array::vector(vec![1.0f32, 2.0]).unwrap();
+        let counter = Array::scalar(3u8).unwrap();
+        let entries = Checkpointables::new().with("model", handler, &model).with("counter", handler, &counter);
+        let options = SaveOptions::new().with_custom_metadata(json!("note"));
+        context.save_checkpointables(&path, &entries, &options).unwrap();
+
+        // Check all names before running the first inspector, then read each description once on success.
+        let reads = filesystem.whole_read_count();
+        assert_eq!(
+            context.inspect_checkpointables(&path, (("model", handler), ("missing", handler))),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("checkpoint `{path}` has no checkpointable named `missing`"),
+            }),
+        );
+        assert_eq!(filesystem.whole_read_count() - reads, 1);
+        let reads = filesystem.whole_read_count();
+        let checkpoint = context.inspect_checkpointables(&path, (("counter", handler), ("model", handler))).unwrap();
+        assert_eq!(checkpoint.path(), &path);
+        assert_eq!(checkpoint.custom_metadata(), &json!("note"));
+        let (counter, model) = checkpoint.into_metadata();
+        assert_eq!(counter.parameters(), &[ParameterMetadata::new(ParameterPath::root(), DataType::U8, [])]);
+        assert_eq!(model.parameters(), &[ParameterMetadata::new(ParameterPath::root(), DataType::F32, [2])]);
+        assert_eq!(filesystem.whole_read_count() - reads, 3);
+        assert!(filesystem.take_reads().is_empty());
+
+        let reads = filesystem.whole_read_count();
+        let checkpoint = context.inspect_checkpointables(&path, ()).unwrap();
+        assert_eq!(checkpoint.custom_metadata(), &json!("note"));
+        assert_eq!(filesystem.whole_read_count() - reads, 1);
+    }
+
+    #[test]
+    fn test_context_load_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("step");
+        let context = test_context();
+        let state = (Array::vector(vec![1.0f32, 2.0]).unwrap(), vec![Array::scalar(3u8).unwrap()]);
+        context.save(&path, &state, &SaveOptions::new()).unwrap();
+        let structure = (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::scalar(DataType::U8)]);
+        let (weights, counters) = context.load(&path, structure).unwrap();
+
+        // A name mapping for a typed load must not change the saved paths returned by a map load.
+        let handler = context.handler().clone().with_options(ParameterizedOptions::new().with_prefix("$.other"));
+        let context = context.with_handler(handler);
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Ok(BTreeMap::from([
+                (ParameterPath::root().tuple_index(0), weights),
+                (ParameterPath::root().tuple_index(1).index(0), counters[0].clone()),
+            ])),
+        );
+    }
+
+    #[test]
+    fn test_context_load_parameters_empty_and_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(root.path().join("step"));
+        let context = test_context();
+        let empty = Vec::<Array>::new();
+        let values = vec![Array::scalar(1u8).unwrap()];
+        let handler = context.handler();
+        let entries = Checkpointables::new().with("empty", handler, &empty).with("values", handler, &values);
+        context.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
+        assert_eq!(context.load_parameters(&path, "empty"), Ok(BTreeMap::new()));
+
+        // Older saves recorded the leaves without their containers.
+        let index = ParameterPath::root().index(0);
+        ParameterizedMetadata::new("test", vec![ParameterMetadata::new(index.clone(), DataType::U8, [])])
+            .write(&path.join("values"))
+            .unwrap();
+        assert_eq!(context.load_parameters(&path, "values"), Ok(BTreeMap::from([(index, values[0].clone())])));
+    }
+
+    #[test]
+    fn test_context_load_parameters_inconsistent_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let path = CheckpointPath::new(filesystem.clone(), root.path().join("step"));
+        let context = test_context();
+        context.save(&path, &vec![Array::scalar(1u8).unwrap()], &SaveOptions::new()).unwrap();
+        let directory = path.join("state");
+
+        // An integer map key and an index both refer to the same stored array.
+        let parameters = vec![
+            ParameterMetadata::new(ParameterPath::root().index(0), DataType::U8, []),
+            ParameterMetadata::new(ParameterPath::root().key(0), DataType::U8, []),
+        ];
+        ParameterizedMetadata::new("test", parameters).write(&directory).unwrap();
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Err(CheckpointError::Parameter(ParameterError::DuplicateParameterPaths {
+                paths: vec!["$[0]".to_string()],
+            })),
+        );
+
+        ParameterizedMetadata::new("test", vec![]).write(&directory).unwrap();
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Err(CheckpointError::InvalidFile {
+                path: directory.join(PARAMETERIZED_METADATA_FILE_NAME).to_string(),
+                message: "parameter metadata does not describe every stored array".to_string(),
+            }),
+        );
+
+        let parameters = vec![ParameterMetadata::new(ParameterPath::root().index(0), DataType::F32, [])];
+        ParameterizedMetadata::new("test", parameters).write(&directory).unwrap();
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Err(CheckpointError::InvalidArray {
+                name: "$[0]".to_string(),
+                message: "parameter `$[0]` must have type `f32[]` but the stored array has type `u8[]`".to_string(),
+            }),
+        );
+
+        ParameterizedMetadata::new("other", vec![]).write(&directory).unwrap();
+        assert_eq!(
+            context.load_parameters(&path, "state"),
+            Err(CheckpointError::InvalidArgument {
+                message: "checkpointable `state` uses format `other`, but the handler uses `test`".to_string(),
+            }),
+        );
+        assert!(filesystem.take_reads().is_empty());
     }
 
     #[test]
