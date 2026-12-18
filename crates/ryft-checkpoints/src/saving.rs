@@ -130,9 +130,9 @@ impl SaveOptions {
 /// Handlers can differ between entries, so the same checkpoint can hold both model parameters and JSON.
 ///
 /// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
-/// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`] and
-/// [`COMMIT_SUCCESS_FILE`] are invalid. Reserved names ignore ASCII case. Names must also be unique after lowercasing,
-/// so `Config` and `config` cannot collide when moving a checkpoint between file systems.
+/// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`],
+/// [`COMMIT_SUCCESS_FILE`] and `_ryft_generations` are invalid. Reserved names ignore ASCII case. Names must also be
+/// unique after lowercasing, so `Config` and `config` cannot collide when moving a checkpoint between file systems.
 #[derive(Default)]
 pub struct Checkpointables<'o> {
     /// Names paired with their values and savers in the order in which handlers run.
@@ -657,7 +657,10 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if name.eq_ignore_ascii_case(CHECKPOINT_METADATA_FILE_NAME) || name.eq_ignore_ascii_case(COMMIT_SUCCESS_FILE) {
+    if [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE, crate::generations::GENERATIONS]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
         return Err(CheckpointError::InvalidArgument {
             message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
         });

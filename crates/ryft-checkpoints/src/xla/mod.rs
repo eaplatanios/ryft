@@ -18,20 +18,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ryft_core::{
-    Array as HostArray, ArrayAddressing, ArrayType, ConvertElementType, DeviceMesh, ParameterPath, Sharding, Typed,
-    decode_logical_bytes,
+    Array as HostArray, ArrayAddressing, ArrayType, DeviceMesh, ParameterPath, Sharding, Typed, decode_logical_bytes,
 };
 use ryft_pjrt::KeyValueStore;
 use ryft_xla::{Array, DistributedRuntime, Error as XlaError, Session};
 
-use crate::arrays::convert_byte_order;
-use crate::filesystems::read_buffer;
 use crate::handlers::parameterized::resolve_array;
 use crate::memory::Budget;
 use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
+use crate::resizing::{conversion_bytes_per_element, read_elements};
 use crate::{
     ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MultiprocessingOptions,
-    ParameterHandler, ParameterMetadata, ProcessBarrier,
+    ParameterHandler, ParameterMetadata, ParameterizedMetadata, ProcessBarrier,
 };
 
 pub mod shards;
@@ -50,14 +48,17 @@ pub mod shards;
 /// # Restoring Arrays
 ///
 /// By default, XLA uses the sharding in the requested type or replicates the array if the type has none. Use
-/// [`Self::with_shardings`] to choose a runtime sharding for each parameter. Any layout in the requested type
-/// is a device layout that the backend must support.
+/// [`Self::with_saved_shardings`] to reuse the saved partitions on a compatible mesh or [`Self::with_shardings`] to
+/// choose a new sharding for each parameter. Any layout in the requested type is a device layout that the backend must
+/// support.
 ///
 /// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA
 /// finishes uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one.
 /// [`Array::from_host_chunk_reader`] passes the ranges of each strided upload to [`ArrayCheckpoint::read_ranges_into`].
 /// Safetensors can then read several ranges concurrently on an object store and Zarr can combine rows from the same
-/// storage chunk. Ryft converts the gathered elements to the requested data type before uploading them.
+/// storage chunk. Ryft converts the gathered elements to the requested data type before uploading them. With
+/// [shape adjustment](crate::ParameterizedOptions::with_shape_adjustment), each process reads just the overlapping
+/// region of its local shards and fills the remaining elements in the destination data type.
 ///
 /// # Saving Arrays
 ///
@@ -92,7 +93,12 @@ impl XlaArrayHandler {
     /// compilation cache and effect scope. Arrays whose type has no sharding are replicated across the mesh by default.
     #[inline]
     pub fn new(session: &Session, mesh: DeviceMesh) -> Self {
-        Self { session: session.clone(), mesh, shardings: Arc::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
+        Self {
+            session: session.clone(),
+            mesh,
+            shardings: Arc::new(|_, _, _| Ok(None)),
+            chunk_byte_size: 64 * 1024 * 1024,
+        }
     }
 
     /// Uses `shardings` to choose a runtime [`Sharding`] from each parameter's [`ParameterPath`] and requested type.
@@ -107,8 +113,55 @@ impl XlaArrayHandler {
     where
         F: 'static + Send + Sync + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>,
     {
-        self.shardings = Arc::new(shardings);
+        self.shardings = Arc::new(move |path, _, r#type| Ok(shardings(path, r#type)));
         self
+    }
+
+    /// Reuses the partitions recorded in the entry's [`ParameterizedMetadata`]. The destination mesh must have the
+    /// same axes in the same order, with matching names, sizes and types. The physical devices can change.
+    ///
+    /// Pass the metadata from the checkpoint you intend to load. The handler matches each array by its stored name,
+    /// so a [name mapping](crate::ParameterizedOptions::with_names) can change its path in the destination structure.
+    /// Calling [`Self::with_shardings`] replaces this selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] for duplicate names or a missing or incompatible placement. For
+    /// example, if the destination has a different number of devices, use [`Self::with_shardings`] to choose a new
+    /// placement. Loading an array absent from the supplied metadata fails with [`CheckpointError::InvalidArray`].
+    pub fn with_saved_shardings(mut self, metadata: &ParameterizedMetadata) -> Result<Self, CheckpointError> {
+        let mut shardings = HashMap::with_capacity(metadata.parameters().len());
+        for parameter in metadata.parameters() {
+            let path = parameter.path();
+            let sharding = parameter.placement().ok_or_else(|| CheckpointError::InvalidArgument {
+                message: format!("parameter `{path}` has no saved sharding, specify a new placement"),
+            })?;
+
+            if sharding.mesh() != self.mesh.logical_mesh()
+                || sharding.dimensions().len() != parameter.shape().len()
+                || !sharding.holds_one_value_per_slice()
+            {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("the saved sharding for `{path}` is incompatible, choose a new placement"),
+                });
+            }
+
+            if shardings.insert(path.to_string(), sharding.clone()).is_some() {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("multiple saved parameters have the name `{path}`"),
+                });
+            }
+        }
+
+        self.shardings = Arc::new(move |_, name, _| {
+            let sharding = shardings.get(name).ok_or_else(|| CheckpointError::InvalidArray {
+                name: name.to_string(),
+                message: "the supplied metadata has no sharding for this array".to_string(),
+            })?;
+            Ok(Some(sharding.clone()))
+        });
+
+        Ok(self)
     }
 
     /// Limits each transfer during a save or restore to `chunk_byte_size` bytes (64 MiB by default). The transfer fails
@@ -155,6 +208,11 @@ impl ParameterHandler for XlaArrayHandler {
     }
 
     #[inline]
+    fn placement(&self, array: &Array) -> Option<Sharding> {
+        Some(array.sharding().clone())
+    }
+
+    #[inline]
     fn serialize<'o>(
         &self,
         path: &ParameterPath,
@@ -177,7 +235,7 @@ impl ParameterHandler for XlaArrayHandler {
 
     fn deserialize(&self, path: &ParameterPath, array: HostArray) -> Result<Array, CheckpointError> {
         let host_type = array.r#type();
-        let sharding = (self.shardings)(path, &host_type);
+        let sharding = (self.shardings)(path, &path.to_string(), &host_type)?;
 
         // XLA applies the requested layout on the device, so strip any padding and strides from the host input.
         let bytes = if host_type.has_contiguous_row_major_layout() {
@@ -218,10 +276,12 @@ impl ParameterHandler for XlaArrayHandler {
         checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
+        fill: Option<&HostArray>,
         context: &CheckpointOperationContext,
     ) -> Result<Array, CheckpointError> {
-        let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
-        let sharding = (self.shardings)(path, &r#type);
+        let descriptor = resolve_array(checkpoint, name, path, &r#type, true, fill)?;
+        let fill = fill.filter(|_| r#type.static_dimensions().as_deref() != Some(descriptor.shape()));
+        let sharding = (self.shardings)(path, name, &r#type)?;
         let (stored, target) = (descriptor.data_type(), r#type.data_type());
         let stored_width = ArrayAddressing::element_byte_width_for_data_type(stored);
         let target_width = ArrayAddressing::element_byte_width_for_data_type(target);
@@ -235,46 +295,39 @@ impl ParameterHandler for XlaArrayHandler {
             });
         }
 
-        // Conversion needs the input and output in memory at the same time.
-        let working_width = if stored == target { width } else { stored_width + target_width };
+        // Conversion keeps both representations in memory. With shape adjustment, a flag per element identifies
+        // which converted values to replace with the destination fill.
+        let working_width = target_width.max(1) + conversion_bytes_per_element(stored, target, fill);
         let capacity = (self.chunk_byte_size / width).min(Budget::Upload.limit(context) / working_width);
-        if capacity == 0 && descriptor.byte_count() != 0 {
+        let elements = r#type
+            .element_count()
+            .map_err(|error| CheckpointError::ParameterConversion {
+                path: path.to_string(),
+                message: error.to_string(),
+            })?
+            .unwrap();
+        if capacity == 0 && elements != 0 {
             return Err(CheckpointError::ParameterConversion {
                 path: path.to_string(),
                 message: format!("restoring `{stored}` as `{target}` requires {working_width} bytes of host memory"),
             });
         }
 
-        let elements = descriptor.element_count().unwrap_or(usize::MAX).min(capacity);
-
         // Hold space for one chunk until XLA finishes all uploads, including copies to multiple local devices.
-        let _reservation = Budget::Upload.reserve(context, elements * working_width)?;
+        let _reservation = Budget::Upload.reserve(context, elements.min(capacity) * working_width)?;
 
         // XLA still requires a positive chunk size when the array has no elements.
         let limit = capacity.max(1) * target_width;
-        let element_bytes = stored_width as u64;
-        Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
-            context.check_cancellation().map_err(XlaError::custom)?;
-            let mut ranges =
-                ranges.map(|range| range.start as u64 * element_bytes..range.end as u64 * element_bytes).peekable();
-            let first = ranges.peek().unwrap();
-            let length = count * stored_width;
-            let data = if first.end - first.start == length as u64 {
-                checkpoint.read_bytes(name, first.clone()).map_err(XlaError::custom)?
-            } else {
-                let mut buffer = read_buffer(name, length).map_err(XlaError::custom)?;
-                checkpoint.read_ranges_into(name, &mut ranges, &mut buffer).map_err(XlaError::custom)?;
-                buffer
-            };
-
-            let data = convert_byte_order(data, stored);
-            if stored == target {
-                return Ok(data);
-            }
-            let array = HostArray::new(ArrayType::new_static(stored, [count]), data)?;
-            let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
-            Ok(Arc::unwrap_or_clone(converted))
-        })
+        Array::from_host_chunk_reader(
+            &self.session,
+            r#type.clone(),
+            self.mesh.clone(),
+            sharding,
+            limit,
+            |count, ranges| {
+                read_elements(checkpoint, descriptor, &r#type, fill, count, ranges, context).map_err(XlaError::custom)
+            },
+        )
         .map_err(|error| {
             // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
             error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| {
@@ -400,9 +453,10 @@ impl ProcessBarrier for XlaProcessBarrier {
     }
 }
 
-/// Chooses a runtime [`Sharding`] from a [`ParameterPath`] and requested type. Returning [`None`] leaves placement to
-/// [`Array::from_host_chunk_reader`].
-type ShardingSelector = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + Send + Sync;
+/// Chooses a runtime [`Sharding`] from the destination path, saved name and type. Returning [`None`] leaves placement
+/// to [`Array::from_host_chunk_reader`].
+type ShardingSelector =
+    dyn Fn(&ParameterPath, &str, &ArrayType) -> Result<Option<Sharding>, CheckpointError> + Send + Sync;
 
 #[cfg(test)]
 mod tests {
@@ -417,19 +471,23 @@ mod tests {
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
     use ryft_xla::Platform;
 
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use ryft_core::ConvertElementType;
+
+    use crate::contexts::tests::test_context;
     use crate::formats::tests::TestFormat;
-    use crate::statistics::Recorder;
+    use crate::statistics::StatisticsRecorder;
     use crate::{
         ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, Checkpointer, CheckpointerOptions, Context,
-        LocalProcessBarrier, MemoryLimits, ParameterizedHandler, SaveOptions,
+        LocalProcessBarrier, MemoryLimits, ParameterizedHandler, ParameterizedOptions, SaveOptions,
     };
 
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use crate::HostArrayHandler;
     #[cfg(feature = "safetensors")]
     use crate::SafetensorsFormat;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
-    #[cfg(any(feature = "safetensors", feature = "zarr"))]
-    use crate::{HostArrayHandler, ParameterizedOptions};
 
     #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
     use crate::filesystems::objects::tests::test_object_store_root;
@@ -516,6 +574,75 @@ mod tests {
     }
 
     #[test]
+    fn test_xla_array_handler_with_saved_shardings() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let columns = Sharding::along(mesh.logical_mesh().clone(), "x", Some(1), 2).unwrap();
+        let matrix = HostArray::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let source = matrix.r#type().into_owned().with_sharding(columns.clone()).unwrap();
+        let state =
+            Array::from_host_buffer(&session, source, handler.mesh().clone(), None, matrix.storage_bytes()).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("checkpoint");
+        let context = Context::new(ParameterizedHandler::new(handler.clone(), Arc::new(TestFormat)));
+        context.save(&path, &(state,), &SaveOptions::new()).unwrap();
+        let metadata = context.state_metadata(&path).unwrap().into_metadata();
+        assert_eq!(metadata.parameters()[0].placement(), Some(&columns));
+
+        // The saved name is `$.0` even when this parameter becomes the root of the restored structure.
+        let options = ParameterizedOptions::new().with_prefix("$.0");
+        let saved = handler.clone().with_saved_shardings(&metadata).unwrap();
+        let context =
+            Context::new(ParameterizedHandler::new(saved, Arc::new(TestFormat)).with_options(options.clone()));
+        let restored = context.load(&path, matrix.r#type().into_owned()).unwrap();
+        assert_eq!(restored.sharding(), &columns);
+        assert_eq!(restored.copy_to_host().unwrap(), matrix);
+        let parameters = context.load_parameters(&path, "state").unwrap();
+        let original = &parameters[&ParameterPath::root().tuple_index(0)];
+        assert_eq!(original.sharding(), &columns);
+        assert_eq!(original.copy_to_host().unwrap(), matrix);
+
+        // The target has the same number of devices but a different logical axis. Choose row sharding explicitly.
+        let mesh = session.mesh([MeshAxis::new("data", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let rows = Sharding::along(mesh.logical_mesh().clone(), "data", Some(0), 2).unwrap();
+        let other = XlaArrayHandler::new(&session, mesh);
+        assert_eq!(
+            other.clone().with_saved_shardings(&metadata).map(|_| ()),
+            Err(CheckpointError::InvalidArgument {
+                message: "the saved sharding for `$.0` is incompatible, choose a new placement".to_string(),
+            }),
+        );
+        let context = Context::new(ParameterizedHandler::new(other, Arc::new(TestFormat)).with_options(options));
+        let target = matrix.r#type().into_owned().with_sharding(rows.clone()).unwrap();
+        let restored = context.load(&path, target).unwrap();
+        assert_eq!(restored.sharding(), &rows);
+        assert_eq!(restored.copy_to_host().unwrap(), matrix);
+
+        // An ambiguous or absent placement must never silently turn into replication.
+        let parameter = metadata.parameters()[0].clone();
+        let duplicate = ParameterizedMetadata::new("test", vec![parameter.clone(), parameter.clone()]);
+        assert_eq!(
+            handler.clone().with_saved_shardings(&duplicate).map(|_| ()),
+            Err(CheckpointError::InvalidArgument {
+                message: "multiple saved parameters have the name `$.0`".to_string(),
+            }),
+        );
+        let missing = ParameterizedMetadata::new("test", vec![parameter.with_placement(None)]);
+        assert_eq!(
+            handler.with_saved_shardings(&missing).map(|_| ()),
+            Err(CheckpointError::InvalidArgument {
+                message: "parameter `$.0` has no saved sharding, specify a new placement".to_string(),
+            }),
+        );
+    }
+
+    #[test]
     fn test_xla_array_handler_with_chunk_byte_size() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -532,7 +659,9 @@ mod tests {
         let path = ParameterPath::root();
         let context = directory.context();
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone(), context).map(|_| ()),
+            handler
+                .load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone(), None, context)
+                .map(|_| ()),
             Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "restoring `i32` as `i32` requires at least 4 bytes per chunk".to_string(),
@@ -543,7 +672,7 @@ mod tests {
         directory.join("array_0").write(&1i32.to_le_bytes()).unwrap();
         let handler = handler.with_chunk_byte_size(4);
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type, context).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type, None, context).map(|_| ()),
             Err(checkpoint.read_bytes("vector", 4..8).unwrap_err()),
         );
 
@@ -551,7 +680,7 @@ mod tests {
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(5));
         let target = ArrayType::new_static(DataType::U16, [2]);
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "vector", target, &context).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", target, None, &context).map(|_| ()),
             Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "restoring `i32` as `u16` requires 6 bytes of host memory".to_string(),
@@ -1002,7 +1131,7 @@ mod tests {
             let path = ParameterPath::root();
             let wrong_shape = ArrayType::new_static(DataType::F32, [3, 2]);
             assert_eq!(
-                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", wrong_shape, context).map(|_| ()),
+                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", wrong_shape, None, context).map(|_| ()),
                 Err(CheckpointError::InvalidArray {
                     name: "matrix".to_string(),
                     message: "parameter `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
@@ -1012,7 +1141,7 @@ mod tests {
             assert!(filesystem.take_reads().is_empty());
 
             let restored =
-                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", r#type.clone(), context).unwrap();
+                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", r#type.clone(), None, context).unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix.convert_element_type(DataType::F32).unwrap());
 
@@ -1041,11 +1170,51 @@ mod tests {
             let checkpoint = SafetensorsFormat.open(&directory).unwrap();
             let target = stored.with_sharding(sharding.clone()).unwrap();
             let restored = handler
-                .load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target, directory.context())
+                .load_parameter(
+                    &ParameterPath::root(),
+                    checkpoint.as_ref(),
+                    "matrix",
+                    target,
+                    None,
+                    directory.context(),
+                )
                 .unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix);
         }
+    }
+
+    #[test]
+    fn test_xla_array_handler_load_parameter_shape_adjustment() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("checkpoint");
+        let matrix = HostArray::matrix(3, 4, (1i32..=12).collect()).unwrap();
+        let state = (matrix, HostArray::scalar(1u8).unwrap());
+        test_context().save(&path, &state, &SaveOptions::new()).unwrap();
+
+        // The second device gets one retained column and two columns of padding. Filling before conversion would
+        // round the padding to zero. Each transfer fits one row of a shard, including the conversion flags.
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let columns = Sharding::along(mesh.logical_mesh().clone(), "x", Some(1), 2).unwrap();
+        let target = ArrayType::new_static(DataType::F32, [2, 6]).with_sharding(columns.clone()).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let options = ParameterizedOptions::new()
+            .with_prefix("$.0")
+            .with_partial_load(true)
+            .with_data_type_conversion(true)
+            .with_shape_adjustment(HostArray::scalar(-0.5f32).unwrap());
+        let context = Context::new(ParameterizedHandler::new(handler, Arc::new(TestFormat)).with_options(options))
+            .with_memory_limits(MemoryLimits::new().with_transfer_bytes(27));
+        let restored = context.load(&path, target).unwrap();
+        assert_eq!(restored.sharding(), &columns);
+        let expected = vec![1f32, 2.0, 3.0, 4.0, -0.5, -0.5, 5.0, 6.0, 7.0, 8.0, -0.5, -0.5];
+        assert_eq!(restored.copy_to_host().unwrap(), HostArray::matrix(2, 6, expected).unwrap());
     }
 
     #[test]
@@ -1067,7 +1236,9 @@ mod tests {
         let target = matrix.r#type().into_owned().with_layout(layout);
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(8));
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target.clone(), &context).map(|_| ()),
+            handler
+                .load_parameter(&path, checkpoint.as_ref(), "matrix", target.clone(), None, &context)
+                .map(|_| ()),
             Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "partial uploads require a dense row-major layout".to_string(),
@@ -1075,7 +1246,7 @@ mod tests {
         );
 
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(16));
-        let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target, &context).unwrap();
+        let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target, None, &context).unwrap();
         assert_eq!(restored.copy_to_host().unwrap(), matrix);
     }
 
@@ -1117,7 +1288,7 @@ mod tests {
         let context = CheckpointOperationContext::default();
         let mut response = AsyncResponse::spawn("test", "weights", &context, move |context| {
             let target = checkpoint.array.array_type();
-            handler.load_parameter(&ParameterPath::root(), &checkpoint, "weights", target, context)
+            handler.load_parameter(&ParameterPath::root(), &checkpoint, "weights", target, None, context)
         })
         .unwrap();
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1155,7 +1326,7 @@ mod tests {
     #[test]
     fn test_xla_process_barrier_exchange() {
         with_two_processes(|index, runtime| {
-            let recorder = Recorder::default();
+            let recorder = StatisticsRecorder::default();
             let first = MultiprocessingOptions::new(index, 2)
                 .unwrap()
                 .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))

@@ -49,7 +49,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::CheckpointError;
-use crate::statistics::Recorder;
+use crate::statistics::StatisticsRecorder;
 
 /// Allow large writes enough time to finish while still bounding a shared wait if a participant disappears.
 pub(crate) const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -389,7 +389,7 @@ impl MultiprocessingOptions {
     ///
     /// Propagates errors from [`ProcessBarrier::wait`] or [`ProcessBarrier::exchange`]. Returns
     /// [`CheckpointError::InvalidArgument`] if multiple processes share a primary without a barrier.
-    pub(crate) fn synchronize(&self, key: &str, recorder: &Recorder) -> Result<(), CheckpointError> {
+    pub(crate) fn synchronize(&self, key: &str, recorder: &StatisticsRecorder) -> Result<(), CheckpointError> {
         if self.is_shared() {
             return self.exchange(key, &[], recorder).map(|_| ());
         }
@@ -409,7 +409,7 @@ impl MultiprocessingOptions {
         &self,
         key: &str,
         value: &[u8],
-        recorder: &Recorder,
+        recorder: &StatisticsRecorder,
     ) -> Result<Vec<Vec<u8>>, CheckpointError> {
         if !self.is_shared() {
             return Ok(vec![value.to_vec()]);
@@ -460,7 +460,7 @@ impl MultiprocessingOptions {
         &self,
         key: &str,
         result: Result<T, CheckpointError>,
-        recorder: &Recorder,
+        recorder: &StatisticsRecorder,
     ) -> Result<T, CheckpointError> {
         if !self.is_shared() {
             let value = result?;
@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_synchronize() {
-        let recorder = Recorder::default();
+        let recorder = StatisticsRecorder::default();
 
         // A shared directory requires a barrier. Independent directories can omit it.
         let options = MultiprocessingOptions::new(1, 3).unwrap();
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange() {
-        let recorder = Recorder::default();
+        let recorder = StatisticsRecorder::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange_restart() {
-        let recorder = Recorder::default();
+        let recorder = StatisticsRecorder::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let first = MultiprocessingOptions::new(0, 2)
             .unwrap()
@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_agree() {
-        let recorder = Recorder::default();
+        let recorder = StatisticsRecorder::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -796,6 +796,6 @@ mod tests {
         assert!(options.is_primary());
         assert!(options.barrier().is_none());
         assert_eq!(options.barrier_timeout(), None);
-        assert_eq!(options.synchronize("key", &Recorder::default()), Ok(()));
+        assert_eq!(options.synchronize("key", &StatisticsRecorder::default()), Ok(()));
     }
 }

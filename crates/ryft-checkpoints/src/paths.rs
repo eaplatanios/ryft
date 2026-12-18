@@ -25,6 +25,10 @@
 //! writer recorded a timestamp in commit file mode, a crash just before creating the file would leave a directory that
 //! looked like a completed rename.
 //!
+//! A [staged save](crate::sessions) prepares its entries in a separate sibling for each attempt. In commit file mode
+//! the primary copies them into a generation before writing the commit file. An in-place edit keeps the original
+//! publication mode and conditionally replaces the checkpoint record to switch all entries at once.
+//!
 //! # Interrupted Saves and Deletions
 //!
 //! After writers stop, use [`CheckpointPath::temporary_paths`] to inspect unfinished saves and

@@ -8,7 +8,8 @@
 //! [`Context::state_metadata`](crate::Context::state_metadata) uses the default handler for `state`. For a
 //! parameterized structure, [`parameterized_metadata`](crate::parameterized_metadata) can also read the entry's
 //! `_METADATA` file without a handler. It contains [`ParameterizedMetadata`] describing the storage format and each
-//! parameter's path, shape and data type.
+//! parameter's path, shape and data type. It can also describe the containers and the logical mesh that partitioned
+//! each parameter when it was saved.
 //!
 //! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
 //! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on a
@@ -21,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use ryft_core::{DataType, ParameterPath};
+use ryft_core::{DataType, Parameter, ParameterPath, Parameterized, Sharding};
 
+use crate::generations::{GENERATIONS, is_generation_id};
 use crate::{CheckpointError, CheckpointPath};
 
 /// Name of the file that holds [`PersistedCheckpointMetadata`] at the root of a checkpoint.
@@ -199,7 +201,8 @@ impl<M> CheckpointMetadata<M> {
 ///
 /// In the JSON file, `checkpointable_handlers` maps each saved name to its handler. The timestamps
 /// `initialization_timestamp_nanoseconds` and `commit_timestamp_nanoseconds` count nanoseconds since the Unix epoch.
-/// When a commit file marks publication, the commit timestamp is unset.
+/// When a commit file marks publication, the commit timestamp is unset. An optional `generation` selects one
+/// [entry directory](Self::entry_directory) for the whole checkpoint, even when a new edit replaces this record.
 ///
 /// A metric can be non-finite if training diverges. JSON has no numbers for these values, so the writer stores
 /// them as `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
@@ -207,6 +210,10 @@ impl<M> CheckpointMetadata<M> {
 pub struct PersistedCheckpointMetadata {
     /// Handler names keyed by checkpointable name.
     checkpointable_handlers: BTreeMap<String, String>,
+
+    /// Selects an immutable directory for all entries. Older checkpoints store entries at the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
 
     /// Optional metrics keyed by name. [`StoredMetric`] preserves non-finite values in JSON.
     #[serde(default, serialize_with = "serialize_metrics", deserialize_with = "deserialize_metrics")]
@@ -232,11 +239,19 @@ impl PersistedCheckpointMetadata {
     pub fn new(checkpointable_handlers: BTreeMap<String, String>, initialization_timestamp_nanoseconds: u64) -> Self {
         Self {
             checkpointable_handlers,
+            generation: None,
             metrics: None,
             initialization_timestamp_nanoseconds,
             commit_timestamp_nanoseconds: None,
             custom_metadata: serde_json::Value::Null,
         }
+    }
+
+    /// Selects the immutable directory of a staged edit before publishing the record.
+    #[inline]
+    pub(crate) fn with_generation(mut self, generation: String) -> Self {
+        self.generation = Some(generation);
+        self
     }
 
     /// Attaches the named metrics to this checkpoint. [`None`] clears the metrics.
@@ -266,6 +281,33 @@ impl PersistedCheckpointMetadata {
     #[inline]
     pub fn checkpointable_handlers(&self) -> &BTreeMap<String, String> {
         &self.checkpointable_handlers
+    }
+
+    /// Identifies the active generation for cleanup. Older checkpoints store entries directly under the root.
+    #[inline]
+    pub(crate) fn generation(&self) -> Option<&str> {
+        self.generation.as_deref()
+    }
+
+    /// Resolves all entries in this record relative to the checkpoint root. Read the record once and reuse the
+    /// resulting directory for every entry, even if another process publishes an edit while you are reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidFile`] for an invalid generation identifier.
+    pub fn entry_directory(&self, path: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
+        let Some(id) = &self.generation else {
+            return Ok(path.clone());
+        };
+
+        if !is_generation_id(id) {
+            return Err(CheckpointError::InvalidFile {
+                path: path.join(CHECKPOINT_METADATA_FILE_NAME).to_string(),
+                message: format!("invalid checkpoint generation `{id}`"),
+            });
+        }
+
+        Ok(path.join(GENERATIONS).join(id).join("data"))
     }
 
     /// Returns the checkpoint's metrics by name, including non-finite values, or [`None`] if no metrics were recorded.
@@ -346,8 +388,8 @@ impl PersistedCheckpointMetadata {
     }
 }
 
-/// Describes one parameter in a saved structure. [`ParameterizedMetadata`] records its [`ParameterPath`], [`DataType`]
-/// and shape in `_METADATA` so you can inspect the structure without opening the array files.
+/// Describes one parameter in a saved structure. [`ParameterizedMetadata`] records its [`ParameterPath`], [`DataType`],
+/// shape and optional [placement](Self::placement) in `_METADATA` so you can inspect it without reading array data.
 ///
 /// For example, if the first element of a tuple is a vector of two `F32` weights, this entry records the tuple index
 /// `0`, the type [`DataType::F32`] and the shape `[2]`. Ryft uses the displayed path `$.0` as the array name. Pass that
@@ -363,13 +405,24 @@ pub struct ParameterMetadata {
 
     /// Extents of the dimensions of the stored parameter.
     shape: Vec<usize>,
+
+    /// Logical placement at save time, when the handler can describe it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<Sharding>,
 }
 
 impl ParameterMetadata {
     /// Records the element type and shape of the array named by `path`. Supply the extents in dimension order.
     #[inline]
     pub fn new<S: Into<Vec<usize>>>(path: ParameterPath, data_type: DataType, shape: S) -> Self {
-        Self { path, data_type, shape: shape.into() }
+        Self { path, data_type, shape: shape.into(), placement: None }
+    }
+
+    /// Records how the parameter was partitioned on the source mesh. Passing [`None`] clears the placement.
+    #[inline]
+    pub fn with_placement(mut self, placement: Option<Sharding>) -> Self {
+        self.placement = placement;
+        self
     }
 
     /// Returns the original [`ParameterPath`] before any name mapping applied at load time.
@@ -392,6 +445,14 @@ impl ParameterMetadata {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
+
+    /// Returns the saved logical placement, or [`None`] if the checkpoint has no placement for this parameter.
+    /// [`Sharding`] records the mesh axes and per-dimension partitions without device handles or physical device
+    /// identifiers. Reuse the partitions on a compatible mesh or choose a new placement when loading.
+    #[inline]
+    pub fn placement(&self) -> Option<&Sharding> {
+        self.placement.as_ref()
+    }
 }
 
 /// Describes one saved structure. The JSON file [`PARAMETERIZED_METADATA_FILE_NAME`] in its directory records the array
@@ -402,8 +463,12 @@ pub struct ParameterizedMetadata {
     /// Name of the [`ArrayFormat`](crate::ArrayFormat) that stores the parameters (e.g., `safetensors`).
     format: String,
 
-    /// Metadata in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters).
+    /// Metadata in the order of [`Parameterized::named_parameters`].
     parameters: Vec<ParameterMetadata>,
+
+    /// Paths to containers, including those with no parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container_paths: Option<Vec<ParameterPath>>,
 
     /// Free-form custom metadata.
     #[serde(default)]
@@ -415,7 +480,22 @@ impl ParameterizedMetadata {
     /// [`serde_json::Value::Null`].
     #[inline]
     pub fn new<F: Into<String>>(format: F, parameters: Vec<ParameterMetadata>) -> Self {
-        Self { format: format.into(), parameters, custom_metadata: serde_json::Value::Null }
+        Self { format: format.into(), parameters, container_paths: None, custom_metadata: serde_json::Value::Null }
+    }
+
+    /// Records the containers in the saved structure. [`Parameterized::paths`] visits parameters in the same order as
+    /// [`Parameterized::named_parameters`], so skipping those paths leaves each container exactly once.
+    pub(crate) fn with_structure<P: Parameter>(self, structure: &impl Parameterized<P>) -> Self {
+        let mut parameters = self.parameters.iter().peekable();
+        let mut paths = structure.paths();
+        paths.retain(|path| parameters.next_if(|parameter| parameter.path() == path).is_none());
+        self.with_container_paths(paths)
+    }
+
+    /// Records the containers in traversal order, including those assembled from separately saved subtrees.
+    pub(crate) fn with_container_paths(mut self, paths: Vec<ParameterPath>) -> Self {
+        self.container_paths = (!paths.is_empty()).then_some(paths);
+        self
     }
 
     /// Sets the custom JSON value for this structure independently of the checkpoint's custom metadata.
@@ -431,11 +511,23 @@ impl ParameterizedMetadata {
         &self.format
     }
 
-    /// Returns the parameter descriptions in the order
-    /// [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters) visited them when saving.
+    /// Returns the parameter descriptions in the order [`Parameterized::named_parameters`] visited them when saving.
     #[inline]
     pub fn parameters(&self) -> &[ParameterMetadata] {
         &self.parameters
+    }
+
+    /// Returns the paths of the containers in traversal order, including empty containers. Returns [`None`] for a
+    /// single parameter or when the checkpoint has no container information.
+    ///
+    /// For example, a tuple containing an empty vector and one parameter has containers `$` and `$.0` and a parameter
+    /// at `$.1`. Child [segments](ryft_core::ParameterPathSegment) distinguish tuple positions, sequence indices,
+    /// map keys, fields and variants. The paths alone cannot distinguish an empty vector from an empty map or
+    /// recreate a custom Rust type. Use the original [parameter paths](ParameterMetadata::path) to access the values
+    /// when the structure is unknown.
+    #[inline]
+    pub fn container_paths(&self) -> Option<&[ParameterPath]> {
+        self.container_paths.as_deref()
     }
 
     /// Returns the custom JSON value for this structure, or [`serde_json::Value::Null`] if none was supplied.
@@ -544,6 +636,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    use ryft_core::{LogicalMesh, MeshAxis, MeshAxisType};
 
     use super::*;
 
@@ -658,6 +752,22 @@ mod tests {
                 "custom_metadata": {"epoch": 3},
             }),
         );
+    }
+
+    #[test]
+    fn test_persisted_checkpoint_metadata_entry_directory() {
+        let root = CheckpointPath::local("model");
+        let record = PersistedCheckpointMetadata::new(BTreeMap::new(), 10);
+        assert_eq!(record.entry_directory(&root), Ok(root.clone()));
+        let id = "a".repeat(64);
+        let record = record.with_generation(id.clone());
+        assert_eq!(record.entry_directory(&root), Ok(root.join(GENERATIONS).join(id).join("data")));
+        assert!(matches!(
+            record.with_generation("../other".to_string()).entry_directory(&root),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == root.join(CHECKPOINT_METADATA_FILE_NAME).to_string()
+                    && message == "invalid checkpoint generation `../other`",
+        ));
     }
 
     #[test]
@@ -784,6 +894,7 @@ mod tests {
         assert_eq!(metadata.path(), &ParameterPath::root().field("weights").index(0));
         assert_eq!(metadata.data_type(), DataType::F8E4M3FN);
         assert_eq!(metadata.shape(), &[2, 3]);
+        assert_eq!(metadata.placement(), None);
 
         // The path starts at the root and the data type uses its Rust variant name even for a safetensors array.
         let value = serde_json::to_value(&metadata).unwrap();
@@ -792,6 +903,42 @@ mod tests {
             json!({ "path": [{ "Field": "weights" }, { "Index": 0 }], "data_type": "F8E4M3FN", "shape": [2, 3] }),
         );
         assert_eq!(serde_json::from_value::<ParameterMetadata>(value).unwrap(), metadata);
+    }
+
+    #[test]
+    fn test_parameter_metadata_with_placement() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("data", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let placement = Sharding::along(mesh, "data", Some(1), 2).unwrap();
+        let parameter = ParameterMetadata::new(ParameterPath::root(), DataType::I32, [3, 5]);
+        let metadata = parameter.clone().with_placement(Some(placement.clone()));
+        assert_eq!(metadata.placement(), Some(&placement));
+
+        let mut value = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(value["placement"]["mesh"], json!([{"name": "data", "size": 2, "type": "Explicit"}]));
+        assert_eq!(value["placement"]["dimensions"], json!(["Replicated", {"Sharded": ["data"]}]));
+        assert_eq!(serde_json::from_value::<ParameterMetadata>(value.clone()).unwrap(), metadata);
+        assert_eq!(metadata.with_placement(None), parameter);
+
+        // Deserialization validates that every partition refers to an axis of the saved mesh.
+        value["placement"]["dimensions"][1] = json!({"Sharded": ["missing"]});
+        assert!(serde_json::from_value::<ParameterMetadata>(value).is_err());
+    }
+
+    #[test]
+    fn test_parameterized_metadata_with_structure() {
+        let parameter = ParameterMetadata::new(ParameterPath::root().tuple_index(1), DataType::U8, []);
+        let structure = (vec![Vec::<u8>::new()], 7u8);
+        let metadata = ParameterizedMetadata::new("raw", vec![parameter]).with_structure(&structure);
+        let root = ParameterPath::root();
+        let sequence = root.clone().tuple_index(0);
+        let paths = [root.clone(), sequence.clone(), sequence.index(0)];
+        assert_eq!(metadata.container_paths(), Some(paths.as_slice()));
+        let value = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(value["container_paths"], json!([[], [{"TupleIndex": 0}], [{"TupleIndex": 0}, {"Index": 0}]]));
+        assert_eq!(serde_json::from_value::<ParameterizedMetadata>(value).unwrap(), metadata);
+
+        let empty = ParameterizedMetadata::new("raw", Vec::new()).with_structure(&Vec::<u8>::new());
+        assert_eq!(empty.container_paths(), Some([root].as_slice()));
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub enum CheckpointOutcome {
     /// The checkpointer declined to save this step.
     Skipped,
 
-    /// The worker honored a cancellation request.
+    /// The worker honored a cancellation request or the caller aborted a staged save.
     Cancelled,
 
     /// The operation failed or panicked. A failure after publication can leave a readable checkpoint.
@@ -164,7 +164,8 @@ impl CheckpointStatistics {
     }
 
     /// Returns the time from entry until the synchronous call or asynchronous submission finishes. This includes any
-    /// wait for an earlier operation. It excludes the callback and any later call to collect the result.
+    /// wait for an earlier operation. It excludes the callback and any later call to collect the result. A staged
+    /// save spans the entire session, including time between contributions.
     #[inline]
     pub fn blocking_time(&self) -> Duration {
         self.blocking_time
@@ -254,10 +255,10 @@ impl StatisticsReporter {
         run: impl FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
         let Some(callback) = &self.0 else {
-            return run(&CheckpointOperationContext::new(limits.clone(), Recorder::default()));
+            return run(&CheckpointOperationContext::new(limits.clone(), StatisticsRecorder::default()));
         };
         let measurement = Measurement::new(callback.clone(), operation, step, Instant::now);
-        let context = CheckpointOperationContext::new(limits.clone(), Recorder(Arc::downgrade(&measurement)));
+        let context = CheckpointOperationContext::new(limits.clone(), StatisticsRecorder(Arc::downgrade(&measurement)));
         measurement.run(true, || run(&context))
     }
 }
@@ -271,9 +272,18 @@ impl Debug for StatisticsReporter {
 /// Records work against one operation. Keeping a path or a context after the operation finishes must not delay the
 /// report, so only the caller and its workers hold the measurement alive.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Recorder(Weak<Measurement>);
+pub(crate) struct StatisticsRecorder(Weak<Measurement>);
 
-impl Recorder {
+impl StatisticsRecorder {
+    /// Keeps a staged save open between calls. Abandoning the session reports a failed save.
+    pub(crate) fn session(&self) -> Option<Scope> {
+        self.0.upgrade().map(|measurement| Scope {
+            measurement,
+            caller: true,
+            failure: Some(CheckpointOutcome::Failed),
+        })
+    }
+
     /// Returns whether this operation is collecting statistics.
     pub(crate) fn enabled(&self) -> bool {
         self.0.strong_count() != 0
@@ -369,8 +379,8 @@ impl Recorder {
 /// Keeps a temporary buffer in the current operation's total until its owner releases it.
 #[derive(Debug)]
 pub(crate) struct Reservation {
-    /// Recorder for the operation that acquired this buffer.
-    recorder: Recorder,
+    /// Records the release against the operation that reserved these bytes.
+    recorder: StatisticsRecorder,
 
     /// Number of bytes this reservation contributed.
     bytes: usize,
@@ -448,7 +458,7 @@ impl Drop for Measurement {
 }
 
 /// Captures elapsed time even when the caller or a worker unwinds.
-struct Scope {
+pub(crate) struct Scope {
     /// Held until this part of the operation has reported its outcome.
     measurement: Arc<Measurement>,
 
@@ -457,6 +467,13 @@ struct Scope {
 
     /// A failure or cancellation to report when the scope exits.
     failure: Option<CheckpointOutcome>,
+}
+
+impl Scope {
+    /// Records successful publication or an explicit abort before releasing the session's measurement.
+    pub(crate) fn finish(mut self, aborted: bool) {
+        self.failure = aborted.then_some(CheckpointOutcome::Cancelled);
+    }
 }
 
 impl Drop for Scope {
@@ -507,7 +524,8 @@ mod tests {
             None,
             clock(),
         );
-        let context = CheckpointOperationContext::new(MemoryLimits::new(), Recorder(Arc::downgrade(&measurement)));
+        let context =
+            CheckpointOperationContext::new(MemoryLimits::new(), StatisticsRecorder(Arc::downgrade(&measurement)));
         measurement
             .run(true, || {
                 run(&context);
@@ -591,7 +609,7 @@ mod tests {
             Some(12),
             clock(),
         );
-        let recorder = Recorder(Arc::downgrade(&measurement));
+        let recorder = StatisticsRecorder(Arc::downgrade(&measurement));
         let work = measurement.run(true, || Ok(recorder.background(|| Ok(1)))).unwrap();
         assert_eq!(receiver.try_iter().count(), 0);
         assert_eq!(work(), Ok(1));
