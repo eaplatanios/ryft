@@ -1,5 +1,5 @@
-//! Use [`AddDecayedWeights`] to apply weight decay to all parameters or to selected leaves. Its position in a
-//! [`Chain`](crate::Chain) determines whether the decay term contributes to the optimizer’s running statistics.
+//! Use [`AddDecayedWeights`] for a fixed decay rate or [`ScheduledWeightDecay`] to vary it by step. Position either rule
+//! in a [`Chain`](crate::Chain) to control whether the decay term contributes to the optimizer's running statistics.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -43,11 +43,11 @@ impl AddDecayedWeights {
         Ok(Self { rate, mask: None })
     }
 
-    /// Changes the decay rate without replacing this transformation’s mask.
+    /// Changes the decay rate without replacing this transformation's mask.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `rate` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when the rate is not finite. The error identifies `weight_decay`.
     pub(crate) fn with_rate(mut self, rate: f64) -> Result<Self, OptimizerError> {
         validate_finite("weight_decay", rate)?;
         self.rate = rate;
@@ -198,6 +198,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, bf16};
 
+    use crate::LinearSchedule;
     use crate::tests::{assert_parity, parity_updates};
 
     use super::*;
@@ -276,7 +277,7 @@ mod tests {
 
     #[test]
     fn test_scheduled_weight_decay_update() {
-        let schedule = crate::LinearSchedule::new(0.0, 0.5, 1).unwrap();
+        let schedule = LinearSchedule::new(0.0, 0.5, 1).unwrap();
         let decay = ScheduledWeightDecay::new(&schedule);
         let parameters = Array::scalar(4.0f32).unwrap();
         let state = decay.initialize(&parameters).unwrap();

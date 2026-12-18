@@ -95,9 +95,9 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
 ///
 /// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and
 /// `δuₖ = uₖ − uₖ₋₁`. A usable pair replaces the oldest one in [`ScaleByLbfgsState`] and receives weight
-/// `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`. Pairs with nonpositive curvature leave the history intact to preserve a descent direction.
-/// The first step has no previous inputs. Both samples round to history precision before subtraction, even when the
-/// incoming gradient has higher precision.
+/// `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`. Unusable pairs, including those with nonpositive curvature, leave the history intact.
+/// The first step stores no pair because it has no previous inputs. Both samples round to history precision before
+/// subtraction, even when the incoming gradient has higher precision.
 ///
 /// The two-loop recursion in Algorithm 7.4 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5)
 /// uses the last `m` pairs, with `m = 10` by default. Between the two passes, it applies the scaled identity `γₖ I`. On
@@ -140,7 +140,7 @@ impl ScaleByLbfgs {
     }
 
     /// Chooses the matrix between the two passes of the recursion. The default (`true`) scales the identity using the
-    /// first update norm and then the most recent pair of differences. Pass `false` to use the identity on every step.
+    /// first update norm and then the newest retained pair. Pass `false` to use the identity on every step.
     #[inline]
     pub fn with_scale_initial_preconditioner(mut self, scale_initial_preconditioner: bool) -> Self {
         self.scale_initial_preconditioner = scale_initial_preconditioner;
@@ -159,7 +159,8 @@ impl ScaleByLbfgs {
         self.scale_initial_preconditioner
     }
 
-    /// Drops the oldest entry and appends `entry` when the pair is usable.
+    /// Validates the history, then replaces its oldest entry with `entry` when the pair is usable.
+    /// The leading extent stays equal to the memory size.
     fn push<P: OptimizerValue>(
         &self,
         name: impl Display,
@@ -174,7 +175,7 @@ impl ScaleByLbfgs {
         {
             return Err(OptimizerError::StructureMismatch {
                 message: format!(
-                    "expected `ScaleByLbfgs` history with depth `{}` and entry shape `{}` but got shape `{}`",
+                    "expected {name} to have history depth `{}` and entry shape `{}` but got shape `{}`",
                     self.memory_size,
                     entry.r#type().shape(),
                     memory_type.shape(),
@@ -328,8 +329,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .collect::<Result<Vec<_>, _>>()?;
         let weight_memory = self.push("`weight_memory`", &state.weight_memory, &weight, &usable)?;
 
-        // Visit the newest pair first. Save its slices with the coefficient for the second pass so each entry only
-        // needs to be extracted once.
         let weights = convert_to(&weight_memory, weight_type)?;
         let initial_scale = if self.scale_initial_preconditioner {
             // Apply the cap before dividing so a large gradient cannot overflow its squared norm and a tiny
@@ -343,6 +342,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let mut preconditioned = updates;
         let mut history = Vec::with_capacity(self.memory_size);
 
+        // Visit the newest pair first. Save its slices with the coefficient for the second pass so each entry only
+        // needs to be extracted once.
         for index in (0..self.memory_size).rev() {
             let parameter_difference = differences(&parameter_difference_memory, index)?;
             let update_difference = differences(&update_difference_memory, index)?;
@@ -399,7 +400,8 @@ fn differences<P: OptimizerValue>(memory: &[P], index: usize) -> Result<Vec<P>, 
     Ok(memory.iter().map(|memory| memory.index_axis(0, index, false)).collect::<Result<_, _>>()?)
 }
 
-/// Computes the scale of a pair and reports whether it is usable. Guard the division for inactive pairs.
+/// Returns `⟨δu, δw⟩ / ‖δu‖²` and whether the pair has a finite positive squared norm and scale.
+/// Uses ones in the division for inactive pairs.
 fn preconditioner_scale<P: OptimizerValue>(
     curvature: &P,
     squared_norm: &P,
@@ -584,13 +586,14 @@ mod tests {
         let optimizer = ScaleByLbfgs::new().with_memory_size(1).unwrap();
         let arguments = UpdateArguments::new();
         let origin = Array::scalar(0f32).unwrap();
-        let next = Array::scalar(1f32).unwrap();
+        let position = Array::scalar(1f32).unwrap();
+        let initial_gradient = Array::scalar(1f32).unwrap();
         let gradient = Array::scalar(0.5f32).unwrap();
 
         // The gradient falls from `1` to `0.5` as the position increases, so keeping the pair would reverse the update.
         let state = optimizer.initialize(&origin).unwrap();
-        let (_, state) = optimizer.update(next.clone(), state, &origin, &arguments).unwrap();
-        let (update, state) = optimizer.update(gradient.clone(), state, &next, &arguments).unwrap();
+        let (_, state) = optimizer.update(initial_gradient, state, &origin, &arguments).unwrap();
+        let (update, state) = optimizer.update(gradient.clone(), state, &position, &arguments).unwrap();
         assert_eq!(update, gradient);
         assert_eq!(state.weight_memory(), &Array::vector(vec![0f32]).unwrap());
     }
@@ -671,8 +674,8 @@ mod tests {
         assert!(matches!(
             optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected `ScaleByLbfgs` history with depth `1` and entry shape `[2]` but got shape \
-                               `[2, 2]`",
+                if message == "expected `parameter_difference_memory` at `$` to have history depth `1` and entry shape \
+                               `[2]` but got shape `[2, 2]`",
         ));
     }
 
@@ -684,15 +687,21 @@ mod tests {
         let arguments = UpdateArguments::new();
         let integer = Array::vector(vec![0i32]).unwrap();
 
-        for (weight, data_type) in [(integer.clone(), "i32"), (Array::vector(vec![f16::ZERO]).unwrap(), "f16")] {
-            let mut restored = state.clone();
-            restored.weight_memory = weight;
-            assert!(matches!(
-                optimizer.update(parameter.clone(), restored, &parameter, &arguments),
-                Err(OptimizerError::StructureMismatch { message })
-                    if message == format!("expected `weight_memory` to use `f32` or `f64` but got `{data_type}`"),
-            ));
-        }
+        let mut restored = state.clone();
+        restored.weight_memory = integer.clone();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), restored, &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `weight_memory` to use `f32` or `f64` but got `i32`",
+        ));
+
+        let mut restored = state.clone();
+        restored.weight_memory = Array::vector(vec![f16::ZERO]).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), restored, &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `weight_memory` to use `f32` or `f64` but got `f16`",
+        ));
 
         let mut restored = state.clone();
         restored.parameter_difference_memory = Array::vector(vec![f16::ZERO]).unwrap();

@@ -16,10 +16,10 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `S`. Paths in `S`
+    /// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `I`. Paths in `I`
     /// start with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct InjectLearningRateState<P, S> with family InjectLearningRateStateFamily {
+    pub struct InjectLearningRateState<P, I> with family InjectLearningRateStateFamily {
         /// Number of completed updates as a rank-0 `i32` array.
         count: P,
 
@@ -28,11 +28,11 @@ parameterized_state! {
         learning_rate: P,
 
         /// State of the wrapped optimizer.
-        inner_state: S,
+        inner_state: I,
     }
 }
 
-impl<P: Parameter, S> InjectLearningRateState<P, S> {
+impl<P: Parameter, I> InjectLearningRateState<P, I> {
     /// Returns the state with a new `learning_rate`, preserving the step count and inner state. [`InjectLearningRate`]
     /// uses this rate from the next update onward unless a schedule overrides it.
     ///
@@ -60,15 +60,15 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
 
     /// Returns the state of the wrapped optimizer.
     #[inline]
-    pub fn inner_state(&self) -> &S {
+    pub fn inner_state(&self) -> &I {
         &self.inner_state
     }
 }
 
 /// Multiplies each inner update by the negative learning rate and preserves its data type. Supply an unscaled
 /// transformation such as [`ScaleByAdam`](crate::ScaleByAdam). Optimizers such as [`Adam`](crate::Adam) and
-/// [`AdamW`](crate::AdamW) already apply a negative learning rate, so wrapping them reverses the update direction
-/// and multiplies their learning rate by the injected rate.
+/// [`AdamW`](crate::AdamW) already apply a negative learning rate, so wrapping them reverses the update direction and
+/// multiplies their learning rate by the injected rate.
 ///
 /// [`Optimizer::initialize`] stores the rate at count zero. Built-in schedules and fixed rates produce a rank-0 `f32`
 /// array. With [`Self::new`], each update reads the rate from the state, so you can change it with
@@ -77,8 +77,8 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
 ///
 /// # Examples
 ///
-/// Compose the unscaled Adam transformation with AdamW's default weight decay of `1e-4`, then lower the learning
-/// rate to `5e-4` through the state.
+/// Compose the unscaled Adam transformation with AdamW's default weight decay of `1e-4`, then lower the learning rate
+/// to `5e-4` through the state.
 ///
 /// ```rust
 /// use ryft_core::Array;

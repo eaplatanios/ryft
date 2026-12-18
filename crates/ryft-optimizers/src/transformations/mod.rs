@@ -80,6 +80,10 @@
 //! to enforce the constraint on the resulting parameters. Both are in [`constraining`]. To zero only selected updates
 //! with [`SetToZero`], see [`combinators`](crate::combinators).
 
+use ryft_core::{ArrayType, ParameterPath};
+
+use crate::OptimizerError;
+
 pub mod adam;
 pub mod adding;
 pub mod clipping;
@@ -108,8 +112,9 @@ pub use constraining::{KeepParametersNonnegative, ZeroNans, ZeroNansState};
 pub use factorized::{ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleBySm3, ScaleBySm3State};
 pub use lbfgs::{ScaleByLbfgs, ScaleByLbfgsState};
 pub use linesearch::{
-    BacktrackingLinesearchInfo, InitialGuessStrategy, ScaleByBacktrackingLinesearch,
-    ScaleByBacktrackingLinesearchState, ScaleByZoomLinesearch, ScaleByZoomLinesearchState, ZoomLinesearchInfo,
+    BacktrackingLinesearchInfo, InitialGuessStrategy, ObjectiveDispatch, ObjectiveScalar,
+    ScaleByBacktrackingLinesearch, ScaleByBacktrackingLinesearchState, ScaleByZoomLinesearch,
+    ScaleByZoomLinesearchState, ZoomLinesearchInfo,
 };
 pub use momentum::{Ema, EmaState, Trace, TraceState};
 pub use muon::{
@@ -132,6 +137,17 @@ pub use scaling::{Scale, ScaleBySchedule, ScaleByScheduleState, SetToZero};
 pub use sign::{LionMode, ScaleByLion, ScaleByLionState, ScaleByRprop, ScaleByRpropState, ScaleBySign};
 
 // TODO(eaplatanios): Review this module.
+
+/// Returns the concrete extents of the parameter at `path` for rules that require static shapes.
+fn static_dimensions(
+    optimizer: &str,
+    path: &ParameterPath,
+    array_type: &ArrayType,
+) -> Result<Vec<usize>, OptimizerError> {
+    array_type.static_dimensions().ok_or_else(|| OptimizerError::InvalidConfiguration {
+        message: format!("`{optimizer}` requires static shapes but got `{array_type}` at `{path}`"),
+    })
+}
 
 #[cfg(test)]
 mod tests {

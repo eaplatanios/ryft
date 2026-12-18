@@ -8,7 +8,6 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::vec::IntoIter;
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
@@ -17,15 +16,13 @@ use crate::combinators::masking::routing::Selection;
 use crate::macros::parameterized_state;
 use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 
-use self::groups::Groups;
-
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State for each optimizer in a [`Partition`], in registration order. With two labels, the state paths begin
-    /// with `$.inner_states.0` and `$.inner_states.1`. Adding a third label nests the previous pair under
-    /// `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The paths omit the labels. Keep the
-    /// group order and labeling function fixed when restoring a checkpoint.
+    /// State for each optimizer in a [`Partition`], in registration order. With one label, paths begin with
+    /// `$.inner_states`. With two labels, they begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third
+    /// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`.
+    /// The paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
         /// Group states in registration order.
@@ -133,12 +130,14 @@ impl<G> Partition<G> {
         self.group_labels
             .iter()
             .position(|group| group == &label)
-            .ok_or_else(|| OptimizerError::InvalidConfiguration {
-                message: format!(
-                    "the leaf at `{path}` has the label `{label}`, which has no optimizer (the labels with \
-                     optimizers are {:?})",
-                    self.group_labels,
-                ),
+            .ok_or_else(|| {
+                let labels = self.group_labels.iter().map(|label| format!("`{label}`")).collect::<Vec<_>>().join(", ");
+                OptimizerError::InvalidConfiguration {
+                    message: format!(
+                        "the leaf at `{path}` has the label `{label}`, which has no optimizer. \
+                         Registered labels are {labels}",
+                    ),
+                }
             })
     }
 }
@@ -154,7 +153,7 @@ impl<G: Debug> Debug for Partition<G> {
     }
 }
 
-impl<P: Clone + Parameter, G: Groups<P>> Optimizer<P> for Partition<G> {
+impl<P: Clone + Parameter, G: groups::Groups<P>> Optimizer<P> for Partition<G> {
     type State<S: Parameterized<P>> = PartitionState<P, G::State>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -193,7 +192,13 @@ type Labels = Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>;
 
 /// Visits the optimizers in registration order. Each optimizer receives a selection, even for an empty group.
 mod groups {
-    use super::*;
+    use std::vec::IntoIter;
+
+    use ryft_core::{Parameter, Parameterized};
+
+    use crate::combinators::masking::SelectedLeaves;
+    use crate::combinators::masking::routing::Selection;
+    use crate::{Optimizer, OptimizerError, UpdateArguments};
 
     /// Dispatches each selection to its optimizer in the nested tuple.
     pub trait Groups<P: Clone + Parameter> {
@@ -259,10 +264,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Add, Array};
+    use ryft_core::{Add, Array, ArrayOperation, Mul, Neg, trace};
 
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths};
-    use crate::{Adam, Masked, Scale, Sgd, Trace};
+    use crate::{Adam, Masked, OptimizerValue, Scale, ScaleByBacktrackingLinesearch, ScaleBySchedule, Sgd, Trace};
 
     use super::*;
 
@@ -340,17 +345,31 @@ mod tests {
             .unwrap();
         assert_eq!(
             state_paths(&partition),
-            vec!["$.inner_states.0.trace[\"weights\"]", "$.inner_states.1.trace[\"bias\"]",],
+            vec!["$.inner_states.0.trace[\"weights\"]", "$.inner_states.1.trace[\"bias\"]"],
         );
 
         // Every label needs an optimizer.
         let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap());
-        let parameters = BTreeMap::from([("bias", Array::scalar(1.0f32).unwrap())]);
+        let bias = BTreeMap::from([("bias", Array::scalar(1f32).unwrap())]);
+        assert!(matches!(
+            partition.initialize(&bias),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "the leaf at `$[\"bias\"]` has the label `bias`, which has no optimizer. \
+                               Registered labels are `weights`",
+        ));
+    }
+
+    #[test]
+    fn test_partition_initialize_empty_counted_group() {
+        let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap())
+            .with_group("unused", ScaleBySchedule::new(1.0))
+            .unwrap();
+        let parameters = BTreeMap::from([("weights", Array::scalar(1f32).unwrap())]);
+
         assert!(matches!(
             partition.initialize(&parameters),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "the leaf at `$[\"bias\"]` has the label `bias`, which has no optimizer (the labels \
-                               with optimizers are [\"weights\"])",
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleBySchedule` requires at least one parameter to create its step count",
         ));
     }
 
@@ -389,6 +408,21 @@ mod tests {
             updates,
             (Array::scalar(2.0f32).unwrap(), Array::scalar(1.5f32).unwrap(), Array::scalar(-1.0f32).unwrap()),
         );
+    }
+
+    #[test]
+    fn test_partition_update_unknown_label() {
+        let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap());
+        let weights = BTreeMap::from([("weights", Array::scalar(1f32).unwrap())]);
+        let bias = BTreeMap::from([("bias", Array::scalar(1f32).unwrap())]);
+        let state = partition.initialize(&weights).unwrap();
+
+        assert!(matches!(
+            partition.update(bias.clone(), state, &bias, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "the leaf at `$[\"bias\"]` has the label `bias`, which has no optimizer. \
+                               Registered labels are `weights`",
+        ));
     }
 
     #[test]
@@ -437,9 +471,53 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_update_staged_backtracking() {
+        fn objective<P: OptimizerValue>((bias, weight): &(P, P)) -> Result<P, OptimizerError> {
+            let sum = Add::add(bias, weight)?;
+            Ok(Mul::mul(&sum, &sum)?)
+        }
+
+        // With bias fixed at 3, a step of 1 gives the original objective value. Halving the step takes the sum to zero.
+        let search = ScaleByBacktrackingLinesearch::new(3).with_decrease_factor(0.5).unwrap();
+        let weight_path = ParameterPath::root().tuple_index(1);
+        let masked = Masked::new(search, move |path| path == &weight_path);
+        let partition = Partition::selective(masked, |path| path == &ParameterPath::root().tuple_index(0));
+        let parameters = (Array::scalar(3f32).unwrap(), Array::scalar(1f32).unwrap());
+        let state = partition.initialize(&parameters).unwrap();
+
+        let (_, program) = trace(
+            |(parameters, state)| {
+                let sum = Add::add(&parameters.0, &parameters.1)?;
+                let gradient = Add::add(&sum, &sum)?;
+                let direction = (gradient.clone(), Neg::neg(&gradient)?);
+                let gradients = (gradient.clone(), gradient);
+                let value = objective(&parameters)?;
+                let arguments =
+                    UpdateArguments::new().with_value(&value).with_gradients(&gradients).with_objective(&objective);
+                Ok(partition.update(direction, state, &parameters, &arguments)?)
+            },
+            (parameters.clone(), state.clone()),
+        )
+        .unwrap();
+        assert!(
+            program
+                .instructions()
+                .iter()
+                .any(|instruction| matches!(instruction.operation(), ArrayOperation::While(_)))
+        );
+
+        let (updates, state) = program.interpret((parameters, state)).unwrap();
+        assert_eq!(updates, (Array::scalar(0f32).unwrap(), Array::scalar(-4f32).unwrap()));
+        let (masked_state, ()) = state.inner_states();
+        let search_state = masked_state.inner_state();
+        assert_eq!(search_state.value(), &Array::scalar(0f32).unwrap());
+        assert_eq!(search_state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+    }
+
+    #[test]
     fn test_partition_update_reference_values() {
-        // Optax 9ecde04b: `optax.partition` applies `optax.sgd(0.1, momentum=0.9)` to weights and `optax.adam(0.05)` to
-        // bias.
+        // Optax 9ecde04b: `optax.partition({'a': optax.sgd(0.1, momentum=0.9), 'b': optax.adam(0.05)},`
+        // `{'bias': 'b', 'weights': 'a'})`.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.049999665,

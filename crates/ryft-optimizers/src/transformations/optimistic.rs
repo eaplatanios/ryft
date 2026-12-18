@@ -196,6 +196,10 @@ mod tests {
     check_optimizer_builders! {
         let optimistic = ScaleByOptimisticGradient::new();
         test_scale_by_optimistic_gradient_with_alpha => assert_eq!(optimistic.with_alpha(0.5).unwrap().alpha(), 0.5);
+        test_scale_by_optimistic_gradient_with_alpha_invalid => assert!(matches!(
+            optimistic.with_alpha(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
+        ));
         test_scale_by_optimistic_gradient_with_beta => assert_eq!(optimistic.with_beta(2.0).unwrap().beta(), 2.0);
         test_scale_by_optimistic_gradient_with_beta_invalid => assert!(matches!(
             optimistic.with_beta(f64::NAN),
@@ -237,6 +241,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_optimistic_gradient_update_without_extrapolation() {
+        // With `β = 0` and `α = 0.5`, each step returns half of its current gradient.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![1.0], vec![0.5]]);

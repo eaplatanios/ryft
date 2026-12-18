@@ -238,7 +238,7 @@ impl CosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is nonfinite or the derived end value fails to
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is non-finite or the derived end value fails to
     /// stay finite in `f32`.
     pub fn with_alpha(mut self, alpha: f64) -> Result<Self, OptimizerError> {
         validate_finite("alpha", alpha)?;
@@ -741,7 +741,7 @@ impl PiecewiseConstantSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or nonfinite, or if the
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the
     /// starting value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(initial_value: f64, boundaries_and_scales: BTreeMap<usize, f64>) -> Result<Self, OptimizerError> {
         validate_finite_f32("initial_value", initial_value)?;
@@ -798,8 +798,8 @@ pub enum Interpolation {
 /// η(t)  = vₙ                                              if t ≥ bₙ
 /// ```
 ///
-/// [`Interpolation::Linear`] gives the straight segments of [`LinearOneCycleSchedule`]. [`Interpolation::Cosine`] gives
-/// [`CosineOneCycleSchedule`] zero slope at each boundary.
+/// [`LinearOneCycleSchedule`] uses straight segments. [`CosineOneCycleSchedule`] uses cosine segments with zero slope at
+/// each boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PiecewiseInterpolateSchedule {
     /// Curve connecting consecutive boundary values.
@@ -824,7 +824,7 @@ impl PiecewiseInterpolateSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or nonfinite, or if the
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the
     /// starting value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(
         interpolation: Interpolation,
@@ -1535,8 +1535,8 @@ fn interpolate<P: OptimizerValue>(
     Ok(reached_boundary(count, begin)?.select(&step.fill_like(start)?, &value)?)
 }
 
-/// Selects `value` before `boundary` and the result of `next` afterward. The local count passed to `next` is
-/// the nonnegative number of steps since `boundary`.
+/// Selects `value` before `boundary` and the result of `next` afterward. The local count passed to `next` is the
+/// nonnegative number of steps since `boundary`.
 fn join<P: OptimizerValue>(
     count: &P,
     value: P,
@@ -1600,7 +1600,7 @@ fn step_boundary<P: OptimizerValue>(count: &P, boundary: usize) -> Result<Option
     }
 }
 
-/// Rejects a base or exponent that becomes zero, negative or nonfinite at the `f32` precision used for evaluation.
+/// Rejects a base or exponent that becomes zero, negative or non-finite at the `f32` precision used for evaluation.
 fn validate_positive_f32(name: &str, value: f64) -> Result<(), OptimizerError> {
     let narrowed = value as f32;
     if !narrowed.is_finite() || narrowed <= 0.0 {
@@ -1797,7 +1797,11 @@ mod tests {
         ));
         assert!(matches!(
             CosineDecaySchedule::new(2.0, 10).unwrap().with_alpha(f64::from(f32::MAX)),
-            Err(OptimizerError::InvalidConfiguration { message }) if message.contains("`alpha * initial_value`"),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!(
+                    "`alpha * initial_value` must be finite in `f32` but got `{}`",
+                    2.0 * f64::from(f32::MAX),
+                ),
         ));
     }
 
@@ -2288,7 +2292,9 @@ mod tests {
         ));
         assert!(matches!(
             LinearOneCycleSchedule::new(3, 1.0),
-            Err(OptimizerError::InvalidConfiguration { message }) if message.ends_with("but gave `0` and `2`"),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`start_fraction` (0.3) and `final_fraction` (0.85) must give increasing steps \
+                               within `(0, 3)` but gave `0` and `2`",
         ));
     }
 
@@ -2434,7 +2440,10 @@ mod tests {
         assert!(matches!(
             CosineOneCycleSchedule::new(10, 1.0).unwrap().with_final_division_factor(1e-40),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message.contains("`peak_value / division_factor / final_division_factor` must be finite in `f32`"),
+                if message == format!(
+                    "`peak_value / division_factor / final_division_factor` must be finite in `f32` but got `{}`",
+                    1.0 / 25.0 / 1e-40,
+                ),
         ));
     }
 

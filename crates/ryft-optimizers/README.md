@@ -18,12 +18,13 @@ learning rate schedule. The same update runs eagerly on host arrays or inside a 
 
 The design takes inspiration from [Optax](https://optax.readthedocs.io/en/latest/). The optimizer defines the update
 rule and you keep the state. Choose `Sgd` for a simple descent step, `Adam` for adaptive scaling or `Lbfgs` for
-limited-memory quasi-Newton updates. Use `Masked` to apply a rule to selected parameters, `Partition` to train
-groups with different rules and `MultiSteps` to accumulate gradients across batches.
+limited-memory quasi-Newton updates. Use `Masked` to apply a rule to selected parameters, `Partition` to train groups
+with different rules and `MultiSteps` to accumulate gradients across batches. See [schedules][schedules] for learning
+rate curves and [wrappers][wrappers] for update control.
 
 ## Example
 
-Start with the vector `[0, 1]` and minimize the sum of `(x - 3)²` over its elements. The loss reaches zero at `[3, 3]`.
+Start with the vector `[0, 1]` and minimize the sum of `(x − 3)²` over its elements. The loss reaches zero at `[3, 3]`.
 Use `Adam` with a constant learning rate of `0.1`.
 
 Ryft includes `ryft::optimizers` by default. This example uses only host arrays, so you can skip XLA and checkpointing.
@@ -74,6 +75,8 @@ repository. The first batch leaves both values unchanged. The second moves them 
 chain in `MultiSteps` advances both schedules once per pair of batches. If the bias stops learning, check that the
 mask selects just the decay term and that the learning rate applies to both parameters.
 
+[schedules]: https://docs.rs/ryft-optimizers/latest/ryft_optimizers/schedules/
+[wrappers]: https://docs.rs/ryft-optimizers/latest/ryft_optimizers/wrappers/
 [composition]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/optimizers/composition.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 

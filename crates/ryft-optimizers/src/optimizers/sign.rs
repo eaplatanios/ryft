@@ -67,8 +67,8 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 /// uₜ = −ηₜ · sign(mₜ)
 /// ```
 ///
-/// Signum takes the sign in the moving average's computation precision and rounds the scaled step to the gradient
-/// data type. [`Self::with_accumulator_data_type`] controls the precision of the average carried into the next step.
+/// Signum takes the sign in the moving average's computation precision and rounds the scaled step to the gradient data
+/// type. [`Self::with_accumulator_data_type`] controls the precision of the average carried into the next step.
 ///
 /// # References
 ///
@@ -224,8 +224,8 @@ impl<P: Parameter, S> LionState<P, S> {
 /// selects which leaves decay. [`Self::with_first_moment_data_type`] sets the storage precision of `mₜ`.
 ///
 /// [`Self::with_mode`] changes how Lion maps the first combination `x` to `cₜ`. [`LionMode::Smooth`] uses `tanh(κ · x)`
-/// with sharpness `κ`. [`LionMode::Refined`] keeps `x` when `|x| < 1` and uses `sign(x)` elsewhere.
-/// Lion rounds the update to the gradient data type after weight decay and learning-rate scaling.
+/// with sharpness `κ`. [`LionMode::Refined`] keeps `x` when `|x| < 1` and uses `sign(x)` elsewhere. Lion rounds the
+/// update to the gradient data type after weight decay and learning rate scaling.
 ///
 /// # References
 ///

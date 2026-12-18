@@ -24,6 +24,7 @@ use ryft_core::{
 
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
+use crate::transformations::static_dimensions;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
@@ -399,9 +400,9 @@ impl ScaleByMuon {
         self
     }
 
-    /// Uses each leaf’s [`ParameterPath`] and parameter [`ArrayType`] to choose its [`MuonDimensionNumbers`].
-    /// The function replaces the rank-2 default. To retain it, return default axes for rank-2 types. Returning
-    /// [`None`] rejects the leaf in standalone use and routes it to [`AdamW`](crate::AdamW) in [`Muon`](crate::Muon).
+    /// Uses each leaf's [`ParameterPath`] and parameter [`ArrayType`] to choose its [`MuonDimensionNumbers`]. The
+    /// function replaces the rank-2 default. To retain it, return default axes for rank-2 types. Returning [`None`]
+    /// rejects the leaf in standalone use and routes it to [`AdamW`](crate::AdamW) in [`Muon`](crate::Muon).
     pub fn with_dimension_numbers<DimensionNumbers>(mut self, dimension_numbers: DimensionNumbers) -> Self
     where
         DimensionNumbers: 'static + Fn(&ParameterPath, &ArrayType) -> Option<MuonDimensionNumbers> + Send + Sync,
@@ -459,8 +460,8 @@ impl ScaleByMuon {
         self.preconditioning
     }
 
-    /// Returns the matrix axes selected for `path`. Without a selector, only rank-2 leaves receive default axes.
-    /// [`Muon`](crate::Muon) uses [`None`] to choose AdamW for the leaf.
+    /// Returns the matrix axes selected for the leaf at `path` with `parameter_type`. Without a selector, only rank-2
+    /// leaves receive default axes. [`Muon`](crate::Muon) uses [`None`] to choose AdamW for the leaf.
     pub(crate) fn matrix_dimension_numbers(
         &self,
         path: &ParameterPath,
@@ -489,7 +490,7 @@ impl ScaleByMuon {
                         "`ScaleByMuon` requires dimension numbers for the leaf at `{path}`, which has rank {rank}",
                     ),
                 })?;
-            let shape = static_shape("ScaleByMuon", &path, parameter)?;
+            let shape = static_dimensions("ScaleByMuon", &path, &parameter_type)?;
             numbers.resolve(&shape).map_err(|error| OptimizerError::InvalidConfiguration {
                 message: format!("invalid matrix axes at `{path}` because {error}"),
             })?;
@@ -609,7 +610,7 @@ impl ScaleByMuon {
         dimension_numbers: &MuonDimensionNumbers,
         coefficients: &P,
     ) -> Result<(P, usize, usize), OptimizerError> {
-        let shape = static_shape("ScaleByMuon", path, value)?;
+        let shape = static_dimensions("ScaleByMuon", path, &value.r#type())?;
         let (batch_axes, reduction_axes, output_axes) = dimension_numbers.resolve(&shape).map_err(|error| {
             OptimizerError::InvalidConfiguration { message: format!("invalid matrix axes at `{path}` because {error}") }
         })?;
@@ -946,7 +947,7 @@ impl ScaleByDimuon {
         gradient: &P,
         momentum: &P,
     ) -> Result<(P, P), OptimizerError> {
-        let shape = static_shape("ScaleByDimuon", path, gradient)?;
+        let shape = static_dimensions("ScaleByDimuon", path, &gradient.r#type())?;
         let (batch, rows, columns) = matrix_extents(path, &shape)?;
         let next_momentum = update_moment(gradient, momentum, self.beta1)?;
 
@@ -996,7 +997,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByDimuon {
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         for (path, parameter) in parameters.named_parameters() {
-            matrix_extents(&path, &static_shape("ScaleByDimuon", &path, parameter)?)?;
+            matrix_extents(&path, &static_dimensions("ScaleByDimuon", &path, &parameter.r#type())?)?;
         }
         Ok(ScaleByDimuonState { first_moments: filled_statistics(parameters, 0.0, None)?, leaf: PhantomData })
     }
@@ -1035,19 +1036,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByDimuon {
             ScaleByDimuonState { first_moments: S::from_parameters(structure.clone(), moments)?, leaf: PhantomData };
         Ok((S::from_parameters(structure, updates)?, state))
     }
-}
-
-/// Returns the static extents of `value` or reports which `optimizer` encountered a dynamic shape. Both matrix
-/// transformations need the extents to reshape each leaf into a batch.
-fn static_shape<P: OptimizerValue>(
-    optimizer: &str,
-    path: &ParameterPath,
-    value: &P,
-) -> Result<Vec<usize>, OptimizerError> {
-    let r#type = value.r#type();
-    r#type.static_dimensions().ok_or_else(|| OptimizerError::InvalidConfiguration {
-        message: format!("`{optimizer}` requires static shapes but got `{type}` at `{path}`"),
-    })
 }
 
 /// Transposes each matrix in a batch, taking `[batch, rows, columns]` to `[batch, columns, rows]`.
@@ -1169,6 +1157,7 @@ fn polar<P: OptimizerValue>(matrices: &P, transposed: bool) -> Result<P, Optimiz
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
+    use std::fmt::Display;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, Shape, Typed};
@@ -1276,23 +1265,22 @@ pub(crate) mod tests {
         for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
             assert_eq!(actual.len(), expected.len(), "wrong leaf count at step {step}");
             for (leaf, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-                assert_eq!(actual.len(), expected.len(), "wrong element count in leaf {leaf} at step {step}");
-                assert_reference_leaf(actual, expected, tolerance);
+                assert_reference_leaf(actual, expected, tolerance, format_args!("leaf {leaf} at step {step}"));
             }
         }
     }
 
-    /// Checks every element within `tolerance` times the expected leaf’s Frobenius norm.
+    /// Checks every element within `tolerance` times the expected leaf's Frobenius norm.
     #[track_caller]
-    pub(crate) fn assert_reference_leaf(actual: &[f32], expected: &[f32], tolerance: f64) {
-        assert_eq!(actual.len(), expected.len());
+    pub(crate) fn assert_reference_leaf(actual: &[f32], expected: &[f32], tolerance: f64, context: impl Display) {
+        assert_eq!(actual.len(), expected.len(), "wrong element count in {context}");
         let bound = tolerance * matrix_norms(expected, 1)[0];
         assert!(
             actual
                 .iter()
                 .zip(expected)
                 .all(|(&value, &reference)| (value as f64 - reference as f64).abs() <= bound),
-            "actual {actual:?} differs from expected {expected:?} by more than {bound}",
+            "{context} has actual {actual:?}, differing from expected {expected:?} by more than {bound}",
         );
     }
 
@@ -1546,11 +1534,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_scale_by_muon_update_missing_dimension_numbers() {
+        let parameter = Array::matrix(2, 2, vec![1f32; 4]).unwrap();
+        let state = ScaleByMuon::new().initialize(&parameter).unwrap();
+        let muon = ScaleByMuon::new().with_dimension_numbers(|_, _| None);
+        assert!(matches!(
+            muon.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByMuon` requires dimension numbers for the leaf at `$`, which has rank 2",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_muon_update_dynamic_shape() {
+        let parameter = dynamic_matrix();
+        let muon = ScaleByMuon::new();
+
+        // Construct matching restored state for a shape that initialization would reject.
+        let count = initial_count("ScaleByMuon", &parameter).unwrap();
+        let state = ScaleByMuonState {
+            newton_schulz_coefficients: muon.coefficients(&count).unwrap(),
+            count,
+            first_moments: filled_statistics(&parameter, 0.0, None).unwrap(),
+        };
+        assert!(matches!(
+            muon.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByMuon` requires static shapes but got `f32[n, 2]` at `$`",
+        ));
+    }
+
+    #[test]
     fn test_scale_by_muon_update_restored_coefficients() {
         let muon = ScaleByMuon::new().with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 1).unwrap();
         let gradient = Array::matrix(2, 2, vec![3f32, 0.0, 0.0, 4.0]).unwrap();
         let arguments = UpdateArguments::new();
         let mut state = muon.initialize(&gradient).unwrap();
+
+        // A restored coefficient matrix does not match the configured constant triple.
         state.newton_schulz_coefficients = Array::matrix(1, 3, vec![1f32, 0.0, 0.0]).unwrap();
         assert!(matches!(
             muon.update(gradient.clone(), state.clone(), &gradient, &arguments),
@@ -1600,7 +1621,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_scale_by_muon_update_data_types() {
-        // The update follows the gradient type and the next step still accepts the configured momentum type.
+        // The selector sees the `f64` parameter type. Updates follow the `f32` gradient type, and the next step
+        // still accepts the configured `bf16` momentum type.
         let muon = ScaleByMuon::new().with_first_moment_data_type(DataType::BF16).unwrap().with_dimension_numbers(
             |_, parameter_type| (parameter_type.data_type() == DataType::F64).then(MuonDimensionNumbers::default),
         );
@@ -2044,15 +2066,15 @@ pub(crate) mod tests {
         let (_, state) = dimuon.update(first.clone(), state, &first, &arguments).unwrap();
         let (update, _) = dimuon.update(second, state, &first, &arguments).unwrap();
 
-        // The previous momentum has row and column energies [1, 0]. Each conditioner appears on both sides,
-        // so each diagonal entry is scaled by (energy + damping)^(−1/2) before and after the polar factor.
-        let left = (1.0 + damping).sqrt().recip();
-        let right = damping.sqrt().recip();
-        let norm = left.hypot(right);
-        let left = left * polar_express(left / (1.01 * norm));
-        let right = right * polar_express(right / (1.01 * norm));
-        let scale = 2f64.sqrt() / left.hypot(right);
-        assert_close(&update, &[scale * left, 0.0, 0.0, scale * right]);
+        // The previous momentum has row and column energies `[1, 0]`. Each conditioner appears on both sides, so
+        // each diagonal entry is scaled by `(energy + damping)^(−1/2)` before and after the polar factor.
+        let first = (1.0 + damping).sqrt().recip();
+        let second = damping.sqrt().recip();
+        let norm = first.hypot(second);
+        let first = first * polar_express(first / (1.01 * norm));
+        let second = second * polar_express(second / (1.01 * norm));
+        let scale = 2f64.sqrt() / first.hypot(second);
+        assert_close(&update, &[scale * first, 0.0, 0.0, scale * second]);
     }
 
     #[test]

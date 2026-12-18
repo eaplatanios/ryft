@@ -69,9 +69,8 @@ impl<P: Parameter, S> SgdState<P, S> {
 /// to the update. [`Self::with_accumulator_data_type`] changes only the storage type of `mₜ`.
 ///
 /// The learning rate scales the trace after it accumulates the current gradient. Changing the rate therefore rescales
-/// the contributions of past gradients too. SGD rounds to the gradient data type after applying the rate. If you
-/// enable or disable momentum, initialize a matching state. Reusing the old state returns
-/// [`OptimizerError::StructureMismatch`].
+/// the contributions of past gradients too. SGD rounds to the gradient data type after applying the rate. If you enable
+/// or disable momentum, initialize a matching state. Reusing the old state returns [`OptimizerError::StructureMismatch`].
 ///
 /// # References
 ///
@@ -238,10 +237,10 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 /// uₜ = −ηₜ · (gₜ + σₜ · ξₜ)
 /// ```
 ///
-/// Use [`Self::from_seed`] for the default variance scale and decay exponent, or pass [`AddNoise`] to [`Self::new`]
-/// to specify all three settings. Leaf values must support [`Random`]. A zero variance scale skips sampling and
-/// gives the ordinary SGD update, but the generator and step count still advance. A nonzero variance scale requires
-/// each leaf to have a static shape for sampling.
+/// Use [`Self::from_seed`] for the default variance scale and decay exponent, or pass [`AddNoise`] to [`Self::new`] to
+/// specify all three settings. Leaf values must support [`Random`]. A zero variance scale gives the ordinary SGD update
+/// without sampling, and the generator and step count still advance. A nonzero variance scale requires a static shape
+/// for each sampled leaf.
 ///
 /// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and multiplies each noisy
 /// gradient by `−ηₜ`. The rule rounds to the gradient data type after this scaling. Add the elementwise update to
@@ -267,7 +266,7 @@ impl<LearningRate: Schedule> NoisySgd<LearningRate> {
         Self { noise, learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
-    /// Creates [`NoisySgd`] with initial noise variance `0.01`, decay exponent `0.55` and the given seed.
+    /// Creates [`NoisySgd`] using [`AddNoise`] with initial variance `0.01`, decay exponent `0.55` and the given seed.
     pub fn from_seed(learning_rate: LearningRate, seed: u64) -> Self {
         Self::new(learning_rate, AddNoise::new(0.01, 0.55, seed).unwrap())
     }
@@ -463,8 +462,8 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 ///
 /// [`ScaleBySchedule::learning_rate`] evaluates the scaling [`Schedule`] passed to [`Self::new`] at `t − 1` and
 /// multiplies the gradient by `−sₜ`. [`ScaleByPolyak`] then uses the global norm `‖dₜ‖` of this scaled direction across
-/// all leaves. The rule rounds to the gradient data type after applying the step size. Add the resulting update `uₜ`
-/// to the parameters.
+/// all leaves. The rule rounds to the gradient data type after applying the step size. Add the resulting update `uₜ` to
+/// the parameters.
 ///
 /// ```text
 /// dₜ = −sₜ · gₜ
@@ -491,18 +490,18 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 ///   - Berrada, Zisserman, and Kumar (2020). [Training Neural Networks for and by
 ///     Interpolation](https://arxiv.org/abs/1906.05661).
 #[derive(Clone, Debug)]
-pub struct PolyakSgd<LearningRate: Schedule> {
+pub struct PolyakSgd<Scaling: Schedule> {
     /// Forms the descent direction before computing its squared norm.
-    scaling: ScaleBySchedule<LearningRate>,
+    scaling: ScaleBySchedule<Scaling>,
 
     /// Scales the descent direction by the Polyak step size.
     polyak: ScaleByPolyak,
 }
 
-impl<LearningRate: Schedule> PolyakSgd<LearningRate> {
+impl<Scaling: Schedule> PolyakSgd<Scaling> {
     /// Creates a new [`PolyakSgd`] with the scaling schedule `scaling`. Use `1.0` to leave the gradient magnitude
     /// unchanged before computing the Polyak step size.
-    pub fn new(scaling: LearningRate) -> Self {
+    pub fn new(scaling: Scaling) -> Self {
         Self { scaling: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
     }
 
@@ -552,12 +551,12 @@ impl<LearningRate: Schedule> PolyakSgd<LearningRate> {
 
     /// Returns the [`Schedule`] applied to gradients before computing the Polyak step size.
     #[inline]
-    pub fn scaling(&self) -> &LearningRate {
+    pub fn scaling(&self) -> &Scaling {
         self.scaling.schedule()
     }
 }
 
-impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for PolyakSgd<LearningRate> {
+impl<P: OptimizerValue, Scaling: Schedule> Optimizer<P> for PolyakSgd<Scaling> {
     type State<S: Parameterized<P>> = PolyakSgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -813,8 +812,8 @@ mod tests {
 
     #[test]
     fn test_polyak_sgd_update() {
-        // Step one uses the schedule at count `0`. The scaled direction is `−8`, so a gap of `4` gives a Polyak
-        // step size of `4 / 64` and an update of `−0.5`.
+        // Step one uses the schedule at count `0`. The scaled direction is `−8`, so a gap of `4` gives a Polyak step
+        // size of `4 / 64` and an update of `−0.5`.
         let schedule = LinearSchedule::new(2.0, 4.0, 1).unwrap();
         let optimizer = PolyakSgd::new(schedule).with_minimum_value(4.0).unwrap();
         let parameters = Array::scalar(0f32).unwrap();

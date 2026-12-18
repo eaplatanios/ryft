@@ -104,7 +104,8 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///
 /// For a deterministic objective, reuse the default search's cached value and gradients at the next step if you applied
 /// the update unchanged. Clone these arrays before passing the state back to the optimizer. This example minimizes
-/// `x² / 2` in two steps.
+/// `x² / 2` in two steps. Construct [`UpdateArguments`] inside the update call so its borrows end before the loop
+/// replaces `value` and `gradient`.
 ///
 /// ```rust
 /// use ryft_core::{Array, FillLike, Mul};

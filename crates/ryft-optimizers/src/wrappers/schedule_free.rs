@@ -9,7 +9,7 @@
 //! running average. For evaluation, call [`ScheduleFreeState::evaluation_parameters`] with the training parameters from
 //! the same step to recover the average. Keep the training parameters for the next update.
 
-use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
+use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
@@ -30,7 +30,7 @@ parameterized_state! {
     /// `f32` otherwise. Restored states retain their stored precision and coefficient.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
-        /// Weight `β₁` of the average in the training parameters, stored as a rank-0 array at `$.beta1`.
+        /// Weight `β₁` of the average in the training parameters as a rank-0 array.
         beta1: P,
 
         /// Sum of the weights of all base iterates so far as a rank-0 array.
@@ -417,7 +417,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
         let weight = if self.weight_learning_rate_power < 0.0 {
             // Before the first positive learning rate, exclude the iterate without raising zero to a negative power.
             let zero = maximum_learning_rate.fill_like(0f64)?;
-            let waiting = maximum_learning_rate.compare(&zero, ComparisonDirection::Equal)?;
+            let waiting = maximum_learning_rate.equal(&zero)?;
             let rate = waiting.select(&maximum_learning_rate.fill_like(1f64)?, &maximum_learning_rate)?;
             waiting.select(&zero, &rate.pow(&power)?)?
         } else {
@@ -427,7 +427,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
         let next_weight_sum = Add::add(&weight_sum, &weight)?;
 
         // Warmup can start with zero total weight. Avoid division by zero even when differentiating the update.
-        let empty = next_weight_sum.compare(&next_weight_sum.fill_like(0f64)?, ComparisonDirection::Equal)?;
+        let empty = next_weight_sum.equal(&next_weight_sum.fill_like(0f64)?)?;
         let denominator = empty.select(&next_weight_sum.fill_like(1f64)?, &next_weight_sum)?;
         let ratio = Div::div(&weight, &denominator)?;
 
@@ -509,7 +509,7 @@ fn interpolate_back<P: OptimizerValue>(y: &P, z: &P, beta1: &P) -> Result<P, Opt
 
 /// Returns a Boolean array indicating which elements of `value` are NaN.
 fn is_nan<P: OptimizerValue>(value: &P) -> Result<P, OptimizerError> {
-    Ok(value.compare(value, ComparisonDirection::NotEqual)?)
+    Ok(value.not_equal(value)?)
 }
 
 #[cfg(test)]

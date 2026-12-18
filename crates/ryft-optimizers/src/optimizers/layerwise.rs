@@ -16,6 +16,7 @@ use std::sync::Arc;
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
 use crate::macros::{adam_builders, parameterized_state};
+use crate::optimizers::apply_weight_decay;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Scale, ScaleByAdam, ScaleByAdamState,
     ScaleBySchedule, ScaleByScheduleState, ScaleByTrustRatio, Schedule, Trace, TraceState, UpdateArguments,
@@ -172,7 +173,7 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lamb<LearningRa
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, adam) = self.adam.update(gradients, state.adam, parameters, arguments)?;
-        let (updates, ()) = self.weight_decay.update(updates, (), parameters, arguments)?;
+        let updates = apply_weight_decay(&self.weight_decay, updates, parameters, arguments)?;
         let (updates, ()) = self.trust_ratio.update(updates, (), parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
@@ -326,7 +327,7 @@ impl<LearningRate: Schedule> Lars<LearningRate> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `momentum` is not finite.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
-        self.momentum = Trace::new_with_decay_name("momentum", momentum)?.with_nesterov(self.momentum.nesterov());
+        self.momentum = Trace::new_with_named_decay("momentum", momentum)?.with_nesterov(self.momentum.nesterov());
         Ok(self)
     }
 
@@ -368,7 +369,7 @@ impl<LearningRate: Schedule> Lars<LearningRate> {
     }
 }
 
-impl<LearningRate: Schedule + Debug> Debug for Lars<LearningRate> {
+impl<LearningRate: Debug + Schedule> Debug for Lars<LearningRate> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The mask is an opaque function, so report only whether it is present.
         formatter
@@ -596,8 +597,8 @@ mod tests {
 
     #[test]
     fn test_lamb_update() {
-        // The first Adam direction lies along the first axis. The trust ratio sets its norm to five, then the
-        // signed learning rate scales it to `−2.5`.
+        // The first Adam direction lies along the first axis. The trust ratio sets its norm to five, then the signed
+        // learning rate scales it to `−2.5`.
         let (updates, state) = vector_updates_with_state(&Lamb::new(0.5), &[3.0, 4.0], &[&[2.0, 0.0]]);
         assert_eq!(updates, vec![vec![-2.5, 0.0]]);
         assert_eq!(state.adam().count(), state.learning_rate().count());

@@ -46,7 +46,7 @@ parameterized_state! {
         /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Rule-specific second statistic before bias correction.
+        /// Second moments, Adamax infinity norms or AdaBelief prediction error averages, as stored between steps.
         second_moments: S,
     }
 }
@@ -622,6 +622,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             let maximum_second_moment =
                 convert_to(&maximum_second_moment, statistic_type)?.maximum(&second_estimate)?;
             let denominator = root_denominator(&maximum_second_moment, self.epsilon_root, self.epsilon)?;
+
             updates.push(convert_to(&Div::div(&first_estimate, &denominator)?, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
@@ -1119,6 +1120,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
             let update =
                 Div::div(&first_estimate, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?;
+
             updates.push(convert_to(&update, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
@@ -1395,14 +1397,13 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
 /// For a gradient `g`, let `d = g − g₋₁` be the change since the preceding step. The first step uses `d = 0`. Adan
 /// tracks the gradient with `m = β₁ · m + (1 − β₁) · g` and the change with `v = β₂ · v + (1 − β₂) · d`.
 ///
-/// Following [Optax](https://github.com/google-deepmind/optax/blob/9ecde04b/optax/_src/transform.py#L678-L686), Adan
+/// Following [Optax](https://github.com/google-deepmind/optax/blob/9ecde04b/optax/_src/transform.py#L679-L687), Adan
 /// squares the corrected gradient `g + (1 − β₂) · d` to update `n = β₃ · n + (1 − β₃) · (g + (1 − β₂) · d)²`. At step
 /// `t`, Adan divides each average by `1 − βᵗ` using its decay rate. The estimates `m̂`, `v̂` and `n̂` give the update
 /// `(m̂ + (1 − β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
 ///
-/// Algorithm 1 and the [authors' implementation][adan-source] use `β₂` as the coefficient on the gradient difference
-/// in the squared term and on its average in the numerator. At the default `β₂ = 0.92`, the authors' coefficient is
-/// `0.92` and the Optax coefficient is `0.08`.
+/// Algorithm 1 and the [authors' implementation][adan-source] scale the gradient difference in the squared term and
+/// its average in the numerator by `β₂`. At the default `β₂ = 0.92`, their coefficient is `0.92` and Optax's is `0.08`.
 ///
 /// [adan-source]: https://github.com/sail-sg/Adan/blob/2c65beaf400775753b155da4082c3819fea689b9/adan.py#L275-L287
 #[derive(Clone, Debug, PartialEq)]
@@ -1696,7 +1697,7 @@ fn radam_rectification<P: OptimizerValue>(
     }
 
     // For `t > 1`, `ρ` is strictly less than `t`. Check `t` separately so rounding `ρ` up to `t` in `f32` cannot enable
-    // rectification one step too early. Compute the integer boundary in f64 to preserve fractional thresholds that
+    // rectification one step too early. Compute the integer boundary in `f64` to preserve fractional thresholds that
     // would round up to the next integer in statistic precision.
     let last_excluded_step = step.fill_like(threshold.floor())?;
     let threshold = step.fill_like(threshold)?;
@@ -1927,7 +1928,7 @@ mod tests {
     #[test]
     fn test_scale_by_adam_update_double_precision() {
         let adam = ScaleByAdam::new().with_beta1(0.0).unwrap().with_beta2(0.0).unwrap().with_epsilon(1.0).unwrap();
-        // This perturbation of the first gradient disappears if the computation rounds to f32.
+        // This perturbation of the first gradient disappears if the computation rounds to `f32`.
         let value = 1.0 + 2f64.powi(-40);
         let gradient = Array::scalar(value).unwrap();
         let state = adam.initialize(&gradient).unwrap();
@@ -2349,20 +2350,19 @@ mod tests {
         let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
         assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.00258199]]);
 
-        // The fractional threshold rounds to five in f32. Only the exact integer threshold excludes step five.
+        // The fractional threshold rounds to five in `f32`. Only the exact integer threshold excludes step five.
         let radam = ScaleByRadam::new().with_beta2(1.0 - 2f64.powi(-40)).unwrap();
         let gradients = [&[1.0][..]; 5];
         assert_parity(&vector_updates(&radam, &[0.0], &gradients), &[[1.0]; 5]);
         let radam = radam.with_threshold(5.0 - 1e-8).unwrap();
-        let mut updates = vector_updates(&radam, &[0.0], &gradients);
-        // Compare the small rectified step at a scale where absolute tolerance cannot accept zero.
-        updates[4][0] *= 1e6;
-        assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [0.52234894]]);
+        let updates = vector_updates(&radam, &[0.0], &gradients);
+        assert_parity(&updates[..4], &[[1.0]; 4]);
+        assert!((updates[4][0] / 5.2234894e-7 - 1.0).abs() < 2e-6);
     }
 
     #[test]
     fn test_scale_by_radam_update_cannot_rectify_below_four() {
-        // The effective sample count approaches three when beta2 is 0.5.
+        // The effective sample count approaches three when `β₂ = 0.5`.
         let radam = ScaleByRadam::new().with_beta1(0.0).unwrap().with_beta2(0.5).unwrap().with_threshold(0.0).unwrap();
         assert_eq!(vector_updates(&radam, &[0.0], &[&[2.0][..]; 6]), vec![vec![2.0]; 6]);
     }

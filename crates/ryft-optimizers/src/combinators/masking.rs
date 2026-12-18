@@ -20,7 +20,7 @@ use indexmap::map::{Entry, IntoIter, IntoValues, Iter, IterMut, Values, ValuesMu
 use ryft_core::{Parameter, ParameterError, ParameterPath, Parameterized, ParameterizedFamily, Placeholder};
 
 use crate::macros::parameterized_state;
-use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments, validate_leaf_count, validate_path};
+use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 
 use self::routing::Selection;
 
@@ -32,7 +32,8 @@ use self::routing::Selection;
 /// [`Parameterized`] exposes the original path segments directly so nested masks, decay rules and dimension
 /// selectors can use the same paths as the model. A selected root parameter contributes no suffix to a statistic path.
 ///
-/// Collect `(ParameterPath, parameter)` pairs to build a selection. A duplicate path replaces its earlier value.
+/// Equality and hashing use traversal order because [`Parameterized::parameters`] is positional. When collecting
+/// `(ParameterPath, parameter)` pairs, duplicate paths keep their first position and take the last value.
 /// [`Masked`] and [`Partition`](crate::Partition) reject duplicate selected paths.
 #[derive(Clone, Debug)]
 pub struct SelectedLeaves<P>(IndexMap<ParameterPath, P>);
@@ -343,8 +344,14 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
 /// supply the mask.
 pub type Freeze = Masked<SetToZero>;
 
+/// Shares routing between masking and partitioning. The internal partition group trait names `Selection`, so the
+/// type is public inside this restricted module.
 pub(super) mod routing {
-    use super::*;
+    use ryft_core::{Parameter, ParameterPath, Parameterized};
+
+    use crate::{Optimizer, OptimizerError, UpdateArguments, validate_leaf_count, validate_path};
+
+    use super::SelectedLeaves;
 
     /// Inputs for one optimizer and the original gradient slots that will receive its updates.
     pub struct Selection<'o, P> {
@@ -482,8 +489,9 @@ mod tests {
     fn test_selected_leaves_from_iter() {
         let first = ParameterPath::root().index(0);
         let second = ParameterPath::root().index(1);
-        let mut selected = SelectedLeaves::from_iter([(second.clone(), 1), (first.clone(), 2)]);
+        let mut selected = SelectedLeaves::from_iter([(second.clone(), 0), (first.clone(), 2), (second.clone(), 1)]);
         assert_eq!((&selected).into_iter().collect::<Vec<_>>(), vec![(&second, &1), (&first, &2)]);
+        assert_ne!(selected, SelectedLeaves::from_iter([(first.clone(), 2), (second.clone(), 1)]));
 
         for (_, parameter) in &mut selected {
             *parameter += 1;
@@ -494,32 +502,35 @@ mod tests {
     #[test]
     fn test_selected_leaves_parameterized() {
         let mut selected = SelectedLeaves::new();
-        let parent = ParameterPath::root().field("layer");
-        let first = parent.clone().tuple_index(0);
+        let layer = ParameterPath::root().field("layer");
+        let layer_first = layer.clone().tuple_index(0);
+        let layer_second = layer.clone().tuple_index(1);
         let other = ParameterPath::root().field("other");
-        let second = other.clone().tuple_index(0);
-        let third = parent.clone().tuple_index(1);
-        selected.insert(first.clone(), 1i32);
-        selected.insert(third.clone(), 3i32);
-        selected.insert(second.clone(), 2i32);
+        let other_first = other.clone().tuple_index(0);
+        selected.insert(layer_first.clone(), 1i32);
+        selected.insert(layer_second.clone(), 2i32);
+        selected.insert(other_first.clone(), 3i32);
 
-        // The two tuple elements of the first field stay together even though the last path segments differ.
+        // The traversal lists each ancestor before the first selected leaf that descends from it.
         assert_eq!(
             selected.paths(),
-            vec![ParameterPath::root(), parent, first.clone(), third.clone(), other, second.clone()],
+            vec![ParameterPath::root(), layer, layer_first.clone(), layer_second.clone(), other, other_first.clone()],
         );
-        assert_eq!(selected.parameter_paths().collect::<Vec<_>>(), vec![first.clone(), third.clone(), second.clone()]);
-        assert_eq!(selected.parameters().copied().collect::<Vec<_>>(), vec![1, 3, 2]);
+        assert_eq!(
+            selected.parameter_paths().collect::<Vec<_>>(),
+            vec![layer_first.clone(), layer_second.clone(), other_first.clone()],
+        );
+        assert_eq!(selected.parameters().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
 
         for (path, parameter) in selected.named_parameters_mut() {
-            if path == first {
+            if path == layer_first {
                 *parameter = 4;
             }
         }
 
         let structure = selected.parameter_structure();
         let named = selected.clone().into_named_parameters().collect::<Vec<_>>();
-        assert_eq!(named, vec![(first, 4), (third, 3), (second, 2)]);
+        assert_eq!(named, vec![(layer_first, 4), (layer_second, 2), (other_first, 3)]);
         assert_eq!(SelectedLeaves::from_named_parameters(structure.clone(), named), Ok(selected));
         assert_eq!(
             SelectedLeaves::from_parameters(structure, [1i32]),

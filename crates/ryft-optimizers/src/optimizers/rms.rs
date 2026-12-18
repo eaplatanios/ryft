@@ -207,7 +207,7 @@ impl<LearningRate: Schedule> RmsProp<LearningRate> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `momentum` is not finite.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
-        self.momentum = Some(Trace::new_with_decay_name("momentum", momentum)?);
+        self.momentum = Some(Trace::new_with_named_decay("momentum", momentum)?);
         Ok(self)
     }
 

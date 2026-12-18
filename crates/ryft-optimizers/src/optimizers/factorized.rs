@@ -371,7 +371,7 @@ impl<P: Parameter, S> Sm3State<P, S> {
 
 /// SM3 estimates each squared gradient using one accumulator per index along each axis, following [Anil et al.
 /// (2019)](https://arxiv.org/abs/1901.11150). Each parameter needs a static shape and rank 1 or higher. Initialization
-/// returns [`OptimizerError::StructureMismatch`] for a scalar.
+/// returns [`OptimizerError::InvalidConfiguration`] for a scalar or dynamic shape.
 ///
 /// At step `t ≥ 1`, let `g` be the gradient `gₜ` at `θₜ₋₁`. For a matrix, row `i` and column `j` each supply an
 /// estimate. SM3 uses the smaller one, incorporates the new squared gradient, then stores the largest estimate in each

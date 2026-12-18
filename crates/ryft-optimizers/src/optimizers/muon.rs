@@ -69,8 +69,8 @@ impl<P: Parameter, S> MuonState<P, S> {
 ///
 /// # Choosing the Matrix Leaves
 ///
-/// By default, [`ScaleByMuon`] handles every rank-2 leaf. To select matrices by path, supply a [dimension numbers
-/// function](ScaleByMuon::with_dimension_numbers) through [`Self::with_muon`]. Returning [`MuonDimensionNumbers`]
+/// By default, [`ScaleByMuon`] handles every rank-2 leaf. To select matrices by path or parameter type, supply a
+/// [dimension numbers function](ScaleByMuon::with_dimension_numbers) through [`Self::with_muon`]. Returning [`MuonDimensionNumbers`]
 /// selects a leaf and defines its rows, columns and batch axes. Returning [`None`] sends even a rank-2 leaf to AdamW. A
 /// selected leaf needs a static shape and at least two dimensions.
 ///
@@ -163,9 +163,9 @@ impl<LearningRate: Clone + Schedule> Muon<LearningRate> {
 }
 
 impl<LearningRate: Schedule, AdamSchedule: Schedule> Muon<LearningRate, AdamSchedule> {
-    /// Replaces the matrix transformation with `muon`, including its coefficients, matrix selector, epsilon,
-    /// Nesterov setting and moment storage type. To retain existing settings, start from `optimizer.muon().clone()`
-    /// and apply the desired changes. The matrix schedule and weight decay stay in place.
+    /// Replaces the matrix transformation with `muon`, including its coefficients, matrix selector, `ε`, Nesterov
+    /// setting and moment storage type. To retain existing settings, start from `optimizer.muon().clone()` and apply
+    /// the desired changes. AdamW retains its own settings. The matrix schedule and weight decay stay in place.
     #[inline]
     pub fn with_muon(mut self, muon: ScaleByMuon) -> Self {
         self.muon = muon;
@@ -617,10 +617,9 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Dimuon<Learning
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // Clip before accumulating momentum. Clipping the final direction instead would change the stored first
-        // moments.
         let DimuonState { dimuon, learning_rate } = state;
         let (gradients, data_types) = promote_gradients(gradients)?;
+        // Clip the gradients before they enter the momentum estimate.
         let gradients = match &self.clipping {
             Some(clipping) => clipping.update(gradients, (), parameters, arguments)?.0,
             None => gradients,
@@ -844,20 +843,27 @@ mod tests {
 
     #[test]
     fn test_muon_update_with_dimension_numbers() {
-        // A nested selector receives the original path. The first leaf contains two column vectors along axis 0,
-        // batched along axis 1. Send the second leaf to AdamW despite its rank.
+        // The nested selector sees the original path and parameter type, even when both gradients use `f32`.
+        // Treat the selected leaf as two vectors along axis 0, batched along axis 1.
         let muon = ScaleByMuon::new()
-            .with_dimension_numbers(|path, r#type| {
-                (*path == ParameterPath::root().tuple_index(0) && r#type.rank() == 3)
-                    .then(|| MuonDimensionNumbers::new(vec![0], vec![2]))
+            .with_dimension_numbers(|path, parameter_type| {
+                if parameter_type.data_type() == DataType::F64 {
+                    assert_eq!(path, &ParameterPath::root().tuple_index(0));
+                    Some(MuonDimensionNumbers::new(vec![0], vec![2]))
+                } else {
+                    assert_eq!(path, &ParameterPath::root().tuple_index(1));
+                    None
+                }
             })
             .with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 0)
             .unwrap();
         let optimizer = Muon::new(1.0).with_muon(muon).with_nesterov(false).with_adam_learning_rate(0.5);
         let optimizer = Masked::new(optimizer, |_| true);
         let r#type = ArrayType::new_static(DataType::F32, [2, 2, 1]);
-        let parameters =
-            (Array::from_elements(r#type.clone(), &[0f32; 4]).unwrap(), Array::matrix(1, 1, vec![0f32]).unwrap());
+        let parameters = (
+            Array::from_elements(r#type.clone().with_data_type(DataType::F64), &[0f64; 4]).unwrap(),
+            Array::matrix(1, 1, vec![0f32]).unwrap(),
+        );
         let gradients =
             (Array::from_elements(r#type, &[3f32, 0.0, 4.0, 2.0]).unwrap(), Array::matrix(1, 1, vec![1f32]).unwrap());
         let state = optimizer.initialize(&parameters).unwrap();
@@ -889,6 +895,7 @@ mod tests {
                 if message == "the matrix state of `Muon` does not match its selected parameters",
         ));
 
+        // Adding a fallback leaf requires a corresponding AdamW state.
         let state = optimizer.initialize(&vec![matrix.clone()]).unwrap();
         let parameters = vec![matrix, scalar];
         assert!(matches!(
@@ -1116,8 +1123,8 @@ mod tests {
         let updates = reference_updates(&optimizer, DataType::F32);
         let precise = reference_updates(&optimizer, DataType::F64);
         // The tighter `f64` tolerance allows only the rounding of the reference values to `f32`.
-        assert_reference_leaf(&precise[2][2], &EXPECTED_EXPERTS, 1e-6);
-        assert_reference_leaf(&updates[2][2], &EXPECTED_EXPERTS, REFERENCE_TOLERANCE);
+        assert_reference_leaf(&precise[2][2], &EXPECTED_EXPERTS, 1e-6, "f64 experts at step 3");
+        assert_reference_leaf(&updates[2][2], &EXPECTED_EXPERTS, REFERENCE_TOLERANCE, "f32 experts at step 3");
 
         // Every matrix of every update has the Frobenius norm `η · √r · (r / 32)^0.175`.
         let expected = [3.0f64, 3.0, 2.0, 2.0].map(|rank| 0.02 * rank.sqrt() * (rank / 32.0).powf(0.175));

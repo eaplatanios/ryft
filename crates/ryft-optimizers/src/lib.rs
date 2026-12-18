@@ -133,17 +133,17 @@ pub use schedules::{
 pub use transformations::{
     AdaptiveGradientClip, AddDecayedWeights, AddNoise, AddNoiseState, BacktrackingLinesearchInfo, Centralize, Clip,
     ClipByBlockRms, ClipByGlobalNorm, Ema, EmaState, InitialGuessStrategy, KeepParametersNonnegative, LionMode,
-    MuonDimensionNumbers, MuonPreconditioning, NewtonSchulzCoefficients, NormalizeByUpdateNorm, PolyakVariant,
-    ReduceOnPlateau, ReduceOnPlateauState, Scale, ScaleByAdadelta, ScaleByAdadeltaState, ScaleByAdam, ScaleByAdamState,
-    ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad, ScaleByAmsgradState, ScaleByBacktrackingLinesearch,
-    ScaleByBacktrackingLinesearchState, ScaleByBelief, ScaleByDimuon, ScaleByDimuonState, ScaleByFactoredRms,
-    ScaleByFactoredRmsState, ScaleByLbfgs, ScaleByLbfgsState, ScaleByLion, ScaleByLionState, ScaleByMuon,
-    ScaleByMuonState, ScaleByNovoGrad, ScaleByNovoGradState, ScaleByOptimisticGradient, ScaleByOptimisticGradientState,
-    ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByPolyak, ScaleByRadam, ScaleByRms, ScaleByRmsState,
-    ScaleByRprop, ScaleByRpropState, ScaleByRss, ScaleByRssState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign,
-    ScaleBySm3, ScaleBySm3State, ScaleByStddev, ScaleByStddevState, ScaleByTrustRatio, ScaleByYogi,
-    ScaleByZoomLinesearch, ScaleByZoomLinesearchState, ScheduledWeightDecay, SetToZero, Trace, TraceState, ZeroNans,
-    ZeroNansState, ZoomLinesearchInfo, global_norm,
+    MuonDimensionNumbers, MuonPreconditioning, NewtonSchulzCoefficients, NormalizeByUpdateNorm, ObjectiveDispatch,
+    ObjectiveScalar, PolyakVariant, ReduceOnPlateau, ReduceOnPlateauState, Scale, ScaleByAdadelta,
+    ScaleByAdadeltaState, ScaleByAdam, ScaleByAdamState, ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad,
+    ScaleByAmsgradState, ScaleByBacktrackingLinesearch, ScaleByBacktrackingLinesearchState, ScaleByBelief,
+    ScaleByDimuon, ScaleByDimuonState, ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByLbfgs, ScaleByLbfgsState,
+    ScaleByLion, ScaleByLionState, ScaleByMuon, ScaleByMuonState, ScaleByNovoGrad, ScaleByNovoGradState,
+    ScaleByOptimisticGradient, ScaleByOptimisticGradientState, ScaleByParameterBlockNorm, ScaleByParameterBlockRms,
+    ScaleByPolyak, ScaleByRadam, ScaleByRms, ScaleByRmsState, ScaleByRprop, ScaleByRpropState, ScaleByRss,
+    ScaleByRssState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign, ScaleBySm3, ScaleBySm3State, ScaleByStddev,
+    ScaleByStddevState, ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLinesearch, ScaleByZoomLinesearchState,
+    ScheduledWeightDecay, SetToZero, Trace, TraceState, ZeroNans, ZeroNansState, ZoomLinesearchInfo, global_norm,
 };
 pub use wrappers::{
     ApplyEvery, ApplyEveryState, ApplyIfFinite, ApplyIfFiniteState, Conditional, ConditionalState, InjectLearningRate,
@@ -210,7 +210,8 @@ impl From<OptimizerError> for ProgramError {
 /// matrix.
 ///
 /// The blanket implementation covers host [arrays](ryft_core::Array) and tracers for staging and differentiation. Use
-/// this bound in generic code that needs the same operations.
+/// this bound in generic code that needs the same operations. Line searches also require
+/// [`Concretizable<bool>`](ryft_core::Concretizable). See [`ObjectiveDispatch`] for a generic example.
 pub trait OptimizerValue: ArrayOperations<Type = ArrayType, Domain: Fill<i32, Self>> {}
 
 impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain: Fill<i32, P> {}
@@ -337,6 +338,9 @@ pub trait Optimizer<P: Parameter> {
 /// A host [`Array`](ryft_core::Array) calls the function directly. For values that bind operations through a
 /// domain, Ryft traces the function with the loop body's array type. Let the closure infer its argument types
 /// or use a function generic over [`OptimizerValue`]. Use Ryft operations for effects that must run per trial.
+///
+/// The arguments borrow the supplied arrays until the arguments are dropped. If you replace `value` or `gradients`
+/// after a step, construct the arguments inside the call to [`Optimizer::update`] as in the [`Lbfgs`] example.
 ///
 /// A chain passes the same arguments to each transformation. [`Masked`] restricts gradients to the selected leaves and
 /// holds the other parameters fixed during trial evaluations.
@@ -599,7 +603,10 @@ type Objective<'o, S, Output> = dyn Fn(&S) -> Result<Output, OptimizerError> + '
 /// Distinguishes caller or callback inputs from values stored in optimizer state.
 #[derive(Copy, Clone)]
 enum ValidationSource {
+    /// A caller or objective supplied an invalid value.
     Input,
+
+    /// An optimizer state does not match the parameters or the configured transformation.
     State,
 }
 

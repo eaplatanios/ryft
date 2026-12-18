@@ -526,6 +526,11 @@ mod tests {
         let lion = ScaleByLion::new();
         test_scale_by_lion_with_beta1 => assert_eq!(lion.with_beta1(0.5).unwrap().beta1(), 0.5);
         test_scale_by_lion_with_beta2 => assert_eq!(lion.with_beta2(0.6).unwrap().beta2(), 0.6);
+        test_scale_by_lion_with_beta2_invalid => assert!(matches!(
+            lion.with_beta2(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta2` must be in `[0, 1)` but got `-1`",
+        ));
         test_scale_by_lion_with_mode =>
             assert_eq!(lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap().mode(), LionMode::Smooth { beta: 2.0 });
         test_scale_by_lion_with_mode_invalid => assert!(matches!(
@@ -645,6 +650,15 @@ mod tests {
             (0.1, 0.5, 1.2, 1e-6),
         );
         assert_eq!(rprop.maximum_step_size(), 50.0);
+    }
+
+    #[test]
+    fn test_scale_by_rprop_new_invalid_learning_rate() {
+        assert!(matches!(
+            ScaleByRprop::new(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`learning_rate` must be finite and non-negative but got `NaN`",
+        ));
     }
 
     check_optimizer_builders! {

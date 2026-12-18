@@ -22,10 +22,10 @@ use crate::{
 
 parameterized_state! {
     /// Tracks consecutive and total steps with non-finite gradients for [`ApplyIfFinite`]. Both counts include steps
-    /// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `S` start with
+    /// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `I` start with
     /// `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ApplyIfFiniteState<P, S> with family ApplyIfFiniteStateFamily {
+    pub struct ApplyIfFiniteState<P, I> with family ApplyIfFiniteStateFamily {
         /// Number of consecutive steps with non-finite gradients as a rank-0 `i32` array.
         not_finite_count: P,
 
@@ -36,11 +36,11 @@ parameterized_state! {
         total_not_finite_count: P,
 
         /// State of the wrapped optimizer.
-        inner_state: S,
+        inner_state: I,
     }
 }
 
-impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
+impl<P: Parameter, I> ApplyIfFiniteState<P, I> {
     /// Returns the number of consecutive steps with non-finite gradients as a rank-0 `i32` array. A step with finite
     /// gradients resets this count to zero.
     #[inline]
@@ -64,7 +64,7 @@ impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
 
     /// Returns the state of the wrapped optimizer.
     #[inline]
-    pub fn inner_state(&self) -> &S {
+    pub fn inner_state(&self) -> &I {
         &self.inner_state
     }
 }
@@ -248,12 +248,12 @@ impl<P: Parameter, I> ConditionalState<P, I> {
     }
 }
 
-/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. The wrapper preserves
-/// the previous inner state on skipped steps. The step count starts at zero and advances on every call.
+/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. The wrapper preserves the
+/// previous inner state on skipped steps. The step count starts at zero and advances on every call.
 ///
-/// Use [`Self::transform`] to pass incoming values through in their common data type with the inner updates.
-/// Use [`Self::mask`] to return zeros matching the shapes and data types of the inner updates. The inner optimizer
-/// computes a candidate update on every step.
+/// With [`Self::transform`], incoming values and inner updates share a [common data type](ryft_core::DataType::promoted)
+/// so both outcomes have one output type in a compiled step. With [`Self::mask`], each zero matches the corresponding
+/// inner update in shape and data type. The inner optimizer computes a candidate update on every step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conditional<O, C> {
     /// Optimizer that computes the candidate updates.
@@ -577,10 +577,28 @@ mod tests {
         let optimizer = Conditional::transform(Scale::new(2.0).unwrap(), EvenStep);
         assert_eq!(optimizer.inner(), &Scale::new(2.0).unwrap());
         assert_eq!(optimizer.condition(), &EvenStep);
+        assert!(optimizer.pass_through);
     }
 
     #[test]
-    fn test_conditional_transform_update() {
+    fn test_conditional_mask() {
+        let condition = EvenStep;
+        let optimizer = Conditional::mask(Scale::new(2.0).unwrap(), &condition);
+        assert!(!optimizer.pass_through);
+        assert_eq!(optimizer.condition().evaluate(&Array::scalar(0i32).unwrap()), Ok(Array::scalar(true).unwrap()));
+    }
+
+    #[test]
+    fn test_conditional_initialize() {
+        let optimizer = Conditional::mask(Trace::new(0.5).unwrap(), EvenStep);
+        assert_eq!(
+            state_paths(&optimizer),
+            vec!["$.step", "$.inner_state.trace[\"bias\"]", "$.inner_state.trace[\"weights\"]"],
+        );
+    }
+
+    #[test]
+    fn test_conditional_update_transform() {
         // Step `0` sets the trace to `2`. Step `1` passes the gradient `1` through without changing the trace, so step
         // `2` gives `1 + 0.5 · 2 = 2`.
         let optimizer = Conditional::transform(Trace::new(0.5).unwrap(), EvenStep);
@@ -620,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_transform_update_mixed_precision() {
+    fn test_conditional_update_transform_mixed_precision() {
         // Rounding the correction back to `bf16` would make the parameter negative. The next step passes the incoming
         // update through in the same precision as the correction.
         let optimizer = Conditional::transform(KeepParametersNonnegative, EvenStep);
@@ -643,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_transform_update_reference_trajectory() {
+    fn test_conditional_update_transform_reference_trajectory() {
         // Optax 9ecde04b:
         // `optax.transforms.conditionally_transform(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 == 0)`. The
         // gradients pass through unchanged at odd steps.
@@ -669,16 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_initialize() {
-        let optimizer = Conditional::mask(Trace::new(0.5).unwrap(), EvenStep);
-        assert_eq!(
-            state_paths(&optimizer),
-            vec!["$.step", "$.inner_state.trace[\"bias\"]", "$.inner_state.trace[\"weights\"]"],
-        );
-    }
-
-    #[test]
-    fn test_conditional_mask_update() {
+    fn test_conditional_update_mask() {
         let optimizer = Conditional::mask(Trace::new(0.5).unwrap(), EvenStep);
         let parameter = Array::scalar(0f32).unwrap();
         let arguments = UpdateArguments::new();
@@ -697,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_mask_update_mixed_precision() {
+    fn test_conditional_update_mask_mixed_precision() {
         // The zero on a masked step has the data type of the wrapped optimizer's update.
         let optimizer = Conditional::mask(KeepParametersNonnegative, EvenStep);
         let parameter = Array::scalar(1.005f32).unwrap();
@@ -713,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_mask_update_reference_trajectory() {
+    fn test_conditional_update_mask_reference_trajectory() {
         // Optax 9ecde04b:
         // `optax.transforms.conditionally_mask(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 == 0)`. The updates
         // are zero at odd steps.

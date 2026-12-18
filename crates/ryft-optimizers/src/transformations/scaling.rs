@@ -126,8 +126,8 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
         Ok(Self { count: initial_count(name, parameters)? })
     }
 
-    /// Evaluates the schedule once for the whole model at the current step. Incrementing the counter first
-    /// validates its type before a custom schedule can use it.
+    /// Evaluates the schedule once for the whole model at the current step. Incrementing the counter first validates
+    /// its type before a custom schedule can use it.
     pub(super) fn advance(self, schedule: &impl Schedule) -> Result<(P, Self), OptimizerError> {
         let count = increment_count(&self.count)?;
         let value = schedule.value(&self.count)?;
@@ -141,8 +141,8 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
 ///
 /// [`Optimizer::update`] evaluates the [`Schedule`] before incrementing the count, so the first step uses `0`. The
 /// schedule must return a rank-0 floating-point array or the update returns [`OptimizerError::InvalidConfiguration`]
-/// identifying `schedule_value`. [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is
-/// no parameter leaf from which to create the counter.
+/// identifying `schedule_value`. [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no
+/// parameter leaf from which to create the counter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySchedule<Factor: Schedule> {
     /// Source of the multiplier for each step.
@@ -201,15 +201,15 @@ impl<P: OptimizerValue, Factor: Schedule> Optimizer<P> for ScaleBySchedule<Facto
     }
 }
 
-/// Applies a scalar schedule value in each leaf's statistic precision, rounding once to the original data type.
+/// Multiplies each leaf by the rank-0 `factor` in the leaf's statistic precision and rounds once to its data type.
 pub(crate) fn scale_updates<P: OptimizerValue, S: Parameterized<P>>(
     mut updates: S,
     factor: &P,
 ) -> Result<S, OptimizerError> {
     for update in updates.parameters_mut() {
         let data_type = update.r#type().data_type();
-        let precision = statistic_data_type(data_type);
-        let scaled = Mul::mul(&convert_to(factor, precision)?, &convert_to(update, precision)?)?;
+        let statistic_type = statistic_data_type(data_type);
+        let scaled = Mul::mul(&convert_to(factor, statistic_type)?, &convert_to(update, statistic_type)?)?;
         *update = convert_to(&scaled, data_type)?;
     }
     Ok(updates)

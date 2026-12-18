@@ -73,22 +73,22 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
 }
 
 parameterized_state! {
-    /// Tracks the fast optimizer state `S` and the number of steps since [`Lookahead`] last synchronized the
-    /// parameters. Paths in `S` start with `$.fast_state`.
+    /// Tracks the fast optimizer state `I` and the number of steps since [`Lookahead`] last synchronized the
+    /// parameters. Paths in `I` start with `$.fast_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LookaheadState<P, S> with family LookaheadStateFamily {
+    pub struct LookaheadState<P, I> with family LookaheadStateFamily {
         /// State of the fast optimizer.
-        fast_state: S,
+        fast_state: I,
 
         /// Number of fast steps since the last synchronization as a rank-0 `i32` array.
         steps_since_synchronization: P,
     }
 }
 
-impl<P: Parameter, S> LookaheadState<P, S> {
+impl<P: Parameter, I> LookaheadState<P, I> {
     /// Returns the state of the fast optimizer.
     #[inline]
-    pub fn fast_state(&self) -> &S {
+    pub fn fast_state(&self) -> &I {
         &self.fast_state
     }
 
@@ -151,8 +151,8 @@ pub struct Lookahead<O> {
 }
 
 impl<O> Lookahead<O> {
-    /// Synchronizes the parameters every `synchronization_period` steps of `fast_optimizer`. The fast optimizer
-    /// keeps its state across synchronizations by default.
+    /// Synchronizes the parameters every `synchronization_period` steps of `fast_optimizer`. The fast optimizer keeps
+    /// its state across synchronizations by default.
     ///
     /// A `slow_step_size` of zero returns both sets to the previous slow values. A value of one accepts the fast
     /// proposal. Intermediate values interpolate, and finite values outside `[0, 1]` extrapolate.
@@ -166,7 +166,7 @@ impl<O> Lookahead<O> {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
                     "`synchronization_period` must be in `[1, {}]` but got `{synchronization_period}`",
-                    i32::MAX
+                    i32::MAX,
                 ),
             });
         }
@@ -239,10 +239,9 @@ impl<O> Lookahead<O> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::StructureMismatch`] if the gradient paths differ from those of either set of
-    /// parameters or an update has the wrong shape. The updates and both sets of parameters must be real floating-point
-    /// arrays. Errors from the fast optimizer, including reinitialization when enabled, and from array operations also
-    /// propagate.
+    /// Returns [`OptimizerError::StructureMismatch`] for mismatched paths or shapes. Returns
+    /// [`OptimizerError::InvalidConfiguration`] if any update or parameter has an unsupported data type. Errors from
+    /// the fast optimizer, including reinitialization when enabled, and from array operations also propagate.
     #[allow(clippy::type_complexity)]
     pub fn update<P: OptimizerValue, S: Parameterized<P>>(
         &self,
@@ -284,7 +283,7 @@ impl<O> Lookahead<O> {
             // Do not round a fixed endpoint through the other parameter's storage type or multiply an unused
             // proposal by zero. With unit weight the fast optimizer already supplies the desired update.
             let zero = current_slow.fill_like(0f64)?;
-            let (fast_at_sync, slow_at_sync) = if self.slow_step_size == 0.0 {
+            let (fast_at_synchronization, slow_at_synchronization) = if self.slow_step_size == 0.0 {
                 (Sub::sub(&current_slow, &current_fast)?, zero.clone())
             } else if self.slow_step_size == 1.0 {
                 let target = convert_to(&apply_update(path, fast, &update)?, precision)?;
@@ -307,8 +306,8 @@ impl<O> Lookahead<O> {
                 let target = convert_to(&convert_to(&target, slow.r#type().data_type())?, precision)?;
                 (Sub::sub(&target, &current_fast)?, Sub::sub(&target, &current_slow)?)
             };
-            let fast_update = synchronize.select(&fast_at_sync, &update)?;
-            let slow_update = synchronize.select(&slow_at_sync, &zero)?;
+            let fast_update = synchronize.select(&fast_at_synchronization, &update)?;
+            let slow_update = synchronize.select(&slow_at_synchronization, &zero)?;
 
             if let Some(reset_parameters) = &mut reset_parameters {
                 reset_parameters.push(apply_update(path, fast, &fast_update)?);
@@ -481,6 +480,44 @@ mod tests {
             optimizer.update(parameters.fast().clone(), state, &parameters, &arguments),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `slow` to be 1 but got 0",
+        ));
+    }
+
+    #[test]
+    fn test_lookahead_update_mismatched_fast_update_shape() {
+        struct ReshapeUpdate;
+
+        impl<P: OptimizerValue> Optimizer<P> for ReshapeUpdate {
+            type State<S: Parameterized<P>> = ();
+
+            fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<(), OptimizerError> {
+                let _ = parameters;
+                Ok(())
+            }
+
+            fn update<S: Parameterized<P>>(
+                &self,
+                mut gradients: S,
+                state: (),
+                parameters: &S,
+                arguments: &UpdateArguments<'_, P, S>,
+            ) -> Result<(S, ()), OptimizerError> {
+                let _ = (state, parameters, arguments);
+                for gradient in gradients.parameters_mut() {
+                    *gradient = gradient.reshape([1])?;
+                }
+                Ok((gradients, ()))
+            }
+        }
+
+        let optimizer = Lookahead::new(ReshapeUpdate, 1, 0.5).unwrap();
+        let parameter = Array::scalar(1f32).unwrap();
+        let parameters = LookaheadParameters::synchronized(parameter.clone());
+        let state = optimizer.initialize(&parameters).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter, state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the fast update at `$` to have shape `[]` but got `[1]`",
         ));
     }
 

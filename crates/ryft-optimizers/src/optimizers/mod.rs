@@ -122,12 +122,21 @@ impl OptionalWeightDecay {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<S, OptimizerError> {
-        // The preceding transformation already validated the inputs. Skip the extra traversal at zero decay.
-        if self.decay.rate() == 0.0 {
-            return Ok(updates);
-        }
-        Ok(self.decay.update(updates, (), parameters, arguments)?.0)
+        apply_weight_decay(&self.decay, updates, parameters, arguments)
     }
+}
+
+/// Adds weight decay after an earlier transformation has already validated the inputs.
+fn apply_weight_decay<P: OptimizerValue, S: Parameterized<P>>(
+    weight_decay: &AddDecayedWeights,
+    updates: S,
+    parameters: &S,
+    arguments: &UpdateArguments<'_, P, S>,
+) -> Result<S, OptimizerError> {
+    if weight_decay.rate() == 0.0 {
+        return Ok(updates);
+    }
+    Ok(weight_decay.update(updates, (), parameters, arguments)?.0)
 }
 
 #[cfg(test)]

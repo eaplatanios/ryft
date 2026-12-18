@@ -18,6 +18,7 @@ use ryft_core::{
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::rms::safe_divide_by_root;
+use crate::transformations::static_dimensions;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, filled_statistics,
     increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment, validate_decay_rate,
@@ -210,7 +211,7 @@ impl ScaleByFactoredRms {
             return Ok(None);
         }
 
-        let dimensions = static_dimensions("ScaleByFactoredRms", path, value)?;
+        let dimensions = static_dimensions("ScaleByFactoredRms", path, &value.r#type())?;
         let mut sorted_axes = (0..dimensions.len()).collect::<Vec<_>>();
         sorted_axes.sort_by_key(|&axis| dimensions[axis]);
         let (second_largest, largest) = (sorted_axes[sorted_axes.len() - 2], sorted_axes[sorted_axes.len() - 1]);
@@ -543,13 +544,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
         let accumulators = parameters
             .named_parameters()
             .map(|(path, parameter)| {
-                let dimensions = static_dimensions("ScaleBySm3", &path, parameter)?;
-                if dimensions.is_empty() {
-                    return Err(OptimizerError::StructureMismatch {
-                        message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
-                    });
-                }
-
+                let dimensions = sm3_dimensions(&path, parameter)?;
                 let rank = dimensions.len();
                 let zeros = (0..rank)
                     .map(|axis| {
@@ -599,7 +594,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
 
             // The state stores one vector per leaf in axis order. Broadcasting each segment along its own axis gives
             // every element the upper bound from each slice that contains it.
-            let dimensions = static_dimensions("ScaleBySm3", &path, &gradient)?;
+            let dimensions = sm3_dimensions(&path, &gradient)?;
             let rank = dimensions.len();
             if accumulator.r#type().shape() != &Shape::from([dimensions.iter().sum::<usize>()]) {
                 return Err(OptimizerError::StructureMismatch {
@@ -618,9 +613,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                     Some(minimum) => minimum.minimum(&axis_accumulator)?,
                 });
             }
-            let minimum = minimum.ok_or_else(|| OptimizerError::StructureMismatch {
-                message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
-            })?;
+            let minimum = minimum.unwrap();
 
             let weighted = if gradient_coefficient == 1.0 {
                 gradient.clone()
@@ -705,16 +698,15 @@ fn zero_reduction<P: OptimizerValue>(
     Ok(parameter.domain().fill(&outputs[0], 0i32)?)
 }
 
-/// Returns the static extents needed to select axes and size the statistics for the leaf at `path`.
-fn static_dimensions<P: OptimizerValue>(
-    optimizer: &str,
-    path: &ParameterPath,
-    value: &P,
-) -> Result<Vec<usize>, OptimizerError> {
-    let r#type = value.r#type();
-    r#type.static_dimensions().ok_or_else(|| OptimizerError::InvalidConfiguration {
-        message: format!("`{optimizer}` requires static shapes but got `{type}` at `{path}`"),
-    })
+/// Returns the static non-scalar extents required for SM3 accumulator axes.
+fn sm3_dimensions<P: OptimizerValue>(path: &ParameterPath, value: &P) -> Result<Vec<usize>, OptimizerError> {
+    let dimensions = static_dimensions("ScaleBySm3", path, &value.r#type())?;
+    if dimensions.is_empty() {
+        return Err(OptimizerError::InvalidConfiguration {
+            message: format!("`ScaleBySm3` requires leaves of rank 1 or higher but got rank 0 at `{path}`"),
+        });
+    }
+    Ok(dimensions)
 }
 
 #[cfg(test)]
@@ -785,15 +777,21 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_factored_rms_initialize_dynamic_shape() {
-        let parameter = dynamic_matrix();
+    fn test_scale_by_factored_rms_initialize_invalid_parameter_type() {
+        let parameters = vec![Array::vector(vec![1i32, 2]).unwrap()];
         assert!(matches!(
-            ScaleByFactoredRms::new().initialize(&parameter),
+            ScaleByFactoredRms::new().initialize(&parameters),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == format!(
-                    "`ScaleByFactoredRms` requires static shapes but got `{}` at `$`",
-                    parameter.r#type(),
-                ),
+                if message == "expected the parameter at `$[0]` to be a signed floating-point array but got `i32[2]`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_factored_rms_initialize_dynamic_shape() {
+        assert!(matches!(
+            ScaleByFactoredRms::new().initialize(&dynamic_matrix()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByFactoredRms` requires static shapes but got `f32[n, 2]` at `$`",
         ));
     }
 
@@ -910,29 +908,30 @@ mod tests {
         let (update, _) = factored.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
         assert_parity(&[update.elements::<f32>().unwrap()], &[[0.0, 0.0, 1.0, 1.0]]);
 
-        // The weight 2⁻²⁵ is lost in a subtraction from one in f32. The weight 2⁻¹⁶⁰ underflows in f32 altogether.
-        let optimizer = factored.with_epsilon(0.0).unwrap();
+        // The weight `2⁻²⁵` is lost in a subtraction from one in `f32`.
+        let unregularized = factored.clone().with_epsilon(0.0).unwrap();
+        let optimizer = unregularized.clone().with_decay_rate(25.0).unwrap();
+        let updates = vector_updates(&optimizer, &[0.0], &[&[0.0], &[1.0]]);
+        assert_parity(&updates, &[[0.0], [2f32.powf(12.5)]]);
+
+        // The weight `2⁻¹⁶⁰` does not fit in `f32` at all.
+        let optimizer = unregularized.clone().with_decay_rate(160.0).unwrap();
         let zero = Array::scalar(0f64).unwrap();
-        for exponent in [25.0, 160.0] {
-            let optimizer = optimizer.clone().with_decay_rate(exponent).unwrap();
-            let state = optimizer.initialize(&zero).unwrap();
-            let (_, state) = optimizer.update(zero.clone(), state, &zero, &UpdateArguments::new()).unwrap();
-            let (update, _) =
-                optimizer.update(Array::scalar(1f64).unwrap(), state, &zero, &UpdateArguments::new()).unwrap();
-            let expected = 2f64.powf(exponent / 2.0);
-            assert!((update.elements::<f64>().unwrap()[0] / expected - 1.0).abs() < 1e-12);
-        }
+        let state = optimizer.initialize(&zero).unwrap();
+        let (_, state) = optimizer.update(zero.clone(), state, &zero, &UpdateArguments::new()).unwrap();
+        let (update, _) =
+            optimizer.update(Array::scalar(1f64).unwrap(), state, &zero, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::scalar(2f64.powi(80)).unwrap());
 
         // The square 1e40 overflows in f32, but the contribution 1e40 / 32 fits.
-        let optimizer = optimizer.with_decay_rate(5.0).unwrap();
+        let optimizer = unregularized.with_decay_rate(5.0).unwrap();
         let updates = vector_updates(&optimizer, &[0.0], &[&[0.0], &[1e20]]);
         assert_parity(&updates, &[[0.0], [32f32.sqrt()]]);
 
         // Each square and row mean is about `1.69e38`, but the unscaled sum of three squares overflows.
-        let optimizer = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2);
         let gradient = Array::matrix(2, 3, vec![1.3e19f32; 6]).unwrap();
-        let state = optimizer.initialize(&gradient).unwrap();
-        let (update, state) = optimizer.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+        let state = factored.initialize(&gradient).unwrap();
+        let (update, state) = factored.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
         assert_parity(&[update.elements::<f32>().unwrap()], &[[1f32; 6]]);
         assert_parity(&[state.row_second_moments().elements::<f32>().unwrap()], &[[1.69e38f32; 2]]);
     }
@@ -1022,18 +1021,17 @@ mod tests {
         );
         assert!(matches!(
             Optimizer::<Array>::initialize(&ScaleBySm3::new(), &vec![Array::scalar(1.0f32).unwrap()]),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleBySm3` does not support rank-0 leaves",
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleBySm3` requires leaves of rank 1 or higher but got rank 0 at `$[0]`",
         ));
     }
 
     #[test]
     fn test_scale_by_sm3_initialize_dynamic_shape() {
-        let parameter = dynamic_matrix();
         assert!(matches!(
-            ScaleBySm3::new().initialize(&parameter),
+            ScaleBySm3::new().initialize(&dynamic_matrix()),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == format!("`ScaleBySm3` requires static shapes but got `{}` at `$`", parameter.r#type()),
+                if message == "`ScaleBySm3` requires static shapes but got `f32[n, 2]` at `$`",
         ));
     }
 
@@ -1109,7 +1107,11 @@ mod tests {
             Err(OptimizerError::StructureMismatch { message })
                 if message == "the SM3 accumulator length does not match the sum of the extents at `$`",
         ));
+    }
 
+    #[test]
+    fn test_scale_by_sm3_update_rank_zero() {
+        let sm3 = ScaleBySm3::new();
         // Restored state can contain a scalar with matching paths and shapes. It still has no accumulator axes.
         let scalar = Array::scalar(1.0f32).unwrap();
         let state = ScaleBySm3State {
@@ -1119,8 +1121,8 @@ mod tests {
         };
         assert!(matches!(
             sm3.update(scalar.clone(), state, &scalar, &UpdateArguments::new()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleBySm3` does not support rank-0 leaves",
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleBySm3` requires leaves of rank 1 or higher but got rank 0 at `$`",
         ));
     }
 

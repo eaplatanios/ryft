@@ -55,10 +55,15 @@ pub(crate) type BacktrackingLoop<'o, P, S> = Box<
 pub(crate) type ZoomLoop<'o, P, S> =
     Box<dyn Fn(&ScaleByZoomLinesearch, &S, ZoomTrial<P>) -> Result<ZoomTrial<P>, OptimizerError> + 'o>;
 
-/// Parameters, additional inputs and scalar result in the context that evaluates the objective.
+/// Trial parameters in the context that evaluates the objective.
 type Point<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Point;
+
+/// Extra inputs in the same context as the trial parameters.
 type Inputs<P, S, I> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Inputs;
-type Scalar<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Scalar;
+
+/// Scalar result of a line search objective for outer array type `P`, parameter structure `S` and extra inputs `I`.
+/// For a single array without extra inputs, use `ObjectiveScalar<P>`. See [`ObjectiveDispatch`].
+pub type ObjectiveScalar<P, S = P, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Scalar;
 
 /// An objective that depends on additional arrays from the enclosing step.
 type ObjectiveWithInputs<'o, P, S, I, Output> =
@@ -67,7 +72,7 @@ type ObjectiveWithInputs<'o, P, S, I, Output> =
 impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
     /// Supplies the scalar objective at each trial point for [`ScaleByBacktrackingLinesearch`]. Return a rank-0
     /// floating-point array. Use [`Self::with_objective_and_inputs`] to supply extra arrays.
-    pub fn with_objective(self, objective: &'o Objective<'o, Point<P, S>, Scalar<P, S>>) -> Self
+    pub fn with_objective(self, objective: &'o Objective<'o, Point<P, S>, ObjectiveScalar<P, S>>) -> Self
     where
         P::Dispatch: ObjectiveDispatch<P, S, (), Inputs = ()>,
     {
@@ -79,7 +84,7 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
     /// Use [`Self::with_value_and_gradient_inputs`] to supply extra arrays.
     pub fn with_value_and_gradient_function(
         self,
-        objective: &'o Objective<'o, Point<P, S>, (Scalar<P, S>, Point<P, S>)>,
+        objective: &'o Objective<'o, Point<P, S>, (ObjectiveScalar<P, S>, Point<P, S>)>,
     ) -> Self
     where
         P::Dispatch: ObjectiveDispatch<P, S, (), Inputs = ()>,
@@ -91,7 +96,7 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
     pub fn with_objective_and_inputs<I>(
         self,
         inputs: &'o I,
-        objective: &'o ObjectiveWithInputs<'o, P, S, I, Scalar<P, S, I>>,
+        objective: &'o ObjectiveWithInputs<'o, P, S, I, ObjectiveScalar<P, S, I>>,
     ) -> Self
     where
         P::Dispatch: ObjectiveDispatch<P, S, I>,
@@ -132,7 +137,7 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
     pub fn with_value_and_gradient_inputs<I>(
         self,
         inputs: &'o I,
-        objective: &'o ObjectiveWithInputs<'o, P, S, I, (Scalar<P, S, I>, Point<P, S, I>)>,
+        objective: &'o ObjectiveWithInputs<'o, P, S, I, (ObjectiveScalar<P, S, I>, Point<P, S, I>)>,
     ) -> Self
     where
         P::Dispatch: ObjectiveDispatch<P, S, I>,
@@ -143,6 +148,32 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
 
 /// Selects the trial values used by an objective. Host arrays call the Rust function directly. Values whose
 /// operations bind through a domain use the domain's bounded loop, including under differentiation and compilation.
+///
+/// For a single array, the trial point and the scalar result have the same type. Use [`ObjectiveScalar`] to name
+/// it in generic code. Both searches require [`Concretizable`] for `bool` so host arrays can stop after a successful
+/// trial.
+///
+/// ```
+/// # use ryft_core::{Array, Concretizable, Mul, Neg};
+/// # use ryft_optimizers::{
+/// #     ObjectiveDispatch, ObjectiveScalar, Optimizer, OptimizerError, OptimizerValue, ScaleByBacktrackingLinesearch,
+/// #     UpdateArguments,
+/// # };
+/// fn step<P: OptimizerValue + Concretizable<bool>>(x: &P, value: &P, gradient: &P) -> Result<P, OptimizerError>
+/// where
+///     P::Dispatch: ObjectiveDispatch<P, P, (), Inputs = (), Point = ObjectiveScalar<P>, Scalar: OptimizerValue>,
+/// {
+///     let search = ScaleByBacktrackingLinesearch::new(10);
+///     let arguments = UpdateArguments::new()
+///         .with_value(value)
+///         .with_gradients(gradient)
+///         .with_objective(&|x| Ok(Mul::mul(x, x)?));
+///     Ok(search.update(Neg::neg(gradient)?, search.initialize(x)?, x, &arguments)?.0)
+/// }
+/// # let x = Array::scalar(1f32).unwrap();
+/// # let gradient = Array::scalar(2f32).unwrap();
+/// # assert_eq!(step(&x, &x, &gradient).unwrap(), Array::scalar(-1.6f32).unwrap());
+/// ```
 pub trait ObjectiveDispatch<P: Parameter, S, I>: ValueDispatch {
     /// Leaf type in the objective.
     type Scalar;
@@ -838,7 +869,7 @@ pub struct ScaleByZoomLinesearch {
 }
 
 impl ScaleByZoomLinesearch {
-    /// Sets a budget of `maximum_linesearch_steps` evaluations across both phases. The search starts with
+    /// Sets a budget of `maximum_linesearch_steps` trials across both phases. The search starts with
     /// [`InitialGuessStrategy::Keep`] and doubles the step while looking for a bracket. See [`ScaleByZoomLinesearch`]
     /// for the default tolerances.
     ///
@@ -1350,8 +1381,13 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub(crate) struct SearchLine<P: Parameter> {
+    /// Paths in parameter order, including fixed leaves once the search expands to the full model.
     paths: Vec<ParameterPath>,
+
+    /// Starting values in the same order as `paths`.
     parameters: Vec<P>,
+
+    /// Direction for the varying leaves only, in the order of `selected` when present.
     updates: Vec<P>,
 
     /// Positions of the varying leaves in the full model when the search runs inside a mask or partition.
@@ -1414,10 +1450,19 @@ impl<P: OptimizerValue> SearchLine<P> {
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub(crate) struct BacktrackingTrial<P: Parameter> {
+    /// Trial points lie on this line.
     line: SearchLine<P>,
+
+    /// Whether another trial is needed if the budget allows it.
     active: P,
+
+    /// Directional derivative at the starting point.
     slope: P,
+
+    /// Initial objective value multiplied by one plus the relative tolerance.
     relative_value: P,
+
+    /// Last trial, even if it failed the sufficient decrease condition.
     result: ScaleByBacktrackingLinesearchState<P>,
 }
 
@@ -1425,17 +1470,40 @@ pub(crate) struct BacktrackingTrial<P: Parameter> {
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub(crate) struct ZoomTrial<P: Parameter> {
+    /// Trial points lie on this line.
     line: SearchLine<P>,
+
+    /// Whether another trial is needed if the budget allows it.
     active: P,
+
+    /// Whether to refine the bracket instead of extending the search.
     bracketed: P,
+
+    /// Interpolation data used once the search has a bracket.
     interval: ZoomInterval<P>,
+
+    /// Step size at the last trial, initially zero.
     previous_step_size: P,
+
+    /// Objective value at the previous step size.
     previous_value: P,
+
+    /// Directional derivative at the previous step size.
     previous_slope: P,
+
+    /// Objective value at the starting point.
     initial_value: P,
+
+    /// Directional derivative at the starting point.
     initial_slope: P,
+
+    /// Largest absolute slope that satisfies the curvature condition.
     curvature_bound: P,
+
+    /// Step size for the first trial.
     step_size_guess: P,
+
+    /// Best point retained so far, which can differ from the last trial.
     result: ScaleByZoomLinesearchState<P, Vec<P>>,
 }
 
@@ -1480,8 +1548,8 @@ impl<P: OptimizerValue> ZoomInterval<P> {
         }
     }
 
-    /// Estimates an interior minimum from the bracket. The second trial can only use a new bracket with two points.
-    /// Later trials may also use the displaced point for a cubic fit.
+    /// Estimates an interior minimum from the bracket. A new bracket uses its low endpoint as the cubic reference,
+    /// so the cubic fit degenerates and the first refinement uses a quadratic fit or bisection.
     fn middle(&self) -> Result<P, OptimizerError> {
         let delta = Sub::sub(&self.high, &self.low)?.abs()?;
         let left = self.high.minimum(&self.low)?;
@@ -1791,6 +1859,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_backtracking_linesearch_update_early_exit() {
+        // For `x²` at `x = 1`, a step of `1` leaves the value unchanged and a step of `0.5` reaches zero.
         let search = ScaleByBacktrackingLinesearch::new(10).with_decrease_factor(0.5).unwrap();
         let x = Array::scalar(1f32).unwrap();
         let gradient = Array::scalar(2f32).unwrap();
@@ -1808,7 +1877,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_backtracking_linesearch_update_staged() {
-        let search = ScaleByBacktrackingLinesearch::new(10).with_decrease_factor(0.5).unwrap();
+        let search = ScaleByBacktrackingLinesearch::new(2).with_decrease_factor(0.5).unwrap();
 
         // The scale in `f(x) = scale · x²` is an input to the enclosing program.
         let inputs = (Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap());
@@ -1827,9 +1896,19 @@ mod tests {
             inputs.clone(),
         )
         .unwrap();
-        assert!(program.instructions().iter().any(|i| matches!(i.operation(), ArrayOperation::While(_))));
+        assert!(
+            program
+                .instructions()
+                .iter()
+                .any(|instruction| matches!(instruction.operation(), ArrayOperation::While(_)))
+        );
         let (update, state) = program.interpret(inputs).unwrap();
         assert_eq!(update, Array::scalar(-1f32).unwrap());
+        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+
+        // At scale 8 even the second retry misses sufficient decrease. The budget includes the initial trial.
+        let (update, state) = program.interpret((Array::scalar(1f32).unwrap(), Array::scalar(8f32).unwrap())).unwrap();
+        assert_eq!(update, Array::scalar(-4f32).unwrap());
         assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
     }
 
@@ -1957,6 +2036,7 @@ mod tests {
                 if message == "`maximum_backtracking_steps` must be less than `2147483647` but got `2147483647`",
         ));
 
+        // A restored learning rate must be a scalar even when the model has a single vector leaf.
         let mut malformed = state.clone();
         malformed.learning_rate = Array::vector(vec![1f32]).unwrap();
         assert!(matches!(
@@ -2149,8 +2229,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_zoom_linesearch_update_derivative() {
-        // The quadratic interpolation chooses `0.5`, giving the update `−x`. Subsequent unused fits must not
-        // introduce a non-finite derivative.
+        // For the direction `−2x`, quadratic interpolation chooses `0.5`, so the update `−x` has derivative `−1`.
         let search = ScaleByZoomLinesearch::new(4).unwrap();
         let (update, derivative) = differentiate_at(Array::scalar(1f64).unwrap())
             .value_and_gradient(|x| {
@@ -2164,7 +2243,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(update, Array::scalar(-1f64).unwrap());
-        assert_eq!(derivative, update);
+        assert_eq!(derivative, Array::scalar(-1f64).unwrap());
     }
 
     #[test]
@@ -2176,7 +2255,7 @@ mod tests {
             Ok((Mul::mul(&difference, &difference)?, Add::add(&difference, &difference)?))
         }
 
-        let search = ScaleByZoomLinesearch::new(5).unwrap();
+        let search = ScaleByZoomLinesearch::new(3).unwrap();
         let inputs = (Array::scalar(3f64).unwrap(), Array::scalar(2f64).unwrap());
         let (_, program) = trace(
             |inputs| {
@@ -2195,11 +2274,23 @@ mod tests {
             inputs.clone(),
         )
         .unwrap();
-        assert!(program.instructions().iter().any(|i| matches!(i.operation(), ArrayOperation::While(_))));
+        assert!(
+            program
+                .instructions()
+                .iter()
+                .any(|instruction| matches!(instruction.operation(), ArrayOperation::While(_)))
+        );
         let (update, (dx, dtarget)) = program.interpret(inputs).unwrap();
         assert_eq!(update, Array::scalar(-1f64).unwrap());
-        assert_eq!(dx, update);
+        assert_eq!(dx, Array::scalar(-1f64).unwrap());
         assert_eq!(dtarget, Array::scalar(1f64).unwrap());
+
+        // Reversing the inputs makes the direction uphill. Three trials at `1`, `0.5` and `0.25` exhaust the
+        // budget, leaving a constant update from the last bisection.
+        let (update, derivatives) =
+            program.interpret((Array::scalar(2f64).unwrap(), Array::scalar(3f64).unwrap())).unwrap();
+        assert_eq!(update, Array::scalar(-0.5f64).unwrap());
+        assert_eq!(derivatives, (Array::scalar(0f64).unwrap(), Array::scalar(0f64).unwrap()));
     }
 
     #[test]
@@ -2495,6 +2586,7 @@ mod tests {
                                which was not provided",
         ));
 
+        // A restored learning rate must be a scalar even when the model has a single vector leaf.
         let mut malformed = state.clone();
         malformed.learning_rate = Array::vector(vec![1f32]).unwrap();
         let complete = UpdateArguments::new()

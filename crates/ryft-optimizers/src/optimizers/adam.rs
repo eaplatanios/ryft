@@ -21,7 +21,7 @@
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
 use crate::macros::{adam_builders, parameterized_state};
-use crate::optimizers::OptionalWeightDecay;
+use crate::optimizers::{OptionalWeightDecay, apply_weight_decay};
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, ScaleByAdam, ScaleByAdamState, ScaleByAdamax,
     ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad, ScaleByAmsgradState, ScaleByBelief, ScaleByOptimisticGradient,
@@ -1235,9 +1235,8 @@ impl<P: Parameter, S> AdanState<P, S> {
 /// uₜ = −ηₜ · ((m̂ₜ + (1 − β₂) · v̂ₜ) / (√(n̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// The difference enters the squared term and the numerator with Optax's coefficient `1 − β₂`. The paper and
-/// the authors' implementation use `β₂` for those terms. See [`ScaleByAdan`] for the equations and source links.
-///
+/// Optax uses `1 − β₂` to scale the difference in the squared term and its average in the numerator. The paper and the
+/// authors' implementation use `β₂` in both places. See [`ScaleByAdan`] for the source links.
 ///
 /// The defaults are `β₁ = 0.98`, `β₂ = 0.92`, and `β₃ = 0.99`. Both stability terms default to `1e-8`, with `ε̄` inside
 /// the square root and `ε` outside. The standalone [`ScaleByAdan::new`] defaults to `ε̄ = 0`.
@@ -1384,10 +1383,8 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adan<LearningRa
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let (gradients, data_types) = promote_gradients(gradients)?;
-        let (mut updates, adan) = self.adan.update(gradients, state.adan, parameters, arguments)?;
-        if self.weight_decay.rate() != 0.0 {
-            (updates, ()) = self.weight_decay.update(updates, (), parameters, arguments)?;
-        }
+        let (updates, adan) = self.adan.update(gradients, state.adan, parameters, arguments)?;
+        let updates = apply_weight_decay(&self.weight_decay, updates, parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
         Ok((restore_precision(updates, &data_types)?, AdanState { adan, learning_rate }))
@@ -1402,7 +1399,7 @@ parameterized_state! {
         /// Uncorrected moments and step count for [`ScaleByAdam`].
         adam: ScaleByAdamState<P, S>,
 
-        /// Previous Adam direction and first-step flag for [`ScaleByOptimisticGradient`].
+        /// Previous Adam direction and first step flag for [`ScaleByOptimisticGradient`].
         optimistic: ScaleByOptimisticGradientState<P, S>,
 
         /// Step count for the learning rate [`Schedule`].
@@ -1452,8 +1449,8 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 /// leaves the optimism coefficient `β` unchanged.
 ///
 /// The defaults are `α = β = 1`, `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8` outside the square root, and `ε̄ = 0` inside.
-/// To change the decay rates while keeping Nesterov momentum, start from `optimizer.adam().clone()` and pass the
-/// adjusted configuration to [`Self::with_adam`]. Passing [`ScaleByAdam::new`] gives `m̂ₜ = mₜ / (1 − β₁ᵗ)`.
+/// Set either decay rate with [`Self::with_beta1`] or [`Self::with_beta2`]. Passing a fresh [`ScaleByAdam::new`] to
+/// [`Self::with_adam`] disables Nesterov momentum, giving `m̂ₜ = mₜ / (1 − β₁ᵗ)`.
 ///
 /// # References
 ///
@@ -1483,8 +1480,10 @@ impl<LearningRate: Schedule> OptimisticAdam<LearningRate> {
         }
     }
 
-    /// Replaces the entire Adam configuration. [`ScaleByAdam::new`] disables Nesterov momentum. To adjust one setting,
-    /// start from `optimizer.adam().clone()`.
+    adam_builders!(adam);
+
+    /// Replaces the entire Adam configuration. A fresh [`ScaleByAdam::new`] disables Nesterov momentum. Use the
+    /// individual builders, such as [`Self::with_beta1`], to change a single setting.
     #[inline]
     pub fn with_adam(mut self, adam: ScaleByAdam) -> Self {
         self.adam = adam;
@@ -1563,18 +1562,15 @@ mod tests {
 
     use crate::macros::check_optimizer_builders;
     use crate::optimizers::tests::assert_non_root_decay;
-    use crate::tests::{
-        assert_parity, assert_parity_with_tolerance, parity_updates, state_paths, vector_updates,
-        vector_updates_with_state,
-    };
+    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
     use crate::{LinearSchedule, apply_updates};
 
     use super::*;
 
+    /// Learning rate at which premature rounding changes the second update for each rule under test.
     const ROUNDING_LEARNING_RATE: f64 = 0.083;
 
-    /// At [`ROUNDING_LEARNING_RATE`], premature rounding changes the second update for each rule under test. Compare
-    /// two leaves whose gradients have the same values in different precisions.
+    /// Compares two leaves whose gradients have the same values in different precisions.
     fn assert_rounds_once(optimizer: &impl Optimizer<Array>) {
         let parameter = Array::scalar(0f32).unwrap();
         let parameters = (parameter.clone(), parameter);
@@ -2695,6 +2691,21 @@ mod tests {
 
     check_optimizer_builders! {
         let optimizer = OptimisticAdam::new(0.1f64);
+        test_optimistic_adam_with_beta1 =>
+            assert_eq!(optimizer.with_beta1(0.5).unwrap().adam().beta1(), 0.5);
+        test_optimistic_adam_with_beta2 => {
+            let expected = optimizer.adam().clone().with_beta2(0.6).unwrap();
+            assert_eq!(optimizer.with_beta2(0.6).unwrap().adam(), &expected);
+        };
+        test_optimistic_adam_with_epsilon =>
+            assert_eq!(optimizer.with_epsilon(1e-6).unwrap().adam().epsilon(), 1e-6);
+        test_optimistic_adam_with_epsilon_root =>
+            assert_eq!(optimizer.with_epsilon_root(1e-4).unwrap().adam().epsilon_root(), 1e-4);
+        test_optimistic_adam_with_first_moment_data_type => assert_eq!(
+            optimizer.with_first_moment_data_type(DataType::BF16).unwrap().adam().first_moment_data_type(),
+            Some(DataType::BF16),
+        );
+        test_optimistic_adam_with_nesterov => assert!(!optimizer.with_nesterov(false).adam().nesterov());
         test_optimistic_adam_with_adam => assert!(!optimizer.with_adam(ScaleByAdam::new()).adam().nesterov());
         test_optimistic_adam_with_alpha => assert_eq!(optimizer.with_alpha(0.5).unwrap().optimistic().alpha(), 0.5);
         test_optimistic_adam_with_beta => assert_eq!(optimizer.with_beta(2.0).unwrap().optimistic().beta(), 2.0);
@@ -2776,9 +2787,13 @@ mod tests {
         assert_parity(&parity_updates(&OptimisticAdam::new(0.1)), &OPTIMISTIC_ADAM);
 
         // With stronger extrapolation, subtracting nearly equal terms amplifies any error in Adam's bias correction.
-        // These values evaluate the recurrence above in `f64` before rounding each update to `f32`.
+        // Evaluating the documented recurrence in Python's `float` gives these reference values rounded to `f32`.
         let optimizer = OptimisticAdam::new(0.1).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         let updates = vector_updates(&optimizer, &[0.5], &[&[0.1], &[-0.05], &[0.3], &[0.2]]);
-        assert_parity_with_tolerance(&updates, &[[-0.0736842], [0.3359527], [-0.30152074], [-0.008370231]], 0.0);
+        assert_eq!(updates.len(), 4);
+        assert!((updates[0][0] + 0.0736842).abs() < f32::EPSILON);
+        assert!((updates[1][0] - 0.3359527).abs() < f32::EPSILON);
+        assert!((updates[2][0] + 0.30152074).abs() < f32::EPSILON);
+        assert!((updates[3][0] + 0.008370231).abs() < f32::EPSILON);
     }
 }

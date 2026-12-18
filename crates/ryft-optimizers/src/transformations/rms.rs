@@ -1550,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adadelta_update_with_vanishing_epsilon() {
+    fn test_scale_by_adadelta_update_with_unrepresentable_epsilon() {
         let adadelta = ScaleByAdadelta::new().with_epsilon(1e-50).unwrap();
         let gradient = Array::scalar(0f32).unwrap();
         let state = adadelta.initialize(&gradient).unwrap();
@@ -1558,6 +1558,14 @@ mod tests {
             adadelta.update(gradient.clone(), state, &gradient, &UpdateArguments::new()),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` `1e-50` rounds to `0` in `f32`",
+        ));
+
+        let adadelta = adadelta.with_epsilon(1e300).unwrap();
+        let state = adadelta.initialize(&gradient).unwrap();
+        assert!(matches!(
+            adadelta.update(gradient.clone(), state, &gradient, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` `1e300` rounds to `inf` in `f32`",
         ));
     }
 
@@ -1617,19 +1625,13 @@ mod tests {
 
     #[test]
     fn test_scale_by_novo_grad_new() {
-        let novo_grad = ScaleByNovoGrad::new();
+        let scale = ScaleByNovoGrad::new();
         assert_eq!(
-            (
-                novo_grad.beta1(),
-                novo_grad.beta2(),
-                novo_grad.epsilon(),
-                novo_grad.epsilon_root(),
-                novo_grad.weight_decay()
-            ),
+            (scale.beta1(), scale.beta2(), scale.epsilon(), scale.epsilon_root(), scale.weight_decay()),
             (0.9, 0.25, 1e-8, 0.0, 0.0),
         );
-        assert_eq!(novo_grad.first_moment_data_type(), None);
-        assert_eq!(ScaleByNovoGrad::default(), novo_grad);
+        assert_eq!(scale.first_moment_data_type(), None);
+        assert_eq!(ScaleByNovoGrad::default(), scale);
     }
 
     check_optimizer_builders! {
