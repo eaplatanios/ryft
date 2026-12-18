@@ -539,8 +539,8 @@ impl ParameterHandler for XlaArrayHandler {
 /// needs no announcement.
 ///
 /// The coordination service keeps one entry per participant per round until it shuts down. This includes rounds that
-/// decide to skip a checkpoint. Each process also keeps one round counter per distinct key. The runtime's key-value
-/// store cannot overwrite or delete entries. For long jobs that need bounded storage, supply a [`ProcessBarrier`] that
+/// decide to skip a checkpoint. Each process also keeps one round counter per distinct key. Ryft's bindings do not
+/// expose XLA's key deletion function. For long jobs that need bounded storage, supply a [`ProcessBarrier`] that
 /// reclaims contributions after every participant has read them. Restarting a barrier on the same runtime requires a
 /// fresh [attempt identifier](MultiprocessingOptions::with_attempt_id) on every process.
 ///
@@ -1273,8 +1273,8 @@ mod tests {
                 }
                 #[cfg(feature = "object-store")]
                 {
-                    // Half the write budget holds a multipart upload. Safetensors uses the remaining six bytes
-                    // to assemble each output range, which can include the end of one row and the start of the next.
+                    // Half the write budget holds a multipart upload. Safetensors uses the remaining six bytes to
+                    // assemble each output range, which can include the end of one row and the start of the next.
                     let path = storage.join(format.name());
                     let limits = MemoryLimits::new().with_write_bytes(12).with_read_bytes(6).with_transfer_bytes(4);
                     let (send, reports) = sync_channel(1);
@@ -1683,7 +1683,7 @@ mod tests {
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(response.cancel(), Cancellation::Requested);
         release.send(()).unwrap();
-        assert_eq!(response.result(Some(Duration::from_secs(10))).map(|_| ()), Err(CheckpointError::Cancelled));
+        assert_eq!(response.result(Some(Duration::from_secs(10))).map(|_| ()), Err(CheckpointError::Canceled));
     }
 
     #[test]

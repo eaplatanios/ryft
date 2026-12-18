@@ -75,8 +75,8 @@ pub(crate) fn publish(
     Ok(target)
 }
 
-/// Reclaims obsolete versions after all readers and writers have stopped. Never removes the generation referenced by
-/// the current published record. A retry can finish an interrupted cleanup.
+/// Reclaims obsolete versions after all readers and writers have stopped. Never removes the generation referenced
+/// by the current published record. A retry can finish an interrupted cleanup.
 ///
 /// # Errors
 ///

@@ -139,17 +139,10 @@ fn measure(
 
         let timings = [("save", save_caller, save_total), ("load", load_caller, load_total)];
         for (operation, caller, total) in timings {
-            println!(
-                "{},{},{},{},{},{},{},{:.2}",
-                name,
-                count,
-                elements,
-                run,
-                operation,
-                caller.as_micros(),
-                total.as_micros(),
-                payload / total.as_secs_f64(),
-            );
+            let throughput = payload / total.as_secs_f64();
+            let caller = caller.as_micros();
+            let total = total.as_micros();
+            println!("{name},{count},{elements},{run},{operation},{caller},{total},{throughput:.2}");
         }
     }
 

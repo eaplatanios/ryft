@@ -66,8 +66,8 @@
 //!
 //! [`CheckpointerOptions`] lets you choose [when to save](management#choosing-when-to-save) separately from
 //! [which checkpoints to keep](management#choosing-which-checkpoints-to-keep). Each saved step has its own directory
-//! under `run`, named by [`StepNameFormat`]. [`StepMetadata`] describes one step, while [`RootMetadata`] applies to the
-//! whole run.
+//! under `run`, named by [`StepNameFormat`]. [`StepMetadata`] describes one step, while [`RootMetadata`] applies to
+//! the whole run.
 //!
 //! # What a Checkpoint Contains
 //!
@@ -82,16 +82,16 @@
 //!     └── parameters.safetensors
 //! ```
 //!
-//! The weights and counter share one file. To see their paths, shapes and data types without reading the arrays, call
-//! [`Context::state_metadata`]. Here the [`CheckpointableInspector`] is a [`ParameterizedHandler`]. It reads
+//! The weights and counter share one file. To see their paths, shapes and data types without reading the arrays,
+//! call [`Context::state_metadata`]. Here the [`CheckpointableInspector`] is a [`ParameterizedHandler`]. It reads
 //! [`ParameterizedMetadata`] from `state/_METADATA`, with one [`ParameterMetadata`] entry per parameter. Open
 //! `parameters.safetensors` to get the [`ArrayDescriptor`] for each stored array, including its byte range.
 //!
 //! Use [`checkpointables_metadata`] to list the saved names and their handlers. It reads the
 //! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps, metrics and custom
-//! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it
-//! holds a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name.
-//! Use [`Context::inspect_checkpointables`] to inspect several entries from one checkpoint record.
+//! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it holds
+//! a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name. Use
+//! [`Context::inspect_checkpointables`] to inspect several entries from one checkpoint record.
 //!
 //! Suppose you only need the weights for inference. By default, [`ParameterizedHandler`] expects a type
 //! for every array, including the counter. To request the vector alone, pass [`ParameterizedOptions`] to
@@ -131,9 +131,9 @@
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
 //!
 //! To save one layer at a time, start a [session](Context::begin_save) and call [`CheckpointSession::save_parameters`]
-//! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`]. Both
-//! publish all changes together when you call [`CheckpointSession::finalize`]. An in-place edit switches the checkpoint
-//! record to a new generation. Readers that opened the old record keep their files until you explicitly
+//! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`].
+//! Both publish all changes together when you call [`CheckpointSession::finalize`]. An in-place edit switches the
+//! checkpoint record to a new generation. Readers that opened the old record keep their files until you explicitly
 //! [clean up](Context::cleanup_generations) after they finish.
 //!
 //! # Saving and Loading in the Background
@@ -198,9 +198,10 @@
 //!
 //! # Importing Released Weights
 //!
-//! Open a single safetensors file with `SafetensorsCheckpoint`, a set of shards with `IndexedSafetensorsCheckpoint` or
-//! a Zarr group with `ZarrCheckpoint`. Each implements [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`]
-//! without Ryft's checkpoint metadata. A [`Manifest`] can check the files and arrays against a specific release.
+//! Open a single safetensors file with `SafetensorsCheckpoint`, a set of shards with `IndexedSafetensorsCheckpoint`
+//! or a Zarr group with `ZarrCheckpoint`. Each implements [`ArrayCheckpoint`], so you can inspect each
+//! [`ArrayDescriptor`] without Ryft's checkpoint metadata. A [`Manifest`] can check the files and arrays against a
+//! specific release.
 //!
 //! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
 //! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to

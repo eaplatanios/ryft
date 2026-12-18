@@ -32,9 +32,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::filesystems::PENDING_SUFFIX;
 use crate::generations::GENERATIONS;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
 use crate::{
     AsyncResponse, CheckpointError, CheckpointOperation, CheckpointPath, CheckpointableSaver, Context,
     MultiprocessingOptions, PersistedCheckpointMetadata, PublicationMode,
@@ -132,8 +133,9 @@ impl SaveOptions {
 ///
 /// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
 /// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`],
-/// [`COMMIT_SUCCESS_FILE`] and `_ryft_generations` are invalid. Reserved names ignore ASCII case. Names must also be
-/// unique after lowercasing, so `Config` and `config` cannot collide when moving a checkpoint between file systems.
+/// [`COMMIT_SUCCESS_FILE_NAME`], `_ryft_generations` and names ending in `.ryft-pending` are invalid. Reserved names
+/// ignore ASCII case. Names must also be unique after lowercasing, so `Config` and `config` cannot collide when moving
+/// a checkpoint between file systems.
 #[derive(Default)]
 pub struct Checkpointables<'o> {
     /// Names paired with their values and savers in the order in which handlers run.
@@ -166,12 +168,9 @@ impl<'o> Checkpointables<'o> {
         self.entries.iter().map(|(name, _)| name.as_str())
     }
 
-    /// Maps each checkpointable name to the handler name recorded in [`PersistedCheckpointMetadata`].
-    fn handlers(&self) -> BTreeMap<String, String> {
-        self.entries
-            .iter()
-            .map(|(name, checkpointable)| (name.clone(), checkpointable.handler_name()))
-            .collect()
+    /// Lists names and handlers in insertion order, including duplicates until validation.
+    fn handlers(&self) -> impl Iterator<Item = (String, String)> {
+        self.entries.iter().map(|(name, checkpointable)| (name.clone(), checkpointable.handler_name()))
     }
 
     /// Checks the [name restrictions](Self) before a save can alter the destination.
@@ -355,7 +354,7 @@ impl<H> Context<H> {
     ///     disabled or a collision at the temporary path.
     ///   - [`CheckpointError::Io`] reports file system failures and [`CheckpointError::Barrier`] reports
     ///     synchronization failures, including an error reported by a peer. Errors from local handlers propagate.
-    ///   - [`CheckpointError::Cancelled`] indicates that a participant canceled its save before publication.
+    ///   - [`CheckpointError::Canceled`] indicates that a participant canceled its save before publication.
     ///   - [`CheckpointError::Recovery`] preserves both the original error and a subsequent cleanup failure.
     #[inline]
     pub fn save_checkpointables<P: Into<CheckpointPath>>(
@@ -425,7 +424,7 @@ impl<H> Context<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
-        self.write_entries(directory, checkpointables, options, false, None::<fn(&_, &_) -> _>)
+        self.write_entries(directory, checkpointables, options, false, None::<fn(&_, &mut _) -> _>)
     }
 
     /// Finishes the first mount without closing cancellation. Readers still need a verified snapshot announcement.
@@ -435,7 +434,7 @@ impl<H> Context<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
-        self.write_entries(directory, checkpointables, options, true, None::<fn(&_, &_) -> _>)
+        self.write_entries(directory, checkpointables, options, true, None::<fn(&_, &mut _) -> _>)
     }
 
     /// Lets the primary verify all entries in the working directory before the writers vote to publish. The metadata
@@ -445,7 +444,7 @@ impl<H> Context<H> {
         directory: CheckpointPath,
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
-        before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+        before_commit: impl FnOnce(&CheckpointPath, &mut PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         self.write_entries(directory, checkpointables, options, false, Some(before_commit))
     }
@@ -459,7 +458,7 @@ impl<H> Context<H> {
         options: &SaveOptions,
         staging: bool,
         before_commit: Option<
-            impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+            impl FnOnce(&CheckpointPath, &mut PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
         >,
     ) -> Result<(), CheckpointError> {
         let operation_context = directory.context();
@@ -485,7 +484,7 @@ impl<H> Context<H> {
                     message: format!("the file system of `{directory}` does not support atomic renames"),
                 });
             }
-            operation_context.check_cancellation()
+            operation_context.validate_not_canceled()
         });
 
         multiprocessing.agree(&format!("save_start:{directory}"), validated, recorder)?;
@@ -512,15 +511,15 @@ impl<H> Context<H> {
 
         let prepared = if primary {
             operation_context
-                .check_cancellation()
+                .validate_not_canceled()
                 .and_then(|()| prepare_directory(&directory, &working, checkpointables, options, publication_mode))
         } else {
             Ok(())
         };
 
         let created = primary && prepared.is_ok();
-        let metadata = created.then(|| {
-            PersistedCheckpointMetadata::new(checkpointables.handlers(), timestamp_nanoseconds())
+        let mut metadata = created.then(|| {
+            PersistedCheckpointMetadata::new(checkpointables.handlers().collect(), timestamp_nanoseconds())
                 .with_metrics(options.metrics().cloned())
                 .with_custom_metadata(options.custom_metadata().clone())
         });
@@ -529,7 +528,7 @@ impl<H> Context<H> {
         let written = prepared.and_then(|()| {
             let mut result = Ok(());
             for (name, checkpointable) in &checkpointables.entries {
-                let ready = result.and_then(|()| operation_context.check_cancellation());
+                let ready = result.and_then(|()| operation_context.validate_not_canceled());
                 if multiprocessing.is_shared() {
                     multiprocessing.agree(&format!("entry:{directory}:{name}"), ready, recorder)?;
                 } else {
@@ -540,9 +539,9 @@ impl<H> Context<H> {
 
             if let Some(before_commit) = before_commit {
                 // Wait for every entry, then keep cancellation open on every writer until verification finishes.
-                let written = result.and_then(|()| operation_context.check_cancellation());
+                let written = result.and_then(|()| operation_context.validate_not_canceled());
                 multiprocessing.agree(&format!("entries_written:{directory}"), written, recorder)?;
-                result = metadata.as_ref().map_or(Ok(()), |metadata| before_commit(&working, metadata));
+                result = metadata.as_mut().map_or(Ok(()), |metadata| before_commit(&working, metadata));
                 if multiprocessing.is_shared() {
                     multiprocessing.agree(&format!("verified:{directory}"), result, recorder)?;
                     result = Ok(());
@@ -551,7 +550,7 @@ impl<H> Context<H> {
 
             // Only a final publication closes cancellation. A staged generation can still be discarded.
             let vote = || {
-                if staging { operation_context.check_cancellation() } else { operation_context.begin_commit() }
+                if staging { operation_context.validate_not_canceled() } else { operation_context.begin_commit() }
             };
 
             let key = format!("write_complete:{directory}");
@@ -588,7 +587,7 @@ impl<H> Context<H> {
                 }
                 PublicationMode::CommitFile => {
                     metadata.write(&working)?;
-                    working.join(COMMIT_SUCCESS_FILE).write(&[])
+                    working.join(COMMIT_SUCCESS_FILE_NAME).write(&[])
                 }
             });
 
@@ -709,9 +708,10 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE, GENERATIONS]
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    if name.to_ascii_lowercase().ends_with(PENDING_SUFFIX)
+        || [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE_NAME, GENERATIONS]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
     {
         return Err(CheckpointError::InvalidArgument {
             message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
@@ -809,7 +809,6 @@ mod tests {
         let (first, second) = (json!(1), json!(2));
         let checkpointables = Checkpointables::new().with("second", &handler, &second).with("first", &handler, &first);
         assert_eq!(checkpointables.names().collect::<Vec<_>>(), vec!["second", "first"]);
-        assert_eq!(format!("{checkpointables:?}"), r#"{"first": "JsonHandler", "second": "JsonHandler"}"#);
         assert_eq!(checkpointables.validate(), Ok(()));
 
         // Case variants must collide even on a case-sensitive file system.
@@ -832,7 +831,7 @@ mod tests {
             );
         }
 
-        for name in [COMMIT_SUCCESS_FILE, "_checkpoint_metadata", "COMMIT_SUCCESS.TXT"] {
+        for name in [COMMIT_SUCCESS_FILE_NAME, "_checkpoint_metadata", "COMMIT_SUCCESS.TXT"] {
             assert_eq!(
                 Checkpointables::new().with(name, &handler, &first).validate(),
                 Err(CheckpointError::InvalidArgument {
@@ -842,6 +841,13 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn test_checkpointables_debug() {
+        let handler = JsonHandler::default();
+        let entries = Checkpointables::new().with("state", &handler, &1).with("state", &handler, &2);
+        assert_eq!(format!("{entries:?}"), r#"{"state": "JsonHandler", "state": "JsonHandler"}"#);
     }
 
     #[test]
@@ -911,41 +917,6 @@ mod tests {
     }
 
     #[test]
-    fn test_context_save_async_cancel_before_write() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("checkpoint");
-        let context = Context::new(JsonHandler::default());
-        context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
-
-        // Hold the worker before validation. A canceled overwrite must leave the old value in place.
-        let timeout = Some(Duration::from_secs(10));
-        let barrier = Arc::new(LocalProcessBarrier::new(2));
-        let release = barrier.clone();
-        let destination = CheckpointPath::local(&path);
-        let mut response = AsyncResponse::spawn(
-            "test",
-            "checkpoint",
-            &CheckpointOperationContext::default(),
-            move |operation_context| {
-                barrier.wait("start", timeout)?;
-                let state = json!(2);
-                let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
-                context.save_entries(
-                    destination.with_context(operation_context),
-                    &entries,
-                    &SaveOptions::new().with_overwrite(true),
-                )
-            },
-        )
-        .unwrap();
-
-        assert_eq!(response.cancel(), Cancellation::Requested);
-        release.wait("start", timeout).unwrap();
-        assert_eq!(response.result(timeout), Err(CheckpointError::Cancelled));
-        assert_eq!(Context::new(JsonHandler::default()).load(&path, ()), Ok(json!(1)));
-    }
-
-    #[test]
     fn test_context_save_async_cancel_shared() {
         /// Stops the second writer after a partial write and before its vote to publish.
         #[derive(Clone)]
@@ -1000,8 +971,8 @@ mod tests {
         for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
             let path = CheckpointPath::local(root.path().join("checkpoint"));
             let (primary, peer) = cancel(&path, mode);
-            assert_eq!(primary, Err(CheckpointError::Cancelled));
-            assert_eq!(peer, Err(CheckpointError::Cancelled));
+            assert_eq!(primary, Err(CheckpointError::Canceled));
+            assert_eq!(peer, Err(CheckpointError::Canceled));
             assert_eq!(path.exists(), Ok(false));
             assert_eq!(path.temporary_path().exists(), Ok(false));
         }
@@ -1011,10 +982,10 @@ mod tests {
         let path = CheckpointPath::new(Arc::new(filesystem), root.path().join("checkpoint"));
         let (primary, peer) = cancel(&path, PublicationMode::CommitFile);
         let error = CheckpointError::Io { path: path.to_string(), message: "interrupted removal".to_string() };
-        assert_eq!(primary, Err(CheckpointError::Cancelled.with_recovery(Err(error.clone()))));
+        assert_eq!(primary, Err(CheckpointError::Canceled.with_recovery(Err(error.clone()))));
         assert_eq!(
             peer,
-            Err(CheckpointError::Cancelled.with_recovery(Err(CheckpointError::Barrier {
+            Err(CheckpointError::Canceled.with_recovery(Err(CheckpointError::Barrier {
                 key: format!("cleanup:{path}"),
                 message: format!("process 0 failed: {error}"),
             }))),
@@ -1040,7 +1011,7 @@ mod tests {
         assert_eq!(context.save_checkpointables(&directory, &checkpointables, &options), Ok(()));
         assert!(is_finalized(&directory));
         assert!(!temporary(&directory).exists());
-        assert!(!directory.join(COMMIT_SUCCESS_FILE).exists());
+        assert!(!directory.join(COMMIT_SUCCESS_FILE_NAME).exists());
 
         assert_eq!(load_json(&directory), Ok(json!([1, 2])));
         assert_eq!(context.load(&directory, vec![ArrayType::scalar(DataType::U8)]), Ok(state.clone()));
@@ -1176,7 +1147,7 @@ mod tests {
 
         assert_eq!(save_json(&directory, &json!("committed"), &SaveOptions::new(), &context), Ok(()));
         assert!(is_finalized(&directory));
-        assert!(directory.join(COMMIT_SUCCESS_FILE).is_file());
+        assert!(directory.join(COMMIT_SUCCESS_FILE_NAME).is_file());
         assert!(!temporary(&directory).exists());
         assert_eq!(
             PersistedCheckpointMetadata::read(&CheckpointPath::from(directory.as_path()))
@@ -1231,7 +1202,7 @@ mod tests {
             let directory = CheckpointPath::from(root.path().join("1"));
             assert_eq!(load_json(&directory), Ok(json!(0)));
             assert_eq!(
-                directory.join(COMMIT_SUCCESS_FILE).exists(),
+                directory.join(COMMIT_SUCCESS_FILE_NAME).exists(),
                 Ok(publication_mode == PublicationMode::CommitFile),
             );
         }
@@ -1369,8 +1340,7 @@ mod tests {
         assert_eq!(save_json(&directory, &json!(2), &SaveOptions::new().with_overwrite(true), &context), Ok(()));
         assert_eq!(load_json(&directory), Ok(json!(2)));
 
-        // Older writers allowed case variants of the reserved suffix. Even a case-insensitive lookup must preserve this
-        // checkpoint.
+        // A case-insensitive lookup may find a checkpoint with a similar name. Only remove an exact suffix match.
         let previous = root.path().join("1.RYFT-CHECKPOINT-TMP");
         fs::rename(&directory, &previous).unwrap();
         let working = temporary(&directory);
@@ -1427,8 +1397,9 @@ mod tests {
     #[test]
     fn test_context_save_checkpointables_failed_commit() {
         let root = tempfile::tempdir().unwrap();
-        let filesystem =
-            RecordingFileSystem::default().with_failing_write(COMMIT_SUCCESS_FILE).with_interrupted_removal("1");
+        let filesystem = RecordingFileSystem::default()
+            .with_failing_write(COMMIT_SUCCESS_FILE_NAME)
+            .with_interrupted_removal("1");
         let path = CheckpointPath::new(Arc::new(filesystem), root.path().join("1"));
         let context = test_context().with_publication_mode(PublicationMode::CommitFile);
 
@@ -1438,7 +1409,7 @@ mod tests {
             context.save(&path, &Array::scalar(7u8).unwrap(), &SaveOptions::new()),
             Err(CheckpointError::Recovery {
                 source: Box::new(CheckpointError::Io {
-                    path: path.join(COMMIT_SUCCESS_FILE).to_string(),
+                    path: path.join(COMMIT_SUCCESS_FILE_NAME).to_string(),
                     message: "full".to_string(),
                 }),
                 recovery: Box::new(CheckpointError::Io {
@@ -1529,6 +1500,41 @@ mod tests {
     }
 
     #[test]
+    fn test_context_save_entries_canceled_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
+
+        // Hold the worker before validation. A canceled overwrite must leave the old value in place.
+        let timeout = Some(Duration::from_secs(10));
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let release = barrier.clone();
+        let destination = CheckpointPath::local(&path);
+        let mut response = AsyncResponse::spawn(
+            "test",
+            "checkpoint",
+            &CheckpointOperationContext::default(),
+            move |operation_context| {
+                barrier.wait("start", timeout)?;
+                let state = json!(2);
+                let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
+                context.save_entries(
+                    destination.with_context(operation_context),
+                    &entries,
+                    &SaveOptions::new().with_overwrite(true),
+                )
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.cancel(), Cancellation::Requested);
+        release.wait("start", timeout).unwrap();
+        assert_eq!(response.result(timeout), Err(CheckpointError::Canceled));
+        assert_eq!(Context::new(JsonHandler::default()).load(&path, ()), Ok(json!(1)));
+    }
+
+    #[test]
     fn test_context_save_entries_with() {
         let root = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(root.path().join("checkpoint"));
@@ -1553,10 +1559,22 @@ mod tests {
 
         thread::scope(|scope| {
             let peer = scope.spawn(|| save(1));
-            assert_eq!(save(0), Err(CheckpointError::Cancelled));
-            assert_eq!(peer.join().unwrap(), Err(CheckpointError::Cancelled));
+            assert_eq!(save(0), Err(CheckpointError::Canceled));
+            assert_eq!(peer.join().unwrap(), Err(CheckpointError::Canceled));
         });
         assert_eq!(path.exists(), Ok(false));
         assert_eq!(path.temporary_path().exists(), Ok(false));
+    }
+
+    #[test]
+    fn test_validate_checkpointable_name() {
+        assert_eq!(validate_checkpointable_name("weights.pending"), Ok(()));
+        let name = "_checkpoint_metadata.RYFT-PENDING";
+        assert_eq!(
+            validate_checkpointable_name(name),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
+            }),
+        );
     }
 }

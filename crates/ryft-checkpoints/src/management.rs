@@ -25,6 +25,10 @@
 //! up changes from another process. Optional [`RootMetadata`] describes the run as a whole and survives deletion of
 //! individual steps.
 //!
+//! A [statistics reporter](Context::with_statistics_reporter) receives one [`CheckpointOperation::Load`] report per
+//! inspection, even when several entries share the same request. Step inspections include the requested step number.
+//! Reading the root metadata has no associated step.
+//!
 //! To edit a step in place, use `checkpointer.context().begin_edit(&path, &path, attempt_id)` with the step's
 //! [path](CheckpointMetadata::path). After [publishing the edit](crate::CheckpointSession::finalize), call
 //! [`Checkpointer::reload`] to refresh the history. Existing readers can finish using the old files. Once
@@ -271,10 +275,10 @@ impl SaveDecisionContext {
         Self::default()
     }
 
-    /// Records `step` as the asynchronous save in progress. Pass [`None`] to report that no save is running.
+    /// Records the step being saved asynchronously. Pass [`None`] to report that no save is running.
     #[inline]
-    pub fn with_in_progress_step(mut self, step: Option<u64>) -> Self {
-        self.in_progress_step = step;
+    pub fn with_in_progress_step(mut self, in_progress_step: Option<u64>) -> Self {
+        self.in_progress_step = in_progress_step;
         self
     }
 
@@ -1065,15 +1069,15 @@ impl CheckpointerOptions {
 
     /// Chooses which new steps to save. Use [`AnySavePolicy`] to accept a step when any of several policies accepts it.
     #[inline]
-    pub fn with_save_decision_policy<P: 'static + SaveDecisionPolicy>(mut self, policy: P) -> Self {
-        self.save_decision_policy = Box::new(policy);
+    pub fn with_save_decision_policy<P: 'static + SaveDecisionPolicy>(mut self, save_decision_policy: P) -> Self {
+        self.save_decision_policy = Box::new(save_decision_policy);
         self
     }
 
     /// Chooses which older checkpoints to keep after each save. The newest step always survives this decision.
     #[inline]
-    pub fn with_preservation_policy<P: 'static + PreservationPolicy>(mut self, policy: P) -> Self {
-        self.preservation_policy = Box::new(policy);
+    pub fn with_preservation_policy<P: 'static + PreservationPolicy>(mut self, preservation_policy: P) -> Self {
+        self.preservation_policy = Box::new(preservation_policy);
         self
     }
 
@@ -1081,8 +1085,8 @@ impl CheckpointerOptions {
     /// mutation or load waits for cleanup. Call [`Checkpointer::wait`] or [`Checkpointer::close`] to observe failures.
     /// Background saves always apply the policy on their worker.
     #[inline]
-    pub fn with_background_deletion(mut self, enabled: bool) -> Self {
-        self.background_deletion = enabled;
+    pub fn with_background_deletion(mut self, background_deletion: bool) -> Self {
+        self.background_deletion = background_deletion;
         self
     }
 
@@ -1290,7 +1294,7 @@ impl<H> Checkpointer<H> {
 
     /// Returns a shared handle to this checkpointer's context so a worker can keep using it after the call returns.
     #[inline]
-    pub fn shared_context(&self) -> Arc<Context<H>> {
+    pub(crate) fn shared_context(&self) -> Arc<Context<H>> {
         self.context.clone()
     }
 
@@ -1405,7 +1409,7 @@ impl<H> Checkpointer<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
         selected: Option<CheckpointPath>,
-        before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
+        before_commit: impl FnOnce(&CheckpointPath, &mut PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
     ) -> Result<bool, CheckpointError> {
         self.save_step(step, options, self.in_progress_step(), selected, |context, path| {
             context.save_entries_with(path, checkpointables, options, before_commit)
@@ -1650,8 +1654,9 @@ impl<H> Checkpointer<H> {
     where
         H: CheckpointableInspector,
     {
-        let path = self.checkpoint_path(Some(step))?;
-        Ok(StepMetadata { step, checkpoint: self.context.state_metadata(path)? })
+        self.inspect_step(step, |context, path| {
+            checkpointable_metadata(path, STATE_CHECKPOINTABLE_NAME, context.handler())
+        })
     }
 
     /// Waits for pending changes, then inspects `name` at `step` with the supplied `handler`. You can inspect any entry
@@ -1669,8 +1674,7 @@ impl<H> Checkpointer<H> {
         name: &str,
         handler: &I,
     ) -> Result<StepMetadata<I::Metadata>, CheckpointError> {
-        let path = self.checkpoint_path(Some(step))?;
-        Ok(StepMetadata { step, checkpoint: checkpointable_metadata(path, name, handler)? })
+        self.inspect_step(step, |_, path| checkpointable_metadata(path, name, handler))
     }
 
     /// Waits for pending changes, then calls [`checkpointables_metadata`] on the directory for `step`. The result
@@ -1686,8 +1690,7 @@ impl<H> Checkpointer<H> {
         &mut self,
         step: u64,
     ) -> Result<StepMetadata<BTreeMap<String, String>>, CheckpointError> {
-        let path = self.checkpoint_path(Some(step))?;
-        Ok(StepMetadata { step, checkpoint: checkpointables_metadata(path)? })
+        self.inspect_step(step, |_, path| checkpointables_metadata(path))
     }
 
     /// Waits for pending changes and inspects a [tuple of named entries](CheckpointableInspections) from the same
@@ -1704,8 +1707,7 @@ impl<H> Checkpointer<H> {
         step: u64,
         requests: R,
     ) -> Result<StepMetadata<R::Output>, CheckpointError> {
-        let path = self.checkpoint_path(Some(step))?;
-        Ok(StepMetadata { step, checkpoint: self.context.inspect_checkpointables(path, requests)? })
+        self.inspect_step(step, |_, path| requests.inspect_entries(path))
     }
 
     /// Reads the run's [`RootMetadata`] without waiting for a pending step. Returns [`None`] if the file is absent.
@@ -1716,11 +1718,10 @@ impl<H> Checkpointer<H> {
     /// [`RootMetadata::read`].
     #[inline]
     pub fn root_metadata(&self) -> Result<Option<RootMetadata>, CheckpointError> {
-        if RootMetadata::path(&self.directory).exists()? {
-            RootMetadata::read(&self.directory).map(Some)
-        } else {
-            Ok(None)
-        }
+        self.context.measure(CheckpointOperation::Load, None, |operation| {
+            let directory = self.directory.clone().with_context(operation);
+            if RootMetadata::path(&directory).exists()? { RootMetadata::read(&directory).map(Some) } else { Ok(None) }
+        })
     }
 
     /// Waits for pending changes and background loads, then removes `step` with [`Context::delete`]. Processes that
@@ -1743,6 +1744,7 @@ impl<H> Checkpointer<H> {
             if let Err(error) = delete_step(&context, &path) {
                 return Err(error.with_recovery(self.reload()));
             }
+
             self.checkpoints.retain(|checkpoint| checkpoint.step() != step);
             Ok(())
         })
@@ -1954,11 +1956,10 @@ impl<H> Checkpointer<H> {
     /// Returns the provisional step a policy can see as running. Processes saving together always wait before deciding,
     /// so their local completion times cannot affect the decision.
     fn in_progress_step(&self) -> Option<u64> {
-        let multiprocessing = self.context.multiprocessing_options();
-        let coordinated = multiprocessing.participant_count() > 1 && multiprocessing.barrier().is_some();
-        if coordinated || !self.is_saving_in_progress() {
+        if self.context.multiprocessing_options().is_shared() || !self.is_saving_in_progress() {
             return None;
         }
+
         self.latest().map(StepMetadata::step)
     }
 
@@ -2038,7 +2039,8 @@ impl<H> Checkpointer<H> {
     }
 
     /// Makes one policy decision for the whole group. A multi-tier writer can decide before replication so it knows
-    /// whether it must keep borrowing the state for a possible direct durable save.
+    /// whether it must keep borrowing the state for a possible direct durable save. Callers passing `None` for
+    /// `in_progress_step` must first collect any durable worker so the policy sees the completed history.
     pub(crate) fn decide_save(
         &self,
         step: u64,
@@ -2075,7 +2077,7 @@ impl<H> Checkpointer<H> {
                     return Err(CheckpointError::InvalidArgument {
                         message: format!(
                             "writers disagree on the proposed step or save options for `{}`",
-                            self.directory
+                            self.directory,
                         ),
                     });
                 }
@@ -2094,6 +2096,19 @@ impl<H> Checkpointer<H> {
             [1] => Ok(Some(self.directory.join(name))),
             _ => Err(CheckpointError::Barrier { key, message: "invalid save decision from the primary".to_string() }),
         }
+    }
+
+    /// Measures one inspection, including every requested entry and the step lookup, as a single load.
+    fn inspect_step<M>(
+        &mut self,
+        step: u64,
+        inspect: impl FnOnce(&Context<H>, CheckpointPath) -> Result<CheckpointMetadata<M>, CheckpointError>,
+    ) -> Result<StepMetadata<M>, CheckpointError> {
+        let context = self.shared_context();
+        context.measure(CheckpointOperation::Load, Some(step), |operation| {
+            let path = self.load_path(Some(step), operation)?;
+            Ok(StepMetadata { step, checkpoint: inspect(&context, path)? })
+        })
     }
 
     /// Pins the whole load to one step and records the selected step even when the caller requested the latest.
@@ -2337,7 +2352,7 @@ mod tests {
 
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-    use crate::paths::COMMIT_SUCCESS_FILE;
+    use crate::paths::COMMIT_SUCCESS_FILE_NAME;
     use crate::tests::RecordingFileSystem;
     use crate::{
         CheckpointOutcome, CheckpointableHandler, JsonHandler, LocalProcessBarrier, ParameterMetadata,
@@ -2435,6 +2450,7 @@ mod tests {
                 if self.keys.iter().any(|failure| failure == key) {
                     return Err(CheckpointError::Barrier { key: key.to_string(), message: "failed".to_string() });
                 }
+
                 Ok(())
             }
 
@@ -2481,7 +2497,7 @@ mod tests {
         let path = RootMetadata::path(&root);
         root.join(ROOT_METADATA_DIRECTORY_NAME).create_directory().unwrap();
 
-        // Omitting the optional field is valid, but a truncated JSON document is not.
+        // Omitting the optional field is valid. Truncated JSON still fails to parse.
         path.write(b"{}").unwrap();
         assert_eq!(RootMetadata::read(&root), Ok(RootMetadata::new(json!(null))));
         path.write(b"{").unwrap();
@@ -2553,12 +2569,21 @@ mod tests {
         assert!(!context.is_saving_in_progress());
         assert_eq!(context.in_progress_step(), None);
         assert!(!context.reached_preemption());
+    }
 
-        let context = context.with_in_progress_step(Some(4)).with_reached_preemption(true);
+    #[test]
+    fn test_save_decision_context_with_in_progress_step() {
+        let context = SaveDecisionContext::new().with_in_progress_step(Some(4));
         assert!(context.is_saving_in_progress());
         assert_eq!(context.in_progress_step(), Some(4));
-        assert!(context.reached_preemption());
         assert!(!context.with_in_progress_step(None).is_saving_in_progress());
+    }
+
+    #[test]
+    fn test_save_decision_context_with_reached_preemption() {
+        let context = SaveDecisionContext::new().with_reached_preemption(true);
+        assert!(context.reached_preemption());
+        assert!(!context.with_reached_preemption(false).reached_preemption());
     }
 
     #[test]
@@ -2697,7 +2722,11 @@ mod tests {
 
     #[test]
     fn test_latest_duration_new() {
-        assert_eq!(LatestDuration::new(Duration::from_secs(5)).duration, Duration::from_secs(5));
+        let policy = LatestDuration::new(Duration::from_nanos(1));
+        let checkpoints = [checkpoint(1, 0, None)];
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_nanos(1);
+        assert_eq!(policy.should_preserve_at(&checkpoints, cutoff), [true]);
+        assert_eq!(policy.should_preserve_at(&checkpoints, cutoff + Duration::from_nanos(1)), [false]);
     }
 
     #[test]
@@ -2723,7 +2752,7 @@ mod tests {
     fn test_latest_duration_should_preserve() {
         let policy = LatestDuration::new(Duration::MAX);
         assert_eq!(policy.should_preserve(&[checkpoint(1, 0, None)]), vec![true]);
-        assert!(policy.should_preserve(&[]).is_empty());
+        assert_eq!(policy.should_preserve(&[]), Vec::<bool>::new());
     }
 
     #[test]
@@ -2792,10 +2821,10 @@ mod tests {
     #[test]
     fn test_every_n_steps_closest_should_preserve() {
         let policy = EveryNStepsClosest::new(10).unwrap();
-        assert!(policy.should_preserve(&[]).is_empty());
+        assert_eq!(policy.should_preserve(&[]), Vec::<bool>::new());
 
-        // Steps 8 and 12 tie for target 10, so 12 wins. Steps 15 and 25 both round to 20, so 25 wins.
-        // Step 41 stays as the newest checkpoint, even though 40 matches its target exactly.
+        // Steps 8 and 12 tie for target 10, so 12 wins. Steps 15 and 25 both round to 20, so 25 wins. Step 41 stays as
+        // the newest checkpoint, even though 40 matches its target exactly.
         let checkpoints = [0, 5, 8, 12, 15, 25, 40, 41].map(|step| checkpoint(step, 0, None));
         assert_eq!(policy.should_preserve(&checkpoints), vec![true, false, false, true, false, true, true, true]);
 
@@ -2934,20 +2963,24 @@ mod tests {
         let (step, context) = (checkpoint(3, 0, None), SaveDecisionContext::new());
         assert!(options.save_decision_policy().should_save(&step, &[], &context));
         assert_eq!(options.preservation_policy().should_preserve(&[checkpoint(1, 0, None)]), vec![true]);
+    }
 
-        let options = CheckpointerOptions::new()
-            .with_step_name_format(StepNameFormat::new().with_prefix("step"))
-            .with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap())
-            .with_preservation_policy(LatestN::new(0))
-            .with_custom_metadata(json!(1))
-            .with_cleanup_temporary_directories(true)
-            .with_preemption_signal(PreemptionSignal::new());
-
+    #[test]
+    fn test_checkpointer_options_with_step_name_format() {
+        let options = CheckpointerOptions::new().with_step_name_format(StepNameFormat::new().with_prefix("step"));
         assert_eq!(options.step_name_format(), &StepNameFormat::new().with_prefix("step"));
-        assert!(options.cleanup_temporary_directories());
-        assert_eq!(options.custom_metadata(), Some(&json!(1)));
-        assert!(options.preemption_signal().is_some());
-        assert!(!options.save_decision_policy().should_save(&step, &[], &context));
+    }
+
+    #[test]
+    fn test_checkpointer_options_with_save_decision_policy() {
+        let options = CheckpointerOptions::new().with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap());
+        let policy = options.save_decision_policy();
+        assert!(!policy.should_save(&checkpoint(3, 0, None), &[], &SaveDecisionContext::new()));
+    }
+
+    #[test]
+    fn test_checkpointer_options_with_preservation_policy() {
+        let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(0));
         assert_eq!(options.preservation_policy().should_preserve(&[checkpoint(1, 0, None)]), vec![false]);
     }
 
@@ -2973,10 +3006,30 @@ mod tests {
             Err(CheckpointError::Io {
                 path: root.path().join("1").display().to_string(),
                 message: "interrupted removal".to_string(),
-            })
+            }),
         );
         assert_eq!(steps(&checkpointer), [2]);
         assert_eq!(checkpointer.wait(), Ok(()));
+    }
+
+    #[test]
+    fn test_checkpointer_options_with_custom_metadata() {
+        let options = CheckpointerOptions::new().with_custom_metadata(json!(1));
+        assert_eq!(options.custom_metadata(), Some(&json!(1)));
+    }
+
+    #[test]
+    fn test_checkpointer_options_with_cleanup_temporary_directories() {
+        let options = CheckpointerOptions::new().with_cleanup_temporary_directories(true);
+        assert!(options.cleanup_temporary_directories());
+    }
+
+    #[test]
+    fn test_checkpointer_options_with_preemption_signal() {
+        let signal = PreemptionSignal::new();
+        let options = CheckpointerOptions::new().with_preemption_signal(signal.clone());
+        signal.notify();
+        assert!(options.preemption_signal().unwrap().is_notified());
     }
 
     #[test]
@@ -3235,7 +3288,7 @@ mod tests {
         }
         assert_eq!(steps(&checkpointer), vec![2, 3]);
         assert_eq!(root.list().unwrap(), ["2", "3", "metadata"]);
-        assert_eq!(root.join("3").join(COMMIT_SUCCESS_FILE).exists(), Ok(true));
+        assert_eq!(root.join("3").join(COMMIT_SUCCESS_FILE_NAME).exists(), Ok(true));
         let metadata = checkpointer.state_metadata(3).unwrap();
         assert_eq!(metadata.commit_timestamp_nanoseconds(), None);
         assert_eq!(metadata.commit_time(), None);
@@ -3334,7 +3387,7 @@ mod tests {
                         Err(CheckpointError::InvalidArgument {
                             message: format!(
                                 "writers disagree on the proposed step or save options for `{}`",
-                                directory.display()
+                                directory.display(),
                             ),
                         }),
                     );
@@ -3358,14 +3411,35 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpointer_save_json() {
+    fn test_checkpointer_save_independent_writers() {
         let root = tempfile::tempdir().unwrap();
-        let context = Context::new(JsonHandler::default());
-        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
-        assert_eq!(checkpointer.save(1, &json!(42), &SaveOptions::new()), Ok(true));
-        assert_eq!(checkpointer.load(None, ()), Ok(json!(42)));
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let [first, second] = [0, 1].map(|index| {
+            let processes = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_primary_process(None)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::ZERO));
+            Context::new(JsonHandler::default()).with_multiprocessing_options(processes)
+        });
+
+        // The first writer runs out of space on its local disk. The second must never enter the inherited barrier.
+        let filesystem = Arc::new(RecordingFileSystem::default().with_failing_write("state/metadata"));
+        let path = CheckpointPath::new(filesystem, root.path().join("first"));
+        let failed = path.join("1").temporary_path().join("state/metadata");
+        let mut first = Checkpointer::new(path, first, CheckpointerOptions::new()).unwrap();
         assert_eq!(
-            checkpointer.checkpointables_metadata(1).unwrap().metadata(),
+            first.save(1, &json!(1), &SaveOptions::new()),
+            Err(CheckpointError::Io { path: failed.to_string(), message: "full".to_string() }),
+        );
+        assert_eq!(first.latest(), None);
+
+        let mut second = Checkpointer::new(root.path().join("second"), second, CheckpointerOptions::new()).unwrap();
+        assert_eq!(second.save(1, &json!(42), &SaveOptions::new()), Ok(true));
+        assert_eq!(second.load(None, ()), Ok(json!(42)));
+        assert_eq!(
+            second.checkpointables_metadata(1).unwrap().metadata(),
             &BTreeMap::from([("state".to_string(), "JsonHandler".to_string())]),
         );
     }
@@ -3436,7 +3510,7 @@ mod tests {
                 assert_eq!(directory, &working);
                 assert_eq!(handler.load(&directory.join("state"), ()), Ok(value.clone()));
                 assert_eq!(directory.join(CHECKPOINT_METADATA_FILE_NAME).exists(), Ok(false));
-                assert_eq!(directory.join(COMMIT_SUCCESS_FILE).exists(), Ok(false));
+                assert_eq!(directory.join(COMMIT_SUCCESS_FILE_NAME).exists(), Ok(false));
                 assert_eq!(metadata.checkpointable_handlers()["state"], "JsonHandler");
                 assert_eq!(metadata.metric("loss"), Some(0.5));
                 assert_eq!(metadata.custom_metadata(), &json!("run"));
@@ -3526,7 +3600,7 @@ mod tests {
         let invalid = CheckpointPath::from(root.path().join("2"));
         invalid.create_directory().unwrap();
         invalid.join(CHECKPOINT_METADATA_FILE_NAME).write(b"{}").unwrap();
-        invalid.join(COMMIT_SUCCESS_FILE).write(b"").unwrap();
+        invalid.join(COMMIT_SUCCESS_FILE_NAME).write(b"").unwrap();
         let recovery = PersistedCheckpointMetadata::read(&invalid).unwrap_err();
 
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
@@ -3541,7 +3615,7 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpointer_save_async_with_default_options() {
+    fn test_checkpointer_save_async_skips_while_busy() {
         // Keep step 1 busy so the default policy skips step 2. Once the worker finishes, step 3 can start without an
         // explicit wait.
         let root = tempfile::tempdir().unwrap();
@@ -3597,7 +3671,7 @@ mod tests {
         // A worker finishing between the poll and the decision must not make a provisional entry look committed.
         assert_eq!(
             checkpointer.prepare_save(2, &SaveOptions::new(), in_progress, None, &StatisticsRecorder::default()),
-            Ok(None)
+            Ok(None),
         );
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
         assert_eq!(checkpointer.wait(), Ok(()));
@@ -3668,7 +3742,7 @@ mod tests {
         assert_eq!(checkpointer.wait(), Ok(()));
         assert_eq!(
             checkpointer.save_checkpointables_async(7, OwnedCheckpointables::new(), SaveOptions::new()),
-            Ok(false)
+            Ok(false),
         );
         assert_eq!(checkpointer.load_checkpointable(None, "epoch", &JsonHandler::default(), ()), Ok(json!(2)));
 
@@ -3691,10 +3765,10 @@ mod tests {
 
         // The save waits for readers to finish. Let it observe the cancellation before joining the worker.
         drop(reader);
-        assert_eq!(checkpointer.wait(), Err(CheckpointError::Cancelled));
+        assert_eq!(checkpointer.wait(), Err(CheckpointError::Canceled));
         assert_eq!(checkpointer.cancel(1), Cancellation::TooLate);
         assert_eq!(checkpointer.latest(), None);
-        assert!(checkpointer.directory().list().unwrap().is_empty());
+        assert_eq!(checkpointer.directory().list(), Ok(Vec::new()));
 
         assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
         wait_for_background_save(&checkpointer);
@@ -3815,18 +3889,6 @@ mod tests {
                 message: "parameter `$` must have type `f32[]` but the stored array has type `i64[]`".to_string(),
             }),
         );
-    }
-
-    #[test]
-    fn test_checkpointer_load_async_json() {
-        let root = tempfile::tempdir().unwrap();
-        let context = Context::new(JsonHandler::new("position.json").unwrap());
-        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
-        assert_eq!(checkpointer.save_async(1, json!(42), SaveOptions::new()), Ok(true));
-
-        // Selecting the latest step must wait for the pending save before starting the reader.
-        let mut load = checkpointer.load_async(None, ()).unwrap();
-        assert_eq!(load.result(Some(Duration::from_secs(10))), Ok(json!(42)));
     }
 
     #[test]
@@ -3976,7 +4038,7 @@ mod tests {
 
         // Each query checks that the step is still finalized even though it remains in the cached history.
         let path = root.path().join("1");
-        fs::remove_file(path.join(COMMIT_SUCCESS_FILE)).unwrap();
+        fs::remove_file(path.join(COMMIT_SUCCESS_FILE_NAME)).unwrap();
         let error = CheckpointError::UnfinalizedCheckpoint { path: path.display().to_string() };
         assert_eq!(checkpointer.state_metadata(1), Err(error.clone()));
         assert_eq!(checkpointer.checkpointable_metadata(1, "state", test_context().handler()), Err(error.clone()));
@@ -4063,6 +4125,34 @@ mod tests {
                 message: format!("step 4 has no checkpoint in `{}`", root.path().display()),
             }),
         );
+    }
+
+    #[test]
+    fn test_checkpointer_inspect_checkpointables_statistics() {
+        let root = tempfile::tempdir().unwrap();
+        let context = test_context();
+        context.save(root.path().join("3"), &number(7), &SaveOptions::new()).unwrap();
+        let (sender, reports) = channel();
+        let measured = test_context().with_statistics_reporter(move |report| sender.send(report).unwrap());
+        let options = CheckpointerOptions::new().with_custom_metadata(json!("run"));
+        let mut checkpointer = Checkpointer::new(root.path(), measured, options).unwrap();
+
+        checkpointer.state_metadata(3).unwrap();
+        checkpointer.checkpointable_metadata(3, "state", context.handler()).unwrap();
+        checkpointer.checkpointables_metadata(3).unwrap();
+        checkpointer.inspect_checkpointables(3, (("state", context.handler()),)).unwrap();
+        checkpointer.root_metadata().unwrap();
+
+        // Each call reports one load. Inspecting a parameter also reads its entry's metadata.
+        let reads = reports
+            .try_iter()
+            .map(|report| {
+                assert_eq!(report.operation(), CheckpointOperation::Load);
+                assert_eq!(report.outcome(), CheckpointOutcome::Completed);
+                (report.step(), report.read_requests())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads, [(Some(3), 2), (Some(3), 2), (Some(3), 1), (Some(3), 2), (None, 1)]);
     }
 
     #[test]

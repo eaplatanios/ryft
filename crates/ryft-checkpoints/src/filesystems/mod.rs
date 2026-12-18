@@ -248,7 +248,7 @@ pub trait FileSystem: Debug + Send + Sync {
         buffer: &mut [u8],
         context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         let bytes = self.read_range(path, buffer_range(path, offset, buffer.len())?)?;
         validate_read_length(path, buffer.len(), bytes.len())?;
         buffer.copy_from_slice(&bytes);
@@ -265,8 +265,8 @@ pub trait FileSystem: Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] if the ranges do not exactly fill `buffer`. Invalid ranges and
-    /// failed reads return [`CheckpointError::Io`]. A canceled read returns [`CheckpointError::Cancelled`]. Failure can
-    /// leave the buffer partially filled.
+    /// failed reads return [`CheckpointError::Io`]. A canceled read returns [`CheckpointError::Canceled`].
+    /// Failure can leave the buffer partially filled.
     fn read_ranges_into(
         &self,
         path: &Path,
@@ -413,7 +413,7 @@ pub trait FileWriter: Send + Write {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if completing the file fails, [`CheckpointError::Cancelled`] if cancellation
+    /// Returns [`CheckpointError::Io`] if completing the file fails, [`CheckpointError::Canceled`] if cancellation
     /// interrupts an upload or [`CheckpointError::Recovery`] if cleanup also fails.
     fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
 }
@@ -607,7 +607,7 @@ impl CheckpointPath {
     ) -> Result<(), CheckpointError> {
         let mut remaining = self.filesystem.maximum_extra_read_bytes();
         read_range_batches(ranges, buffer, |batch, destination| {
-            self.context.check_cancellation()?;
+            self.context.validate_not_canceled()?;
             if batch.len() == 1 {
                 self.read_range_into(batch[0].start, destination)
             } else if remaining == 0 {
@@ -751,7 +751,7 @@ impl CheckpointPath {
                     message: format!("copy to `{destination}` exceeded its deadline"),
                 });
             }
-            context.check_cancellation()
+            context.validate_not_canceled()
         };
 
         let mut pending = vec![(self.clone().with_context(context), destination.clone(), None)];
@@ -1020,8 +1020,8 @@ fn read_nearby_ranges(
         }
     }
 
-    // Keep the combined buffer charged through the last copy. If another reader holds the space, read directly
-    // into the destination instead of waiting for optional scratch.
+    // Keep the combined buffer charged through the last copy. If another reader holds the space, read directly into the
+    // destination instead of waiting for optional scratch.
     if extra != 0
         && let Some(_reservation) = Budget::Read.try_reserve(context, bytes.len() + extra)?
     {

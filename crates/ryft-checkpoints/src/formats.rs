@@ -82,9 +82,9 @@ pub trait ArrayFormat: Send + Sync {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError>;
 
-    /// Resolves name-based settings for a [staged subtree](crate::CheckpointSession::save_parameters). The subtree
-    /// stores local names so it can be read independently. For example, with prefix `$.model` the local array
-    /// `$.weights` uses settings for `$.model.weights`. Return `None` to reuse this format unchanged.
+    /// Resolves name-based settings for a [staged subtree](crate::CheckpointSession::save_parameters).
+    /// The subtree stores local names so it can be read independently. For example, with prefix `$.model` the
+    /// local array `$.weights` uses settings for `$.model.weights`. Return `None` to reuse this format unchanged.
     #[inline]
     fn for_subtree(&self, prefix: &ParameterPath) -> Option<Box<dyn ArrayFormat>> {
         let _ = prefix;
@@ -384,8 +384,8 @@ pub(crate) fn read_array_range(
     Ok(())
 }
 
-/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint, so a read can
-/// start or end at any byte. All bit patterns are valid for the other supported types.
+/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint,
+/// so a read can start or end at any byte. All bit patterns are valid for the other supported types.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
     if data_type == DataType::Boolean || data_type.bit_width() < 8 {

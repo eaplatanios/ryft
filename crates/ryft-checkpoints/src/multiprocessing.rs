@@ -58,7 +58,7 @@ use sha2::{Digest, Sha256};
 use crate::CheckpointError;
 use crate::statistics::StatisticsRecorder;
 
-/// Allow large writes enough time to finish while still bounding a shared wait if a participant disappears.
+/// Allow large writes enough time to finish while still bounding each wait if a participant disappears.
 pub(crate) const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Synchronizes all writers at one phase of a shared save.
@@ -78,8 +78,8 @@ pub trait ProcessBarrier: Debug + Send + Sync {
     ///
     /// Wait only for [`MultiprocessingOptions::participants`]. Each contributes once, at its
     /// [position](MultiprocessingOptions::participant_index) in the result. Use a separate round for each reuse of the
-    /// key, even when a previous wait timed out. A barrier that only implements [`Self::wait`] can still synchronize
-    /// independent saves when all processes participate.
+    /// key, even when a previous wait timed out. Sharing a checkpoint across processes requires an implementation of
+    /// this function.
     ///
     /// # Errors
     ///
@@ -291,8 +291,9 @@ impl MultiprocessingOptions {
     }
 
     /// Selects the process that creates, publishes and deletes the checkpoint directory. With `None`, each process
-    /// takes on those duties and must save to its own directory (e.g., on local disk). Any configured barrier still
-    /// applies.
+    /// takes on those duties and must save to its own directory (e.g., on local disk). Independent writers ignore any
+    /// configured barrier so one writer can skip a step or fail without stranding its peers. If you need all local
+    /// copies to succeed, coordinate the results in the caller.
     ///
     /// # Errors
     ///
@@ -321,7 +322,8 @@ impl MultiprocessingOptions {
 
     /// Selects the processes that save this checkpoint. The default includes all processes. Only the selected processes
     /// call save, and each supplies the same set of global indices in any order. If process 0 does not participate,
-    /// [choose a primary](Self::with_primary_process) before calling this method.
+    /// [choose a primary](Self::with_primary_process) before selecting the participants. Both setters validate that the
+    /// selected primary participates.
     ///
     /// Keep the original [process count](Self::process_count) even when only one process saves. For example, process 3
     /// of 4 keeps its [data loader](crate::StatefulHandler::PerProcess) under `process-3-of-4` when processes 1 and 3
@@ -366,15 +368,16 @@ impl MultiprocessingOptions {
         self.with_primary_process(primary)
     }
 
-    /// Uses `barrier` to synchronize all participating processes at each phase of a save.
+    /// Uses `barrier` to synchronize the participants in a shared save. A process saving
+    /// [independently](Self::with_primary_process) or as the only participant in a larger group skips the barrier.
+    /// A single-process runtime can still supply a barrier to observe each phase.
     #[inline]
     pub fn with_barrier(mut self, barrier: Arc<dyn ProcessBarrier>) -> Self {
         self.barrier = Some(barrier);
         self
     }
 
-    /// Sets a separate time limit for each wait or exchange. With `None`, shared saves allow 24 hours per round. For
-    /// independent saves, `None` leaves the timeout to the barrier.
+    /// Sets a separate time limit for each wait or exchange. With `None`, each round can take up to 24 hours.
     #[inline]
     pub fn with_barrier_timeout(mut self, barrier_timeout: Option<Duration>) -> Self {
         self.barrier_timeout = barrier_timeout;
@@ -488,8 +491,7 @@ impl MultiprocessingOptions {
         Ok(())
     }
 
-    /// Waits on `key` with the configured timeout. The `recorder` tracks how long this operation waits. Without a
-    /// barrier, a single writer or several writers saving independent checkpoints can proceed immediately.
+    /// Waits on `key` with the configured timeout. The `recorder` tracks how long this operation waits.
     ///
     /// # Errors
     ///
@@ -500,14 +502,13 @@ impl MultiprocessingOptions {
             return self.exchange(key, &[], recorder).map(|_| ());
         }
 
-        if let Some(barrier) = &self.barrier {
+        if self.process_count == 1
+            && self.primary_process.is_some()
+            && let Some(barrier) = &self.barrier
+        {
             let start = Instant::now();
-            let key = self.attempt_key(key);
-            let result = if self.participants.is_some() {
-                barrier.exchange(&key, self, &[], self.barrier_timeout).map(|_| ())
-            } else {
-                barrier.wait(&key, self.barrier_timeout)
-            };
+            let timeout = self.barrier_timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
+            let result = barrier.wait(&self.attempt_key(key), Some(timeout));
             recorder.record_barrier(start.elapsed());
             result?;
         }
@@ -596,7 +597,7 @@ impl MultiprocessingOptions {
         // Empty means success. Mark cancellations and errors explicitly so even an empty diagnostic blocks publication.
         let status = match &result {
             Ok(_) => Vec::new(),
-            Err(CheckpointError::Cancelled) => vec![0],
+            Err(CheckpointError::Canceled) => vec![0],
             Err(error) => {
                 let mut bytes = vec![1];
                 bytes.extend_from_slice(error.to_string().as_bytes());
@@ -612,7 +613,7 @@ impl MultiprocessingOptions {
 
         if let Some((index, bytes)) = self.participants().zip(contributions?).find(|(_, bytes)| !bytes.is_empty()) {
             if bytes == [0] {
-                return Err(CheckpointError::Cancelled);
+                return Err(CheckpointError::Canceled);
             }
 
             return Err(CheckpointError::Barrier {
@@ -853,6 +854,38 @@ mod tests {
     }
 
     #[test]
+    fn test_multiprocessing_options_with_barrier() {
+        let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
+        let options = MultiprocessingOptions::new(1, 3).unwrap().with_barrier(barrier.clone());
+        assert!(Arc::ptr_eq(options.barrier().unwrap(), &barrier));
+    }
+
+    #[test]
+    fn test_multiprocessing_options_with_barrier_timeout() {
+        #[derive(Debug)]
+        struct ExpectedTimeout(Duration);
+
+        impl ProcessBarrier for ExpectedTimeout {
+            fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+                assert_eq!(key, "phase");
+                assert_eq!(timeout, Some(self.0));
+                Ok(())
+            }
+        }
+
+        let recorder = StatisticsRecorder::default();
+        let options =
+            MultiprocessingOptions::default().with_barrier(Arc::new(ExpectedTimeout(DEFAULT_BARRIER_TIMEOUT)));
+        assert_eq!(options.synchronize("phase", &recorder), Ok(()));
+
+        let options = options
+            .with_barrier(Arc::new(ExpectedTimeout(Duration::ZERO)))
+            .with_barrier_timeout(Some(Duration::ZERO));
+        assert_eq!(options.barrier_timeout(), Some(Duration::ZERO));
+        assert_eq!(options.synchronize("phase", &recorder), Ok(()));
+    }
+
+    #[test]
     fn test_multiprocessing_options_with_attempt_id() {
         let options = MultiprocessingOptions::default().with_attempt_id("second:run");
         assert_eq!(options.attempt_id(), "second:run");
@@ -907,18 +940,14 @@ mod tests {
         let independent = options.with_primary_process(None).unwrap();
         assert_eq!(independent.synchronize("key", &recorder), Ok(()));
 
-        // A configured barrier still applies to independent checkpoints.
-        let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
-        let options = independent.with_barrier(barrier.clone()).with_barrier_timeout(Some(Duration::ZERO));
-        assert!(Arc::ptr_eq(options.barrier().unwrap(), &barrier));
-        assert_eq!(options.barrier_timeout(), Some(Duration::ZERO));
-        assert_eq!(
-            options.synchronize("key", &recorder),
-            Err(CheckpointError::Barrier {
-                key: "key".to_string(),
-                message: "timed out after 1 of 3 participants arrived".to_string(),
-            }),
-        );
+        // A single participant in a larger runtime never enters its runtime's barrier.
+        let sole = MultiprocessingOptions::new(0, 3)
+            .unwrap()
+            .with_participants([0])
+            .unwrap()
+            .with_barrier(Arc::new(LocalProcessBarrier::new(3)))
+            .with_barrier_timeout(Some(Duration::ZERO));
+        assert_eq!(sole.synchronize("key", &recorder), Ok(()));
     }
 
     #[test]
@@ -1021,7 +1050,7 @@ mod tests {
             let peer = scope.spawn(|| {
                 let error = CheckpointError::Io { path: "model".to_string(), message: "full".to_string() };
                 assert_eq!(first.agree::<()>("write", Err(error.clone()), &recorder), Err(error));
-                assert_eq!(first.agree("cancel", Ok(()), &recorder), Err(CheckpointError::Cancelled));
+                assert_eq!(first.agree("cancel", Ok(()), &recorder), Err(CheckpointError::Canceled));
             });
             assert_eq!(
                 second.agree("write", Ok(()), &recorder),
@@ -1030,8 +1059,8 @@ mod tests {
                     message: "process 1 failed: failed to access checkpoint file `model`: full".to_string(),
                 }),
             );
-            let cancelled = second.agree::<()>("cancel", Err(CheckpointError::Cancelled), &recorder);
-            assert_eq!(cancelled, Err(CheckpointError::Cancelled));
+            let canceled = second.agree::<()>("cancel", Err(CheckpointError::Canceled), &recorder);
+            assert_eq!(canceled, Err(CheckpointError::Canceled));
             peer.join().unwrap();
         });
     }
@@ -1044,5 +1073,16 @@ mod tests {
         assert!(options.barrier().is_none());
         assert_eq!(options.barrier_timeout(), None);
         assert_eq!(options.synchronize("key", &StatisticsRecorder::default()), Ok(()));
+    }
+
+    #[test]
+    fn test_multiprocessing_options_debug() {
+        let options =
+            MultiprocessingOptions::new(2, 3).unwrap().with_participants([2, 0]).unwrap().with_attempt_id("run");
+        assert_eq!(
+            format!("{options:?}"),
+            "MultiprocessingOptions { process_index: 2, process_count: 3, primary_process: Some(0), \
+             participants: [0, 2], barrier: None, barrier_timeout: None, attempt_id: \"run\" }",
+        );
     }
 }

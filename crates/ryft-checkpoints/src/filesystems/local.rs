@@ -193,7 +193,7 @@ impl FileSystem for LocalFileSystem {
     ) -> Result<(), CheckpointError> {
         let mut file = None;
         for request in read_ranges(path, ranges, buffer) {
-            context.check_cancellation()?;
+            context.validate_not_canceled()?;
             let (range, bytes) = request?;
             let (file, size) = match &mut file {
                 Some(open) => open,
@@ -210,7 +210,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         let mut file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
         synchronize(&file).map_err(|error| CheckpointError::from_io_error(path, error))
@@ -272,7 +272,7 @@ impl FileSystem for LocalFileSystem {
         path: &Path,
         context: &CheckpointOperationContext,
     ) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         let file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         Ok(Box::new(LocalFileWriter::new(path, file, context)))
     }
@@ -282,7 +282,7 @@ impl FileSystem for LocalFileSystem {
         path: &Path,
         context: &CheckpointOperationContext,
     ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         let file = File::options()
             .write(true)
             .create(true)
@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn test_local_file_system_write_cancelled() {
+    fn test_local_file_system_write_canceled() {
         let directory = tempfile::tempdir().unwrap();
         let file = CheckpointPath::local(directory.path().join("model"));
         file.write(b"saved").unwrap();
@@ -646,8 +646,8 @@ mod tests {
         let context = CheckpointOperationContext::default();
         let interrupted = file.clone().with_context(&context);
         assert_eq!(context.cancel(), Cancellation::Requested);
-        assert_eq!(interrupted.write(b"replacement"), Err(CheckpointError::Cancelled));
-        assert!(matches!(interrupted.writer(), Err(CheckpointError::Cancelled)));
+        assert_eq!(interrupted.write(b"replacement"), Err(CheckpointError::Canceled));
+        assert!(matches!(interrupted.writer(), Err(CheckpointError::Canceled)));
         assert_eq!(file.read(), Ok(b"saved".to_vec()));
     }
 

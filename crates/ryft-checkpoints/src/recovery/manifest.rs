@@ -275,7 +275,7 @@ fn sha256(path: &CheckpointPath, size: u64, deadline: Option<Instant>) -> Result
     let mut offset = 0;
     while offset < size {
         validate_deadline(deadline)?;
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         let bytes = &mut buffer[..(size - offset).min(length as u64) as usize];
         path.read_range_into(offset, bytes)?;
         hasher.update(&*bytes);
@@ -294,10 +294,10 @@ pub(super) fn visit_files(
     let mut pending = vec![(root.clone(), String::new())];
     while let Some((directory, prefix)) = pending.pop() {
         validate_deadline(deadline)?;
-        directory.context().check_cancellation()?;
+        directory.context().validate_not_canceled()?;
         for entry in directory.entries()? {
             validate_deadline(deadline)?;
-            directory.context().check_cancellation()?;
+            directory.context().validate_not_canceled()?;
             let path = directory.join(entry.name());
             reject_symlink(&path)?;
             let relative = format!("{prefix}{}", entry.name());
@@ -535,7 +535,7 @@ mod tests {
     fn test_inventory_validate_participants() {
         let root = tempdir().unwrap();
         let directory = CheckpointPath::local(root.path());
-        let handlers = BTreeMap::from([("loader".to_string(), "StatefulHandler".to_string())]);
+        let handlers = BTreeMap::from([("loader".to_string(), "CustomHandler".to_string())]);
         let first = directory.join("loader/process-1-of-4");
         let second = directory.join("loader/process-3-of-4");
         first.create_directory().unwrap();

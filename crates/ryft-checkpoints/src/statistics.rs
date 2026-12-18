@@ -35,7 +35,7 @@
 
 use std::fmt::{Debug, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{CheckpointError, CheckpointOperationContext, MemoryLimits};
@@ -63,7 +63,7 @@ pub enum CheckpointOutcome {
     Skipped,
 
     /// The worker honored a cancellation request or the caller aborted a staged save.
-    Cancelled,
+    Canceled,
 
     /// The operation failed or panicked. A failure after publication can leave a readable checkpoint.
     Failed,
@@ -116,9 +116,6 @@ pub struct CheckpointStatistics {
     /// Bytes written under a temporary directory or to staged shards.
     temporary_bytes_written: u64,
 
-    /// Live reservations across participating threads.
-    reserved_bytes: usize,
-
     /// Largest total of concurrent reservations.
     peak_reserved_bytes: usize,
 }
@@ -140,7 +137,6 @@ impl CheckpointStatistics {
             bytes_read: 0,
             bytes_written: 0,
             temporary_bytes_written: 0,
-            reserved_bytes: 0,
             peak_reserved_bytes: 0,
         }
     }
@@ -196,13 +192,13 @@ impl CheckpointStatistics {
         self.retention_time
     }
 
-    /// Returns the number of whole-file and range reads. Adjacent ranges in a batch count as one read.
+    /// Counts reads of entire files or byte ranges. Adjacent ranges in a batch count as one read.
     #[inline]
     pub fn read_requests(&self) -> u64 {
         self.read_requests
     }
 
-    /// Returns the number of whole-file writes and writers opened, including failed attempts.
+    /// Counts writes of entire files and writers opened, including failed attempts.
     #[inline]
     pub fn write_requests(&self) -> u64 {
         self.write_requests
@@ -350,18 +346,20 @@ impl StatisticsRecorder {
     }
 
     /// Counts these bytes toward the operation's memory usage until the returned guard is dropped.
-    pub(crate) fn reserve(&self, bytes: usize) -> Reservation {
-        self.update(|report| {
-            report.reserved_bytes += bytes;
-            report.peak_reserved_bytes = report.peak_reserved_bytes.max(report.reserved_bytes);
-        });
-        Reservation { recorder: self.clone(), bytes }
+    pub(crate) fn reserve(&self, bytes: usize) -> StatisticsReservation {
+        if let Some(measurement) = self.0.upgrade() {
+            let mut counters = measurement.counters();
+            counters.reserved_bytes += bytes;
+            counters.report.peak_reserved_bytes = counters.report.peak_reserved_bytes.max(counters.reserved_bytes);
+        }
+
+        StatisticsReservation { recorder: self.clone(), bytes }
     }
 
     /// Updates a counter while the operation is active.
     fn update(&self, change: impl FnOnce(&mut CheckpointStatistics)) {
         if let Some(measurement) = self.0.upgrade() {
-            measurement.update(change);
+            change(&mut measurement.counters().report);
         }
     }
 
@@ -371,14 +369,14 @@ impl StatisticsRecorder {
         let start = (measurement.now)();
         let result = run();
         let elapsed = (measurement.now)().duration_since(start);
-        measurement.update(|report| change(report, elapsed));
+        change(&mut measurement.counters().report, elapsed);
         result
     }
 }
 
 /// Keeps a temporary buffer in the current operation's total until its owner releases it.
 #[derive(Debug)]
-pub(crate) struct Reservation {
+pub(crate) struct StatisticsReservation {
     /// Records the release against the operation that reserved these bytes.
     recorder: StatisticsRecorder,
 
@@ -386,74 +384,23 @@ pub(crate) struct Reservation {
     bytes: usize,
 }
 
-impl Drop for Reservation {
+impl StatisticsReservation {
+    /// Removes the buffer from the operation's live byte count and returns its size. A second release is a no-op.
+    pub(crate) fn release(&mut self) -> usize {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes != 0
+            && let Some(measurement) = self.recorder.0.upgrade()
+        {
+            measurement.counters().reserved_bytes -= bytes;
+        }
+
+        bytes
+    }
+}
+
+impl Drop for StatisticsReservation {
     fn drop(&mut self) {
-        self.recorder.update(|report| report.reserved_bytes -= self.bytes);
-    }
-}
-
-/// Shared by a caller and its workers. The last thread to finish delivers the report, even when a worker finishes
-/// before the caller returns from spawning it.
-struct Measurement {
-    /// Destination for the completed report.
-    callback: Arc<dyn Fn(CheckpointStatistics) + Send + Sync>,
-
-    /// Monotonic time source shared by the caller and workers.
-    now: Box<dyn Fn() -> Instant + Send + Sync>,
-
-    /// Start of the measured operation.
-    start: Instant,
-
-    /// Updated only at the boundaries of the work being measured.
-    report: Mutex<CheckpointStatistics>,
-}
-
-impl Measurement {
-    /// Starts one operation with a common time origin for all participating threads.
-    fn new(
-        callback: Arc<dyn Fn(CheckpointStatistics) + Send + Sync>,
-        operation: CheckpointOperation,
-        step: Option<u64>,
-        now: impl 'static + Send + Sync + Fn() -> Instant,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            callback,
-            start: now(),
-            now: Box::new(now),
-            report: Mutex::new(CheckpointStatistics::new(operation, step)),
-        })
-    }
-
-    /// Updates counters without holding a lock across storage, handler or callback code.
-    fn update(&self, change: impl FnOnce(&mut CheckpointStatistics)) {
-        change(&mut self.report.lock().expect("the checkpoint statistics lock was poisoned"));
-    }
-
-    /// Measures a caller or worker through completion, including a failure or panic.
-    fn run<T>(
-        self: Arc<Self>,
-        caller: bool,
-        run: impl FnOnce() -> Result<T, CheckpointError>,
-    ) -> Result<T, CheckpointError> {
-        // If the call unwinds, the scope still reports the failure. A successful return preserves a skipped step
-        // or an outcome already reported by another thread.
-        let mut scope = Scope { measurement: self, caller, failure: Some(CheckpointOutcome::Failed) };
-        let result = run();
-        scope.failure = match &result {
-            Ok(_) => None,
-            Err(CheckpointError::Cancelled) => Some(CheckpointOutcome::Cancelled),
-            Err(_) => Some(CheckpointOutcome::Failed),
-        };
-        result
-    }
-}
-
-impl Drop for Measurement {
-    fn drop(&mut self) {
-        let report = self.report.get_mut().expect("the checkpoint statistics lock was poisoned").clone();
-
-        // An observer panic must not replace a checkpoint error or cause a second panic during worker unwinding.
-        drop(catch_unwind(AssertUnwindSafe(|| (self.callback)(report))));
+        self.release();
     }
 }
 
@@ -472,31 +419,105 @@ pub(crate) struct Scope {
 impl Scope {
     /// Records successful publication or an explicit abort before releasing the session's measurement.
     pub(crate) fn finish(mut self, aborted: bool) {
-        self.failure = aborted.then_some(CheckpointOutcome::Cancelled);
+        self.failure = aborted.then_some(CheckpointOutcome::Canceled);
     }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
         let elapsed = (self.measurement.now)().duration_since(self.measurement.start);
-        self.measurement.update(|report| {
-            if self.caller {
-                report.blocking_time = elapsed;
-            }
+        let report = &mut self.measurement.counters().report;
 
-            report.completion_time = report.completion_time.max(elapsed);
+        if self.caller {
+            report.blocking_time = elapsed;
+        }
 
-            if let Some(outcome) = self.failure {
-                report.outcome = outcome;
-            }
-        });
+        report.completion_time = report.completion_time.max(elapsed);
+
+        if let Some(outcome) = self.failure {
+            report.outcome = outcome;
+        }
     }
+}
+
+/// Shared by a caller and its workers. The last thread to finish delivers the report, even when a worker finishes
+/// before the caller returns from spawning it.
+struct Measurement {
+    /// Destination for the completed report.
+    callback: Arc<dyn Fn(CheckpointStatistics) + Send + Sync>,
+
+    /// Monotonic time source shared by the caller and workers.
+    now: fn() -> Instant,
+
+    /// Start of the measured operation.
+    start: Instant,
+
+    /// Updated only at the boundaries of the work being measured.
+    counters: Mutex<Counters>,
+}
+
+impl Measurement {
+    /// Starts one operation with a common time origin for all participating threads.
+    fn new(
+        callback: Arc<dyn Fn(CheckpointStatistics) + Send + Sync>,
+        operation: CheckpointOperation,
+        step: Option<u64>,
+        now: fn() -> Instant,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            callback,
+            start: now(),
+            now,
+            counters: Mutex::new(Counters { report: CheckpointStatistics::new(operation, step), reserved_bytes: 0 }),
+        })
+    }
+
+    /// Locks the counters for one update. Storage, handler and callback code run outside the lock.
+    fn counters(&self) -> MutexGuard<'_, Counters> {
+        self.counters.lock().expect("the checkpoint statistics lock was poisoned")
+    }
+
+    /// Measures a caller or worker through completion, including a failure or panic.
+    fn run<T>(
+        self: Arc<Self>,
+        caller: bool,
+        run: impl FnOnce() -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        // If the call unwinds, the scope still reports the failure. A successful return preserves a skipped step
+        // or an outcome already reported by another thread.
+        let mut scope = Scope { measurement: self, caller, failure: Some(CheckpointOutcome::Failed) };
+        let result = run();
+        scope.failure = match &result {
+            Ok(_) => None,
+            Err(CheckpointError::Canceled) => Some(CheckpointOutcome::Canceled),
+            Err(_) => Some(CheckpointOutcome::Failed),
+        };
+        result
+    }
+}
+
+impl Drop for Measurement {
+    fn drop(&mut self) {
+        let report = self.counters.get_mut().expect("the checkpoint statistics lock was poisoned").report.clone();
+
+        // An observer panic must not replace a checkpoint error or cause a second panic during worker unwinding.
+        drop(catch_unwind(AssertUnwindSafe(|| (self.callback)(report))));
+    }
+}
+
+/// Tracks live buffers alongside the measurements that the caller receives.
+struct Counters {
+    /// Accumulated statistics for this operation.
+    report: CheckpointStatistics,
+
+    /// Live reservations across participating threads.
+    reserved_bytes: usize,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::channel;
     use std::thread;
 
@@ -508,11 +529,14 @@ mod tests {
 
     use super::*;
 
-    /// Advances a fresh clock by one millisecond per observation.
-    fn clock() -> impl Fn() -> Instant {
-        let start = Instant::now();
-        let ticks = AtomicU64::new(0);
-        move || start + Duration::from_millis(ticks.fetch_add(1, Ordering::Relaxed))
+    /// Advances the calling test's clock by one millisecond per observation.
+    fn clock() -> Instant {
+        thread_local! {
+            static NOW: Cell<Instant> = Cell::new(Instant::now());
+        }
+
+        NOW.set(NOW.get() + Duration::from_millis(1));
+        NOW.get()
     }
 
     /// Measures a synchronous request with a deterministic clock.
@@ -522,7 +546,7 @@ mod tests {
             Arc::new(move |report| sender.send(report).unwrap()),
             CheckpointOperation::Save,
             None,
-            clock(),
+            clock,
         );
         let context =
             CheckpointOperationContext::new(MemoryLimits::new(), StatisticsRecorder(Arc::downgrade(&measurement)));
@@ -572,10 +596,10 @@ mod tests {
         let (sender, receiver) = channel();
         let statistics_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
         let result = statistics_reporter.measure(CheckpointOperation::Load, Some(3), &MemoryLimits::new(), |_| {
-            Err::<(), _>(CheckpointError::Cancelled)
+            Err::<(), _>(CheckpointError::Canceled)
         });
-        assert_eq!(result, Err(CheckpointError::Cancelled));
-        assert_eq!(receiver.try_recv().unwrap().outcome(), CheckpointOutcome::Cancelled);
+        assert_eq!(result, Err(CheckpointError::Canceled));
+        assert_eq!(receiver.try_recv().unwrap().outcome(), CheckpointOutcome::Canceled);
 
         let result =
             statistics_reporter.measure(CheckpointOperation::Delete, Some(3), &MemoryLimits::new(), |context| {
@@ -607,7 +631,7 @@ mod tests {
             Arc::new(move |report| sender.send(report).unwrap()),
             CheckpointOperation::Load,
             Some(12),
-            clock(),
+            clock,
         );
         let recorder = StatisticsRecorder(Arc::downgrade(&measurement));
         let work = measurement.run(true, || Ok(recorder.background(|| Ok(1)))).unwrap();
@@ -758,7 +782,6 @@ mod tests {
             let _third = context.recorder().reserve(4);
         });
         assert_eq!(report.peak_reserved_bytes(), 30);
-        assert_eq!(report.reserved_bytes, 0);
     }
 
     #[test]
@@ -776,5 +799,23 @@ mod tests {
             .unwrap();
         assert_eq!(receiver.try_recv().unwrap().step(), Some(7));
         assert!(!saved_context.recorder().enabled());
+    }
+
+    #[test]
+    fn test_statistics_reservation_release() {
+        let report = measure(|context| {
+            let measurement = context.recorder().0.upgrade().unwrap();
+            let mut buffer = context.recorder().reserve(12);
+            assert_eq!(buffer.release(), 12);
+            assert_eq!(measurement.counters().reserved_bytes, 0);
+
+            // Keep the replacement live while testing the old guard's destructor.
+            let _replacement = context.recorder().reserve(8);
+
+            // Dropping the first guard after an explicit release must leave its replacement's bytes intact.
+            drop(buffer);
+            assert_eq!(measurement.counters().reserved_bytes, 8);
+        });
+        assert_eq!(report.peak_reserved_bytes(), 12);
     }
 }

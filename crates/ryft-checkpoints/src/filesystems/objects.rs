@@ -287,7 +287,7 @@ impl ObjectStoreFileSystem {
         buffer: &mut [u8],
         context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
-        context.check_cancellation()?;
+        context.validate_not_canceled()?;
         if buffer.is_empty() {
             return self.validate_empty_range(path, key, range.start).await;
         }
@@ -297,7 +297,7 @@ impl ObjectStoreFileSystem {
         let mut stream = response.into_stream();
         let mut written = 0;
         while let Some(part) = stream.try_next().await.map_err(|error| self.error(path, error))? {
-            context.check_cancellation()?;
+            context.validate_not_canceled()?;
             let end = written + part.len();
             if end > buffer.len() {
                 return validate_read_length(path, buffer.len(), end);
@@ -699,7 +699,7 @@ impl ObjectWriter {
     /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
     /// aborting it so dropping the writer cannot attempt a second abort.
     async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
-        if let Err(error) = self.context.check_cancellation() {
+        if let Err(error) = self.context.validate_not_canceled() {
             return Err(error.with_recovery(self.abort().await));
         }
 
@@ -1187,7 +1187,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_object_store_file_system_read_ranges_into_cancelled() {
+    fn test_object_store_file_system_read_ranges_into_canceled() {
         let file = test_object_store_root().join("model");
         file.write(b"0123").unwrap();
         let context = CheckpointOperationContext::default();
@@ -1200,7 +1200,7 @@ pub(crate) mod tests {
             let mut bytes = [0; 2];
             assert_eq!(
                 interrupted.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes),
-                Err(CheckpointError::Cancelled),
+                Err(CheckpointError::Canceled),
             );
             assert_eq!(file.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes), Ok(()));
             assert_eq!(&bytes, b"02");
@@ -1325,7 +1325,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_object_store_file_system_writer_cancelled() {
+    fn test_object_store_file_system_writer_canceled() {
         let file = test_object_store_root().join("model");
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
         let (started, ready) = sync_channel(1);
@@ -1346,7 +1346,7 @@ pub(crate) mod tests {
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(response.cancel(), Cancellation::Requested);
         release.send(()).unwrap();
-        assert_eq!(response.result(None), Err(CheckpointError::Cancelled));
+        assert_eq!(response.result(None), Err(CheckpointError::Canceled));
         assert_eq!(file.exists(), Ok(false));
     }
 

@@ -11,8 +11,9 @@
 //! elements. For example, swapping two dimensions can leave the byte count unchanged but still fail the shape check.
 
 use std::collections::HashSet;
+use std::fmt::Write as FormatWrite;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -45,8 +46,8 @@ impl FileRecord {
         Self { path: path.into(), byte_count, sha256: None }
     }
 
-    /// Sets the expected SHA-256 digest on this [`FileRecord`]. Supply lowercase hexadecimal digits.
-    /// [`Manifest::validate_file`] compares the strings exactly.
+    /// Sets the expected SHA-256 digest. The manifest checks for exactly 64 lowercase hexadecimal digits before
+    /// comparing the digest with a local file.
     #[inline]
     pub fn with_sha256<D: Into<String>>(mut self, sha256: D) -> Self {
         self.sha256 = Some(sha256.into());
@@ -78,9 +79,9 @@ impl FileRecord {
 /// with [`Self::with_files`]. To check another copy, load the saved manifest with [`Self::from_json`] and run the
 /// [file and array checks](self).
 ///
-/// You can embed a manifest in another document using Serde. Direct serialization and deserialization skip the checks
-/// for duplicate file paths, duplicate array names and invalid byte ranges. [`Self::from_json`] and [`Self::to_json`]
-/// both run these checks.
+/// You can embed a manifest in another Serde value. Direct serialization and deserialization skip the checks for
+/// duplicate file paths, duplicate array names, malformed digests and invalid byte ranges. [`Self::from_json`] and
+/// [`Self::to_json`] both run these checks.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -120,7 +121,7 @@ impl Manifest {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, missing required fields, unknown fields,
-    /// invalid array records, duplicate file paths or duplicate array names.
+    /// malformed digests, invalid array records, duplicate file paths or duplicate array names.
     pub fn from_json(json: &str) -> Result<Self, CheckpointError> {
         let manifest: Self = serde_json::from_str(json)
             .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
@@ -174,15 +175,15 @@ impl Manifest {
 
     /// Checks the records and returns the same JSON fields as direct Serde serialization. The output uses two spaces
     /// per indentation level and keeps each file or array on one line so you can review individual changes. Empty lists
-    /// appear as `[]` and the document ends with a newline.
+    /// appear as `[]` and the output ends with a newline.
     ///
     /// Each [`ArrayDescriptor`] uses the Ryft [`DataType`](ryft_core::DataType) variant name and a pair of byte offsets
     /// `[start, end]` with an exclusive end.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, or if an array's byte
-    /// range does not match its data type and shape.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, malformed digests or array
+    /// byte ranges that do not match their data types and shapes.
     pub fn to_json(&self) -> Result<String, CheckpointError> {
         self.validate_records()?;
 
@@ -201,9 +202,9 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, or for an invalid recorded
-    /// byte range. [`CheckpointError::ManifestMismatch`] identifies the first missing or different array in manifest
-    /// order. If all recorded arrays match, it identifies the first extra array in checkpoint order.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate paths or names, malformed digests or invalid byte
+    /// ranges. [`CheckpointError::ManifestMismatch`] identifies the first missing or different array in manifest order.
+    /// If all recorded arrays match, it identifies the first extra array in checkpoint order.
     pub fn validate_checkpoint(&self, checkpoint: &dyn ArrayCheckpoint) -> Result<(), CheckpointError> {
         let recorded = self.validate_records()?;
         for expected in &self.arrays {
@@ -258,17 +259,17 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or a missing record and
-    /// [`CheckpointError::Io`] if the file cannot be opened, inspected or read. Returns
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths, malformed digests or a
+    /// missing record and [`CheckpointError::Io`] if the file cannot be opened, inspected or read. Returns
     /// [`CheckpointError::ManifestMismatch`] for a non-regular file or a difference in size or digest.
     pub fn validate_file<P: AsRef<Path>>(&self, release_path: &str, path: P) -> Result<(), CheckpointError> {
-        self.validate_file_paths()?;
+        self.validate_file_records()?;
         let record = self.file(release_path).ok_or_else(|| CheckpointError::InvalidManifest {
             message: format!("file `{release_path}` is not recorded in the manifest"),
         })?;
 
         let path = path.as_ref();
-        let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        let file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         let metadata = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?;
         if !metadata.is_file() {
             return Err(CheckpointError::ManifestMismatch {
@@ -290,17 +291,7 @@ impl Manifest {
         }
 
         if let Some(expected) = record.sha256() {
-            let mut hasher = Sha256::new();
-            let mut buffer = vec![0u8; 1 << 20];
-            loop {
-                let count = file.read(&mut buffer).map_err(|error| CheckpointError::from_io_error(path, error))?;
-                if count == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..count]);
-            }
-
-            let actual = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let actual = sha256(file).map_err(|error| CheckpointError::from_io_error(path, error))?;
             if actual != expected {
                 return Err(CheckpointError::ManifestMismatch {
                     message: format!(
@@ -317,9 +308,9 @@ impl Manifest {
         Ok(())
     }
 
-    /// Checks for duplicate paths, duplicate names and invalid byte ranges. Returns the recorded array names.
+    /// Validates the file records and array ranges and returns the unique array names.
     fn validate_records(&self) -> Result<HashSet<&str>, CheckpointError> {
-        self.validate_file_paths()?;
+        self.validate_file_records()?;
 
         let mut names = HashSet::with_capacity(self.arrays.len());
         for array in &self.arrays {
@@ -329,16 +320,16 @@ impl Manifest {
                 });
             }
 
-            array.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
-                message: format!("array `{}`: {}", array.name(), message),
-            })?;
+            array
+                .validate_byte_range()
+                .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
         }
 
         Ok(names)
     }
 
-    /// Checks file paths separately so [`Self::validate_file`] can skip the array table on each call.
-    fn validate_file_paths(&self) -> Result<(), CheckpointError> {
+    /// Checks paths and digests separately so [`Self::validate_file`] can skip the array table on each call.
+    fn validate_file_records(&self) -> Result<(), CheckpointError> {
         let mut paths = HashSet::with_capacity(self.files.len());
         for file in &self.files {
             if !paths.insert(file.path()) {
@@ -346,9 +337,44 @@ impl Manifest {
                     message: format!("file `{}` is recorded more than once", file.path()),
                 });
             }
+
+            if let Some(digest) = file.sha256()
+                && (digest.len() != 64 || !digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return Err(CheckpointError::InvalidManifest {
+                    message: format!(
+                        "expected 64 lowercase hexadecimal digits for the SHA-256 digest of `{}`",
+                        file.path(),
+                    ),
+                });
+            }
         }
+
         Ok(())
     }
+}
+
+/// Hashes the complete stream, retrying reads interrupted before they returned any bytes.
+fn sha256(mut reader: impl Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(sha256_hex(&hasher.finalize().into())),
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Formats a SHA-256 digest as 64 lowercase hexadecimal digits.
+pub(crate) fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
 }
 
 /// Uses [`PrettyFormatter`] for the manifest and its record lists. [`CompactFormatter`] keeps each record on one line.
@@ -532,6 +558,18 @@ mod tests {
     }
 
     #[test]
+    fn test_manifest_from_json_invalid_digest() {
+        let file = FileRecord::new("a", 5).with_sha256(HELLO_SHA256.to_ascii_uppercase());
+        let manifest = Manifest::new("r", "v").with_files(vec![file]);
+        assert_eq!(
+            Manifest::from_json(&serde_json::to_string(&manifest).unwrap()),
+            Err(CheckpointError::InvalidManifest {
+                message: "expected 64 lowercase hexadecimal digits for the SHA-256 digest of `a`".to_string(),
+            }),
+        );
+    }
+
+    #[test]
     fn test_manifest_from_json_native_data_types() {
         let manifest = Manifest::new("r", "v").with_arrays(vec![
             ArrayDescriptor::new("mask", DataType::Boolean, [], 0..1),
@@ -566,7 +604,7 @@ mod tests {
         assert_eq!(
             Manifest::from_json(&manifest.to_string()),
             Err(CheckpointError::InvalidManifest {
-                message: "array `a`: byte range 2..1 ends before it starts".to_string(),
+                message: "invalid checkpoint array `a`: byte range 2..1 ends before it starts".to_string(),
             }),
         );
 
@@ -589,7 +627,7 @@ mod tests {
     fn test_manifest_with_files() {
         let manifest = test_manifest();
         assert_eq!(manifest.files().len(), 2);
-        assert!(manifest.with_files(Vec::new()).files().is_empty());
+        assert_eq!(manifest.with_files(Vec::new()).files(), &[]);
     }
 
     #[test]
@@ -658,18 +696,13 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_to_json_duplicate_names() {
-        let manifest = Manifest::new("r", "v");
-        let files = vec![FileRecord::new("a", 1), FileRecord::new("a", 2)];
+    fn test_manifest_to_json_truncated_digest() {
+        let manifest = Manifest::new("r", "v").with_files(vec![FileRecord::new("a", 5).with_sha256("ab")]);
         assert_eq!(
-            manifest.clone().with_files(files).to_json(),
-            Err(CheckpointError::InvalidManifest { message: "file `a` is recorded more than once".to_string() }),
-        );
-
-        let arrays = vec![ArrayDescriptor::new("a", DataType::U8, [1], 0..1); 2];
-        assert_eq!(
-            manifest.with_arrays(arrays).to_json(),
-            Err(CheckpointError::InvalidManifest { message: "array `a` is recorded more than once".to_string() }),
+            manifest.to_json(),
+            Err(CheckpointError::InvalidManifest {
+                message: "expected 64 lowercase hexadecimal digits for the SHA-256 digest of `a`".to_string(),
+            }),
         );
     }
 
@@ -679,7 +712,8 @@ mod tests {
         assert_eq!(
             manifest.to_json(),
             Err(CheckpointError::InvalidManifest {
-                message: "array `a`: byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes"
+                message: "invalid checkpoint array `a`: byte range 0..4 holds 4 bytes but `f32` elements of shape [2] \
+                          occupy 8 bytes"
                     .to_string(),
             }),
         );
@@ -789,5 +823,20 @@ mod tests {
             manifest.validate_file("model.safetensors", &missing),
             Err(CheckpointError::Io { path, .. }) if path == missing.display().to_string(),
         ));
+    }
+
+    #[test]
+    fn test_sha256_interrupted() {
+        struct InterruptOnce(bool);
+
+        impl Read for InterruptOnce {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let _ = buffer;
+                if std::mem::take(&mut self.0) { Err(ErrorKind::Interrupted.into()) } else { Ok(0) }
+            }
+        }
+
+        let reader = b"he".as_slice().chain(InterruptOnce(true)).chain(b"llo".as_slice());
+        assert_eq!(sha256(reader).unwrap(), HELLO_SHA256);
     }
 }

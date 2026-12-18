@@ -80,8 +80,8 @@ pub trait Importer<Source: ?Sized> {
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the checkpoint has an unexpected layout or a value cannot be read, decoded or
-    /// placed. Import stops at the first error without undoing the side effects of earlier calls to `place`.
+    /// Returns a [`CheckpointError`] if the checkpoint has an unexpected layout or a value cannot be read, decoded
+    /// or placed. Import stops at the first error without undoing the side effects of earlier calls to `place`.
     fn import<P: Parameter, F: FnMut(&ParameterPath, Self::Value) -> Result<P, CheckpointError>>(
         &self,
         checkpoint: &Source,

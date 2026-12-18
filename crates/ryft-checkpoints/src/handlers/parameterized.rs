@@ -453,7 +453,7 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
 
         if !written {
             format.write(directory, &specifications, &mut |index| {
-                context.check_cancellation()?;
+                context.validate_not_canceled()?;
                 let (metadata, parameter) = &parameters[index];
                 self.parameter_handler.serialize(metadata.path(), parameter, context)
             })?;
@@ -570,7 +570,7 @@ where
         // `Parameterized` guarantees that this traversal visits parameters in the same order as `named_parameters`.
         let mut names = names.into_iter();
         structure.try_map_parameters(|r#type| {
-            directory.context().check_cancellation()?;
+            directory.context().validate_not_canceled()?;
             let (path, name) = names.next().unwrap();
             let fill = self.options.shape_adjustment();
             self.parameter_handler

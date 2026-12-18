@@ -16,15 +16,17 @@
 //! [`Checkpointer`](crate::Checkpointer) return [`StepMetadata`](crate::StepMetadata), which adds the step number.
 //! [`RootMetadata`](crate::RootMetadata) describes the whole run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::{self, Formatter};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::de::{DeserializeOwned, Error as DeserializationError};
+use serde::de::{DeserializeOwned, Error as DeserializationError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized, Sharding};
 
 use crate::generations::{GENERATIONS, is_generation_id};
+use crate::saving::validate_checkpointable_name;
 use crate::{CheckpointError, CheckpointPath};
 
 /// Name of the file that holds [`PersistedCheckpointMetadata`] at the root of a checkpoint.
@@ -39,7 +41,7 @@ pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 /// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names.
 /// The [checkpoint history](crate::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
 ///
-/// The `with_*` methods consume this value and return updated metadata. They leave the saved checkpoint unchanged.
+/// The `with_*` functions consume this value and return updated metadata. They leave the saved checkpoint unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M> {
     /// Path of the checkpoint.
@@ -203,15 +205,22 @@ impl<M> CheckpointMetadata<M> {
 /// `initialization_timestamp_nanoseconds` and `commit_timestamp_nanoseconds` count nanoseconds since the Unix epoch.
 /// When a commit file marks publication, the commit timestamp is unset. An optional `generation` selects one
 /// [entry directory](Self::entry_directory) for the whole checkpoint, even when a new edit replaces this record.
+/// Durable saves by [`MultiTierCheckpointer`](crate::MultiTierCheckpointer) include the SHA-256 digest of `_SNAPSHOT`
+/// in `snapshot_digest`. Recovery uses it to distinguish a missing inventory from an ordinary checkpoint.
 ///
 /// A metric can be non-finite if training diverges. JSON has no numbers for these values, so the writer stores
 /// them as `"NaN"`, `"Infinity"` or `"-Infinity"` and the reader converts them back to floating point.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedCheckpointMetadata {
     /// Handler names keyed by checkpointable name.
+    #[serde(deserialize_with = "deserialize_handlers")]
     checkpointable_handlers: BTreeMap<String, String>,
 
-    /// Selects an immutable directory for all entries. Older checkpoints store entries at the root.
+    /// Binds a durable multi-tier checkpoint to its required inventory. Ordinary saves have no inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_digest: Option<[u8; 32]>,
+
+    /// Selects an immutable directory for a session edit. Direct saves store entries at the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
 
@@ -239,6 +248,7 @@ impl PersistedCheckpointMetadata {
     pub fn new(checkpointable_handlers: BTreeMap<String, String>, initialization_timestamp_nanoseconds: u64) -> Self {
         Self {
             checkpointable_handlers,
+            snapshot_digest: None,
             generation: None,
             metrics: None,
             initialization_timestamp_nanoseconds,
@@ -283,31 +293,16 @@ impl PersistedCheckpointMetadata {
         &self.checkpointable_handlers
     }
 
-    /// Identifies the active generation for cleanup. Older checkpoints store entries directly under the root.
+    /// Returns the digest of the required snapshot inventory, if this step belongs to a multi-tier run.
+    #[inline]
+    pub(crate) fn snapshot_digest(&self) -> Option<[u8; 32]> {
+        self.snapshot_digest
+    }
+
+    /// Identifies the active generation for cleanup. Direct saves store entries at the root.
     #[inline]
     pub(crate) fn generation(&self) -> Option<&str> {
         self.generation.as_deref()
-    }
-
-    /// Resolves all entries in this record relative to the checkpoint root. Read the record once and reuse the
-    /// resulting directory for every entry, even if another process publishes an edit while you are reading.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidFile`] for an invalid generation identifier.
-    pub fn entry_directory(&self, path: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
-        let Some(id) = &self.generation else {
-            return Ok(path.clone());
-        };
-
-        if !is_generation_id(id) {
-            return Err(CheckpointError::InvalidFile {
-                path: path.join(CHECKPOINT_METADATA_FILE_NAME).to_string(),
-                message: format!("invalid checkpoint generation `{id}`"),
-            });
-        }
-
-        Ok(path.join(GENERATIONS).join(id).join("data"))
     }
 
     /// Returns the checkpoint's metrics by name, including non-finite values, or [`None`] if no metrics were recorded.
@@ -361,6 +356,33 @@ impl PersistedCheckpointMetadata {
     #[inline]
     pub fn custom_metadata(&self) -> &serde_json::Value {
         &self.custom_metadata
+    }
+
+    /// Sets the digest after verifying the inventory. Exclude the digest when hashing the record itself.
+    #[inline]
+    pub(crate) fn set_snapshot_digest(&mut self, digest: Option<[u8; 32]>) {
+        self.snapshot_digest = digest;
+    }
+
+    /// Resolves all entries in this record relative to the checkpoint root. Read the record once and reuse the
+    /// resulting directory for every entry, even if another process publishes an edit while you are reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidFile`] for an invalid generation identifier.
+    pub fn entry_directory(&self, path: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
+        let Some(id) = &self.generation else {
+            return Ok(path.clone());
+        };
+
+        if !is_generation_id(id) {
+            return Err(CheckpointError::InvalidFile {
+                path: path.join(CHECKPOINT_METADATA_FILE_NAME).to_string(),
+                message: format!("invalid checkpoint generation `{id}`"),
+            });
+        }
+
+        Ok(path.join(GENERATIONS).join(id).join("data"))
     }
 
     /// Reads [`CHECKPOINT_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized.
@@ -619,6 +641,35 @@ fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
     Ok(Some(metrics))
 }
 
+/// Validates names before any reader can resolve an entry path. Visit the original keys because collecting into a map
+/// first would silently replace duplicate names.
+fn deserialize_handlers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Handlers;
+
+    impl<'de> Visitor<'de> for Handlers {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+            formatter.write_str("checkpointable names mapped to handler names")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut names = HashSet::new();
+            let mut handlers = BTreeMap::new();
+            while let Some((name, handler)) = map.next_entry::<String, String>()? {
+                validate_checkpointable_name(&name).map_err(M::Error::custom)?;
+                if !names.insert(name.to_lowercase()) {
+                    return Err(M::Error::custom(format!("duplicate checkpointable `{name}` ignoring case")));
+                }
+                handlers.insert(name, handler);
+            }
+            Ok(handlers)
+        }
+    }
+
+    deserializer.deserialize_map(Handlers)
+}
+
 /// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
     serde_json::from_slice(&path.read()?)
@@ -758,22 +809,6 @@ mod tests {
     }
 
     #[test]
-    fn test_persisted_checkpoint_metadata_entry_directory() {
-        let root = CheckpointPath::local("model");
-        let record = PersistedCheckpointMetadata::new(BTreeMap::new(), 10);
-        assert_eq!(record.entry_directory(&root), Ok(root.clone()));
-        let id = "a".repeat(64);
-        let record = record.with_generation(id.clone());
-        assert_eq!(record.entry_directory(&root), Ok(root.join(GENERATIONS).join(id).join("data")));
-        assert!(matches!(
-            record.with_generation("../other".to_string()).entry_directory(&root),
-            Err(CheckpointError::InvalidFile { path, message })
-                if path == root.join(CHECKPOINT_METADATA_FILE_NAME).to_string()
-                    && message == "invalid checkpoint generation `../other`",
-        ));
-    }
-
-    #[test]
     fn test_persisted_checkpoint_metadata_metric() {
         let metadata = PersistedCheckpointMetadata::new(BTreeMap::new(), 10);
         assert_eq!(metadata.metric("loss"), None);
@@ -805,6 +840,22 @@ mod tests {
     }
 
     #[test]
+    fn test_persisted_checkpoint_metadata_entry_directory() {
+        let root = CheckpointPath::local("model");
+        let record = PersistedCheckpointMetadata::new(BTreeMap::new(), 10);
+        assert_eq!(record.entry_directory(&root), Ok(root.clone()));
+        let id = "a".repeat(64);
+        let record = record.with_generation(id.clone());
+        assert_eq!(record.entry_directory(&root), Ok(root.join(GENERATIONS).join(id).join("data")));
+        assert!(matches!(
+            record.with_generation("../other".to_string()).entry_directory(&root),
+            Err(CheckpointError::InvalidFile { path, message })
+                if path == root.join(CHECKPOINT_METADATA_FILE_NAME).to_string()
+                    && message == "invalid checkpoint generation `../other`",
+        ));
+    }
+
+    #[test]
     fn test_persisted_checkpoint_metadata_read() {
         // Other writers may supply only the required fields.
         let temporary = tempfile::tempdir().unwrap();
@@ -813,7 +864,7 @@ mod tests {
         fs::write(&path, r#"{"checkpointable_handlers": {}, "initialization_timestamp_nanoseconds": 5}"#).unwrap();
         assert_eq!(
             PersistedCheckpointMetadata::read(&directory),
-            Ok(PersistedCheckpointMetadata::new(BTreeMap::new(), 5))
+            Ok(PersistedCheckpointMetadata::new(BTreeMap::new(), 5)),
         );
 
         // Invalid and missing files are reported with their paths.
@@ -830,6 +881,22 @@ mod tests {
             PersistedCheckpointMetadata::read(&directory),
             Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
         ));
+    }
+
+    #[test]
+    fn test_persisted_checkpoint_metadata_read_invalid_names() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(root.path());
+        let path = directory.join(CHECKPOINT_METADATA_FILE_NAME);
+        for entries in [r#""../other":"x""#, r#""state":"x","State":"y""#, r#""state":"x","state":"y""#] {
+            let record =
+                format!(r#"{{"checkpointable_handlers":{{{entries}}},"initialization_timestamp_nanoseconds":1}}"#,);
+            path.write(record.as_bytes()).unwrap();
+            assert!(matches!(
+                PersistedCheckpointMetadata::read(&directory),
+                Err(CheckpointError::InvalidFile { path: invalid, .. }) if invalid == path.to_string(),
+            ));
+        }
     }
 
     #[test]
@@ -924,7 +991,8 @@ mod tests {
 
         // Deserialization validates that every partition refers to an axis of the saved mesh.
         value["placement"]["dimensions"][1] = json!({"Sharded": ["missing"]});
-        assert!(serde_json::from_value::<ParameterMetadata>(value).is_err());
+        let error = serde_json::from_value::<ParameterMetadata>(value).unwrap_err();
+        assert_eq!(error.to_string(), "unknown mesh axis name: `missing`");
     }
 
     #[test]

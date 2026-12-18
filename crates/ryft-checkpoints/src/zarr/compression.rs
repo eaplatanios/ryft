@@ -46,13 +46,13 @@ pub(super) fn compressor(level: i32) -> Result<Compressor<'static>, String> {
     Ok(compressor)
 }
 
-/// Restores exactly `size` bytes from one frame. The decoder verifies any checksum present in the frame. When
-/// `checksum` is true, the array metadata also requires the frame to contain one.
+/// Restores exactly `size` bytes from one frame. The decoder verifies any checksum present in the frame.
+/// When `checksum` is true, the array metadata also requires the frame to contain one.
 ///
 /// # Errors
 ///
-/// Rejects truncated, concatenated, skippable or corrupt frames, trailing bytes, missing required checksums, excessive
-/// window sizes and any mismatch with the decoded chunk size.
+/// Rejects truncated, concatenated, skippable or corrupt frames, trailing bytes, missing required checksums,
+/// excessive window sizes and any mismatch with the decoded chunk size.
 pub(super) fn decode(bytes: &[u8], size: usize, checksum: bool) -> Result<Vec<u8>, String> {
     let Ok(FrameHeaderStatus::Complete(header)) = get_frame_header(bytes) else {
         return Err("invalid or incomplete Zstandard frame header".to_string());

@@ -74,7 +74,7 @@ impl<T> AsyncResponse<T> {
     /// removed a previous checkpoint, cancellation cannot restore it.
     ///
     /// Call [`Self::result`] even after [`Cancellation::Requested`] to wait for cleanup. It reports
-    /// [`CheckpointError::Cancelled`] on successful cancellation and preserves any operation or cleanup error.
+    /// [`CheckpointError::Canceled`] on successful cancellation and preserves any operation or cleanup error.
     #[inline]
     pub fn cancel(&self) -> Cancellation {
         self.worker.cancel()
@@ -88,9 +88,9 @@ impl<T> AsyncResponse<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Timeout`] if the wait expires. If the worker returns an error, this method passes it
-    /// through unchanged. If the worker panics, this method returns [`CheckpointError::WorkerPanicked`]. Joining the
-    /// worker consumes the result even on failure. Further calls return [`CheckpointError::InvalidArgument`].
+    /// Returns [`CheckpointError::Timeout`] if the wait expires. If the worker returns an error, this function passes
+    /// it through unchanged. If the worker panics, this function returns [`CheckpointError::WorkerPanicked`]. Joining
+    /// the worker consumes the result even on failure. Further calls return [`CheckpointError::InvalidArgument`].
     pub fn result(&mut self, timeout: Option<Duration>) -> Result<T, CheckpointError> {
         if let Some(timeout) = timeout
             && !self.worker.is_finished()
@@ -152,7 +152,7 @@ impl<T: 'static + Send> Worker<T> {
         let worker;
         let (start, ready) = sync_channel(1);
         worker = Self::spawn(name, path, context, move |operation| {
-            ready.recv().map_err(|_| CheckpointError::Cancelled)?;
+            ready.recv().map_err(|_| CheckpointError::Canceled)?;
             run(operation)
         });
 
@@ -226,7 +226,7 @@ impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         // Detaching here could cut the operation short at process exit. Only an explicit wait can report the outcome.
         if let Some(thread) = self.thread.take() {
-            thread.join().ok();
+            drop(thread.join());
         }
     }
 }
@@ -259,10 +259,10 @@ mod tests {
         );
         assert_eq!(response.cancel(), Cancellation::Requested);
         assert_eq!(response.cancel(), Cancellation::Requested);
-        assert_eq!(context.check_cancellation(), Err(CheckpointError::Cancelled));
-        assert_eq!(independent_context.check_cancellation(), Ok(()));
+        assert_eq!(context.validate_not_canceled(), Err(CheckpointError::Canceled));
+        assert_eq!(independent_context.validate_not_canceled(), Ok(()));
         release.send(()).unwrap();
-        assert_eq!(response.result(None), Err(CheckpointError::Cancelled));
+        assert_eq!(response.result(None), Err(CheckpointError::Canceled));
         assert_eq!(response.cancel(), Cancellation::TooLate);
     }
 
@@ -330,14 +330,14 @@ mod tests {
         let cleanup = failure.clone();
         let mut worker = Worker::spawn("test", "path", &CheckpointOperationContext::default(), move |context| {
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(context.check_cancellation(), Err(CheckpointError::Cancelled));
+            assert_eq!(context.validate_not_canceled(), Err(CheckpointError::Canceled));
             context.begin_commit().map_err(|error| error.with_recovery(Err(cleanup)))
         })
         .unwrap();
 
         assert_eq!(worker.cancel(), Cancellation::Requested);
         release.send(()).unwrap();
-        assert_eq!(worker.join(), Err(CheckpointError::Cancelled.with_recovery(Err(failure))));
+        assert_eq!(worker.join(), Err(CheckpointError::Canceled.with_recovery(Err(failure))));
     }
 
     #[test]
@@ -348,7 +348,7 @@ mod tests {
             context.begin_commit()?;
             committed.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            context.check_cancellation()
+            context.validate_not_canceled()
         })
         .unwrap();
 
@@ -367,9 +367,9 @@ mod tests {
             let helper = thread::spawn(move || {
                 ready.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(10)).unwrap();
-                context.check_cancellation()
+                context.validate_not_canceled()
             });
-            assert_eq!(helper.join().unwrap(), Err(CheckpointError::Cancelled));
+            assert_eq!(helper.join().unwrap(), Err(CheckpointError::Canceled));
             Ok(())
         })
         .unwrap();
@@ -377,7 +377,7 @@ mod tests {
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(worker.cancel(), Cancellation::Requested);
         release.send(()).unwrap();
-        assert_eq!(worker.join(), Err(CheckpointError::Cancelled));
+        assert_eq!(worker.join(), Err(CheckpointError::Canceled));
     }
 
     #[test]

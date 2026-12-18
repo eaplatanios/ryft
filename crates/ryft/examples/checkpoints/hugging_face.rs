@@ -43,24 +43,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // The map key names a parameter in Ryft. Its specification names the source tensor and the type we expect to
-    // read. Using the same name for both preserves the checkpoint's names, even when they contain dots.
+    // Reuse the stored array name as the Ryft map key so dots in a name stay part of the key.
     let specifications = checkpoint
         .arrays()
         .iter()
         .map(|array| (array.name().to_string(), ArraySpecification::new(array.name(), array.array_type())))
         .collect::<BTreeMap<_, _>>();
 
-    // `import_arrays` reads and checks one tensor at a time. The last closure chooses where each validated array
-    // lives. Returning it directly keeps it on the host.
+    // `import_arrays` checks each array against its specification. Returning the array from the last closure keeps it
+    // on the host.
     let state: BTreeMap<String, Array> = import_arrays(
         specifications,
         |specification| checkpoint.read(specification.name()),
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // Saving and retention are separate decisions. The default policy saves every step. Once step 3 is committed,
-    // `LatestN` keeps steps 2 and 3 and removes step 1, regardless of the recorded loss.
+    // The default policy saves every step. Once step 3 commits, `LatestN` keeps steps 2 and 3 and removes step 1,
+    // regardless of the recorded loss.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2)).with_background_deletion(true);
     let context = Context::default().with_statistics_reporter(|report| {
         println!(
@@ -90,8 +89,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
     }
 
-    // The saved metadata supplies the original paths, data types and shapes. A reader can restore the arrays
-    // without the source file or a Rust model definition.
+    // The saved metadata supplies the paths, data types and shapes, so a reader can restore the arrays without the
+    // source file or a Rust model definition.
     let loaded = checkpointer.load_parameters(None, "state")?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
 

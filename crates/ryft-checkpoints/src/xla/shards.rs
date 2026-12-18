@@ -481,7 +481,7 @@ impl ArrayCheckpoint for ShardedCheckpoint<'_> {
             }
 
             // Under a staging limit, read each span straight into the output so the full reservation is available
-            // for the assembled chunk. Otherwise read a strided tile once and scatter its blocks around the gaps.
+            // for the assembled chunk. Otherwise, read a strided tile once and scatter its blocks around the gaps.
             let length = (end - start) as usize;
             let contiguous = length <= tile.block_bytes - start as usize % tile.block_bytes;
             let context = tile.file.context();
@@ -567,17 +567,16 @@ impl Tile<'_> {
 }
 
 /// A single reusable destination for device copies. PJRT takes ownership of the entire value during a transfer,
-/// including the mapping and the space reserved for it. Fields drop in declaration order so the allocation stays
-/// alive until it has been unmapped.
+/// including the mapping and the space reserved for it.
 struct DownloadBuffer {
-    /// Keeps the DMA mapping alive until the last transfer completes. Backends can decline to map the allocation.
-    _mapping: Option<DmaMappedBuffer<'static>>,
-
     /// Allocation shared by successive chunks of one tile.
     bytes: Vec<u8>,
 
     /// Number of bytes in the next transfer, which can be smaller for the last chunk.
     length: usize,
+
+    /// Keeps the DMA mapping alive until the last transfer completes. Backends can decline to map the allocation.
+    _mapping: Option<DmaMappedBuffer<'static>>,
 
     /// Keeps the whole allocation charged until the final write or a failed transfer.
     _reservation: Reservation,
@@ -594,11 +593,11 @@ impl DownloadBuffer {
         let reservation = Budget::Download.reserve(context, length)?;
         let mut bytes = read_buffer(path, length)?;
         let mapping = client.and_then(|client| {
-            // SAFETY: The allocation never grows or moves. PJRT retains the destination until its event completes,
-            // and DownloadBuffer drops the mapping before the bytes. The client lives for the entire process.
+            // SAFETY: The allocation never grows or moves. PJRT retains the destination until its event completes, and
+            // DownloadBuffer drops the mapping before the bytes. The client lives for the entire process.
             unsafe { client.dma_map(bytes.as_mut_ptr().cast(), length) }.ok()
         });
-        Ok(Self { _mapping: mapping, bytes, length, _reservation: reservation })
+        Ok(Self { bytes, length, _mapping: mapping, _reservation: reservation })
     }
 
     /// Waits for submission and completion errors before honoring cancellation. The event owns the reservation
@@ -621,6 +620,13 @@ impl AsMut<[u8]> for DownloadBuffer {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.bytes[..self.length]
+    }
+}
+
+impl Drop for DownloadBuffer {
+    fn drop(&mut self) {
+        // PJRT must unmap the allocation before Rust drops `bytes`, the first field.
+        drop(self._mapping.take());
     }
 }
 
@@ -668,8 +674,8 @@ fn read_tile(
     let size = if whole {
         length
     } else {
-        // Partial reads copy raw bytes. PJRT converts packed, transposed or padded layouts only on whole-buffer
-        // copies, so never force a partial read just to follow an adaptive suggestion.
+        // Partial reads copy raw bytes. PJRT converts packed, transposed or padded layouts only on whole-buffer copies,
+        // so never force a partial read just to follow an adaptive suggestion.
         let specification = buffer.specification().map_err(|error| CheckpointError::ParameterConversion {
             path: path.to_string(),
             message: error.to_string(),

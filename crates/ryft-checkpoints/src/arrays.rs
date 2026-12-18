@@ -157,8 +157,8 @@ impl ArrayDescriptor {
         Ok(())
     }
 
-    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer. Both
-    /// offsets are relative to the first byte of the array.
+    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer.
+    /// Both offsets are relative to the first byte of the array.
     pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
         let Range { start, end } = *range;
         if start > end || end > self.byte_count() {

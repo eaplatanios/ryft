@@ -17,9 +17,9 @@ use crate::{
 };
 
 /// The parts of one entry, in the order the session accepted them.
-pub(crate) struct ParameterParts<'h> {
+pub(crate) struct ParameterParts<'o> {
     /// Storage format shared by every part and the assembled entry.
-    format: &'h dyn ArrayFormat,
+    format: &'o dyn ArrayFormat,
 
     /// The session assigns each part its own staging directory.
     parts: Vec<ParameterPart>,
@@ -28,9 +28,9 @@ pub(crate) struct ParameterParts<'h> {
     names: HashSet<String>,
 }
 
-impl<'h> ParameterParts<'h> {
+impl<'o> ParameterParts<'o> {
     /// Starts an entry without writing anything to storage.
-    pub(crate) fn new(format: &'h dyn ArrayFormat) -> Self {
+    pub(crate) fn new(format: &'o dyn ArrayFormat) -> Self {
         Self { format, parts: Vec::new(), names: HashSet::new() }
     }
 
@@ -39,39 +39,21 @@ impl<'h> ParameterParts<'h> {
         self.parts.iter().find(|part| &part.prefix == prefix).map(|part| &part.directory)
     }
 
-    /// Reserves a disjoint subtree before the handler writes it. A failed reservation invalidates the session.
+    /// Reserves a subtree after all writers have validated it. A rejected subtree leaves no names behind, so the caller
+    /// can correct the prefix or value and try again.
     pub(crate) fn add<P: Parameter>(
         &mut self,
         prefix: ParameterPath,
         format: &dyn ArrayFormat,
         directory: CheckpointPath,
         value: &impl Parameterized<P>,
+        processes: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        if format.name() != self.format.name() || format.distributed_write_key() != self.format.distributed_write_key()
-        {
-            return Err(CheckpointError::InvalidArgument {
-                message: "all parts of a checkpointable must use the same array format and layout".to_string(),
-            });
-        }
-
-        for part in &self.parts {
-            if prefix.is_prefix_of(&part.prefix) || part.prefix.is_prefix_of(&prefix) {
-                return Err(CheckpointError::InvalidArgument {
-                    message: format!("parameter subtree `{}` overlaps the staged subtree `{}`", prefix, part.prefix),
-                });
-            }
-        }
-
-        let paths = value.parameter_paths().collect::<Vec<_>>();
-        for path in &paths {
-            let name = prefixed_path(&prefix, path).to_string();
-            if !self.names.insert(name.clone()) {
-                return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
-            }
-        }
-
+        let validated = self.validate(&prefix, format, value);
+        let (paths, names) =
+            processes.agree(&format!("session_parts:{directory}"), validated, directory.context().recorder())?;
+        self.names.extend(names);
         self.parts.push(ParameterPart { prefix, directory, paths });
-
         Ok(())
     }
 
@@ -82,7 +64,7 @@ impl<'h> ParameterParts<'h> {
         let mut containers = Vec::new();
         let mut ancestors = HashSet::new();
         for part in &self.parts {
-            destination.context().check_cancellation()?;
+            destination.context().validate_not_canceled()?;
             let directory = part.directory.clone().with_context(destination.context());
             let metadata = ParameterizedMetadata::read(&directory)?;
             let source = self.format.open(&directory)?;
@@ -98,7 +80,6 @@ impl<'h> ParameterParts<'h> {
 
             // Sibling parts share their parents. Record each ancestor at its first visit, including the root.
             let mut parent = ParameterPath::root();
-
             for segment in part.prefix.segments() {
                 if ancestors.insert(parent.clone()) {
                     containers.push(parent.clone());
@@ -127,6 +108,40 @@ impl<'h> ParameterParts<'h> {
         ParameterizedMetadata::new(self.format.name(), parameters)
             .with_container_paths(containers)
             .write(destination)
+    }
+
+    /// Checks the layout, subtree boundaries and rendered names without modifying the staged entry.
+    fn validate<P: Parameter>(
+        &self,
+        prefix: &ParameterPath,
+        format: &dyn ArrayFormat,
+        value: &impl Parameterized<P>,
+    ) -> Result<(Vec<ParameterPath>, HashSet<String>), CheckpointError> {
+        if format.name() != self.format.name() || format.distributed_write_key() != self.format.distributed_write_key()
+        {
+            return Err(CheckpointError::InvalidArgument {
+                message: "all parts of a checkpointable must use the same array format and layout".to_string(),
+            });
+        }
+
+        for part in &self.parts {
+            if prefix.is_prefix_of(&part.prefix) || part.prefix.is_prefix_of(prefix) {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("parameter subtree `{}` overlaps the staged subtree `{}`", prefix, part.prefix),
+                });
+            }
+        }
+
+        let paths = value.parameter_paths().collect::<Vec<_>>();
+        let mut names = HashSet::with_capacity(paths.len());
+        for path in &paths {
+            let name = prefixed_path(prefix, path).to_string();
+            if self.names.contains(&name) || !names.insert(name.clone()) {
+                return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
+            }
+        }
+
+        Ok((paths, names))
     }
 }
 
@@ -232,6 +247,7 @@ mod tests {
 
     use super::*;
 
+    /// Saves a part directly so assembly tests can inspect and modify its files.
     fn stage(
         parts: &mut ParameterParts<'_>,
         handler: &ParameterizedHandler,
@@ -239,11 +255,13 @@ mod tests {
         directory: CheckpointPath,
         value: &impl Parameterized<Array>,
     ) {
-        parts.add(prefix, handler.format(), directory.clone(), value).unwrap();
+        let processes = MultiprocessingOptions::default();
+        parts.add(prefix, handler.format(), directory.clone(), value, &processes).unwrap();
         directory.create_directory().unwrap();
-        handler.save(&directory, value, &MultiprocessingOptions::default()).unwrap();
+        handler.save(&directory, value, &processes).unwrap();
     }
 
+    /// Compares staged assembly with saving the same complete parameterized structure.
     fn compare_assembly(format: Arc<dyn ArrayFormat>, read_limit: usize) {
         let temporary = tempdir().unwrap();
         let root = CheckpointPath::from(temporary.path());
@@ -276,24 +294,26 @@ mod tests {
     fn test_parameter_parts_add() {
         let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path()).join("empty");
+        let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
         let root = ParameterPath::root();
         let prefix = root.clone().field("layers");
+
         assert_eq!(parts.directory(&prefix), None);
-        assert_eq!(parts.add(prefix.clone(), &TestFormat, directory.clone(), &Vec::<Array>::new()), Ok(()));
+        assert_eq!(parts.add(prefix.clone(), &TestFormat, directory.clone(), &Vec::<Array>::new(), &processes), Ok(()));
         assert_eq!(parts.directory(&prefix), Some(&directory));
         assert_eq!(parts.directory(&root), None);
         assert_eq!(directory.exists(), Ok(false));
 
         // An empty container still owns its subtree.
         assert_eq!(
-            parts.add(prefix.index(0), &TestFormat, directory.clone(), &7u8),
+            parts.add(prefix.index(0), &TestFormat, directory.clone(), &7u8, &processes),
             Err(CheckpointError::InvalidArgument {
                 message: "parameter subtree `$.layers[0]` overlaps the staged subtree `$.layers`".to_string(),
             }),
         );
         assert_eq!(
-            parts.add(root, &TestFormat, directory, &7u8),
+            parts.add(root, &TestFormat, directory, &7u8, &processes),
             Err(CheckpointError::InvalidArgument {
                 message: "parameter subtree `$` overlaps the staged subtree `$.layers`".to_string(),
             }),
@@ -302,7 +322,7 @@ mod tests {
 
     #[test]
     fn test_parameter_parts_add_duplicate_names() {
-        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
         struct Key(u8);
 
         impl Debug for Key {
@@ -313,21 +333,30 @@ mod tests {
 
         let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
+        let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
         let root = ParameterPath::root();
         let state = BTreeMap::from([(Key(1), 1u8), (Key(2), 2u8)]);
+
         assert_eq!(
-            parts.add(root.clone().field("data"), &TestFormat, directory.clone(), &state),
+            parts.add(root.clone().field("data"), &TestFormat, directory.clone(), &state, &processes),
             Err(CheckpointError::Parameter(ParameterError::DuplicateParameterPaths {
                 paths: vec!["$.data[same]".to_string()],
             })),
         );
 
+        // A duplicate discovered late must not reserve the first occurrence.
+        let corrected = BTreeMap::from([(Key(1), 1u8)]);
+        parts
+            .add(root.clone().field("data"), &TestFormat, directory.join("data"), &corrected, &processes)
+            .unwrap();
+
         // Distinct prefixes can also give parameters in separate parts the same final name.
-        let mut parts = ParameterParts::new(&TestFormat);
-        parts.add(root.clone().index(0), &TestFormat, directory.join("first"), &vec![1u8]).unwrap();
+        parts
+            .add(root.clone().index(0), &TestFormat, directory.join("first"), &vec![1u8], &processes)
+            .unwrap();
         assert_eq!(
-            parts.add(root.key(0), &TestFormat, directory.join("second"), &vec![2u8]),
+            parts.add(root.key(0), &TestFormat, directory.join("second"), &vec![2u8], &processes),
             Err(CheckpointError::Parameter(ParameterError::DuplicateParameterPaths {
                 paths: vec!["$[0][0]".to_string()],
             })),
@@ -339,10 +368,11 @@ mod tests {
     #[test]
     fn test_parameter_parts_add_different_layout() {
         let original = ZarrFormat::new();
+        let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&original);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         assert_eq!(
-            parts.add(ParameterPath::root(), &format, CheckpointPath::local("unused"), &1u8),
+            parts.add(ParameterPath::root(), &format, CheckpointPath::local("unused"), &1u8, &processes),
             Err(CheckpointError::InvalidArgument {
                 message: "all parts of a checkpointable must use the same array format and layout".to_string(),
             }),
@@ -391,8 +421,11 @@ mod tests {
         let temporary = tempdir().unwrap();
         let destination = CheckpointPath::from(temporary.path());
         let directory = destination.join("missing");
+        let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
-        parts.add(ParameterPath::root(), &TestFormat, directory.clone(), &Vec::<Array>::new()).unwrap();
+        parts
+            .add(ParameterPath::root(), &TestFormat, directory.clone(), &Vec::<Array>::new(), &processes)
+            .unwrap();
         let missing = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
         assert!(matches!(
             parts.assemble(&destination),
@@ -413,7 +446,7 @@ mod tests {
         let prefix = ParameterPath::root().field("layers");
         stage(&mut parts, &handler, prefix, source.clone(), &vec![Array::scalar(7u8).unwrap()]);
 
-        // A numeric map key renders just like an index, but changes the structure visible to a metadata-only reader.
+        // A numeric map key looks like an index, but the metadata must preserve the distinction.
         let changed = ParameterMetadata::new(ParameterPath::root().key(0), DataType::U8, []);
         ParameterizedMetadata::new(TestFormat.name(), vec![changed]).write(&source).unwrap();
         assert_eq!(

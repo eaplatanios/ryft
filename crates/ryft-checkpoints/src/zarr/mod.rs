@@ -19,14 +19,14 @@
 //!
 //! For example, a `3 × 3` matrix of `U16` values uses six bytes per row. A target of 13 bytes fits two rows. The first
 //! chunk, `c/0/0`, contains the first two rows. The second, `c/1/0`, contains the last row and six bytes of zero
-//! padding. Both chunks have shape `[2, 3]` because Zarr's `regular` grid requires a fixed chunk shape. Reads skip the
-//! padding.
+//! padding. Both chunks have shape `[2, 3]` because Zarr's `regular` grid requires a fixed chunk shape. Reads skip
+//! the padding.
 //!
 //! Use [`ZarrFormat::with_preferred_split_axes`] to split other dimensions first. For a known access pattern, set
 //! [`ZarrFormat::with_chunk_shape`] directly. Both take the original parameter name before [escaping](#names).
 //!
-//! Distributed saves to object stores can split any combination of dimensions. Unless you specify a shape or target, a
-//! regular grid of shards gets one chunk per distinct non-empty shard. The shard at the origin determines the chunk
+//! Distributed saves to object stores can split any combination of dimensions. Unless you specify a shape or target,
+//! a regular grid of shards gets one chunk per distinct non-empty shard. The shard at the origin determines the chunk
 //! shape. Shards at the edges can be smaller in any dimension. For example, splitting a `3 × 5` matrix in half along
 //! both dimensions gives four `2 × 3` chunks.
 //!
@@ -38,15 +38,15 @@
 //! # Compression and Indexed Shards
 //!
 //! Enable `zstd` and call `ZarrFormat::with_zstd` to store each padded chunk as one [Zstandard frame][zstd] with a
-//! checksum. A short read still decodes the entire chunk. The reader checks the decoded size and rejects trailing data.
-//! It accepts frames without checksums if the metadata does not require them. To bound allocations, a frame must fit
-//! Zstandard's compression bound for the padded chunk. Its window can be at most the larger of 8 MiB and the decoded
-//! chunk size.
+//! checksum. A short read still decodes the entire chunk. The reader checks the decoded size and rejects trailing
+//! data. It accepts frames without checksums if the metadata does not require them. To bound allocations, a frame
+//! must fit Zstandard's compression bound for the padded chunk. Its window can be at most the larger of 8 MiB and
+//! the decoded chunk size.
 //!
 //! [`ZarrFormat::with_shard_shape`] groups whole chunks into one [`sharding_indexed`][sharding] object. Its trailing
 //! index stores little-endian offset and length pairs in row-major order, followed by a CRC32C checksum. On a read,
-//! Ryft validates the index and requests just the ranges it needs, including complete compressed frames. Chunks outside
-//! the logical array can be absent. A missing entry for requested data is always an error.
+//! Ryft validates the index and requests just the ranges it needs, including complete compressed frames. Chunks
+//! outside the logical array can be absent. A missing entry for requested data is always an error.
 //!
 //! Each gather holds at most one index and one decoded chunk. The read budget also covers index validation and
 //! compressed bytes. The write budget must fit one padded object, its index and the buffers for encoding one chunk.
@@ -57,14 +57,14 @@
 //!
 //! # Concurrent Writes
 //!
-//! Writing each file requires a separate operation, such as a disk synchronization or a request to an object store. For
-//! many small arrays this cost can dominate save time. [`ZarrFormat::write_concurrency`] limits how many threads can
-//! write files in parallel, including the caller. Parallel writes help most when storage can batch them, as in the
+//! Writing each file requires a separate operation, such as a disk synchronization or a request to an object store.
+//! For many small arrays this cost can dominate save time. [`ZarrFormat::write_concurrency`] limits how many threads
+//! can write files in parallel, including the caller. Parallel writes help most when storage can batch them, as in the
 //! `ext4` journal.
 //!
-//! During [`ArrayFormat::write`], the caller produces arrays in order and hands small files to available workers. The
-//! caller writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] directly. With a finite write budget, splits across
-//! inner dimensions, compression or indexed shards, the caller writes one storage object at a time.
+//! During [`ArrayFormat::write`], the caller produces arrays in order and hands small files to available workers.
+//! The caller writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] directly. With a finite write budget, splits
+//! across inner dimensions, compression or indexed shards, the caller writes one storage object at a time.
 //!
 //! During a distributed save, processes can fill disjoint ranges of a plain chunk on a shared file system. Object
 //! stores, compression and indexed shards require one writer per storage object. Processes stage tiles that cross
@@ -112,9 +112,9 @@
 //! example, if a three-byte vector occupies `0..3`, an eight-byte scalar that follows it occupies `3..11`. Offsets
 //! passed to [`ArrayCheckpoint::read_bytes`] are relative to the named array, so use `0..8` to read the scalar.
 //!
-//! In a plain chunk, one contiguous run takes one request. When rows of a logical range alternate between chunks, the
-//! reader groups rows from each chunk into bounded reads and copies them into logical order. Separate calls share no
-//! cache.
+//! In a plain chunk, one contiguous run takes one request. When rows of a logical range alternate between chunks,
+//! the reader groups rows from each chunk into bounded reads and copies them into logical order. Separate calls share
+//! no cache.
 //!
 //! [`ArrayCheckpoint::read_ranges_into`] can also combine strided rows that follow one another in a chunk. It reads
 //! across padding only if the padded rows fit in the remaining destination, then removes the padding in place. Neither
@@ -165,8 +165,8 @@ pub const ZARR_METADATA_FILE_NAME: &str = "zarr.json";
 /// so each worker holds at most 8 MiB of file contents at a time.
 pub const CONCURRENT_WRITE_BYTE_LIMIT: usize = 8 << 20;
 
-/// Default number of threads that can write [`ZarrFormat`] files at once, including the caller. Workers spend most of
-/// their time waiting for storage, so this limit is independent of the processor's core count.
+/// Default number of threads that can write [`ZarrFormat`] files at once, including the caller. Workers spend most
+/// of their time waiting for storage, so this limit is independent of the processor's core count.
 pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
 
 /// Minimum length of a non-final multipart upload part on stores such as S3.
@@ -175,8 +175,8 @@ const MINIMUM_PART_BYTES: usize = 5 << 20;
 /// An [`ArrayFormat`] that stores a checkpointable as a Zarr v3 group with one array per parameter.
 ///
 /// Use [`ArrayFormat::write`] to save the arrays and [`ArrayFormat::open`] to read them back. The settings on this
-/// format affect writes only. The reader uses the group and array metadata to determine the layout and codecs. See the
-/// [module overview](self) for the storage layout and supported data types.
+/// format affect writes only. The reader uses the group and array metadata to determine the layout and codecs. See
+/// the [module overview](self) for the storage layout and supported data types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ZarrFormat {
     /// Target bytes per chunk, or [`None`] to let the writer choose the grid.
@@ -211,8 +211,8 @@ impl ZarrFormat {
     ///
     /// For arrays with an [explicit chunk shape](Self::with_chunk_shape) or
     /// [preferred split axes](Self::with_preferred_split_axes), the target is a hard limit. Empty arrays have no
-    /// chunks. [`None`] removes the target and restores the [default chunk layout](self#chunks) for arrays without an
-    /// explicit shape.
+    /// chunks. [`None`] removes the target and restores the [default chunk layout](self#chunks) for arrays without
+    /// an explicit shape.
     #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: Option<u64>) -> Self {
         self.chunk_byte_size = chunk_byte_size;
@@ -827,8 +827,8 @@ impl ArrayCheckpoint for ZarrCheckpoint {
     }
 }
 
-/// Routes one process's tile ranges to chunk files, keeping only the current file open. Shared writers can return to a
-/// chunk while peers fill other columns. Sequential writers must finish a chunk before moving to the next.
+/// Routes one process's tile ranges to chunk files, keeping only the current file open. Shared writers can return
+/// to a chunk while peers fill other columns. Sequential writers must finish a chunk before moving to the next.
 struct ZarrShardWriter {
     /// Root of the Zarr group.
     directory: CheckpointPath,
@@ -1337,8 +1337,8 @@ impl ZarrArrayStorage {
         Ok(bytes)
     }
 
-    /// Fills `bytes` in the order of `ranges`, combining successive runs from the same chunk when they fit. A size
-    /// mismatch or read error can leave the destination partially filled.
+    /// Fills `bytes` in the order of `ranges`, combining successive runs from the same chunk when they fit.
+    /// A size mismatch or read error can leave the destination partially filled.
     fn read_ranges_into(
         &self,
         array: &ArrayDescriptor,
@@ -1702,8 +1702,8 @@ impl ZarrEncoding {
         Ok(range)
     }
 
-    /// Keeps one index and one decoded chunk for the duration of this gather. Copy all intersecting rows of a chunk on
-    /// the first visit, even when the next logical row starts in a different storage object.
+    /// Keeps one index and one decoded chunk for the duration of this gather. Copy all intersecting rows of a chunk
+    /// on the first visit, even when the next logical row starts in a different storage object.
     fn read_ranges_into(
         &self,
         storage: &ZarrArrayStorage,
@@ -1901,8 +1901,8 @@ impl ZarrEncoding {
     }
 }
 
-/// Maps between the logical array and its padded chunk files. Readers and writers share the same row boundaries so that
-/// a split along an inner dimension places each byte at the same offset in both directions.
+/// Maps between the logical array and its padded chunk files. Readers and writers share the same row boundaries
+/// so that a split along an inner dimension places each byte at the same offset in both directions.
 #[derive(Clone, Debug)]
 struct ZarrGrid {
     /// Fixed shape of each stored chunk, including padding.
@@ -2119,8 +2119,8 @@ impl ZarrSpan {
     }
 }
 
-/// Allows a combined read only if it fits the destination and carries at least as much data as padding. Otherwise, a
-/// request for a narrow edge of a large chunk could transfer mostly padding.
+/// Allows a combined read only if it fits the destination and carries at least as much data as padding.
+/// Otherwise, a request for a narrow edge of a large chunk could transfer mostly padding.
 fn read_fits(physical_bytes: u64, logical_bytes: usize, capacity: usize) -> bool {
     let padding = physical_bytes - logical_bytes as u64;
     physical_bytes <= capacity as u64 && padding <= logical_bytes as u64
