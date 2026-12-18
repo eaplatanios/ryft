@@ -2,7 +2,7 @@
 //! keep using its files until the caller stops readers and writers for explicit cleanup.
 
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-use crate::paths::{COMMIT_SUCCESS_FILE, read_finalized_checkpoint_metadata};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, read_finalized_checkpoint_metadata};
 use crate::saving::validate_checkpointable_name;
 use crate::{CheckpointError, CheckpointPath, PersistedCheckpointMetadata};
 
@@ -51,9 +51,6 @@ pub(crate) fn publish(
                 claim(&previous.entry_directory(destination)?)?.read()?
             } else {
                 let names = previous.checkpointable_handlers().keys().collect::<Vec<_>>();
-                for name in &names {
-                    validate_checkpointable_name(name)?;
-                }
                 serde_json::to_vec(&names).map_err(|error| CheckpointError::InvalidFile {
                     path: record.to_string(),
                     message: error.to_string(),
@@ -73,15 +70,13 @@ pub(crate) fn publish(
         data.copy_to(&target)?;
     }
 
-    destination.context().begin_commit()?;
-
     record.compare_and_swap(expected, &replacement)?;
 
     Ok(target)
 }
 
-/// Reclaims obsolete versions after all readers and writers have stopped. Never removes the generation referenced
-/// by the current published record. A retry can finish an interrupted cleanup.
+/// Reclaims obsolete versions after all readers and writers have stopped. Never removes the generation referenced by
+/// the current published record. A retry can finish an interrupted cleanup.
 ///
 /// # Errors
 ///
@@ -92,12 +87,6 @@ pub(crate) fn cleanup(path: &CheckpointPath) -> Result<(), CheckpointError> {
     let current = read_finalized_checkpoint_metadata(path)?;
     if current.generation().is_some() {
         remove_original_entries(path, &current.entry_directory(path)?)?;
-    } else {
-        // A failed first edit can leave unpublished generations beside a checkpoint with direct entries. Make sure none
-        // of the original handlers owns the directory now reserved for generations.
-        for name in current.checkpointable_handlers().keys() {
-            validate_checkpointable_name(name)?;
-        }
     }
 
     let generations = path.join(GENERATIONS);
@@ -127,7 +116,6 @@ fn remove_original_entries(path: &CheckpointPath, data: &CheckpointPath) -> Resu
     }
 
     let bytes = marker.read()?;
-
     let names: Vec<String> = serde_json::from_slice(&bytes)
         .map_err(|error| CheckpointError::InvalidFile { path: marker.to_string(), message: error.to_string() })?;
 
@@ -160,7 +148,7 @@ fn validate_root(path: &CheckpointPath) -> Result<(), CheckpointError> {
     path.checkpoint_name()?;
     validate_not_link(path)?;
     validate_not_link(&path.join(CHECKPOINT_METADATA_FILE_NAME))?;
-    validate_not_link(&path.join(COMMIT_SUCCESS_FILE))?;
+    validate_not_link(&path.join(COMMIT_SUCCESS_FILE_NAME))?;
     validate_not_link(&path.join(GENERATIONS))
 }
 
@@ -230,10 +218,12 @@ mod tests {
         let root = CheckpointPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
+
         let record = path.join(CHECKPOINT_METADATA_FILE_NAME);
         let previous = record.read().unwrap();
         let data = stage(&root, "first", b"first");
         let id = "a".repeat(64);
+
         let current = publish(&path, Some(&previous), metadata(), &data, &id).unwrap();
         assert!(!data.exists().unwrap());
         assert_eq!(read_finalized_checkpoint_metadata(&path).unwrap().entry_directory(&path), Ok(current.clone()));
@@ -245,10 +235,7 @@ mod tests {
         let other = stage(&root, "second", b"second");
         assert_eq!(
             publish(&path, Some(&same), metadata(), &other, &id),
-            Err(CheckpointError::Io {
-                path: claim(&current).unwrap().to_string(),
-                message: "the file no longer matches the expected contents".to_string(),
-            }),
+            Err(CheckpointError::Conflict { path: claim(&current).unwrap().to_string() }),
         );
         assert_eq!(record.read().unwrap(), same);
         assert_eq!(current.join("state/value").read().unwrap(), b"first");
@@ -261,6 +248,7 @@ mod tests {
         let root = CheckpointPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
+
         let record = path.join(CHECKPOINT_METADATA_FILE_NAME);
         let previous = record.read().unwrap();
         let first = stage(&root, "first", b"first");
@@ -272,17 +260,12 @@ mod tests {
             let right = publish(&path, Some(&previous), metadata(), &second, &"b".repeat(64));
             (left.join().unwrap(), right)
         });
+
         let (winner, loser) = match (left, right) {
             (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => (winner, error),
             results => panic!("expected exactly one successful publication, got {results:?}"),
         };
-        assert_eq!(
-            loser,
-            CheckpointError::Io {
-                path: record.to_string(),
-                message: "the file no longer matches the expected contents".to_string(),
-            },
-        );
+        assert_eq!(loser, CheckpointError::Conflict { path: record.to_string() });
         assert_eq!(read_finalized_checkpoint_metadata(&path).unwrap().entry_directory(&path), Ok(winner));
         assert_eq!(path.join("state/value").read().unwrap(), b"old");
 
@@ -299,9 +282,11 @@ mod tests {
         let path = root.join("checkpoint");
         let data = stage(&root, "staged", b"contents");
         let metadata = PersistedCheckpointMetadata::new(BTreeMap::from([("state".into(), "test".into())]), 1);
+
         let current = publish(&path, None, metadata, &data, &"a".repeat(64)).unwrap();
         assert!(!path.is_checkpoint_finalized().unwrap());
-        path.join(COMMIT_SUCCESS_FILE).compare_and_swap(None, &[]).unwrap();
+
+        path.join(COMMIT_SUCCESS_FILE_NAME).compare_and_swap(None, &[]).unwrap();
         assert_eq!(read_finalized_checkpoint_metadata(&path).unwrap().entry_directory(&path), Ok(current.clone()));
         assert_eq!(current.join("state/value").read().unwrap(), b"contents");
         assert_eq!(data.join("state/value").read().unwrap(), b"contents");
@@ -318,6 +303,7 @@ mod tests {
             .with_commit_timestamp_nanoseconds(2)
             .write(&path)
             .unwrap();
+
         let record = path.join(CHECKPOINT_METADATA_FILE_NAME);
 
         // The first edit drops the loader. The second must still remember its original directory.
@@ -394,6 +380,7 @@ mod tests {
         let data = stage(&root, "staged", b"new");
         let current = publish(&path, None, metadata(), &data, &"a".repeat(64)).unwrap();
         claim(&current).unwrap().write(br#"["_ryft_generations"]"#).unwrap();
+
         assert_eq!(
             cleanup(&path),
             Err(CheckpointError::InvalidArgument {
@@ -415,6 +402,7 @@ mod tests {
         let unrelated = stage(&root, &"a".repeat(64), b"outside");
         let link = path.join(GENERATIONS);
         symlink(root.path(), link.path()).unwrap();
+
         assert_eq!(
             cleanup(&path),
             Err(CheckpointError::InvalidArgument {

@@ -6,8 +6,8 @@
 //! Save and restore model parameters, data loader positions and other state on the host or on a device mesh.
 //!
 //! A [`Context`] pairs a handler for the `state` entry with the settings for publishing a checkpoint. [`Context::save`]
-//! and [`Context::load`] use that handler. For example, choose [`JsonHandler`] to save a training configuration or
-//! [`ParameterizedHandler`] to save a model.
+//! and [`Context::load`] use that handler. For example, choose [`JsonHandler`] to save a serializable training
+//! configuration and load it as a [`serde_json::Value`]. Use [`ParameterizedHandler`] to save a model.
 //!
 //! To [manage a sequence of checkpoints](management), pass the context to a [`Checkpointer`]. You supply a step number
 //! each time you save. The checkpointer keeps track of which steps you can restore.
@@ -66,8 +66,8 @@
 //!
 //! [`CheckpointerOptions`] lets you choose [when to save](management#choosing-when-to-save) separately from
 //! [which checkpoints to keep](management#choosing-which-checkpoints-to-keep). Each saved step has its own directory
-//! under `run`, named by [`StepNameFormat`]. [`StepMetadata`] describes one step, while [`RootMetadata`] applies to
-//! the whole run.
+//! under `run`, named by [`StepNameFormat`]. [`StepMetadata`] describes one step, while [`RootMetadata`] applies to the
+//! whole run.
 //!
 //! # What a Checkpoint Contains
 //!
@@ -82,16 +82,16 @@
 //!     └── parameters.safetensors
 //! ```
 //!
-//! The weights and counter share one file. To see their paths, shapes and data types without reading the arrays,
-//! call [`Context::state_metadata`]. Here the [`CheckpointableInspector`] is a [`ParameterizedHandler`]. It reads
+//! The weights and counter share one file. To see their paths, shapes and data types without reading the arrays, call
+//! [`Context::state_metadata`]. Here the [`CheckpointableInspector`] is a [`ParameterizedHandler`]. It reads
 //! [`ParameterizedMetadata`] from `state/_METADATA`, with one [`ParameterMetadata`] entry per parameter. Open
 //! `parameters.safetensors` to get the [`ArrayDescriptor`] for each stored array, including its byte range.
 //!
 //! Use [`checkpointables_metadata`] to list the saved names and their handlers. It reads the
 //! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps, metrics and custom
-//! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it holds
-//! a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name. Use
-//! [`Context::inspect_checkpointables`] to inspect several entries from one checkpoint record.
+//! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it
+//! holds a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name.
+//! Use [`Context::inspect_checkpointables`] to inspect several entries from one checkpoint record.
 //!
 //! Suppose you only need the weights for inference. By default, [`ParameterizedHandler`] expects a type
 //! for every array, including the counter. To request the vector alone, pass [`ParameterizedOptions`] to
@@ -131,9 +131,9 @@
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
 //!
 //! To save one layer at a time, start a [session](Context::begin_save) and call [`CheckpointSession::save_parameters`]
-//! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`].
-//! Both publish all changes together when you call [`CheckpointSession::finalize`]. An in-place edit switches the
-//! checkpoint record to a new generation. Readers that opened the old record keep their files until you explicitly
+//! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`]. Both
+//! publish all changes together when you call [`CheckpointSession::finalize`]. An in-place edit switches the checkpoint
+//! record to a new generation. Readers that opened the old record keep their files until you explicitly
 //! [clean up](Context::cleanup_generations) after they finish.
 //!
 //! # Saving and Loading in the Background
@@ -167,15 +167,15 @@
 //! A [`ParameterizedHandler`] pairs a [`ParameterHandler`] with an [`ArrayFormat`]. The default [`HostArrayHandler`]
 //! restores host [`Array`](ryft_core::Array) values. With the `xla` feature, `XlaArrayHandler` reads the ranges needed
 //! by the local devices according to the requested sharding. Even a shard larger than host memory can pass through
-//! bounded buffers if the device supports partial uploads into dense row-major storage. Enabling `xla` adds `ryft-xla`.
-//! Use `XlaArrayHandler::with_saved_shardings` to reuse the recorded partitions on a compatible logical mesh. Choose
-//! a new sharding when the axes change. Its platform features (e.g., `cuda-13` and `mps`) are available under the same
-//! names and enable `xla`.
+//! bounded buffers if the device supports partial uploads into dense row-major storage. Enabling `xla` adds `ryft-xla`
+//! and `ryft-pjrt`. Use `XlaArrayHandler::with_saved_shardings` to reuse the recorded partitions on a compatible
+//! logical mesh. Choose a new sharding when the axes change. Its platform features (e.g., `cuda-13` and `mps`) are
+//! available under the same names and enable `xla`.
 //!
 //! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
-//! the `zarr` feature, `ZarrFormat` stores a group of Zarr version 3 arrays. Choose a chunk shape for each parameter
-//! to match the slices you read. Group several chunks in one indexed storage shard to reduce the number of files.
-//! The `zstd` feature enables `ZarrFormat::with_zstd` for independently compressed chunks.
+//! the `zarr` feature, `ZarrFormat` stores a group of Zarr v3 arrays. Choose a chunk shape for each parameter to match
+//! the slices you read. Group several chunks in one indexed storage shard to reduce the number of files. The `zstd`
+//! feature enables `ZarrFormat::with_zstd` for independently compressed chunks.
 //!
 //! If several processes save one model together, give each process its role through
 //! [`MultiprocessingOptions`] and use a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Select the
@@ -198,10 +198,9 @@
 //!
 //! # Importing Released Weights
 //!
-//! Open a single safetensors file with `SafetensorsCheckpoint`, a set of shards with `IndexedSafetensorsCheckpoint`
-//! or a Zarr group with `ZarrCheckpoint`. Each implements [`ArrayCheckpoint`], so you can inspect each
-//! [`ArrayDescriptor`] without Ryft's checkpoint metadata. A [`Manifest`] can check the files and arrays against a
-//! specific release.
+//! Open a single safetensors file with `SafetensorsCheckpoint`, a set of shards with `IndexedSafetensorsCheckpoint` or
+//! a Zarr group with `ZarrCheckpoint`. Each implements [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`]
+//! without Ryft's checkpoint metadata. A [`Manifest`] can check the files and arrays against a specific release.
 //!
 //! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
 //! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to
@@ -215,7 +214,6 @@ pub mod contexts;
 pub mod errors;
 pub mod filesystems;
 pub mod formats;
-pub mod generations;
 pub mod handlers;
 pub mod importers;
 pub mod loading;
@@ -224,10 +222,8 @@ pub mod manifests;
 pub mod memory;
 pub mod metadata;
 pub mod multiprocessing;
-pub mod parts;
 pub mod paths;
 pub mod recovery;
-pub mod resizing;
 pub mod saving;
 pub mod sessions;
 pub mod statistics;
@@ -241,6 +237,10 @@ pub mod zarr;
 
 #[cfg(feature = "xla")]
 pub mod xla;
+
+mod generations;
+mod parts;
+mod resizing;
 
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
@@ -303,8 +303,8 @@ mod tests {
 
     use super::*;
 
-    /// Local file system that records reads and can interrupt publication or deletion. With the `zarr` feature it also
-    /// records which threads write each file.
+    /// Records reads and simulates failures after writes and during deletion. It inherits the default rejection of
+    /// conditional writes. With the `zarr` feature it also records which threads write each file.
     #[derive(Debug, Default)]
     pub(crate) struct RecordingFileSystem {
         /// Number of whole files requested, including checkpoint metadata.
@@ -320,6 +320,9 @@ mod tests {
         /// Path suffix of a write that fails after creating a file or directory.
         failing_write: Option<&'static str>,
 
+        /// Path suffix whose range reads simulate corruption without changing the size on disk.
+        corrupt_read: Option<&'static str>,
+
         /// Path suffix of the next directory removal to interrupt after deleting its state.
         interrupted_removal: Mutex<Option<&'static str>>,
     }
@@ -331,8 +334,14 @@ mod tests {
             self
         }
 
-        /// Simulates running out of space before a write completes.
-        fn check_write(&self, path: &Path) -> Result<(), CheckpointError> {
+        /// Flips the first bit returned from a matching file to exercise replica verification.
+        pub(crate) fn with_corrupt_read(mut self, suffix: &'static str) -> Self {
+            self.corrupt_read = Some(suffix);
+            self
+        }
+
+        /// Reports a disk space error after the file or directory becomes visible.
+        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
             if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
                 return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
             }
@@ -345,7 +354,7 @@ mod tests {
             self
         }
 
-        /// Returns the number of whole-file reads since the file system was created.
+        /// Returns the number of reads of entire files since the file system was created.
         pub(crate) fn whole_read_count(&self) -> usize {
             self.whole_read_count.load(Ordering::Relaxed)
         }
@@ -355,7 +364,7 @@ mod tests {
             std::mem::take(&mut *self.reads.lock().unwrap())
         }
 
-        /// Drains the log of whole-file writes, including the thread that issued each write.
+        /// Drains the log of writes of entire files, including the thread that issued each write.
         #[cfg(feature = "zarr")]
         pub(crate) fn take_writes(&self) -> Vec<(PathBuf, ThreadId)> {
             std::mem::take(&mut *self.writes.lock().unwrap())
@@ -393,7 +402,7 @@ mod tests {
 
         fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
             LocalFileSystem.create_directory(path)?;
-            self.check_write(path)
+            self.validate_write(path)
         }
 
         fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
@@ -418,7 +427,13 @@ mod tests {
 
         fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
             self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
-            LocalFileSystem.read_range(path, range)
+            let mut bytes = LocalFileSystem.read_range(path, range)?;
+            if self.corrupt_read.is_some_and(|suffix| path.ends_with(suffix))
+                && let Some(first) = bytes.first_mut()
+            {
+                *first ^= 1;
+            }
+            Ok(bytes)
         }
 
         fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -432,7 +447,7 @@ mod tests {
             context: &CheckpointOperationContext,
         ) -> Result<(), CheckpointError> {
             LocalFileSystem.write(path, bytes, context)?;
-            self.check_write(path)?;
+            self.validate_write(path)?;
             #[cfg(feature = "zarr")]
             self.writes.lock().unwrap().push((path.to_path_buf(), thread::current().id()));
             Ok(())

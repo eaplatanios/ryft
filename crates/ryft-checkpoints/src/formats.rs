@@ -82,9 +82,9 @@ pub trait ArrayFormat: Send + Sync {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError>;
 
-    /// Resolves name-based settings for a [staged subtree](crate::CheckpointSession::save_parameters).
-    /// The subtree stores local names so it can be read independently. For example, with prefix `$.model` the
-    /// local array `$.weights` uses settings for `$.model.weights`. Return `None` to reuse this format unchanged.
+    /// Resolves name-based settings for a [staged subtree](crate::CheckpointSession::save_parameters). The subtree
+    /// stores local names so it can be read independently. For example, with prefix `$.model` the local array
+    /// `$.weights` uses settings for `$.model.weights`. Return `None` to reuse this format unchanged.
     #[inline]
     fn for_subtree(&self, prefix: &ParameterPath) -> Option<Box<dyn ArrayFormat>> {
         let _ = prefix;
@@ -159,7 +159,7 @@ pub trait ArrayFormat: Send + Sync {
 
         let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
         self.write(directory, &specifications, &mut |index| {
-            directory.context().check_cancellation()?;
+            directory.context().validate_not_canceled()?;
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
@@ -275,13 +275,14 @@ pub(crate) fn for_each_chunk_range(
         }
 
         // Advance the innermost axis that still has elements, then restart all axes to its right.
-        let Some(axis) = (0..axes.len()).rev().find(|&i| axes[i].start() + axes[i].size() < shape[i]) else {
+        let Some(axis) = (0..axes.len()).rev().find(|&index| axes[index].start() + axes[index].size() < shape[index])
+        else {
             return Ok(());
         };
 
-        for i in axis..axes.len() {
-            let start = if i == axis { axes[i].start() + axes[i].size() } else { 0 };
-            axes[i] = ArraySliceAxis::new(start, chunk_shape[i].min(shape[i] - start), 1);
+        for index in axis..axes.len() {
+            let start = if index == axis { axes[index].start() + axes[index].size() } else { 0 };
+            axes[index] = ArraySliceAxis::new(start, chunk_shape[index].min(shape[index] - start), 1);
         }
 
         chunk += 1;
@@ -318,11 +319,12 @@ pub(crate) fn write_chunks(
 
     let limit = Budget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
     let chunk_byte_size = chunk_byte_size.min(limit.max(1));
+
     let mut previous = None;
     let mut assigned = false;
     for_each_chunk_range(&addressing, &chunk_shape, |chunk, range| {
         if previous != Some(chunk) {
-            context.check_cancellation()?;
+            context.validate_not_canceled()?;
             let owner = owners.next().ok_or_else(|| CheckpointError::InvalidArray {
                 name: array.name().to_string(),
                 message: format!("chunk {chunk} has no assigned writer"),
@@ -382,8 +384,8 @@ pub(crate) fn read_array_range(
     Ok(())
 }
 
-/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint,
-/// so a read can start or end at any byte. All bit patterns are valid for the other supported types.
+/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint, so a read can
+/// start or end at any byte. All bit patterns are valid for the other supported types.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
     if data_type == DataType::Boolean || data_type.bit_width() < 8 {
@@ -598,13 +600,19 @@ pub(crate) mod tests {
 
         let empty = ArrayAddressing::new(ArrayType::new_static(DataType::U8, [0, 2])).unwrap();
         assert_eq!(for_each_chunk_range(&empty, &[2, 2], |_, _| panic!("unexpected range")), Ok(()));
-        for shape in [&[1][..], &[0, 2]] {
-            assert!(matches!(
-                for_each_chunk_range(&empty, shape, |_, _| panic!("unexpected range")),
-                Err(CheckpointError::InvalidArgument { message })
-                    if message == format!("chunk shape `{shape:?}` needs one positive extent per axis of `[0, 2]`"),
-            ));
-        }
+
+        // Invalid chunk shapes fail even when there are no elements to visit.
+        assert!(matches!(
+            for_each_chunk_range(&empty, &[1], |_, _| panic!("unexpected range")),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "chunk shape `[1]` needs one positive extent per axis of `[0, 2]`",
+        ));
+        assert!(matches!(
+            for_each_chunk_range(&empty, &[0, 2], |_, _| panic!("unexpected range")),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "chunk shape `[0, 2]` needs one positive extent per axis of `[0, 2]`",
+        ));
+
         let shape = [usize::MAX, 2];
         assert!(matches!(
             for_each_chunk_range(&empty, &shape, |_, _| panic!("unexpected range")),

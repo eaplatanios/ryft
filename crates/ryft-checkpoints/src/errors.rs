@@ -24,6 +24,12 @@ pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
     Io { path: String, message: String },
 
+    #[error("checkpoint file `{path}` changed before the conditional write")]
+    Conflict { path: String },
+
+    #[error("unsupported checkpoint operation at `{path}`: {message}")]
+    Unsupported { path: String, message: String },
+
     #[error("{source} (recovery also failed: {recovery})")]
     Recovery {
         #[source]
@@ -68,7 +74,7 @@ pub enum CheckpointError {
     WorkerPanicked { message: String },
 
     #[error("checkpoint operation was canceled")]
-    Cancelled,
+    Canceled,
 
     #[error("checkpoint operation timed out: {message}")]
     Timeout { message: String },
@@ -95,7 +101,7 @@ impl CheckpointError {
         Self::from_stream_error(path.display(), error)
     }
 
-    /// Recovers a checkpoint error such as [`Self::Cancelled`] carried through [`std::io::Read`] or [`std::io::Write`].
+    /// Recovers a checkpoint error such as [`Self::Canceled`] carried through [`std::io::Read`] or [`std::io::Write`].
     /// For other errors [`Self::Io`] identifies the source or destination.
     pub(crate) fn from_stream_error(path: impl Display, error: std::io::Error) -> Self {
         error
@@ -142,8 +148,8 @@ mod tests {
 
     #[test]
     fn test_checkpoint_error_from_stream_error() {
-        let error = io::Error::other(CheckpointError::Cancelled);
-        assert_eq!(CheckpointError::from_stream_error("weights", error), CheckpointError::Cancelled);
+        let error = io::Error::other(CheckpointError::Canceled);
+        assert_eq!(CheckpointError::from_stream_error("weights", error), CheckpointError::Canceled);
         assert_eq!(
             CheckpointError::from_stream_error("weights", io::Error::other("write failed")),
             CheckpointError::Io { path: "weights".to_string(), message: "write failed".to_string() },

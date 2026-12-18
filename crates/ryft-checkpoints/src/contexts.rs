@@ -8,7 +8,7 @@
 //! readers can see it. Pass the context to a [`Checkpointer`](crate::Checkpointer) to apply those settings to every
 //! step of a run.
 
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::statistics::{StatisticsRecorder, StatisticsReporter};
 use crate::{
@@ -212,19 +212,20 @@ impl Default for Context {
 #[derive(Clone, Debug, Default)]
 pub struct CheckpointOperationContext {
     /// Cloning a path or handing work to a worker keeps the same operation.
-    state: Arc<OperationState>,
+    state: Arc<CheckpointOperationContextState>,
 }
 
 impl CheckpointOperationContext {
     /// Starts an operation with the given memory limits and recorder.
     pub(crate) fn new(memory_limits: MemoryLimits, recorder: StatisticsRecorder) -> Self {
-        Self { state: Arc::new(OperationState { memory_limits, recorder, cancellation: OnceLock::new() }) }
+        Self {
+            state: Arc::new(CheckpointOperationContextState { memory_limits, recorder, cancellation: OnceLock::new() }),
+        }
     }
 
     /// Standalone paths have no caller to cancel them or collect a report.
     pub(crate) fn detached() -> Self {
-        static DETACHED: LazyLock<CheckpointOperationContext> = LazyLock::new(CheckpointOperationContext::default);
-        DETACHED.clone()
+        Self::default()
     }
 
     /// Returns the limits shared with other operations on the same [`Context`].
@@ -237,12 +238,12 @@ impl CheckpointOperationContext {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Cancelled`] if cancellation won. Propagate this error so Ryft can coordinate cleanup
+    /// Returns [`CheckpointError::Canceled`] if cancellation won. Propagate this error so Ryft can coordinate cleanup
     /// with the other writers.
     #[inline]
-    pub fn check_cancellation(&self) -> Result<(), CheckpointError> {
+    pub fn validate_not_canceled(&self) -> Result<(), CheckpointError> {
         if self.state.cancellation.get() == Some(&Cancellation::Requested) {
-            return Err(CheckpointError::Cancelled);
+            return Err(CheckpointError::Canceled);
         }
         Ok(())
     }
@@ -261,7 +262,7 @@ impl CheckpointOperationContext {
     /// Closes cancellation before voting to publish a save or returning a completed load.
     pub(crate) fn begin_commit(&self) -> Result<(), CheckpointError> {
         self.state.cancellation.get_or_init(|| Cancellation::TooLate);
-        self.check_cancellation()
+        self.validate_not_canceled()
     }
 }
 
@@ -274,7 +275,7 @@ impl From<MemoryLimits> for CheckpointOperationContext {
 
 /// State shared by the caller and all helpers for one operation.
 #[derive(Debug, Default)]
-struct OperationState {
+struct CheckpointOperationContextState {
     /// Shared across calls on the same context.
     memory_limits: MemoryLimits,
 
@@ -406,7 +407,7 @@ pub(crate) mod tests {
                 self.barrier.wait("canceled", timeout)?;
                 assert_eq!(self.inner.load(&sibling, ())?, serde_json::json!(17));
                 assert_eq!(directory.context().memory_limits().write_bytes(), 64);
-                directory.context().check_cancellation()
+                directory.context().validate_not_canceled()
             }
         }
 
@@ -425,7 +426,7 @@ pub(crate) mod tests {
         barrier.wait("saved", timeout).unwrap();
         assert_eq!(save.cancel(), Cancellation::Requested);
         barrier.wait("canceled", timeout).unwrap();
-        assert_eq!(save.result(timeout), Err(CheckpointError::Cancelled));
+        assert_eq!(save.result(timeout), Err(CheckpointError::Canceled));
         assert!(!path.exists());
         assert!(root.path().join("independent").exists());
 
@@ -435,7 +436,7 @@ pub(crate) mod tests {
         assert!(reports.iter().all(|report| report.outcome() == CheckpointOutcome::Completed));
         let reports = outer_reports.try_iter().collect::<Vec<_>>();
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].outcome(), CheckpointOutcome::Cancelled);
+        assert_eq!(reports[0].outcome(), CheckpointOutcome::Canceled);
         assert_eq!(reports[0].bytes_written(), 3);
         assert_eq!(reports[0].bytes_read(), 0);
     }
@@ -456,7 +457,7 @@ pub(crate) mod tests {
             concat!(
                 "Context { handler: ParameterizedHandler { parameter_handler: HostArrayHandler, format: \"test\", ",
                 "options: ParameterizedOptions { partial_load: false, convert_data_types: false, ",
-                "shape_adjustment: None, renamed: false } }, ",
+                "shape_adjustment: None, names: None } }, ",
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
                 "primary_process: Some(0), barrier: None, barrier_timeout: None, attempt_id: \"\" }, ",
                 "publication_mode: Some(CommitFile), memory_limits: MemoryLimits { read_bytes: None, ",
@@ -464,5 +465,16 @@ pub(crate) mod tests {
                 "statistics_reporter: StatisticsReporter { enabled: false } }",
             ),
         );
+    }
+
+    #[test]
+    fn test_checkpoint_operation_context_validate_not_canceled() {
+        let first = CheckpointOperationContext::detached();
+        let second = CheckpointOperationContext::detached();
+        assert_eq!(first.validate_not_canceled(), Ok(()));
+        assert_eq!(first.cancel(), Cancellation::Requested);
+        assert_eq!(first.validate_not_canceled(), Err(CheckpointError::Canceled));
+        assert_eq!(second.begin_commit(), Ok(()));
+        assert_eq!(second.cancel(), Cancellation::TooLate);
     }
 }

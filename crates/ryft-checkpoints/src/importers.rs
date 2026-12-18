@@ -80,8 +80,8 @@ pub trait Importer<Source: ?Sized> {
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the checkpoint has an unexpected layout or a value cannot be read, decoded
-    /// or placed. Import stops at the first error without undoing the side effects of earlier calls to `place`.
+    /// Returns a [`CheckpointError`] if the checkpoint has an unexpected layout or a value cannot be read, decoded or
+    /// placed. Import stops at the first error without undoing the side effects of earlier calls to `place`.
     fn import<P: Parameter, F: FnMut(&ParameterPath, Self::Value) -> Result<P, CheckpointError>>(
         &self,
         checkpoint: &Source,
@@ -164,14 +164,17 @@ mod tests {
             }
         }
 
+        // A string literal could hide an accidental `'static` bound on the borrowed source.
+        let source = String::from("red\nblue");
         let mut placed = Vec::new();
-        let imported = LineImporter.import("red\nblue", |path, line| {
-            placed.push(path.to_string());
-            Ok(line.len())
+        let imported = LineImporter.import(source.as_str(), |path, line| {
+            let length = line.len();
+            placed.push((path.to_string(), line));
+            Ok(length)
         });
 
         assert_eq!(imported, Ok(vec![3, 4]));
-        assert_eq!(placed, ["$[0]", "$[1]"]);
+        assert_eq!(placed, [("$[0]".to_string(), "red".to_string()), ("$[1]".to_string(), "blue".to_string())]);
     }
 
     #[test]

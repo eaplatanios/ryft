@@ -126,30 +126,39 @@ impl ArrayDescriptor {
     }
 
     /// Rejects reversed ranges and checks that the range holds exactly the bytes required by the shape and data type.
-    pub(crate) fn validate_byte_range(&self) -> Result<(), String> {
+    pub(crate) fn validate_byte_range(&self) -> Result<(), CheckpointError> {
         let Range { start, end } = self.byte_range;
         if start > end {
-            return Err(format!("byte range {start}..{end} ends before it starts"));
+            return Err(CheckpointError::InvalidArray {
+                name: self.name.clone(),
+                message: format!("byte range {start}..{end} ends before it starts"),
+            });
         }
 
-        let expected_byte_count =
-            array_byte_count(self.data_type, &self.shape).ok_or_else(|| "byte count overflows".to_string())?;
+        let expected_byte_count = array_byte_count(self.data_type, &self.shape).ok_or_else(|| {
+            CheckpointError::InvalidArray { name: self.name.clone(), message: "byte count overflows".to_string() }
+        })?;
+
         if self.byte_count() != expected_byte_count {
-            return Err(format!(
-                "byte range {}..{} holds {} bytes but `{}` elements of shape {:?} occupy {} bytes",
-                start,
-                end,
-                self.byte_count(),
-                self.data_type,
-                self.shape,
-                expected_byte_count,
-            ));
+            return Err(CheckpointError::InvalidArray {
+                name: self.name.clone(),
+                message: format!(
+                    "byte range {}..{} holds {} bytes but `{}` elements of shape {:?} occupy {} bytes",
+                    start,
+                    end,
+                    self.byte_count(),
+                    self.data_type,
+                    self.shape,
+                    expected_byte_count,
+                ),
+            });
         }
+
         Ok(())
     }
 
-    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer.
-    /// Both offsets are relative to the first byte of the array.
+    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer. Both
+    /// offsets are relative to the first byte of the array.
     pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
         let Range { start, end } = *range;
         if start > end || end > self.byte_count() {
@@ -465,7 +474,7 @@ pub(crate) fn write_little_endian_chunks(
     for_each_chunk_range(&addressing, chunk_shape, |_, range| {
         let range = range.start as usize / width..range.end as usize / width;
         for start in (range.start..range.end).step_by(elements) {
-            context.check_cancellation()?;
+            context.validate_not_canceled()?;
             let end = start.saturating_add(elements).min(range.end);
             let chunk = if dense {
                 &bytes[start * width..end * width]
@@ -516,6 +525,7 @@ const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
     (DataType::U64, "U64"),
     (DataType::F8E4M3FN, "F8_E4M3"),
     (DataType::F8E5M2, "F8_E5M2"),
+    (DataType::F8E8M0FNU, "F8_E8M0"),
     (DataType::BF16, "BF16"),
     (DataType::F16, "F16"),
     (DataType::F32, "F32"),
@@ -683,14 +693,11 @@ pub(crate) mod tests {
         assert_eq!(checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut bytes), Ok(()));
         assert_eq!(bytes.as_slice(), [2f32.to_le_bytes(), 1f32.to_le_bytes()].concat());
 
-        for length in [7, 9] {
-            assert_eq!(
-                checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut vec![0; length]),
-                Err(CheckpointError::InvalidArgument {
-                    message: "the byte ranges must exactly fill the destination".to_string(),
-                }),
-            );
-        }
+        let mismatch = Err(CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        });
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut [0; 7]), mismatch);
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut [0; 9]), mismatch);
     }
 
     #[test]
@@ -786,7 +793,7 @@ pub(crate) mod tests {
             context.cancel();
             Ok(())
         });
-        assert_eq!(result, Err(CheckpointError::Cancelled));
+        assert_eq!(result, Err(CheckpointError::Canceled));
         assert_eq!(Budget::Write.limit(&context), 8);
 
         // A single element cannot be gathered if the scratch space only fits one of its bytes.
