@@ -2,8 +2,8 @@
 //!
 //! [`Lbfgs`] uses recent changes in the parameters and gradients to estimate a direction, then chooses how far to move
 //! along it. The default line search needs the current objective value, its gradients, and a function that evaluates
-//! both at trial parameters. Each default search evaluates the function 20 times even when the first trial succeeds.
-//! Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
+//! both at trial parameters. Each default search evaluates the function 20 times in eager and compiled steps, even when
+//! the first trial succeeds. Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
 
 use ryft_core::{Parameter, Parameterized};
 
@@ -83,8 +83,9 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// ```
 ///
 /// On the first step, both differences are zero and `γ₁ = 1 / max(1, ‖g₁‖)`. Later, [`ScaleByLbfgs`] skips unusable
-/// pairs, including those with zero inner product, and uses `γₜ = 1`. Use [`Self::with_memory_size`] to change `M` or
-/// [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1` throughout.
+/// pairs, including those with nonpositive curvature. If the newest pair is unusable, the scale falls back to `γₜ = 1`.
+/// Use [`Self::with_memory_size`] to change `M` or [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1`
+/// throughout.
 ///
 /// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`. The default
 /// rate is constant at `1`. The line search chooses `αₜ` along `−ηₜ · p`, giving `θₜ = θₜ₋₁ + uₜ`. The schedule and
@@ -124,7 +125,7 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///         .with_gradients(&gradient)
 ///         .with_value_and_gradient_function(&objective);
 ///     let (update, next_state) = optimizer.update(gradient.clone(), state, &x, &arguments)?;
-///     x = apply_updates(x, update)?;
+///     x = apply_updates(x.clone(), update)?;
 ///     state = next_state;
 ///
 ///     let search = state.linesearch().unwrap();
@@ -287,7 +288,7 @@ mod tests {
     use std::cell::Cell;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Mul, Reduce, ReductionKind};
+    use ryft_core::{Array, Mul, Reduce, ReductionKind, f16};
 
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
     use crate::{ScaleByBacktrackingLinesearch, apply_updates};
@@ -414,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn test_lbfgs_update_low_precision() {
+        // Normalization alone would round the small component to zero in `f16`. The learning rate rescales it before
+        // the final conversion.
+        let optimizer = Lbfgs::new().with_learning_rate(512f64).without_linesearch();
+        let small = 2f32.powi(-20);
+        let gradient = Array::vector(vec![f16::from_f32(512.0), f16::from_f32(small)]).unwrap();
+        let parameter = Array::vector(vec![0f32; 2]).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+
+        let (update, _) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::vector(vec![f16::from_f32(-512.0), f16::from_f32(-small)]).unwrap());
+    }
+
+    #[test]
     fn test_lbfgs_update_cached_result() {
         let optimizer = Lbfgs::new();
         let calls = Cell::new(0);
@@ -430,12 +445,12 @@ mod tests {
         let state = optimizer.initialize(&x).unwrap();
         let (update, state) = optimizer.update(x.clone(), state, &x, &arguments).unwrap();
 
-        // The first trial reaches the minimum, but the unrolled search still calls the objective 20 times.
+        // The first trial reaches the minimum. No later trial may invoke the objective.
         let search = state.linesearch().unwrap();
-        assert_eq!(calls.get(), 20);
+        assert_eq!(calls.get(), 1);
         assert_eq!(search.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(search.value(), &Array::scalar(0f32).unwrap());
-        assert_eq!(search.gradients(), &apply_updates(x, update).unwrap());
+        assert_eq!(search.gradients(), &apply_updates(x.clone(), update).unwrap());
     }
 
     #[test]

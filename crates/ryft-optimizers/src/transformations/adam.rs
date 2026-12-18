@@ -19,7 +19,7 @@
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
-use crate::transformations::normalization::safe_sqrt;
+use crate::transformations::rms::root_denominator;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment,
@@ -30,13 +30,14 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// Step count and per-element statistics for [`ScaleByAdam`], [`ScaleByRadam`], [`ScaleByYogi`] and
-    /// [`ScaleByAdamax`]. Each set of statistics has the same structure `S` and leaf shapes as the parameters. For
-    /// example, the first moment of `$.weights` has the path `$.first_moments.weights`.
+    /// Step count and per-element statistics for [`ScaleByAdam`], [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByAdamax`]
+    /// and [`ScaleByBelief`]. The statistics share the parameter structure `S` and leaf shapes. For example, the first
+    /// moment of `$.weights` has the path `$.first_moments.weights`.
     ///
     /// The state stores `f64` statistics for `f64` parameters and `f32` statistics otherwise.
     /// [`ScaleByAdam::with_first_moment_data_type`] overrides this choice for the first moments. Adamax uses the second
-    /// moment field for its exponentially weighted infinity norms.
+    /// moment field for its exponentially weighted infinity norms. AdaBelief stores its squared prediction error
+    /// averages, including the offset added at each step.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAdamState<P, S> with family ScaleByAdamStateFamily {
         /// Number of completed updates, stored as a rank-0 `i32` array.
@@ -45,7 +46,7 @@ parameterized_state! {
         /// Moving average of each gradient before bias correction.
         first_moments: S,
 
-        /// Second moments before bias correction, or exponentially weighted infinity norms for Adamax.
+        /// Rule-specific second statistic before bias correction.
         second_moments: S,
     }
 }
@@ -63,8 +64,8 @@ impl<P: Parameter, S> ScaleByAdamState<P, S> {
         &self.first_moments
     }
 
-    /// Returns the second moments before bias correction. For [`ScaleByAdamax`], these are the exponentially weighted
-    /// infinity norms of the gradients.
+    /// Returns the second statistics before bias correction. [`ScaleByAdamax`] stores exponentially weighted infinity
+    /// norms and [`ScaleByBelief`] stores averages of squared prediction errors with the added offset.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
@@ -74,14 +75,14 @@ impl<P: Parameter, S> ScaleByAdamState<P, S> {
 /// Divides the moving average of each gradient by its estimated root mean square, as in Adam by [Kingma and Ba
 /// (2015)](https://arxiv.org/abs/1412.6980).
 ///
-/// At step `t`, starting at `1`, the gradient `g` contributes to two moving averages. The first tracks the gradient, `m
-/// = β₁ · m + (1 − β₁) · g`, and the second tracks its square, `v = β₂ · v + (1 − β₂) · g²`. Both start at zero. Adam
-/// corrects this initial bias with `m̂ = m / (1 − β₁ᵗ)` and `v̂ = v / (1 − β₂ᵗ)`. The update is `m̂ / (√(v̂ + ε̄) +
-/// ε)`.
+/// At step `t`, starting at `1`, the gradient `g` contributes to two moving averages. The first tracks the gradient,
+/// `m = β₁ · m + (1 − β₁) · g`, and the second tracks its square, `v = β₂ · v + (1 − β₂) · g²`. Both start at zero.
+/// Adam corrects this initial bias with `m̂ = m / (1 − β₁ᵗ)` and `v̂ = v / (1 − β₂ᵗ)`. The update is
+/// `m̂ / (√(v̂ + ε̄) + ε)`.
 ///
 /// With [`Self::with_nesterov`] enabled, the numerator also includes the current gradient directly. This gives the
-/// NAdam estimate `m̂ = β₁ · m / (1 − β₁ᵗ⁺¹) + (1 − β₁) · g / (1 − β₁ᵗ)` from Dozat (2016). The stored moments are
-/// unchanged by this choice.
+/// NAdam estimate `m̂ = β₁ · m / (1 − β₁ᵗ⁺¹) + (1 − β₁) · g / (1 − β₁ᵗ)` from [Dozat
+/// (2016)](https://openreview.net/pdf?id=OM0jvwB8jIp57ZJjtNEZ). The stored moments are unchanged by this choice.
 ///
 /// Apply the learning rate and its sign in a later transformation such as
 /// [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate).
@@ -222,8 +223,8 @@ impl ScaleByAdam {
         self.first_moment_data_type
     }
 
-    /// Updates the moments shared by Adam and RAdam. Only RAdam supplies a rectification threshold.
-    fn update_moments<P: OptimizerValue, S: Parameterized<P>>(
+    /// Computes the Adam or RAdam updates and the next state.
+    fn update_with_rectification<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         gradients: S,
         state: ScaleByAdamState<P, S>,
@@ -238,9 +239,10 @@ impl ScaleByAdam {
         let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
         let (first_correction, second_correction, gradient_weight) =
             moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
-        let rectification = threshold
-            .map(|threshold| radam_rectification(&step, &second_correction, self.beta2, threshold))
-            .transpose()?;
+        let rectification = match threshold {
+            Some(threshold) => radam_rectification(&step, &second_correction, self.beta2, threshold)?,
+            None => None,
+        };
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -269,15 +271,19 @@ impl ScaleByAdam {
                 &first_correction,
                 gradient_weight.as_ref(),
             )?;
-            let second_estimate = bias_corrected(&second_moment, &second_correction)?;
             let update = if let Some((rectified, scale)) = &rectification {
+                let second_estimate = bias_corrected(&second_moment, &second_correction)?;
                 // Use a positive second moment in the inactive branch so its derivative stays finite even when
                 // the gradient and both epsilons are zero.
                 let estimate = rectified.select(&second_estimate, &second_estimate.fill_like(1f64)?)?;
                 let numerator = Mul::mul(&convert_to(scale, statistic_type)?, &first_estimate)?;
                 let denominator = root_denominator(&estimate, self.epsilon_root, self.epsilon)?;
                 rectified.select(&Div::div(&numerator, &denominator)?, &first_estimate)?
+            } else if threshold.is_some() {
+                // When RAdam cannot rectify at any step, only the first moment estimate contributes.
+                first_estimate
             } else {
+                let second_estimate = bias_corrected(&second_moment, &second_correction)?;
                 Div::div(&first_estimate, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?
             };
 
@@ -320,7 +326,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        self.update_moments(gradients, state, parameters, None)
+        self.update_with_rectification(gradients, state, parameters, None)
     }
 }
 
@@ -374,11 +380,11 @@ impl<P: Parameter, S> ScaleByAmsgradState<P, S> {
 /// (2018)](https://openreview.net/forum?id=ryQu7f-RZ).
 ///
 /// At step `t`, AMSGrad corrects the moving averages `m` and `v` for their initial bias with `m̂ = m / (1 − β₁ᵗ)` and
-/// `v̂ = v / (1 − β₂ᵗ)`. It keeps the largest estimate at each element, `v̂ₘₐₓ = max(v̂ₘₐₓ, v̂)`, and returns `m̂ /
-/// (√(v̂ₘₐₓ + ε̄) + ε)`. A drop in the current estimate `v̂` therefore leaves the denominator unchanged.
+/// `v̂ = v / (1 − β₂ᵗ)`. It keeps the largest estimate at each element, `v̂ₘₐₓ = max(v̂ₘₐₓ, v̂)`, and returns
+/// `m̂ / (√(v̂ₘₐₓ + ε̄) + ε)`. A drop in the current estimate `v̂` therefore leaves the denominator unchanged.
 ///
 /// You can disable either correction independently. The first affects the numerator. The second determines which values
-/// enter the running maximum.
+/// enter the running maximum. Disable both corrections for the algorithm of Reddi et al.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAmsgrad {
     /// Decay rate `β₁` for the moving average of the gradients.
@@ -635,9 +641,10 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
 /// Divides the average gradient by an exponentially weighted infinity norm, as in Adamax by [Kingma and Ba
 /// (2015)](https://arxiv.org/abs/1412.6980).
 ///
-/// For each gradient element `g`, Adamax updates the moving average `m = β₁ · m + (1 − β₁) · g` and the norm `u =
-/// max(|g| + ε, β₂ · u)`. A large gradient sets the scale until the norm decays below a later gradient magnitude plus
-/// `ε`. At step `t`, the update is `(m / (1 − β₁ᵗ)) / u`. [`ScaleByAdamState`] stores `u` in its second moment field.
+/// For each gradient element `g`, Adamax updates the moving average `m = β₁ · m + (1 − β₁) · g` and the norm
+/// `u = max(|g| + ε, β₂ · u)`. A large gradient sets the scale until the norm decays below a later gradient magnitude
+/// plus `ε`. At step `t`, the update is `(m / (1 − β₁ᵗ)) / u`. [`ScaleByAdamState`] stores `u` in its second moment
+/// field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdamax {
     /// Decay rate `β₁` for the moving average of the gradients.
@@ -913,7 +920,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         Ok(ScaleByAdamState {
             count: initial_count("ScaleByRadam", parameters)?,
-            first_moments: filled_statistics(parameters, 0.0, None)?,
+            first_moments: filled_statistics(parameters, 0.0, self.adam.first_moment_data_type())?,
             second_moments: filled_statistics(parameters, 0.0, None)?,
         })
     }
@@ -926,7 +933,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        self.adam.update_moments(gradients, state, parameters, Some(self.threshold))
+        self.adam.update_with_rectification(gradients, state, parameters, Some(self.threshold))
     }
 }
 
@@ -937,8 +944,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
 /// direction of the change, and its magnitude is at most `(1 − β₂) · g²`. In particular, a zero gradient leaves `v`
 /// unchanged.
 ///
-/// Yogi stores both moments in [`ScaleByAdamState`] and uses the same bias corrections and update `m̂ / (√(v̂ + ε̄) +
-/// ε)` as [`ScaleByAdam`]. The second moment starts at a configurable value.
+/// Yogi stores both moments in [`ScaleByAdamState`] and uses the same bias corrections and update
+/// `m̂ / (√(v̂ + ε̄) + ε)` as [`ScaleByAdam`]. The second moment starts at a configurable value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByYogi {
     /// Decay rate `β₁` for the moving average of the gradients.
@@ -1126,44 +1133,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
     }
 }
 
-parameterized_state! {
-    /// Step count, gradient averages and squared prediction errors for [`ScaleByBelief`]. Both sets of moments have the
-    /// same structure `S` and leaf shapes as the parameters. Each prediction uses the average after incorporating the
-    /// current gradient.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByBeliefState<P, S> with family ScaleByBeliefStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
-
-        /// Moving average of each gradient before bias correction.
-        first_moments: S,
-
-        /// Moving averages of the squared prediction errors, with `ε̄` added at every step.
-        second_moments: S,
-    }
-}
-
-impl<P: Parameter, S> ScaleByBeliefState<P, S> {
-    /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
-    #[inline]
-    pub fn count(&self) -> &P {
-        &self.count
-    }
-
-    /// Returns the exponential moving averages of the gradients before bias correction.
-    #[inline]
-    pub fn first_moments(&self) -> &S {
-        &self.first_moments
-    }
-
-    /// Returns the moving averages of the squared prediction errors before bias correction. These include the `ε̄`
-    /// added at each step.
-    #[inline]
-    pub fn second_moments(&self) -> &S {
-        &self.second_moments
-    }
-}
-
 /// Scales an update by how closely the moving average predicts the gradient, as in AdaBelief by [Zhuang et al.
 /// (2020)](https://arxiv.org/abs/2010.07468). Smaller prediction errors give a smaller denominator.
 ///
@@ -1290,10 +1259,10 @@ impl Default for ScaleByBelief {
 }
 
 impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
-    type State<S: Parameterized<P>> = ScaleByBeliefState<P, S>;
+    type State<S: Parameterized<P>> = ScaleByAdamState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        Ok(ScaleByBeliefState {
+        Ok(ScaleByAdamState {
             count: initial_count("ScaleByBelief", parameters)?,
             first_moments: filled_statistics(parameters, 0.0, None)?,
             second_moments: filled_statistics(parameters, 0.0, None)?,
@@ -1350,12 +1319,13 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
 
             // The offset inside the square root is already part of the stored prediction error.
             let denominator = root_denominator(&second_estimate, 0.0, self.epsilon)?;
+
             updates.push(convert_to(&Div::div(&first_estimate, &denominator)?, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
 
-        let state = ScaleByBeliefState {
+        let state = ScaleByAdamState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
             second_moments: S::from_parameters(structure.clone(), second_moments)?,
@@ -1425,10 +1395,16 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
 /// For a gradient `g`, let `d = g − g₋₁` be the change since the preceding step. The first step uses `d = 0`. Adan
 /// tracks the gradient with `m = β₁ · m + (1 − β₁) · g` and the change with `v = β₂ · v + (1 − β₂) · d`.
 ///
-/// As in [Optax](https://github.com/google-deepmind/optax/blob/9ecde04b/optax/_src/transform.py#L630), the
-/// Nesterov correction adds `(1 − β₂) · d` to `g` before squaring it for the second moment, `n = β₃ · n + (1 − β₃)
-/// · (g + (1 − β₂) · d)²`. At step `t`, Adan divides each average by `1 − βᵗ` using its own decay rate. The resulting
-/// estimates `m̂`, `v̂` and `n̂` give the update `(m̂ + (1 − β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
+/// Following [Optax](https://github.com/google-deepmind/optax/blob/9ecde04b/optax/_src/transform.py#L678-L686), Adan
+/// squares the corrected gradient `g + (1 − β₂) · d` to update `n = β₃ · n + (1 − β₃) · (g + (1 − β₂) · d)²`. At step
+/// `t`, Adan divides each average by `1 − βᵗ` using its own decay rate. The estimates `m̂`, `v̂` and `n̂` give the update
+/// `(m̂ + (1 − β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
+///
+/// Algorithm 1 and the [authors' implementation][adan-source] use `β₂` as the coefficient on the gradient difference
+/// in the squared term and on its average in the numerator. At the default `β₂ = 0.92`, the authors' coefficient is
+/// `0.92` and the Optax coefficient is `0.08`.
+///
+/// [adan-source]: https://github.com/sail-sg/Adan/blob/2c65beaf400775753b155da4082c3819fea689b9/adan.py#L275-L287
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdan {
     /// Decay rate `β₁` for the moving average of the gradients.
@@ -1612,7 +1588,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let difference_moment =
                 update_moment(&difference, &convert_to(&difference_moment, statistic_type)?, self.beta2)?;
-            let corrected = Add::add(&gradient, &Mul::mul(&gradient.fill_like(1.0 - self.beta2)?, &difference)?)?;
+            let difference_weight = gradient.fill_like(1.0 - self.beta2)?;
+            let corrected = Add::add(&gradient, &Mul::mul(&difference_weight, &difference)?)?;
             let second_moment = update_moment(
                 &Mul::mul(&corrected, &corrected)?,
                 &convert_to(&second_moment, statistic_type)?,
@@ -1622,9 +1599,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             let first_estimate = bias_corrected(&first_moment, &first_correction)?;
             let difference_estimate = bias_corrected(&difference_moment, &difference_correction)?;
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
-            let numerator =
-                Add::add(&first_estimate, &Mul::mul(&gradient.fill_like(1.0 - self.beta2)?, &difference_estimate)?)?;
+            let numerator = Add::add(&first_estimate, &Mul::mul(&difference_weight, &difference_estimate)?)?;
             let update = Div::div(&numerator, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?;
+
             updates.push(convert_to(&update, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             difference_moments.push(convert_to(&difference_moment, difference_moment_type)?);
@@ -1641,57 +1618,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         };
         Ok((S::from_parameters(structure, updates)?, state))
     }
-}
-
-/// Returns whether step `t` uses rectification and the scale to apply. The `correction` is `1 − β₂ᵗ`. When
-/// rectification is inactive, the scale is one.
-fn radam_rectification<P: OptimizerValue>(
-    step: &P,
-    correction: &P,
-    beta2: f64,
-    threshold: f64,
-) -> Result<(P, P), OptimizerError> {
-    let one = step.fill_like(1f64)?;
-    let limit = 2.0 / (1.0 - beta2) - 1.0;
-
-    // The effective length approaches its limit strictly from below. A rounded correction of one must never
-    // activate a threshold at or above that limit.
-    if limit <= threshold || limit <= 4.0 {
-        return Ok((one.less_than(&one)?, one));
-    }
-
-    let two = step.fill_like(2f64)?;
-    let four = step.fill_like(4f64)?;
-    let a = -beta2.ln();
-    let power = Mul::mul(step, &step.fill_like(-a)?)?.exp()?;
-    let tail = Div::div(&Mul::mul(&Mul::mul(&two, step)?, &power)?, correction)?;
-    let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
-
-    // When `β₂` is close to one, both terms in `ρ` are near `2 / (1 − β₂)` and subtraction loses precision. Expand
-    // their difference around `a = −ln(β₂) = 0`. The first omitted term is bounded by `t · (t · a)⁵ / 15120`.
-    // The shorter interval for double precision keeps the truncation error below machine epsilon times `t`.
-    let cutoff = if step.r#type().data_type() == DataType::F64 { 1.0 / 256.0 } else { 0.25 };
-    if a <= cutoff {
-        let squared = Mul::mul(step, step)?;
-        let cubic = Mul::mul(&Add::add(&squared, &one)?, &step.fill_like(a.powi(3) / 360.0)?)?;
-        let gap = Mul::mul(&Sub::sub(&squared, &one)?, &Sub::sub(&step.fill_like(a / 6.0)?, &cubic)?)?;
-        let early = step.compare(&step.fill_like(cutoff / a)?, ComparisonDirection::LessThanOrEqual)?;
-        length = early.select(&Sub::sub(step, &gap)?, &length)?;
-    }
-
-    // For `t > 1`, `ρ` is strictly less than `t`. Check `t` separately so rounding `ρ` up to `t` in `f32` cannot
-    // enable rectification one step too early.
-    let threshold = step.fill_like(threshold)?;
-    let rectified = length
-        .compare(&four, ComparisonDirection::GreaterThan)?
-        .and(&length.compare(&threshold, ComparisonDirection::GreaterThanOrEqual)?)?
-        .and(&step.compare(&threshold, ComparisonDirection::GreaterThan)?)?;
-
-    // Select safe inputs before the division and square root so the inactive branch stays finite.
-    let numerator = Mul::mul(&Sub::sub(&length, &four)?, &Sub::sub(&length, &two)?)?;
-    let denominator = Mul::mul(&length, &step.fill_like((limit - 4.0) * (limit - 2.0) / limit)?)?;
-    let scale = Div::div(&rectified.select(&numerator, &one)?, &rectified.select(&denominator, &one)?)?.sqrt()?;
-    Ok((rectified, scale))
 }
 
 /// Computes both moment corrections once per step. With Nesterov momentum the first moment uses the correction
@@ -1733,22 +1659,57 @@ fn first_moment_estimate<P: OptimizerValue>(
     }
 }
 
-/// Computes `√(v + ε̄) + ε` for the second moment estimate `v`. Skipping the inner addition when `epsilon_root` is zero
-/// avoids staging a redundant operation.
-fn root_denominator<P: OptimizerValue>(
-    second_estimate: &P,
-    epsilon_root: f64,
-    epsilon: f64,
-) -> Result<P, OptimizerError> {
-    // At zero the norm itself has a singular derivative, but the first update g / (|g| + ε) has derivative 1 / ε.
-    let root = if epsilon_root == 0.0
-        || (second_estimate.r#type().data_type() == DataType::F32 && epsilon_root as f32 == 0.0)
-    {
-        safe_sqrt(second_estimate)?
-    } else {
-        Add::add(second_estimate, &second_estimate.fill_like(epsilon_root)?)?.sqrt()?
-    };
-    Ok(Add::add(&root, &second_estimate.fill_like(epsilon)?)?)
+/// Returns whether step `t` uses rectification and the scale to apply. The `correction` is `1 − β₂ᵗ`. When
+/// rectification is inactive for this step, the scale is one. Returns `None` when it can never activate.
+fn radam_rectification<P: OptimizerValue>(
+    step: &P,
+    correction: &P,
+    beta2: f64,
+    threshold: f64,
+) -> Result<Option<(P, P)>, OptimizerError> {
+    let limit = 2.0 / (1.0 - beta2) - 1.0;
+
+    // The effective length approaches its limit strictly from below. A rounded correction of one must never activate a
+    // threshold at or above that limit.
+    if limit <= threshold || limit <= 4.0 {
+        return Ok(None);
+    }
+
+    let one = step.fill_like(1f64)?;
+    let two = step.fill_like(2f64)?;
+    let four = step.fill_like(4f64)?;
+    let log_decay = -beta2.ln();
+    let power = Mul::mul(step, &step.fill_like(-log_decay)?)?.exp()?;
+    let tail = Div::div(&Mul::mul(&Mul::mul(&two, step)?, &power)?, correction)?;
+    let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
+
+    // When `β₂` is close to one, both terms in `ρ` are near `2 / (1 − β₂)` and subtraction loses precision. Expand
+    // their difference around `a = −ln(β₂) = 0`. The first omitted term is bounded by `t · (t · a)⁵ / 15120`. The
+    // shorter interval for double precision keeps the truncation error below machine epsilon times `t`.
+    let cutoff = if step.r#type().data_type() == DataType::F64 { 1.0 / 256.0 } else { 0.25 };
+    if log_decay <= cutoff {
+        let squared = Mul::mul(step, step)?;
+        let cubic = Mul::mul(&Add::add(&squared, &one)?, &step.fill_like(log_decay.powi(3) / 360.0)?)?;
+        let gap = Mul::mul(&Sub::sub(&squared, &one)?, &Sub::sub(&step.fill_like(log_decay / 6.0)?, &cubic)?)?;
+        let early = step.compare(&step.fill_like(cutoff / log_decay)?, ComparisonDirection::LessThanOrEqual)?;
+        length = early.select(&Sub::sub(step, &gap)?, &length)?;
+    }
+
+    // For `t > 1`, `ρ` is strictly less than `t`. Check `t` separately so rounding `ρ` up to `t` in `f32` cannot enable
+    // rectification one step too early. Compute the integer boundary in f64 to preserve fractional thresholds that
+    // would round up to the next integer in statistic precision.
+    let last_excluded_step = step.fill_like(threshold.floor())?;
+    let threshold = step.fill_like(threshold)?;
+    let rectified = length
+        .compare(&four, ComparisonDirection::GreaterThan)?
+        .and(&length.compare(&threshold, ComparisonDirection::GreaterThanOrEqual)?)?
+        .and(&step.compare(&last_excluded_step, ComparisonDirection::GreaterThan)?)?;
+
+    // Select safe inputs before the division and square root so the inactive branch stays finite.
+    let numerator = Mul::mul(&Sub::sub(&length, &four)?, &Sub::sub(&length, &two)?)?;
+    let denominator = Mul::mul(&length, &step.fill_like((limit - 4.0) * (limit - 2.0) / limit)?)?;
+    let scale = Div::div(&rectified.select(&numerator, &one)?, &rectified.select(&denominator, &one)?)?.sqrt()?;
+    Ok(Some((rectified, scale)))
 }
 
 #[cfg(test)]
@@ -1965,11 +1926,13 @@ mod tests {
 
     #[test]
     fn test_scale_by_adam_update_double_precision() {
-        let adam = ScaleByAdam::new().with_epsilon(0.0).unwrap();
-        let gradient = Array::scalar(2.0f64).unwrap();
+        let adam = ScaleByAdam::new().with_beta1(0.0).unwrap().with_beta2(0.0).unwrap().with_epsilon(1.0).unwrap();
+        // This perturbation of the first gradient disappears if the computation rounds to f32.
+        let value = 1.0 + 2f64.powi(-40);
+        let gradient = Array::scalar(value).unwrap();
         let state = adam.initialize(&gradient).unwrap();
         let (update, _) = adam.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
-        assert!((update.elements::<f64>().unwrap()[0] - 1.0).abs() < 1e-14);
+        assert_eq!(update, Array::scalar(value / (value + 1.0)).unwrap());
     }
 
     #[test]
@@ -2106,10 +2069,19 @@ mod tests {
         test_scale_by_amsgrad_with_epsilon => assert_eq!(amsgrad.with_epsilon(1e-3).unwrap().epsilon(), 1e-3);
         test_scale_by_amsgrad_with_epsilon_root =>
             assert_eq!(amsgrad.with_epsilon_root(1e-4).unwrap().epsilon_root(), 1e-4);
-        test_scale_by_amsgrad_with_first_moment_data_type => assert_eq!(
-            amsgrad.with_first_moment_data_type(DataType::F64).unwrap().first_moment_data_type(),
-            Some(DataType::F64),
-        );
+        test_scale_by_amsgrad_with_first_moment_data_type => {
+            let amsgrad = amsgrad.with_first_moment_data_type(DataType::BF16).unwrap();
+            assert_eq!(amsgrad.first_moment_data_type(), Some(DataType::BF16));
+
+            let parameters = Array::scalar(0.0f32).unwrap();
+            let state = amsgrad.initialize(&parameters).unwrap();
+            let (update, state) = amsgrad
+                .update(Array::scalar(2.0f32).unwrap(), state, &parameters, &UpdateArguments::new())
+                .unwrap();
+            assert_eq!(update.r#type().data_type(), DataType::F32);
+            assert_eq!(state.first_moments().r#type().data_type(), DataType::BF16);
+            assert_eq!(state.maximum_second_moments().r#type().data_type(), DataType::F32);
+        };
         test_scale_by_amsgrad_with_first_moment_bias_correction =>
             assert!(!amsgrad.with_first_moment_bias_correction(false).first_moment_bias_correction());
         test_scale_by_amsgrad_with_second_moment_bias_correction =>
@@ -2240,16 +2212,11 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adamax_initialize() {
-        assert_eq!(state_paths(&ScaleByAdamax::new()), state_paths(&ScaleByAdam::new()));
-    }
-
-    #[test]
     fn test_scale_by_adamax_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first element has `m = 1` and `u = max(2, 0) = 2`, giving `(1 / 0.5) /
-        // 2 = 1`. The next gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so `(0 / 0.75) / 1 = 0`. For the
-        // second element, gradients `4` and `1` give `m = 2` and `u = 4`, then `m = 1.5` and `u = max(1, 0.5 · 4) = 2`.
-        // Here the decayed norm exceeds the current gradient magnitude.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first element has `m = 1` and `u = max(2, 0) = 2`, giving
+        // `(1 / 0.5) / 2 = 1`. The next gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so
+        // `(0 / 0.75) / 1 = 0`. For the second element, gradients `4` and `1` give `m = 2` and `u = 4`, then `m = 1.5`
+        // and `u = max(1, 0.5 · 4) = 2`. Here the decayed norm exceeds the current gradient magnitude.
         let adamax = ScaleByAdamax::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         assert_eq!(
             vector_updates(&adamax, &[0.0, 0.0], &[&[2.0, 4.0], &[-1.0, 1.0]]),
@@ -2340,11 +2307,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_radam_initialize() {
-        assert_eq!(state_paths(&ScaleByRadam::new()), state_paths(&ScaleByAdam::new()));
-    }
-
-    #[test]
     fn test_scale_by_radam_update() {
         // With `β₂ = 0.75`, the length first exceeds four at step six, where `ρ ≈ 4.40184`. A lower threshold must
         // still wait for the variance to exist. Unit gradients keep both corrected moments at one.
@@ -2386,6 +2348,23 @@ mod tests {
         let radam = ScaleByRadam::new().with_beta2(0.99999).unwrap();
         let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
         assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.00258199]]);
+
+        // The fractional threshold rounds to five in f32. Only the exact integer threshold excludes step five.
+        let radam = ScaleByRadam::new().with_beta2(1.0 - 2f64.powi(-40)).unwrap();
+        let gradients = [&[1.0][..]; 5];
+        assert_parity(&vector_updates(&radam, &[0.0], &gradients), &[[1.0]; 5]);
+        let radam = radam.with_threshold(5.0 - 1e-8).unwrap();
+        let mut updates = vector_updates(&radam, &[0.0], &gradients);
+        // Compare the small rectified step at a scale where absolute tolerance cannot accept zero.
+        updates[4][0] *= 1e6;
+        assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [0.52234894]]);
+    }
+
+    #[test]
+    fn test_scale_by_radam_update_cannot_rectify_below_four() {
+        // The effective sample count approaches three when beta2 is 0.5.
+        let radam = ScaleByRadam::new().with_beta1(0.0).unwrap().with_beta2(0.5).unwrap().with_threshold(0.0).unwrap();
+        assert_eq!(vector_updates(&radam, &[0.0], &[&[2.0][..]; 6]), vec![vec![2.0]; 6]);
     }
 
     #[test]
@@ -2513,8 +2492,8 @@ mod tests {
             .unwrap();
         assert_parity(&repeated_parity_updates(&optimizer, SCALE_BY_RADAM.len()), &SCALE_BY_RADAM);
 
-        // Optax 9ecde04b: `optax.scale_by_radam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, threshold=5.0,
-        // nesterov=True)`.
+        // Optax 9ecde04b:
+        // `optax.scale_by_radam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, threshold=5.0, nesterov=True)`.
         const SCALE_BY_RADAM_NESTEROV: [[f32; 9]; 8] = [
             [
                 0.14444447,
@@ -2656,10 +2635,10 @@ mod tests {
 
     #[test]
     fn test_scale_by_yogi_update() {
-        // With `β₁ = β₂ = 0.5`, `ε = 0` and an initial `v = 1`, the first gradient `2` gives `m = 1` and `v = 1 - 0.5 ·
-        // sign(1 - 4) · 4 = 3`. The update is `(1 / 0.5) / √(3 / 0.5)`. The next gradient `1` leaves `m = 1` but
-        // reverses the sign of the change in `v`, giving `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5` and an update of `(1 /
-        // 0.75) / √(2.5 / 0.75)`.
+        // With `β₁ = β₂ = 0.5`, `ε = 0` and an initial `v = 1`, the first gradient `2` gives `m = 1` and
+        // `v = 1 - 0.5 · sign(1 - 4) · 4 = 3`. The update is `(1 / 0.5) / √(3 / 0.5)`. The next gradient `1` leaves
+        // `m = 1` but reverses the sign of the change in `v`, giving `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5` and an
+        // update of `(1 / 0.75) / √(2.5 / 0.75)`.
         let yogi = ScaleByYogi::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2677,8 +2656,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_yogi_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.scale_by_yogi(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4,
-        // initial_accumulator_value=1e-2)`.
+        // Optax 9ecde04b:
+        // `optax.scale_by_yogi(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, initial_accumulator_value=1e-2)`.
         const SCALE_BY_YOGI: [[f32; 9]; 4] = [
             [0.2176911, -0.4073321, 0.5559579, 0.66546535, -0.2176911, 0.4073321, -0.5559579, 0.74416417, -0.8006425],
             [
@@ -2884,8 +2863,8 @@ mod tests {
     fn test_scale_by_adan_update() {
         // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` uses a difference of zero. This gives `m = 1`,
         // `v = 0`, `n = 0.5 · 2² = 2` and an update of `(1 / 0.5) / √(2 / 0.5) = 1`. The next gradient `1` gives a
-        // difference of `-1`, so `m = 1`, `v = -0.5` and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`. The update is `(1 /
-        // 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
+        // difference of `-1`, so `m = 1`, `v = -0.5` and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`. The update is
+        // `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
         let adan = ScaleByAdan::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2902,6 +2881,20 @@ mod tests {
         assert_eq!(state.difference_moments()[0], Array::vector(vec![-0.5f32]).unwrap());
         assert_eq!(state.second_moments()[0], Array::vector(vec![1.125f32]).unwrap());
         assert_eq!(state.previous_gradients()[0], Array::vector(vec![1.0f32]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_adan_update_mismatched_previous_gradients() {
+        let adan = ScaleByAdan::new();
+        let parameter = Array::scalar(1f32).unwrap();
+        let mut state = adan.initialize(&parameter).unwrap();
+        state.previous_gradients = Array::scalar(0i32).unwrap();
+
+        assert!(matches!(
+            adan.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `previous_gradients` at `$` to be a signed floating-point array but got `i32[]`",
+        ));
     }
 
     #[test]

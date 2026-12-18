@@ -10,8 +10,8 @@ use crate::macros::parameterized_state;
 use crate::transformations::normalization::scaled_global_norm;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
-    initial_count, inner_product, statistic_data_type, statistic_type_for, validate_count, validate_parameters,
-    validate_statistics, validate_structure,
+    initial_count, inner_product, maximum_finite, statistic_data_type, statistic_type_for, validate_count,
+    validate_parameters, validate_statistics, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -21,7 +21,7 @@ parameterized_state! {
     ///
     /// The previous parameters, incoming updates, and their differences have the same structure `S`. For a parameter of
     /// shape `[d₁, …, dₙ]`, each difference history has shape `[m, d₁, …, dₙ]`, where `m` is the memory size. Entries
-    /// run from oldest to newest. Unused entries and skipped pairs contain zeros.
+    /// run from oldest to newest. Unused entries contain zeros.
     ///
     /// Each parameter determines the precision of its history, including the incoming updates. An `f64` parameter uses
     /// `f64`, and all other parameters use `f32`. The shared weights use `f64` if any parameter uses `f64` and `f32`
@@ -43,8 +43,7 @@ parameterized_state! {
         /// Differences between successive incoming updates, stacked along a leading history dimension.
         update_difference_memory: S,
 
-        /// One weight `ρ = 1 / ⟨δu, δw⟩` per pair of differences. Unused pairs and pairs with zero inner product have
-        /// weight zero.
+        /// One weight `ρ = 1 / ⟨δu, δw⟩` per retained pair of differences. Unused entries have weight zero.
         weight_memory: P,
     }
 }
@@ -92,17 +91,17 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
 /// minimization, supply gradients, then negate and scale the result `Pₖ uₖ` and usually run a line search.
 /// [`Lbfgs`](crate::Lbfgs) combines these steps.
 ///
-/// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and `δuₖ
-/// = uₖ − uₖ₋₁`. The pair replaces the oldest one in [`ScaleByLbfgsState`]. Its weight is `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`, with
-/// zero weight for an unusable pair. Negative inner products retain their sign. The first step has no previous inputs,
-/// so both differences are zero. Both samples round to history precision before subtraction, even when the incoming
-/// gradient has higher precision.
+/// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and
+/// `δuₖ = uₖ − uₖ₋₁`. A usable pair replaces the oldest one in [`ScaleByLbfgsState`] and receives weight
+/// `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`. Pairs with nonpositive curvature leave the history intact to preserve a descent direction.
+/// The first step has no previous inputs. Both samples round to history precision before subtraction, even when the
+/// incoming gradient has higher precision.
 ///
 /// The two-loop recursion in Algorithm 7.4 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5)
 /// uses the last `m` pairs, with `m = 10` by default. Between the two passes, it applies the scaled identity `γₖ I`. On
 /// the first step, `γ₀ = 1 / max(1, ‖u₀‖)` limits the norm to one. Unlike Optax, Ryft differentiates through this
-/// normalization. Later, `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²`. The recursion skips a pair and uses `γₖ = 1` if the inner product,
-/// stored reciprocal, required squared norm or scale is zero or non-finite. Disabling scaling sets `γₖ = 1` throughout.
+/// normalization. Later, `γₖ = ⟨δu, δw⟩ / ‖δu‖²` uses the newest retained pair and defaults to `1` if the history is
+/// empty. Disabling scaling sets `γₖ = 1` throughout.
 ///
 /// Inner products and norms span all leaves. The recursion uses `f64` if any parameter or incoming update uses `f64`
 /// and `f32` otherwise. Each result keeps its incoming data type. This rule needs no extra [`UpdateArguments`].
@@ -158,9 +157,8 @@ impl ScaleByLbfgs {
         self.scale_initial_preconditioner
     }
 
-    /// Drops the oldest entry along the leading dimension of `memory` and appends `entry` in the storage data type. The
-    /// leading extent stays equal to the configured memory size.
-    fn push<P: OptimizerValue>(&self, memory: &P, entry: &P) -> Result<P, OptimizerError> {
+    /// Drops the oldest entry and appends `entry` when the pair is usable.
+    fn push<P: OptimizerValue>(&self, memory: &P, entry: &P, usable: &P) -> Result<P, OptimizerError> {
         let memory_type = memory.r#type();
         let dimensions = memory_type.shape().dimensions();
         if dimensions.first() != Some(&Dimension::Static(self.memory_size))
@@ -177,11 +175,13 @@ impl ScaleByLbfgs {
         }
 
         let entry = convert_to(entry, memory_type.data_type())?.expand_dimensions(0)?;
-        if self.memory_size == 1 {
-            return Ok(entry);
-        }
-        let kept = memory.slice_axis(0, 1, self.memory_size, 1)?;
-        Ok(Concatenate::concatenate([&kept, &entry], 0)?)
+        let pushed = if self.memory_size == 1 {
+            entry
+        } else {
+            let kept = memory.slice_axis(0, 1, self.memory_size, 1)?;
+            Concatenate::concatenate([&kept, &entry], 0)?
+        };
+        Ok(usable.select(&pushed, memory)?)
     }
 }
 
@@ -253,19 +253,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .zip(state.updates.parameters())
             .map(|(update, previous)| convert_to(update, previous.r#type().data_type()))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut parameter_differences = current_parameters
+        let parameter_differences = current_parameters
             .iter()
             .zip(state.parameters.parameters())
             .map(|(current, previous)| Sub::sub(current, previous))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut update_differences = stored_updates
+        let update_differences = stored_updates
             .iter()
             .zip(state.updates.parameters())
             .map(|(current, previous)| Sub::sub(current, previous))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // A zero weight alone cannot discard an infinite difference. Clear the entire pair when either the weight
-        // or the scale would be unusable. The first update has no previous sample.
+        // A zero weight alone cannot discard an infinite difference. Keep the old history when the weight or scale
+        // would be unusable. The first update has no previous sample.
         let weight_type = statistic_type_for(&updates);
         let curvature = inner_product("curvature", &update_differences, &parameter_differences, weight_type)?;
         let zero = curvature.fill_like(0f64)?;
@@ -273,54 +273,45 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let infinity = curvature.fill_like(f64::INFINITY)?;
         let started = state.count.greater_than(&state.count.fill_like(0i32)?)?;
         let storage_type = state.weight_memory.r#type().data_type();
-        let maximum = if storage_type == DataType::F64 { f64::MAX } else { f32::MAX as f64 };
-        let magnitude = curvature.abs()?;
+        let maximum = maximum_finite(storage_type);
         let usable = started
-            .and(&magnitude.greater_than(&zero.fill_like(1.0 / maximum)?)?)?
-            .and(&magnitude.less_than(&infinity)?)?;
+            .and(&curvature.greater_than(&zero.fill_like(1.0 / maximum)?)?)?
+            .and(&curvature.less_than(&infinity)?)?;
         let weight = Div::div(&one, &usable.select(&curvature, &one)?)?;
         let weight = convert_to(&weight, storage_type)?;
-        let mut usable = usable.and(&weight.abs()?.greater_than(&weight.fill_like(0f64)?)?)?;
+        let mut usable = usable.and(&weight.greater_than(&weight.fill_like(0f64)?)?)?;
 
-        let identity_scale = if self.scale_initial_preconditioner {
+        if self.scale_initial_preconditioner {
             let squared_norm = inner_product("norm", &update_differences, &update_differences, weight_type)?;
-            usable = usable.and(&squared_norm.greater_than(&zero)?)?.and(&squared_norm.less_than(&infinity)?)?;
-            let scale = Div::div(&usable.select(&curvature, &one)?, &usable.select(&squared_norm, &one)?)?;
-            let magnitude = scale.abs()?;
-            usable = usable.and(&magnitude.greater_than(&zero)?)?.and(&magnitude.less_than(&infinity)?)?;
-            let scale = usable.select(&scale, &one)?;
-
-            // The norm is the product of these factors. Apply the cap before division so a large finite gradient
-            // cannot overflow its squared norm or a tiny gradient overflow its reciprocal.
-            let (magnitude, norm) = scaled_global_norm(&updates)?.unwrap();
-            let capped = Mul::mul(&norm, &magnitude.minimum(&one)?)?.maximum(&one)?;
-            let initial = Div::div(&Div::div(&one, &capped)?, &magnitude.maximum(&one)?)?;
-            started.select(&scale, &initial)?
-        } else {
-            one
-        };
-
-        for difference in parameter_differences.iter_mut().chain(&mut update_differences) {
-            *difference = usable.select(difference, &difference.fill_like(0f64)?)?;
+            (_, usable) = preconditioner_scale(&curvature, &squared_norm, &usable, &zero, &one, &infinity)?;
         }
-        let weight = usable.select(&weight, &weight.fill_like(0f64)?)?;
+
         let parameter_difference_memory = state
             .parameter_difference_memory
             .into_parameters()
             .zip(&parameter_differences)
-            .map(|(memory, difference)| self.push(&memory, difference))
+            .map(|(memory, difference)| self.push(&memory, difference, &usable))
             .collect::<Result<Vec<_>, _>>()?;
         let update_difference_memory = state
             .update_difference_memory
             .into_parameters()
             .zip(&update_differences)
-            .map(|(memory, difference)| self.push(&memory, difference))
+            .map(|(memory, difference)| self.push(&memory, difference, &usable))
             .collect::<Result<Vec<_>, _>>()?;
-        let weight_memory = self.push(&state.weight_memory, &weight)?;
+        let weight_memory = self.push(&state.weight_memory, &weight, &usable)?;
 
-        // Visit the newest pair first. Save its slices with the coefficient for the second pass so each entry
-        // only needs to be extracted once. The old history buffers have already been consumed.
+        // Visit the newest pair first. Save its slices with the coefficient for the second pass so each entry only
+        // needs to be extracted once.
         let weights = convert_to(&weight_memory, weight_type)?;
+        let initial_scale = if self.scale_initial_preconditioner {
+            // Apply the cap before dividing so a large gradient cannot overflow its squared norm and a tiny
+            // gradient cannot overflow its reciprocal.
+            let (magnitude, norm) = scaled_global_norm(&updates)?.unwrap();
+            let capped = Mul::mul(&norm, &magnitude.minimum(&one)?)?.maximum(&one)?;
+            Div::div(&Div::div(&one, &capped)?, &magnitude.maximum(&one)?)?
+        } else {
+            one.clone()
+        };
         let mut preconditioned = updates;
         let mut history = Vec::with_capacity(self.memory_size);
 
@@ -333,6 +324,17 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             preconditioned = add_scaled(&preconditioned, &Neg::neg(&alpha)?, &update_difference)?;
             history.push((alpha, weight, parameter_difference, update_difference));
         }
+
+        let identity_scale = if self.scale_initial_preconditioner {
+            let (_, weight, parameter_differences, update_differences) = history.first().unwrap();
+            let curvature = inner_product("curvature", update_differences, parameter_differences, weight_type)?;
+            let squared_norm = inner_product("norm", update_differences, update_differences, weight_type)?;
+            let has_pair = weight.greater_than(&zero)?;
+            let (scale, valid) = preconditioner_scale(&curvature, &squared_norm, &has_pair, &zero, &one, &infinity)?;
+            started.select(&valid.select(&scale, &one)?, &initial_scale)?
+        } else {
+            one
+        };
 
         // Keep the shared scale at full precision. It can be too small for a leaf even when the product fits.
         preconditioned = preconditioned
@@ -367,6 +369,21 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
 /// Returns the differences for all leaves at history position `index`.
 fn differences<P: OptimizerValue>(memory: &[P], index: usize) -> Result<Vec<P>, OptimizerError> {
     Ok(memory.iter().map(|memory| memory.index_axis(0, index, false)).collect::<Result<_, _>>()?)
+}
+
+/// Computes the scale of a pair and reports whether it is usable. Guard the division for inactive pairs.
+fn preconditioner_scale<P: OptimizerValue>(
+    curvature: &P,
+    squared_norm: &P,
+    usable: &P,
+    zero: &P,
+    one: &P,
+    infinity: &P,
+) -> Result<(P, P), OptimizerError> {
+    let usable = usable.and(&squared_norm.greater_than(zero)?)?.and(&squared_norm.less_than(infinity)?)?;
+    let scale = Div::div(&usable.select(curvature, one)?, &usable.select(squared_norm, one)?)?;
+    let usable = usable.and(&scale.greater_than(zero)?)?.and(&scale.less_than(infinity)?)?;
+    Ok((scale, usable))
 }
 
 /// Returns `updates + scale · directions` in the shared precision of the rank-0 `scale`.
@@ -428,8 +445,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_with_scale_initial_preconditioner() {
-        // With scaling disabled and an empty history, the first update is the gradient itself. This gives `w = 0.1 − 4
-        // · 0.1 = −0.3`.
+        // With scaling disabled and an empty history, the first update is the gradient itself. This gives
+        // `w = 0.1 − 4 · 0.1 = −0.3`.
         let lbfgs = ScaleByLbfgs::new().with_scale_initial_preconditioner(false);
         assert!(!lbfgs.scale_initial_preconditioner());
         assert_eq!(quadratic_iterates(&lbfgs, &[0.1], &[4.0], 1), vec![vec![0.1f32 - 4.0 * 0.1]]);
@@ -471,11 +488,12 @@ mod tests {
         assert!((iterates[0][0] + 0.3).abs() < 1e-6);
         assert!(iterates[1][0].abs() < 1e-6);
 
-        // For `f(w) = ½ · (w₁² + 2 · w₂²)` at `w = (1, 1)`, subtracting `u / ‖u‖ = (1, 2) / √5` gives `w ≈ (0.55279,
-        // 0.10557)`. The only pair so far has `δw ≈ (−0.44721, −0.89443)` and `δu ≈ (−0.44721, −1.78885)`, so `ρ = 1 /
-        // 1.8` and `γ = 1.8 / 3.4`. The first pass gives `α = ρ · ⟨δw, u⟩ ≈ −0.24226` and `v = γ · (u − α · δu) ≈
-        // (0.23529, −0.11765)`. The second gives `β = ρ · ⟨δu, v⟩ ≈ 0.05846` and `v + (α − β) · δw ≈ (0.36978,
-        // 0.15132)`. Both memory sizes therefore give `w ≈ (0.18301, −0.04575)`.
+        // For `f(w) = ½ · (w₁² + 2 · w₂²)` at `w = (1, 1)`, subtracting `u / ‖u‖ = (1, 2) / √5` gives
+        // `w ≈ (0.55279, 0.10557)`. The only pair so far has `δw ≈ (−0.44721, −0.89443)` and
+        // `δu ≈ (−0.44721, −1.78885)`, so `ρ = 1 / 1.8` and `γ = 1.8 / 3.4`. The first pass gives
+        // `α = ρ · ⟨δw, u⟩ ≈ −0.24226` and `v = γ · (u − α · δu) ≈ (0.23529, −0.11765)`. The second gives
+        // `β = ρ · ⟨δu, v⟩ ≈ 0.05846` and `v + (α − β) · δw ≈ (0.36978, 0.15132)`. Both memory sizes therefore give
+        // `w ≈ (0.18301, −0.04575)`.
         for memory_size in [1, 5] {
             let lbfgs = ScaleByLbfgs::new().with_memory_size(memory_size).unwrap();
             let iterates = quadratic_iterates(&lbfgs, &[1.0, 1.0], &[1.0, 2.0], 2);
@@ -509,7 +527,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_staged_wide_gradient() {
-        // A linear objective has zero curvature. Narrowing only the previous sample would reverse the direction.
+        // Staging fixes the history at `f32` while the incoming gradient is `f64`. Both samples must round to the same
+        // value for this linear objective.
         let optimizer = ScaleByLbfgs::new().with_memory_size(1).unwrap();
         let gradient = Array::scalar(1.00000001f64).unwrap();
         let position = Array::scalar(0f32).unwrap();
@@ -526,10 +545,58 @@ mod tests {
 
         let (update, state) = program.interpret((gradient.clone(), state, position)).unwrap();
         assert_eq!(update, Array::scalar(1f64).unwrap());
-        let (update, state) = program.interpret((gradient.clone(), state, Array::scalar(-1f32).unwrap())).unwrap();
+        let (update, state) = program.interpret((gradient.clone(), state, Array::scalar(1f32).unwrap())).unwrap();
         assert_eq!(update, gradient);
         assert_eq!(state.updates(), &Array::scalar(1f32).unwrap());
         assert_eq!(state.weight_memory(), &Array::vector(vec![0f32]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_lbfgs_update_negative_curvature() {
+        let optimizer = ScaleByLbfgs::new().with_memory_size(1).unwrap();
+        let arguments = UpdateArguments::new();
+        let origin = Array::scalar(0f32).unwrap();
+        let next = Array::scalar(1f32).unwrap();
+        let gradient = Array::scalar(0.5f32).unwrap();
+
+        // The gradient falls from `1` to `0.5` as the position increases, so keeping the pair would reverse the update.
+        let state = optimizer.initialize(&origin).unwrap();
+        let (_, state) = optimizer.update(next.clone(), state, &origin, &arguments).unwrap();
+        let (update, state) = optimizer.update(gradient.clone(), state, &next, &arguments).unwrap();
+        assert_eq!(update, gradient);
+        assert_eq!(state.weight_memory(), &Array::vector(vec![0f32]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_lbfgs_update_retains_history() {
+        // The accepted pair gives curvature two along the first axis and an identity scale of one half. The next
+        // pair has negative curvature. Its rejection must retain both the pair and the scale on the second axis.
+        let optimizer = ScaleByLbfgs::new().with_memory_size(1).unwrap();
+        let arguments = UpdateArguments::new();
+        let origin = Array::vector(vec![0f32, 0.0]).unwrap();
+        let state = optimizer.initialize(&origin).unwrap();
+        let (_, state) = optimizer.update(Array::vector(vec![1f32, 1.0]).unwrap(), state, &origin, &arguments).unwrap();
+        let (_, state) = optimizer
+            .update(
+                Array::vector(vec![3f32, 1.0]).unwrap(),
+                state,
+                &Array::vector(vec![1f32, 0.0]).unwrap(),
+                &arguments,
+            )
+            .unwrap();
+        let (update, next) = optimizer
+            .update(
+                Array::vector(vec![2.5f32, 1.0]).unwrap(),
+                state.clone(),
+                &Array::vector(vec![2f32, 0.0]).unwrap(),
+                &arguments,
+            )
+            .unwrap();
+
+        assert_eq!(update, Array::vector(vec![1.25f32, 0.5]).unwrap());
+        assert_eq!(next.weight_memory(), state.weight_memory());
+        assert_eq!(next.parameter_difference_memory(), state.parameter_difference_memory());
+        assert_eq!(next.update_difference_memory(), state.update_difference_memory());
     }
 
     #[test]
@@ -556,6 +623,15 @@ mod tests {
         let (update, state) = optimizer.update(zero.clone(), state, &zero, &arguments).unwrap();
         assert_eq!(update, zero);
         assert_eq!(state.weight_memory(), &Array::vector(vec![0f32]).unwrap());
+
+        // The new gradient is finite even though subtracting the previous gradient overflows.
+        let maximum = Array::scalar(f32::MAX).unwrap();
+        let state = optimizer.initialize(&zero).unwrap();
+        let (_, state) = optimizer.update(Neg::neg(&maximum).unwrap(), state, &zero, &arguments).unwrap();
+        let (update, state) =
+            optimizer.update(maximum.clone(), state, &Array::scalar(1f32).unwrap(), &arguments).unwrap();
+        assert_eq!(update, maximum);
+        assert_eq!(state.update_difference_memory(), &Array::vector(vec![0f32]).unwrap());
     }
 
     #[test]
@@ -594,8 +670,9 @@ mod tests {
             [0.036424335, 0.141905, -0.07143996, -0.0, 0.10927295, 0.054276194, 0.21285756, -0.035207745, 0.017859958],
         ];
 
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3, scale_init_precond=False),
-        // optax.scale(-0.1))` on the parity quadratic.
+        // Optax 9ecde04b:
+        // `optax.chain(optax.scale_by_lbfgs(memory_size=3, scale_init_precond=False), optax.scale(-0.1))` on the parity
+        // quadratic.
         const SCALE_BY_LBFGS_IDENTITY: [[f32; 9]; 5] = [
             [0.05, 0.4, -0.3, -0.0, 0.15, 0.112500004, 0.6, -0.125, 0.075],
             [

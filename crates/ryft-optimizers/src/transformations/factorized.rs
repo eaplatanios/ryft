@@ -11,17 +11,18 @@
 use std::marker::PhantomData;
 
 use ryft_core::{
-    Add, Concatenate, Div, Fill, Mul, Operation, Parameter, Parameterized, ProgramError, ReduceOperation,
-    ReductionKind, Shape, Sharding, Sub,
+    Add, Concatenate, Div, Fill, Mul, Operation, Parameter, ParameterPath, Parameterized, ProgramError,
+    ReduceOperation, ReductionKind, Shape, Sharding, Sub,
 };
 
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::rms::safe_divide_by_root;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
-    initial_count, statistic_data_type, statistic_type_for, update_moment, validate_decay_rate, validate_non_negative,
-    validate_parameters, validate_real, validate_statistics, validate_structure, zero_count_like,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, filled_statistics,
+    increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment, validate_decay_rate,
+    validate_non_negative, validate_parameters, validate_real, validate_statistic, validate_statistics,
+    validate_structure, zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -84,10 +85,10 @@ impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
 /// Higher axis indices win ties. For a `256 × 512` matrix, `a₀ = 1` and `a₁ = 0`, so the state stores 256 row averages
 /// and 512 column averages.
 ///
-/// For a gradient `g`, the row and column statistics follow `r = β · r + (1 − β) · mean(g² + ε, a₀)` and `c = β · c +
-/// (1 − β) · mean(g² + ε, a₁)`. The update is `g · (r / mean(r))^(−1/2) · c^(−1/2)`. The mean of `r` runs along the
-/// remaining axis of the pair. Both factors broadcast back across the axes removed by averaging, leaving any other
-/// dimensions independent.
+/// For a gradient `g`, the row and column statistics follow `r = β · r + (1 − β) · mean(g² + ε, a₀)` and
+/// `c = β · c + (1 − β) · mean(g² + ε, a₁)`. The update is `g · (r / mean(r))^(−1/2) · c^(−1/2)`. The mean of `r` runs
+/// along the remaining axis of the pair. Both factors broadcast back across the axes removed by averaging, leaving any
+/// other dimensions independent.
 ///
 /// All other leaves use `v = β · v + (1 − β) · (g² + ε)` and return `g · v^(−1/2)`. The decay is the same in both
 /// cases. After `t` completed updates, `β = 1 − (max(t − o, 0) + 1)^(−d)`, where `o` delays the schedule and `d` is a
@@ -200,12 +201,16 @@ impl ScaleByFactoredRms {
     /// Returns the axes of second largest and largest extent, in that order. A stable sort places the higher axis index
     /// last in a tie. Returns [`None`] if factoring is disabled, the rank is below 2 or the second largest extent is
     /// below the minimum. Selecting axes for a leaf of rank 2 or higher requires a static shape.
-    fn factored_axes<P: OptimizerValue>(&self, value: &P) -> Result<Option<(usize, usize)>, OptimizerError> {
+    fn factored_axes<P: OptimizerValue>(
+        &self,
+        path: &ParameterPath,
+        value: &P,
+    ) -> Result<Option<(usize, usize)>, OptimizerError> {
         if !self.factored || value.r#type().rank() < 2 {
             return Ok(None);
         }
 
-        let dimensions = static_dimensions("ScaleByFactoredRms", value)?;
+        let dimensions = static_dimensions("ScaleByFactoredRms", path, value)?;
         let mut sorted_axes = (0..dimensions.len()).collect::<Vec<_>>();
         sorted_axes.sort_by_key(|&axis| dimensions[axis]);
         let (second_largest, largest) = (sorted_axes[sorted_axes.len() - 2], sorted_axes[sorted_axes.len() - 1]);
@@ -230,11 +235,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         let mut columns = Vec::new();
         let mut full = Vec::new();
 
-        for parameter in parameters.parameters() {
-            validate_real(parameter)?;
+        for (path, parameter) in parameters.named_parameters() {
+            validate_real(format_args!("the parameter at `{path}`"), parameter, ValidationSource::Input)?;
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
             let unused = convert_to(&zero_count_like(parameter)?, statistic_type)?.reshape([1])?;
-            match self.factored_axes(parameter)? {
+            match self.factored_axes(&path, parameter)? {
                 Some((second_largest, largest)) => {
                     rows.push(zero_reduction(parameter, vec![largest], None)?);
                     columns.push(zero_reduction(parameter, vec![second_largest], None)?);
@@ -303,16 +308,16 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
-            validate_real(&row)?;
-            validate_real(&column)?;
-            validate_real(&second_moment)?;
+            validate_statistic("row_second_moments", &path, &row)?;
+            validate_statistic("column_second_moments", &path, &column)?;
+            validate_statistic("second_moments", &path, &second_moment)?;
             let row_type = row.r#type().data_type();
             let column_type = column.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
             // Factored and full histories share paths. Check the reduced axes and inactive slots too, so a change
             // in factoring cannot silently broadcast a placeholder over an active statistic.
-            let axes = self.factored_axes(&gradient)?;
+            let axes = self.factored_axes(&path, &gradient)?;
             let gradient_type = gradient.r#type();
             let shape = gradient_type.shape();
             let matches_reduction = |statistic: &P, axis: usize| {
@@ -365,15 +370,15 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                     // Averaging over the largest dimension removed that axis. Adjust the index of the other axis if it
                     // followed the one we removed.
                     let reduced_axis = if second_largest > largest { second_largest - 1 } else { second_largest };
-                    let mean_axes = (0..rank - 1).filter(|&axis| axis != reduced_axis).collect::<Vec<_>>();
-                    let row_mean = mean_second_moment(&row, reduced_axis)?.broadcast_like(&row, &mean_axes)?;
+                    let row_mean = mean_second_moment(&row, reduced_axis)?;
 
                     // A row with only the stabilizer can underflow when divided by a large mean. Normalize the
                     // gradient by the row first, then restore the square root of the mean before applying the column.
                     let row_axes = (0..rank).filter(|&axis| axis != largest).collect::<Vec<_>>();
                     let column_axes = (0..rank).filter(|&axis| axis != second_largest).collect::<Vec<_>>();
+                    let mean_axes = row_axes.iter().copied().filter(|&axis| axis != second_largest).collect::<Vec<_>>();
                     let normalized = safe_divide_by_root(&gradient, &row, Some(&row_axes))?;
-                    let update = Mul::mul(&normalized, &safe_sqrt(&row_mean)?.broadcast_like(&gradient, &row_axes)?)?;
+                    let update = Mul::mul(&normalized, &safe_sqrt(&row_mean)?.broadcast_like(&gradient, &mean_axes)?)?;
                     let update = safe_divide_by_root(&update, &column, Some(&column_axes))?;
 
                     updates.push(convert_to(&update, data_type)?);
@@ -536,9 +541,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let accumulators = parameters
-            .parameters()
-            .map(|parameter| {
-                let dimensions = static_dimensions("ScaleBySm3", parameter)?;
+            .named_parameters()
+            .map(|(path, parameter)| {
+                let dimensions = static_dimensions("ScaleBySm3", &path, parameter)?;
                 if dimensions.is_empty() {
                     return Err(OptimizerError::StructureMismatch {
                         message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
@@ -585,7 +590,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
         for ((gradient, (accumulator, momentum)), path) in gradients.into_parameters().zip(statistics).zip(paths) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
-            validate_real(&accumulator)?;
+            validate_statistic("accumulators", &path, &accumulator)?;
             let accumulator_type = accumulator.r#type().data_type();
             let momentum_type = momentum.r#type().data_type();
 
@@ -594,7 +599,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
 
             // The state stores one vector per leaf in axis order. Broadcasting each segment along its own axis gives
             // every element the upper bound from each slice that contains it.
-            let dimensions = static_dimensions("ScaleBySm3", &gradient)?;
+            let dimensions = static_dimensions("ScaleBySm3", &path, &gradient)?;
             let rank = dimensions.len();
             if accumulator.r#type().shape() != &Shape::from([dimensions.iter().sum::<usize>()]) {
                 return Err(OptimizerError::StructureMismatch {
@@ -617,11 +622,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                 message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
             })?;
 
-            let estimate = Add::add(
-                &Mul::mul(&Mul::mul(&gradient.fill_like(gradient_coefficient)?, &gradient)?, &gradient)?,
-                &Mul::mul(&gradient.fill_like(self.beta2)?, &minimum)?,
-            )?;
-            let regularized = Add::add(&estimate, &gradient.fill_like(self.epsilon)?)?;
+            let weighted = if gradient_coefficient == 1.0 {
+                gradient.clone()
+            } else {
+                Mul::mul(&gradient.fill_like(gradient_coefficient)?, &gradient)?
+            };
+            let history =
+                if self.beta2 == 1.0 { minimum } else { Mul::mul(&gradient.fill_like(self.beta2)?, &minimum)? };
+            let estimate = Add::add(&Mul::mul(&weighted, &gradient)?, &history)?;
+            let regularized = if self.epsilon == 0.0 {
+                estimate.clone()
+            } else {
+                Add::add(&estimate, &gradient.fill_like(self.epsilon)?)?
+            };
             let update = safe_divide_by_root(&gradient, &regularized, None)?;
             let momentum = update_moment(&update, &convert_to(&momentum, statistic_type)?, self.beta1)?;
 
@@ -692,11 +705,15 @@ fn zero_reduction<P: OptimizerValue>(
     Ok(parameter.domain().fill(&outputs[0], 0i32)?)
 }
 
-/// Returns the static extents of `value` so the optimizer can choose axes and size its statistics. A dynamic shape
-/// produces a structure mismatch naming `optimizer`.
-fn static_dimensions<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Vec<usize>, OptimizerError> {
-    value.r#type().static_dimensions().ok_or_else(|| OptimizerError::StructureMismatch {
-        message: format!("`{optimizer}` requires leaves with static shapes"),
+/// Returns the static extents needed to select axes and size the statistics for the leaf at `path`.
+fn static_dimensions<P: OptimizerValue>(
+    optimizer: &str,
+    path: &ParameterPath,
+    value: &P,
+) -> Result<Vec<usize>, OptimizerError> {
+    let r#type = value.r#type();
+    r#type.static_dimensions().ok_or_else(|| OptimizerError::InvalidConfiguration {
+        message: format!("`{optimizer}` requires static shapes but got `{type}` at `{path}`"),
     })
 }
 
@@ -769,10 +786,11 @@ mod tests {
 
     #[test]
     fn test_scale_by_factored_rms_initialize_dynamic_shape() {
+        let parameter = dynamic_matrix();
         assert!(matches!(
-            ScaleByFactoredRms::new().initialize(&dynamic_matrix()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleByFactoredRms` requires leaves with static shapes",
+            ScaleByFactoredRms::new().initialize(&parameter),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!("`ScaleByFactoredRms` requires static shapes but got `{}` at `$`", parameter.r#type()),
         ));
     }
 
@@ -788,8 +806,8 @@ mod tests {
             vec![vec![1.0], vec![second_moment.sqrt().recip()]],
         );
 
-        // On the first step, squaring `[[1, 1, 1], [2, 2, 2]]` gives row means `[1, 4]` and column means `[2.5, 2.5,
-        // 2.5]`. The row means average to `2.5`, which cancels the column factor.
+        // On the first step, squaring `[[1, 1, 1], [2, 2, 2]]` gives row means `[1, 4]` and column means
+        // `[2.5, 2.5, 2.5]`. The row means average to `2.5`, which cancels the column factor.
         let factored = factored.with_minimum_dimension_size_to_factor(2);
         let gradients = vec![Array::matrix(2, 3, vec![1.0f32, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap()];
         let state = factored.initialize(&gradients).unwrap();
@@ -797,6 +815,19 @@ mod tests {
         assert_parity(&[updates[0].elements::<f32>().unwrap()], &[[1.0; 6]]);
         assert_eq!(state.row_second_moments(), &vec![Array::vector(vec![1.0f32, 4.0]).unwrap()]);
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_factored_rms_update_dynamic_shape() {
+        // Without factoring, the statistic can inherit the dynamic extent directly from the parameter.
+        let parameter = dynamic_matrix();
+        let factored = ScaleByFactoredRms::new().with_factored(false);
+        let state = factored.initialize(&parameter).unwrap();
+        assert_eq!(state.second_moments().r#type(), parameter.r#type());
+
+        let (update, state) = factored.update(parameter.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update.r#type(), parameter.r#type());
+        assert_eq!(state.second_moments().r#type(), parameter.r#type());
     }
 
     #[test]
@@ -822,6 +853,26 @@ mod tests {
     }
 
     #[test]
+    fn test_scale_by_factored_rms_update_sharded() {
+        let factored = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2);
+
+        // On square leaves, the last axis wins the tie. Sharding stays with the factor that retains that axis.
+        for axis in [0, 1] {
+            let gradient = sharded_matrix(axis);
+            let state = factored.initialize(&gradient).unwrap();
+            let row_type = state.row_second_moments().r#type().into_owned();
+            let column_type = state.column_second_moments().r#type().into_owned();
+            assert_eq!(row_type.sharding().unwrap().is_replicated(), axis == 1);
+            assert_eq!(column_type.sharding().unwrap().is_replicated(), axis == 0);
+
+            let (update, state) = factored.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+            assert_eq!(update.r#type(), gradient.r#type());
+            assert_eq!(state.row_second_moments().r#type().as_ref(), &row_type);
+            assert_eq!(state.column_second_moments().r#type().as_ref(), &column_type);
+        }
+    }
+
+    #[test]
     fn test_scale_by_factored_rms_update_mismatched_state() {
         let matrix = Array::matrix(2, 2, vec![1f32; 4]).unwrap();
         let state = ScaleByFactoredRms::new().initialize(&matrix).unwrap();
@@ -830,6 +881,19 @@ mod tests {
             factored.update(matrix.clone(), state, &matrix, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "the second moments of `ScaleByFactoredRms` do not match the factoring at `$`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_factored_rms_update_invalid_statistic_type() {
+        let factored = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2);
+        let parameters = vec![Array::matrix(2, 2, vec![1f32; 4]).unwrap()];
+        let mut state = factored.initialize(&parameters).unwrap();
+        state.row_second_moments[0] = Array::vector(vec![0i32; 2]).unwrap();
+        assert!(matches!(
+            factored.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `row_second_moments` at `$[0]` to be a signed floating-point array but got `i32[2]`",
         ));
     }
 
@@ -860,13 +924,13 @@ mod tests {
         let updates = vector_updates(&optimizer, &[0.0], &[&[0.0], &[1e20]]);
         assert_parity(&updates, &[[0.0], [32f32.sqrt()]]);
 
-        // Each row and column mean also fits, even though the sum of two contributions does not.
-        let zero = Array::matrix(2, 2, vec![0f32; 4]).unwrap();
-        let gradient = Array::matrix(2, 2, vec![1e20f32; 4]).unwrap();
-        let state = optimizer.initialize(&zero).unwrap();
-        let (_, state) = optimizer.update(zero.clone(), state, &zero, &UpdateArguments::new()).unwrap();
-        let (update, _) = optimizer.update(gradient, state, &zero, &UpdateArguments::new()).unwrap();
-        assert_parity(&[update.elements::<f32>().unwrap()], &[[32f32.sqrt(); 4]]);
+        // Each square and row mean is about `1.69e38`, but the unscaled sum of three squares overflows.
+        let optimizer = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2);
+        let gradient = Array::matrix(2, 3, vec![1.3e19f32; 6]).unwrap();
+        let state = optimizer.initialize(&gradient).unwrap();
+        let (update, state) = optimizer.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+        assert_parity(&[update.elements::<f32>().unwrap()], &[[1f32; 6]]);
+        assert_parity(&[state.row_second_moments().elements::<f32>().unwrap()], &[[1.69e38f32; 2]]);
     }
 
     #[test]
@@ -961,18 +1025,19 @@ mod tests {
 
     #[test]
     fn test_scale_by_sm3_initialize_dynamic_shape() {
+        let parameter = dynamic_matrix();
         assert!(matches!(
-            ScaleBySm3::new().initialize(&dynamic_matrix()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleBySm3` requires leaves with static shapes",
+            ScaleBySm3::new().initialize(&parameter),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!("`ScaleBySm3` requires static shapes but got `{}` at `$`", parameter.r#type()),
         ));
     }
 
     #[test]
     fn test_scale_by_sm3_update() {
         // With `β₁ = 0.5`, `β₂ = 1` and `ε = 0`, the gradient `[2, 0]` gives `v = [4, 0]` and `u = [1, 0]`. The zero
-        // estimate contributes zero even without an offset, so momentum starts at `[0.5, 0]`. The next gradient `[1,
-        // 3]` gives `v = [5, 9]` and `u = [1 / √5, 3 / √9]`.
+        // estimate contributes zero even without an offset, so momentum starts at `[0.5, 0]`. The next gradient
+        // `[1, 3]` gives `v = [5, 9]` and `u = [1 / √5, 3 / √9]`.
         let sm3 = ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
         assert_eq!(
@@ -1052,6 +1117,19 @@ mod tests {
             sm3.update(scalar.clone(), state, &scalar, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "`ScaleBySm3` does not support rank-0 leaves",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_sm3_update_invalid_statistic_type() {
+        let sm3 = ScaleBySm3::new();
+        let parameters = vec![Array::vector(vec![1f32, 2.0]).unwrap()];
+        let mut state = sm3.initialize(&parameters).unwrap();
+        state.accumulators[0] = Array::vector(vec![0i32; 2]).unwrap();
+        assert!(matches!(
+            sm3.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `accumulators` at `$[0]` to be a signed floating-point array but got `i32[2]`",
         ));
     }
 

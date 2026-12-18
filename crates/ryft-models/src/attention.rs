@@ -267,12 +267,7 @@ where
             return queries.direct(&keys, window);
         }
 
-        // Put the masked alignment columns before the visible keys. Otherwise the final full block's slice
-        // runs past the end and shifts left, changing the reduction order across prefill chunks.
-        let local_slice = local.and_then(|(window, offset)| {
-            let width = (window - 1 + QUERY_BLOCK_SIZE).next_multiple_of(16);
-            (width < count).then_some((offset as i64 - (width - QUERY_BLOCK_SIZE) as i64, width))
-        });
+        let local_slice = local.and_then(|(window, offset)| local_key_slice(window, offset, count));
         let inputs = queries.try_map_parameters(|array| stack(&array, QUERY_BLOCK_SIZE))?;
         let block = rematerialize(
             |(index, queries, Memory { keys, table }): (
@@ -310,6 +305,15 @@ where
         let output = output.transpose([1, 0, 2, 3, 4, 5])?.reshape(padded.as_slice())?;
         if padded[1] == length { Ok(output) } else { output.slice_axis(1, 0, length, 1) }
     }
+}
+
+/// Returns the start and width of the first local key slice, or `None` when the whole sequence fits.
+/// Put the masked alignment columns before the visible keys. Otherwise, the last full block's slice
+/// runs past the end and shifts left, changing the reduction order across prefill chunks.
+fn local_key_slice(window: usize, offset: usize, count: usize) -> Option<(i64, usize)> {
+    let history = (window - 1).next_multiple_of(16);
+    let width = history + QUERY_BLOCK_SIZE;
+    (width < count).then_some((offset as i64 - history as i64, width))
 }
 
 /// Select the schedule from the largest query block before tracing the loop. A key scan
@@ -894,6 +898,15 @@ mod tests {
         trace(QUERY_BLOCK_SIZE, Some(4 * KEY_BLOCK_SIZE));
         assert_eq!(trace(2 * KEY_BLOCK_SIZE, None), trace(8 * KEY_BLOCK_SIZE, None));
         assert_eq!(trace(16 * KEY_BLOCK_SIZE, None), trace(64 * KEY_BLOCK_SIZE, None));
+    }
+
+    #[test]
+    fn test_local_key_slice() {
+        // The final full slice ends exactly at the last key. No clamping shifts the preceding history.
+        assert_eq!(local_key_slice(1024, 1024, 1280), Some((0, 1152)));
+        assert_eq!(local_key_slice(1025, 1024, 1280), Some((0, 1152)));
+        assert_eq!(local_key_slice(1024, 1024, 1152), None);
+        assert_eq!(local_key_slice(4, 4, 149), Some((-12, 144)));
     }
 
     #[test]

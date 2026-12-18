@@ -8,7 +8,7 @@
 use ryft_core::{Div, Mul, Parameterized, ReductionKind};
 
 use crate::transformations::normalization::{
-    map_with_parameters, scaled_global_norm, scaled_norm, split_coefficient, split_scale,
+    map_with_parameters, scale_normalized_leaves, scaled_global_norm, scaled_norm, split_coefficient, split_scale,
 };
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, validate_non_negative,
@@ -73,34 +73,12 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
             return Ok((S::from_parameters(structure, gradients)?, state));
         };
 
-        // Keep the scale separate from the norm. Two successive divisions let XLA multiply the divisors, which can
-        // overflow even though the normalized update is representable.
-        let one = norm.fill_like(1f64)?;
+        // A positive maximum norm can round to zero in statistic precision. Keep a zero update unchanged.
         let zero = norm.equal(&norm.fill_like(0f64)?)?;
         let bound = norm.fill_like(self.maximum_norm)?;
         let unclipped = zero.or(&norm.less_than(&Div::div(&bound, &scale)?)?)?;
-        let norm = unclipped.select(&one, &norm)?;
-
-        // For a large bound, shrink the divisor before scaling the updates. Otherwise a small component can underflow
-        // before the bound restores its magnitude.
-        let (divisor, multiplier) = if self.maximum_norm > 1.0 {
-            let (divisor, multiplier) = split_scale(&scale, &Div::div(&bound, &norm)?)?;
-            (unclipped.select(&one, &divisor)?, unclipped.select(&one, &multiplier)?)
-        } else {
-            (scale, Div::div(&one, &norm)?)
-        };
-
-        let updates = gradients
-            .into_iter()
-            .map(|gradient| {
-                let data_type = gradient.r#type().data_type();
-                let gradient = convert_to(&gradient, norm.r#type().data_type())?;
-                let scaled = Div::div(&gradient, &divisor)?;
-                let clipped = Mul::mul(&scaled, &multiplier)?;
-                let clipped = if self.maximum_norm < 1.0 { Mul::mul(&clipped, &bound)? } else { clipped };
-                Ok(convert_to(&unclipped.select(&gradient, &clipped)?, data_type)?)
-            })
-            .collect::<Result<Vec<_>, OptimizerError>>()?;
+        let norm = unclipped.select(&norm.fill_like(1f64)?, &norm)?;
+        let updates = scale_normalized_leaves(gradients, &scale, &norm, self.maximum_norm, Some(&unclipped))?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }
@@ -203,11 +181,11 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
             let norm = Mul::mul(&scale, &norm)?;
             let threshold = norm.fill_like(self.threshold)?;
             let unclipped = norm.less_than_or_equal(&threshold)?;
-            let denominator = unclipped.select(&norm.fill_like(1f64)?, &norm)?;
+            let one = norm.fill_like(1f64)?;
+            let denominator = unclipped.select(&one, &norm)?;
             let (divisor, multiplier) =
                 if self.threshold > 1.0 { split_scale(&denominator, &threshold)? } else { (denominator, threshold) };
-            let clipped = Mul::mul(&update.div(&divisor)?, &multiplier)?;
-            Ok(unclipped.select(update, &clipped)?)
+            Ok(Mul::mul(&update.div(&divisor)?, &unclipped.select(&one, &multiplier)?)?)
         })
         .map(|updates| (updates, state))
     }
@@ -396,6 +374,9 @@ mod tests {
         let clip = ClipByGlobalNorm::new(2.5).unwrap();
         let expected = (Array::vector(vec![1.5f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(2.0)).unwrap());
         assert_eq!(clip.update(gradients.clone(), (), &gradients, &arguments), Ok((expected, ())));
+
+        let clip = ClipByGlobalNorm::new(0.5).unwrap();
+        assert_eq!(vector_updates(&clip, &[0.0], &[&[0.3]]), vec![vec![0.3]]);
 
         // A structure without leaves has no global norm and keeps its nesting.
         let empty = vec![Vec::<Array>::new()];
@@ -607,6 +588,11 @@ mod tests {
         // A zero parameter norm still allows an update of norm `clipping · epsilon`.
         let clip = AdaptiveGradientClip::new(0.5).unwrap().with_epsilon(0.25).unwrap();
         assert_eq!(vector_updates(&clip, &[0.0], &[&[-1.0]]), vec![vec![-0.125]]);
+        assert!(matches!(
+            clip.with_epsilon(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `-1`",
+        ));
     }
 
     #[test]

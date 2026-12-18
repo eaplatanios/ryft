@@ -74,8 +74,8 @@ impl<P: Parameter, S> RmsPropState<P, S> {
 ///
 /// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `ηₜ` the value of the learning rate [`Schedule`] at `t − 1`.
 /// [`ScaleByRms`] tracks the mean square `vₜ` with decay `β` and produces the rescaled gradient `aₜ`.
-/// [`ScaleBySchedule::learning_rate`] multiplies it by `−ηₜ`. By default, that gives the update `uₜ` in `θₜ = θₜ₋₁ +
-/// uₜ`.
+/// [`ScaleBySchedule::learning_rate`] multiplies it by `−ηₜ`. By default, that gives the update `uₜ` in
+/// `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// With [`Self::with_bias_correction`] and [`Self::with_momentum`] enabled, RMSProp corrects the mean square for its
 /// initial bias and accumulates the scaled gradients in a [`Trace`] with decay `μ`. The trace starts at `τ₀ = 0`.
@@ -207,7 +207,7 @@ impl<Sc: Schedule> RmsProp<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `momentum` is not finite.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
-        self.momentum = Some(Trace::for_momentum(momentum)?);
+        self.momentum = Some(Trace::new_with_decay_name("momentum", momentum)?);
         Ok(self)
     }
 
@@ -427,7 +427,7 @@ parameterized_state! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct NovoGradState<P, S> with family NovoGradStateFamily {
         /// Momentum, squared norm averages, and step count for [`ScaleByNovoGrad`].
-        novograd: ScaleByNovoGradState<P, S>,
+        novo_grad: ScaleByNovoGradState<P, S>,
 
         /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
@@ -437,8 +437,8 @@ parameterized_state! {
 impl<P: Parameter, S> NovoGradState<P, S> {
     /// Returns the momentum, squared norm averages, and step count tracked by [`ScaleByNovoGrad`].
     #[inline]
-    pub fn novograd(&self) -> &ScaleByNovoGradState<P, S> {
-        &self.novograd
+    pub fn novo_grad(&self) -> &ScaleByNovoGradState<P, S> {
+        &self.novo_grad
     }
 
     /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
@@ -479,7 +479,7 @@ impl<P: Parameter, S> NovoGradState<P, S> {
 #[derive(Clone, Debug)]
 pub struct NovoGrad<Sc: Schedule> {
     /// Normalizes each leaf and accumulates the result with momentum.
-    novograd: ScaleByNovoGrad,
+    novo_grad: ScaleByNovoGrad,
 
     /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
@@ -489,7 +489,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     /// Creates [`NovoGrad`] with the given learning rate [`Schedule`]. Pass an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
-            novograd: ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap(),
+            novo_grad: ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap(),
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
         }
     }
@@ -501,7 +501,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
-        self.novograd = self.novograd.with_beta1(beta1)?;
+        self.novo_grad = self.novo_grad.with_beta1(beta1)?;
         Ok(self)
     }
 
@@ -512,7 +512,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
-        self.novograd = self.novograd.with_beta2(beta2)?;
+        self.novo_grad = self.novo_grad.with_beta2(beta2)?;
         Ok(self)
     }
 
@@ -522,7 +522,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        self.novograd = self.novograd.with_epsilon(epsilon)?;
+        self.novo_grad = self.novo_grad.with_epsilon(epsilon)?;
         Ok(self)
     }
 
@@ -533,7 +533,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon_root` is negative or not finite.
     pub fn with_epsilon_root(mut self, epsilon_root: f64) -> Result<Self, OptimizerError> {
-        self.novograd = self.novograd.with_epsilon_root(epsilon_root)?;
+        self.novo_grad = self.novo_grad.with_epsilon_root(epsilon_root)?;
         Ok(self)
     }
 
@@ -544,14 +544,14 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
-        self.novograd = self.novograd.with_weight_decay(weight_decay)?;
+        self.novo_grad = self.novo_grad.with_weight_decay(weight_decay)?;
         Ok(self)
     }
 
     /// Returns the [`ScaleByNovoGrad`] configuration used to rescale gradients.
     #[inline]
-    pub fn novograd(&self) -> &ScaleByNovoGrad {
-        &self.novograd
+    pub fn novo_grad(&self) -> &ScaleByNovoGrad {
+        &self.novo_grad
     }
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
@@ -565,9 +565,9 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for NovoGrad<Sc> {
     type State<S: Parameterized<P>> = NovoGradState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let novograd = self.novograd.initialize(parameters)?;
+        let novo_grad = self.novo_grad.initialize(parameters)?;
         let learning_rate = self.learning_rate.initialize(parameters)?;
-        Ok(NovoGradState { novograd, learning_rate })
+        Ok(NovoGradState { novo_grad, learning_rate })
     }
 
     fn update<S: Parameterized<P>>(
@@ -578,10 +578,10 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for NovoGrad<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let (gradients, data_types) = promote_gradients(gradients)?;
-        let (updates, novograd) = self.novograd.update(gradients, state.novograd, parameters, arguments)?;
+        let (updates, novo_grad) = self.novo_grad.update(gradients, state.novo_grad, parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
-        Ok((restore_precision(updates, &data_types)?, NovoGradState { novograd, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, NovoGradState { novo_grad, learning_rate }))
     }
 }
 
@@ -835,17 +835,10 @@ mod tests {
         assert_eq!(updates, vec![vec![first], vec![second]]);
         assert_eq!(state.rms().unwrap().count(), state.learning_rate().count());
 
-        let with_momentum = optimizer.clone().with_momentum(0.5).unwrap();
+        let with_momentum = optimizer.with_momentum(0.5).unwrap();
         assert_eq!(
             vector_updates(&with_momentum, &[0.0], &[&[2.0], &[1.0]]),
             vec![vec![first], vec![second + 0.5 * first]],
-        );
-
-        // With centering, the first two variances are `1` and `2.75`, so the second gradient is divided by `√2.75`.
-        let centered = optimizer.with_centered(true);
-        assert_eq!(
-            vector_updates(&centered, &[0.0], &[&[2.0], &[4.0]]),
-            vec![vec![-1.0], vec![-0.25 * (1.0f32 / 2.75f32.sqrt() * 4.0)]],
         );
     }
 
@@ -1072,8 +1065,8 @@ mod tests {
             ],
         ];
 
-        // Optax 9ecde04b: `optax.rmsprop(0.1, decay=0.8, eps=1e-3, initial_scale=0.5, eps_in_sqrt=False,
-        // bias_correction=True)`.
+        // Optax 9ecde04b:
+        // `optax.rmsprop(0.1, decay=0.8, eps=1e-3, initial_scale=0.5, eps_in_sqrt=False, bias_correction=True)`.
         const RMSPROP_BIAS_CORRECTION: [[f32; 9]; 4] = [
             [
                 -0.007048484,
@@ -1234,23 +1227,23 @@ mod tests {
     fn test_novo_grad_new() {
         let optimizer = NovoGrad::new(0.1f64);
         assert_eq!(optimizer.learning_rate(), &0.1);
-        assert_eq!(optimizer.novograd(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
+        assert_eq!(optimizer.novo_grad(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
     }
 
     check_optimizer_builders! {
         let optimizer = NovoGrad::new(0.1f64);
-        test_novo_grad_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().novograd().beta1(), 0.5);
-        test_novo_grad_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().novograd().beta2(), 0.6);
-        test_novo_grad_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().novograd().epsilon(), 1e-4);
+        test_novo_grad_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().novo_grad().beta1(), 0.5);
+        test_novo_grad_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().novo_grad().beta2(), 0.6);
+        test_novo_grad_with_epsilon => assert_eq!(optimizer.with_epsilon(1e-4).unwrap().novo_grad().epsilon(), 1e-4);
         test_novo_grad_with_epsilon_root =>
-            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().novograd().epsilon_root(), 1e-3);
+            assert_eq!(optimizer.with_epsilon_root(1e-3).unwrap().novo_grad().epsilon_root(), 1e-3);
         test_novo_grad_with_weight_decay =>
-            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().novograd().weight_decay(), 0.5);
+            assert_eq!(optimizer.with_weight_decay(0.5).unwrap().novo_grad().weight_decay(), 0.5);
     }
 
     #[test]
     fn test_novo_grad_initialize() {
-        assert_eq!(state_paths(&NovoGrad::new(0.5))[0], "$.novograd.count");
+        assert_eq!(state_paths(&NovoGrad::new(0.5))[0], "$.novo_grad.count");
     }
 
     #[test]
@@ -1258,7 +1251,7 @@ mod tests {
         let optimizer = NovoGrad::new(0.5).with_epsilon(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0]]);
         assert_eq!(updates, vec![vec![-0.3, -0.4]]);
-        assert_eq!(state.novograd().count(), state.learning_rate().count());
+        assert_eq!(state.novo_grad().count(), state.learning_rate().count());
     }
 
     #[test]

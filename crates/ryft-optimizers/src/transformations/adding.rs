@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use ryft_core::{Add, ComparisonDirection, DataType, Mul, ParameterPath, Parameterized};
+use ryft_core::{Add, DataType, Mul, ParameterPath, Parameterized};
 
 use crate::transformations::scaling::ScaleByScheduleState;
 use crate::{
@@ -173,14 +173,15 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScheduledWeightDecay<Sc> 
         let _ = arguments;
         validate_parameters(&gradients, parameters)?;
         let (rate, state) = state.advance(&self.schedule)?;
-        let disabled = rate.compare(&rate.fill_like(0f64)?, ComparisonDirection::Equal)?;
+        let disabled = rate.equal(&rate.fill_like(0f64)?)?;
 
         for (gradient, parameter) in gradients.parameters_mut().zip(parameters.parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
-            let parameter = disabled.select(&parameter.fill_like(0f64)?, parameter)?;
-            let decay = Mul::mul(&convert_to(&rate, statistic_type)?, &convert_to(&parameter, statistic_type)?)?;
-            *gradient = convert_to(&Add::add(&convert_to(gradient, statistic_type)?, &decay)?, data_type)?;
+            let decay = Mul::mul(&convert_to(&rate, statistic_type)?, &convert_to(parameter, statistic_type)?)?;
+            let update = convert_to(&Add::add(&convert_to(gradient, statistic_type)?, &decay)?, data_type)?;
+            // Preserve the incoming update exactly at a zero rate, even for a non-finite parameter.
+            *gradient = disabled.select(gradient, &update)?;
         }
         Ok((gradients, state))
     }
@@ -282,8 +283,9 @@ mod tests {
         let arguments = UpdateArguments::new();
 
         let infinite = Array::scalar(f32::INFINITY).unwrap();
-        let (update, state) = decay.update(gradient.clone(), state, &infinite, &arguments).unwrap();
-        assert_eq!(update, gradient);
+        let negative_zero = Array::scalar(-0.0f32).unwrap();
+        let (update, state) = decay.update(negative_zero, state, &infinite, &arguments).unwrap();
+        assert_eq!(update.elements::<f32>().unwrap()[0].to_bits(), (-0.0f32).to_bits());
         let (update, state) = decay.update(gradient, state, &parameters, &arguments).unwrap();
         assert_eq!(update, Array::scalar(3.0f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());

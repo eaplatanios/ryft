@@ -2,12 +2,12 @@
 //! before the learning rate in a [`Chain`](crate::Chain) so a change in the rate cannot by itself create a difference
 //! between consecutive inputs.
 
-use ryft_core::{Add, ComparisonDirection, Mul, Parameter, Parameterized, Sub};
+use ryft_core::{Add, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, initial_count,
-    statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, filled_statistics,
+    statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics, zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -40,12 +40,11 @@ impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
 }
 
 /// Extrapolates from the change in the gradient, following [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511).
-/// The current gradient `g` contributes `α · g`, and the change since the previous gradient `g₋₁` contributes `β · (g −
-/// g₋₁)`. Together these give `(α + β) · g − β · g₋₁`.
+/// The current gradient contributes `α · g` and its change since the previous step contributes `β · (g − g₋₁)`.
+/// Together these give `(α + β) · g − β · g₋₁`.
 ///
-/// The first step returns `α · g`. Both coefficients default to `1`. Each step saves the incoming gradient for the
-/// next comparison and returns an update with the gradient data type. [`Optimizer::initialize`] returns
-/// [`OptimizerError::StructureMismatch`] if the parameters have no leaves from which to create the first step flag.
+/// The first step returns `α · g`. Both coefficients default to `1`. Each step saves the incoming gradient for the next
+/// comparison and returns an update with the gradient data type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByOptimisticGradient {
     /// Weight `α` on the current gradient.
@@ -108,11 +107,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
     type State<S: Parameterized<P>> = ScaleByOptimisticGradientState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        // Comparing zero with itself creates a rank-0 Boolean `true` in the parameter domain without an extra trait
-        // bound.
-        let zero = initial_count("ScaleByOptimisticGradient", parameters)?;
+        let parameter = parameters.parameters().next().ok_or_else(|| OptimizerError::StructureMismatch {
+            message: "`ScaleByOptimisticGradient` requires at least one parameter to create its first step flag".into(),
+        })?;
+        let zero = zero_count_like(parameter)?;
+
+        // Comparing zero with itself creates a rank-0 Boolean in the parameter domain.
         Ok(ScaleByOptimisticGradientState {
-            initial_step: zero.compare(&zero, ComparisonDirection::Equal)?,
+            initial_step: zero.equal(&zero)?,
             previous_gradients: filled_statistics(parameters, 0.0, None)?,
         })
     }
@@ -126,7 +128,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_flag("`initial_step`", &state.initial_step)?;
+        validate_flag("initial_step", &state.initial_step, ValidationSource::State)?;
         validate_statistics("previous_gradients", &paths, &state.previous_gradients, parameters)?;
 
         let structure = gradients.parameter_structure();
@@ -167,7 +169,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
 
         let state = ScaleByOptimisticGradientState {
             // A Boolean flag compared with itself for inequality gives `false` in the same parameter domain.
-            initial_step: state.initial_step.compare(&state.initial_step, ComparisonDirection::NotEqual)?,
+            initial_step: state.initial_step.not_equal(&state.initial_step)?,
             previous_gradients: S::from_parameters(structure.clone(), previous_gradients)?,
         };
         Ok((S::from_parameters(structure, updates)?, state))
@@ -213,12 +215,30 @@ mod tests {
     }
 
     #[test]
+    fn test_scale_by_optimistic_gradient_initialize_without_parameters() {
+        assert!(matches!(
+            ScaleByOptimisticGradient::new().initialize(&Vec::<Array>::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleByOptimisticGradient` requires at least one parameter to create its first step flag",
+        ));
+    }
+
+    #[test]
     fn test_scale_by_optimistic_gradient_update() {
         // With `α = 0.5` and `β = 2`, the first gradient `2` gives `0.5 · 2 = 1`. The next gradient `1` gives
         // `0.5 · 1 + 2 · (1 − 2) = −1.5` because the saved input is `2`.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![1.0], vec![-1.5]]);
+        assert_eq!(state.initial_step(), &Array::scalar(false).unwrap());
+        assert_eq!(state.previous_gradients()[0], Array::vector(vec![1.0f32]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_optimistic_gradient_update_without_extrapolation() {
+        let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(0.0).unwrap();
+        let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1.0], vec![0.5]]);
         assert_eq!(state.initial_step(), &Array::scalar(false).unwrap());
         assert_eq!(state.previous_gradients()[0], Array::vector(vec![1.0f32]).unwrap());
     }
@@ -253,7 +273,7 @@ mod tests {
         state.initial_step = Array::vector(vec![true]).unwrap();
         assert!(matches!(
             optimistic.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
-            Err(OptimizerError::InvalidConfiguration { message })
+            Err(OptimizerError::StructureMismatch { message })
                 if message == "expected `initial_step` to be a rank-0 Boolean array but got `bool[1]`",
         ));
     }

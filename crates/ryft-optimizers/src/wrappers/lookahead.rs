@@ -17,7 +17,7 @@ use crate::macros::parameterized_state;
 use crate::wrappers::select_structure;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, apply_update, convert_to, increment_count,
-    initial_count, update_data_type, validate_finite, validate_structure,
+    initial_count, promote_pair, validate_finite, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -81,7 +81,7 @@ parameterized_state! {
         fast_state: S,
 
         /// Number of fast steps since the last synchronization as a rank-0 `i32` array.
-        steps_since_sync: P,
+        steps_since_synchronization: P,
     }
 }
 
@@ -95,8 +95,8 @@ impl<P: Parameter, S> LookaheadState<P, S> {
     /// Returns the number of fast steps since the last synchronization as a rank-0 `i32` array. Each synchronization
     /// resets this count to zero.
     #[inline]
-    pub fn steps_since_sync(&self) -> &P {
-        &self.steps_since_sync
+    pub fn steps_since_synchronization(&self) -> &P {
+        &self.steps_since_synchronization
     }
 }
 
@@ -141,7 +141,7 @@ pub struct Lookahead<O> {
     fast_optimizer: O,
 
     /// Synchronization period `k` in fast steps, bounded by `i32::MAX`.
-    sync_period: usize,
+    synchronization_period: usize,
 
     /// Weight `α` of the fast proposal at synchronization.
     slow_step_size: f64,
@@ -151,7 +151,7 @@ pub struct Lookahead<O> {
 }
 
 impl<O> Lookahead<O> {
-    /// Synchronizes the parameters every `sync_period` steps of `fast_optimizer`. The fast optimizer keeps its state
+    /// Synchronizes the parameters every `synchronization_period` steps of `fast_optimizer`. The fast optimizer keeps its state
     /// across synchronizations by default.
     ///
     /// A `slow_step_size` of zero returns both sets to the previous slow values. A value of one accepts the fast
@@ -159,16 +159,19 @@ impl<O> Lookahead<O> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `sync_period` is zero or greater than `i32::MAX`, or when
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `synchronization_period` is zero or greater than `i32::MAX`, or when
     /// `slow_step_size` is not finite.
-    pub fn new(fast_optimizer: O, sync_period: usize, slow_step_size: f64) -> Result<Self, OptimizerError> {
-        if sync_period == 0 || i32::try_from(sync_period).is_err() {
+    pub fn new(fast_optimizer: O, synchronization_period: usize, slow_step_size: f64) -> Result<Self, OptimizerError> {
+        if synchronization_period == 0 || i32::try_from(synchronization_period).is_err() {
             return Err(OptimizerError::InvalidConfiguration {
-                message: format!("`sync_period` must be in `[1, {}]` but got `{sync_period}`", i32::MAX),
+                message: format!(
+                    "`synchronization_period` must be in `[1, {}]` but got `{synchronization_period}`",
+                    i32::MAX
+                ),
             });
         }
         validate_finite("slow_step_size", slow_step_size)?;
-        Ok(Self { fast_optimizer, sync_period, slow_step_size, reset_state: false })
+        Ok(Self { fast_optimizer, synchronization_period, slow_step_size, reset_state: false })
     }
 
     /// Restarts the fast optimizer at the synchronized parameters when `reset_state` is `true`. The wrapper then
@@ -188,8 +191,8 @@ impl<O> Lookahead<O> {
 
     /// Returns the number of fast steps between two synchronizations.
     #[inline]
-    pub fn sync_period(&self) -> usize {
-        self.sync_period
+    pub fn synchronization_period(&self) -> usize {
+        self.synchronization_period
     }
 
     /// Returns the weight of the fast proposal at synchronization.
@@ -219,7 +222,7 @@ impl<O> Lookahead<O> {
     {
         Ok(LookaheadState {
             fast_state: self.fast_optimizer.initialize(&parameters.fast)?,
-            steps_since_sync: initial_count("Lookahead", &parameters.fast)?,
+            steps_since_synchronization: initial_count("Lookahead", &parameters.fast)?,
         })
     }
 
@@ -255,24 +258,23 @@ impl<O> Lookahead<O> {
         validate_structure("fast", &paths, &parameters.fast)?;
         validate_structure("slow", &paths, &parameters.slow)?;
 
-        let LookaheadState { fast_state, steps_since_sync } = state;
+        let LookaheadState { fast_state, steps_since_synchronization } = state;
         let (updates, fast_state) = self.fast_optimizer.update(gradients, fast_state, &parameters.fast, arguments)?;
         validate_structure("fast_updates", &paths, &updates)?;
 
-        let count = increment_count(&steps_since_sync)?;
-        let synchronize =
-            count.compare(&count.fill_like(self.sync_period as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
-        let steps_since_sync = synchronize.select(&count.fill_like(0i32)?, &count)?;
+        let count = increment_count(&steps_since_synchronization)?;
+        let synchronize = count
+            .compare(&count.fill_like(self.synchronization_period as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
+        let steps_since_synchronization = synchronize.select(&count.fill_like(0i32)?, &count)?;
 
         let structure = updates.parameter_structure();
         let mut fast_updates = Vec::with_capacity(paths.len());
         let mut slow_updates = Vec::with_capacity(paths.len());
         let mut reset_parameters = self.reset_state.then(|| Vec::with_capacity(paths.len()));
-        for ((update, fast), slow) in
-            updates.into_parameters().zip(parameters.fast.parameters()).zip(parameters.slow.parameters())
-        {
-            let fast_type = update_data_type(fast, &update)?;
-            let slow_type = update_data_type(slow, &update)?;
+        let pairs = updates.into_parameters().zip(parameters.fast.parameters()).zip(parameters.slow.parameters());
+        for (path, ((update, fast), slow)) in paths.iter().zip(pairs) {
+            let fast_type = promote_pair(path, ("fast parameter", fast), ("fast update", &update))?;
+            let slow_type = promote_pair(path, ("slow parameter", slow), ("fast update", &update))?;
             let precision =
                 if fast_type == DataType::F64 || slow_type == DataType::F64 { DataType::F64 } else { DataType::F32 };
             let current_fast = convert_to(fast, precision)?;
@@ -285,7 +287,7 @@ impl<O> Lookahead<O> {
             let (fast_at_sync, slow_at_sync) = if self.slow_step_size == 0.0 {
                 (Sub::sub(&current_slow, &current_fast)?, zero.clone())
             } else if self.slow_step_size == 1.0 {
-                let target = convert_to(&apply_update(fast, &update)?, precision)?;
+                let target = convert_to(&apply_update(path, fast, &update)?, precision)?;
                 (update.clone(), Sub::sub(&target, &current_slow)?)
             } else {
                 // For interpolation, start at the nearer endpoint so the weight is at most one half. Scaling before
@@ -309,7 +311,7 @@ impl<O> Lookahead<O> {
             let slow_update = synchronize.select(&slow_at_sync, &zero)?;
 
             if let Some(reset_parameters) = &mut reset_parameters {
-                reset_parameters.push(apply_update(fast, &fast_update)?);
+                reset_parameters.push(apply_update(path, fast, &fast_update)?);
             }
             fast_updates.push(fast_update);
             slow_updates.push(slow_update);
@@ -330,7 +332,7 @@ impl<O> Lookahead<O> {
             S::from_parameters(structure.clone(), fast_updates)?,
             S::from_parameters(structure, slow_updates)?,
         );
-        Ok((updates, LookaheadState { fast_state, steps_since_sync }))
+        Ok((updates, LookaheadState { fast_state, steps_since_synchronization }))
     }
 }
 
@@ -375,13 +377,13 @@ mod tests {
     fn test_lookahead_new() {
         let optimizer = Lookahead::new(Scale::new(-1.0).unwrap(), 2, 0.5).unwrap();
         assert_eq!(optimizer.fast_optimizer(), &Scale::new(-1.0).unwrap());
-        assert_eq!(optimizer.sync_period(), 2);
+        assert_eq!(optimizer.synchronization_period(), 2);
         assert_eq!(optimizer.slow_step_size(), 0.5);
         assert!(!optimizer.reset_state());
         assert!(matches!(
             Lookahead::new(Scale::new(-1.0).unwrap(), 0, 0.5),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`sync_period` must be in `[1, 2147483647]` but got `0`",
+                if message == "`synchronization_period` must be in `[1, 2147483647]` but got `0`",
         ));
         assert!(matches!(
             Lookahead::new(Scale::new(-1.0).unwrap(), 1, f64::NAN),
@@ -430,7 +432,7 @@ mod tests {
         let state = optimizer.initialize(&parameters).unwrap();
         assert_eq!(
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec!["$.fast_state.trace[0]", "$.steps_since_sync"],
+            vec!["$.fast_state.trace[0]", "$.steps_since_synchronization"],
         );
     }
 
@@ -450,7 +452,7 @@ mod tests {
             updates,
             LookaheadParameters::new(vec![Array::scalar(-1.0f32).unwrap()], vec![Array::scalar(0.0f32).unwrap()]),
         );
-        assert_eq!(state.steps_since_sync(), &Array::scalar(1i32).unwrap());
+        assert_eq!(state.steps_since_synchronization(), &Array::scalar(1i32).unwrap());
         let parameters = apply_updates(parameters, updates).unwrap();
 
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
@@ -458,25 +460,25 @@ mod tests {
             updates,
             LookaheadParameters::new(vec![Array::scalar(0.0f32).unwrap()], vec![Array::scalar(-1.0f32).unwrap()]),
         );
-        assert_eq!(state.steps_since_sync(), &Array::scalar(0i32).unwrap());
+        assert_eq!(state.steps_since_synchronization(), &Array::scalar(0i32).unwrap());
         let parameters = apply_updates(parameters, updates).unwrap();
         assert_eq!(parameters, LookaheadParameters::synchronized(vec![Array::scalar(0.0f32).unwrap()]));
-
-        // The gradients must match both sets of parameters.
-        assert!(matches!(
-            optimizer.update(Vec::new(), state, &parameters, &arguments),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "expected the leaf count of `fast` to be 0 but got 1",
-        ));
     }
 
     #[test]
-    fn test_lookahead_update_mismatched_slow_parameters() {
+    fn test_lookahead_update_mismatched_parameters() {
         let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, 0.5).unwrap();
         let parameters = LookaheadParameters::new(vec![Array::scalar(1f32).unwrap()], vec![]);
         let state = optimizer.initialize(&parameters).unwrap();
+        let arguments = UpdateArguments::new();
+
         assert!(matches!(
-            optimizer.update(parameters.fast().clone(), state, &parameters, &UpdateArguments::new()),
+            optimizer.update(Vec::new(), state.clone(), &parameters, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the leaf count of `fast` to be 0 but got 1",
+        ));
+        assert!(matches!(
+            optimizer.update(parameters.fast().clone(), state, &parameters, &arguments),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `slow` to be 1 but got 0",
         ));
@@ -497,7 +499,7 @@ mod tests {
         assert_eq!(parameters.fast(), parameters.slow());
         assert_eq!(
             parameters.fast(),
-            &(Array::scalar(bf16::from_f32(1.0078125)).unwrap(), Array::scalar(16_777_216.5f64).unwrap())
+            &(Array::scalar(bf16::from_f32(1.0078125)).unwrap(), Array::scalar(16_777_216.5f64).unwrap()),
         );
     }
 

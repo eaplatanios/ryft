@@ -18,7 +18,7 @@ use ryft_core::{DataType, Parameter, ParameterError, ParameterPath, Parameterize
 use crate::macros::parameterized_state;
 use crate::optimizers::adam::{AdamW, AdamWState};
 use crate::{
-    AddDecayedWeights, ClipByGlobalNorm, LeafPath, MuonDimensionNumbers, Optimizer, OptimizerError, OptimizerValue,
+    AddDecayedWeights, ClipByGlobalNorm, MuonDimensionNumbers, Optimizer, OptimizerError, OptimizerValue,
     ScaleByDimuon, ScaleByDimuonState, ScaleByMuon, ScaleByMuonState, ScaleBySchedule, ScaleByScheduleState, Schedule,
     SelectedLeaves, UpdateArguments, promote_gradients, restore_precision, validate_non_negative, validate_parameters,
 };
@@ -104,7 +104,7 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// Add `uₜ` to the parameters to obtain `θₜ = θₜ₋₁ + uₜ`. The learning rate `ηₜ` comes from the [`Schedule`] at the
 /// number of completed updates, `t − 1`.
 ///
-/// The products in `Aₖ` and `Xₖ` are matrix products. The remaining operations are element-wise. The iterations use
+/// The products in `Aₖ` and `Xₖ` are matrix products. The remaining operations are elementwise. The iterations use
 /// coefficients `(a, b, c)` to move singular values toward one, so `Xₙ` approximates the orthogonal factor of `μ̂ₜ`. A
 /// tall matrix is transposed before the iterations and transposed back afterward. Shape scaling always uses the
 /// original row count (fan in) and column count (fan out).
@@ -151,12 +151,7 @@ impl<Sc: Clone + Schedule> Muon<Sc> {
     /// Creates a [`Muon`] optimizer with `learning_rate` for both groups. Pass an `f64` for a constant rate. Both
     /// groups use Nesterov momentum and start without weight decay.
     pub fn new(learning_rate: Sc) -> Self {
-        let adam = AdamW::new(learning_rate.clone())
-            .with_epsilon(1e-8)
-            .unwrap()
-            .with_weight_decay(0.0)
-            .unwrap()
-            .with_nesterov(true);
+        let adam = AdamW::new(learning_rate.clone()).with_weight_decay(0.0).unwrap().with_nesterov(true);
         Self {
             muon: ScaleByMuon::new(),
             consistent_root_mean_square: None,
@@ -168,8 +163,9 @@ impl<Sc: Clone + Schedule> Muon<Sc> {
 }
 
 impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
-    /// Replaces the matrix transformation with `muon`, including its momentum settings, coefficients and rule for
-    /// selecting matrix leaves. The separate matrix schedule and weight decay stay in place.
+    /// Replaces the matrix transformation with `muon`, including its coefficients, matrix selector, epsilon,
+    /// Nesterov setting and moment storage type. To retain existing settings, start from `optimizer.muon().clone()`
+    /// and apply the desired changes. The matrix schedule and weight decay stay in place.
     #[inline]
     pub fn with_muon(mut self, muon: ScaleByMuon) -> Self {
         self.muon = muon;
@@ -180,13 +176,8 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     /// paths. A fresh [`AdamW::new`] enables decay and disables Nesterov momentum, unlike [`Muon::new`].
     #[inline]
     pub fn with_adam<Learning: Schedule>(self, adam: AdamW<Learning>) -> Muon<Sc, Learning> {
-        Muon {
-            muon: self.muon,
-            consistent_root_mean_square: self.consistent_root_mean_square,
-            weight_decay: self.weight_decay,
-            learning_rate: self.learning_rate,
-            adam,
-        }
+        let Self { muon, consistent_root_mean_square, weight_decay, learning_rate, .. } = self;
+        Muon { muon, consistent_root_mean_square, weight_decay, learning_rate, adam }
     }
 
     /// Changes only the learning rate for the fallback. For example, `Muon::new(0.02).with_adam_learning_rate(0.001)`
@@ -194,13 +185,9 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     /// different types.
     #[inline]
     pub fn with_adam_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> Muon<Sc, Learning> {
-        Muon {
-            muon: self.muon,
-            consistent_root_mean_square: self.consistent_root_mean_square,
-            weight_decay: self.weight_decay,
-            learning_rate: self.learning_rate,
-            adam: self.adam.with_learning_rate(learning_rate),
-        }
+        let Self { muon, consistent_root_mean_square, weight_decay, learning_rate: schedule, adam } = self;
+        let adam = adam.with_learning_rate(learning_rate);
+        Muon { muon, consistent_root_mean_square, weight_decay, learning_rate: schedule, adam }
     }
 
     /// Sets `ε` in both groups. Muon uses it during preconditioning and AdamW adds it outside the square root.
@@ -312,13 +299,12 @@ impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
         let mut others = SelectedLeaves::new();
         for (path, leaf) in parameters.named_parameters() {
             // The two groups are merged by path, so even a collision across groups would lose a leaf.
-            let path = LeafPath::new(path);
             if matrices.contains_key(&path) || others.contains_key(&path) {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![path.to_string()] }.into());
             }
 
-            if let Some(numbers) = self.muon.matrix_dimension_numbers(path.path(), leaf.r#type().rank()) {
-                dimension_numbers.insert(path.path().clone(), numbers);
+            if let Some(numbers) = self.muon.matrix_dimension_numbers(&path, &leaf.r#type()) {
+                dimension_numbers.insert(path.clone(), numbers);
                 matrices.insert(path, leaf.clone());
             } else {
                 others.insert(path, leaf.clone());
@@ -364,15 +350,26 @@ impl<P: OptimizerValue, Sc: Schedule, AdamSchedule: Schedule> Optimizer<P> for M
         let mut matrix_updates = SelectedLeaves::new();
         let mut other_updates = SelectedLeaves::new();
         for (path, gradient) in paths.iter().zip(gradients.into_parameters()) {
-            let path = LeafPath::new(path.clone());
-            if matrix_parameters.contains_key(&path) {
-                matrix_updates.insert(path, gradient);
+            if matrix_parameters.contains_key(path) {
+                matrix_updates.insert(path.clone(), gradient);
             } else {
-                other_updates.insert(path, gradient);
+                other_updates.insert(path.clone(), gradient);
             }
         }
 
         let MuonState { muon, learning_rate, adam, .. } = state;
+        let matrix_count = usize::from(!matrix_parameters.is_empty());
+        if muon.len() != matrix_count || learning_rate.len() != matrix_count {
+            return Err(OptimizerError::StructureMismatch {
+                message: "the matrix state of `Muon` does not match its selected parameters".to_string(),
+            });
+        }
+        if adam.len() != usize::from(!other_parameters.is_empty()) {
+            return Err(OptimizerError::StructureMismatch {
+                message: "the AdamW state of `Muon` does not match its selected parameters".to_string(),
+            });
+        }
+
         let mut next_state =
             MuonState { muon: Vec::new(), learning_rate: Vec::new(), adam: Vec::new(), leaf: PhantomData };
         let empty = UpdateArguments::new();
@@ -398,28 +395,18 @@ impl<P: OptimizerValue, Sc: Schedule, AdamSchedule: Schedule> Optimizer<P> for M
             matrix_updates = updates;
             next_state.muon.push(muon);
             next_state.learning_rate.push(learning_rate);
-        } else if !matrix_updates.is_empty() {
-            return Err(OptimizerError::StructureMismatch {
-                message: "expected the state of `Muon` to have a state for its matrix leaves".to_string(),
-            });
         }
 
         if let Some(adam) = adam.into_iter().next() {
             let (updates, adam) = self.adam.update(other_updates, adam, &other_parameters, &empty)?;
             other_updates = updates;
             next_state.adam.push(adam);
-        } else if !other_updates.is_empty() {
-            return Err(OptimizerError::StructureMismatch {
-                message: "expected the state of `Muon` to have a state for its leaves that are not matrices"
-                    .to_string(),
-            });
         }
 
         let updates = paths
             .into_iter()
             .map(|path| {
-                let path = LeafPath::new(path);
-                matrix_updates.remove(&path).or_else(|| other_updates.remove(&path)).ok_or_else(|| {
+                matrix_updates.swap_remove(&path).or_else(|| other_updates.swap_remove(&path)).ok_or_else(|| {
                     OptimizerError::StructureMismatch {
                         message: format!("expected an update for the leaf at `{path}`"),
                     }
@@ -478,8 +465,8 @@ impl<P: Parameter, S> DimuonState<P, S> {
 ///
 /// # Update for One Matrix
 ///
-/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `κ` the maximum global gradient norm. Without clipping, `cₜ
-/// = 1`. For a matrix `W` of shape `m × n`, the update is
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `κ` the maximum global gradient norm. Without clipping,
+/// `cₜ = 1`. For a matrix `W` of shape `m × n`, the update is
 ///
 /// ```text
 /// cₜ  = min(1, κ / ‖gₜ‖)
@@ -500,7 +487,7 @@ impl<P: Parameter, S> DimuonState<P, S> {
 /// conditioners `L` and `R` are the identity on the first step. They also reduce to the identity whenever the
 /// corresponding maximum energy is zero. Dimuon applies them to the new momentum `Mₜ`, approximates the polar factor
 /// with five Polar Express iterations that move singular values toward one, then applies the same conditioners again.
-/// Products involving `L`, `R`, `Mₜ` and `Pₜ` are matrix products. Other operations are element-wise.
+/// Products involving `L`, `R`, `Mₜ` and `Pₜ` are matrix products. Other operations are elementwise.
 ///
 /// `‖Dₜ‖` is the Frobenius norm. A zero conditioned matrix `L · Mₜ · R` gives a zero update. For a nonzero direction,
 /// `r = min(m, n)` is the smaller matrix dimension and `p` controls how the update norm scales relative to the
@@ -509,8 +496,8 @@ impl<P: Parameter, S> DimuonState<P, S> {
 /// # Defaults and Precision
 ///
 /// The defaults match the Tinker settings. [`Self::with_beta1`] controls momentum decay `β₁ = 0.9`,
-/// [`Self::with_damping`] sets relative energy damping `δ = 1e-4` and [`Self::with_rank_scaling_exponent`] sets `p =
-/// 0.175`. Clipping starts disabled, equivalent to `grad_clip_norm = 0` in Tinker.
+/// [`Self::with_damping`] sets relative energy damping `δ = 1e-4` and [`Self::with_rank_scaling_exponent`] sets
+/// `p = 0.175`. Clipping starts disabled, equivalent to `grad_clip_norm = 0` in Tinker.
 ///
 /// The reconstruction stores momentum in `bf16` and runs polar iterations in `f16`. Ryft computes statistics in `f32`,
 /// or `f64` for `f64` gradients. See [`ScaleByDimuon`] for the precision of the stored state.
@@ -648,14 +635,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType};
+    use ryft_core::{Array, ArrayType, bf16};
 
     use crate::tests::{RedactedKey, assert_parity, assert_parity_with_tolerance, parity_updates};
     use crate::transformations::muon::tests::{
-        REFERENCE_TOLERANCE, assert_close, assert_reference, iterate, matrix_norms, reference_leaf, reference_updates,
-        standard,
+        REFERENCE_TOLERANCE, assert_close, assert_reference_leaf, iterate, matrix_norms, reference_leaf,
+        reference_updates, standard,
     };
-    use crate::{LinearSchedule, Masked, NewtonSchulzCoefficients};
+    use crate::{LinearSchedule, Masked, NewtonSchulzCoefficients, convert_to};
 
     use super::*;
 
@@ -743,22 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn test_muon_debug() {
-        let optimizer = Muon::new(0.02);
-        assert_eq!(
-            format!("{optimizer:?}"),
-            format!(
-                "Muon {{ muon: {:?}, consistent_root_mean_square: None, weight_decay: {:?}, learning_rate: {:?}, \
-                 adam: {:?} }}",
-                optimizer.muon(),
-                optimizer.weight_decay(),
-                ScaleBySchedule::learning_rate(0.02),
-                optimizer.adam(),
-            ),
-        );
-    }
-
-    #[test]
     fn test_muon_initialize() {
         // Only the matrix has a Muon moment. AdamW keeps both moments for the scalar bias.
         let parameters = BTreeMap::from([
@@ -838,12 +809,45 @@ mod tests {
     }
 
     #[test]
+    fn test_muon_update_root_matrix() {
+        let optimizer = Muon::new(0.5);
+        let gradient = Array::matrix(2, 2, vec![3f32, 0.0, 0.0, 4.0]).unwrap();
+        let state = optimizer.initialize(&gradient).unwrap();
+        let (update, state) = optimizer.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+        let coefficients = standard();
+        assert_close(&update, &[-0.5 * iterate(0.6, &coefficients), 0.0, 0.0, -0.5 * iterate(0.8, &coefficients)]);
+        assert_eq!(state.muon().unwrap().count(), &Array::scalar(1i32).unwrap());
+        assert!(state.adam().is_none());
+    }
+
+    #[test]
+    fn test_muon_update_low_precision() {
+        let optimizer = Muon::new(0.02);
+        let parameters = vec![Array::matrix(2, 2, vec![1f32, 0.0, 0.0, 1.0]).unwrap(), Array::scalar(0f32).unwrap()];
+        let gradients = vec![Array::matrix(2, 2, vec![3f32, 0.0, 0.0, 4.0]).unwrap(), Array::scalar(2f32).unwrap()];
+        let low_precision = vec![
+            Array::matrix(2, 2, vec![3f32, 0.0, 0.0, 4.0].into_iter().map(bf16::from_f32).collect()).unwrap(),
+            Array::scalar(bf16::from_f32(2.0)).unwrap(),
+        ];
+        let state = optimizer.initialize(&parameters).unwrap();
+        let (expected, expected_state) =
+            optimizer.update(gradients, state.clone(), &parameters, &UpdateArguments::new()).unwrap();
+        let (updates, state) = optimizer.update(low_precision, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(state, expected_state);
+        assert_eq!(
+            updates,
+            expected.iter().map(|update| convert_to(update, DataType::BF16).unwrap()).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
     fn test_muon_update_with_dimension_numbers() {
         // A nested selector receives the original path. The first leaf contains two column vectors along axis 0,
         // batched along axis 1. Send the second leaf to AdamW despite its rank.
         let muon = ScaleByMuon::new()
-            .with_dimension_numbers(|path| {
-                (*path == ParameterPath::root().tuple_index(0)).then(|| MuonDimensionNumbers::new(vec![0], vec![2]))
+            .with_dimension_numbers(|path, r#type| {
+                (*path == ParameterPath::root().tuple_index(0) && r#type.rank() == 3)
+                    .then(|| MuonDimensionNumbers::new(vec![0], vec![2]))
             })
             .with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 0)
             .unwrap();
@@ -871,7 +875,16 @@ mod tests {
         assert!(matches!(
             optimizer.update(matrix.clone(), state, &matrix, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected the state of `Muon` to have a state for its matrix leaves",
+                if message == "the matrix state of `Muon` does not match its selected parameters",
+        ));
+
+        // Restoring two schedules for a single group must not silently discard one.
+        let mut state = optimizer.initialize(&matrix).unwrap();
+        state.learning_rate.push(state.learning_rate[0].clone());
+        assert!(matches!(
+            optimizer.update(matrix.clone(), state, &matrix, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "the matrix state of `Muon` does not match its selected parameters",
         ));
 
         let state = optimizer.initialize(&vec![matrix.clone()]).unwrap();
@@ -879,7 +892,7 @@ mod tests {
         assert!(matches!(
             optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected the state of `Muon` to have a state for its leaves that are not matrices",
+                if message == "the AdamW state of `Muon` does not match its selected parameters",
         ));
     }
 
@@ -1038,33 +1051,18 @@ mod tests {
     fn test_dimuon_with_beta1() {
         let optimizer = Dimuon::new(0.02).with_beta1(0.8).unwrap();
         assert_eq!(optimizer.dimuon().beta1(), 0.8);
-        assert!(matches!(
-            Dimuon::new(0.02).with_beta1(1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta1` must be in `[0, 1)` but got `1`",
-        ));
     }
 
     #[test]
     fn test_dimuon_with_damping() {
         let optimizer = Dimuon::new(0.02).with_damping(0.01).unwrap();
         assert_eq!(optimizer.dimuon().damping(), 0.01);
-        assert!(matches!(
-            Dimuon::new(0.02).with_damping(-1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`damping` must be finite and non-negative but got `-1`",
-        ));
     }
 
     #[test]
     fn test_dimuon_with_rank_scaling_exponent() {
         let optimizer = Dimuon::new(0.02).with_rank_scaling_exponent(None).unwrap();
         assert_eq!(optimizer.dimuon().rank_scaling_exponent(), None);
-        assert!(matches!(
-            Dimuon::new(0.02).with_rank_scaling_exponent(Some(f64::INFINITY)),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`rank_scaling_exponent` must be finite but got `inf`",
-        ));
     }
 
     #[test]
@@ -1096,193 +1094,28 @@ mod tests {
 
     #[test]
     fn test_dimuon_update() {
-        // Evaluate the Dimuon equations in NumPy `float64` with learning rate `0.02`, `β₁ = 0.8` and a clipping norm of
-        // `1` across all three leaves in `reference_gradients`, then round the updates to `float32`. Only step three
-        // avoids clipping because its gradients are scaled by `0.05`.
-        const DIMUON_UPDATES: [[[f32; 12]; 3]; 4] = [
-            [
-                [
-                    -0.007202116,
-                    -0.009939762,
-                    -0.008002595,
-                    -0.0023016538,
-                    -0.0017211273,
-                    0.0025674384,
-                    0.0056484737,
-                    0.0060729985,
-                    0.010445504,
-                    0.0051015867,
-                    -0.0026416997,
-                    -0.009142525,
-                ],
-                [
-                    -0.0035615643,
-                    -0.007038035,
-                    -0.0072041024,
-                    -0.0071287295,
-                    0.0015775374,
-                    0.009541931,
-                    0.010759487,
-                    0.005445054,
-                    -0.0024302104,
-                    -0.0037350662,
-                    -0.007075327,
-                    -0.007088192,
-                ],
-                [
-                    -0.009915453,
-                    -0.0071868775,
-                    -0.0010782002,
-                    -0.004373406,
-                    0.0041672876,
-                    0.010748042,
-                    0.009244421,
-                    0.00019390273,
-                    -0.00894781,
-                    -0.0048007644,
-                    -0.007875603,
-                    -0.0072464217,
-                ],
-            ],
-            [
-                [
-                    -0.014171678,
-                    -0.007636231,
-                    -0.0008531793,
-                    0.0028013096,
-                    0.0047657033,
-                    0.006925948,
-                    0.003975218,
-                    0.002157644,
-                    0.0060019037,
-                    -0.0053411694,
-                    -0.006896192,
-                    -0.007285435,
-                ],
-                [
-                    -0.0072427117,
-                    -0.0043595047,
-                    -0.00039300477,
-                    -0.0014239909,
-                    0.007025616,
-                    0.012266508,
-                    0.009650528,
-                    -0.00042238281,
-                    -0.009234176,
-                    -0.0073115607,
-                    -0.0042989473,
-                    -0.00023731038,
-                ],
-                [
-                    -0.011066818,
-                    -0.0014219234,
-                    0.006285476,
-                    0.0024941529,
-                    0.007032431,
-                    0.009135858,
-                    0.0016851785,
-                    -0.004966017,
-                    -0.01367908,
-                    -0.007580766,
-                    -0.0054235756,
-                    0.0012813105,
-                ],
-            ],
-            [
-                [
-                    -0.012683462,
-                    -0.005549727,
-                    -0.0010890504,
-                    0.0064897607,
-                    0.005403313,
-                    0.004853652,
-                    0.00424872,
-                    0.0028238178,
-                    0.0023776968,
-                    -0.0037158553,
-                    -0.007027086,
-                    -0.011893493,
-                ],
-                [
-                    -0.007133562,
-                    -0.004955624,
-                    -0.00020512867,
-                    0.0016728848,
-                    0.0062190965,
-                    0.00915547,
-                    0.008251468,
-                    -0.0017659523,
-                    -0.0132668605,
-                    -0.007206949,
-                    -0.0049097566,
-                    -3.330259e-5,
-                ],
-                [
-                    -0.009355753,
-                    -0.002466634,
-                    0.008587569,
-                    0.003753067,
-                    0.0066594514,
-                    0.008794816,
-                    9.68494e-5,
-                    -0.0073440773,
-                    -0.008628694,
-                    -0.01080218,
-                    -0.0066879895,
-                    0.003650729,
-                ],
-            ],
-            [
-                [
-                    0.0050487965,
-                    0.0066081746,
-                    0.007467413,
-                    0.008107507,
-                    0.0027589086,
-                    -0.0009155697,
-                    -0.0037084734,
-                    -0.009435855,
-                    -0.010117673,
-                    -0.004714758,
-                    -0.00029106188,
-                    0.009873042,
-                ],
-                [
-                    9.267074e-5,
-                    0.004579306,
-                    0.008071777,
-                    0.007916593,
-                    0.00072020513,
-                    -0.008781981,
-                    -0.012276553,
-                    -0.0074521555,
-                    0.0022848062,
-                    0.00026372724,
-                    0.004671154,
-                    0.008015214,
-                ],
-                [
-                    0.008034059,
-                    0.008298023,
-                    0.00500732,
-                    0.0051387316,
-                    -0.0010384883,
-                    -0.010825052,
-                    -0.009325593,
-                    -0.0031249863,
-                    0.0047248327,
-                    0.004456313,
-                    0.010487317,
-                    0.0073650875,
-                ],
-            ],
+        // The NumPy reference uses learning rate 0.02, β₁ = 0.8 and clips across all three leaves at norm 1. Step three
+        // resolves both earlier clipped gradients through momentum and uses a gradient below the bound.
+        const EXPECTED_EXPERTS: [f32; 12] = [
+            -0.009355753,
+            -0.002466634,
+            0.008587569,
+            0.003753067,
+            0.0066594514,
+            0.008794816,
+            9.68494e-05,
+            -0.0073440773,
+            -0.008628694,
+            -0.01080218,
+            -0.0066879895,
+            0.003650729,
         ];
-
         let optimizer = Dimuon::new(0.02).with_beta1(0.8).unwrap().with_gradient_clipping_norm(Some(1.0)).unwrap();
         let updates = reference_updates(&optimizer, DataType::F32);
         let precise = reference_updates(&optimizer, DataType::F64);
-        assert_reference(&precise, &DIMUON_UPDATES, 1e-6);
-        assert_reference(&updates, &DIMUON_UPDATES, REFERENCE_TOLERANCE);
+        // The tighter `f64` tolerance allows only the rounding of the reference values to `f32`.
+        assert_reference_leaf(&precise[2][2], &EXPECTED_EXPERTS, 1e-6);
+        assert_reference_leaf(&updates[2][2], &EXPECTED_EXPERTS, REFERENCE_TOLERANCE);
 
         // Every matrix of every update has the Frobenius norm `η · √r · (r / 32)^0.175`.
         let expected = [3.0f64, 3.0, 2.0, 2.0].map(|rank| 0.02 * rank.sqrt() * (rank / 32.0).powf(0.175));

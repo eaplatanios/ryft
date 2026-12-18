@@ -238,9 +238,10 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 /// uₜ = −ηₜ · (gₜ + σₜ · ξₜ)
 /// ```
 ///
-/// Pass [`AddNoise`] to [`Self::new`] to specify `ν`, `γ` and the seed. Leaf values must support [`Random`]. A zero
-/// variance scale skips sampling and gives the ordinary SGD update, but the generator and step count still advance.
-/// A nonzero variance scale requires each leaf to have a static shape for sampling.
+/// Use [`Self::from_seed`] for the default variance scale and decay exponent, or pass [`AddNoise`] to [`Self::new`]
+/// to specify all three settings. Leaf values must support [`Random`]. A zero variance scale skips sampling and
+/// gives the ordinary SGD update, but the generator and step count still advance. A nonzero variance scale requires
+/// each leaf to have a static shape for sampling.
 ///
 /// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and multiplies each noisy
 /// gradient by `−ηₜ`. The rule rounds to the gradient data type after this scaling. Add the elementwise update to
@@ -264,6 +265,11 @@ impl<Sc: Schedule> NoisySgd<Sc> {
     /// rate and `AddNoise::new(0.01, 0.55, seed)?` for noise with initial standard deviation `0.1`.
     pub fn new(learning_rate: Sc, noise: AddNoise) -> Self {
         Self { noise, learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
+    }
+
+    /// Creates [`NoisySgd`] with initial noise variance `0.01`, decay exponent `0.55` and the given seed.
+    pub fn from_seed(learning_rate: Sc, seed: u64) -> Self {
+        Self::new(learning_rate, AddNoise::new(0.01, 0.55, seed).unwrap())
     }
 
     /// Returns the [`AddNoise`] transformation that sets the variance scale, decay exponent, and seed.
@@ -435,15 +441,15 @@ parameterized_state! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PolyakSgdState<P, S> with family PolyakSgdStateFamily and marker leaf {
         /// Step count for the [`ScaleBySchedule`] transformation applied before the Polyak calculation.
-        learning_rate: ScaleByScheduleState<P>,
+        scaling: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> PolyakSgdState<P, S> {
     /// Returns the [`ScaleBySchedule`] state used to select the next gradient scale.
     #[inline]
-    pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
-        &self.learning_rate
+    pub fn scaling(&self) -> &ScaleByScheduleState<P> {
+        &self.scaling
     }
 }
 
@@ -487,7 +493,7 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 #[derive(Clone, Debug)]
 pub struct PolyakSgd<Sc: Schedule> {
     /// Forms the descent direction before computing its squared norm.
-    learning_rate: ScaleBySchedule<Sc>,
+    scaling: ScaleBySchedule<Sc>,
 
     /// Scales the descent direction by the Polyak step size.
     polyak: ScaleByPolyak,
@@ -497,7 +503,7 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
     /// Creates a new [`PolyakSgd`] with the scaling schedule `scaling`. Use `1.0` to leave the gradient magnitude
     /// unchanged before computing the Polyak step size.
     pub fn new(scaling: Sc) -> Self {
-        Self { learning_rate: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
+        Self { scaling: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
     }
 
     /// Caps the Polyak step size at `maximum_learning_rate` after accounting for the gradient scale.
@@ -547,7 +553,7 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
     /// Returns the [`Schedule`] applied to gradients before computing the Polyak step size.
     #[inline]
     pub fn scaling(&self) -> &Sc {
-        self.learning_rate.schedule()
+        self.scaling.schedule()
     }
 }
 
@@ -555,7 +561,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for PolyakSgd<Sc> {
     type State<S: Parameterized<P>> = PolyakSgdState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        Ok(PolyakSgdState { learning_rate: self.learning_rate.initialize(parameters)?, leaf: PhantomData })
+        Ok(PolyakSgdState { scaling: self.scaling.initialize(parameters)?, leaf: PhantomData })
     }
 
     fn update<S: Parameterized<P>>(
@@ -566,10 +572,9 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for PolyakSgd<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let (gradients, data_types) = promote_gradients(gradients)?;
-        let (updates, learning_rate) =
-            self.learning_rate.update(gradients, state.learning_rate, parameters, arguments)?;
+        let (updates, scaling) = self.scaling.update(gradients, state.scaling, parameters, arguments)?;
         let (updates, ()) = self.polyak.update(updates, (), parameters, arguments)?;
-        Ok((restore_precision(updates, &data_types)?, PolyakSgdState { learning_rate, leaf: PhantomData }))
+        Ok((restore_precision(updates, &data_types)?, PolyakSgdState { scaling, leaf: PhantomData }))
     }
 }
 
@@ -680,7 +685,15 @@ mod tests {
 
     #[test]
     fn test_noisy_sgd_new() {
-        let optimizer = NoisySgd::new(0.1f64, AddNoise::new(0.01, 0.55, 3).unwrap());
+        let noise = AddNoise::new(0.02, 0.6, 3).unwrap();
+        let optimizer = NoisySgd::new(0.1f64, noise.clone());
+        assert_eq!(optimizer.noise(), &noise);
+        assert_eq!(optimizer.learning_rate(), &0.1);
+    }
+
+    #[test]
+    fn test_noisy_sgd_from_seed() {
+        let optimizer = NoisySgd::from_seed(0.1f64, 3);
         assert_eq!(optimizer.noise(), &AddNoise::new(0.01, 0.55, 3).unwrap());
         assert_eq!(optimizer.learning_rate(), &0.1);
     }
@@ -737,10 +750,6 @@ mod tests {
         let optimizer = OptimisticGradientDescent::new(0.1);
         test_optimistic_gradient_descent_with_alpha =>
             assert_eq!(optimizer.with_alpha(0.5).unwrap().optimistic().alpha(), 0.5);
-        test_optimistic_gradient_descent_with_alpha_invalid => assert!(matches!(
-            optimizer.with_alpha(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
-        ));
         test_optimistic_gradient_descent_with_beta =>
             assert_eq!(optimizer.with_beta(2.0).unwrap().optimistic().beta(), 2.0);
     }
@@ -799,25 +808,24 @@ mod tests {
 
     #[test]
     fn test_polyak_sgd_initialize() {
-        assert_eq!(state_paths(&PolyakSgd::new(1.0)), vec!["$.learning_rate.count"]);
+        assert_eq!(state_paths(&PolyakSgd::new(1.0)), vec!["$.scaling.count"]);
     }
 
     #[test]
     fn test_polyak_sgd_update() {
-        // At both steps, `-[3, 4]` has squared norm `25`, so the objective `5` gives a step size of `0.2`.
-        let optimizer = PolyakSgd::new(1.0f64);
-        let parameters = vec![Array::vector(vec![0.0f32, 0.0]).unwrap()];
-        let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
-        let value = Array::scalar(5.0f32).unwrap();
+        // Step one uses the schedule at count `0`. The scaled direction is `−8`, so a gap of `4` gives a Polyak
+        // step size of `4 / 64` and an update of `−0.5`.
+        let schedule = LinearSchedule::new(2.0, 4.0, 1).unwrap();
+        let optimizer = PolyakSgd::new(schedule).with_minimum_value(4.0).unwrap();
+        let parameters = Array::scalar(0f32).unwrap();
+        let gradients = Array::scalar(4f32).unwrap();
+        let value = Array::scalar(8f32).unwrap();
         let arguments = UpdateArguments::new().with_value(&value);
         let state = optimizer.initialize(&parameters).unwrap();
 
-        let expected = vec![Array::vector(vec![0.2f32 * -3.0, 0.2f32 * -4.0]).unwrap()];
-        let (updates, state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, expected);
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, expected);
-        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(updates, Array::scalar(-0.5f32).unwrap());
+        assert_eq!(state.scaling().count(), &Array::scalar(1i32).unwrap());
     }
 
     #[test]

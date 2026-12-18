@@ -7,7 +7,7 @@
 //!
 //! The wrappers in [`conditionality`] let you skip steps without advancing the inner state. [`ApplyIfFinite`] can skip
 //! steps with non-finite gradients. To choose steps by number, supply a [`StepCondition`]. When the condition is false,
-//! [`ConditionallyMask`] returns zeros and [`ConditionallyTransform`] passes the input through.
+//! [`Conditional::mask`] returns zeros and [`Conditional::transform`] passes the input through.
 //!
 //! These decisions use array operations so they can run inside a compiled training step. Even when the wrapper discards
 //! a result, the inner optimizer still computes an update and can return an error. Supply any
@@ -34,10 +34,7 @@ pub mod lookahead;
 pub mod schedule_free;
 
 pub use accumulation::{ApplyEvery, ApplyEveryState, MultiSteps, MultiStepsState, UpdateSkipCriterion};
-pub use conditionality::{
-    ApplyIfFinite, ApplyIfFiniteState, ConditionallyMask, ConditionallyMaskState, ConditionallyTransform,
-    ConditionallyTransformState, StepCondition,
-};
+pub use conditionality::{ApplyIfFinite, ApplyIfFiniteState, Conditional, ConditionalState, StepCondition};
 pub use injection::{InjectLearningRate, InjectLearningRateState};
 pub use lookahead::{Lookahead, LookaheadParameters, LookaheadState};
 pub use schedule_free::{ScheduleFree, ScheduleFreeAdamW, ScheduleFreeSgd, ScheduleFreeState};
@@ -45,7 +42,7 @@ pub use schedule_free::{ScheduleFree, ScheduleFreeAdamW, ScheduleFreeSgd, Schedu
 use ryft_core::{ParameterPath, Parameterized};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, update_data_type, validate_leaf_count,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, promote_pair, validate_leaf_count,
     validate_parameters, validate_path, validate_shape,
 };
 
@@ -73,7 +70,7 @@ fn conditional_update<P: OptimizerValue, S: Parameterized<P>, O: Optimizer<P>>(
         for (index, ((path, update), (expected, gradient))) in updates.named_parameters_mut().zip(incoming).enumerate()
         {
             validate_path("updates", index, &expected, &path)?;
-            let data_type = update_data_type(&gradient, update)?;
+            let data_type = promote_pair(&path, ("gradient", &gradient), ("update", update))?;
             *update = apply.select(&convert_to(update, data_type)?, &convert_to(&gradient, data_type)?)?;
         }
     } else {
@@ -95,7 +92,7 @@ fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
     validate_leaf_count(name, otherwise.len(), selected.parameter_count())?;
     for (index, ((path, next), (expected, previous))) in selected.named_parameters_mut().zip(otherwise).enumerate() {
         validate_path(name, index, &expected, &path)?;
-        validate_shape(&previous, next)?;
+        validate_shape(format_args!("`{name}` at `{path}`"), &previous, next)?;
         *next = condition.select(&convert_to(next, previous.r#type().data_type())?, &previous)?;
     }
     Ok(selected)
@@ -137,7 +134,7 @@ mod tests {
         assert!(matches!(
             select_structure("state", &condition, next, previous),
             Err(OptimizerError::StructureMismatch { message })
-                if message == "expected an update of shape `[]` but got `[2]`",
+                if message == "expected `state` at `$` to have shape `[]` but got `[2]`",
         ));
     }
 }

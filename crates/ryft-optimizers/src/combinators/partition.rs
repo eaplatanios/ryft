@@ -12,21 +12,23 @@ use std::vec::IntoIter;
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
-use crate::combinators::chain::Chain;
-use crate::combinators::masking::{LeafPath, Masked, SelectedLeaves, Selection};
+use crate::combinators::masking::SelectedLeaves;
+use crate::combinators::masking::routing::Selection;
 use crate::macros::parameterized_state;
 use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
+
+use self::groups::Groups;
 
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State for each group in a [`Partition`]. The nesting follows the [`Chain`] of [`Masked`] optimizers. With two
+    /// State for each optimizer in a [`Partition`], in registration order. With two
     /// labels, the state paths begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third label nests the
     /// previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The labels themselves
     /// are absent from these paths. Keep the group order and labeling function fixed when restoring a checkpoint.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
-        /// Group states nested in the same order as the [`Chain`] of [`Masked`] optimizers.
+        /// Group states in registration order.
         inner_states: S,
     }
 }
@@ -47,10 +49,8 @@ impl<P: Parameter, S> PartitionState<P, S> {
 /// registered group. Each optimizer sees only its [`SelectedLeaves`] and keeps statistics under their original paths.
 /// A group whose optimizer needs a step count must contain at least one leaf.
 ///
-/// The groups form a [`Chain`] of [`Masked`] optimizers in insertion order. For example, optimizers of types `A`, `B`
-/// and `C` form `Chain<Chain<Masked<A>, Masked<B>>, Masked<C>>`. Since the masks are disjoint, exactly one optimizer
-/// transforms each update. A generic function accepting a `Partition<G>` should require `Partition<G>: Optimizer<P>`
-/// to express that `G` is a supported chain of groups.
+/// Groups form nested tuples in registration order. For example, optimizers of types `A`, `B` and `C` form
+/// `(((A,), B), C)`. Each leaf goes to exactly one optimizer.
 #[derive(Clone)]
 pub struct Partition<G> {
     /// Function that labels every leaf by its path.
@@ -59,26 +59,24 @@ pub struct Partition<G> {
     /// Labels that have an optimizer, in the order in which their optimizers are applied.
     group_labels: Vec<String>,
 
-    /// One [`Masked`] optimizer per label, in the order of [`Self::group_labels`].
+    /// One optimizer per label, in the order of [`Self::group_labels`].
     groups: G,
 }
 
-impl<O> Partition<Masked<O>> {
+impl<O> Partition<(O,)> {
     /// Uses `labels` to assign each parameter path to a group and registers `optimizer` for `label`. Call
     /// [`Self::with_group`] for every other label before initializing the state.
-    pub fn new<Label: 'static + Fn(&ParameterPath) -> String + Send + Sync>(
-        labels: Label,
+    pub fn new<Labeling: 'static + Fn(&ParameterPath) -> String + Send + Sync>(
+        labels: Labeling,
         label: impl Into<String>,
         optimizer: O,
     ) -> Self {
         let labels: Labels = Arc::new(labels);
-        let label = label.into();
-        let groups = Self::group(&labels, label.clone(), optimizer);
-        Self { labels, group_labels: vec![label], groups }
+        Self { labels, group_labels: vec![label.into()], groups: (optimizer,) }
     }
 }
 
-impl<O> Partition<Chain<Masked<O>, Masked<SetToZero>>> {
+impl<O> Partition<((O,), SetToZero)> {
     /// Creates a [`SelectiveTransform`] that freezes paths where `freeze_mask` returns `true`. The first group,
     /// `train`, runs `optimizer` on the other leaves. The second group, `freeze`, replaces the selected updates with
     /// zeros.
@@ -98,11 +96,7 @@ impl<G> Partition<G> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `label` already has an optimizer.
-    pub fn with_group<O>(
-        self,
-        label: impl Into<String>,
-        optimizer: O,
-    ) -> Result<Partition<Chain<G, Masked<O>>>, OptimizerError> {
+    pub fn with_group<O>(self, label: impl Into<String>, optimizer: O) -> Result<Partition<(G, O)>, OptimizerError> {
         let label = label.into();
         if self.group_labels.contains(&label) {
             return Err(OptimizerError::InvalidConfiguration {
@@ -110,10 +104,9 @@ impl<G> Partition<G> {
             });
         }
 
-        let group = Self::group(&self.labels, label.clone(), optimizer);
         let mut group_labels = self.group_labels;
         group_labels.push(label);
-        Ok(Partition { labels: self.labels, group_labels, groups: Chain::new(self.groups, group) })
+        Ok(Partition { labels: self.labels, group_labels, groups: (self.groups, optimizer) })
     }
 
     /// Returns the labels that have an optimizer, in the order in which their optimizers are applied.
@@ -122,8 +115,7 @@ impl<G> Partition<G> {
         &self.group_labels
     }
 
-    /// Returns the first [`Masked`] optimizer for a single group, or the [`Chain`] of masked optimizers for multiple
-    /// groups.
+    /// Returns the optimizers in the nested tuples described by [`Partition`].
     #[inline]
     pub fn groups(&self) -> &G {
         &self.groups
@@ -133,12 +125,6 @@ impl<G> Partition<G> {
     #[inline]
     pub fn label(&self, path: &ParameterPath) -> String {
         (self.labels)(path)
-    }
-
-    /// Wraps `optimizer` in a mask that selects paths with the requested `label`.
-    fn group<O>(labels: &Labels, label: String, optimizer: O) -> Masked<O> {
-        let labels = labels.clone();
-        Masked::new(optimizer, move |path| labels(path) == label)
     }
 
     /// Resolves one path to its group position before running any of the optimizers.
@@ -169,16 +155,16 @@ impl<G: Debug> Debug for Partition<G> {
 }
 
 impl<P: Clone + Parameter, G: Groups<P>> Optimizer<P> for Partition<G> {
-    type State<S: Parameterized<P>> = PartitionState<P, G::State<S>>;
+    type State<S: Parameterized<P>> = PartitionState<P, G::State>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let mut groups = vec![SelectedLeaves::new(); self.group_labels.len()];
         for (path, parameter) in parameters.named_parameters() {
             let group = self.group_index(&path)?;
-            groups[group].insert_parameter(LeafPath::new(path), parameter)?;
+            groups[group].insert_parameter(path, parameter)?;
         }
 
-        let inner_states = self.groups.initialize_groups::<S>(&groups)?;
+        let inner_states = self.groups.initialize_groups(&groups)?;
         Ok(PartitionState { inner_states, leaf: PhantomData })
     }
 
@@ -200,69 +186,67 @@ impl<P: Clone + Parameter, G: Groups<P>> Optimizer<P> for Partition<G> {
 
 /// A [`Partition`] that freezes selected leaves and applies an optimizer to all others. Use [`Partition::selective`] to
 /// supply the optimizer and the predicate that selects the leaves to freeze.
-pub type SelectiveTransform<O> = Partition<Chain<Masked<O>, Masked<SetToZero>>>;
+pub type SelectiveTransform<O> = Partition<((O,), SetToZero)>;
 
-/// Shared labeling function for the partition and its individual masks.
+/// Shared labeling function for the partition.
 type Labels = Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>;
 
-/// Walks the chain in registration order using one selection per optimizer. The original masks remain available
-/// through [`Partition::groups`], but rerunning them here would relabel every parameter for each group. The partition
-/// builders add one label per optimizer, so a selection is always available, even for an empty group.
-trait Groups<P: Clone + Parameter>: Optimizer<P> {
-    /// Creates the same nested state as the chain from the corresponding groups of parameters.
-    fn initialize_groups<S: Parameterized<P>>(
-        &self,
-        groups: &[SelectedLeaves<P>],
-    ) -> Result<Self::State<S>, OptimizerError>;
+/// Visits the optimizers in registration order. Each optimizer receives a selection, even for an empty group.
+mod groups {
+    use super::*;
 
-    /// Consumes one selection per group and writes the updates to disjoint slots in the caller's gradients.
-    fn update_groups<S: Parameterized<P>>(
-        &self,
-        groups: &mut IntoIter<Selection<'_, P>>,
-        state: Self::State<S>,
-        parameters: &S,
-        arguments: &UpdateArguments<'_, P, S>,
-    ) -> Result<Self::State<S>, OptimizerError>;
-}
+    pub trait Groups<P: Clone + Parameter> {
+        /// States in the same order as the groups.
+        type State: Parameterized<P>;
 
-impl<P: Clone + Parameter, O: Optimizer<P>> Groups<P> for Masked<O> {
-    fn initialize_groups<S: Parameterized<P>>(
-        &self,
-        groups: &[SelectedLeaves<P>],
-    ) -> Result<Self::State<S>, OptimizerError> {
-        self.initialize_selected(&groups[0])
+        /// Creates every group's state from its selected parameters.
+        fn initialize_groups(&self, groups: &[SelectedLeaves<P>]) -> Result<Self::State, OptimizerError>;
+
+        /// Consumes one selection per group and writes the updates to disjoint slots in the caller's gradients.
+        fn update_groups<S: Parameterized<P>>(
+            &self,
+            groups: &mut IntoIter<Selection<'_, P>>,
+            state: Self::State,
+            parameters: &S,
+            arguments: &UpdateArguments<'_, P, S>,
+        ) -> Result<Self::State, OptimizerError>;
     }
 
-    fn update_groups<S: Parameterized<P>>(
-        &self,
-        groups: &mut IntoIter<Selection<'_, P>>,
-        state: Self::State<S>,
-        parameters: &S,
-        arguments: &UpdateArguments<'_, P, S>,
-    ) -> Result<Self::State<S>, OptimizerError> {
-        self.update_selected(groups.next().unwrap(), state, parameters, arguments)
-    }
-}
+    impl<P: Clone + Parameter, O: Optimizer<P>> Groups<P> for (O,) {
+        type State = O::State<SelectedLeaves<P>>;
+        fn initialize_groups(&self, groups: &[SelectedLeaves<P>]) -> Result<Self::State, OptimizerError> {
+            self.0.initialize(&groups[0])
+        }
 
-impl<P: Clone + Parameter, G: Groups<P>, O: Optimizer<P>> Groups<P> for Chain<G, Masked<O>> {
-    fn initialize_groups<S: Parameterized<P>>(
-        &self,
-        groups: &[SelectedLeaves<P>],
-    ) -> Result<Self::State<S>, OptimizerError> {
-        let (last, previous) = groups.split_last().unwrap();
-        Ok((self.first().initialize_groups::<S>(previous)?, self.second().initialize_selected(last)?))
+        fn update_groups<S: Parameterized<P>>(
+            &self,
+            groups: &mut IntoIter<Selection<'_, P>>,
+            state: Self::State,
+            parameters: &S,
+            arguments: &UpdateArguments<'_, P, S>,
+        ) -> Result<Self::State, OptimizerError> {
+            groups.next().unwrap().update(&self.0, state, parameters, arguments)
+        }
     }
 
-    fn update_groups<S: Parameterized<P>>(
-        &self,
-        groups: &mut IntoIter<Selection<'_, P>>,
-        state: Self::State<S>,
-        parameters: &S,
-        arguments: &UpdateArguments<'_, P, S>,
-    ) -> Result<Self::State<S>, OptimizerError> {
-        let first = self.first().update_groups(groups, state.0, parameters, arguments)?;
-        let second = self.second().update_groups(groups, state.1, parameters, arguments)?;
-        Ok((first, second))
+    impl<P: Clone + Parameter, G: Groups<P>, O: Optimizer<P>> Groups<P> for (G, O) {
+        type State = (G::State, O::State<SelectedLeaves<P>>);
+        fn initialize_groups(&self, groups: &[SelectedLeaves<P>]) -> Result<Self::State, OptimizerError> {
+            let (last, previous) = groups.split_last().unwrap();
+            Ok((self.0.initialize_groups(previous)?, self.1.initialize(last)?))
+        }
+
+        fn update_groups<S: Parameterized<P>>(
+            &self,
+            groups: &mut IntoIter<Selection<'_, P>>,
+            state: Self::State,
+            parameters: &S,
+            arguments: &UpdateArguments<'_, P, S>,
+        ) -> Result<Self::State, OptimizerError> {
+            let first = self.0.update_groups(groups, state.0, parameters, arguments)?;
+            let second = groups.next().unwrap().update(&self.1, state.1, parameters, arguments)?;
+            Ok((first, second))
+        }
     }
 }
 
@@ -275,7 +259,7 @@ mod tests {
     use ryft_core::{Add, Array};
 
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths};
-    use crate::{Adam, Scale, Sgd, Trace};
+    use crate::{Adam, Masked, Scale, Sgd, Trace};
 
     use super::*;
 
@@ -288,7 +272,7 @@ mod tests {
     fn test_partition_new() {
         let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap());
         assert_eq!(partition.group_labels(), &["weights".to_string()]);
-        assert_eq!(partition.groups().inner(), &Trace::new(0.5).unwrap());
+        assert_eq!(&partition.groups().0, &Trace::new(0.5).unwrap());
         assert_eq!(partition.label(&ParameterPath::root().key("weights")), "weights");
     }
 
@@ -307,9 +291,9 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_selective_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1), freeze_mask={'bias': True, 'weights':
-        // False})`.
+    fn test_partition_selective_reference_values() {
+        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1),`
+        // `freeze_mask={'bias': True, 'weights': False})`.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.0, 0.0, 0.0, -0.09999934, 0.09999933, -0.09999933, 0.09999933, -0.09999933, 0.09999933],
             [0.0, 0.0, 0.0, -0.09321702, -0.04941849, 0.036609985, 0.040021453, -0.03456023, 0.020361768],
@@ -327,13 +311,22 @@ mod tests {
             .with_group("bias", Scale::new(2.0).unwrap())
             .unwrap();
         assert_eq!(partition.group_labels(), &["weights".to_string(), "bias".to_string()]);
-        assert_eq!(partition.groups().second().inner(), &Scale::new(2.0).unwrap());
+        assert_eq!(&partition.groups().1, &Scale::new(2.0).unwrap());
 
         assert!(matches!(
             partition.with_group("bias", Scale::new(3.0).unwrap()),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "the label `bias` already has an optimizer",
         ));
+    }
+
+    #[test]
+    fn test_partition_debug() {
+        let partition = Partition::new(leaf_name, "weights", Scale::new(2.0).unwrap());
+        assert_eq!(
+            format!("{partition:?}"),
+            "Partition { group_labels: [\"weights\"], groups: (Scale { factor: 2.0 },), .. }",
+        );
     }
 
     #[test]
@@ -344,7 +337,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             state_paths(&partition),
-            vec!["$.inner_states.0.inner_state.trace[\"weights\"]", "$.inner_states.1.inner_state.trace[\"bias\"]",],
+            vec!["$.inner_states.0.trace[\"weights\"]", "$.inner_states.1.trace[\"bias\"]",],
         );
 
         // Every label needs an optimizer.
@@ -376,7 +369,7 @@ mod tests {
         let state = partition.initialize(&parameters).unwrap();
         assert_eq!(
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec!["$.inner_states.0.1.inner_state.trace.1"],
+            vec!["$.inner_states.0.1.trace.1"],
         );
 
         let (updates, state) = partition.update(gradients.clone(), state, &parameters, &arguments).unwrap();
@@ -387,8 +380,8 @@ mod tests {
 
         let (updates, state) = partition.update(gradients, state, &parameters, &arguments).unwrap();
         let ((_, momentum), _) = state.inner_states();
-        let key = LeafPath::new(ParameterPath::root().tuple_index(1));
-        assert_eq!(momentum.inner_state().trace().get(&key), Some(&updates.1));
+        let key = ParameterPath::root().tuple_index(1);
+        assert_eq!(momentum.trace().get(&key), Some(&updates.1));
         assert_eq!(
             updates,
             (Array::scalar(2.0f32).unwrap(), Array::scalar(1.5f32).unwrap(), Array::scalar(-1.0f32).unwrap()),
@@ -424,8 +417,8 @@ mod tests {
 
     #[test]
     fn test_partition_update_arguments() {
-        // The probe sees only the gradient 20 for `$.1`, but it receives the full objective value 0.5 and evaluates `1
-        // + 2` on both parameters.
+        // The probe sees only the gradient 20 for `$.1`. It receives the full objective value 0.5 and evaluates `1 + 2`
+        // on both parameters.
         let partition = Partition::selective(ArgumentProbe, |path| path == &ParameterPath::root().tuple_index(0));
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let value = Array::scalar(0.5f32).unwrap();
@@ -442,8 +435,8 @@ mod tests {
 
     #[test]
     fn test_partition_update_reference_values() {
-        // Optax 9ecde04b: `optax.partition({'a': optax.sgd(0.1, momentum=0.9), 'b': optax.adam(0.05)}, {'bias': 'b',
-        // 'weights': 'a'})`.
+        // Optax 9ecde04b: `optax.partition` applies `optax.sgd(0.1, momentum=0.9)` to weights and `optax.adam(0.05)` to
+        // bias.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.049999665,
@@ -489,14 +482,5 @@ mod tests {
         .with_group("b", Adam::new(0.05))
         .unwrap();
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
-    }
-
-    #[test]
-    fn test_partition_debug() {
-        let partition = Partition::new(leaf_name, "weights", Scale::new(2.0).unwrap());
-        assert_eq!(
-            format!("{partition:?}"),
-            "Partition { group_labels: [\"weights\"], groups: Masked { inner: Scale { factor: 2.0 }, .. }, .. }",
-        );
     }
 }

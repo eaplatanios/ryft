@@ -93,30 +93,42 @@ macro_rules! parameterized_state {
             type ParameterStructure = Self::To<::ryft_core::Placeholder>;
 
             type ParameterIterator<'t, T: 't + ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@parameter_iterator_type 't, T; $($field_type),+)
+                = $crate::macros::parameterized_state!(
+                    @iterator_type ParameterIterator('t, T), &'t T; $($field_type),+
+                )
             where
                 Self: 't;
 
             type ParameterIteratorMut<'t, T: 't + ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@parameter_iterator_mut_type 't, T; $($field_type),+)
+                = $crate::macros::parameterized_state!(
+                    @iterator_type ParameterIteratorMut('t, T), &'t mut T; $($field_type),+
+                )
             where
                 Self: 't;
 
             type ParameterIntoIterator<T: ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@parameter_into_iterator_type T; $($field_type),+);
+                = $crate::macros::parameterized_state!(
+                    @iterator_type ParameterIntoIterator(T), T; $($field_type),+
+                );
 
             type NamedParameterIterator<'t, T: 't + ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@named_parameter_iterator_type 't, T; $($field_type),+)
+                = $crate::macros::parameterized_state!(
+                    @named_iterator_type NamedParameterIterator('t, T), &'t T; $($field_type),+
+                )
             where
                 Self: 't;
 
             type NamedParameterIteratorMut<'t, T: 't + ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@named_parameter_iterator_mut_type 't, T; $($field_type),+)
+                = $crate::macros::parameterized_state!(
+                    @named_iterator_type NamedParameterIteratorMut('t, T), &'t mut T; $($field_type),+
+                )
             where
                 Self: 't;
 
             type NamedParameterIntoIterator<T: ::ryft_core::Parameter>
-                = $crate::macros::parameterized_state!(@named_parameter_into_iterator_type T; $($field_type),+);
+                = $crate::macros::parameterized_state!(
+                    @named_iterator_type NamedParameterIntoIterator(T), T; $($field_type),+
+                );
 
             fn parameter_count(&self) -> usize {
                 let Self { $($field),+, .. } = self;
@@ -207,72 +219,26 @@ macro_rules! parameterized_state {
         }
     };
 
-    // Build the iterator type for shared references. Each field adds a link to the chain, ending in an empty iterator.
-    (@parameter_iterator_type $lifetime:lifetime, $leaf:ident;) => { ::std::iter::Empty<&$lifetime $leaf> };
-    (@parameter_iterator_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
+    // The shared, mutable and consuming iterators differ only in the associated type and the item they yield.
+    (@iterator_type $iterator:ident $arguments:tt, $item:ty;) => { ::std::iter::Empty<$item> };
+    (@iterator_type $iterator:ident ($($argument:tt)*), $item:ty; $head:ty $(, $tail:ty)*) => {
         ::std::iter::Chain<
-            <$head as ::ryft_core::Parameterized<P>>::ParameterIterator<$lifetime, $leaf>,
-            $crate::macros::parameterized_state!(@parameter_iterator_type $lifetime, $leaf; $($tail),*),
+            <$head as ::ryft_core::Parameterized<P>>::$iterator<$($argument)*>,
+            $crate::macros::parameterized_state!(@iterator_type $iterator ($($argument)*), $item; $($tail),*),
         >
     };
 
-    // Use the same nesting for mutable references so the mutable traversal visits leaves in the same order.
-    (@parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident;) => { ::std::iter::Empty<&$lifetime mut $leaf> };
-    (@parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
-        ::std::iter::Chain<
-            <$head as ::ryft_core::Parameterized<P>>::ParameterIteratorMut<$lifetime, $leaf>,
-            $crate::macros::parameterized_state!(@parameter_iterator_mut_type $lifetime, $leaf; $($tail),*),
-        >
+    // Named traversal prefixes each field's paths before chaining its iterator with the remaining fields.
+    (@named_iterator_type $iterator:ident $arguments:tt, $item:ty;) => {
+        ::std::iter::Empty<(::ryft_core::ParameterPath, $item)>
     };
-
-    // Chain the iterators that move the leaves out of each field when the caller consumes the state.
-    (@parameter_into_iterator_type $leaf:ident;) => { ::std::iter::Empty<$leaf> };
-    (@parameter_into_iterator_type $leaf:ident; $head:ty $(, $tail:ty)*) => {
-        ::std::iter::Chain<
-            <$head as ::ryft_core::Parameterized<P>>::ParameterIntoIterator<$leaf>,
-            $crate::macros::parameterized_state!(@parameter_into_iterator_type $leaf; $($tail),*),
-        >
-    };
-
-    // For named leaves, wrap each shared iterator to prefix its paths with the field name before chaining.
-    (@named_parameter_iterator_type $lifetime:lifetime, $leaf:ident;) => {
-        ::std::iter::Empty<(::ryft_core::ParameterPath, &$lifetime $leaf)>
-    };
-    (@named_parameter_iterator_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
+    (@named_iterator_type $iterator:ident ($($argument:tt)*), $item:ty; $head:ty $(, $tail:ty)*) => {
         ::std::iter::Chain<
             ::ryft_core::PathPrefixedParameterIterator<
-                &$lifetime $leaf,
-                <$head as ::ryft_core::Parameterized<P>>::NamedParameterIterator<$lifetime, $leaf>,
+                $item,
+                <$head as ::ryft_core::Parameterized<P>>::$iterator<$($argument)*>,
             >,
-            $crate::macros::parameterized_state!(@named_parameter_iterator_type $lifetime, $leaf; $($tail),*),
-        >
-    };
-
-    // Apply the same field prefixes when the caller borrows the named leaves mutably.
-    (@named_parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident;) => {
-        ::std::iter::Empty<(::ryft_core::ParameterPath, &$lifetime mut $leaf)>
-    };
-    (@named_parameter_iterator_mut_type $lifetime:lifetime, $leaf:ident; $head:ty $(, $tail:ty)*) => {
-        ::std::iter::Chain<
-            ::ryft_core::PathPrefixedParameterIterator<
-                &$lifetime mut $leaf,
-                <$head as ::ryft_core::Parameterized<P>>::NamedParameterIteratorMut<$lifetime, $leaf>,
-            >,
-            $crate::macros::parameterized_state!(@named_parameter_iterator_mut_type $lifetime, $leaf; $($tail),*),
-        >
-    };
-
-    // Keep each field prefix when moving named leaves out of the state.
-    (@named_parameter_into_iterator_type $leaf:ident;) => {
-        ::std::iter::Empty<(::ryft_core::ParameterPath, $leaf)>
-    };
-    (@named_parameter_into_iterator_type $leaf:ident; $head:ty $(, $tail:ty)*) => {
-        ::std::iter::Chain<
-            ::ryft_core::PathPrefixedParameterIterator<
-                $leaf,
-                <$head as ::ryft_core::Parameterized<P>>::NamedParameterIntoIterator<$leaf>,
-            >,
-            $crate::macros::parameterized_state!(@named_parameter_into_iterator_type $leaf; $($tail),*),
+            $crate::macros::parameterized_state!(@named_iterator_type $iterator ($($argument)*), $item; $($tail),*),
         >
     };
 
@@ -296,6 +262,7 @@ macro_rules! parameterized_state {
 
 pub(crate) use parameterized_state;
 
+/// Generates one test per builder, each with a fresh copy of the initial configuration.
 #[cfg(test)]
 macro_rules! check_optimizer_builders {
     // Run each named assertion on a fresh optimizer so a previous setting cannot mask a missing assignment.

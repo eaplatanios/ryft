@@ -1,11 +1,11 @@
 //! Choose when to keep an optimizer's updates and advance its state.
 //!
 //! For occasional gradient overflow, [`ApplyIfFinite`] returns zeros for a limited number of consecutive steps with
-//! non-finite gradients. To choose steps by number, supply a [`StepCondition`]. When it is false, [`ConditionallyMask`]
-//! returns zeros and [`ConditionallyTransform`] passes the incoming values through. The next transformation in a chain
+//! non-finite gradients. To choose steps by number, supply a [`StepCondition`]. When it is false, [`Conditional::mask`]
+//! returns zeros and [`Conditional::transform`] passes the incoming values through. The next transformation in a chain
 //! sees those values, so place the mask last if you want the parameters to stay fixed.
 //!
-//! All three wrappers preserve the inner state on skipped steps. They still compute the inner update and use array
+//! Both wrappers preserve the inner state on skipped steps. They still compute the inner update and use array
 //! operations to select the result inside a compiled step. The inner optimizer therefore still needs its
 //! [`UpdateArguments`] and can return an error.
 
@@ -14,8 +14,8 @@ use ryft_core::{ComparisonDirection, Parameter, Parameterized, ReductionKind};
 use crate::macros::parameterized_state;
 use crate::wrappers::conditional_update;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, finite_elements, increment_count,
-    initial_count, validate_flag,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, finite_elements,
+    increment_count, initial_count, validate_flag,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -145,7 +145,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ApplyIfFiniteState { not_finite_count, last_finite, total_not_finite_count, inner_state } = state;
 
-        validate_flag("`last_finite`", &last_finite)?;
+        validate_flag("last_finite", &last_finite, ValidationSource::State)?;
         let mut finite = last_finite.fill_like(true)?;
         for gradient in gradients.parameters() {
             let leaf_finite = finite_elements(gradient)?.reduce(&all_axes(gradient), ReductionKind::All)?;
@@ -175,8 +175,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     }
 }
 
-/// Selects the steps on which [`ConditionallyTransform`] and [`ConditionallyMask`] keep the inner updates and advance
-/// the inner state.
+/// Selects the steps on which [`Conditional`] keeps the inner updates and advances the inner state.
 ///
 /// Implement [`Self::evaluate`] on a type such as a unit struct so the same condition works for any array type `P`. Use
 /// array operations to test the count without reading it back to the host inside a compiled step.
@@ -185,7 +184,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
 ///
 /// ```rust
 /// use ryft_core::{Array, ComparisonDirection, Rem};
-/// use ryft_optimizers::{ConditionallyMask, OptimizerError, OptimizerValue, Sgd, StepCondition};
+/// use ryft_optimizers::{Conditional, OptimizerError, OptimizerValue, Sgd, StepCondition};
 ///
 /// struct EvenStep;
 ///
@@ -196,7 +195,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
 ///     }
 /// }
 ///
-/// let optimizer = ConditionallyMask::new(Sgd::new(0.1), EvenStep);
+/// let optimizer = Conditional::mask(Sgd::new(0.1), EvenStep);
 /// let keep = optimizer.condition().evaluate(&Array::scalar(1i32)?)?;
 /// assert_eq!(keep, Array::scalar(false)?);
 /// # Ok::<(), OptimizerError>(())
@@ -222,142 +221,63 @@ impl<C: StepCondition> StepCondition for &C {
 }
 
 parameterized_state! {
-    /// Tracks the step count for [`ConditionallyTransform`] alongside the inner optimizer state `S`. Paths in `S` start
-    /// with `$.inner_state`.
+    /// Tracks the step count for [`Conditional`] alongside its inner optimizer state, whose paths start with
+    /// `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ConditionallyTransformState<P, S> with family ConditionallyTransformStateFamily {
-        /// Inner state after the last step selected by the condition.
-        inner_state: S,
-
+    pub struct ConditionalState<P, I> with family ConditionalStateFamily {
         /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
         step: P,
+
+        /// Inner state after the last step selected by the condition.
+        inner_state: I,
     }
 }
 
-impl<P: Parameter, S> ConditionallyTransformState<P, S> {
-    /// Returns the state of the wrapped optimizer.
-    #[inline]
-    pub fn inner_state(&self) -> &S {
-        &self.inner_state
-    }
-
+impl<P: Parameter, I> ConditionalState<P, I> {
     /// Returns the number of completed steps as a rank-0 `i32` array. Skipped steps count toward the next condition
     /// check.
     #[inline]
     pub fn step(&self) -> &P {
         &self.step
     }
+
+    /// Returns the state of the wrapped optimizer.
+    #[inline]
+    pub fn inner_state(&self) -> &I {
+        &self.inner_state
+    }
 }
 
-/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. Otherwise, the wrapper
-/// passes the incoming values through and preserves the previous inner state. Use [`ConditionallyMask`] to return zeros
-/// instead. The step count starts at zero and advances on every call.
+/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. The wrapper preserves
+/// the previous inner state on skipped steps. The step count starts at zero and advances on every call.
 ///
-/// The inner optimizer computes an update even when the condition is false. Array operations select between the
-/// incoming and transformed values in their [common data type](ryft_core::DataType::promoted), so both paths have
-/// the same output type in a compiled step.
+/// Use [`Self::transform`] to pass incoming values through in their common data type with the inner updates.
+/// Use [`Self::mask`] to return zeros matching the shapes and data types of the inner updates. The inner optimizer
+/// computes a candidate update on every step.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ConditionallyTransform<O, C> {
+pub struct Conditional<O, C> {
     /// Optimizer that computes the candidate updates.
     inner: O,
 
     /// Condition that selects which updates to keep.
     condition: C,
+
+    /// Whether to return incoming values on skipped steps.
+    pass_through: bool,
 }
 
-impl<O, C: StepCondition> ConditionallyTransform<O, C> {
+impl<O, C: StepCondition> Conditional<O, C> {
     /// Uses the updates from `inner` on steps selected by `condition` and passes the incoming values through on all
     /// other steps.
     #[inline]
-    pub fn new(inner: O, condition: C) -> Self {
-        Self { inner, condition }
+    pub fn transform(inner: O, condition: C) -> Self {
+        Self { inner, condition, pass_through: true }
     }
 
-    /// Returns the optimizer that computes the candidate updates.
-    #[inline]
-    pub fn inner(&self) -> &O {
-        &self.inner
-    }
-
-    /// Returns the condition evaluated at the start of each step.
-    #[inline]
-    pub fn condition(&self) -> &C {
-        &self.condition
-    }
-}
-
-impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for ConditionallyTransform<O, C> {
-    type State<S: Parameterized<P>> = ConditionallyTransformState<P, O::State<S>>;
-
-    fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let step = initial_count("ConditionallyTransform", parameters)?;
-        Ok(ConditionallyTransformState { inner_state: self.inner.initialize(parameters)?, step })
-    }
-
-    fn update<S: Parameterized<P>>(
-        &self,
-        gradients: S,
-        state: Self::State<S>,
-        parameters: &S,
-        arguments: &UpdateArguments<'_, P, S>,
-    ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let ConditionallyTransformState { inner_state, step } = state;
-        let next_step = increment_count(&step)?;
-        let condition = evaluate_condition(&self.condition, &step)?;
-        let (updates, inner_state) =
-            conditional_update(&self.inner, &condition, gradients, inner_state, parameters, arguments, true)?;
-        Ok((updates, ConditionallyTransformState { inner_state, step: next_step }))
-    }
-}
-
-parameterized_state! {
-    /// Tracks the step count for [`ConditionallyMask`] alongside the inner optimizer state `S`. Paths in `S` start with
-    /// `$.inner_state`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ConditionallyMaskState<P, S> with family ConditionallyMaskStateFamily {
-        /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
-        step: P,
-
-        /// Inner state after the last step selected by the condition.
-        inner_state: S,
-    }
-}
-
-impl<P: Parameter, S> ConditionallyMaskState<P, S> {
-    /// Returns the number of completed steps as a rank-0 `i32` array. Skipped steps count toward the next condition
-    /// check.
-    #[inline]
-    pub fn step(&self) -> &P {
-        &self.step
-    }
-
-    /// Returns the state of the wrapped optimizer.
-    #[inline]
-    pub fn inner_state(&self) -> &S {
-        &self.inner_state
-    }
-}
-
-/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. Otherwise, the wrapper
-/// returns zeros and preserves the previous inner state. Use [`ConditionallyTransform`] to pass the incoming values
-/// through instead. The step count starts at zero and advances on every call.
-///
-/// The inner optimizer computes an update even when the condition is false. Each zero has the same shape and data type
-/// as the corresponding inner update.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConditionallyMask<O, C> {
-    /// Optimizer that computes the candidate updates.
-    inner: O,
-
-    /// Condition that selects which updates to keep.
-    condition: C,
-}
-
-impl<O, C: StepCondition> ConditionallyMask<O, C> {
     /// Uses the updates from `inner` on steps selected by `condition` and returns zeros on all other steps.
     #[inline]
-    pub fn new(inner: O, condition: C) -> Self {
-        Self { inner, condition }
+    pub fn mask(inner: O, condition: C) -> Self {
+        Self { inner, condition, pass_through: false }
     }
 
     /// Returns the optimizer that computes the candidate updates.
@@ -373,12 +293,12 @@ impl<O, C: StepCondition> ConditionallyMask<O, C> {
     }
 }
 
-impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for ConditionallyMask<O, C> {
-    type State<S: Parameterized<P>> = ConditionallyMaskState<P, O::State<S>>;
+impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Conditional<O, C> {
+    type State<S: Parameterized<P>> = ConditionalState<P, O::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let step = initial_count("ConditionallyMask", parameters)?;
-        Ok(ConditionallyMaskState { step, inner_state: self.inner.initialize(parameters)? })
+        let step = initial_count("Conditional", parameters)?;
+        Ok(ConditionalState { step, inner_state: self.inner.initialize(parameters)? })
     }
 
     fn update<S: Parameterized<P>>(
@@ -388,19 +308,26 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let ConditionallyMaskState { step, inner_state } = state;
+        let ConditionalState { step, inner_state } = state;
         let next_step = increment_count(&step)?;
         let condition = evaluate_condition(&self.condition, &step)?;
-        let (updates, inner_state) =
-            conditional_update(&self.inner, &condition, gradients, inner_state, parameters, arguments, false)?;
-        Ok((updates, ConditionallyMaskState { step: next_step, inner_state }))
+        let (updates, inner_state) = conditional_update(
+            &self.inner,
+            &condition,
+            gradients,
+            inner_state,
+            parameters,
+            arguments,
+            self.pass_through,
+        )?;
+        Ok((updates, ConditionalState { step: next_step, inner_state }))
     }
 }
 
 /// Evaluates `condition` at `step` and checks that the result is a rank-0 Boolean array.
 fn evaluate_condition<P: OptimizerValue, C: StepCondition>(condition: &C, step: &P) -> Result<P, OptimizerError> {
     let value = condition.evaluate(step)?;
-    validate_flag("the step condition result", &value)?;
+    validate_flag("condition", &value, ValidationSource::Input)?;
     Ok(value)
 }
 
@@ -646,26 +573,17 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_transform_new() {
-        let optimizer = ConditionallyTransform::new(Scale::new(2.0).unwrap(), EvenStep);
+    fn test_conditional_transform() {
+        let optimizer = Conditional::transform(Scale::new(2.0).unwrap(), EvenStep);
         assert_eq!(optimizer.inner(), &Scale::new(2.0).unwrap());
         assert_eq!(optimizer.condition(), &EvenStep);
     }
 
     #[test]
-    fn test_conditionally_transform_initialize() {
-        let optimizer = ConditionallyTransform::new(Trace::new(0.5).unwrap(), EvenStep);
-        assert_eq!(
-            state_paths(&optimizer),
-            vec!["$.inner_state.trace[\"bias\"]", "$.inner_state.trace[\"weights\"]", "$.step"],
-        );
-    }
-
-    #[test]
-    fn test_conditionally_transform_update() {
+    fn test_conditional_transform_update() {
         // Step `0` sets the trace to `2`. Step `1` passes the gradient `1` through without changing the trace, so step
         // `2` gives `1 + 0.5 · 2 = 2`.
-        let optimizer = ConditionallyTransform::new(Trace::new(0.5).unwrap(), EvenStep);
+        let optimizer = Conditional::transform(Trace::new(0.5).unwrap(), EvenStep);
         assert_eq!(
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0], &[1.0]]),
             vec![vec![2.0], vec![1.0], vec![2.0]],
@@ -681,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_transform_update_invalid_condition() {
+    fn test_conditional_update_invalid_condition() {
         /// Invalid [`StepCondition`] that returns the integer step count instead of a Boolean.
         struct StepCount;
 
@@ -691,21 +609,21 @@ mod tests {
             }
         }
 
-        let optimizer = ConditionallyTransform::new(Scale::new(2.0).unwrap(), StepCount);
+        let optimizer = Conditional::transform(Scale::new(2.0).unwrap(), StepCount);
         let parameter = Array::scalar(1f32).unwrap();
         let state = optimizer.initialize(&parameter).unwrap();
         assert!(matches!(
             optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected the step condition result to be a rank-0 Boolean array but got `i32[]`",
+                if message == "expected `condition` to be a rank-0 Boolean array but got `i32[]`",
         ));
     }
 
     #[test]
-    fn test_conditionally_transform_update_mixed_precision() {
+    fn test_conditional_transform_update_mixed_precision() {
         // Rounding the correction back to `bf16` would make the parameter negative. The next step passes the incoming
         // update through in the same precision as the correction.
-        let optimizer = ConditionallyTransform::new(KeepParametersNonnegative, EvenStep);
+        let optimizer = Conditional::transform(KeepParametersNonnegative, EvenStep);
         let parameter = Array::scalar(1.005f32).unwrap();
         let gradient = Array::scalar(bf16::from_f32(-2.0)).unwrap();
         let state = optimizer.initialize(&parameter).unwrap();
@@ -719,15 +637,16 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_transform_update_arguments() {
-        let optimizer = ConditionallyTransform::new(ArgumentProbe, EvenStep);
+    fn test_conditional_update_arguments() {
+        let optimizer = Conditional::transform(ArgumentProbe, EvenStep);
         assert_eq!(argument_probe_update(&optimizer), Array::scalar(11.5f32).unwrap());
     }
 
     #[test]
-    fn test_conditionally_transform_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.conditionally_transform(optax.sgd(0.1, momentum=0.9), lambda step: step % 2
-        // == 0)`. The gradients pass through unchanged at odd steps.
+    fn test_conditional_transform_update_reference_trajectory() {
+        // Optax 9ecde04b:
+        // `optax.transforms.conditionally_transform(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 == 0)`. The
+        // gradients pass through unchanged at odd steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.010000001,
@@ -745,20 +664,13 @@ mod tests {
             [0.2, 0.15, -0.35, 0.1, -0.3, 0.05, -0.45, 0.2, 0.3],
         ];
 
-        let optimizer = ConditionallyTransform::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
+        let optimizer = Conditional::transform(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 
     #[test]
-    fn test_conditionally_mask_new() {
-        let optimizer = ConditionallyMask::new(Scale::new(2.0).unwrap(), EvenStep);
-        assert_eq!(optimizer.inner(), &Scale::new(2.0).unwrap());
-        assert_eq!(optimizer.condition(), &EvenStep);
-    }
-
-    #[test]
-    fn test_conditionally_mask_initialize() {
-        let optimizer = ConditionallyMask::new(Trace::new(0.5).unwrap(), EvenStep);
+    fn test_conditional_initialize() {
+        let optimizer = Conditional::mask(Trace::new(0.5).unwrap(), EvenStep);
         assert_eq!(
             state_paths(&optimizer),
             vec!["$.step", "$.inner_state.trace[\"bias\"]", "$.inner_state.trace[\"weights\"]"],
@@ -766,8 +678,8 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_mask_update() {
-        let optimizer = ConditionallyMask::new(Trace::new(0.5).unwrap(), EvenStep);
+    fn test_conditional_mask_update() {
+        let optimizer = Conditional::mask(Trace::new(0.5).unwrap(), EvenStep);
         let parameter = Array::scalar(0f32).unwrap();
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&parameter).unwrap();
@@ -785,9 +697,9 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_mask_update_mixed_precision() {
+    fn test_conditional_mask_update_mixed_precision() {
         // The zero on a masked step has the data type of the wrapped optimizer's update.
-        let optimizer = ConditionallyMask::new(KeepParametersNonnegative, EvenStep);
+        let optimizer = Conditional::mask(KeepParametersNonnegative, EvenStep);
         let parameter = Array::scalar(1.005f32).unwrap();
         let gradient = Array::scalar(bf16::from_f32(-2.0)).unwrap();
         let state = optimizer.initialize(&parameter).unwrap();
@@ -801,15 +713,10 @@ mod tests {
     }
 
     #[test]
-    fn test_conditionally_mask_update_arguments() {
-        let optimizer = ConditionallyMask::new(ArgumentProbe, &EvenStep);
-        assert_eq!(argument_probe_update(&optimizer), Array::scalar(11.5f32).unwrap());
-    }
-
-    #[test]
-    fn test_conditionally_mask_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.conditionally_mask(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 ==
-        // 0)`. The updates are zero at odd steps.
+    fn test_conditional_mask_update_reference_trajectory() {
+        // Optax 9ecde04b:
+        // `optax.transforms.conditionally_mask(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 == 0)`. The updates
+        // are zero at odd steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.010000001,
@@ -827,7 +734,7 @@ mod tests {
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         ];
 
-        let optimizer = ConditionallyMask::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
+        let optimizer = Conditional::mask(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 }

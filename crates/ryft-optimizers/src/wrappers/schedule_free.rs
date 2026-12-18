@@ -14,8 +14,9 @@ use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Paramet
 use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Chain, Optimizer, OptimizerError, OptimizerValue, ScaleByRms, ScaleBySchedule, Schedule, Sgd,
-    UpdateArguments, apply_update, convert_to, increment_count, initial_count, statistic_data_type, statistic_type_for,
-    validate_finite, validate_floating_point, validate_parameters, validate_scalar, validate_statistics,
+    UpdateArguments, ValidationSource, apply_update, convert_to, increment_count, initial_count, maximum_finite,
+    statistic_data_type, statistic_type_for, validate_finite, validate_floating_point, validate_parameters,
+    validate_scalar, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -29,8 +30,8 @@ parameterized_state! {
     /// `f32` otherwise. Restored states retain their stored precision and coefficient.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
-        /// Weight `β₁` of the average in the training parameters, stored as a rank-0 array at `$.b1`.
-        b1: P,
+        /// Weight `β₁` of the average in the training parameters, stored as a rank-0 array at `$.beta1`.
+        beta1: P,
 
         /// Sum of the weights of all base iterates so far as a rank-0 array.
         weight_sum: P,
@@ -53,7 +54,7 @@ impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
     /// Returns the weight `β₁` of the average in the training parameters as a rank-0 array.
     #[inline]
     pub fn beta1(&self) -> &P {
-        &self.b1
+        &self.beta1
     }
 
     /// Returns the sum of the weights assigned to the base iterates so far as a rank-0 array.
@@ -101,11 +102,11 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::StructureMismatch`] if `parameters` and the stored base iterate differ in paths or
-    /// shapes, or [`OptimizerError::InvalidConfiguration`] for a non-floating-point array. Errors from array operations
-    /// also propagate.
+    /// shapes or if the stored interpolation coefficient is malformed. A non-floating-point iterate gives
+    /// [`OptimizerError::InvalidConfiguration`]. Errors from array operations also propagate.
     pub fn evaluation_parameters(&self, parameters: &S) -> Result<S, OptimizerError> {
         validate_parameters(&self.z, parameters)?;
-        validate_scalar("beta1", self.beta1())?;
+        validate_scalar("beta1", self.beta1(), ValidationSource::State)?;
         let leaves = parameters
             .parameters()
             .zip(self.z.parameters())
@@ -206,7 +207,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
     /// Sets the weight `β₁` of the average in the training parameters. At `1`, training uses the average directly.
     /// Recovering the average for evaluation requires dividing by `β₁`, so the weight must be positive. Initialization
     /// rejects a weight that rounds to zero in any parameter's statistic precision. Very small weights amplify rounding
-    /// errors in the stored parameters.
+    /// errors in the stored parameters. Updates and evaluation use the coefficient saved in the initialized or restored
+    /// state.
     ///
     /// # Errors
     ///
@@ -379,7 +381,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
             .collect::<Result<Vec<_>, OptimizerError>>()?;
 
         Ok(ScheduleFreeState {
-            b1: scalar.fill_like(self.beta1)?,
+            beta1: scalar.fill_like(self.beta1)?,
             weight_sum: scalar.fill_like(0f64)?,
             step_count: count.fill_like(1i32)?,
             maximum_learning_rate: scalar.fill_like(0f64)?,
@@ -397,18 +399,18 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let paths = validate_parameters(&gradients, parameters)?;
         validate_statistics("z", &paths, &state.z, parameters)?;
-        validate_scalar("beta1", &state.b1)?;
-        validate_scalar("weight_sum", &state.weight_sum)?;
-        validate_scalar("maximum_learning_rate", &state.maximum_learning_rate)?;
+        validate_scalar("beta1", &state.beta1, ValidationSource::State)?;
+        validate_scalar("weight_sum", &state.weight_sum, ValidationSource::State)?;
+        validate_scalar("maximum_learning_rate", &state.maximum_learning_rate, ValidationSource::State)?;
 
-        let ScheduleFreeState { b1: beta1, weight_sum, step_count, maximum_learning_rate, base_optimizer_state, z } =
-            state;
+        let ScheduleFreeState { beta1, weight_sum, step_count, maximum_learning_rate, base_optimizer_state, z } = state;
         let data_type = maximum_learning_rate.r#type().data_type();
         let next_step_count = increment_count(&step_count)?;
         let learning_rate = self.learning_rate.value(&step_count)?;
-        validate_scalar("learning_rate", &learning_rate)?;
+        validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
         let learning_rate = convert_to(&learning_rate, data_type)?;
         let maximum_learning_rate = maximum_learning_rate.maximum(&learning_rate)?;
+
         let power = maximum_learning_rate.fill_like(self.weight_learning_rate_power)?;
         let weight = if self.weight_learning_rate_power < 0.0 {
             // Before the first positive learning rate, exclude the iterate without raising zero to a negative power.
@@ -419,17 +421,18 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         } else {
             maximum_learning_rate.pow(&power)?
         };
+
         let next_weight_sum = Add::add(&weight_sum, &weight)?;
 
         // Warmup can start with zero total weight. Avoid division by zero even when differentiating the update.
         let empty = next_weight_sum.compare(&next_weight_sum.fill_like(0f64)?, ComparisonDirection::Equal)?;
         let denominator = empty.select(&next_weight_sum.fill_like(1f64)?, &next_weight_sum)?;
         let ratio = Div::div(&weight, &denominator)?;
-        let nan = weight.fill_like(f64::NAN)?;
 
         // An indeterminate ratio such as infinity divided by infinity gets zero weight. Preserve NaNs in the inputs.
         let ratio = is_nan(&ratio)?.select(&ratio.fill_like(0f64)?, &ratio)?;
-        let coefficient = is_nan(&weight)?.or(&is_nan(&next_weight_sum)?)?.select(&nan, &ratio)?;
+        let coefficient =
+            is_nan(&weight)?.or(&is_nan(&next_weight_sum)?)?.select(&weight.fill_like(f64::NAN)?, &ratio)?;
 
         let (base_updates, base_optimizer_state) =
             self.base_optimizer.update(gradients, base_optimizer_state, parameters, arguments)?;
@@ -438,12 +441,11 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         let structure = base_updates.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut iterates = Vec::with_capacity(paths.len());
-        for ((base_update, previous_z), parameter) in
-            base_updates.into_parameters().zip(z.into_parameters()).zip(parameters.parameters())
-        {
+        let pairs = base_updates.into_parameters().zip(z.into_parameters()).zip(parameters.parameters());
+        for (path, ((base_update, previous_z), parameter)) in paths.iter().zip(pairs) {
             let update_type = base_update.r#type().data_type();
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
-            let stored_z = apply_update(&previous_z, &base_update)?;
+            let stored_z = apply_update(path, &previous_z, &base_update)?;
             let y = convert_to(parameter, statistic_type)?;
             let beta1 = convert_to(&beta1, statistic_type)?;
             let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, &beta1)?;
@@ -464,7 +466,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         }
 
         let state = ScheduleFreeState {
-            b1: beta1,
+            beta1,
             weight_sum: next_weight_sum,
             step_count: next_step_count,
             maximum_learning_rate,
@@ -485,14 +487,22 @@ pub type ScheduleFreeAdamW<Sc = f64> =
 /// Recovers the weighted average `(y − (1 − β₁) · z) / β₁` from the training parameter `y`, base iterate `z` and rank-0
 /// interpolation coefficient `beta1`.
 fn interpolate_back<P: OptimizerValue>(y: &P, z: &P, beta1: &P) -> Result<P, OptimizerError> {
-    // When `β₁` is small, `1 − β₁` can round to one. Subtract the nearby iterates first so identical training
-    // and base values survive recovery exactly. Use the direct form at larger weights to avoid an overflowing
-    // difference between iterates of opposite signs.
-    let small = beta1.compare(&beta1.fill_like(0.5f64)?, ComparisonDirection::LessThan)?;
+    // At small `β₁`, divide the difference before adding the base iterate. This preserves even subnormal base values.
+    // If the division would overflow, add the correction to the numerator before dividing.
+    let small = beta1.less_than(&beta1.fill_like(0.5f64)?)?;
+    let difference = Sub::sub(y, z)?;
+    let maximum = maximum_finite(y.r#type().data_type());
+    let limit = Mul::mul(beta1, &beta1.fill_like(maximum)?)?;
+    let add_after_dividing = small.and(&difference.abs()?.less_than(&limit)?)?;
+    let corrected = Add::add(&difference, &Mul::mul(beta1, z)?)?;
+
+    // At larger weights, the direct form avoids overflowing the difference between iterates of opposite signs.
     let complement = Sub::sub(&beta1.fill_like(1f64)?, beta1)?;
-    let offset = small.select(z, &Mul::mul(&complement, z)?)?;
-    let quotient = Div::div(&Sub::sub(y, &offset)?, beta1)?;
-    Ok(small.select(&Add::add(z, &quotient)?, &quotient)?)
+    let direct = Sub::sub(y, &Mul::mul(&complement, z)?)?;
+
+    let numerator = add_after_dividing.select(&difference, &small.select(&corrected, &direct)?)?;
+    let quotient = Div::div(&numerator, beta1)?;
+    Ok(add_after_dividing.select(&Add::add(z, &quotient)?, &quotient)?)
 }
 
 /// Returns a Boolean array indicating which elements of `value` are NaN.
@@ -534,20 +544,12 @@ mod tests {
 
     #[test]
     fn test_schedule_free_state_evaluation_parameters() {
-        // After the two steps in `test_schedule_free_update`, the average is `(-1.55 − 0.1 · -2) / 0.9 = -1.5`.
+        // The stored iterate and training parameter give the average `(-1.55 − 0.1 · -2) / 0.9 = -1.5`.
         let optimizer = ScheduleFree::sgd(1.0);
-        let parameters = vec![Array::scalar(1.0f32).unwrap()];
-        let state = optimizer.initialize(&parameters).unwrap();
+        let stored_iterate = vec![Array::scalar(-2f32).unwrap()];
+        let state = optimizer.initialize(&stored_iterate).unwrap();
+        let parameters = vec![Array::scalar(-1.55f32).unwrap()];
 
-        let (updates, state) = optimizer
-            .update(vec![Array::scalar(2.0f32).unwrap()], state, &parameters, &UpdateArguments::new())
-            .unwrap();
-        let parameters = apply_updates(parameters, updates).unwrap();
-
-        let (updates, state) = optimizer
-            .update(vec![Array::scalar(1.0f32).unwrap()], state, &parameters, &UpdateArguments::new())
-            .unwrap();
-        let parameters = apply_updates(parameters, updates).unwrap();
         assert_parity(&[state.evaluation_parameters(&parameters).unwrap()[0].elements::<f32>().unwrap()], &[[-1.5]]);
         assert!(matches!(
             state.evaluation_parameters(&Vec::new()),
@@ -563,6 +565,31 @@ mod tests {
         let parameter = Array::scalar(1f32).unwrap();
         let state = optimizer.initialize(&parameter).unwrap();
         assert_eq!(state.evaluation_parameters(&parameter), Ok(parameter.clone()));
+    }
+
+    #[test]
+    fn test_schedule_free_state_evaluation_parameters_subnormal_iterates() {
+        // Multiplying the base iterate by `β₁` before dividing would round its contribution to zero.
+        let optimizer = ScheduleFree::sgd(1.0).with_beta1(0.2).unwrap();
+        let state = optimizer.initialize(&Array::scalar(f32::from_bits(2)).unwrap()).unwrap();
+        let parameter = Array::scalar(f32::from_bits(3)).unwrap();
+
+        assert_eq!(state.evaluation_parameters(&parameter), Ok(Array::scalar(f32::from_bits(7)).unwrap()));
+    }
+
+    #[test]
+    fn test_schedule_free_state_evaluation_parameters_large_iterates() {
+        // Dividing the difference by `β₁` before adding the correction would overflow.
+        let optimizer = ScheduleFree::sgd(1.0).with_beta1(0.25).unwrap();
+        let state = optimizer.initialize(&Array::scalar(2f32.powi(127)).unwrap()).unwrap();
+        let parameter = Array::scalar(2f32.powi(126)).unwrap();
+        assert_eq!(state.evaluation_parameters(&parameter), Ok(Array::scalar(-2f32.powi(127)).unwrap()));
+
+        // The direct form avoids subtracting these opposite-sign iterates.
+        let optimizer = ScheduleFree::sgd(1.0).with_beta1(1.0).unwrap();
+        let state = optimizer.initialize(&Array::scalar(-3e38f32).unwrap()).unwrap();
+        let parameter = Array::scalar(3e38f32).unwrap();
+        assert_eq!(state.evaluation_parameters(&parameter), Ok(parameter));
     }
 
     #[test]
@@ -665,7 +692,7 @@ mod tests {
         assert_eq!(
             state_paths(&ScheduleFree::sgd(1.0)),
             vec![
-                "$.b1",
+                "$.beta1",
                 "$.weight_sum",
                 "$.step_count",
                 "$.maximum_learning_rate",
@@ -835,8 +862,9 @@ mod tests {
         assert_parity(&updates, &SGD);
         assert_parity(&evaluation_parameters, &SGD_EVALUATION);
 
-        // Optax 9ecde04b: `optax.contrib.schedule_free_adamw(0.1, warmup_steps=2, b1=0.9, b2=0.999, eps=1e-8,
-        // weight_decay=0.01)`, with the evaluation parameters after every step.
+        // Optax 9ecde04b:
+        // `optax.contrib.schedule_free_adamw(0.1, warmup_steps=2, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.01)`, with
+        // the evaluation parameters after every step.
         const ADAMW: [[f32; 9]; 4] = [
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.1920929e-7, -5.9604645e-8],
             [

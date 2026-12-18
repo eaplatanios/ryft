@@ -1,9 +1,5 @@
 //! Change the learning rate between updates without rebuilding the optimizer or losing its state.
 //!
-//! Wrap an unscaled transformation such as [`ScaleByAdam`](crate::ScaleByAdam) in [`InjectLearningRate`]. The wrapper
-//! multiplies each update by the negative learning rate, so the inner transformation should supply a direction without
-//! applying a learning rate of its own.
-//!
 //! Use [`InjectLearningRateState::with_learning_rate`] to set the rate for the next step. If you supply a [`Schedule`]
 //! instead, the schedule sets the rate on every step and the state records the value used. The other hyperparameters of
 //! the transformation stay fixed at the host values you supplied at construction.
@@ -12,8 +8,8 @@ use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_scalar,
+    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, convert_to,
+    increment_count, initial_count, statistic_data_type, validate_finite_f32, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -68,13 +64,42 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
     }
 }
 
-/// Multiplies each inner update by `−η`, where `η` is the learning rate. For example,
-/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)?` adds the learning rate scaling of [`Adam`](crate::Adam) to
-/// [`ScaleByAdam`](crate::ScaleByAdam). The result keeps the data type of each inner update.
+/// Multiplies each inner update by the negative learning rate and preserves its data type. Supply an unscaled
+/// transformation such as [`ScaleByAdam`](crate::ScaleByAdam). Optimizers such as [`Adam`](crate::Adam) and
+/// [`AdamW`](crate::AdamW) already apply a negative learning rate, so wrapping them reverses the update direction
+/// and multiplies their learning rate by the injected rate.
 ///
-/// Both constructors initialize the rate as a rank-0 `f32` array. With [`Self::new`], each update reads the rate from
-/// the state, so you can change it with [`InjectLearningRateState::with_learning_rate`]. With [`Self::scheduled`], each
-/// update evaluates a [`Schedule`] at the number of completed steps and replaces the stored rate.
+/// [`Optimizer::initialize`] stores the rate at count zero. Built-in schedules and fixed rates produce a rank-0 `f32`
+/// array. With [`Self::new`], each update reads the rate from the state, so you can change it with
+/// [`InjectLearningRateState::with_learning_rate`]. With [`Self::scheduled`], each update evaluates a [`Schedule`] at
+/// the number of completed steps and replaces the stored rate.
+///
+/// # Examples
+///
+/// Compose the unscaled Adam transformation with AdamW's default weight decay of `1e-4`, then lower the learning
+/// rate to `5e-4` through the state.
+///
+/// ```rust
+/// use ryft_core::Array;
+/// use ryft_optimizers::{
+///     AdamW, AddDecayedWeights, Chain, InjectLearningRate, Optimizer, OptimizerError, ScaleByAdam, UpdateArguments,
+/// };
+///
+/// # fn main() -> Result<(), OptimizerError> {
+/// let direction = Chain::new(ScaleByAdam::new(), AddDecayedWeights::new(1e-4)?);
+/// let optimizer = InjectLearningRate::new(direction, 1e-3)?;
+/// let parameter = Array::scalar(1f32)?;
+/// let state = optimizer.initialize(&parameter)?.with_learning_rate(Array::scalar(5e-4f32)?);
+/// let gradient = Array::scalar(1f32)?;
+/// let arguments = UpdateArguments::new();
+/// let (update, _) = optimizer.update(gradient.clone(), state, &parameter, &arguments)?;
+///
+/// let adamw = AdamW::new(5e-4);
+/// let (expected, _) = adamw.update(gradient, adamw.initialize(&parameter)?, &parameter, &arguments)?;
+/// assert_eq!(update, expected);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct InjectLearningRate<O, Sc: Schedule = f64> {
     /// Optimizer whose updates are scaled by the negated learning rate.
@@ -94,9 +119,9 @@ impl<O> InjectLearningRate<O> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `learning_rate` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `learning_rate` fails to stay finite in `f32`.
     pub fn new(inner: O, learning_rate: f64) -> Result<Self, OptimizerError> {
-        validate_finite("learning_rate", learning_rate)?;
+        validate_finite_f32("learning_rate", learning_rate)?;
         Ok(Self { inner, learning_rate, scheduled: false })
     }
 }
@@ -136,7 +161,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("InjectLearningRate", parameters)?;
         let learning_rate = self.learning_rate.value(&count)?;
-        validate_scalar("learning_rate", &learning_rate)?;
+        validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
         Ok(InjectLearningRateState { learning_rate, count, inner_state: self.inner.initialize(parameters)? })
     }
 
@@ -150,7 +175,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
         let InjectLearningRateState { count, learning_rate, inner_state } = state;
         let next_count = increment_count(&count)?;
         let learning_rate = if self.scheduled { self.learning_rate.value(&count)? } else { learning_rate };
-        validate_scalar("learning_rate", &learning_rate)?;
+        validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
 
         let (updates, inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
         let factor = Neg::neg(&learning_rate)?;
@@ -213,6 +238,11 @@ mod tests {
             InjectLearningRate::new(Scale::new(2.0).unwrap(), f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`learning_rate` must be finite but got `inf`",
+        ));
+        assert!(matches!(
+            InjectLearningRate::new(Scale::new(2.0).unwrap(), 1e40),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!("`learning_rate` must be finite in `f32` but got `{}`", 1e40),
         ));
     }
 

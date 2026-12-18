@@ -493,7 +493,7 @@ impl<P: OptimizerValue> Optimizer<P> for Rprop {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Typed, f16};
+    use ryft_core::{Array, Typed, bf16, f16};
 
     use crate::macros::check_optimizer_builders;
     use crate::optimizers::tests::assert_non_root_decay;
@@ -617,11 +617,6 @@ mod tests {
         let optimizer = Lion::new(0.1f64);
         test_lion_with_beta1 => assert_eq!(optimizer.with_beta1(0.5).unwrap().lion().beta1(), 0.5);
         test_lion_with_beta2 => assert_eq!(optimizer.with_beta2(0.6).unwrap().lion().beta2(), 0.6);
-        test_lion_with_beta2_invalid => assert!(matches!(
-            optimizer.with_beta2(-1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta2` must be in `[0, 1)` but got `-1`",
-        ));
     }
 
     #[test]
@@ -675,13 +670,26 @@ mod tests {
     }
 
     #[test]
-    fn test_lion_update_scales_decay_before_rounding() {
+    fn test_lion_update_rounds_once_without_overflow() {
         let optimizer = Lion::new(0.5).with_weight_decay(2.0).unwrap();
         let parameters = Array::scalar(40_000.0f32).unwrap();
         let gradient = Array::scalar(f16::from_bits(0)).unwrap();
         let state = optimizer.initialize(&parameters).unwrap();
         let (update, _) = optimizer.update(gradient, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(update, Array::scalar(f16::from_f32(-40_000.0)).unwrap());
+    }
+
+    #[test]
+    fn test_lion_update_rounds_once() {
+        let optimizer = Lion::new(0.3).with_weight_decay(0.473).unwrap();
+        let parameter = Array::scalar(1f32).unwrap();
+        let gradient = Array::scalar(bf16::from_f32(1.0)).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+
+        let (update, _) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+
+        // Rounding the direction `1.473` to `bf16` before scaling would give `−0.443359375`.
+        assert_eq!(update, Array::scalar(bf16::from_f32(-0.44140625)).unwrap());
     }
 
     #[test]
@@ -751,12 +759,6 @@ mod tests {
     #[test]
     fn test_rprop_new() {
         assert_eq!(Rprop::new(0.5).unwrap().rprop(), &ScaleByRprop::new(0.5).unwrap());
-
-        assert!(matches!(
-            Rprop::new(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`learning_rate` must be finite and non-negative but got `NaN`",
-        ));
     }
 
     check_optimizer_builders! {

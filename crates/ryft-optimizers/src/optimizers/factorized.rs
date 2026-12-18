@@ -76,10 +76,11 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// aᵢⱼ = gᵢⱼ / √(rᵢ · cⱼ / meanₖ(rₖ))
 /// ```
 ///
-/// Other leaves keep a full second moment, starting at zero. The same decay gives `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² +
-/// ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ`. The decay stays at zero through step `o + 1`
-/// and then approaches one at a rate determined by `d`. The defaults are `d = 0.8`, `o = 0` and `ε = 1e-30`. To
-/// change these settings or the factoring threshold, use [`Self::with_factored_rms`].
+/// Other leaves keep a full second moment, starting at zero. The same decay gives
+/// `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ`. The
+/// decay stays at zero through step `o + 1` and then approaches one at a rate determined by `d`. The defaults are
+/// `d = 0.8`, `o = 0` and `ε = 1e-30`. To change these settings or the factoring threshold, use
+/// [`Self::with_factored_rms`].
 ///
 /// The remaining steps turn `aₜ` into the update `uₜ` that you add to the parameters, so `θₜ = θₜ₋₁ + uₜ`. Here `rms`
 /// is the root mean square over one leaf.
@@ -172,7 +173,8 @@ impl<Sc: Schedule> Adafactor<Sc> {
         }
     }
 
-    /// Replaces [`ScaleByFactoredRms`] to change when a leaf is factored, the decay rate or offset, or `ε`.
+    /// Replaces the entire [`ScaleByFactoredRms`] configuration, including its factoring settings, decay, offset, and
+    /// stabilizer. To adjust one setting, start from `optimizer.factored_rms().clone()`.
     #[inline]
     pub fn with_factored_rms(mut self, factored_rms: ScaleByFactoredRms) -> Self {
         self.factored_rms = factored_rms;
@@ -376,7 +378,7 @@ impl<P: Parameter, S> Sm3State<P, S> {
 /// row and column for the next step.
 ///
 /// ```text
-/// νᵢⱼ = κ · gᵢⱼ² + β₂ · min(rᵢ, cⱼ)
+/// νᵢⱼ = gᵢⱼ² + min(rᵢ, cⱼ)
 /// aᵢⱼ = gᵢⱼ / √(νᵢⱼ + ε)   where νᵢⱼ + ε > 0
 /// aᵢⱼ = 0                  where νᵢⱼ + ε = 0
 /// rᵢ  = maxⱼ νᵢⱼ
@@ -386,9 +388,7 @@ impl<P: Parameter, S> Sm3State<P, S> {
 /// ```
 ///
 /// The row and column accumulators `rᵢ` and `cⱼ` start at zero. For higher ranks, [`ScaleBySm3`] takes the minimum over
-/// all axes and updates each axis with the maximum of `ν` over the others. A vector stores `ν` directly. In general `κ
-/// = 1 − β₂`, except that `κ = 1` when `β₂ = 1`. This optimizer uses `β₂ = 1`, so each step adds the full squared
-/// gradient.
+/// all axes and updates each axis with the maximum of `ν` over the others. A vector stores `ν` directly.
 ///
 /// The stabilizer `ε` defaults to `1e-8`. Momentum `mₜ` starts at zero and uses decay `β₁ = 0.9` by default. [`Scale`]
 /// multiplies the momentum by the negative of the constant learning rate `η`. Add the resulting `uₜ` to the parameters.

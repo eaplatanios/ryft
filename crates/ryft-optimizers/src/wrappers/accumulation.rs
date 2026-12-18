@@ -14,10 +14,10 @@ use crate::macros::parameterized_state;
 use crate::transformations::normalization::global_squared_norm;
 use crate::wrappers::conditional_update;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, all_axes, convert_to, filled_statistics,
-    finite_elements, increment_count, initial_count, running_mean, statistic_data_type, update_data_type,
-    validate_count, validate_flag, validate_floating_point, validate_leaf_count, validate_non_negative,
-    validate_parameters, validate_scalar, validate_statistics,
+    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, all_axes, convert_to,
+    filled_statistics, finite_elements, increment_count, initial_count, promote_pair, running_mean,
+    statistic_data_type, validate_count, validate_flag, validate_floating_point, validate_leaf_count,
+    validate_non_negative, validate_parameters, validate_scalar, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -138,7 +138,7 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
         let completed = at_boundary.and(&self.gradient_step.compare(&zero, ComparisonDirection::GreaterThan)?)?;
         match self.should_skip() {
             Some(skipped) => {
-                validate_flag("`should_skip`", skipped)?;
+                validate_flag("should_skip", skipped, ValidationSource::State)?;
                 Ok(completed.and(&Not::not(skipped)?)?)
             }
             None => Ok(completed),
@@ -201,8 +201,8 @@ impl<O> MultiSteps<O> {
 
 impl<O, Sc: Schedule> MultiSteps<O, Sc> {
     /// Averages gradients over a window whose length `every_k_schedule` sets at the number of completed gradient
-    /// steps. The length rounds toward zero. An invalid length selects one mini-step, as in
-    /// [`Self::with_every_k_schedule`]. Use [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
+    /// steps. The length rounds toward zero. A result outside `[1, i32::MAX]`, including NaN, selects a single
+    /// mini-step. Use [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
     pub fn scheduled(inner: O, every_k_schedule: Sc) -> Self {
         Self {
             inner,
@@ -211,20 +211,6 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
             gradient_mean: true,
             skip_criterion: None,
             accumulator_data_type: None,
-        }
-    }
-
-    /// Sets the window length from `schedule` at the number of completed gradient steps. The result is rounded toward
-    /// zero. A length outside `[1, i32::MAX]` after rounding, including NaN, selects a single mini-step.
-    #[inline]
-    pub fn with_every_k_schedule<T: Schedule>(self, schedule: T) -> MultiSteps<O, T> {
-        MultiSteps {
-            inner: self.inner,
-            every_k_schedule: schedule,
-            fixed_every_k: None,
-            gradient_mean: self.gradient_mean,
-            skip_criterion: self.skip_criterion,
-            accumulator_data_type: self.accumulator_data_type,
         }
     }
 
@@ -389,7 +375,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         } else {
             // Check the range before converting to avoid an out-of-range float-to-integer conversion when staged.
             let length = self.every_k_schedule.value(&gradient_step)?;
-            validate_scalar("every_k_schedule", &length)?;
+            validate_scalar("every_k_schedule", &length, ValidationSource::Input)?;
             let one = length.fill_like(1f64)?;
             let upper = length.fill_like(f64::from(i32::MAX) + 1.0)?;
             let valid = length
@@ -404,13 +390,13 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         validate_leaf_count("not_finite_count", not_finite_count.len(), previous_count.len())?;
         validate_leaf_count("squared_norm", squared_norm.len(), previous_squared_norm.len())?;
         if let Some(previous) = previous_skip.first() {
-            validate_flag("`should_skip`", previous)?;
+            validate_flag("should_skip", previous, ValidationSource::State)?;
         }
         if let Some(previous) = previous_count.first() {
             validate_count("not_finite_count", previous)?;
         }
         if let (Some(norm), Some(previous)) = (squared_norm.first_mut(), previous_squared_norm.first()) {
-            validate_scalar("squared_norm", previous)?;
+            validate_scalar("squared_norm", previous, ValidationSource::State)?;
             *norm = convert_to(norm, previous.r#type().data_type())?;
         }
         let at_boundary = count.compare(&every_k, ComparisonDirection::GreaterThanOrEqual)?;
@@ -424,9 +410,11 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         let structure = gradients.parameter_structure();
         let mut accumulated = Vec::with_capacity(paths.len());
         let mut inner_gradients = Vec::with_capacity(paths.len());
-        for (gradient, previous) in gradients.into_parameters().zip(accumulated_gradients.into_parameters()) {
+        let pairs = gradients.into_parameters().zip(accumulated_gradients.into_parameters());
+        for (path, (gradient, previous)) in paths.iter().zip(pairs) {
             let data_type = gradient.r#type().data_type();
-            let statistic_type = statistic_data_type(update_data_type(&previous, &gradient)?);
+            let statistic_type =
+                statistic_data_type(promote_pair(path, ("accumulated gradient", &previous), ("gradient", &gradient))?);
             let gradient = convert_to(&gradient, statistic_type)?;
             let accumulator = convert_to(&previous, statistic_type)?;
 
@@ -562,10 +550,12 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut accumulated = Vec::with_capacity(paths.len());
-        for (gradient, accumulator) in gradients.into_parameters().zip(state.accumulated_updates.into_parameters()) {
+        let pairs = gradients.into_parameters().zip(state.accumulated_updates.into_parameters());
+        for (path, (gradient, accumulator)) in paths.iter().zip(pairs) {
             let data_type = gradient.r#type().data_type();
             let accumulator_type = accumulator.r#type().data_type();
-            let statistic_type = statistic_data_type(update_data_type(&accumulator, &gradient)?);
+            let statistic_type =
+                statistic_data_type(promote_pair(path, ("accumulated update", &accumulator), ("gradient", &gradient))?);
             let gradient = convert_to(&gradient, statistic_type)?;
             let zero = gradient.fill_like(0f64)?;
             let previous = reset.select(&zero, &convert_to(&accumulator, statistic_type)?)?;
@@ -670,18 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_steps_with_every_k_schedule() {
-        // Zero at the start of a schedule must still advance the gradient count.
-        let schedule = LinearSchedule::new(0.0, 2.0, 1).unwrap();
-        let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 2).unwrap().with_every_k_schedule(schedule);
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[1.0], &[2.0], &[4.0]]),
-            vec![vec![1.0], vec![0.0], vec![3.0]],
-        );
-    }
-
-    #[test]
-    fn test_multi_steps_with_every_k_schedule_invalid_length() {
+    fn test_multi_steps_scheduled_invalid_length() {
         /// Produces a runtime NaN without passing an invalid constant through a built-in schedule constructor.
         struct InvalidLength;
 
@@ -698,6 +677,17 @@ mod tests {
         // The first integer outside the supported range must fall back before conversion to `i32`.
         let optimizer = MultiSteps::scheduled(scale, 2_147_483_648.0);
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0]]), vec![vec![2.0]]);
+    }
+
+    #[test]
+    fn test_multi_steps_scheduled_starts_at_zero() {
+        // Zero at the start of a schedule must still advance the gradient count.
+        let schedule = LinearSchedule::new(0.0, 2.0, 1).unwrap();
+        let optimizer = MultiSteps::scheduled(Scale::new(1.0).unwrap(), schedule);
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[1.0], &[2.0], &[4.0]]),
+            vec![vec![1.0], vec![0.0], vec![3.0]],
+        );
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub mod masking;
 pub mod partition;
 
 pub use chain::Chain;
-pub use masking::{Freeze, LeafPath, Masked, MaskedState, SelectedLeaves};
+pub use masking::{Freeze, Masked, MaskedState, SelectedLeaves};
 pub use partition::{Partition, PartitionState, SelectiveTransform};
 
 // TODO(eaplatanios): Review this module.

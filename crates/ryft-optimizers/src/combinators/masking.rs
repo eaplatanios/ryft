@@ -1,128 +1,67 @@
 //! Apply an optimizer to part of a model and pass the remaining updates through unchanged.
 //!
 //! [`Masked`] selects parameters by path and collects them in a [`SelectedLeaves`] map. The wrapped optimizer sees only
-//! that map, so it keeps statistics only for the selected leaves. Each [`LeafPath`] key records where the result
+//! that map, so it keeps statistics only for the selected leaves. Each [`ParameterPath`] key records where the result
 //! belongs in the original model.
 //!
 //! [`Freeze`] wraps [`SetToZero`] to zero the selected updates. Place it last in a chain if later transformations such
 //! as weight decay could change a zero update.
 
-use std::collections::btree_map::{Entry, IntoIter, IntoValues, Iter, IterMut, Values, ValuesMut};
-use std::collections::{BTreeMap, HashSet};
-use std::fmt::{Debug, Display};
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 use std::iter::Map;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
+use indexmap::map::{Entry, IntoIter, IntoValues, Iter, IterMut, Values, ValuesMut};
 use ryft_core::{Parameter, ParameterError, ParameterPath, Parameterized, ParameterizedFamily, Placeholder};
 
 use crate::macros::parameterized_state;
 use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments, validate_leaf_count, validate_path};
 
+use self::routing::Selection;
+
 // TODO(eaplatanios): Review this module.
 
-/// The original [`ParameterPath`] of a leaf in a [`SelectedLeaves`] map. [`Masked`] uses the path as the key so that a
-/// statistic can be traced back to its parameter. Both [`Debug`] and [`Display`] print the path as it appears in the
-/// model, for example `$.weights`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LeafPath(ParameterPath);
+/// Parameters or gradients that [`Masked`] or [`Partition`](crate::Partition) passes to one optimizer. The selection
+/// visits leaves in model traversal order. When collecting a selection, provide the leaves in the order to visit them.
+///
+/// [`Parameterized`] exposes the original path segments directly so nested masks, decay rules and dimension
+/// selectors can use the same paths as the model. A selected root parameter contributes no suffix to a statistic path.
+///
+/// Collect `(ParameterPath, parameter)` pairs to build a selection. A duplicate path replaces its earlier value.
+/// [`Masked`] and [`Partition`](crate::Partition) reject duplicate selected paths.
+#[derive(Clone, Debug)]
+pub struct SelectedLeaves<P>(IndexMap<ParameterPath, P>);
 
-impl LeafPath {
-    /// Creates a new [`LeafPath`] for the leaf at `path`.
-    #[inline]
-    pub fn new(path: ParameterPath) -> Self {
-        Self(path)
-    }
-
-    /// Returns the path of the leaf that this key refers to.
-    #[inline]
-    pub fn path(&self) -> &ParameterPath {
-        &self.0
+impl<P: PartialEq> PartialEq for SelectedLeaves<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
 }
 
-impl Debug for LeafPath {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
+impl<P: Eq> Eq for SelectedLeaves<P> {}
+
+impl<P: Hash> Hash for SelectedLeaves<P> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for entry in self {
+            entry.hash(state);
+        }
     }
 }
-
-impl Display for LeafPath {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-/// Parameters or gradients that [`Masked`] or [`Partition`](crate::Partition) passes to one optimizer. The map visits
-/// leaves in [`LeafPath`] order, which can differ from their order in the original model.
-///
-/// Each key stores a complete path. [`Parameterized`] exposes the segments of that path directly so nested masks,
-/// decay rules and dimension selectors can inspect exactly the paths of the original model. A plain [`BTreeMap`]
-/// would format the entire key as a single map segment.
-///
-/// Collect `(LeafPath, parameter)` pairs to build a selection. As with [`BTreeMap`], collecting duplicate keys
-/// keeps one value. [`Masked`] and [`Partition`](crate::Partition) reject duplicate selected paths before updating.
-///
-/// # Loading Earlier Checkpoints
-///
-/// Selected statistics now use the original model path as a suffix. For example, `$.inner_state.trace[$.weights]`
-/// becomes `$.inner_state.trace.weights`. A selected root parameter contributes no suffix. For each affected
-/// statistic, rebuild the old key from the typed suffix, wrapping it once for each enclosing selection in the old
-/// optimizer. Leave unrelated names, including step counts, unchanged.
-///
-/// This example restores the trace of two nested masks. With `ryft-checkpoints`, pass the same closure to
-/// `ryft_checkpoints::ParameterizedOptions::with_names` to map requested paths to stored names when loading.
-/// Verify that the masks still select the same parameters before resuming the run.
-///
-/// ```rust
-/// use std::collections::BTreeMap;
-///
-/// use ryft_core::{Array, ParameterPath, Parameterized};
-/// use ryft_optimizers::{LeafPath, Masked, MaskedState, Optimizer, Trace, UpdateArguments};
-///
-/// # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
-/// let prefix = ParameterPath::root().field("inner_state").field("inner_state").field("trace");
-/// let stored_name = move |path: &ParameterPath| {
-///     if !prefix.is_prefix_of(path) {
-///         return path.to_string();
-///     }
-///
-///     let suffix = path
-///         .segments()
-///         .skip(prefix.len())
-///         .cloned()
-///         .fold(ParameterPath::root(), ParameterPath::with_segment);
-///     let outer = ParameterPath::root().key(LeafPath::new(suffix));
-///     prefix.clone().key(LeafPath::new(outer)).to_string()
-/// };
-///
-/// let optimizer = Masked::new(Masked::new(Trace::new(0.5)?, |_| true), |_| true);
-/// let root = optimizer.initialize(&Array::scalar(0f32)?)?;
-/// assert_eq!(stored_name(&root.parameter_paths().next().unwrap()), "$.inner_state.inner_state.trace[$[$]]");
-///
-/// let parameters = (Array::scalar(0f32)?,);
-/// let state = optimizer.initialize(&parameters)?;
-/// let path = state.parameter_paths().next().unwrap();
-/// let checkpoint = BTreeMap::from([("$.inner_state.inner_state.trace[$[$.0]]", Array::scalar(4f32)?)]);
-/// let trace = checkpoint[stored_name(&path).as_str()].clone();
-/// let restored = MaskedState::from_named_parameters(state.parameter_structure(), [(path, trace)])?;
-/// let (updates, _) = optimizer.update(parameters.clone(), restored, &parameters, &UpdateArguments::new())?;
-/// assert_eq!(updates.0, Array::scalar(2f32)?);
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SelectedLeaves<P>(BTreeMap<LeafPath, P>);
 
 impl<P> SelectedLeaves<P> {
     /// Creates an empty selection.
     pub fn new() -> Self {
-        Self(BTreeMap::new())
+        Self(IndexMap::new())
     }
 
     /// Inserts one selected parameter, rejecting ambiguous paths before they overwrite a parameter.
-    pub(super) fn insert_parameter(&mut self, path: LeafPath, parameter: &P) -> Result<(), OptimizerError>
+    pub(super) fn insert_parameter(&mut self, path: ParameterPath, parameter: &P) -> Result<(), OptimizerError>
     where
         P: Clone,
     {
@@ -136,6 +75,20 @@ impl<P> SelectedLeaves<P> {
             }
         }
     }
+
+    /// Clones the selected parameters and rejects duplicate paths.
+    fn select<S: Parameterized<P>>(structure: &S, mask: impl Fn(&ParameterPath) -> bool) -> Result<Self, OptimizerError>
+    where
+        P: Clone + Parameter,
+    {
+        let mut selected = Self::new();
+        for (path, parameter) in structure.named_parameters() {
+            if mask(&path) {
+                selected.insert_parameter(path, parameter)?;
+            }
+        }
+        Ok(selected)
+    }
 }
 
 impl<P> Default for SelectedLeaves<P> {
@@ -145,7 +98,7 @@ impl<P> Default for SelectedLeaves<P> {
 }
 
 impl<P> Deref for SelectedLeaves<P> {
-    type Target = BTreeMap<LeafPath, P>;
+    type Target = IndexMap<ParameterPath, P>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -158,33 +111,33 @@ impl<P> DerefMut for SelectedLeaves<P> {
     }
 }
 
-impl<P> FromIterator<(LeafPath, P)> for SelectedLeaves<P> {
-    fn from_iter<I: IntoIterator<Item = (LeafPath, P)>>(parameters: I) -> Self {
+impl<P> FromIterator<(ParameterPath, P)> for SelectedLeaves<P> {
+    fn from_iter<I: IntoIterator<Item = (ParameterPath, P)>>(parameters: I) -> Self {
         Self(parameters.into_iter().collect())
     }
 }
 
 impl<P> IntoIterator for SelectedLeaves<P> {
-    type Item = (LeafPath, P);
-    type IntoIter = IntoIter<LeafPath, P>;
+    type Item = (ParameterPath, P);
+    type IntoIter = IntoIter<ParameterPath, P>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }
 }
 
-impl<'a, P> IntoIterator for &'a SelectedLeaves<P> {
-    type Item = (&'a LeafPath, &'a P);
-    type IntoIter = Iter<'a, LeafPath, P>;
+impl<'o, P> IntoIterator for &'o SelectedLeaves<P> {
+    type Item = (&'o ParameterPath, &'o P);
+    type IntoIter = Iter<'o, ParameterPath, P>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-impl<'a, P> IntoIterator for &'a mut SelectedLeaves<P> {
-    type Item = (&'a LeafPath, &'a mut P);
-    type IntoIter = IterMut<'a, LeafPath, P>;
+impl<'o, P> IntoIterator for &'o mut SelectedLeaves<P> {
+    type Item = (&'o ParameterPath, &'o mut P);
+    type IntoIter = IterMut<'o, ParameterPath, P>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
@@ -200,23 +153,23 @@ impl<P: Parameter> Parameterized<P> for SelectedLeaves<P> {
     type To<T: Parameter> = SelectedLeaves<T>;
     type ParameterStructure = SelectedLeaves<Placeholder>;
     type ParameterIterator<'t, T: 't + Parameter>
-        = Values<'t, LeafPath, T>
+        = Values<'t, ParameterPath, T>
     where
         Self: 't;
     type ParameterIteratorMut<'t, T: 't + Parameter>
-        = ValuesMut<'t, LeafPath, T>
+        = ValuesMut<'t, ParameterPath, T>
     where
         Self: 't;
-    type ParameterIntoIterator<T: Parameter> = IntoValues<LeafPath, T>;
+    type ParameterIntoIterator<T: Parameter> = IntoValues<ParameterPath, T>;
     type NamedParameterIterator<'t, T: 't + Parameter>
-        = Map<Iter<'t, LeafPath, T>, fn((&'t LeafPath, &'t T)) -> (ParameterPath, &'t T)>
+        = Map<Iter<'t, ParameterPath, T>, fn((&'t ParameterPath, &'t T)) -> (ParameterPath, &'t T)>
     where
         Self: 't;
     type NamedParameterIteratorMut<'t, T: 't + Parameter>
-        = Map<IterMut<'t, LeafPath, T>, fn((&'t LeafPath, &'t mut T)) -> (ParameterPath, &'t mut T)>
+        = Map<IterMut<'t, ParameterPath, T>, fn((&'t ParameterPath, &'t mut T)) -> (ParameterPath, &'t mut T)>
     where
         Self: 't;
-    type NamedParameterIntoIterator<T: Parameter> = Map<IntoIter<LeafPath, T>, fn((LeafPath, T)) -> (ParameterPath, T)>;
+    type NamedParameterIntoIterator<T: Parameter> = IntoIter<ParameterPath, T>;
 
     fn parameter_count(&self) -> usize {
         self.len()
@@ -239,24 +192,24 @@ impl<P: Parameter> Parameterized<P> for SelectedLeaves<P> {
     }
 
     fn named_parameters(&self) -> Self::NamedParameterIterator<'_, P> {
-        self.iter().map(|(key, parameter)| (key.0.clone(), parameter))
+        self.iter().map(|(key, parameter)| (key.clone(), parameter))
     }
 
     fn named_parameters_mut(&mut self) -> Self::NamedParameterIteratorMut<'_, P> {
-        self.iter_mut().map(|(key, parameter)| (key.0.clone(), parameter))
+        self.iter_mut().map(|(key, parameter)| (key.clone(), parameter))
     }
 
     fn into_named_parameters(self) -> Self::NamedParameterIntoIterator<P> {
-        self.0.into_iter().map(|(key, parameter)| (key.0, parameter))
+        self.0.into_iter()
     }
 
     fn paths(&self) -> Vec<ParameterPath> {
-        // Shared ancestors occur once, even when their leaves are separated in map order.
+        // Emit each ancestor on its first visit so the leaf paths keep their map order.
         let mut paths = vec![ParameterPath::root()];
         let mut visited = HashSet::new();
         for key in self.keys() {
             let mut path = ParameterPath::root();
-            for segment in key.path().segments() {
+            for segment in key.segments() {
                 path = path.with_segment(segment.clone());
                 if visited.insert(path.clone()) {
                     paths.push(path.clone());
@@ -310,7 +263,8 @@ impl<P: Parameter, S> MaskedState<P, S> {
 /// The inner optimizer receives [`SelectedLeaves`] maps of parameters and gradients. [`MaskedState`] stores statistics
 /// only for these leaves. Every nested rule sees the original paths, including a root path. An empty selection
 /// fails at initialization if the inner optimizer needs a leaf to create a step count. The inner optimizer validates
-/// the shapes of selected arrays. Unselected updates pass through without shape checks until [`crate::apply_updates`].
+/// the shapes of selected arrays. Unselected updates pass through without shape checks until
+/// [`apply_updates`](crate::apply_updates).
 ///
 /// If [`UpdateArguments`] includes gradients, the inner optimizer receives only the selected ones. A trial objective
 /// still evaluates the whole model. It changes only the selected parameters and holds the others fixed. If it returns
@@ -342,102 +296,6 @@ impl<O> Masked<O> {
     pub fn selects(&self, path: &ParameterPath) -> bool {
         (self.mask)(path)
     }
-
-    /// Initializes the wrapped optimizer on the parameters routed to this group.
-    pub(super) fn initialize_selected<P: Parameter>(
-        &self,
-        parameters: &SelectedLeaves<P>,
-    ) -> Result<MaskedState<P, O::State<SelectedLeaves<P>>>, OptimizerError>
-    where
-        O: Optimizer<P>,
-    {
-        Ok(MaskedState { inner_state: self.inner.initialize(parameters)?, leaf: PhantomData })
-    }
-
-    /// Updates one group and writes the result back into the corresponding gradient slots.
-    pub(super) fn update_selected<P: Clone + Parameter, S: Parameterized<P>>(
-        &self,
-        selection: Selection<'_, P>,
-        state: MaskedState<P, O::State<SelectedLeaves<P>>>,
-        parameters: &S,
-        arguments: &UpdateArguments<'_, P, S>,
-    ) -> Result<MaskedState<P, O::State<SelectedLeaves<P>>>, OptimizerError>
-    where
-        O: Optimizer<P>,
-    {
-        let Selection { parameters: selected_parameters, gradients: selected_gradients, destinations } = selection;
-
-        // The objective expects the full model. Rebuild it for each trial with the unselected leaves held fixed.
-        let candidate = &|selected: &SelectedLeaves<P>| -> Result<S, OptimizerError> {
-            let values = parameters.named_parameters().map(|(path, parameter)| {
-                let path = LeafPath(path);
-                if selected_parameters.contains_key(&path) {
-                    selected.get(&path).cloned().ok_or_else(|| OptimizerError::StructureMismatch {
-                        message: format!("expected the selected leaves to contain the leaf at `{path}`"),
-                    })
-                } else {
-                    Ok(parameter.clone())
-                }
-            });
-            Ok(S::from_parameters(parameters.parameter_structure(), values.collect::<Result<Vec<_>, _>>()?)?)
-        };
-
-        // Forward only callbacks the caller supplied. Each trial varies just this group's parameters.
-        let selected_objective = arguments
-            .objective()
-            .map(|objective| move |selected: &SelectedLeaves<P>| objective(&candidate(selected)?));
-        let selected_value_and_gradient = arguments.value_and_gradient_function().map(|objective| {
-            let selection = &selected_parameters;
-            move |selected: &SelectedLeaves<P>| {
-                let (value, gradients) = objective(&candidate(selected)?)?;
-                Ok((value, Self::select(&gradients, |path| selection.contains_key(path))?))
-            }
-        });
-        let selected_argument_gradients = arguments
-            .gradients()
-            .map(|gradients| Self::select(gradients, |path| selected_parameters.contains_key(path)))
-            .transpose()?;
-
-        let mut selected_arguments = UpdateArguments::new();
-        if let Some(value) = arguments.value() {
-            selected_arguments = selected_arguments.with_value(value);
-        }
-        if let Some(gradients) = &selected_argument_gradients {
-            selected_arguments = selected_arguments.with_gradients(gradients);
-        }
-        if let Some(objective) = &selected_objective {
-            selected_arguments = selected_arguments.with_objective(objective);
-        }
-        if let Some(objective) = &selected_value_and_gradient {
-            selected_arguments = selected_arguments.with_value_and_gradient_function(objective);
-        }
-
-        let (mut selected_updates, inner_state) =
-            self.inner
-                .update(selected_gradients, state.inner_state, &selected_parameters, &selected_arguments)?;
-        validate_leaf_count("updates", destinations.len(), selected_updates.len())?;
-        for (path, destination) in destinations {
-            *destination = selected_updates.remove(&path).ok_or_else(|| OptimizerError::StructureMismatch {
-                message: format!("expected the selected leaves to contain the leaf at `{path}`"),
-            })?;
-        }
-        Ok(MaskedState { inner_state, leaf: PhantomData })
-    }
-
-    /// Clones the selected parameters and rejects duplicate paths.
-    fn select<P: Clone + Parameter, S: Parameterized<P>>(
-        structure: &S,
-        mask: impl Fn(&LeafPath) -> bool,
-    ) -> Result<SelectedLeaves<P>, OptimizerError> {
-        let mut selected = SelectedLeaves::new();
-        for (path, parameter) in structure.named_parameters() {
-            let path = LeafPath(path);
-            if mask(&path) {
-                selected.insert_parameter(path, parameter)?;
-            }
-        }
-        Ok(selected)
-    }
 }
 
 impl Masked<SetToZero> {
@@ -460,8 +318,8 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
     type State<S: Parameterized<P>> = MaskedState<P, O::State<SelectedLeaves<P>>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let selected = Self::select(parameters, |path| self.selects(path.path()))?;
-        self.initialize_selected(&selected)
+        let selected = SelectedLeaves::select(parameters, |path| self.selects(path))?;
+        Ok(MaskedState { inner_state: self.inner.initialize(&selected)?, leaf: PhantomData })
     }
 
     fn update<S: Parameterized<P>>(
@@ -476,8 +334,8 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
             Ok(self.selects(path).then_some(0))
         })?;
 
-        let state = self.update_selected(selection, state, parameters, arguments)?;
-        Ok((gradients, state))
+        let inner_state = selection.update(&self.inner, state.inner_state, parameters, arguments)?;
+        Ok((gradients, MaskedState { inner_state, leaf: PhantomData }))
     }
 }
 
@@ -485,51 +343,114 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
 /// supply the mask.
 pub type Freeze = Masked<SetToZero>;
 
-/// Inputs for one optimizer and the original gradient slots that will receive its updates. Separate destinations
-/// let each group run in map order without requiring the model to visit parameters in the same order.
-pub(super) struct Selection<'a, P> {
-    /// Parameters selected for this group.
-    parameters: SelectedLeaves<P>,
+pub(super) mod routing {
+    use super::*;
 
-    /// Gradients at the selected paths.
-    gradients: SelectedLeaves<P>,
+    /// Inputs for one optimizer and the original gradient slots that will receive its updates.
+    pub struct Selection<'o, P> {
+        /// Parameters selected for this group.
+        parameters: SelectedLeaves<P>,
 
-    /// Mutable slots in the caller's gradient structure, in the original traversal order.
-    destinations: Vec<(LeafPath, &'a mut P)>,
-}
+        /// Gradients at the selected paths.
+        gradients: SelectedLeaves<P>,
 
-impl<'a, P: Clone + Parameter> Selection<'a, P> {
-    /// Creates an empty group before routing the parameters.
-    pub(super) fn new() -> Self {
-        Self { parameters: SelectedLeaves::new(), gradients: SelectedLeaves::new(), destinations: Vec::new() }
+        /// Mutable slots in the caller's gradient structure, in the original traversal order.
+        destinations: Vec<(ParameterPath, &'o mut P)>,
     }
 
-    /// Visits both structures once. Each path goes to at most one group and the remaining updates pass through.
-    pub(super) fn route<S: Parameterized<P>>(
-        groups: &mut [Self],
-        gradients: &'a mut S,
-        parameters: &S,
-        group_index: impl Fn(&ParameterPath) -> Result<Option<usize>, OptimizerError>,
-    ) -> Result<(), OptimizerError> {
-        validate_leaf_count("parameters", gradients.parameter_count(), parameters.parameter_count())?;
-        let pairs = gradients.named_parameters_mut().zip(parameters.named_parameters());
-        for (index, ((path, gradient), (actual, parameter))) in pairs.enumerate() {
-            validate_path("parameters", index, &path, &actual)?;
-            if let Some(group) = group_index(&path)? {
-                let selection = &mut groups[group];
-                let key = LeafPath(path);
-                selection.parameters.insert_parameter(key.clone(), parameter)?;
-                selection.gradients.insert(LeafPath(actual), gradient.clone());
-                selection.destinations.push((key, gradient));
-            }
+    impl<'o, P: Clone + Parameter> Selection<'o, P> {
+        /// Creates an empty group before routing the parameters.
+        pub(in crate::combinators) fn new() -> Self {
+            Self { parameters: SelectedLeaves::new(), gradients: SelectedLeaves::new(), destinations: Vec::new() }
         }
-        Ok(())
+
+        /// Visits both structures once. Each path goes to at most one group and the remaining updates pass through.
+        pub(in crate::combinators) fn route<S: Parameterized<P>>(
+            groups: &mut [Self],
+            gradients: &'o mut S,
+            parameters: &S,
+            group_index: impl Fn(&ParameterPath) -> Result<Option<usize>, OptimizerError>,
+        ) -> Result<(), OptimizerError> {
+            validate_leaf_count("parameters", gradients.parameter_count(), parameters.parameter_count())?;
+            let pairs = gradients.named_parameters_mut().zip(parameters.named_parameters());
+            for (index, ((path, gradient), (actual, parameter))) in pairs.enumerate() {
+                validate_path("parameters", index, &path, &actual)?;
+                if let Some(group) = group_index(&path)? {
+                    let selection = &mut groups[group];
+                    selection.parameters.insert_parameter(path.clone(), parameter)?;
+                    selection.gradients.insert(actual, gradient.clone());
+                    selection.destinations.push((path, gradient));
+                }
+            }
+            Ok(())
+        }
+
+        /// Updates one group and writes the result back into the corresponding gradient slots.
+        pub(in crate::combinators) fn update<S: Parameterized<P>, O: Optimizer<P>>(
+            self,
+            optimizer: &O,
+            state: O::State<SelectedLeaves<P>>,
+            parameters: &S,
+            arguments: &UpdateArguments<'_, P, S>,
+        ) -> Result<O::State<SelectedLeaves<P>>, OptimizerError> {
+            let Selection { parameters: selected_parameters, gradients: selected_gradients, destinations } = self;
+
+            // The objective expects the full model. Rebuild it for each trial with the unselected leaves held fixed.
+            let candidate = &|selected: &SelectedLeaves<P>| -> Result<S, OptimizerError> {
+                let values = parameters.named_parameters().map(|(path, parameter)| {
+                    if selected_parameters.contains_key(&path) {
+                        selected.get(&path).cloned().ok_or_else(|| OptimizerError::StructureMismatch {
+                            message: format!("expected the selected leaves to contain the leaf at `{path}`"),
+                        })
+                    } else {
+                        Ok(parameter.clone())
+                    }
+                });
+                Ok(S::from_parameters(parameters.parameter_structure(), values.collect::<Result<Vec<_>, _>>()?)?)
+            };
+
+            // Forward only callbacks the caller supplied. Each trial varies just this group's parameters.
+            let selected_objective = arguments
+                .objective()
+                .map(|objective| move |selected: &SelectedLeaves<P>| objective(&candidate(selected)?));
+            let selected_value_and_gradient = arguments.value_and_gradient_function().map(|objective| {
+                let selection = &selected_parameters;
+                move |selected: &SelectedLeaves<P>| {
+                    let (value, gradients) = objective(&candidate(selected)?)?;
+                    Ok((value, SelectedLeaves::select(&gradients, |path| selection.contains_key(path))?))
+                }
+            });
+
+            let selected_argument_gradients = arguments
+                .gradients()
+                .map(|gradients| SelectedLeaves::select(gradients, |path| selected_parameters.contains_key(path)))
+                .transpose()?;
+
+            let selected_arguments = UpdateArguments {
+            backtracking: None, zoom: None,
+                value: arguments.value(),
+                gradients: selected_argument_gradients.as_ref(),
+                objective: selected_objective.as_ref().map(|objective| objective as _),
+                value_and_gradient_function: selected_value_and_gradient.as_ref().map(|objective| objective as _),
+            };
+
+            let (mut selected_updates, state) =
+                optimizer.update(selected_gradients, state, &selected_parameters, &selected_arguments)?;
+            validate_leaf_count("updates", destinations.len(), selected_updates.len())?;
+            for (path, destination) in destinations {
+                *destination =
+                    selected_updates.swap_remove(&path).ok_or_else(|| OptimizerError::StructureMismatch {
+                        message: format!("expected the selected leaves to contain the leaf at `{path}`"),
+                    })?;
+            }
+            Ok(state)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Add, Array, Mul, Reduce, ReductionKind};
@@ -541,40 +462,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_leaf_path_new() {
-        let path = ParameterPath::root().field("weights");
-        let leaf_path = LeafPath::new(path.clone());
-        assert_eq!(leaf_path.path(), &path);
-        assert_eq!(format!("{leaf_path:?}"), "$.weights");
-        assert_eq!(leaf_path.to_string(), "$.weights");
-
-        let leaves = HashMap::from([(leaf_path.clone(), 1)]);
-        assert_eq!(leaves.get(&LeafPath::new(path)), Some(&1));
-        assert_ne!(leaf_path, LeafPath::new(ParameterPath::root().field("bias")));
-    }
-
-    #[test]
     fn test_selected_leaves_new() {
         let mut selected = SelectedLeaves::new();
         let root = ParameterPath::root();
         assert_eq!(selected.paths(), vec![root.clone()]);
 
-        selected.insert(LeafPath::new(root.clone()), 7i32);
+        selected.insert(root.clone(), 7i32);
         assert_eq!(selected.paths(), vec![root.clone()]);
         assert_eq!(selected.parameter_paths().collect::<Vec<_>>(), vec![root]);
     }
 
     #[test]
     fn test_selected_leaves_from_iter() {
-        let first = LeafPath::new(ParameterPath::root().index(0));
-        let second = LeafPath::new(ParameterPath::root().index(1));
+        let first = ParameterPath::root().index(0);
+        let second = ParameterPath::root().index(1);
         let mut selected = SelectedLeaves::from_iter([(second.clone(), 1), (first.clone(), 2)]);
-        assert_eq!((&selected).into_iter().collect::<Vec<_>>(), vec![(&first, &2), (&second, &1)]);
+        assert_eq!((&selected).into_iter().collect::<Vec<_>>(), vec![(&second, &1), (&first, &2)]);
 
         for (_, parameter) in &mut selected {
             *parameter += 1;
         }
-        assert_eq!(selected.into_iter().collect::<Vec<_>>(), vec![(first, 3), (second, 2)]);
+        assert_eq!(selected.into_iter().collect::<Vec<_>>(), vec![(second, 2), (first, 3)]);
     }
 
     #[test]
@@ -585,26 +493,27 @@ mod tests {
         let other = ParameterPath::root().field("other");
         let second = other.clone().tuple_index(0);
         let third = parent.clone().tuple_index(1);
-        selected.insert(LeafPath::new(third.clone()), 3i32);
-        selected.insert(LeafPath::new(second.clone()), 2i32);
-        selected.insert(LeafPath::new(first.clone()), 1i32);
+        selected.insert(first.clone(), 1i32);
+        selected.insert(third.clone(), 3i32);
+        selected.insert(second.clone(), 2i32);
 
-        // Map order visits the two tuple elements of `layer` on either side of the element of `other`.
+        // The two tuple elements of the first field stay together even though the last path segments differ.
         assert_eq!(
             selected.paths(),
-            vec![ParameterPath::root(), parent, first.clone(), other, second.clone(), third.clone()],
+            vec![ParameterPath::root(), parent, first.clone(), third.clone(), other, second.clone()],
         );
-        assert_eq!(selected.parameter_paths().collect::<Vec<_>>(), vec![first.clone(), second.clone(), third.clone()]);
-        assert_eq!(selected.parameters().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(selected.parameter_paths().collect::<Vec<_>>(), vec![first.clone(), third.clone(), second.clone()]);
+        assert_eq!(selected.parameters().copied().collect::<Vec<_>>(), vec![1, 3, 2]);
 
         for (path, parameter) in selected.named_parameters_mut() {
             if path == first {
                 *parameter = 4;
             }
         }
+
         let structure = selected.parameter_structure();
         let named = selected.clone().into_named_parameters().collect::<Vec<_>>();
-        assert_eq!(named, vec![(first, 4), (second, 2), (third, 3)]);
+        assert_eq!(named, vec![(first, 4), (third, 3), (second, 2)]);
         assert_eq!(SelectedLeaves::from_named_parameters(structure.clone(), named), Ok(selected));
         assert_eq!(
             SelectedLeaves::from_parameters(structure, [1i32]),
@@ -621,15 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_debug() {
-        let masked = Masked::new(Trace::new(0.5).unwrap(), |_| true);
-        assert_eq!(
-            format!("{masked:?}"),
-            "Masked { inner: Trace { decay: 0.5, nesterov: false, accumulator_data_type: None }, .. }",
-        );
-    }
-
-    #[test]
     fn test_masked_freeze() {
         // Frozen leaves get zero updates and all other updates pass through unchanged.
         let freeze = Masked::freeze(|path| path == &ParameterPath::root().tuple_index(0));
@@ -643,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_freeze_reference_trajectory() {
+    fn test_masked_freeze_reference_values() {
         // Optax 9ecde04b: `optax.chain(optax.sgd(0.1), optax.transforms.freeze({'bias': True, 'weights': False}))`.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.0, 0.0, 0.0, -0.040000003, 0.010000001, -0.020000001, 0.030000001, -0.05, 0.060000002],
@@ -657,10 +557,28 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_debug() {
+        let masked = Masked::new(Trace::new(0.5).unwrap(), |_| true);
+        assert_eq!(
+            format!("{masked:?}"),
+            "Masked { inner: Trace { decay: 0.5, nesterov: false, accumulator_data_type: None }, .. }",
+        );
+    }
+
+    #[test]
     fn test_masked_initialize() {
         // The state of the wrapped optimizer holds statistics for the selected leaves only, named by their paths.
         let masked = Masked::new(Trace::new(0.5).unwrap(), |path| path == &ParameterPath::root().key("weights"));
         assert_eq!(state_paths(&masked), vec!["$.inner_state.trace[\"weights\"]"]);
+
+        let masked = Masked::new(Trace::new(0.5).unwrap(), |_| true);
+        let scalar = Array::scalar(0f32).unwrap();
+        let parameters = ((scalar.clone(), scalar.clone()), scalar);
+        let state = masked.initialize(&parameters).unwrap();
+        assert_eq!(
+            state.parameter_paths().map(|path| path.to_string()).collect::<Vec<_>>(),
+            vec!["$.inner_state.trace.0.0", "$.inner_state.trace.0.1", "$.inner_state.trace.1"],
+        );
 
         let masked = Masked::new(ScaleBySchedule::new(1.0f64), |_| false);
         assert!(matches!(
@@ -714,6 +632,20 @@ mod tests {
             masked.update(gradients, state, &parameters, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `trace` to be 0 but got 1",
+        ));
+    }
+
+    #[test]
+    fn test_masked_update_mismatched_paths() {
+        let masked = Masked::freeze(|_| true);
+        let parameters = BTreeMap::from([("weights", Array::scalar(1f32).unwrap())]);
+        let gradients = BTreeMap::from([("bias", Array::scalar(2f32).unwrap())]);
+        let state = masked.initialize(&parameters).unwrap();
+
+        assert!(matches!(
+            masked.update(gradients, state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected leaf 0 of `parameters` to have the path `$[\"bias\"]` but got `$[\"weights\"]`",
         ));
     }
 

@@ -17,24 +17,25 @@ ready-made optimizer such as `AdamW` or chain transformations to clip gradients,
 learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
 
 The design takes inspiration from [Optax](https://optax.readthedocs.io/en/latest/). The optimizer defines the update
-rule and the caller keeps the state. Each step takes the gradients, the previous state and the current parameters. It
-returns the changes to apply to those parameters and the state to use on the next step.
+rule and you keep the state. Choose `Sgd` for a simple descent step, `Adam` for adaptive scaling or `Lbfgs` for
+limited-memory quasi-Newton updates. Use `Masked` to apply a rule to selected parameters, `Partition` to train
+groups with different rules and `MultiSteps` to accumulate gradients across batches.
 
 ## Example
 
 Start with the vector `[0, 1]` and minimize the sum of `(x - 3)²` over its elements. The loss reaches zero at `[3, 3]`.
-Disable weight decay so that `AdamW` will not pull the parameters toward zero as they approach the target.
+Use `Adam` with a constant learning rate of `0.1`.
 
 Ryft includes `ryft::optimizers` by default. This example uses only host arrays, so you can skip XLA and checkpointing.
 Run `cargo add ryft --no-default-features --features optimizers` in a Cargo project, put the following code in
 `src/main.rs` and run `cargo run`.
 
 ```rust
-use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
+use ryft::optimizers::{Adam, Optimizer, UpdateArguments, apply_updates};
 use ryft::{Array, Reduce, differentiate_at};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
+    let optimizer = Adam::new(0.1);
     let mut parameters = Array::vector(vec![0.0f32, 1.0])?;
     let mut state = optimizer.initialize(&parameters)?;
 
@@ -59,7 +60,7 @@ The program prints two values close to `3`. To see how they get there, change `0
 approximately its own magnitude. The learning rate then sets the size of the change.
 
 `update` returns both the signed changes and `next_state`. Pass the changes to `apply_updates`, which adds them to the
-parameters. Pass `next_state` to the next call to `update` so AdamW can use its running estimates of the gradients and
+parameters. Pass `next_state` to the next call to `update` so Adam can use its running estimates of the gradients and
 their squares, along with the step counts. Initializing the state inside the loop would discard that history on every
 iteration.
 

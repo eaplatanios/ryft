@@ -112,17 +112,9 @@ impl<Sc: Schedule> Lamb<Sc> {
         }
     }
 
-    /// Replaces the entire [`ScaleByAdam`] configuration, including the decay rates and both stabilizers. A fresh
-    /// [`ScaleByAdam`] changes the denominator offset from LAMB's `1e-6` to `1e-8`. To preserve the current settings,
-    /// start from the existing configuration.
-    ///
-    /// ```rust
-    /// # use ryft_optimizers::Lamb;
-    /// let optimizer = Lamb::new(0.1);
-    /// let adam = optimizer.adam().clone().with_nesterov(true);
-    /// let optimizer = optimizer.with_adam(adam);
-    /// assert_eq!(optimizer.adam().epsilon(), 1e-6);
-    /// ```
+    /// Replaces the entire [`ScaleByAdam`] configuration. [`ScaleByAdam::new`] sets the denominator offset to `1e-8`,
+    /// while [`Lamb::new`] sets it to `1e-6`. To retain LAMB's offset when enabling Nesterov momentum, pass
+    /// `optimizer.adam().clone().with_nesterov(true)`.
     #[inline]
     pub fn with_adam(mut self, adam: ScaleByAdam) -> Self {
         self.adam = adam;
@@ -341,7 +333,7 @@ impl<Sc: Schedule> Lars<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `momentum` is not finite.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
-        self.momentum = Trace::for_momentum(momentum)?.with_nesterov(self.momentum.nesterov());
+        self.momentum = Trace::new_with_decay_name("momentum", momentum)?.with_nesterov(self.momentum.nesterov());
         Ok(self)
     }
 
@@ -545,9 +537,19 @@ mod tests {
 
     use crate::LinearSchedule;
     use crate::macros::check_optimizer_builders;
+    use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
 
     use super::*;
+
+    /// The unit gradient acquires a norm of `√2 · 49,984`, above the largest finite `f16`. The learning rate brings it
+    /// back into range before the result is rounded.
+    fn scaled_direction(optimizer: &impl Optimizer<Array>) -> Array {
+        let parameters = Array::vector(vec![49_984f32; 2]).unwrap();
+        let gradient = Array::vector(vec![f16::ONE, f16::ZERO]).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        optimizer.update(gradient, state, &parameters, &UpdateArguments::new()).unwrap().0
+    }
 
     #[test]
     fn test_lamb_new() {
@@ -565,10 +567,8 @@ mod tests {
 
     #[test]
     fn test_lamb_with_weight_decay_mask() {
-        let optimizer =
-            Lamb::new(0.1f64).with_weight_decay_mask(|path| !path.is_root()).with_weight_decay(0.5).unwrap();
-        assert_eq!(optimizer.weight_decay().rate(), 0.5);
-        assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
+        let optimizer = Lamb::new(0.1).with_weight_decay(0.5).unwrap().with_weight_decay_mask(|path| !path.is_root());
+        assert_non_root_decay(optimizer.weight_decay());
     }
 
     #[test]
@@ -597,13 +597,7 @@ mod tests {
 
     #[test]
     fn test_lamb_update_narrows_after_scaling() {
-        // The trust ratio produces a direction of norm `√2 · 49,984`, above the largest finite `f16`.
-        let optimizer = Lamb::new(0.1);
-        let parameters = Array::vector(vec![49_984f32; 2]).unwrap();
-        let gradient = Array::vector(vec![f16::ONE, f16::ZERO]).unwrap();
-        let state = optimizer.initialize(&parameters).unwrap();
-
-        let (updates, _) = optimizer.update(gradient, state, &parameters, &UpdateArguments::new()).unwrap();
+        let updates = scaled_direction(&Lamb::new(0.1));
         assert_eq!(updates.elements::<f16>().unwrap(), [f16::from_f32(-7068.0), f16::ZERO]);
     }
 
@@ -797,6 +791,12 @@ mod tests {
     }
 
     #[test]
+    fn test_lars_update_narrows_after_scaling() {
+        let optimizer = Lars::new(0.1).with_trust_coefficient(1.0).unwrap();
+        assert_eq!(scaled_direction(&optimizer).elements::<f16>().unwrap(), [f16::from_f32(-7068.0), f16::ZERO]);
+    }
+
+    #[test]
     fn test_lars_update_independent_masks() {
         // Only the first leaf decays. Only the second uses the trust ratio, giving an update of magnitude `4 · 1e−3`.
         let optimizer = Lars::new(1.0)
@@ -862,8 +862,8 @@ mod tests {
             ],
         ];
 
-        // Optax 9ecde04b: `optax.lars(0.1, weight_decay=0.01, trust_coefficient=0.5, eps=1e-3, momentum=0.8,
-        // nesterov=True)`.
+        // Optax 9ecde04b:
+        // `optax.lars(0.1, weight_decay=0.01, trust_coefficient=0.5, eps=1e-3, momentum=0.8, nesterov=True)`.
         const LARS_VARIANT: [[f32; 9]; 4] = [
             [
                 -0.054418165,
@@ -955,8 +955,8 @@ mod tests {
 
     #[test]
     fn test_fromage_update() {
-        // At `η = 1`, let `μ = 1 / √2`. The trust ratio rescales `[0, 2]` to match the norm of `[3, 4]`, giving `[0,
-        // 5]`. Fromage then multiplies by `-μ` and adds `(μ - 1) · [3, 4]`.
+        // At `η = 1`, let `μ = 1 / √2`. The trust ratio rescales `[0, 2]` to match the norm of `[3, 4]`, giving
+        // `[0, 5]`. Fromage then multiplies by `-μ` and adds `(μ - 1) · [3, 4]`.
         let factor = 1.0 / 2.0f64.sqrt();
         let (scale, decay) = ((-factor) as f32, (factor - 1.0) as f32);
         let expected = vec![scale * 0.0 + decay * 3.0, scale * 5.0 + decay * 4.0];
@@ -967,6 +967,13 @@ mod tests {
 
         // At this rate both coefficients round to `−1` even though squaring the rate would overflow.
         assert_eq!(vector_updates(&Fromage::new(f64::MAX).unwrap(), &[1.0], &[&[1.0]]), vec![vec![-2.0]]);
+    }
+
+    #[test]
+    fn test_fromage_update_narrows_after_scaling() {
+        // Shrinkage contributes to both coordinates even though the gradient points along the first axis.
+        let updates = scaled_direction(&Fromage::new(0.1).unwrap());
+        assert_eq!(updates.elements::<f16>().unwrap(), [f16::from_f32(-7280.0), f16::from_f32(-248.0)]);
     }
 
     #[test]

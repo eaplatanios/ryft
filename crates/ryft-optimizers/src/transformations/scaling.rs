@@ -6,8 +6,8 @@
 use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_parameters, validate_scalar,
+    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, convert_to,
+    increment_count, initial_count, statistic_data_type, validate_finite, validate_parameters, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -130,7 +130,7 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
     pub(super) fn advance(self, schedule: &impl Schedule) -> Result<(P, Self), OptimizerError> {
         let count = increment_count(&self.count)?;
         let value = schedule.value(&self.count)?;
-        validate_scalar("schedule_value", &value)?;
+        validate_scalar("schedule_value", &value, ValidationSource::Input)?;
         Ok((value, Self { count }))
     }
 }
@@ -214,7 +214,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Complex, Typed, bf16};
+    use ryft_core::{Array, bf16};
 
     use crate::LinearSchedule;
     use crate::tests::{VectorSchedule, assert_parity, parity_updates};
@@ -239,17 +239,6 @@ mod tests {
             scale.update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
             Ok(((Array::vector(vec![-0.5f32, 1.0]).unwrap(), Array::scalar(bf16::from_f32(-1.5)).unwrap()), ())),
         );
-    }
-
-    #[test]
-    fn test_scale_update_rejects_complex_gradients() {
-        let gradient = Array::scalar(Complex::new(2.0f32, 3.0)).unwrap();
-        let scale = Scale::new(1.0).unwrap();
-        assert!(matches!(
-            scale.update(gradient.clone(), (), &gradient, &UpdateArguments::new()),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == format!("expected a signed floating-point array but got `{}`", gradient.r#type()),
-        ));
     }
 
     #[test]

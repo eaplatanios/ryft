@@ -61,14 +61,11 @@ impl Trace {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is not finite.
     pub fn new(decay: f64) -> Result<Self, OptimizerError> {
-        Self::new_with_name("decay", decay)
+        Self::new_with_decay_name("decay", decay)
     }
 
-    pub(crate) fn for_momentum(momentum: f64) -> Result<Self, OptimizerError> {
-        Self::new_with_name("momentum", momentum)
-    }
-
-    fn new_with_name(name: &str, decay: f64) -> Result<Self, OptimizerError> {
+    /// Creates a trace using the enclosing optimizer’s name for the decay setting in diagnostics.
+    pub(crate) fn new_with_decay_name(name: &str, decay: f64) -> Result<Self, OptimizerError> {
         validate_finite(name, decay)?;
         Ok(Self { decay, nesterov: false, accumulator_data_type: None })
     }

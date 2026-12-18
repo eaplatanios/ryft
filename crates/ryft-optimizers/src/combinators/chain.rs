@@ -140,8 +140,8 @@ mod tests {
     #[test]
     fn test_chain_update_arguments() {
         // The preceding transformation scales its input, but the probe reads the original gradients from
-        // `UpdateArguments`. Adding the current value and trial objective gives `10 + 0.5 + (1 + 2)` and `20 + 0.5 + (1
-        // + 2)`.
+        // `UpdateArguments`. Adding the current value and trial objective gives `10 + 0.5 + (1 + 2)` and
+        // `20 + 0.5 + (1 + 2)`.
         let chain = Chain::new(Scale::new(2.0).unwrap(), ArgumentProbe);
         let parameters = vec![Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap()];
         let gradients = vec![Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap()];

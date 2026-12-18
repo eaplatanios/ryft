@@ -4,12 +4,12 @@
 
 use std::marker::PhantomData;
 
-use ryft_core::{Add, ComparisonDirection, Neg, Parameter, Parameterized, ReductionKind};
+use ryft_core::{Add, Neg, Parameter, Parameterized, ReductionKind};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, update_data_type, validate_flag,
-    validate_parameters, validate_structure, zero_count_like,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, convert_to, promote_pair,
+    validate_flag, validate_leaf_count, validate_parameters, validate_path, validate_structure, zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -57,7 +57,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
             .parameters()
             .map(|parameter| {
                 let zero = zero_count_like(parameter)?;
-                Ok(zero.compare(&zero, ComparisonDirection::NotEqual)?)
+                Ok(zero.not_equal(&zero)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok(ZeroNansState {
@@ -77,7 +77,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
         let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("found_nan", &paths, &state.found_nan)?;
         for flag in state.found_nan.parameters() {
-            validate_flag("`found_nan`", flag)?;
+            validate_flag("found_nan", flag, ValidationSource::State)?;
         }
 
         let structure = gradients.parameter_structure();
@@ -85,7 +85,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
         let mut found_nan = Vec::with_capacity(paths.len());
         for gradient in gradients.into_parameters() {
             // NaN is the only value that is not equal to itself.
-            let is_nan = gradient.compare(&gradient, ComparisonDirection::NotEqual)?;
+            let is_nan = gradient.not_equal(&gradient)?;
             found_nan.push(if gradient.r#type().rank() == 0 {
                 is_nan.clone()
             } else {
@@ -132,14 +132,16 @@ impl<P: OptimizerValue> Optimizer<P> for KeepParametersNonnegative {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_leaf_count("parameters", gradients.parameter_count(), parameters.parameter_count())?;
 
         let structure = gradients.parameter_structure();
         let updates = gradients
-            .into_parameters()
-            .zip(parameters.parameters())
-            .map(|(update, parameter)| {
-                let data_type = update_data_type(parameter, &update)?;
+            .into_named_parameters()
+            .zip(parameters.named_parameters())
+            .enumerate()
+            .map(|(index, ((path, update), (actual, parameter)))| {
+                validate_path("parameters", index, &path, &actual)?;
+                let data_type = promote_pair(&path, ("parameter", parameter), ("update", &update))?;
                 let parameter = convert_to(parameter, data_type)?;
                 let update = convert_to(&update, data_type)?;
                 let negative = Add::add(&parameter, &update)?.less_than(&parameter.fill_like(0f64)?)?;
@@ -152,6 +154,8 @@ impl<P: OptimizerValue> Optimizer<P> for KeepParametersNonnegative {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, bf16};
 
@@ -162,11 +166,6 @@ mod tests {
     };
 
     use super::*;
-
-    #[test]
-    fn test_zero_nans_new() {
-        assert_eq!(ZeroNans::new(), ZeroNans);
-    }
 
     #[test]
     fn test_zero_nans_initialize() {
@@ -220,17 +219,31 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_parameters_nonnegative_new() {
-        assert_eq!(KeepParametersNonnegative::new(), KeepParametersNonnegative);
-    }
-
-    #[test]
     fn test_keep_parameters_nonnegative_update() {
         // Adding `−3` to `1` would give `−2`. The corrected update `−1` brings the parameter to zero.
         assert_eq!(
             vector_updates(&KeepParametersNonnegative::new(), &[1.0, 2.0], &[&[-3.0, -1.0]]),
             vec![vec![-1.0, -1.0]],
         );
+    }
+
+    #[test]
+    fn test_keep_parameters_nonnegative_update_invalid_leaves() {
+        let optimizer = KeepParametersNonnegative::new();
+        let parameters = BTreeMap::from([("weights", Array::scalar(1f32).unwrap())]);
+        let updates = BTreeMap::from([("bias", Array::scalar(-2f32).unwrap())]);
+        assert!(matches!(
+            optimizer.update(updates, (), &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected leaf 0 of `parameters` to have the path `$[\"bias\"]` but got `$[\"weights\"]`",
+        ));
+
+        let updates = BTreeMap::from([("weights", Array::vector(vec![-2f32]).unwrap())]);
+        assert!(matches!(
+            optimizer.update(updates, (), &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the update at `$[\"weights\"]` to have shape `[]` but got `[1]`",
+        ));
     }
 
     #[test]

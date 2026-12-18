@@ -15,8 +15,8 @@
 //! To change how [`Sgd`] uses a gradient, [`NoisySgd`] adds noise, [`OptimisticGradientDescent`] extrapolates from
 //! successive gradients and [`PolyakSgd`] chooses a step size from the objective value. In the [`sign`] family,
 //! [`SignSgd`] uses the sign of each gradient or its moving average (Signum). [`Lion`] uses separate decay rates for
-//! choosing a direction and storing momentum. [`Rprop`] keeps a pending step. A sign reversal
-//! shrinks the step size and clears the pending step.
+//! choosing a direction and storing momentum. [`Rprop`] keeps a pending step. A sign reversal shrinks the step size and
+//! clears the pending step.
 //!
 //! The [`rms`] family adapts updates using squared gradients. [`RmsProp`] supports centering and momentum. [`Adagrad`]
 //! accumulates squares across all steps, [`Adadelta`] also tracks squared updates and [`NovoGrad`] shares a statistic
@@ -73,12 +73,12 @@ use crate::{AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Update
 
 // TODO(eaplatanios): Review this module.
 
-/// Keeps the mask even while weight decay is disabled. This lets callers set the mask and rate in either order without
-/// losing the selected paths.
+/// Preserves mask configuration before a caller sets the rate and distinguishes an explicit zero from an unset rate.
+/// Both zero rates bypass the decay traversal.
 #[derive(Clone, Debug)]
-pub(crate) struct OptionalWeightDecay {
+struct OptionalWeightDecay {
     /// Stores the current rate and mask, including a mask set before the first rate.
-    weight_decay: AddDecayedWeights,
+    decay: AddDecayedWeights,
 
     /// Whether the caller has supplied a rate, including an explicit zero.
     enabled: bool,
@@ -86,8 +86,8 @@ pub(crate) struct OptionalWeightDecay {
 
 impl OptionalWeightDecay {
     /// Starts with weight decay disabled and no mask.
-    pub(crate) fn new() -> Self {
-        Self { weight_decay: AddDecayedWeights::new(0.0).unwrap(), enabled: false }
+    fn new() -> Self {
+        Self { decay: AddDecayedWeights::new(0.0).unwrap(), enabled: false }
     }
 
     /// Enables weight decay at `rate` and preserves any existing mask.
@@ -95,38 +95,38 @@ impl OptionalWeightDecay {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `rate` is not finite.
-    pub(crate) fn with_rate(mut self, rate: f64) -> Result<Self, OptimizerError> {
-        self.weight_decay = self.weight_decay.with_rate(rate)?;
+    fn with_rate(mut self, rate: f64) -> Result<Self, OptimizerError> {
+        self.decay = self.decay.with_rate(rate)?;
         self.enabled = true;
         Ok(self)
     }
 
     /// Selects the leaves that decay by path. Setting a mask alone leaves weight decay disabled.
-    pub(crate) fn with_mask<Mask>(mut self, mask: Mask) -> Self
+    fn with_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
     {
-        self.weight_decay = self.weight_decay.with_mask(mask);
+        self.decay = self.decay.with_mask(mask);
         self
     }
 
     /// Returns the configured [`AddDecayedWeights`] once the caller has set a rate, or `None` until then.
-    pub(crate) fn transformation(&self) -> Option<&AddDecayedWeights> {
-        self.enabled.then_some(&self.weight_decay)
+    fn transformation(&self) -> Option<&AddDecayedWeights> {
+        self.enabled.then_some(&self.decay)
     }
 
     /// Adds weight decay to the selected `updates`. With no rate set, returns all updates unchanged.
-    pub(crate) fn apply<P: OptimizerValue, S: Parameterized<P>>(
+    fn apply<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         updates: S,
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<S, OptimizerError> {
         // The preceding transformation already validated the inputs. Skip the extra traversal at zero decay.
-        if self.weight_decay.rate() == 0.0 {
+        if self.decay.rate() == 0.0 {
             return Ok(updates);
         }
-        Ok(self.weight_decay.update(updates, (), parameters, arguments)?.0)
+        Ok(self.decay.update(updates, (), parameters, arguments)?.0)
     }
 }
 

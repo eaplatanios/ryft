@@ -507,11 +507,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_scale_by_sign_new() {
-        assert_eq!(ScaleBySign::new(), ScaleBySign);
-    }
-
-    #[test]
     fn test_scale_by_sign_update() {
         assert_eq!(
             vector_updates(&ScaleBySign::new(), &[0.0, 0.0, 0.0], &[&[2.5, -0.5, 0.0], &[-3.0, 1.0, 4.0]]),
@@ -553,8 +548,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lion_update() {
-        // With `β₁ = β₂ = 0.5`, the interpolation and momentum agree. The first gradient `[2, -0.5]` gives `[1,
-        // -0.25]`. The next gradient `[-0.5, 0.25]` gives `[0.25, 0]`, canceling the second component exactly.
+        // With `β₁ = β₂ = 0.5`, the interpolation and momentum agree. The first gradient `[2, -0.5]` gives
+        // `[1, -0.25]`. The next gradient `[-0.5, 0.25]` gives `[0.25, 0]`, canceling the second component exactly.
         let lion = ScaleByLion::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
         let (updates, state) = vector_updates_with_state(&lion, &[0.0, 0.0], &gradients);
@@ -566,7 +561,7 @@ mod tests {
         let refined = lion.clone().with_mode(LionMode::Refined).unwrap();
         assert_eq!(vector_updates(&refined, &[0.0, 0.0], &gradients), vec![vec![1.0, -0.25], vec![0.25, 0.0]]);
         let smooth = lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap();
-        assert_eq!(vector_updates(&smooth, &[0.0, 0.0], &gradients[..1]), vec![vec![2.0f32.tanh(), (-0.5f32).tanh()]],);
+        assert_eq!(vector_updates(&smooth, &[0.0, 0.0], &gradients[..1]), vec![vec![2.0f32.tanh(), (-0.5f32).tanh()]]);
     }
 
     #[test]

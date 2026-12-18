@@ -2092,6 +2092,7 @@ dependencies = [
 name = "ryft-optimizers"
 version = "0.0.1"
 dependencies = [
+ "indexmap",
  "pretty_assertions",
  "ryft-core",
  "ryft-macros",

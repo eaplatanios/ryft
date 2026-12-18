@@ -4,11 +4,12 @@
 //! through [`UpdateArguments::with_value`]. The transformation can average several values before checking for
 //! improvement while still returning an update on every call.
 
-use ryft_core::{ComparisonDirection, Mul, Not, Parameter, Parameterized, Sub};
+use ryft_core::{Mul, Not, Parameter, Parameterized, Sub};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
-    running_mean, statistic_data_type, statistic_type_for, validate_count, validate_parameters, validate_scalar,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, increment_count,
+    initial_count, running_mean, statistic_data_type, statistic_type_for, validate_count, validate_parameters,
+    validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -86,7 +87,7 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 ///
 /// The transformation averages consecutive, nonoverlapping groups of `A` values. Only a complete group can change the
 /// scale. A reduction applies immediately to the update that completes the group. For example, with `A = 2` and
-/// patience `P = 1`, the values `[4, 2, 3, 5]` give means `3` and `4`. The fourth update is the first to use the
+/// patience `K = 1`, the values `[4, 2, 3, 5]` give means `3` and `4`. The fourth update is the first to use the
 /// reduced scale.
 ///
 /// # Detecting a Plateau
@@ -103,13 +104,13 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 /// bₖ = bₖ₋₁                  otherwise
 /// p  = 0                     on improvement or during cooldown
 /// p  = pₖ₋₁ + 1              otherwise
-/// σₖ = max(ρ · σₖ₋₁, σₘᵢₙ)   if p = P
+/// σₖ = max(ρ · σₖ₋₁, σₘᵢₙ)   if p ≥ K
 /// σₖ = σₖ₋₁                  otherwise
-/// pₖ = 0                     if p = P
+/// pₖ = 0                     if p ≥ K
 /// pₖ = p                     otherwise
 /// ```
 ///
-/// The scale starts at `σ₀ = 1`. Reaching patience `P` multiplies it by `ρ`, subject to the floor `σₘᵢₙ`, and starts a
+/// The scale starts at `σ₀ = 1`. Reaching patience `K` multiplies it by `ρ`, subject to the floor `σₘᵢₙ`, and starts a
 /// cooldown of `C` groups. During cooldown, improvements still update the best mean. Counting resumes with the first
 /// group after cooldown.
 ///
@@ -117,7 +118,7 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 /// Each leaf keeps its incoming data type. Array operations compute and select the outcomes so the decisions can run
 /// inside a compiled training step.
 ///
-/// The defaults are `ρ = 0.1`, `P = 10`, relative tolerance `δ = 1e-4`, absolute tolerance `ε = 0`, `C = 0`, `A = 1`,
+/// The defaults are `ρ = 0.1`, `K = 10`, relative tolerance `δ = 1e-4`, absolute tolerance `ε = 0`, `C = 0`, `A = 1`,
 /// and `σₘᵢₙ = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReduceOnPlateau {
@@ -348,36 +349,39 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let value = arguments.validate_value("ReduceOnPlateau")?;
         validate_parameters(&gradients, parameters)?;
-        validate_scalar("scale", &state.scale)?;
-        validate_scalar("best_value", &state.best_value)?;
-        validate_scalar("average_value", &state.average_value)?;
+        validate_scalar("scale", &state.scale, ValidationSource::State)?;
+        validate_scalar("best_value", &state.best_value, ValidationSource::State)?;
+        validate_scalar("average_value", &state.average_value, ValidationSource::State)?;
+        validate_count("plateau_count", &state.plateau_count)?;
         validate_count("cooldown_count", &state.cooldown_count)?;
 
         let data_type = state.average_value.r#type().data_type();
-        let count = increment_count(&state.count)?;
+        let group_count = increment_count(&state.count)?;
         let value = convert_to(value, data_type)?;
         let average_value = if self.accumulation_size == 1 {
             value
         } else {
-            running_mean(&state.average_value, &value, &convert_to(&count, data_type)?)?
+            running_mean(&state.average_value, &value, &convert_to(&group_count, data_type)?)?
         };
-        let complete = count.compare(&count.fill_like(self.accumulation_size as i32)?, ComparisonDirection::Equal)?;
+
+        // A checkpoint can contain a partial group from a larger accumulation window.
+        let complete = group_count.greater_than_or_equal(&group_count.fill_like(self.accumulation_size as i32)?)?;
 
         // The first finite mean always sets the baseline. Substitute zero in the unused threshold calculation to avoid
         // evaluating `0 · ∞` when the relative tolerance is zero.
         let infinity = state.best_value.fill_like(f64::INFINITY)?;
-        let initial = state.best_value.compare(&infinity, ComparisonDirection::Equal)?;
+        let initial = state.best_value.equal(&infinity)?;
         let baseline = initial.select(&state.best_value.fill_like(0f64)?, &state.best_value)?;
         let margin = Mul::mul(&baseline.fill_like(self.relative_tolerance)?, &baseline.abs()?)?;
         let threshold = Sub::sub(&Sub::sub(&baseline, &margin)?, &baseline.fill_like(self.absolute_tolerance)?)?;
-        let finite = average_value.abs()?.compare(&infinity, ComparisonDirection::LessThan)?;
-        let improved = finite.and(&initial.or(&average_value.compare(&threshold, ComparisonDirection::LessThan)?)?)?;
+        let finite = average_value.abs()?.less_than(&infinity)?;
+        let improved = finite.and(&initial.or(&average_value.less_than(&threshold)?)?)?;
         let best_value = improved.select(&average_value, &state.best_value)?;
 
-        let zero = count.fill_like(0i32)?;
+        let zero = group_count.fill_like(0i32)?;
         let plateau_count = improved.select(&zero, &increment_count(&state.plateau_count)?)?;
-        let in_cooldown = state.cooldown_count.compare(&zero, ComparisonDirection::GreaterThan)?;
-        let reduce = plateau_count.compare(&zero.fill_like(self.patience as i32)?, ComparisonDirection::Equal)?;
+        let in_cooldown = state.cooldown_count.greater_than(&zero)?;
+        let reduce = plateau_count.greater_than_or_equal(&zero.fill_like(self.patience as i32)?)?;
         let reduced_scale = reduce
             .select(&Mul::mul(&state.scale.fill_like(self.factor)?, &state.scale)?, &state.scale)?
             .maximum(&state.scale.fill_like(self.minimum_scale)?)?;
@@ -394,7 +398,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
             best_value: accumulating.select(&state.best_value, &best_value)?,
             plateau_count: accumulating.select(&state.plateau_count, &plateau_count)?,
             cooldown_count: accumulating.select(&state.cooldown_count, &cooldown_count)?,
-            count: accumulating.select(&count, &zero)?,
+            count: accumulating.select(&group_count, &zero)?,
             average_value: accumulating.select(&average_value, &average_value.fill_like(0f64)?)?,
         };
 
@@ -436,7 +440,7 @@ mod tests {
     use super::*;
 
     /// Feeds in `values` with a constant gradient of `2` and returns the scaled updates and final state.
-    fn scales(optimizer: &ReduceOnPlateau, values: &[f32]) -> (Vec<f32>, ReduceOnPlateauState<Array>) {
+    fn scaled_updates(optimizer: &ReduceOnPlateau, values: &[f32]) -> (Vec<f32>, ReduceOnPlateauState<Array>) {
         let parameters = vec![Array::scalar(0.0f32).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut updates = Vec::new();
@@ -605,7 +609,7 @@ mod tests {
         // scale halves on update six. The constant gradient of `2` makes each update twice the scale.
         let optimizer =
             ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(2).unwrap().with_cooldown(1).unwrap();
-        let (updates, state) = scales(&optimizer, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let (updates, state) = scaled_updates(&optimizer, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(updates, vec![2.0, 2.0, 1.0, 1.0, 1.0, 0.5]);
         assert_eq!(state.best_value(), &Array::scalar(1.0f32).unwrap());
         assert_eq!(state.cooldown_count(), &Array::scalar(1i32).unwrap());
@@ -618,7 +622,7 @@ mod tests {
             .unwrap()
             .with_minimum_scale(0.75)
             .unwrap();
-        let (updates, state) = scales(&optimizer, &[1.0, 0.5, 0.5, 0.5]);
+        let (updates, state) = scaled_updates(&optimizer, &[1.0, 0.5, 0.5, 0.5]);
         assert_eq!(updates, vec![2.0, 2.0, 1.5, 1.5]);
         assert_eq!(state.best_value(), &Array::scalar(0.5f32).unwrap());
     }
@@ -626,14 +630,14 @@ mod tests {
     #[test]
     fn test_reduce_on_plateau_update_negative_objective() {
         let optimizer = ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(1).unwrap();
-        let (updates, state) = scales(&optimizer, &[-1.0, -1.0, -2.0]);
+        let (updates, state) = scaled_updates(&optimizer, &[-1.0, -1.0, -2.0]);
         assert_eq!(updates, vec![2.0, 1.0, 1.0]);
         assert_eq!(state.best_value(), &Array::scalar(-2f32).unwrap());
 
         // Negative infinity counts toward a plateau. The first finite value sets the baseline at `−1`. A relative
         // tolerance of one requires a mean strictly below `−2`, so only `−2.5` improves on that baseline.
         let optimizer = optimizer.with_tolerances(1.0, 0.0).unwrap();
-        let (updates, state) = scales(&optimizer, &[f32::NEG_INFINITY, -1.0, -2.0, -2.5]);
+        let (updates, state) = scaled_updates(&optimizer, &[f32::NEG_INFINITY, -1.0, -2.0, -2.5]);
         assert_eq!(updates, vec![1.0, 1.0, 0.5, 0.5]);
         assert_eq!(state.best_value(), &Array::scalar(-2.5f32).unwrap());
     }
@@ -649,23 +653,62 @@ mod tests {
             .unwrap()
             .with_accumulation_size(2)
             .unwrap();
-        let (updates, state) = scales(&optimizer, &[4.0, 2.0, 3.0, 5.0]);
+        let (updates, state) = scaled_updates(&optimizer, &[4.0, 2.0, 3.0, 5.0]);
         assert_eq!(updates, vec![2.0, 2.0, 2.0, 1.0]);
         assert_eq!(state.best_value(), &Array::scalar(3.0f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
 
-        let (_, state) = scales(&optimizer, &[4.0]);
+        let (_, state) = scaled_updates(&optimizer, &[4.0]);
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.average_value(), &Array::scalar(4.0f32).unwrap());
 
         // Both means fit even though the first sum and the second difference do not.
-        let (updates, state) = scales(&optimizer, &[2e38, 2e38, 2e38, -2e38]);
+        let (updates, state) = scaled_updates(&optimizer, &[2e38, 2e38, 2e38, -2e38]);
         assert_eq!(updates, vec![2.0, 2.0, 2.0, 2.0]);
         assert_eq!(state.best_value(), &Array::scalar(0f32).unwrap());
     }
 
     #[test]
-    fn test_reduce_on_plateau_update_arguments() {
+    fn test_reduce_on_plateau_update_completes_restored_group() {
+        // Restore a partial group of three observations into an optimizer that only needs two.
+        let original = ReduceOnPlateau::new().with_accumulation_size(4).unwrap();
+        let (_, state) = scaled_updates(&original, &[1.0, 2.0, 3.0]);
+        let optimizer = original.with_accumulation_size(2).unwrap();
+        let parameters = vec![Array::scalar(0.0f32).unwrap()];
+        let value = Array::scalar(4.0f32).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+
+        let (_, state) = optimizer.update(parameters.clone(), state, &parameters, &arguments).unwrap();
+        assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
+        assert_eq!(state.best_value(), &Array::scalar(2.5f32).unwrap());
+        assert_eq!(state.average_value(), &Array::scalar(0.0f32).unwrap());
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_update_mismatched_state() {
+        let optimizer = ReduceOnPlateau::new();
+        let parameter = Array::scalar(0.0f32).unwrap();
+        let mut state = optimizer.initialize(&parameter).unwrap();
+        state.plateau_count = Array::vector(vec![1i32]).unwrap();
+        let arguments = UpdateArguments::new().with_value(&parameter);
+
+        assert!(matches!(
+            optimizer.update(parameter.clone(), state.clone(), &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `plateau_count` to be a rank-0 `i32` array but got `i32[1]`",
+        ));
+
+        state.plateau_count = Array::scalar(0i32).unwrap();
+        state.best_value = Array::scalar(1i32).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), state, &parameter, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `best_value` to be a rank-0 signed floating-point array but got `i32[]`",
+        ));
+    }
+
+    #[test]
+    fn test_reduce_on_plateau_update_missing_value() {
         let optimizer = ReduceOnPlateau::new();
         let parameters = vec![Array::scalar(0.0f32).unwrap()];
         let state = optimizer.initialize(&parameters).unwrap();
@@ -681,13 +724,13 @@ mod tests {
         // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=1e-4, atol=0.0)` with values
         // `[1.0, 1.0, 0.5, 0.6]`. Each state row gives the scale, best mean, plateau count, cooldown count, and running
         // mean after that step.
-        const DEFAULT: [[f32; 9]; 4] = [
+        const EXPECTED: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
             [-0.025, 0.125, 0.05, 0.1, 0.15, -0.2, 0.05, -0.1, 0.175],
             [0.15, -0.05, -0.1, -0.075, 0.025, 0.225, 0.125, 0.2, -0.05],
             [0.05, 0.0375, -0.0875, 0.025, -0.075, 0.0125, -0.1125, 0.05, 0.075],
         ];
-        const DEFAULT_STATES: [[f32; 5]; 4] = [
+        const EXPECTED_STATES: [[f32; 5]; 4] = [
             [1.0, 1.0, 0.0, 0.0, 0.0],
             [0.5, 1.0, 0.0, 0.0, 0.0],
             [0.5, 0.5, 0.0, 0.0, 0.0],
@@ -696,8 +739,8 @@ mod tests {
 
         let optimizer = ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(1).unwrap();
         let (updates, states) = reduce_on_plateau_parity_updates(&optimizer, [1.0, 1.0, 0.5, 0.6]);
-        assert_parity(&updates, &DEFAULT);
-        assert_parity(&states, &DEFAULT_STATES);
+        assert_parity(&updates, &EXPECTED);
+        assert_parity(&states, &EXPECTED_STATES);
 
         // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=0.0, atol=0.1, cooldown=1,
         // accumulation_size=2, min_scale=0.6)` with values `[1.0, 1.0, 1.0, 0.98]`. The final mean of `0.99` misses the

@@ -20,6 +20,7 @@ pre-release-replacements = [
 ]
 
 [dependencies]
+indexmap.workspace = true
 ryft-core.workspace = true
 ryft-macros.workspace = true
 thiserror.workspace = true

@@ -1282,8 +1282,7 @@ impl_differentiable_operation! {
             }
 
             // A reduced denominator scales the numerator's partial sums. Keep each coefficient's reduction state
-            // while widening its element type before arithmetic. Divide twice for the denominator coefficient.
-            // Squaring even a widened denominator can overflow or underflow while the derivative is finite.
+            // while widening its element type before arithmetic.
             let coefficient = |value: &C::Value| -> Result<C::Value, DifferentiationError> {
                 context.primal_to_tangent(value.clone())?.align_coefficient(&target)
             };
@@ -1300,7 +1299,15 @@ impl_differentiable_operation! {
                 .map(|tangent| -> Result<_, DifferentiationError> {
                     let numerator = coefficient(inputs[0].primal())?;
                     let denominator = coefficient(inputs[1].primal())?;
-                    Ok(numerator.div(&denominator)?.div(&denominator)?.neg()?.mul(tangent)?)
+                    let slope = if target.is_complex() {
+                        // Smith's complex division can overflow while combining the two components of a large
+                        // intermediate quotient. Dividing by the square avoids that extra combination.
+                        numerator.div(&denominator.mul(&denominator)?)?
+                    } else {
+                        // Squaring even a widened real denominator can overflow or underflow while the slope fits.
+                        numerator.div(&denominator)?.div(&denominator)?
+                    };
+                    Ok(slope.neg()?.mul(tangent)?)
                 })
                 .transpose()?;
             let tangent = match (numerator, denominator) {
@@ -5049,6 +5056,21 @@ mod tests {
             let (_, gradient) = differentiate_at(inputs).gradient(|(x, y)| x.div(&y)).unwrap();
             assert_eq!(gradient, expected);
         }
+    }
+
+    #[test]
+    fn test_div_differentiation_large_complex_quotient() {
+        // The quotient has large finite components whose sum overflows in a second Smith division.
+        let scale = 2f32.powi(127);
+        let numerator = Array::scalar(ComplexNumber::new(0.0, 1.6875 * scale)).unwrap();
+        let denominator = Array::scalar(ComplexNumber::new(0.75f32, 0.75)).unwrap();
+        let numerator_tangent = Array::scalar(ComplexNumber::new(0.0f32, 0.0)).unwrap();
+        let denominator_tangent = Array::scalar(ComplexNumber::new(1.0f32, 0.0)).unwrap();
+        let (primal, tangent) = differentiate_at((numerator, denominator))
+            .jvp((numerator_tangent, denominator_tangent), |(x, y)| x.div(&y))
+            .unwrap();
+        assert_eq!(primal, Array::scalar(ComplexNumber::new(1.125 * scale, 1.125 * scale)).unwrap());
+        assert_eq!(tangent, Array::scalar(ComplexNumber::new(-1.5 * scale, 0.0)).unwrap());
     }
 
     #[test]

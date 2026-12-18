@@ -31,9 +31,9 @@ pub enum PolyakVariant {
 /// The gap and ratio use `f64` when the objective or any gradient uses `f64` and `f32` otherwise. The norm uses the
 /// precision of the gradients, with at least `f32` precision.
 ///
-/// The defaults are `f* = 0`, `η_max = 1` and `ε = 0`. [`PolyakVariant::Sps`] allows a negative step size when `f <
-/// f*`. Choose [`PolyakVariant::SpsPlus`] to skip the step in that case. This transformation keeps no state and applies
-/// no sign change for descent.
+/// The defaults are `f* = 0`, `η_max = 1` and `ε = 0`. [`PolyakVariant::Sps`] allows a negative step size when
+/// `f < f*`. Choose [`PolyakVariant::SpsPlus`] to skip the step in that case. This transformation keeps no state and
+/// applies no sign change for descent.
 ///
 /// Supply `f` at the current parameters with [`UpdateArguments::with_value`]. [`UpdateArguments::validate_value`]
 /// returns [`OptimizerError::MissingArgument`] if the value is absent or [`OptimizerError::InvalidConfiguration`] if it
@@ -240,6 +240,11 @@ mod tests {
         let polyak = ScaleByPolyak::new();
         test_scale_by_polyak_with_minimum_value =>
             assert_eq!(polyak.with_minimum_value(-1.0).unwrap().minimum_value(), -1.0);
+        test_scale_by_polyak_with_minimum_value_invalid => assert!(matches!(
+            polyak.with_minimum_value(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`minimum_value` must be finite but got `inf`",
+        ));
         test_scale_by_polyak_with_maximum_learning_rate =>
             assert_eq!(polyak.with_maximum_learning_rate(0.5).unwrap().maximum_learning_rate(), 0.5);
         test_scale_by_polyak_with_maximum_learning_rate_invalid => assert!(matches!(
@@ -248,6 +253,11 @@ mod tests {
                 if message == "`maximum_learning_rate` must be finite and non-negative but got `-1`",
         ));
         test_scale_by_polyak_with_epsilon => assert_eq!(polyak.with_epsilon(1e-3).unwrap().epsilon(), 1e-3);
+        test_scale_by_polyak_with_epsilon_invalid => assert!(matches!(
+            polyak.with_epsilon(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `-1`",
+        ));
         test_scale_by_polyak_with_variant =>
             assert_eq!(polyak.with_variant(PolyakVariant::SpsPlus).variant(), PolyakVariant::SpsPlus);
     }

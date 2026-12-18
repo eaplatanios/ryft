@@ -21,6 +21,7 @@
 //! The default XLA lowering expands each ragged dot into a masked dense product over all experts. On backends
 //! with native support, select `RaggedDotLoweringStrategy::Instruction` to preserve the grouped contraction.
 
+use ryft_checkpoints::codecs::NVFP4_BLOCK_SIZE;
 use ryft_core::{
     Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
     BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals,
@@ -416,7 +417,7 @@ pub enum BlockScaledFormat {
 }
 
 impl BlockScaledFormat {
-    /// Returns the activation quantizer shared by training and inference.
+    /// Returns the activation format shared by training and inference.
     fn activation_format(self) -> BlockScaleFormat {
         match self {
             Self::Nvfp4 => BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSix),
@@ -760,6 +761,8 @@ where
 ///
 /// Only the activations are quantized. For `NVFP4`, the four-over-six decision follows the checkpoint
 /// [codec](ryft_checkpoints::codecs::encode_nvfp4), including the order of the `f32` reconstruction and error sums.
+/// The backend must support `f64` division to round the row and block scale quotients to `f32`.
+///
 /// [`ScaledDot`] contracts the activations with the original weight codes and block scales, accumulates in `f32` and
 /// applies the global scales. The backend determines whether the contraction uses a native block-scaled matrix
 /// product. For gradients, train with floating-point master weights and [`BlockScaledExpertProjector`] instead.
@@ -1180,47 +1183,59 @@ where
     V::Type: ArrayMemberType,
 {
     let axis = shape.len() - 1;
-    let mut scales = shape.to_vec();
-    scales[axis] /= 16;
-    let mut blocks = scales.clone();
-    blocks.push(16);
-    let input = input.reshape(blocks.as_slice())?;
-    let maximum = input.abs()?.reduce(&[axis + 1], ReductionKind::Max)?;
-    let mut rows = shape.to_vec();
-    rows[axis] = 1;
-    let amax = maximum.reduce(&[axis], ReductionKind::Max)?.reshape(rows)?;
+    let mut scale_shape = shape.to_vec();
+    scale_shape[axis] /= NVFP4_BLOCK_SIZE;
+    let mut block_shape = scale_shape.clone();
+    block_shape.push(NVFP4_BLOCK_SIZE);
+    let input = input.reshape(block_shape.as_slice())?;
+    let magnitude = input.abs()?;
+    let maximum = magnitude.reduce(&[axis + 1], ReductionKind::Max)?;
+    let amax = maximum.reduce(&[axis], ReductionKind::Max)?.expand_dimensions(axis)?;
+
+    // A GPU can replace f32 division with multiplication by a rounded reciprocal. Round the quotient
+    // explicitly before narrowing it so that a compiler cannot fold the casts back into an f32 division.
+    let divide = |numerator: f64, denominator: &V| {
+        let denominator = denominator.convert_element_type(DataType::F64)?;
+        let quotient = Div::div(&denominator.fill_like(numerator)?, &denominator)?;
+        let rounded = quotient.reduce_precision(11, 23)?.convert_element_type(DataType::F32)?;
+        rounded.minimum(&rounded.fill_like(f32::MAX)?)
+    };
 
     // These factors round separately. Reusing the outer scale as the decoder changes midpoint decisions.
-    let encoder = Div::div(&amax.fill_like(NVFP4_ACTIVATION_DENOMINATOR)?, &amax)?.minimum(&amax.fill_like(f32::MAX)?)?;
-    let decoder = Div::div(&encoder.one_like()?, &encoder)?.broadcast_to(scales.as_slice())?;
+    let encoder = divide(NVFP4_ACTIVATION_DENOMINATOR, &amax)?;
+    let decoder = divide(1., &encoder)?.broadcast_to(scale_shape.as_slice())?;
     let outer = Mul::mul(&amax, &amax.fill_like(1.0 / NVFP4_ACTIVATION_DENOMINATOR)?)?;
-    let expand = |value: &V| {
-        let mut shape = static_shape(value)?;
-        shape.push(1);
-        value.reshape(shape)?.broadcast_to(blocks.as_slice())
-    };
-    let reconstruction = expand(&outer)?;
+    let reconstruction = outer.expand_dimensions(axis + 1)?.broadcast_to(block_shape.as_slice())?;
+
     let candidate = |reciprocal: f32| -> Result<_, ProgramError> {
-        let factor = Mul::mul(&encoder, &encoder.fill_like(reciprocal)?)?.broadcast_to(scales.as_slice())?;
+        let factor = Mul::mul(&encoder, &encoder.fill_like(reciprocal)?)?.broadcast_to(scale_shape.as_slice())?;
         let scale = Mul::mul(&maximum, &factor)?.minimum(&maximum.fill_like(448f32)?)?;
-        let scale = round_nvfp4(&scale, 3, 64.)?;
-        let inverse = Div::div(&scale.one_like()?, &Mul::mul(&scale, &decoder)?)?.minimum(&scale.fill_like(f32::MAX)?)?;
-        let values = Mul::mul(&input, &expand(&inverse)?)?;
-        let elements = round_nvfp4(&values.clamp(&values.fill_like(-6f32)?, &values.fill_like(6f32)?)?, 1, 1.)?;
+        let scale = round_nvfp4(&scale, 3, 1. / 64.)?;
+        let inverse = divide(1., &Mul::mul(&scale, &decoder)?)?;
+        let inverse = inverse.expand_dimensions(axis + 1)?.broadcast_to(block_shape.as_slice())?;
+        let values = Mul::mul(&input, &inverse)?;
+        let values = values.clamp(&values.fill_like(-6f32)?, &values.fill_like(6f32)?)?;
+        let elements = round_nvfp4(&values, 1, 1.)?;
+
+        // The reconstruction has the input's sign. Comparing magnitudes keeps the final multiply from
+        // fusing with the subtraction, which can change the winner when the errors nearly tie.
+        let expanded = scale.expand_dimensions(axis + 1)?.broadcast_to(block_shape.as_slice())?;
+        let decoded = Mul::mul(&Mul::mul(&elements, &expanded)?, &reconstruction)?;
+        let mut error = Sub::sub(&decoded.abs()?, &magnitude)?.abs()?;
 
         // Pair adjacent errors explicitly. A general reduction can regroup additions as the batch size changes.
-        let decoded = Mul::mul(&Mul::mul(&elements, &expand(&scale)?)?, &reconstruction)?;
-        let mut error = Sub::sub(&decoded, &input)?.abs()?;
-        for width in [16, 8, 4, 2] {
+        let mut width = NVFP4_BLOCK_SIZE;
+        while width > 1 {
             error = Add::add(&error.slice_axis(axis + 1, 0, width, 2)?, &error.slice_axis(axis + 1, 1, width, 2)?)?;
+            width /= 2;
         }
         Ok((scale, elements, error))
     };
     let (six, six_elements, six_error) = candidate(1. / 6.)?;
     let (four, four_elements, four_error) = candidate(0.25)?;
     let choose_four = four_error.less_than(&six_error)?;
-    let elements = choose_four.broadcast_to(blocks)?.select(&four_elements, &six_elements)?.reshape(shape)?;
-    let scales = choose_four.reshape(scales)?.select(&four, &six)?;
+    let elements = choose_four.broadcast_to(block_shape)?.select(&four_elements, &six_elements)?.reshape(shape)?;
+    let scales = choose_four.reshape(scale_shape)?.select(&four, &six)?;
     Ok(BlockQuantizedValue {
         elements: elements.convert_element_type(DataType::F4E2M1FN)?,
         scales: scales.convert_element_type(DataType::F8E4M3FN)?,
@@ -1230,14 +1245,14 @@ where
 
 /// Rounds saturated values to the element or scale grid in `f32`. Below the smallest normal magnitude
 /// the spacing is constant. Explicit rounding keeps the error calculation independent of cast folding.
-fn round_nvfp4<V: ArrayOperations>(values: &V, bits: u32, normal_reciprocal: f32) -> Result<V, ProgramError>
+fn round_nvfp4<V: ArrayOperations>(values: &V, mantissa_bits: u32, minimum_normal: f32) -> Result<V, ProgramError>
 where
     V::Type: ArrayMemberType,
 {
-    let factor = values.fill_like(normal_reciprocal * (1 << bits) as f32)?;
+    let factor = values.fill_like((1 << mantissa_bits) as f32 / minimum_normal)?;
     let subnormal = Div::div(&Mul::mul(values, &factor)?.round()?, &factor)?;
-    let small = values.abs()?.less_than(&values.fill_like(normal_reciprocal.recip())?)?;
-    small.select(&subnormal, &values.reduce_precision(8, bits)?)
+    let small = values.abs()?.less_than(&values.fill_like(minimum_normal)?)?;
+    small.select(&subnormal, &values.reduce_precision(8, mantissa_bits)?)
 }
 
 #[cfg(test)]
@@ -1922,17 +1937,20 @@ mod tests {
     #[test]
     fn test_quantize_nvfp4_activations() {
         // The first block ties with adjacent pairs but favors four with a left fold. The next row favors four
-        // with adjacent pairs but ties with a left fold. Include a subnormal scale and an entirely masked row.
-        let mut values = [0f32; 96];
+        // with adjacent pairs but ties with a left fold. Include a subnormal scale and an all-zero final row.
+        let mut values = [0f32; 128];
         values[..8].copy_from_slice(&[8., 5., 6., 7., 1., 2., 5., 3.]);
         values[16] = -0.000_1;
         values[32..40].copy_from_slice(&[10., 2., 2., 5., 6., 1., 8., 1.]);
-        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 3, 32]), &values).unwrap();
-        let quantized = quantize_nvfp4_activations(&input, &[1, 3, 32]).unwrap();
+
+        // Computing 1536 / 3.25 as 1536 * (1 / 3.25) changes the second element from 0.5 to 1.
+        values[64..69].copy_from_slice(&[3.25, 0.40625, 1.125, 1.125, 1.125]);
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [2, 2, 32]), &values).unwrap();
+        let quantized = quantize_nvfp4_activations(&input, &[2, 2, 32]).unwrap();
         let outer = quantized.global_scale.unwrap().elements::<f32>().unwrap();
         let scales = quantized.scales.logical_bytes();
         let elements = quantized.elements.logical_bytes();
-        for (index, row) in values.chunks_exact(32).enumerate() {
+        for (index, row) in values.as_chunks::<32>().0.iter().enumerate() {
             let scale = Nvfp4OuterScale::for_activations(row);
             let (packed, expected) = encode_nvfp4(row, scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
             assert_eq!(outer[index], scale.scale());

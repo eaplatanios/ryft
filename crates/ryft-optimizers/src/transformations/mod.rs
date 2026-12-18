@@ -100,7 +100,7 @@ pub mod sign;
 
 pub use adam::{
     ScaleByAdam, ScaleByAdamState, ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad, ScaleByAmsgradState,
-    ScaleByBelief, ScaleByBeliefState, ScaleByRadam, ScaleByYogi,
+    ScaleByBelief, ScaleByRadam, ScaleByYogi,
 };
 pub use adding::{AddDecayedWeights, ScheduledWeightDecay};
 pub use clipping::{AdaptiveGradientClip, Clip, ClipByBlockRms, ClipByGlobalNorm};
