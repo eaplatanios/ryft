@@ -45,8 +45,9 @@ pub(super) fn save(
     multiprocessing: &MultiprocessingOptions,
 ) -> Result<(), CheckpointError> {
     // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
-    let local = MultiprocessingOptions::default().with_context(directory.context());
+    let local = MultiprocessingOptions::default();
     let multiprocessing = if multiprocessing.is_shared() { multiprocessing } else { &local };
+    let context = directory.context();
     let staging = directory.join("_shards");
 
     let mut digest = Sha256::new();
@@ -66,10 +67,10 @@ pub(super) fn save(
             Ok((checkpoint, writer))
         });
 
-    let (checkpoint, writer) = multiprocessing.agree(&format!("prepared:{staging}"), prepared)?;
+    let (checkpoint, writer) = multiprocessing.agree(&format!("prepared:{staging}"), prepared, context)?;
     if multiprocessing.is_shared() {
         let digest = digest.finalize();
-        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest)?;
+        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, context)?;
         if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("processes disagree on the shards or storage layout for `{directory}`"),
@@ -82,15 +83,15 @@ pub(super) fn save(
     let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
         chunk_byte_size
     } else {
-        chunk_byte_size.min(Budget::Write.capacity(directory.context()) / 2)
+        chunk_byte_size.min(Budget::Write.capacity(context) / 2)
     };
 
     let written = match writer {
-        Some(writer) => checkpoint.write_tiles(chunk_byte_size, writer, multiprocessing),
+        Some(writer) => checkpoint.write_tiles(chunk_byte_size, writer, multiprocessing, context),
         None => format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing),
     };
 
-    multiprocessing.agree(&format!("written:{staging}"), written)?;
+    multiprocessing.agree(&format!("written:{staging}"), written, context)?;
     if multiprocessing.is_primary() && staging.exists()? {
         staging.remove()?;
     }
@@ -297,8 +298,8 @@ impl<'o> ShardedCheckpoint<'o> {
         chunk_byte_size: usize,
         mut writer: Box<dyn ShardWriter>,
         multiprocessing: &MultiprocessingOptions,
+        context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
-        let context = multiprocessing.context();
         let process = multiprocessing.process_index();
         let mut owners = (0..multiprocessing.process_count()).cycle();
         for (index, array) in self.arrays.iter().enumerate() {

@@ -424,7 +424,7 @@ impl<H> Context<H> {
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
         let operation_context = directory.context();
-        let multiprocessing = &self.multiprocessing_options().clone().with_context(operation_context);
+        let multiprocessing = self.multiprocessing_options();
         let primary = multiprocessing.is_primary();
         let publication_mode = self
             .publication_mode()
@@ -448,7 +448,7 @@ impl<H> Context<H> {
             operation_context.check_cancellation()
         });
 
-        multiprocessing.agree(&format!("save_start:{directory}"), validated)?;
+        multiprocessing.agree(&format!("save_start:{directory}"), validated, operation_context)?;
 
         // A handler can exchange shard assignments internally. Check the ordered entries before any writer enters the
         // first handler, even if only the primary writes that entry.
@@ -457,7 +457,7 @@ impl<H> Context<H> {
                 checkpointables.entries.iter().map(|(name, entry)| (name, entry.handler_name())).collect::<Vec<_>>();
             let rename = publication_mode == PublicationMode::AtomicRename;
             let plan = serde_json::to_vec(&(rename, options.overwrite(), entries)).unwrap();
-            let plans = multiprocessing.exchange(&format!("save_plan:{directory}"), &plan)?;
+            let plans = multiprocessing.exchange(&format!("save_plan:{directory}"), &plan, operation_context)?;
             if plans.iter().any(|other| other != &plan) {
                 return Err(CheckpointError::InvalidArgument {
                     message: format!("writers disagree on checkpointables or publication options for `{directory}`"),
@@ -480,28 +480,31 @@ impl<H> Context<H> {
 
         let created = primary && prepared.is_ok();
         let initialization_timestamp_nanoseconds = timestamp_nanoseconds();
-        let written = multiprocessing.agree(&format!("directory_created:{directory}"), prepared).and_then(|()| {
-            let mut result = Ok(());
-            for (name, checkpointable) in &checkpointables.entries {
-                let ready = result.and_then(|()| operation_context.check_cancellation());
-                if multiprocessing.is_shared() {
-                    multiprocessing.agree(&format!("entry:{directory}:{name}"), ready)?;
-                } else {
-                    ready?;
+        let written = multiprocessing
+            .agree(&format!("directory_created:{directory}"), prepared, operation_context)
+            .and_then(|()| {
+                let mut result = Ok(());
+                for (name, checkpointable) in &checkpointables.entries {
+                    let ready = result.and_then(|()| operation_context.check_cancellation());
+                    if multiprocessing.is_shared() {
+                        multiprocessing.agree(&format!("entry:{directory}:{name}"), ready, operation_context)?;
+                    } else {
+                        ready?;
+                    }
+                    result = checkpointable.save(&working.join(name), multiprocessing);
                 }
-                result = checkpointable.save(&working.join(name), multiprocessing);
-            }
 
-            // Freeze cancellation on each writer before its vote. A single cancellation prevents publication.
-            let key = format!("write_complete:{directory}");
-            if multiprocessing.is_shared() {
-                multiprocessing.agree(&key, result.and_then(|()| operation_context.begin_commit()))
-            } else {
-                result?;
-                multiprocessing.synchronize(&key)?;
-                operation_context.begin_commit()
-            }
-        });
+                // Freeze cancellation on each writer before its vote. A single cancellation prevents publication.
+                let key = format!("write_complete:{directory}");
+                if multiprocessing.is_shared() {
+                    let vote = result.and_then(|()| operation_context.begin_commit());
+                    multiprocessing.agree(&key, vote, operation_context)
+                } else {
+                    result?;
+                    multiprocessing.synchronize(&key, operation_context)?;
+                    operation_context.begin_commit()
+                }
+            });
 
         if let Err(error) = written {
             // After a transport failure the primary cannot know whether a missing peer is still writing.
@@ -511,7 +514,7 @@ impl<H> Context<H> {
 
             let mut cleanup = if created { working.remove_checkpoint() } else { Ok(()) };
             if multiprocessing.is_shared() {
-                cleanup = multiprocessing.agree(&format!("cleanup:{directory}"), cleanup);
+                cleanup = multiprocessing.agree(&format!("cleanup:{directory}"), cleanup, operation_context);
             }
 
             return Err(error.with_recovery(cleanup));
@@ -548,7 +551,7 @@ impl<H> Context<H> {
             }
         }
 
-        multiprocessing.agree(&format!("commit_complete:{directory}"), result)
+        multiprocessing.agree(&format!("commit_complete:{directory}"), result, operation_context)
     }
 }
 

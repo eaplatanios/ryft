@@ -303,7 +303,8 @@ sequentially.
 
 The callback receives one report for the operation, including a skipped step or an error. It can run on a worker thread.
 The byte and request counts describe logical file transfers and exclude storage retries. Compare `barrier_time()`,
-`publication_time()` and `retention_time()` to see where a save spent time. These intervals can overlap.
+`publication_time()` and `retention_time()` to see where a save spent time. These intervals can overlap. Each operation
+reports its own time waiting for other processes, even when several operations share the same `MultiprocessingOptions`.
 
 If you write a custom handler, derive file paths from the directory Ryft gives you. These paths share its
 `CheckpointOperationContext`, so file transfers on helper threads count toward the same report. Between chunks, call

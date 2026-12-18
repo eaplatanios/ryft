@@ -435,10 +435,11 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
         })();
 
         // Peers must agree before entering a handler that can perform its own collective operations.
+        let context = directory.context();
         let (parameters, specifications) = if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
-            let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared)?;
+            let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared, context)?;
             let handler = type_name::<H>().as_bytes();
-            let handlers = multiprocessing.exchange(&format!("parameter_handler:{directory}"), handler)?;
+            let handlers = multiprocessing.exchange(&format!("parameter_handler:{directory}"), handler, context)?;
             if handlers.iter().any(|name| name != handler) {
                 return Err(CheckpointError::InvalidArgument {
                     message: format!("writers use different parameter handlers for `{directory}`"),
@@ -456,9 +457,9 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
 
         if !written {
             self.format.write(directory, &specifications, &mut |index| {
-                directory.context().check_cancellation()?;
+                context.check_cancellation()?;
                 let (metadata, parameter) = &parameters[index];
-                self.parameter_handler.serialize(metadata.path(), parameter, directory.context())
+                self.parameter_handler.serialize(metadata.path(), parameter, context)
             })?;
         }
 

@@ -1154,17 +1154,18 @@ mod tests {
     #[test]
     fn test_xla_process_barrier_exchange() {
         with_two_processes(|index, runtime| {
+            let context = CheckpointOperationContext::default();
             let first = MultiprocessingOptions::new(index, 2)
                 .unwrap()
                 .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
-            assert_eq!(first.exchange("proposal", &[index as u8]), Ok(vec![vec![0], vec![1]]));
-            assert_eq!(first.exchange("proposal", &[2, index as u8]), Ok(vec![vec![2, 0], vec![2, 1]]));
+            assert_eq!(first.exchange("proposal", &[index as u8], &context), Ok(vec![vec![0], vec![1]]));
+            assert_eq!(first.exchange("proposal", &[2, index as u8], &context), Ok(vec![vec![2, 0], vec![2, 1]]));
 
             // A replacement barrier starts its counters at zero while the store still holds old announcements.
             let replacement = Arc::new(XlaProcessBarrier::new(runtime.clone()));
             let restarted = first.with_barrier(replacement.clone()).with_attempt_id("restart");
-            assert_eq!(restarted.exchange("proposal", &[3, index as u8]), Ok(vec![vec![3, 0], vec![3, 1]]));
+            assert_eq!(restarted.exchange("proposal", &[3, index as u8], &context), Ok(vec![vec![3, 0], vec![3, 1]]));
 
             let wrong_index = 1 - index;
             assert_eq!(

@@ -222,6 +222,9 @@ impl ProcessBarrier for LocalProcessBarrier {
 /// The default is one process acting as its own primary, with no barrier. To share a checkpoint, give every process
 /// a distinct index and supply a [barrier](Self::with_barrier). For separate checkpoints on local disks, set
 /// [`Self::with_primary_process`] to `None` so each process publishes its own checkpoint.
+///
+/// Reuse these options across steps in the same [attempt](Self::with_attempt_id). Each operation records its own
+/// [barrier time](crate::CheckpointStatistics::barrier_time), while a failed exchange interrupts the entire attempt.
 #[derive(Clone)]
 pub struct MultiprocessingOptions {
     /// Zero-based index of this process.
@@ -244,9 +247,6 @@ pub struct MultiprocessingOptions {
 
     /// Shared by clones of a distributed attempt. A failed transport leaves the round uncertain for every worker.
     interruption: Option<Arc<OnceLock<CheckpointError>>>,
-
-    /// Records this operation's coordination time, including waits on its worker threads.
-    context: CheckpointOperationContext,
 }
 
 impl MultiprocessingOptions {
@@ -318,13 +318,6 @@ impl MultiprocessingOptions {
         self
     }
 
-    /// Records wait times in `context` while keeping the same barrier and shared attempt.
-    #[inline]
-    pub(crate) fn with_context(mut self, context: &CheckpointOperationContext) -> Self {
-        self.context = context.clone();
-        self
-    }
-
     /// Returns this process's zero-based index.
     #[inline]
     pub fn process_index(&self) -> usize {
@@ -361,12 +354,6 @@ impl MultiprocessingOptions {
         &self.attempt_id
     }
 
-    /// Returns the operation context shared by the writers and storage paths on this process.
-    #[inline]
-    pub(crate) fn context(&self) -> &CheckpointOperationContext {
-        &self.context
-    }
-
     /// Returns `true` if this process manages the directory, including when every process acts as its own primary.
     #[inline]
     pub fn is_primary(&self) -> bool {
@@ -394,22 +381,22 @@ impl MultiprocessingOptions {
         Ok(())
     }
 
-    /// Waits on `key` using the configured barrier and timeout. A single process or processes with independent
-    /// checkpoints can proceed immediately if no barrier is configured.
+    /// Waits on `key` using the configured barrier and timeout and records the wait in `context`. A single process
+    /// or processes with independent checkpoints can proceed immediately if no barrier is configured.
     ///
     /// # Errors
     ///
     /// Propagates errors from [`ProcessBarrier::wait`] or [`ProcessBarrier::exchange`]. Returns
     /// [`CheckpointError::InvalidArgument`] if multiple processes share a primary without a barrier.
-    pub(crate) fn synchronize(&self, key: &str) -> Result<(), CheckpointError> {
+    pub(crate) fn synchronize(&self, key: &str, context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
         if self.is_shared() {
-            return self.exchange(key, &[]).map(|_| ());
+            return self.exchange(key, &[], context).map(|_| ());
         }
 
         if let Some(barrier) = &self.barrier {
             let start = Instant::now();
             let result = barrier.wait(&self.attempt_key(key), self.barrier_timeout);
-            self.context.statistics().record_barrier(start.elapsed());
+            context.statistics().record_barrier(start.elapsed());
             result?;
         }
 
@@ -417,7 +404,12 @@ impl MultiprocessingOptions {
     }
 
     /// Exchanges a phase's contributions, checking that every participant uses the same count and primary.
-    pub(crate) fn exchange(&self, key: &str, value: &[u8]) -> Result<Vec<Vec<u8>>, CheckpointError> {
+    pub(crate) fn exchange(
+        &self,
+        key: &str,
+        value: &[u8],
+        context: &CheckpointOperationContext,
+    ) -> Result<Vec<Vec<u8>>, CheckpointError> {
         if !self.is_shared() {
             return Ok(vec![value.to_vec()]);
         }
@@ -438,7 +430,7 @@ impl MultiprocessingOptions {
         let timeout = self.barrier_timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
         let result = barrier.exchange(&self.attempt_key(key), self.process_index, &contribution, Some(timeout));
 
-        self.context.statistics().record_barrier(start.elapsed());
+        context.statistics().record_barrier(start.elapsed());
 
         let interruption = self.interruption.as_ref().unwrap();
         let mut contributions = result.map_err(|error| interruption.get_or_init(|| error).clone())?;
@@ -463,10 +455,15 @@ impl MultiprocessingOptions {
 
     /// Reports local failure before returning so no peer starts the next phase alone. Keep the originating error on the
     /// writer that raised it and report the writer's index and diagnostic to its peers.
-    pub(crate) fn agree<T>(&self, key: &str, result: Result<T, CheckpointError>) -> Result<T, CheckpointError> {
+    pub(crate) fn agree<T>(
+        &self,
+        key: &str,
+        result: Result<T, CheckpointError>,
+        context: &CheckpointOperationContext,
+    ) -> Result<T, CheckpointError> {
         if !self.is_shared() {
             let value = result?;
-            self.synchronize(key)?;
+            self.synchronize(key, context)?;
             return Ok(value);
         }
 
@@ -485,7 +482,7 @@ impl MultiprocessingOptions {
             }
         };
 
-        let contributions = self.exchange(key, &status);
+        let contributions = self.exchange(key, &status, context);
         let value = match result {
             Ok(value) => value,
             Err(error) => return Err(error.with_recovery(contributions.map(|_| ()))),
@@ -526,7 +523,6 @@ impl Default for MultiprocessingOptions {
             barrier_timeout: None,
             attempt_id: String::new(),
             interruption: None,
-            context: CheckpointOperationContext::detached(),
         }
     }
 }
@@ -679,16 +675,18 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_synchronize() {
+        let context = CheckpointOperationContext::default();
+
         // A shared directory requires a barrier. Independent directories can omit it.
         let options = MultiprocessingOptions::new(1, 3).unwrap();
         assert_eq!(
-            options.synchronize("key"),
+            options.synchronize("key", &context),
             Err(CheckpointError::InvalidArgument {
                 message: "3 processes that share a primary process need a barrier".to_string(),
             }),
         );
         let independent = options.with_primary_process(None).unwrap();
-        assert_eq!(independent.synchronize("key"), Ok(()));
+        assert_eq!(independent.synchronize("key", &context), Ok(()));
 
         // A configured barrier still applies to independent checkpoints.
         let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
@@ -696,7 +694,7 @@ mod tests {
         assert!(Arc::ptr_eq(options.barrier().unwrap(), &barrier));
         assert_eq!(options.barrier_timeout(), Some(Duration::ZERO));
         assert_eq!(
-            options.synchronize("key"),
+            options.synchronize("key", &context),
             Err(CheckpointError::Barrier {
                 key: "key".to_string(),
                 message: "timed out after 1 of 3 participants arrived".to_string(),
@@ -706,6 +704,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange() {
+        let context = CheckpointOperationContext::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -720,8 +719,8 @@ mod tests {
             message: "writers disagree on the participants or primary process".to_string(),
         };
         thread::scope(|scope| {
-            let peer = scope.spawn(|| first.exchange("vote", b"step"));
-            assert_eq!(second.exchange("vote", b"step"), Err(error.clone()));
+            let peer = scope.spawn(|| first.exchange("vote", b"step", &context));
+            assert_eq!(second.exchange("vote", b"step", &context), Err(error.clone()));
             assert_eq!(peer.join().unwrap(), Err(error.clone()));
             assert_eq!(first.interruption(), Some(&error));
             assert_eq!(second.interruption(), Some(&error));
@@ -730,22 +729,23 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange_restart() {
+        let context = CheckpointOperationContext::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let first = MultiprocessingOptions::new(0, 2)
             .unwrap()
             .with_barrier(barrier.clone())
             .with_barrier_timeout(Some(Duration::ZERO));
-        let worker = first.clone().with_context(&CheckpointOperationContext::detached());
+        let worker = first.clone();
         let error = CheckpointError::Barrier {
             key: "write".to_string(),
             message: "timed out after 1 of 2 participants arrived".to_string(),
         };
-        assert_eq!(worker.exchange("write", &[1]), Err(error.clone()));
+        assert_eq!(worker.exchange("write", &[1], &context), Err(error.clone()));
 
         // The owner sees the worker's failed round. Changing the timeout cannot make it safe to reuse the attempt.
         let timeout = Some(Duration::from_secs(10));
         let first = first.with_barrier_timeout(timeout);
-        assert_eq!(first.exchange("publish", &[]), Err(error));
+        assert_eq!(first.exchange("publish", &[], &context), Err(error));
         let first = first.with_attempt_id("new");
         let second = MultiprocessingOptions::new(1, 2)
             .unwrap()
@@ -753,14 +753,15 @@ mod tests {
             .with_barrier_timeout(timeout)
             .with_attempt_id("new");
         thread::scope(|scope| {
-            let peer = scope.spawn(|| first.exchange("write", &[2]));
-            assert_eq!(second.exchange("write", &[3]), Ok(vec![vec![2], vec![3]]));
+            let peer = scope.spawn(|| first.exchange("write", &[2], &context));
+            assert_eq!(second.exchange("write", &[3], &context), Ok(vec![vec![2], vec![3]]));
             assert_eq!(peer.join().unwrap(), Ok(vec![vec![2], vec![3]]));
         });
     }
 
     #[test]
     fn test_multiprocessing_options_agree() {
+        let context = CheckpointOperationContext::default();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -771,17 +772,17 @@ mod tests {
         thread::scope(|scope| {
             let peer = scope.spawn(|| {
                 let error = CheckpointError::Io { path: "model".to_string(), message: "full".to_string() };
-                assert_eq!(first.agree::<()>("write", Err(error.clone())), Err(error));
-                assert_eq!(first.agree("cancel", Ok(())), Err(CheckpointError::Cancelled));
+                assert_eq!(first.agree::<()>("write", Err(error.clone()), &context), Err(error));
+                assert_eq!(first.agree("cancel", Ok(()), &context), Err(CheckpointError::Cancelled));
             });
             assert_eq!(
-                second.agree("write", Ok(())),
+                second.agree("write", Ok(()), &context),
                 Err(CheckpointError::Barrier {
                     key: "write".to_string(),
                     message: "process 0 failed: failed to access checkpoint file `model`: full".to_string(),
                 }),
             );
-            let cancelled = second.agree::<()>("cancel", Err(CheckpointError::Cancelled));
+            let cancelled = second.agree::<()>("cancel", Err(CheckpointError::Cancelled), &context);
             assert_eq!(cancelled, Err(CheckpointError::Cancelled));
             peer.join().unwrap();
         });
@@ -794,6 +795,6 @@ mod tests {
         assert!(options.is_primary());
         assert!(options.barrier().is_none());
         assert_eq!(options.barrier_timeout(), None);
-        assert_eq!(options.synchronize("key"), Ok(()));
+        assert_eq!(options.synchronize("key", &CheckpointOperationContext::default()), Ok(()));
     }
 }
