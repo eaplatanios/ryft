@@ -152,14 +152,17 @@ pub trait ParameterHandler {
         }
 
         let bytes = count.saturating_mul(scratch);
-        if bytes > Budget::Read.limit(context) {
-            let array = load_chunks(checkpoint, descriptor, addressing, fill, context)?;
+        let decoding = checkpoint.read_scratch_bytes(name);
+        let limit = Budget::Read.limit(context).saturating_sub(decoding);
+        if bytes > limit {
+            let array = load_chunks(checkpoint, descriptor, addressing, fill, limit, decoding, context)?;
             return self.deserialize(path, array);
         }
 
         let array = {
             // Release the dense intermediate and its reservation before a custom handler starts deserializing.
-            let _reservation = Budget::Read.reserve(context, bytes)?;
+            let _reservation = Budget::Read.reserve_with_read_scratch(context, bytes, decoding)?;
+
             let mut ranges = std::iter::once(0..count);
             let data = read_elements(checkpoint, descriptor, &r#type, fill, count, &mut ranges, context)?;
             if r#type.layout().is_some() {
@@ -390,40 +393,14 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
     pub fn options(&self) -> &ParameterizedOptions {
         &self.options
     }
-}
 
-#[cfg(feature = "safetensors")]
-impl Default for ParameterizedHandler {
-    #[inline]
-    fn default() -> Self {
-        Self::new(HostArrayHandler, Arc::new(SafetensorsFormat))
-    }
-}
-
-impl<H: Debug> Debug for ParameterizedHandler<H> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ParameterizedHandler")
-            .field("parameter_handler", &self.parameter_handler)
-            .field("format", &self.format.name())
-            .field("options", &self.options)
-            .finish()
-    }
-}
-
-impl<H: ParameterHandler> CheckpointableHandler for ParameterizedHandler<H> {
-    #[inline]
-    fn name(&self) -> String {
-        "ParameterizedHandler".to_string()
-    }
-}
-
-impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T> for ParameterizedHandler<H> {
-    fn save(
+    /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
+    pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
         &self,
         directory: &CheckpointPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
+        format: &dyn ArrayFormat,
     ) -> Result<(), CheckpointError> {
         let prepared = (|| {
             // Resolve all names and types before converting any parameter so the format can write its header first.
@@ -477,13 +454,13 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
             prepared?
         };
 
-        let written = self.parameter_handler.save_shards(directory, self.format(), &parameters, multiprocessing)?;
+        let written = self.parameter_handler.save_shards(directory, format, &parameters, multiprocessing)?;
         if !multiprocessing.is_primary() {
             return Ok(());
         }
 
         if !written {
-            self.format.write(directory, &specifications, &mut |index| {
+            format.write(directory, &specifications, &mut |index| {
                 context.check_cancellation()?;
                 let (metadata, parameter) = &parameters[index];
                 self.parameter_handler.serialize(metadata.path(), parameter, context)
@@ -491,9 +468,47 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
         }
 
         let metadata = parameters.into_iter().map(|(metadata, _)| metadata).collect();
-        ParameterizedMetadata::new(self.format.name(), metadata)
+        ParameterizedMetadata::new(format.name(), metadata)
             .with_structure::<H::Parameter>(checkpointable)
             .write(directory)
+    }
+}
+
+#[cfg(feature = "safetensors")]
+impl Default for ParameterizedHandler {
+    #[inline]
+    fn default() -> Self {
+        Self::new(HostArrayHandler, Arc::new(SafetensorsFormat))
+    }
+}
+
+impl<H: Debug> Debug for ParameterizedHandler<H> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParameterizedHandler")
+            .field("parameter_handler", &self.parameter_handler)
+            .field("format", &self.format.name())
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
+impl<H: ParameterHandler> CheckpointableHandler for ParameterizedHandler<H> {
+    #[inline]
+    fn name(&self) -> String {
+        "ParameterizedHandler".to_string()
+    }
+}
+
+impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T> for ParameterizedHandler<H> {
+    #[inline]
+    fn save(
+        &self,
+        directory: &CheckpointPath,
+        checkpointable: &T,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        self.save_with_format(directory, checkpointable, multiprocessing, self.format())
     }
 }
 
@@ -593,23 +608,25 @@ enum NameMapping {
     Custom(Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>),
 }
 
-/// Converts dense chunks into their final positions. Reserve space for both the source and any converted elements
-/// before the first allocation so simultaneous conversions can each make progress within a shared limit.
+/// Converts dense chunks into their final positions. The limit excludes the format's decoding buffers. Reserve space
+/// for both the source and the converted elements before allocating either.
 fn load_chunks(
     checkpoint: &dyn ArrayCheckpoint,
     descriptor: &ArrayDescriptor,
     addressing: ArrayAddressing,
     fill: Option<&Array>,
+    limit: usize,
+    decoding: usize,
     context: &CheckpointOperationContext,
 ) -> Result<Array, CheckpointError> {
     let target_width = addressing.element_byte_width();
     let scratch =
         target_width + conversion_bytes_per_element(descriptor.data_type(), addressing.r#type().data_type(), fill);
     let count = addressing.element_count();
-    let size = (Budget::Read.limit(context) / scratch).max(1).min(count);
+    let size = (limit / scratch).max(1).min(count);
 
     // Hold space for one source chunk and its conversion throughout the loop. The final array has its own storage.
-    let _reservation = Budget::Read.reserve(context, size * scratch)?;
+    let _reservation = Budget::Read.reserve_with_read_scratch(context, size * scratch, decoding)?;
 
     let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
     for start in (0..count).step_by(size) {
@@ -699,6 +716,8 @@ mod tests {
     use crate::formats::tests::TestFormat;
     use crate::{LocalProcessBarrier, MemoryLimits};
 
+    #[cfg(feature = "zarr")]
+    use crate::ZarrFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::filesystems::objects::tests::test_object_store_root;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
@@ -866,6 +885,56 @@ mod tests {
             Err(CheckpointError::InvalidArgument { message })
                 if message == "the checkpoint buffer needs 6 bytes but its limit allows 5",
         ));
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn test_host_array_handler_load_parameter_read_scratch() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let values = Array::vector(vec![1i32, -2, 3, 4, 5]).unwrap();
+        let format = ZarrFormat::new().with_chunk_shape("$", [2]).with_shard_shape("$", [4]);
+        let specification = ArraySpecification::new("$", values.r#type().into_owned());
+        format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&values))).unwrap();
+
+        // The source fits on its own, but decoding a shard leaves room to convert just two elements at a time.
+        let scratch = format.open(&directory).unwrap().read_scratch_bytes("$");
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 12));
+        let checkpoint = format.open(&directory.with_context(&context)).unwrap();
+        let target = ArrayType::new_static(DataType::I16, [5]);
+        assert_eq!(
+            HostArrayHandler.load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "$", target, None, &context),
+            Ok(Array::vector(vec![1i16, -2, 3, 4, 5]).unwrap()),
+        );
+        assert_eq!(Budget::Read.limit(&context), scratch + 12);
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn test_host_array_handler_load_parameter_empty_source() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let empty = Array::vector(Vec::<u8>::new()).unwrap();
+        let format = ZarrFormat::new().with_shard_shape("$", [8]);
+        let specification = ArraySpecification::new("$", empty.r#type().into_owned());
+        format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&empty))).unwrap();
+
+        // Leave room for conversion and the padding flags, but no index or chunk data.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(8));
+        let checkpoint = format.open(&directory.with_context(&context)).unwrap();
+        let target = ArrayType::new_static(DataType::I32, [4]);
+        let fill = Array::scalar(-1i32).unwrap();
+        assert_eq!(
+            HostArrayHandler.load_parameter(
+                &ParameterPath::root(),
+                checkpoint.as_ref(),
+                "$",
+                target,
+                Some(&fill),
+                &context
+            ),
+            Ok(Array::vector(vec![-1i32; 4]).unwrap()),
+        );
     }
 
     #[test]

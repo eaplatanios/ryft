@@ -37,8 +37,9 @@
 //! Use [`CheckpointPath::reader`] to seek to an array in a large file and read its bytes on demand. Opening the reader
 //! queries the file size. Seeking changes the cursor, and only a read requests data from storage.
 //!
-//! If you know the ranges up front, [`CheckpointPath::read_ranges_into`] gathers them into one buffer. For example, you
-//! can read the first few columns of each row of a matrix without fetching the intervening columns.
+//! If you know the ranges up front, [`CheckpointPath::read_ranges_into`] gathers them into one buffer. For example,
+//! you can read the first few columns of each row of a matrix without fetching the intervening columns. On remote
+//! storage, [allowing a few extra bytes](FileSystem::maximum_extra_read_bytes) can reduce the number of requests.
 
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -61,6 +62,9 @@ pub use local::LocalFileSystem;
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
+/// A 4 KiB table bounds the space used to gather even millions of rows.
+pub(crate) const RANGE_BATCH_SIZE: usize = 256;
+
 /// Identifies a path in the underlying storage, even when multiple file system handles expose it under different names.
 /// Ryft compares these locations before staging an edit or copying a directory into a new destination.
 #[derive(Clone, Debug)]
@@ -68,22 +72,36 @@ pub struct StorageLocation {
     /// All views of the same storage share this allocation.
     storage: Arc<dyn Debug + Send + Sync>,
 
+    /// Optional identity shared by independently opened clients of the same store.
+    storage_id: Option<Arc<str>>,
+
     /// Normalized path including any prefix configured on the file system.
     path: PathBuf,
 }
 
 impl StorageLocation {
-    /// Pairs a shared storage handle with a normalized path. Pass a clone of the same [`Arc`] for every view of
-    /// one store. A wrapper around another file system can delegate to its [`FileSystem::storage_location`].
+    /// Pairs a normalized path with a shared handle. Use the same [`Arc`] or a matching
+    /// [storage identifier](Self::with_storage_id) for every view of one store. A wrapper can delegate to the
+    /// underlying [`FileSystem::storage_location`].
     #[inline]
     pub fn new(storage: Arc<dyn Debug + Send + Sync>, path: impl Into<PathBuf>) -> Self {
-        Self { storage, path: path.into() }
+        Self { storage, storage_id: None, path: path.into() }
+    }
+
+    /// Identifies a storage namespace across independent clients. Use the same identifier for all views of the
+    /// same root, excluding any prefix. A shared handle always identifies the same storage.
+    #[inline]
+    pub fn with_storage_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.storage_id = Some(id.into());
+        self
     }
 
     /// Returns whether `other` lies strictly below this location in the same storage.
     #[inline]
     pub fn is_ancestor_of(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.storage, &other.storage) && self.path != other.path && other.path.starts_with(&self.path)
+        let shared = Arc::ptr_eq(&self.storage, &other.storage)
+            || (self.storage_id.is_some() && self.storage_id == other.storage_id);
+        shared && self.path != other.path && other.path.starts_with(&self.path)
     }
 }
 
@@ -145,6 +163,14 @@ pub trait FileSystem: Debug + Send + Sync {
     #[inline]
     fn supports_shared_writes(&self) -> bool {
         false
+    }
+
+    /// Returns the total number of gap bytes [a path](CheckpointPath::read_ranges_into) may fetch to combine
+    /// nearby ranges in one call. The default of zero reads exact ranges. Allowing gaps can save requests on
+    /// remote storage. The combined buffer must fit the read budget.
+    #[inline]
+    fn maximum_extra_read_bytes(&self) -> usize {
+        0
     }
 
     /// Resolves `path` for containment checks, including destinations that do not exist yet. Resolve aliases in
@@ -538,9 +564,43 @@ impl CheckpointPath {
 
     /// [Gathers the requested ranges](FileSystem::read_ranges_into) into `buffer` in iterator order. Their lengths must
     /// add up to exactly `buffer.len()`. The file system may advance `ranges` on a worker thread. An error can leave
-    /// the buffer partially filled.
+    /// the buffer partially filled. When the file system [allows extra bytes](FileSystem::maximum_extra_read_bytes),
+    /// nearby ranges can share a request. The allowance applies across all batches in this call.
     #[inline]
     pub fn read_ranges_into(
+        &self,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        if self.filesystem.maximum_extra_read_bytes() == 0 {
+            return self.read_exact_ranges_into(ranges, buffer);
+        }
+        let ranges = ranges.map(|range| validate_range(&self.path, &range).map(|_| range));
+        self.read_validated_ranges_into(ranges, buffer)
+    }
+
+    /// Gathers file offsets already checked against the source, including those supplied by a format reader.
+    pub(crate) fn read_validated_ranges_into(
+        &self,
+        ranges: impl Iterator<Item = Result<Range<u64>, CheckpointError>>,
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let mut remaining = self.filesystem.maximum_extra_read_bytes();
+        read_range_batches(ranges, buffer, |batch, destination| {
+            self.context.check_cancellation()?;
+            if batch.len() == 1 {
+                self.read_range_into(batch[0].start, destination)
+            } else if remaining == 0 {
+                self.read_exact_ranges_into(&mut batch.iter().cloned(), destination)
+            } else {
+                remaining -= read_nearby_ranges(self, batch, destination, remaining)?;
+                Ok(())
+            }
+        })
+    }
+
+    /// Count requests after any expansion so the report includes every gap fetched from storage.
+    fn read_exact_ranges_into(
         &self,
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
@@ -844,6 +904,100 @@ impl<W: ?Sized + FileWriter> FileWriter for MeasuredWriter<W> {
     }
 }
 
+/// Passes bounded batches of validated file ranges and their exact output slices to `read`.
+pub(crate) fn read_range_batches(
+    ranges: impl Iterator<Item = Result<Range<u64>, CheckpointError>>,
+    mut bytes: &mut [u8],
+    mut read: impl FnMut(&[Range<u64>], &mut [u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    let mut batch = [const { 0..0 }; RANGE_BATCH_SIZE];
+    let mut ranges = ranges.fuse();
+    loop {
+        let mut count = 0;
+        let mut length = 0;
+        for range in ranges.by_ref().take(batch.len()) {
+            let range = range?;
+
+            length += (range.end - range.start) as usize;
+            if length > bytes.len() {
+                return Err(CheckpointError::InvalidArgument {
+                    message: "the byte ranges must exactly fill the destination".to_string(),
+                });
+            }
+
+            batch[count] = range;
+            count += 1;
+        }
+
+        if count == 0 {
+            break;
+        }
+
+        let (destination, rest) = bytes.split_at_mut(length);
+        read(&batch[..count], destination)?;
+        bytes = rest;
+    }
+
+    if !bytes.is_empty() {
+        return Err(CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Extends each eligible range back to the end of the previous one. The file system combines adjacent ranges and
+/// counts the actual requests and bytes, including gaps. Later batches share what remains of the limit.
+fn read_nearby_ranges(
+    path: &CheckpointPath,
+    ranges: &[Range<u64>],
+    bytes: &mut [u8],
+    remaining: usize,
+) -> Result<usize, CheckpointError> {
+    let context = path.context();
+    let capacity = Budget::Read.limit(context).min(isize::MAX as usize);
+    let limit = remaining.min(capacity.saturating_sub(bytes.len()));
+    let mut gaps = [0; RANGE_BATCH_SIZE];
+    let mut extra = 0;
+    for (index, pair) in ranges.windows(2).enumerate() {
+        if !pair[0].is_empty()
+            && !pair[1].is_empty()
+            && let Some(gap) = pair[1].start.checked_sub(pair[0].end)
+            && gap <= (limit - extra) as u64
+        {
+            gaps[index + 1] = gap as usize;
+            extra += gap as usize;
+        }
+    }
+
+    // Keep the combined buffer charged through the last copy. If another reader holds the space, read directly
+    // into the destination instead of waiting for optional scratch.
+    if extra != 0
+        && let Some(_reservation) = Budget::Read.try_reserve(context, bytes.len() + extra)?
+    {
+        let mut buffer = read_buffer(path, bytes.len() + extra)?;
+        let mut expanded = ranges.iter().zip(&gaps).map(|(range, &gap)| range.start - gap as u64..range.end);
+        path.read_exact_ranges_into(&mut expanded, &mut buffer)?;
+
+        let mut start = 0;
+        let mut offset = 0;
+        for (range, &gap) in ranges.iter().zip(&gaps) {
+            let length = (range.end - range.start) as usize;
+            start += gap;
+            bytes[offset..offset + length].copy_from_slice(&buffer[start..start + length]);
+            start += length;
+            offset += length;
+        }
+
+        Ok(extra)
+    } else {
+        path.read_exact_ranges_into(&mut ranges.iter().cloned(), bytes)?;
+
+        Ok(0)
+    }
+}
+
 /// Pairs file ranges with disjoint slices of the destination. Merging adjacent ranges as they arrive lets a reader
 /// process a strided shard without collecting all its rows. The iterator stops after the first error.
 pub(crate) fn read_ranges<'a>(
@@ -929,14 +1083,23 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(feature = "object-store")]
+    use std::sync::mpsc::sync_channel;
 
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "object-store")]
+    use object_store::memory::InMemory;
 
     use crate::MemoryLimits;
     use crate::tests::RecordingFileSystem;
 
     #[cfg(feature = "object-store")]
+    use crate::CheckpointOperation;
+    #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
+    #[cfg(feature = "object-store")]
+    use crate::statistics::StatisticsReporter;
 
     use super::*;
 
@@ -1097,6 +1260,17 @@ mod tests {
     }
 
     #[test]
+    fn test_storage_location_with_storage_id() {
+        let handle = Arc::new(());
+        let root = StorageLocation::new(handle.clone(), "run").with_storage_id("bucket");
+        let child = StorageLocation::new(Arc::new(()), "run/step");
+        assert!(!root.is_ancestor_of(&child));
+        assert!(!root.is_ancestor_of(&child.clone().with_storage_id("other")));
+        assert!(root.is_ancestor_of(&child.with_storage_id("bucket")));
+        assert!(root.is_ancestor_of(&StorageLocation::new(handle, "run/step")));
+    }
+
+    #[test]
     fn test_storage_location_is_ancestor_of() {
         let storage = Arc::new(());
         let source = StorageLocation::new(storage.clone(), "run/1");
@@ -1123,6 +1297,11 @@ mod tests {
     fn test_directory_entry_size() {
         assert_eq!(DirectoryEntry::new("empty", Some(0)).size(), Some(0));
         assert_eq!(DirectoryEntry::new("unknown", None).size(), None);
+    }
+
+    #[test]
+    fn test_file_system_maximum_extra_read_bytes() {
+        assert_eq!(LocalFileSystem.maximum_extra_read_bytes(), 0);
     }
 
     #[test]
@@ -1261,6 +1440,37 @@ mod tests {
         assert_eq!(path.read_ranges_into(&mut [0..1, 1..3, 4..6].into_iter(), &mut bytes), Ok(()));
         assert_eq!(&bytes, b"01245");
         assert_eq!(filesystem.take_reads(), vec![(file.clone(), 0..3), (file, 4..6)]);
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_checkpoint_path_read_ranges_into_nearby() {
+        let store = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_maximum_extra_read_bytes(1);
+        let file = CheckpointPath::new(Arc::new(store), "values");
+        file.write(b"abcd").unwrap();
+        let (sender, receiver) = sync_channel(1);
+        let reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
+        let limits = MemoryLimits::new().with_read_bytes(RANGE_BATCH_SIZE + 1);
+
+        // Both batches contain gaps. Only the first can spend the one-byte allowance.
+        let mut ranges = [0..1, 2..3].into_iter().cycle().take(RANGE_BATCH_SIZE + 2);
+        let mut bytes = [0; RANGE_BATCH_SIZE + 2];
+        reporter
+            .measure(CheckpointOperation::Load, None, &limits, |context| {
+                file.clone().with_context(context).read_ranges_into(&mut ranges, &mut bytes)
+            })
+            .unwrap();
+        assert_eq!(bytes.as_slice(), b"ac".repeat(RANGE_BATCH_SIZE / 2 + 1));
+        let report = receiver.try_recv().unwrap();
+        assert_eq!(report.read_requests(), (RANGE_BATCH_SIZE + 1) as u64);
+        assert_eq!(report.bytes_read(), (RANGE_BATCH_SIZE + 3) as u64);
+        assert_eq!(report.peak_reserved_bytes(), RANGE_BATCH_SIZE + 1);
+
+        // Empty ranges beyond the file still fail even though they add no bytes to the destination.
+        assert!(matches!(
+            file.read_ranges_into(&mut [0..1, 5..5].into_iter(), &mut [0]),
+            Err(CheckpointError::Io { .. })
+        ));
     }
 
     #[test]

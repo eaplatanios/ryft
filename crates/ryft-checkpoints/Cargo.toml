@@ -30,6 +30,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 # Apple platforms synchronize files with a plain `fsync`, which the standard library does not expose there.
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -45,6 +46,7 @@ default = ["safetensors"]
 safetensors = []
 object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]
 zarr = []
+zstd = ["zarr", "dep:zstd"]
 xla = ["dep:ryft-pjrt", "dep:ryft-xla"]
 cuda-12 = ["xla", "ryft-xla/cuda-12"]
 cuda-13 = ["xla", "ryft-xla/cuda-13"]

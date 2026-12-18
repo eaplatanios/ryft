@@ -28,8 +28,8 @@
 //! and `ETag` from the same response that supplied the old metadata. If the provider cannot enforce that condition,
 //! the edit fails.
 //!
-//! Use the same [`Arc`] for all views of a store. [`FileSystem::storage_location`] includes the configured prefix
-//! and compares the identity of the shared client. Separate clients for the same bucket appear as distinct stores.
+//! Ryft compares storage handles and key prefixes to detect nested destinations. For separate clients of one store,
+//! set the same [storage identifier](ObjectStoreFileSystem::with_storage_id) on both views.
 //!
 //! # Concurrent Reads and Copies
 //!
@@ -37,6 +37,10 @@
 //! By default, each batch can issue up to eight read requests at once and each rename can copy up to eight objects at
 //! once. As soon as one request finishes, the next can start. Use [`ObjectStoreFileSystem::with_concurrency`] to set
 //! the limit. Each call has its own limit, even when several calls share the same store.
+//!
+//! A checkpoint path can combine nearby ranges when the cost of another request outweighs the cost of fetching a few
+//! extra bytes. Set [`ObjectStoreFileSystem::with_maximum_extra_read_bytes`] to limit the total size of the gaps it can
+//! read in one call. Leave it at zero for sparse reads.
 //!
 //! # Completing an Upload
 //!
@@ -47,7 +51,8 @@
 //! A [write budget](crate::MemoryLimits) limits the writer's part size to half the budget, leaving room for a
 //! concurrent transfer or layout conversion. A whole-file write already has its source bytes and can use the entire
 //! remaining budget for one part. Choose a budget that allows the provider's minimum part size. For example, a store
-//! with a 5 MiB minimum needs a budget of at least 10 MiB for streamed multipart uploads.
+//! with a 5 MiB minimum needs a budget of at least 10 MiB for streamed multipart uploads. Encoding a storage object
+//! can require additional space while the input buffer and upload are both live.
 //!
 //! # Calling From Async Code
 //!
@@ -86,11 +91,17 @@ pub struct ObjectStoreFileSystem {
     /// Shared client for all object requests, including uploads that outlive the original file system handle.
     store: Arc<dyn ObjectStore>,
 
+    /// Identifies the store across clients that do not share an allocation.
+    storage_id: Option<Arc<str>>,
+
     /// Base key for checkpoint paths. Defaults to the store root.
     prefix: ObjectPath,
 
     /// Maximum number of simultaneous range reads per batch or object copies per rename.
     concurrency: usize,
+
+    /// Total size of the gaps a checkpoint path can include in a single gather.
+    maximum_extra_read_bytes: usize,
 
     /// Clones and writers share this runtime. The last owner takes it during shutdown.
     runtime: Option<Arc<Runtime>>,
@@ -107,7 +118,26 @@ impl ObjectStoreFileSystem {
             .enable_all()
             .build()
             .map_err(|error| CheckpointError::Io { path: store.to_string(), message: error.to_string() })?;
-        Ok(Self { store, prefix: ObjectPath::ROOT, concurrency: 8, runtime: Some(Arc::new(runtime)) })
+        Ok(Self {
+            store,
+            storage_id: None,
+            prefix: ObjectPath::ROOT,
+            concurrency: 8,
+            maximum_extra_read_bytes: 0,
+            runtime: Some(Arc::new(runtime)),
+        })
+    }
+
+    /// Lets Ryft recognize nested destinations across independently opened clients of the same store. Use a
+    /// unique identifier for the root, such as `s3://my-bucket`, excluding the [key prefix](Self::with_prefix).
+    /// Include the endpoint when bucket names can repeat. Ryft compares identifiers literally.
+    ///
+    /// Clones and clients sharing a store handle already share an identity. This setting only affects containment
+    /// checks. It does not change the keys used for requests.
+    #[inline]
+    pub fn with_storage_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.storage_id = Some(id.into());
+        self
     }
 
     /// Replaces the key prefix. For example, with prefix `team/checkpoints`, writing `run/1/state` creates the object
@@ -129,6 +159,18 @@ impl ObjectStoreFileSystem {
     #[inline]
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Lets a checkpoint path fetch up to `bytes` in gaps between successive ranges in a single
+    /// [`read_ranges_into`](crate::CheckpointPath::read_ranges_into) call. For example, a limit of two lets it read
+    /// `0..4` and `6..10` in one request for `0..10`. The default of zero reads only the requested bytes.
+    ///
+    /// The combined buffer counts against the [read budget](crate::MemoryLimits). When space is tight, the reader
+    /// can combine fewer ranges or read directly into the destination.
+    #[inline]
+    pub fn with_maximum_extra_read_bytes(mut self, bytes: usize) -> Self {
+        self.maximum_extra_read_bytes = bytes;
         self
     }
 
@@ -300,8 +342,10 @@ impl Debug for ObjectStoreFileSystem {
         formatter
             .debug_struct("ObjectStoreFileSystem")
             .field("store", &self.store)
+            .field("storage_id", &self.storage_id)
             .field("prefix", &self.prefix)
             .field("concurrency", &self.concurrency)
+            .field("maximum_extra_read_bytes", &self.maximum_extra_read_bytes)
             .finish()
     }
 }
@@ -313,8 +357,17 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     #[inline]
+    fn maximum_extra_read_bytes(&self) -> usize {
+        self.maximum_extra_read_bytes
+    }
+
+    #[inline]
     fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
-        Ok(StorageLocation::new(self.store.clone(), self.key(path)?.as_ref()))
+        let location = StorageLocation::new(self.store.clone(), self.key(path)?.as_ref());
+        Ok(match &self.storage_id {
+            Some(id) => location.with_storage_id(id.clone()),
+            None => location,
+        })
     }
 
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
@@ -746,14 +799,29 @@ pub(crate) mod tests {
         let filesystem = ObjectStoreFileSystem::new(store.clone()).unwrap();
         assert_eq!(filesystem.prefix(), "");
         assert_eq!(filesystem.concurrency(), 8);
+        assert_eq!(filesystem.maximum_extra_read_bytes(), 0);
         assert!(!filesystem.supports_atomic_renames());
         assert!(Arc::ptr_eq(filesystem.store(), &store));
         assert_eq!(
             format!("{filesystem:?}"),
-            format!("ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?}, concurrency: 8 }}", ObjectPath::ROOT),
+            format!(
+                "ObjectStoreFileSystem {{ store: {store:?}, storage_id: None, prefix: {:?}, concurrency: 8, \
+                 maximum_extra_read_bytes: 0 }}",
+                ObjectPath::ROOT,
+            ),
         );
         assert_eq!(filesystem.exists(Path::new("")), Ok(true));
         assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
+    }
+
+    #[test]
+    fn test_object_store_file_system_with_storage_id() {
+        let first = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_storage_id("bucket");
+        let second = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("run").unwrap();
+        let source = first.storage_location(Path::new("run/1")).unwrap();
+        let path = Path::new("1/state");
+        assert!(!source.is_ancestor_of(&second.storage_location(path).unwrap()));
+        assert!(source.is_ancestor_of(&second.with_storage_id("bucket").storage_location(path).unwrap()));
     }
 
     #[test]
@@ -775,6 +843,14 @@ pub(crate) mod tests {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(4);
         assert_eq!(filesystem.clone().with_concurrency(0).concurrency(), 1);
         assert_eq!(filesystem.concurrency(), 4);
+    }
+
+    #[test]
+    fn test_object_store_file_system_with_maximum_extra_read_bytes() {
+        let filesystem =
+            ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_maximum_extra_read_bytes(64);
+        assert_eq!(filesystem.maximum_extra_read_bytes(), 64);
+        assert_eq!(filesystem.with_maximum_extra_read_bytes(0).maximum_extra_read_bytes(), 0);
     }
 
     #[test]

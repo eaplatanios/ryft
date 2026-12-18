@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added the `zstd` feature for checkpoints with independently compressed Zarr chunks.
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers through `ryft::mosaic` and

@@ -456,10 +456,11 @@ contributors.
 ```sh
 timeout 600 cargo test -p ryft-checkpoints --no-default-features --lib
 timeout 600 cargo test -p ryft-checkpoints
-timeout 600 cargo test -p ryft-checkpoints --features object-store,zarr,xla
-timeout 600 cargo test -p ryft-checkpoints --doc --features object-store,zarr,xla
-timeout 600 env RUSTDOCFLAGS="-D warnings" cargo doc -p ryft-checkpoints --no-deps --features object-store,zarr,xla
-timeout 600 cargo clippy -p ryft-checkpoints --all-targets --features object-store,zarr,xla --no-deps -- -D warnings
+timeout 600 cargo test -p ryft-checkpoints --no-default-features --features zarr
+timeout 600 cargo test -p ryft-checkpoints --features object-store,zstd,xla
+timeout 600 cargo test -p ryft-checkpoints --doc --features object-store,zstd,xla
+timeout 600 env RUSTDOCFLAGS="-D warnings" cargo doc -p ryft-checkpoints --no-deps --features object-store,zstd,xla
+timeout 600 cargo clippy -p ryft-checkpoints --all-targets --features object-store,zstd,xla --no-deps -- -D warnings
 timeout 600 cargo +nightly fmt --check -p ryft-checkpoints
 timeout 600 cargo check -p ryft --example checkpoints_hugging_face
 timeout 600 cargo test -p ryft-experiments --lib test_inkling_2_trainer_save
@@ -489,7 +490,7 @@ actual storage costs and E1 tests the replication transport.
 [parameterized]: crates/ryft-checkpoints/src/handlers/parameterized.rs
 [importers]: crates/ryft-checkpoints/src/importers.rs
 [filesystems]: crates/ryft-checkpoints/src/filesystems/mod.rs
-[zarr]: crates/ryft-checkpoints/src/zarr.rs
+[zarr]: crates/ryft-checkpoints/src/zarr/mod.rs
 [arrays]: crates/ryft-checkpoints/src/arrays.rs
 [shards]: crates/ryft-checkpoints/src/xla/shards.rs
 

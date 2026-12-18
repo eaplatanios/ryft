@@ -165,6 +165,7 @@ runs `energy` this way.
   device arrays and restore them with a different sharding.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
 - **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
+  **`zstd`** enables `zarr` and adds optional Zstandard compression for individual chunks.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.

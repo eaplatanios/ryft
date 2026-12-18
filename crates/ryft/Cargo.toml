@@ -67,6 +67,7 @@ xla = [
 checkpoints = ["dep:ryft-checkpoints"]
 object-store = ["checkpoints", "ryft-checkpoints/object-store"]
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
+zstd = ["zarr", "ryft-checkpoints/zstd"]
 optimizers = ["dep:ryft-optimizers"]
 
 cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]

@@ -10,8 +10,9 @@
 //! [`load`](StatefulCheckpointable::load) methods.
 //!
 //! If each process reads a different shard of the dataset, use [`StatefulHandler::per_process`] so each loader saves
-//! its cursor in a separate directory. If all processes share one cursor, [`StatefulHandler::Replicated`] saves a
-//! single copy.
+//! its cursor in a separate directory. A [subset of processes](MultiprocessingOptions::with_participants) saves only
+//! the cursors on those processes. Include every process whose cursor you need to restore. If all processes share one
+//! cursor, [`StatefulHandler::Replicated`] saves a single copy.
 //!
 //! The example runs on one process, so the loader writes `page-2` to `state/process-0-of-1/cursor`. After the loader
 //! advances to `page-3`, passing `&mut loader` to [`Context::load`](crate::Context::load) moves it back to `page-2`.
@@ -102,9 +103,10 @@ pub enum StatefulHandler {
 }
 
 impl StatefulHandler {
-    /// Creates [`Self::PerProcess`] using only the index and count from
-    /// [`Context::multiprocessing_options`](crate::Context::multiprocessing_options). Restore with the same number of
-    /// processes and the same assignment of data to process indices.
+    /// Creates [`Self::PerProcess`] using the global index and count from
+    /// [`Context::multiprocessing_options`](crate::Context::multiprocessing_options). Selecting a
+    /// [subset](MultiprocessingOptions::with_participants) leaves both values unchanged. Restore with
+    /// the same total number of processes and the same assignment of data to process indices.
     #[inline]
     pub fn per_process(multiprocessing: &MultiprocessingOptions) -> Self {
         Self::PerProcess {
@@ -262,9 +264,13 @@ mod tests {
         let barrier = Arc::new(LocalProcessBarrier::new(2));
 
         thread::scope(|scope| {
-            for (index, position) in [(0, 7), (1, 12)] {
+            for (index, position) in [(1, 7), (3, 12)] {
                 let path = &path;
-                let processes = MultiprocessingOptions::new(index, 2)
+                let processes = MultiprocessingOptions::new(index, 4)
+                    .unwrap()
+                    .with_primary_process(Some(3))
+                    .unwrap()
+                    .with_participants([1, 3])
                     .unwrap()
                     .with_barrier(barrier.clone())
                     .with_barrier_timeout(Some(Duration::from_secs(10)));
@@ -282,8 +288,19 @@ mod tests {
             }
         });
 
-        assert_eq!(path.join("loader/process-0-of-2/counter").read(), Ok(b"7".to_vec()));
-        assert_eq!(path.join("loader/process-1-of-2/counter").read(), Ok(b"12".to_vec()));
+        assert_eq!(path.join("loader/process-1-of-4/counter").read(), Ok(b"7".to_vec()));
+        assert_eq!(path.join("loader/process-3-of-4/counter").read(), Ok(b"12".to_vec()));
+
+        // Restoring with all four processes must never give an excluded process a participating loader's cursor.
+        let excluded = StatefulHandler::per_process(&MultiprocessingOptions::new(0, 4).unwrap());
+        let mut cursor = Counter(9);
+        assert_eq!(
+            load_checkpointable(&path, "loader", &excluded, &mut cursor),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("no state for process 0 of 4 in `{}`", path.join("loader")),
+            }),
+        );
+        assert_eq!(cursor, Counter(9));
     }
 
     #[test]

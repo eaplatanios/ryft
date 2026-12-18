@@ -10,7 +10,7 @@
 //! Ryft enables `xla`, `checkpoints`, and `optimizers` by default. The `ryft::optimizers` module provides gradient
 //! transformations and optimizers. Use `ryft::checkpoints` to save and restore training state with safetensors. With
 //! `xla`, you can save and restore device arrays directly. The `object-store` and `zarr` features enable `checkpoints`
-//! and add object storage and Zarr support, respectively.
+//! and add object storage and Zarr support, respectively. Enable `zstd` to compress Zarr chunks with Zstandard.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
