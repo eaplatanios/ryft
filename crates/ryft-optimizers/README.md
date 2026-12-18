@@ -12,7 +12,7 @@
 
 ---
 
-`ryft-optimizers` turns gradients into updates for [`ryft-core`][ryft-core] parameter structures. You can use a
+`ryft-optimizers` turns gradients into updates for parameterized structures in [`ryft-core`][ryft-core]. You can use a
 ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum and apply a
 learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
 
@@ -31,7 +31,7 @@ Run `cargo add ryft --no-default-features --features optimizers` in a Cargo proj
 
 ```rust
 use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
-use ryft::{Array, FillLike, Reduce, differentiate_at};
+use ryft::{Array, Reduce, differentiate_at};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
@@ -40,9 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for _ in 0..200 {
         let (_, gradients) = differentiate_at(parameters.clone()).value_and_gradient(|parameters| {
-            let target = parameters.fill_like(3.0f32)?;
-            let residuals = parameters - target;
-            (residuals.clone() * residuals).reduce_sum(&[0], None)
+            let residuals = parameters - 3.0f32;
+            (&residuals * &residuals).sum(&[0])
         })?;
 
         let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
@@ -64,6 +63,17 @@ parameters. Pass `next_state` to the next call to `update` so AdamW can use its 
 their squares, along with the step counts. Initializing the state inside the loop would discard that history on every
 iteration.
 
+## Combining Update Rules
+
+The [composition example][composition] starts with a weight of `2` and a bias of `1`. It averages two batches of
+gradients before clipping their global norm. Only the weight decays. Both parameters receive the learning rate.
+
+Run `cargo run -p ryft --no-default-features --features optimizers --example optimizers_composition` from the Ryft
+repository. The first batch leaves both values unchanged. The second moves them to `1.6` and `0.6`. Wrapping the whole
+chain in `MultiSteps` advances both schedules once per pair of batches. If the bias stops learning, check that the
+mask selects just the decay term and that the learning rate applies to both parameters.
+
+[composition]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/optimizers/composition.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
 #### License

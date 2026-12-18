@@ -102,7 +102,7 @@ pub use adam::{
     ScaleByAdam, ScaleByAdamState, ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad, ScaleByAmsgradState,
     ScaleByBelief, ScaleByBeliefState, ScaleByRadam, ScaleByYogi,
 };
-pub use adding::AddDecayedWeights;
+pub use adding::{AddDecayedWeights, ScheduledWeightDecay};
 pub use clipping::{AdaptiveGradientClip, Clip, ClipByBlockRms, ClipByGlobalNorm};
 pub use constraining::{KeepParametersNonnegative, ZeroNans, ZeroNansState};
 pub use factorized::{ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleBySm3, ScaleBySm3State};
@@ -119,6 +119,7 @@ pub use muon::{
 pub use noise::{AddNoise, AddNoiseState};
 pub use normalization::{
     Centralize, NormalizeByUpdateNorm, ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByTrustRatio,
+    global_norm,
 };
 pub use optimistic::{ScaleByOptimisticGradient, ScaleByOptimisticGradientState};
 pub use plateau::{ReduceOnPlateau, ReduceOnPlateauState};
@@ -135,8 +136,8 @@ pub use sign::{LionMode, ScaleByLion, ScaleByLionState, ScaleByRprop, ScaleByRpr
 #[cfg(test)]
 mod tests {
     use ryft_core::{
-        Array, ArrayOperation, ArrayType, DataType, DimensionBounds, DimensionVariable, Shape, StagingContext, Tracer,
-        TracingContext,
+        Array, ArrayOperation, ArrayType, DataType, DimensionBounds, DimensionVariable, LogicalMesh, MeshAxis,
+        MeshAxisType, Shape, Sharding, StagingContext, Tracer, TracingContext,
     };
 
     /// Returns a matrix with a symbolic row count so that initialization cannot assume a fixed number of rows.
@@ -144,5 +145,12 @@ mod tests {
         let rows = DimensionVariable::new("n", DimensionBounds::unbounded());
         let shape = Shape::new(vec![rows.into(), 2usize.into()]);
         TracingContext::new().input(ArrayType::new(DataType::F32, shape))
+    }
+
+    /// Returns a traced matrix with one dimension explicitly sharded across two devices.
+    pub(super) fn sharded_matrix(axis: usize) -> Tracer<TracingContext<Array, ArrayOperation<Array>>> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::along(mesh, "x", Some(axis), 2).unwrap();
+        TracingContext::new().input(ArrayType::new_static(DataType::F32, [4, 4]).with_sharding(sharding).unwrap())
     }
 }

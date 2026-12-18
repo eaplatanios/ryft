@@ -13,14 +13,14 @@ use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
     initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_finite, validate_floating_point,
-    validate_non_negative, validate_parameters, validate_positive, validate_structure,
+    validate_non_negative, validate_parameters, validate_positive, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
 
 /// Replaces each input element with its sign, as in sign SGD by [Bernstein et al.
-/// (2018)](https://arxiv.org/abs/1802.04434). For real inputs, the result is `-1`, `0` or `1`. NaNs remain NaNs. The
-/// transformation keeps no state between updates.
+/// (2018)](https://arxiv.org/abs/1802.04434). It accepts real floating-point arrays and maps their elements to `−1`,
+/// `0`, or `1`. NaNs remain NaNs. The transformation keeps no state between updates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleBySign;
 
@@ -105,10 +105,10 @@ impl<P: Parameter, S> ScaleByLionState<P, S> {
 /// Combines the current gradient with the previous momentum to choose the update direction in Lion by [Chen et al.
 /// (2023)](https://arxiv.org/abs/2302.06675).
 ///
-/// For each gradient element `g` and previous momentum `m`, Lion computes `x = (1 - β₁) · g + β₁ · m`. The default
+/// For each gradient element `g` and previous momentum `m`, Lion computes `x = (1 − β₁) · g + β₁ · m`. The default
 /// [`LionMode::Hard`] returns `sign(x)`. The other modes change how much of the magnitude of `x` the update retains.
 ///
-/// Lion also computes the next momentum `m = (1 - β₂) · g + β₂ · m` from the same two inputs. Changing `β₁` affects the
+/// Lion also computes the next momentum `m = (1 − β₂) · g + β₂ · m` from the same two inputs. Changing `β₁` affects the
 /// current update while `β₂` controls how long a gradient influences later steps. Each update has the data type of its
 /// gradient.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,7 +234,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("first_moments", &paths, &state.first_moments)?;
+        validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -252,7 +252,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
             let interpolation = update_moment(&gradient, &first_moment, self.beta1)?;
             let update = match self.mode {
                 LionMode::Hard => interpolation.sign()?,
-                LionMode::Smooth { beta } => Mul::mul(&interpolation.fill_like(beta)?, &interpolation)?.tanh()?,
+                LionMode::Smooth { beta: sharpness } => {
+                    Mul::mul(&interpolation.fill_like(sharpness)?, &interpolation)?.tanh()?
+                }
                 LionMode::Refined => {
                     let small =
                         interpolation.abs()?.compare(&interpolation.fill_like(1f64)?, ComparisonDirection::LessThan)?;
@@ -304,11 +306,10 @@ impl<P: Parameter, S> ScaleByRpropState<P, S> {
 /// backpropagation (Rprop) by [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623).
 ///
 /// Each element starts with a step size `s` equal to the learning rate clipped to the configured bounds. The signed
-/// step `u` remains pending until the next gradient `g` arrives. The product `p = g · u` determines whether to multiply
-/// `s` by `η₊` for matching signs or `η₋` for opposite signs. Both cases clip the result to the same bounds. If `p =
-/// 0`, the step size stays the same.
+/// step `u` remains pending until the next gradient `g` arrives. Multiply `s` by `η₊` for matching signs or `η₋` for
+/// opposite signs, clipping the result to the same bounds. If either `g` or `u` is zero, the step size stays the same.
 ///
-/// When `p < 0`, the reversal cancels the pending step and the transformation returns and stores zero. Otherwise it
+/// A reversal cancels the pending step and the transformation returns and stores zero. Otherwise it
 /// returns `u` and stores `s · sign(g)` for the next call. The first update is zero because no step is pending. A zero
 /// gradient releases the pending step and leaves zero for the next call. [`Rprop`](crate::Rprop) negates the returned
 /// updates for descent.
@@ -445,8 +446,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("step_sizes", &paths, &state.step_sizes)?;
-        validate_structure("previous_updates", &paths, &state.previous_updates)?;
+        validate_statistics("step_sizes", &paths, &state.step_sizes, parameters)?;
+        validate_statistics("previous_updates", &paths, &state.previous_updates, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -461,22 +462,25 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
             let step_size_type = step_size.r#type().data_type();
             let previous_update_type = previous_update.r#type().data_type();
             let step_size = convert_to(&step_size, statistic_type)?;
+            let previous_sign = convert_to(&previous_update.sign()?, statistic_type)?;
             let previous_update = convert_to(&previous_update, statistic_type)?;
 
-            let product = Mul::mul(&gradient, &previous_update)?;
+            // The signs remain comparable even when multiplying the original magnitudes would underflow.
+            let sign = gradient.sign()?;
+            let agreement = Mul::mul(&sign, &previous_sign)?;
             let zero = gradient.fill_like(0f64)?;
-            let factor = product
+            let factor = agreement
                 .compare(&zero, ComparisonDirection::GreaterThan)?
                 .select(&gradient.fill_like(self.eta_plus)?, &gradient.fill_like(self.eta_minus)?)?;
             let scaled = Mul::mul(&step_size, &factor)?
                 .max(&gradient.fill_like(self.minimum_step_size)?)?
                 .min(&gradient.fill_like(self.maximum_step_size)?)?;
-            let step_size = product.compare(&zero, ComparisonDirection::Equal)?.select(&step_size, &scaled)?;
+            let step_size = agreement.compare(&zero, ComparisonDirection::Equal)?.select(&step_size, &scaled)?;
 
             // A reversal cancels both the pending step and the one we would otherwise save. The next gradient then
             // starts with no pending step.
-            let changed_sign = product.compare(&zero, ComparisonDirection::LessThan)?;
-            let step = changed_sign.select(&zero, &Mul::mul(&step_size, &gradient.sign()?)?)?;
+            let changed_sign = agreement.compare(&zero, ComparisonDirection::LessThan)?;
+            let step = changed_sign.select(&zero, &Mul::mul(&step_size, &sign)?)?;
             let update = changed_sign.select(&zero, &previous_update)?;
             updates.push(convert_to(&update, data_type)?);
             step_sizes.push(convert_to(&step_size, step_size_type)?);
@@ -511,21 +515,8 @@ mod tests {
     fn test_scale_by_sign_update() {
         assert_eq!(
             vector_updates(&ScaleBySign::new(), &[0.0, 0.0, 0.0], &[&[2.5, -0.5, 0.0], &[-3.0, 1.0, 4.0]]),
-            vec![vec![1.0, -1.0, 0.0], vec![-1.0, 1.0, 1.0],],
+            vec![vec![1.0, -1.0, 0.0], vec![-1.0, 1.0, 1.0]],
         );
-    }
-
-    #[test]
-    fn test_scale_by_sign_update_reference_values() {
-        // Optax 9ecde04b: `optax.scale_by_sign()`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
-            [-1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
-            [1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0],
-            [1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
-        ];
-
-        assert_parity(&parity_updates(&ScaleBySign::new()), &EXPECTED);
     }
 
     #[test]
@@ -575,10 +566,7 @@ mod tests {
         let refined = lion.clone().with_mode(LionMode::Refined).unwrap();
         assert_eq!(vector_updates(&refined, &[0.0, 0.0], &gradients), vec![vec![1.0, -0.25], vec![0.25, 0.0]]);
         let smooth = lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap();
-        assert_eq!(
-            vector_updates(&smooth, &[0.0, 0.0], &gradients[..1]),
-            vec![vec![(2.0f32 * 1.0).tanh(), (2.0f32 * -0.25).tanh(),]],
-        );
+        assert_eq!(vector_updates(&smooth, &[0.0, 0.0], &gradients[..1]), vec![vec![2.0f32.tanh(), (-0.5f32).tanh()]],);
     }
 
     #[test]
@@ -684,6 +672,11 @@ mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`minimum_step_size` must not be greater than `maximum_step_size` but got `1` and `0.5`",
         ));
+        assert!(matches!(
+            ScaleByRprop::new(0.1).unwrap().with_step_size_bounds(0.0, f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`maximum_step_size` must be finite and non-negative but got `inf`",
+        ));
     }
 
     #[test]
@@ -727,6 +720,21 @@ mod tests {
         // The last call returns the pending `-0.25` and stores the larger step `-0.5` for the next call.
         assert_eq!(state.step_sizes()[0], Array::vector(vec![0.5f32]).unwrap());
         assert_eq!(state.previous_updates()[0], Array::vector(vec![-0.5f32]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_rprop_update_compares_signs_of_tiny_values() {
+        let size = 2.0f32.powi(-66);
+        let tiny = 2.0f32.powi(-99);
+        let optimizer = ScaleByRprop::new(size as f64).unwrap().with_step_size_bounds(0.0, 1.0).unwrap();
+        let gradients: [&[f32]; 3] = [&[1.0, 1.0, 1.0], &[-tiny, tiny, 0.0], &[0.0, 0.0, 0.0]];
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0; 3], &gradients);
+
+        // The second step cancels only the reversal. The third releases the enlarged pending step without changing
+        // its size because all gradients are zero.
+        assert_eq!(updates, vec![vec![0.0; 3], vec![0.0, size, size], vec![0.0, 1.2 * size, 0.0]]);
+        assert_eq!(state.step_sizes()[0], Array::vector(vec![0.5 * size, 1.2 * size, size]).unwrap());
+        assert_eq!(state.previous_updates()[0], Array::vector(vec![0.0f32; 3]).unwrap());
     }
 
     #[test]

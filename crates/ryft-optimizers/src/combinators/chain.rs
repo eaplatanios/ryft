@@ -16,7 +16,8 @@ use crate::{Optimizer, OptimizerError, UpdateArguments};
 ///
 /// [`Optimizer::initialize`] creates a pair of states with paths starting at `$.0` and `$.1`. [`Self::then`] nests the
 /// pair. For example, `Chain::new(a, b).then(c)` applies `a`, `b` and `c` in that order and returns their states as
-/// `((state_a, state_b), state_c)`.
+/// `((state_a, state_b), state_c)`. Appending `c` therefore changes the prefix of `a` from `$.0` to `$.0.0`.
+/// Restore checkpoints with the same chain order and nesting, even when a stage has no state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chain<A, B> {
     /// Optimizer that is applied first.
@@ -49,6 +50,12 @@ impl<A, B> Chain<A, B> {
     #[inline]
     pub fn second(&self) -> &B {
         &self.second
+    }
+
+    /// Takes both optimizers out of the chain so a consuming builder can replace one stage.
+    #[inline]
+    pub(crate) fn into_parts(self) -> (A, B) {
+        (self.first, self.second)
     }
 }
 

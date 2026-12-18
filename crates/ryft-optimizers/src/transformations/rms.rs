@@ -14,14 +14,15 @@
 
 use std::marker::PhantomData;
 
-use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, ReductionKind, Sub};
+use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, ReductionKind, Sub};
 
 use crate::macros::parameterized_state;
+use crate::transformations::normalization::safe_sqrt;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, bias_corrected, bias_correction, convert_to,
-    filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_non_negative, validate_parameters, validate_structure,
-    zero_count_like,
+    filled_statistics, increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment,
+    validate_decay_rate, validate_finite, validate_floating_point, validate_non_negative, validate_parameters,
+    validate_positive, validate_scalar, validate_statistics, validate_structure, zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -54,10 +55,10 @@ impl<P: Parameter, S> ScaleByRmsState<P, S> {
 }
 
 /// Divides each gradient by its recent root mean square, as in RMSProp by [Hinton
-/// (2012)](https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf).
+/// (2012)](https://www.cs.toronto.edu/~hinton/coursera/lecture6/lec6.pdf#page=26).
 ///
-/// For a gradient element `g`, the moving average starts at `v₀` and follows `v = (1 - β) · g² + β · v`. By default,
-/// the estimate `v̂` is `v` itself. With bias correction, `v̂ = v / (1 - βᵗ)` at step `t`, starting at `1`.
+/// For a gradient element `g`, the moving average starts at `v₀` and follows `v = (1 − β) · g² + β · v`. By default,
+/// the estimate `v̂` is `v` itself. With bias correction, `v̂ = v / (1 − βᵗ)` at step `t`, starting at `1`.
 ///
 /// The update is `g / √(v̂ + ε)`. Moving `ε` outside the square root gives `g / (√v̂ + ε)`. For small estimates the
 /// placement matters. At `v̂ = 0` and `ε = 1e-8`, the two denominators are `1e-4` and `1e-8`, respectively.
@@ -92,8 +93,13 @@ impl ScaleByRms {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is not in `[0, 1)`.
-    pub fn with_decay(mut self, decay: f64) -> Result<Self, OptimizerError> {
-        validate_decay_rate("decay", decay)?;
+    pub fn with_decay(self, decay: f64) -> Result<Self, OptimizerError> {
+        self.with_named_decay("decay", decay)
+    }
+
+    /// Validates the decay under the name used by the enclosing optimizer.
+    pub(crate) fn with_named_decay(mut self, name: &str, decay: f64) -> Result<Self, OptimizerError> {
+        validate_decay_rate(name, decay)?;
         self.decay = decay;
         Ok(self)
     }
@@ -130,7 +136,7 @@ impl ScaleByRms {
         self
     }
 
-    /// When `bias_correction` is enabled, divides the second moment by `1 - βᵗ` at step `t`. The stored average stays
+    /// When `bias_correction` is enabled, divides the second moment by `1 − βᵗ` at step `t`. The stored average stays
     /// uncorrected. The division also scales any contribution from a nonzero initial value.
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
@@ -167,6 +173,18 @@ impl ScaleByRms {
     pub fn bias_correction(&self) -> bool {
         self.bias_correction
     }
+
+    /// Divides the gradient by the regularized root mean square or standard deviation. Computing the reciprocal
+    /// separately can overflow its derivative for small offsets even when the derivative of the quotient fits.
+    fn normalize<P: OptimizerValue>(&self, gradient: &P, estimate: &P) -> Result<P, OptimizerError> {
+        let epsilon = estimate.fill_like(self.epsilon)?;
+        let denominator = if self.epsilon_in_sqrt {
+            Add::add(estimate, &epsilon)?.sqrt()?
+        } else {
+            Add::add(&safe_sqrt(estimate)?, &epsilon)?
+        };
+        Ok(Div::div(gradient, &denominator)?)
+    }
 }
 
 impl Default for ScaleByRms {
@@ -194,11 +212,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("second_moments", &paths, &state.second_moments)?;
+        validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
         let count = increment_count(&state.count)?;
         let correction = if self.bias_correction {
-            Some(bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?)
+            Some(bias_correction(&convert_to(&count, statistic_type_for::<P, _>(&gradients))?, self.decay)?)
         } else {
             None
         };
@@ -223,8 +241,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
                 Some(correction) => bias_corrected(&second_moment, correction)?,
                 None => second_moment.clone(),
             };
-            let scaling = inverse_root(&estimate, self.epsilon, self.epsilon_in_sqrt)?;
-            updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
+            let update = self.normalize(&gradient, &estimate)?;
+
+            updates.push(convert_to(&update, data_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
 
@@ -263,7 +282,7 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
         &self.first_moments
     }
 
-    /// Returns the centered second moments. With bias correction enabled, divide by `1 - βᵗ` at step `t` to obtain the
+    /// Returns the centered second moments. With bias correction enabled, divide by `1 − βᵗ` at step `t` to obtain the
     /// variances, where `β` is the decay rate. Otherwise the stored values are already the variances.
     #[inline]
     pub fn second_moments(&self) -> &S {
@@ -274,31 +293,19 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
 /// Divides each gradient by its recent standard deviation, as in centered RMSProp by [Graves
 /// (2013)](https://arxiv.org/abs/1308.0850).
 ///
-/// For a gradient element `g`, consider the moving averages `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v`.
-/// With bias correction enabled, divide each average by `1 - βᵗ` at step `t` to get `m̂` and `v̂`. Otherwise the
+/// For a gradient element `g`, consider the moving averages `m = (1 − β) · g + β · m` and `v = (1 − β) · g² + β · v`.
+/// With bias correction enabled, divide each average by `1 − βᵗ` at step `t` to get `m̂` and `v̂`. Otherwise the
 /// estimates are the averages themselves.
 ///
-/// The variance is `v̂ - m̂²`. For nearly constant gradients these terms can round to the same value. To preserve small
+/// The variance is `v̂ − m̂²`. For nearly constant gradients these terms can round to the same value. To preserve small
 /// variances, the state tracks the mean and the centered second moment directly.
 ///
-/// Only the denominator changes from [`ScaleByRms`]. The update is `g / √(v̂ - m̂² + ε)` by default, or `g / (√(v̂ -
+/// Only the denominator changes from [`ScaleByRms`]. The update is `g / √(v̂ − m̂² + ε)` by default, or `g / (√(v̂ −
 /// m̂²) + ε)` with `ε` outside the square root. The numerator remains the original gradient.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByStddev {
-    /// Decay rate `β` for both moving averages.
-    decay: f64,
-
-    /// Offset `ε` in the denominator.
-    epsilon: f64,
-
-    /// Initial centered second moment. The mean starts at zero.
-    initial_scale: f64,
-
-    /// Whether to add `ε` before taking the square root.
-    epsilon_in_sqrt: bool,
-
-    /// Whether to correct both estimates for their initial bias.
-    bias_correction: bool,
+    /// Centering changes the statistics and preserves every setting of the uncentered rule.
+    rms: ScaleByRms,
 }
 
 impl ScaleByStddev {
@@ -306,7 +313,12 @@ impl ScaleByStddev {
     /// zero, `ε = 1e-8` goes inside the square root and bias correction starts disabled.
     #[inline]
     pub fn new() -> Self {
-        Self { decay: 0.9, epsilon: 1e-8, initial_scale: 0.0, epsilon_in_sqrt: true, bias_correction: false }
+        Self { rms: ScaleByRms::new() }
+    }
+
+    /// Uses the same settings for centered and uncentered RMSProp.
+    pub(crate) fn from_rms(rms: &ScaleByRms) -> Self {
+        Self { rms: rms.clone() }
     }
 
     /// Sets the decay rate for the mean and centered second moment. A larger `decay` gives past gradients more weight.
@@ -315,8 +327,7 @@ impl ScaleByStddev {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is not in `[0, 1)`.
     pub fn with_decay(mut self, decay: f64) -> Result<Self, OptimizerError> {
-        validate_decay_rate("decay", decay)?;
-        self.decay = decay;
+        self.rms = self.rms.with_decay(decay)?;
         Ok(self)
     }
 
@@ -327,8 +338,7 @@ impl ScaleByStddev {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        validate_non_negative("epsilon", epsilon)?;
-        self.epsilon = epsilon;
+        self.rms = self.rms.with_epsilon(epsilon)?;
         Ok(self)
     }
 
@@ -339,16 +349,15 @@ impl ScaleByStddev {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `initial_scale` is negative or not finite.
     pub fn with_initial_scale(mut self, initial_scale: f64) -> Result<Self, OptimizerError> {
-        validate_non_negative("initial_scale", initial_scale)?;
-        self.initial_scale = initial_scale;
+        self.rms = self.rms.with_initial_scale(initial_scale)?;
         Ok(self)
     }
 
-    /// Adds `ε` inside the square root when `epsilon_in_sqrt` is `true`. For variance `v`, the denominator is then `√(v
-    /// + ε)`. Otherwise it is `√v + ε`.
+    /// Adds `ε` inside the square root when `epsilon_in_sqrt` is `true`. For variance `v`, this gives the denominator
+    /// `√(v + ε)` instead of `√v + ε`.
     #[inline]
     pub fn with_epsilon_in_sqrt(mut self, epsilon_in_sqrt: bool) -> Self {
-        self.epsilon_in_sqrt = epsilon_in_sqrt;
+        self.rms = self.rms.with_epsilon_in_sqrt(epsilon_in_sqrt);
         self
     }
 
@@ -356,38 +365,38 @@ impl ScaleByStddev {
     /// the first corrected mean equals the first gradient and the first variance is zero.
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
-        self.bias_correction = bias_correction;
+        self.rms = self.rms.with_bias_correction(bias_correction);
         self
     }
 
     /// Returns the decay rate `β` for the mean and centered second moment.
     #[inline]
     pub fn decay(&self) -> f64 {
-        self.decay
+        self.rms.decay()
     }
 
     /// Returns the offset `ε` used in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
-        self.epsilon
+        self.rms.epsilon()
     }
 
     /// Returns the initial value of each centered second moment.
     #[inline]
     pub fn initial_scale(&self) -> f64 {
-        self.initial_scale
+        self.rms.initial_scale()
     }
 
     /// Returns whether to add `ε` before taking the square root.
     #[inline]
     pub fn epsilon_in_sqrt(&self) -> bool {
-        self.epsilon_in_sqrt
+        self.rms.epsilon_in_sqrt()
     }
 
     /// Returns whether to correct the mean and variance for their initial bias.
     #[inline]
     pub fn bias_correction(&self) -> bool {
-        self.bias_correction
+        self.rms.bias_correction()
     }
 }
 
@@ -404,7 +413,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
         Ok(ScaleByStddevState {
             count: initial_count("ScaleByStddev", parameters)?,
             first_moments: filled_statistics(parameters, 0.0, None)?,
-            second_moments: filled_statistics(parameters, self.initial_scale, None)?,
+            second_moments: filled_statistics(parameters, self.rms.initial_scale, None)?,
         })
     }
 
@@ -417,16 +426,17 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("first_moments", &paths, &state.first_moments)?;
-        validate_structure("second_moments", &paths, &state.second_moments)?;
+        validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
+        validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        // Earlier samples carry total weight `β · (1 - βᵗ⁻¹)`. Adding the current weight `1 - β` gives `1 - βᵗ` and
+        // Earlier samples carry total weight `β · (1 − βᵗ⁻¹)`. Adding the current weight `1 − β` gives `1 − βᵗ` and
         // makes the first sample's share exactly one, even when `β` is close to one.
         let count = increment_count(&state.count)?;
-        let weights = if self.bias_correction {
-            let previous = bias_correction(&convert_to(&state.count, DataType::F32)?, self.decay)?;
-            let previous = Mul::mul(&previous, &previous.fill_like(self.decay)?)?;
-            let current = previous.fill_like(1.0 - self.decay)?;
+        let weights = if self.rms.bias_correction {
+            let previous =
+                bias_correction(&convert_to(&state.count, statistic_type_for::<P, _>(&gradients))?, self.rms.decay)?;
+            let previous = Mul::mul(&previous, &previous.fill_like(self.rms.decay)?)?;
+            let current = previous.fill_like(1.0 - self.rms.decay)?;
             let total = Add::add(&previous, &current)?;
             Some((Div::div(&current, &total)?, Div::div(&previous, &total)?, total))
         } else {
@@ -452,20 +462,22 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
                 Some((current, previous, _)) => {
                     (convert_to(current, statistic_type)?, convert_to(previous, statistic_type)?)
                 }
-                None => (gradient.fill_like(1.0 - self.decay)?, gradient.fill_like(self.decay)?),
+                None => (gradient.fill_like(1.0 - self.rms.decay)?, gradient.fill_like(self.rms.decay)?),
             };
 
             // Using the squared distance from the old mean preserves small variances. Subtracting the squared mean from
             // the raw second moment can lose them when gradients are nearly constant.
             let first_moment = Add::add(&mean, &Mul::mul(&current, &delta)?)?;
             let deviation = Mul::mul(&Mul::mul(&previous, &delta)?, &delta)?;
-            let second_moment = update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.decay)?;
+            let second_moment =
+                update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.rms.decay)?;
             let variance = match &weights {
                 Some((_, _, total)) => bias_corrected(&second_moment, total)?,
                 None => second_moment.clone(),
             };
-            let scaling = inverse_root(&variance, self.epsilon, self.epsilon_in_sqrt)?;
-            updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
+            let update = self.rms.normalize(&gradient, &variance)?;
+
+            updates.push(convert_to(&update, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
@@ -501,8 +513,8 @@ impl<P: Parameter, S> ScaleByRssState<P, S> {
 /// (2011)](https://jmlr.org/papers/v12/duchi11a.html).
 ///
 /// For a gradient element `g`, the sum starts at the configured accumulator value and grows by `s = s + g²`. Earlier
-/// gradients retain their full weight, so the denominator never decreases. The update is `g / √(s + ε)` when `s > 0`
-/// and zero otherwise, even when `ε` is zero.
+/// gradients retain their full weight, so the denominator never decreases. The update is `g / √(s + ε)` when
+/// `s + ε > 0`. If both terms vanish, the update and its derivative are zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRss {
     /// Initial value of each sum of squares.
@@ -580,7 +592,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("sum_of_squares", &paths, &state.sum_of_squares)?;
+        validate_statistics("sum_of_squares", &paths, &state.sum_of_squares, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -594,11 +606,10 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
             let gradient = convert_to(&gradient, statistic_type)?;
             let sum_of_squares =
                 Add::add(&Mul::mul(&gradient, &gradient)?, &convert_to(&sum_of_squares, statistic_type)?)?;
-            let zero = gradient.fill_like(0f64)?;
-            let positive = sum_of_squares.compare(&zero, ComparisonDirection::GreaterThan)?;
-            let inverse = Add::add(&sum_of_squares, &gradient.fill_like(self.epsilon)?)?.rsqrt()?;
-            let scaling = positive.select(&inverse, &zero)?;
-            updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
+            let regularized = Add::add(&sum_of_squares, &gradient.fill_like(self.epsilon)?)?;
+            let update = safe_divide_by_root(&gradient, &regularized, None)?;
+
+            updates.push(convert_to(&update, data_type)?);
             sums_of_squares.push(convert_to(&sum_of_squares, sum_of_squares_type)?);
         }
 
@@ -641,11 +652,11 @@ impl<P: Parameter, S> ScaleByAdadeltaState<P, S> {
 /// Scales gradients by the ratio of the root mean squares of recent updates and gradients, as in Adadelta by [Zeiler
 /// (2012)](https://arxiv.org/abs/1212.5701).
 ///
-/// For a gradient element `g`, Adadelta first updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`. The denominator therefore
+/// For a gradient element `g`, Adadelta first updates `E[g²] = (1 − ρ) · g² + ρ · E[g²]`. The denominator therefore
 /// includes the current gradient, while the numerator uses only previous updates. The result is `u = (√(E[Δ²] + ε) /
 /// √(E[g²] + ε)) · g`.
 ///
-/// Adadelta then records `E[Δ²] = (1 - ρ) · u² + ρ · E[Δ²]` for the next step. Any later scaling of `u`, such as
+/// Adadelta then records `E[Δ²] = (1 − ρ) · u² + ρ · E[Δ²]` for the next step. Any later scaling of `u`, such as
 /// applying a learning rate, leaves this average unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdadelta {
@@ -679,9 +690,10 @@ impl ScaleByAdadelta {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is not positive and finite. The update also
+    /// rejects a value that rounds to zero or infinity in the statistic data type.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        validate_non_negative("epsilon", epsilon)?;
+        validate_positive("epsilon", epsilon)?;
         self.epsilon = epsilon;
         Ok(self)
     }
@@ -725,8 +737,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("squared_gradient_averages", &paths, &state.squared_gradient_averages)?;
-        validate_structure("squared_update_averages", &paths, &state.squared_update_averages)?;
+        validate_statistics("squared_gradient_averages", &paths, &state.squared_gradient_averages, parameters)?;
+        validate_statistics("squared_update_averages", &paths, &state.squared_update_averages, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -740,6 +752,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
         for (gradient, (gradient_average, update_average)) in gradients.into_parameters().zip(averages) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
+            if statistic_type == DataType::F32 {
+                validate_positive("epsilon", f64::from(self.epsilon as f32))?;
+            }
             let gradient_average_type = gradient_average.r#type().data_type();
             let update_average_type = update_average.r#type().data_type();
 
@@ -813,8 +828,8 @@ impl<P: Parameter, S> ScaleByNovoGradState<P, S> {
 /// Normalizes each gradient leaf by a single scale before accumulating momentum, as in NovoGrad by [Ginsburg et al.
 /// (2019)](https://arxiv.org/abs/1905.11286).
 ///
-/// For a gradient leaf `g`, the first step sets `v = ‖g‖²`, the sum of squares over every axis. Later steps use `v = (1
-/// - β₂) · ‖g‖² + β₂ · v`. Every element of the leaf shares the denominator `√(v + ε̄) + ε`.
+/// For a gradient leaf `g`, the first step sets `v = ‖g‖²`, the sum of squares over every axis. Later steps use
+/// `v = (1 − β₂) · ‖g‖² + β₂ · v`. Every element of the leaf shares the denominator `√(v + ε̄) + ε`.
 ///
 /// NovoGrad adds weight decay after normalization. For parameter `θ`, the contribution to momentum is `a = g / (√(v +
 /// ε̄) + ε) + λ · θ`. The first update sets `m = a`. Subsequent updates accumulate `m = β₁ · m + a`, giving the new
@@ -919,7 +934,7 @@ impl ScaleByNovoGrad {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a signed floating-point data type.
     pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         validate_floating_point("first_moment_data_type", data_type)?;
         self.first_moment_data_type = Some(data_type);
@@ -995,11 +1010,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("first_moments", &paths, &state.first_moments)?;
+        validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
 
         let count = increment_count(&state.count)?;
-        let first_update = count.compare(&count.fill_like(1i32)?, ComparisonDirection::Equal)?;
+        let first_update = count.equal(&count.fill_like(1i32)?)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -1010,6 +1025,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
         for ((gradient, parameter), (first_moment, second_moment)) in
             gradients.into_parameters().zip(parameters.parameters()).zip(statistics)
         {
+            validate_scalar("second_moments", &second_moment)?;
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
@@ -1029,7 +1045,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
             } else {
                 Add::add(&second_moment, &second_moment.fill_like(self.epsilon_root)?)?
             };
-            let denominator = Add::add(&shifted.sqrt()?, &second_moment.fill_like(self.epsilon)?)?;
+            let denominator = Add::add(&safe_sqrt(&shifted)?, &second_moment.fill_like(self.epsilon)?)?;
 
             let normalized = Div::div(&gradient, &denominator)?;
             let addition = if self.weight_decay == 0.0 {
@@ -1059,21 +1075,30 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
     }
 }
 
-/// Computes the scale for [`ScaleByRms`] and [`ScaleByStddev`]. With `epsilon_in_sqrt` enabled the scale is `1 /
-/// √(value + ε)`. Otherwise it is `1 / (√value + ε)`.
-fn inverse_root<P: OptimizerValue>(value: &P, epsilon: f64, epsilon_in_sqrt: bool) -> Result<P, OptimizerError> {
-    let epsilon = value.fill_like(epsilon)?;
-    if epsilon_in_sqrt {
-        Ok(Add::add(value, &epsilon)?.rsqrt()?)
-    } else {
-        Ok(Div::div(&value.fill_like(1f64)?, &Add::add(&value.sqrt()?, &epsilon)?)?)
-    }
+/// Divides `numerator` by the square root of a regularized sum of squares. When both the sum and the offset vanish,
+/// use zero for the update and its derivative. Protect the input before taking the root so the discarded branch
+/// cannot introduce a non-finite derivative.
+///
+/// For a factored estimate, compute the root and zero test on the reduced axes before broadcasting to the numerator.
+pub(super) fn safe_divide_by_root<P: OptimizerValue>(
+    numerator: &P,
+    value: &P,
+    broadcast_axes: Option<&[usize]>,
+) -> Result<P, OptimizerError> {
+    let at_zero = value.equal(&value.fill_like(0f64)?)?;
+    let root = at_zero.select(&value.fill_like(1f64)?, value)?.sqrt()?;
+    let (at_zero, root) = match broadcast_axes {
+        Some(axes) => (at_zero.broadcast_like(numerator, axes)?, root.broadcast_like(numerator, axes)?),
+        None => (at_zero, root),
+    };
+    let update = Div::div(numerator, &root)?;
+    Ok(at_zero.select(&update.fill_like(0f64)?, &update)?)
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, Typed, differentiate_at};
+    use ryft_core::{Array, ArrayOperation, ArrayType, EagerContext, LinearizationTracer, Typed, differentiate_at};
 
     use crate::macros::check_optimizer_builders;
     use crate::tests::{
@@ -1081,6 +1106,19 @@ mod tests {
     };
 
     use super::*;
+
+    /// Differentiates the first scalar update with respect to its gradient at zero.
+    fn derivative_at_zero(
+        optimizer: impl Optimizer<LinearizationTracer<EagerContext<Array, ArrayOperation<Array>>>>,
+    ) -> f32 {
+        let derivative = differentiate_at(Array::scalar(0f32).unwrap())
+            .gradient(|gradient| {
+                let state = optimizer.initialize(&gradient).unwrap();
+                Ok(optimizer.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap().0)
+            })
+            .unwrap();
+        derivative.elements::<f32>().unwrap()[0]
+    }
 
     #[test]
     fn test_scale_by_rms_new() {
@@ -1119,7 +1157,7 @@ mod tests {
         // / √2`. The next gradient `1` gives `v = 0.5 + 1 = 1.5` and an update of `1 / √1.5`.
         let rms = ScaleByRms::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
         let (updates, state) = vector_updates_with_state(&rms, &[0.0], &[&[2.0], &[1.0]]);
-        assert_eq!(updates, vec![vec![1.0f32 / 2.0f32.sqrt() * 2.0], vec![1.0f32 / 1.5f32.sqrt()]]);
+        assert_eq!(updates, vec![vec![2.0f32 / 2.0f32.sqrt()], vec![1.0f32 / 1.5f32.sqrt()]]);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.second_moments()[0], Array::vector(vec![1.5f32]).unwrap());
 
@@ -1127,6 +1165,16 @@ mod tests {
         // is `2 / √4 = 1`.
         let rms = rms.with_epsilon_in_sqrt(true).with_bias_correction(true);
         assert_eq!(vector_updates(&rms, &[0.0], &[&[2.0]]), vec![vec![1.0]]);
+    }
+
+    #[test]
+    fn test_scale_by_rms_update_derivative_at_zero() {
+        for epsilon in [1e-30, 1e-40] {
+            let rms = ScaleByRms::new().with_epsilon(epsilon).unwrap();
+            let actual = derivative_at_zero(rms);
+            let expected = (epsilon as f32).sqrt().recip();
+            assert!((actual / expected - 1.0).abs() < 1e-6, "expected {expected:e} but got {actual:e}");
+        }
     }
 
     #[test]
@@ -1234,7 +1282,7 @@ mod tests {
         let stddev =
             ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
         let (updates, state) = vector_updates_with_state(&stddev, &[0.0], &[&[2.0], &[4.0]]);
-        assert_eq!(updates, vec![vec![2.0], vec![1.0f32 / 2.75f32.sqrt() * 4.0]]);
+        assert_eq!(updates, vec![vec![2.0], vec![4.0f32 / 2.75f32.sqrt()]]);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.first_moments()[0], Array::vector(vec![2.5f32]).unwrap());
         assert_eq!(state.second_moments()[0], Array::vector(vec![2.75f32]).unwrap());
@@ -1261,7 +1309,18 @@ mod tests {
 
         // With bias correction the variance is exactly zero from the first observation onward.
         let stddev = ScaleByStddev::new().with_decay(0.99).unwrap().with_bias_correction(true);
-        assert_eq!(vector_updates(&stddev, &[0.0], &[&[9.1], &[9.1]]), vec![vec![91_000.0]; 2]);
+        let expected = 9.1f32 / 1e-8f32.sqrt();
+        assert_eq!(vector_updates(&stddev, &[0.0], &[&[9.1], &[9.1]]), vec![vec![expected]; 2]);
+    }
+
+    #[test]
+    fn test_scale_by_stddev_update_derivative_at_zero() {
+        for epsilon in [1e-30, 1e-40] {
+            let stddev = ScaleByStddev::new().with_epsilon(epsilon).unwrap();
+            let actual = derivative_at_zero(stddev);
+            let expected = (epsilon as f32).sqrt().recip();
+            assert!((actual / expected - 1.0).abs() < 1e-6, "expected {expected:e} but got {actual:e}");
+        }
     }
 
     #[test]
@@ -1334,7 +1393,7 @@ mod tests {
         // Optax subtracts separately rounded moments. Check the first step against the exact zero variance, then
         // compare the remaining steps with Optax.
         let updates = parity_updates(&optimizer);
-        assert_eq!(updates[0], PARITY_GRADIENTS[0].map(|gradient| gradient * 1e-3f32.sqrt().recip()));
+        assert_eq!(updates[0], PARITY_GRADIENTS[0].map(|gradient| gradient / 1e-3f32.sqrt()));
         assert_parity(&updates[1..], &SCALE_BY_STDDEV_BIAS_CORRECTED);
     }
 
@@ -1372,8 +1431,17 @@ mod tests {
         // update.
         let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
         let (updates, state) = vector_updates_with_state(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]);
-        assert_eq!(updates, vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0]]);
+        assert_eq!(updates, vec![vec![1.0, 0.0], vec![3.0f32 / 13.0f32.sqrt(), 0.0]]);
         assert_eq!(state.sum_of_squares()[0], Array::vector(vec![13.0f32, 0.0]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_rss_update_derivative_at_zero() {
+        // A positive offset gives a nonzero slope even before the first nonzero gradient.
+        for (epsilon, expected) in [(0.25, 2f32), (1e-40, 1e-40f32.sqrt().recip()), (0.0, 0.0)] {
+            let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(epsilon).unwrap();
+            assert_eq!(derivative_at_zero(rss), expected);
+        }
     }
 
     #[test]
@@ -1424,6 +1492,11 @@ mod tests {
             adadelta.with_rho(1.0),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rho` must be in `[0, 1)` but got `1`",
         ));
+        test_scale_by_adadelta_with_epsilon_invalid => assert!(matches!(
+            adadelta.with_epsilon(0.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be positive and finite but got `0`",
+        ));
         test_scale_by_adadelta_with_epsilon => assert_eq!(adadelta.with_epsilon(1.0).unwrap().epsilon(), 1.0);
     }
 
@@ -1454,6 +1527,18 @@ mod tests {
         assert_eq!(state.squared_gradient_averages()[0], Array::vector(vec![1.5f32]).unwrap());
         let average = 0.5 * (update_average + second * second);
         assert_eq!(state.squared_update_averages()[0], Array::vector(vec![average]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_adadelta_update_with_vanishing_epsilon() {
+        let adadelta = ScaleByAdadelta::new().with_epsilon(1e-50).unwrap();
+        let gradient = Array::scalar(0f32).unwrap();
+        let state = adadelta.initialize(&gradient).unwrap();
+        assert!(matches!(
+            adadelta.update(gradient.clone(), state, &gradient, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be positive and finite but got `0`",
+        ));
     }
 
     #[test]
@@ -1600,15 +1685,12 @@ mod tests {
 
     #[test]
     fn test_scale_by_novo_grad_update_derivative_at_zero() {
-        // The first scalar update is `g / √(g² + 1)`, whose derivative at zero is one.
-        let novograd = ScaleByNovoGrad::new().with_epsilon(0.0).unwrap().with_epsilon_root(1.0).unwrap();
-        let derivative = differentiate_at(Array::scalar(0.0f32).unwrap())
-            .gradient(|gradient| {
-                let state = novograd.initialize(&gradient).unwrap();
-                Ok(novograd.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap().0)
-            })
-            .unwrap();
-        assert_eq!(derivative, Array::scalar(1.0f32).unwrap());
+        // Either offset can regularize the first scalar update at a zero gradient.
+        for (epsilon, epsilon_root, expected) in [(0.0, 1.0, 1f32), (0.5, 0.0, 2.0)] {
+            let novograd =
+                ScaleByNovoGrad::new().with_epsilon(epsilon).unwrap().with_epsilon_root(epsilon_root).unwrap();
+            assert_eq!(derivative_at_zero(novograd), expected);
+        }
     }
 
     #[test]

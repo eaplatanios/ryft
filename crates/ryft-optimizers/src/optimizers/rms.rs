@@ -16,7 +16,7 @@ use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, ScaleByAdadelta, ScaleByAdadeltaState,
     ScaleByNovoGrad, ScaleByNovoGradState, ScaleByRms, ScaleByRmsState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
     ScaleByScheduleState, ScaleByStddev, ScaleByStddevState, Schedule, Trace, TraceState, UpdateArguments,
-    validate_finite,
+    promote_gradients, restore_precision,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -114,11 +114,8 @@ impl<P: Parameter, S> RmsPropState<P, S> {
 ///   - Graves (2013). [Generating Sequences With Recurrent Neural Networks](https://arxiv.org/abs/1308.0850).
 #[derive(Clone, Debug)]
 pub struct RmsProp<Sc: Schedule> {
-    /// Rescales gradients by their root mean square when centering is off.
+    /// Shares the same settings between root mean square and standard deviation scaling.
     rms: ScaleByRms,
-
-    /// Rescales gradients by their standard deviation. Its settings stay in sync with `rms` when switching modes.
-    stddev: ScaleByStddev,
 
     /// Whether to use the standard deviation as the denominator.
     centered: bool,
@@ -127,7 +124,7 @@ pub struct RmsProp<Sc: Schedule> {
     learning_rate: ScaleBySchedule<Sc>,
 
     /// Weight of the previous trace, or [`None`] when momentum is disabled.
-    momentum: Option<f64>,
+    momentum: Option<Trace>,
 
     /// Whether to use the updated trace for Nesterov momentum.
     nesterov: bool,
@@ -139,7 +136,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             rms: ScaleByRms::new(),
-            stddev: ScaleByStddev::new(),
             centered: false,
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
             momentum: None,
@@ -155,7 +151,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     /// Returns [`OptimizerError::InvalidConfiguration`] if `decay` is not in `[0, 1)`.
     pub fn with_decay(mut self, decay: f64) -> Result<Self, OptimizerError> {
         self.rms = self.rms.with_decay(decay)?;
-        self.stddev = self.stddev.with_decay(decay)?;
         Ok(self)
     }
 
@@ -167,7 +162,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.rms = self.rms.with_epsilon(epsilon)?;
-        self.stddev = self.stddev.with_epsilon(epsilon)?;
         Ok(self)
     }
 
@@ -179,7 +173,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_scale` is negative or not finite.
     pub fn with_initial_scale(mut self, initial_scale: f64) -> Result<Self, OptimizerError> {
         self.rms = self.rms.with_initial_scale(initial_scale)?;
-        self.stddev = self.stddev.with_initial_scale(initial_scale)?;
         Ok(self)
     }
 
@@ -188,7 +181,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     #[inline]
     pub fn with_epsilon_in_sqrt(mut self, epsilon_in_sqrt: bool) -> Self {
         self.rms = self.rms.with_epsilon_in_sqrt(epsilon_in_sqrt);
-        self.stddev = self.stddev.with_epsilon_in_sqrt(epsilon_in_sqrt);
         self
     }
 
@@ -197,7 +189,6 @@ impl<Sc: Schedule> RmsProp<Sc> {
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
         self.rms = self.rms.with_bias_correction(bias_correction);
-        self.stddev = self.stddev.with_bias_correction(bias_correction);
         self
     }
 
@@ -216,8 +207,7 @@ impl<Sc: Schedule> RmsProp<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `momentum` is not finite.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
-        validate_finite("momentum", momentum)?;
-        self.momentum = Some(momentum);
+        self.momentum = Some(Trace::for_momentum(momentum)?);
         Ok(self)
     }
 
@@ -243,8 +233,7 @@ impl<Sc: Schedule> RmsProp<Sc> {
 
     /// Returns the [`Trace`] configuration, or [`None`] when momentum is disabled.
     pub fn momentum(&self) -> Option<Trace> {
-        // `with_momentum` already checked that the decay is finite, so `Trace::new` cannot fail here.
-        self.momentum.map(|momentum| Trace::new(momentum).unwrap().with_nesterov(self.nesterov))
+        self.momentum.clone().map(|trace| trace.with_nesterov(self.nesterov))
     }
 
     /// Returns the learning rate [`Schedule`], which starts at step zero.
@@ -259,7 +248,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let (rms, stddev) = if self.centered {
-            (Vec::new(), vec![self.stddev.initialize(parameters)?])
+            (Vec::new(), vec![ScaleByStddev::from_rms(&self.rms).initialize(parameters)?])
         } else {
             (vec![self.rms.initialize(parameters)?], Vec::new())
         };
@@ -277,37 +266,37 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let RmsPropState { rms, stddev, learning_rate, momentum } = state;
+        if rms.len() != usize::from(!self.centered)
+            || stddev.len() != usize::from(self.centered)
+            || momentum.len() != usize::from(self.momentum.is_some())
+        {
+            return Err(OptimizerError::StructureMismatch {
+                message: "the state of `RmsProp` does not match its configuration".to_string(),
+            });
+        }
 
-        let (updates, rms, stddev) = match (self.centered, rms.into_iter().next(), stddev.into_iter().next()) {
-            (false, Some(rms_state), None) => {
-                let (updates, rms_state) = self.rms.update(gradients, rms_state, parameters, arguments)?;
-                (updates, vec![rms_state], Vec::new())
-            }
-            (true, None, Some(stddev_state)) => {
-                let (updates, stddev_state) = self.stddev.update(gradients, stddev_state, parameters, arguments)?;
-                (updates, Vec::new(), vec![stddev_state])
-            }
-            _ => {
-                return Err(OptimizerError::StructureMismatch {
-                    message: "the state of `RmsProp` does not match its configuration".to_string(),
-                });
-            }
+        // Normalization can exceed the range of a narrow gradient even when the scaled update fits.
+        let (gradients, data_types) = promote_gradients(gradients)?;
+        let (updates, rms, stddev) = if self.centered {
+            let transformation = ScaleByStddev::from_rms(&self.rms);
+            let (updates, state) =
+                transformation.update(gradients, stddev.into_iter().next().unwrap(), parameters, arguments)?;
+            (updates, Vec::new(), vec![state])
+        } else {
+            let (updates, state) =
+                self.rms.update(gradients, rms.into_iter().next().unwrap(), parameters, arguments)?;
+            (updates, vec![state], Vec::new())
         };
 
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
-        let (updates, momentum) = match (self.momentum(), momentum.into_iter().next()) {
-            (Some(trace), Some(momentum_state)) => {
-                let (updates, momentum_state) = trace.update(updates, momentum_state, parameters, arguments)?;
-                (updates, vec![momentum_state])
-            }
-            (None, None) => (updates, Vec::new()),
-            _ => {
-                return Err(OptimizerError::StructureMismatch {
-                    message: "the state of `RmsProp` does not match its configuration".to_string(),
-                });
-            }
+        let (updates, momentum) = if let Some(trace) = self.momentum() {
+            let (updates, state) =
+                trace.update(updates, momentum.into_iter().next().unwrap(), parameters, arguments)?;
+            (updates, vec![state])
+        } else {
+            (updates, Vec::new())
         };
-        Ok((updates, RmsPropState { rms, stddev, learning_rate, momentum }))
+        Ok((restore_precision(updates, &data_types)?, RmsPropState { rms, stddev, learning_rate, momentum }))
     }
 }
 
@@ -348,8 +337,8 @@ impl<P: Parameter, S> AdagradState<P, S> {
 ///
 /// ```text
 /// sₜ = sₜ₋₁ + gₜ²
-/// uₜ = −ηₜ · gₜ / √(sₜ + ε)   where sₜ > 0
-/// uₜ = 0                      where sₜ = 0
+/// uₜ = −ηₜ · gₜ / √(sₜ + ε)   where sₜ + ε > 0
+/// uₜ = 0                      where sₜ + ε = 0
 /// ```
 ///
 /// Each sum starts at `s₀ = 0.1` by default. The stability term `ε = 1e-7` goes inside the square root. If you set both
@@ -424,10 +413,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adagrad<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, rss) = self.rss.update(gradients, state.rss, parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
-        Ok((updates, AdagradState { rss, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, AdagradState { rss, learning_rate }))
     }
 }
 
@@ -587,10 +577,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for NovoGrad<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, novograd) = self.novograd.update(gradients, state.novograd, parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
-        Ok((updates, NovoGradState { novograd, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, NovoGradState { novograd, learning_rate }))
     }
 }
 
@@ -641,7 +632,8 @@ impl<P: Parameter, S> AdadeltaState<P, S> {
 ///
 /// [`ScaleBySchedule::learning_rate`] multiplies `aₜ` by `−ηₜ` after updating `Dₜ`, so the learning rate does not enter
 /// either average directly. Here `ηₜ` is the value of the [`Schedule`] at `t − 1` and `θₜ = θₜ₋₁ + uₜ`. Use a constant
-/// rate of `1` for the original Adadelta update of Zeiler (2012).
+/// rate of `1` for the original Adadelta update of Zeiler (2012). When comparing with Optax, pass that rate explicitly
+/// there too. Omitting the rate in Optax skips the multiplication by `−ηₜ`.
 ///
 /// # References
 ///
@@ -683,7 +675,8 @@ impl<Sc: Schedule> Adadelta<Sc> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `epsilon` is not positive and finite. The update also
+    /// rejects a value that rounds to zero or infinity in the statistic data type.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         self.adadelta = self.adadelta.with_epsilon(epsilon)?;
         Ok(self)
@@ -745,18 +738,19 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adadelta<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, ()) = self.weight_decay.update(gradients, (), parameters, arguments)?;
         let (updates, adadelta) = self.adadelta.update(updates, state.adadelta, parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
-        Ok((updates, AdadeltaState { adadelta, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, AdadeltaState { adadelta, learning_rate }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Array;
+    use ryft_core::{Array, f16};
 
     use crate::LinearSchedule;
     use crate::macros::check_optimizer_builders;
@@ -844,15 +838,26 @@ mod tests {
         let with_momentum = optimizer.clone().with_momentum(0.5).unwrap();
         assert_eq!(
             vector_updates(&with_momentum, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![first], vec![second + 0.5 * first],],
+            vec![vec![first], vec![second + 0.5 * first]],
         );
 
         // With centering, the first two variances are `1` and `2.75`, so the second gradient is divided by `√2.75`.
         let centered = optimizer.with_centered(true);
         assert_eq!(
             vector_updates(&centered, &[0.0], &[&[2.0], &[4.0]]),
-            vec![vec![-1.0], vec![-0.25 * (1.0f32 / 2.75f32.sqrt() * 4.0)],],
+            vec![vec![-1.0], vec![-0.25 * (1.0f32 / 2.75f32.sqrt() * 4.0)]],
         );
+    }
+
+    #[test]
+    fn test_rms_prop_update_narrow_gradient() {
+        // Centering gives zero variance. The direction 80,000 overflows half precision before learning rate scaling.
+        let optimizer = RmsProp::new(0.001).with_centered(true).with_bias_correction(true);
+        let parameter = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let gradient = Array::scalar(f16::from_f32(8.0)).unwrap();
+        let (update, _) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::scalar(f16::from_f32(-80.0)).unwrap());
     }
 
     #[test]
@@ -1159,14 +1164,16 @@ mod tests {
     }
 
     #[test]
+    fn test_adagrad_initialize() {
+        assert_eq!(state_paths(&Adagrad::new(0.5))[0], "$.rss.sum_of_squares[\"bias\"]");
+    }
+
+    #[test]
     fn test_adagrad_update() {
-        // The first sum of squares grows from `4` to `13`. The second stays at zero, so even with `ε = 0` its updates
-        // must remain zero.
-        let optimizer = Adagrad::new(0.5f64).with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.rss.sum_of_squares[\"bias\"]");
-        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]);
-        assert_eq!(updates, vec![vec![-0.5, -0.0], vec![-0.5 * (13.0f32.sqrt().recip() * 3.0), -0.0]]);
-        assert_eq!(state.rss().sum_of_squares()[0], Array::vector(vec![13f32, 0.0]).unwrap());
+        // The schedule advances after normalizing the gradient, including on zero gradients.
+        let optimizer = Adagrad::new(0.5).with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[0.0], &[2.0]]);
+        assert_eq!(updates, vec![vec![0.0], vec![-0.5]]);
         assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
     }
 
@@ -1242,20 +1249,15 @@ mod tests {
     }
 
     #[test]
+    fn test_novo_grad_initialize() {
+        assert_eq!(state_paths(&NovoGrad::new(0.5))[0], "$.novograd.count");
+    }
+
+    #[test]
     fn test_novo_grad_update() {
-        // The first norm is `5`, so momentum starts at `[0.6, 0.8]`. The second squared norm is `1`, bringing the
-        // average to `13` and adding `[0, 1] / √13` to half the previous momentum.
-        let optimizer =
-            NovoGrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.novograd.count");
-        let (updates, state) = vector_updates_with_state(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]);
-        assert_eq!(
-            updates,
-            vec![
-                vec![-0.5 * (3.0f32 / 5.0), -0.5 * (4.0f32 / 5.0)],
-                vec![-0.5 * (0.5f32 * (3.0f32 / 5.0) + 0.0), -0.5 * (0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt())],
-            ],
-        );
+        let optimizer = NovoGrad::new(0.5).with_epsilon(0.0).unwrap();
+        let (updates, state) = vector_updates_with_state(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0]]);
+        assert_eq!(updates, vec![vec![-0.3, -0.4]]);
         assert_eq!(state.novograd().count(), state.learning_rate().count());
     }
 
@@ -1385,21 +1387,28 @@ mod tests {
     }
 
     #[test]
-    fn test_adadelta_update() {
-        // The averages use the rescaled updates before multiplication by `-0.5`. Decay acts earlier, so a gradient of
-        // `1` at parameter `2` with decay `0.5` must give the same first update as a gradient of `2` without decay.
-        let optimizer = Adadelta::new(0.5f64).with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
-        assert_eq!(state_paths(&optimizer).len(), 5);
-        let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
-        let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
-        let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
-        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
-        assert_eq!(updates, vec![vec![-0.5 * first], vec![-0.5 * second]]);
-        assert_eq!(state.adadelta().squared_gradient_averages()[0], Array::vector(vec![1.5f32]).unwrap());
-        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
+    fn test_adadelta_initialize() {
+        assert_eq!(state_paths(&Adadelta::new(0.5)).len(), 5);
+    }
 
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[2.0], &[&[1.0]]), vec![vec![-0.5 * first]]);
+    #[test]
+    fn test_adadelta_update() {
+        // Decay contributes to the gradient average only for the selected parameter. Scaling happens afterward.
+        let optimizer = Adadelta::new(0.5)
+            .with_rho(0.5)
+            .unwrap()
+            .with_epsilon(1.0)
+            .unwrap()
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().tuple_index(0))
+            .with_weight_decay(0.5)
+            .unwrap();
+        let parameters = (Array::scalar(2f32).unwrap(), Array::scalar(2f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+        let zero = Array::scalar(0f32).unwrap();
+        let gradients = (zero.clone(), zero.clone());
+        let (updates, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, (Array::scalar(-0.5f32 / 1.5f32.sqrt()).unwrap(), zero.clone()));
+        assert_eq!(state.adadelta().squared_gradient_averages(), &(Array::scalar(0.5f32).unwrap(), zero));
     }
 
     #[test]

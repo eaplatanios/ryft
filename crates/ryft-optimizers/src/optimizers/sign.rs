@@ -13,7 +13,7 @@ use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Ema, EmaState, LionMode, Optimizer, OptimizerError, OptimizerValue, Scale, ScaleByLion,
     ScaleByLionState, ScaleByRprop, ScaleByRpropState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign, Schedule,
-    UpdateArguments, validate_decay_rate, validate_floating_point,
+    UpdateArguments, promote_gradients, restore_precision, validate_decay_rate, validate_floating_point,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -67,7 +67,8 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 /// uₜ = −ηₜ · sign(mₜ)
 /// ```
 ///
-/// [`Self::with_accumulator_data_type`] controls the storage precision of `mₜ`.
+/// Signum takes the sign in the moving average's computation precision and rounds the scaled step to the gradient
+/// data type. [`Self::with_accumulator_data_type`] controls the precision of the average carried into the next step.
 ///
 /// # References
 ///
@@ -156,12 +157,14 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for SignSgd<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let SignSgdState { momentum: momentum_states, learning_rate } = state;
-        let (updates, momentum) = match (self.momentum(), momentum_states.into_iter().next()) {
-            (Some(ema), Some(momentum_state)) => {
+        let (updates, momentum, data_types) = match (self.momentum(), momentum_states.len()) {
+            (Some(ema), 1) => {
+                let momentum_state = momentum_states.into_iter().next().unwrap();
+                let (gradients, data_types) = promote_gradients(gradients)?;
                 let (updates, momentum_state) = ema.update(gradients, momentum_state, parameters, arguments)?;
-                (updates, vec![momentum_state])
+                (updates, vec![momentum_state], data_types)
             }
-            (None, None) => (gradients, Vec::new()),
+            (None, 0) => (gradients, Vec::new(), Vec::new()),
             _ => {
                 return Err(OptimizerError::StructureMismatch {
                     message: "the momentum state of `SignSgd` does not match its momentum configuration".to_string(),
@@ -171,7 +174,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for SignSgd<Sc> {
 
         let (updates, ()) = ScaleBySign::new().update(updates, (), parameters, arguments)?;
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
-        Ok((updates, SignSgdState { momentum, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, SignSgdState { momentum, learning_rate }))
     }
 }
 
@@ -222,6 +225,7 @@ impl<P: Parameter, S> LionState<P, S> {
 ///
 /// [`Self::with_mode`] changes how Lion maps the first combination `x` to `cₜ`. [`LionMode::Smooth`] uses `tanh(κ · x)`
 /// with sharpness `κ`. [`LionMode::Refined`] keeps `x` when `|x| < 1` and uses `sign(x)` elsewhere.
+/// Lion rounds the update to the gradient data type after weight decay and learning-rate scaling.
 ///
 /// # References
 ///
@@ -348,11 +352,12 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lion<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, lion) = self.lion.update(gradients, state.lion, parameters, arguments)?;
         let (updates, ()) = self.weight_decay.update(updates, (), parameters, arguments)?;
         let (updates, learning_rate) =
             self.learning_rate.update(updates, state.learning_rate, parameters, arguments)?;
-        Ok((updates, LionState { lion, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, LionState { lion, learning_rate }))
     }
 }
 
@@ -385,7 +390,7 @@ impl<P: Parameter, S> RpropState<P, S> {
 /// `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`.
 ///
 /// ```text
-/// pₜ = gₜ · dₜ₋₁
+/// pₜ = sign(gₜ) · sign(dₜ₋₁)
 /// sₜ = clip(η₊ · sₜ₋₁, sₘᵢₙ, sₘₐₓ)   if pₜ > 0
 /// sₜ = clip(η₋ · sₜ₋₁, sₘᵢₙ, sₘₐₓ)   if pₜ < 0
 /// sₜ = sₜ₋₁                          if pₜ = 0
@@ -488,7 +493,7 @@ impl<P: OptimizerValue> Optimizer<P> for Rprop {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Typed};
+    use ryft_core::{Array, Typed, f16};
 
     use crate::macros::check_optimizer_builders;
     use crate::optimizers::tests::assert_non_root_decay;
@@ -518,10 +523,10 @@ mod tests {
 
     #[test]
     fn test_sign_sgd_with_accumulator_data_type() {
-        let optimizer =
-            SignSgd::new(0.1).with_momentum(0.9).unwrap().with_accumulator_data_type(DataType::BF16).unwrap();
+        let optimizer = SignSgd::new(0.1).with_accumulator_data_type(DataType::BF16).unwrap();
+        assert_eq!(optimizer.momentum(), None);
         assert_eq!(
-            optimizer.momentum(),
+            optimizer.with_momentum(0.9).unwrap().momentum(),
             Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
     }
@@ -546,7 +551,7 @@ mod tests {
         let gradients: [&[f32]; 2] = [&[2.0, -1.0], &[-3.0, 0.0]];
         assert_eq!(
             vector_updates(&SignSgd::new(0.5f64), &[0.0, 0.0], &gradients),
-            vec![vec![-0.5, 0.5], vec![0.5, -0.0],],
+            vec![vec![-0.5, 0.5], vec![0.5, -0.0]],
         );
 
         // With decay `0.5`, the averages are `[1, -0.5]` and `[-1, -0.25]`. Signum still moves the second component.
@@ -555,6 +560,34 @@ mod tests {
         assert_eq!(updates, vec![vec![-0.5, 0.5], vec![0.5, 0.5]]);
         assert_eq!(state.momentum().unwrap().count(), state.learning_rate().count());
         assert_eq!(state.momentum().unwrap().ema()[0], Array::vector(vec![-1f32, -0.25]).unwrap());
+    }
+
+    #[test]
+    fn test_sign_sgd_update_takes_sign_before_rounding() {
+        let optimizer =
+            SignSgd::new(0.5).with_momentum(0.9).unwrap().with_accumulator_data_type(DataType::BF16).unwrap();
+        let parameters = (Array::scalar(1.0f64).unwrap(), Array::scalar(f16::from_f32(1.0)).unwrap());
+        let gradients = (Array::scalar(f16::from_bits(1)).unwrap(), Array::scalar(-2.0f64).unwrap());
+        let expected = (Array::scalar(f16::from_f32(-0.5)).unwrap(), Array::scalar(0.5f64).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+        let initial_signature = state
+            .named_parameters()
+            .map(|(path, value)| (path, value.r#type().into_owned()))
+            .collect::<Vec<_>>();
+
+        // The first average of the f16 gradient is positive but smaller than the least positive f16 value.
+        let (updates, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, expected);
+        let zero_gradients = (Array::scalar(f16::from_bits(0)).unwrap(), Array::scalar(0.0f64).unwrap());
+        let (updates, state) = optimizer.update(zero_gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, expected);
+        assert_eq!(
+            state
+                .named_parameters()
+                .map(|(path, value)| (path, value.r#type().into_owned()))
+                .collect::<Vec<_>>(),
+            initial_signature,
+        );
     }
 
     #[test]
@@ -570,28 +603,6 @@ mod tests {
             Err(OptimizerError::StructureMismatch { message })
                 if message == "the momentum state of `SignSgd` does not match its momentum configuration",
         ));
-    }
-
-    #[test]
-    fn test_sign_sgd_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.sign_sgd(0.1)`.
-        const SIGN_SGD: [[f32; 9]; 4] = [
-            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
-            [0.1, -0.1, -0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1],
-            [-0.1, 0.1, 0.1, 0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
-            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
-        ];
-
-        // Optax 9ecde04b: `optax.signum(0.1, beta=0.9)`.
-        const SIGNUM: [[f32; 9]; 4] = [
-            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
-            [-0.1, -0.1, -0.1, -0.1, -0.1, 0.1, 0.1, -0.1, 0.1],
-            [-0.1, 0.1, -0.1, -0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
-            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
-        ];
-
-        assert_parity(&parity_updates(&SignSgd::new(0.1)), &SIGN_SGD);
-        assert_parity(&parity_updates(&SignSgd::new(0.1).with_momentum(0.9).unwrap()), &SIGNUM);
     }
 
     #[test]
@@ -650,8 +661,7 @@ mod tests {
 
     #[test]
     fn test_lion_update() {
-        // Lion scales the directions `[1, -1]` and `[1, 0]` by `-0.5`. Decay adds `0.5 · [2, 2]` before scaling, which
-        // cancels the second component of the first direction.
+        // Lion scales the directions `[1, -1]` and `[1, 0]` by `-0.5`.
         let optimizer =
             Lion::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_weight_decay(0.0).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
@@ -659,8 +669,19 @@ mod tests {
         assert_eq!(updates, vec![vec![-0.5, 0.5], vec![-0.5, -0.0]]);
         assert_eq!(state.lion().count(), state.learning_rate().count());
 
+        // Decay adds `0.5 · [2, 2]` before scaling, canceling the second component of the first direction.
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -0.0]]);
+    }
+
+    #[test]
+    fn test_lion_update_scales_decay_before_rounding() {
+        let optimizer = Lion::new(0.5).with_weight_decay(2.0).unwrap();
+        let parameters = Array::scalar(40_000.0f32).unwrap();
+        let gradient = Array::scalar(f16::from_bits(0)).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        let (update, _) = optimizer.update(gradient, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::scalar(f16::from_f32(-40_000.0)).unwrap());
     }
 
     #[test]

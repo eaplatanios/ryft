@@ -4,11 +4,11 @@
 //! through [`UpdateArguments::with_value`]. The transformation can average several values before checking for
 //! improvement while still returning an update on every call.
 
-use ryft_core::{Add, ComparisonDirection, Div, Mul, Not, Parameter, Parameterized, Sub};
+use ryft_core::{ComparisonDirection, Mul, Not, Parameter, Parameterized, Sub};
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_parameters,
+    running_mean, statistic_data_type, statistic_type_for, validate_count, validate_parameters, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -16,8 +16,8 @@ use crate::{
 /// State of [`ReduceOnPlateau`] between calls. It records the current scale, the best qualifying mean, and progress
 /// through the current group of values, plateau, and cooldown.
 ///
-/// All fields are rank-0 arrays. Counters use `i32`. The scale and objective statistics use `f64` when the first
-/// parameter uses `f64` and `f32` otherwise.
+/// All fields are rank-0 arrays. Counters use `i32`. The scale and objective statistics use `f64` when any parameter
+/// uses `f64` and `f32` otherwise. Restored states retain the precision of their stored statistics.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ReduceOnPlateauState<P: Parameter> {
@@ -183,7 +183,7 @@ impl ReduceOnPlateau {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `patience` is zero or greater than `i32::MAX`.
     pub fn with_patience(mut self, patience: usize) -> Result<Self, OptimizerError> {
-        validate_count("patience", patience)?;
+        validate_count_limit("patience", patience)?;
         if patience == 0 {
             return Err(OptimizerError::InvalidConfiguration {
                 message: "`patience` must be positive but got `0`".to_string(),
@@ -193,8 +193,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Sets the threshold for replacing the best mean `b`. The new mean must be strictly below `b − relative_tolerance
-    /// · |b| − absolute_tolerance`. Set the tolerances together because at least one must be positive.
+    /// Sets the threshold for replacing the best mean `b`. The new mean must fall strictly below
+    /// `b − relative_tolerance · |b| − absolute_tolerance`. At least one tolerance must be positive.
     ///
     /// # Errors
     ///
@@ -235,7 +235,7 @@ impl ReduceOnPlateau {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `cooldown` is greater than `i32::MAX`.
     pub fn with_cooldown(mut self, cooldown: usize) -> Result<Self, OptimizerError> {
-        validate_count("cooldown", cooldown)?;
+        validate_count_limit("cooldown", cooldown)?;
         self.cooldown = cooldown;
         Ok(self)
     }
@@ -247,7 +247,7 @@ impl ReduceOnPlateau {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `accumulation_size` is zero or greater than `i32::MAX`.
     pub fn with_accumulation_size(mut self, accumulation_size: usize) -> Result<Self, OptimizerError> {
-        validate_count("accumulation_size", accumulation_size)?;
+        validate_count_limit("accumulation_size", accumulation_size)?;
         if accumulation_size == 0 {
             return Err(OptimizerError::InvalidConfiguration {
                 message: "`accumulation_size` must be positive but got `0`".to_string(),
@@ -327,7 +327,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("ReduceOnPlateau", parameters)?;
-        let data_type = statistic_data_type(parameters.parameters().next().unwrap().r#type().data_type());
+        let data_type = statistic_type_for(parameters);
         let scalar = convert_to(&count, data_type)?;
         Ok(ReduceOnPlateauState {
             scale: scalar.fill_like(1f64)?,
@@ -348,16 +348,19 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let value = arguments.validate_value("ReduceOnPlateau")?;
         validate_parameters(&gradients, parameters)?;
+        validate_scalar("scale", &state.scale)?;
+        validate_scalar("best_value", &state.best_value)?;
+        validate_scalar("average_value", &state.average_value)?;
+        validate_count("cooldown_count", &state.cooldown_count)?;
 
         let data_type = state.average_value.r#type().data_type();
         let count = increment_count(&state.count)?;
-        let average_value = Div::div(
-            &Add::add(
-                &Mul::mul(&convert_to(&state.count, data_type)?, &state.average_value)?,
-                &convert_to(value, data_type)?,
-            )?,
-            &convert_to(&count, data_type)?,
-        )?;
+        let value = convert_to(value, data_type)?;
+        let average_value = if self.accumulation_size == 1 {
+            value
+        } else {
+            running_mean(&state.average_value, &value, &convert_to(&count, data_type)?)?
+        };
         let complete = count.compare(&count.fill_like(self.accumulation_size as i32)?, ComparisonDirection::Equal)?;
 
         // The first finite mean always sets the baseline. Substitute zero in the unused threshold calculation to avoid
@@ -411,7 +414,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
 }
 
 /// Checks that `value` fits in the `i32` counter for the configuration option `name`.
-fn validate_count(name: &str, value: usize) -> Result<(), OptimizerError> {
+fn validate_count_limit(name: &str, value: usize) -> Result<(), OptimizerError> {
     if i32::try_from(value).is_err() {
         return Err(OptimizerError::InvalidConfiguration {
             message: format!("`{name}` must be at most `{}` but got `{value}`", i32::MAX),
@@ -505,6 +508,11 @@ mod tests {
     fn test_reduce_on_plateau_with_patience() {
         let optimizer = ReduceOnPlateau::new().with_patience(2).unwrap();
         assert_eq!(optimizer.patience(), 2);
+        assert!(matches!(
+            ReduceOnPlateau::new().with_patience(i32::MAX as usize + 1),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`patience` must be at most `2147483647` but got `2147483648`",
+        ));
 
         assert!(matches!(
             optimizer.with_patience(0),
@@ -552,6 +560,11 @@ mod tests {
     fn test_reduce_on_plateau_with_accumulation_size() {
         let optimizer = ReduceOnPlateau::new().with_accumulation_size(3).unwrap();
         assert_eq!(optimizer.accumulation_size(), 3);
+        assert!(matches!(
+            ReduceOnPlateau::new().with_accumulation_size(i32::MAX as usize + 1),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`accumulation_size` must be at most `2147483647` but got `2147483648`",
+        ));
 
         assert!(matches!(
             optimizer.with_accumulation_size(0),
@@ -578,6 +591,11 @@ mod tests {
             state_paths(&ReduceOnPlateau::new()),
             vec!["$.scale", "$.best_value", "$.plateau_count", "$.cooldown_count", "$.count", "$.average_value"],
         );
+
+        let parameters = (Array::scalar(1f32).unwrap(), Array::scalar(2f64).unwrap());
+        let state = ReduceOnPlateau::new().initialize(&parameters).unwrap();
+        assert_eq!(state.scale(), &Array::scalar(1f64).unwrap());
+        assert_eq!(state.best_value(), &Array::scalar(f64::INFINITY).unwrap());
     }
 
     #[test]
@@ -639,6 +657,11 @@ mod tests {
         let (_, state) = scales(&optimizer, &[4.0]);
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.average_value(), &Array::scalar(4.0f32).unwrap());
+
+        // Both means fit even though the first sum and the second difference do not.
+        let (updates, state) = scales(&optimizer, &[2e38, 2e38, 2e38, -2e38]);
+        assert_eq!(updates, vec![2.0, 2.0, 2.0, 2.0]);
+        assert_eq!(state.best_value(), &Array::scalar(0f32).unwrap());
     }
 
     #[test]
@@ -671,13 +694,7 @@ mod tests {
             [0.25, 0.5, 0.0, 0.0, 0.0],
         ];
 
-        let optimizer = ReduceOnPlateau::new()
-            .with_factor(0.5)
-            .unwrap()
-            .with_patience(1)
-            .unwrap()
-            .with_tolerances(1e-4, 0.0)
-            .unwrap();
+        let optimizer = ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(1).unwrap();
         let (updates, states) = reduce_on_plateau_parity_updates(&optimizer, [1.0, 1.0, 0.5, 0.6]);
         assert_parity(&updates, &DEFAULT);
         assert_parity(&states, &DEFAULT_STATES);

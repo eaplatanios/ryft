@@ -2,7 +2,7 @@
 //! rate to scale the perturbation along with the gradient. Add it last to control the variance of the perturbation
 //! applied directly to the parameters.
 
-use ryft_core::{Add, Concatenate, DataType, Div, Mul, Parameter, Parameterized, Random};
+use ryft_core::{Add, Concatenate, DataType, Mul, Parameter, Parameterized, Random};
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
@@ -46,9 +46,10 @@ impl<P: Parameter> AddNoiseState<P> {
 /// next step and splitting the second into one sampling key per leaf. The same seed and leaf order reproduce the
 /// sequence. JAX derives keys differently, so matching seeds can give different samples across the two libraries.
 ///
-/// Sampling requires the [`Random`] capability. The standard deviation uses `f32`, and sampling uses `f64` for `f64`
-/// leaves and `f32` otherwise. Each output keeps its input data type. With `η = 0`, updates pass through unchanged
-/// without sampling, but the count and generator still advance.
+/// Sampling requires the [`Random`] capability. The standard deviation uses `f64`. Samples use `f64` for `f64` leaves
+/// and `f32` otherwise. Nonzero noise requires statically known leaf shapes, including when updates are sharded.
+/// Each output keeps its input data type. With `η = 0`, updates pass through unchanged without sampling, but the count
+/// and generator still advance.
 ///
 /// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
 /// create the counter and generator state.
@@ -129,9 +130,12 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
             return Ok((gradients, AddNoiseState { count, random_state }));
         }
 
-        let step = convert_to(&count, DataType::F32)?;
-        let standard_deviation =
-            Div::div(&step.fill_like(self.eta)?, &step.pow(&step.fill_like(self.gamma)?)?)?.sqrt()?;
+        // Form the standard deviation directly. Split the power around the initial scale so a large factor
+        // can be offset by a small variance before the result is rounded to the sampling type.
+        let step = convert_to(&count, DataType::F64)?;
+        let factor = step.pow(&step.fill_like(-self.gamma / 4.0)?)?;
+        let scaled = Mul::mul(&step.fill_like(self.eta.sqrt())?, &factor)?;
+        let standard_deviation = Mul::mul(&scaled, &factor)?;
         let (_, leaf_states) = sampling_state.split_rng_key(paths.len())?;
 
         let structure = gradients.parameter_structure();
@@ -214,7 +218,9 @@ mod tests {
 
         // The second leaf has its own key and draws `f64` samples directly.
         let (_, sample) = leaf_keys[1].random_normal(&ArrayType::scalar(DataType::F64)).unwrap();
-        assert_eq!(updates.1, Array::scalar(2.0 * sample.elements::<f64>().unwrap()[0]).unwrap());
+        let expected = 2.0 * sample.elements::<f64>().unwrap()[0];
+        let actual = updates.1.elements::<f64>().unwrap()[0];
+        assert!((actual - expected).abs() <= 2.0 * f64::EPSILON * expected.abs());
     }
 
     #[test]
@@ -232,5 +238,23 @@ mod tests {
         assert_eq!(second, gradient);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.random_state(), &second_keys[0]);
+    }
+
+    #[test]
+    fn test_add_noise_update_large_standard_deviation() {
+        let gradient = Array::scalar(0f32).unwrap();
+        let arguments = UpdateArguments::new();
+        for (eta, gamma) in [(1.0, -200.0), (1e-38, -300.0)] {
+            let noise = AddNoise::new(eta, gamma, 7).unwrap();
+            let state = noise.initialize(&gradient).unwrap();
+            let (_, state) = noise.update(gradient.clone(), state, &gradient, &arguments).unwrap();
+
+            // Reuse the same generator state to recover the unit-scale sample.
+            let unit = AddNoise::new(1.0, 0.0, 7).unwrap();
+            let (sample, _) = unit.update(gradient.clone(), state.clone(), &gradient, &arguments).unwrap();
+            let (update, _) = noise.update(gradient.clone(), state, &gradient, &arguments).unwrap();
+            let scale = (eta.sqrt() * 2f64.powf(-gamma / 2.0)) as f32;
+            assert_eq!(update, Array::scalar(scale * sample.elements::<f32>().unwrap()[0]).unwrap());
+        }
     }
 }

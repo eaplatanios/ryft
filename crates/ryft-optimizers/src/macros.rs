@@ -366,6 +366,7 @@ mod tests {
 
         let rebuilt = ScaleByAdamState::from_parameters(state.parameter_structure(), state.clone().into_parameters());
         assert_eq!(rebuilt, Ok(state.clone()));
+
         // Checkpoint readers can return the leaves in a different order from the generated field iterators.
         let rebuilt = ScaleByAdamState::from_named_parameters(state.parameter_structure(), named.into_iter().rev());
         assert_eq!(rebuilt, Ok(state.clone()));

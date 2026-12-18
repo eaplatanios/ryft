@@ -9,15 +9,14 @@
 //! operations to select the result inside a compiled step. The inner optimizer therefore still needs its
 //! [`UpdateArguments`] and can return an error.
 
-use ryft_core::{ComparisonDirection, DataType, Parameter, Parameterized, ReductionKind};
+use ryft_core::{ComparisonDirection, Parameter, Parameterized, ReductionKind};
 
 use crate::macros::parameterized_state;
+use crate::wrappers::conditional_update;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, increment_count, initial_count,
-    statistic_data_type, update_data_type, validate_leaf_count,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, finite_elements, increment_count,
+    initial_count, validate_flag,
 };
-
-use super::select_structure;
 
 // TODO(eaplatanios): Review this module.
 
@@ -78,8 +77,9 @@ impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
 /// do any further non-finite steps. A step with finite gradients always returns the inner updates and resets the
 /// consecutive count. [`ApplyIfFiniteState`] also tracks the total number of steps with non-finite gradients.
 ///
-/// The inner optimizer still computes an update on every step. Array operations select which result to keep so the
-/// decision can run inside a compiled training step.
+/// The inner optimizer still computes an update on every step. On a rejected step it receives zero gradients to
+/// keep the non-finite values out of its derivative. Array operations select which result to keep so the decision
+/// can run inside a compiled training step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplyIfFinite<O> {
     /// Optimizer whose updates the wrapper keeps on finite steps and after the skip limit.
@@ -138,21 +138,17 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
 
     fn update<S: Parameterized<P>>(
         &self,
-        gradients: S,
+        mut gradients: S,
         state: Self::State<S>,
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ApplyIfFiniteState { not_finite_count, last_finite, total_not_finite_count, inner_state } = state;
 
-        // The strict bound on the absolute value excludes both infinities and NaNs.
+        validate_flag("`last_finite`", &last_finite)?;
         let mut finite = last_finite.fill_like(true)?;
         for gradient in gradients.parameters() {
-            let gradient = convert_to(gradient, statistic_data_type(gradient.r#type().data_type()))?;
-            let leaf_finite = gradient
-                .abs()?
-                .compare(&gradient.fill_like(f64::INFINITY)?, ComparisonDirection::LessThan)?
-                .reduce(&all_axes(&gradient), ReductionKind::All)?;
+            let leaf_finite = finite_elements(gradient)?.reduce(&all_axes(gradient), ReductionKind::All)?;
             finite = finite.and(&leaf_finite)?;
         }
 
@@ -164,16 +160,17 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
         let apply =
             finite.or(&not_finite_count.compare(&maximum_consecutive_errors, ComparisonDirection::GreaterThan)?)?;
 
-        let previous_inner_state = inner_state.parameters().cloned().collect::<Vec<_>>();
-        let (mut updates, next_inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
-        mask_updates(&apply, &mut updates)?;
+        // Protect the inputs as well as the result. A discarded square of an infinite gradient can otherwise
+        // multiply a zero cotangent by infinity.
+        if self.maximum_consecutive_errors != 0 {
+            for gradient in gradients.parameters_mut() {
+                *gradient = apply.select(gradient, &gradient.fill_like(0f64)?)?;
+            }
+        }
 
-        let state = ApplyIfFiniteState {
-            not_finite_count,
-            last_finite: finite,
-            total_not_finite_count,
-            inner_state: select_structure("inner_state", &apply, next_inner_state, previous_inner_state)?,
-        };
+        let (updates, inner_state) =
+            conditional_update(&self.inner, &apply, gradients, inner_state, parameters, arguments, false)?;
+        let state = ApplyIfFiniteState { not_finite_count, last_finite: finite, total_not_finite_count, inner_state };
         Ok((updates, state))
     }
 }
@@ -183,6 +180,27 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
 ///
 /// Implement [`Self::evaluate`] on a type such as a unit struct so the same condition works for any array type `P`. Use
 /// array operations to test the count without reading it back to the host inside a compiled step.
+///
+/// For example, this condition keeps the first update and every second one thereafter.
+///
+/// ```rust
+/// use ryft_core::{Array, ComparisonDirection, Rem};
+/// use ryft_optimizers::{ConditionallyMask, OptimizerError, OptimizerValue, Sgd, StepCondition};
+///
+/// struct EvenStep;
+///
+/// impl StepCondition for EvenStep {
+///     fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError> {
+///         let remainder = Rem::rem(step, &step.fill_like(2i32)?)?;
+///         Ok(remainder.compare(&step.fill_like(0i32)?, ComparisonDirection::Equal)?)
+///     }
+/// }
+///
+/// let optimizer = ConditionallyMask::new(Sgd::new(0.1), EvenStep);
+/// let keep = optimizer.condition().evaluate(&Array::scalar(1i32)?)?;
+/// assert_eq!(keep, Array::scalar(false)?);
+/// # Ok::<(), OptimizerError>(())
+/// ```
 pub trait StepCondition {
     /// Returns a rank-0 Boolean indicating whether to keep the inner updates at `step`. The wrappers reject any other
     /// rank or data type with [`OptimizerError::InvalidConfiguration`].
@@ -236,8 +254,8 @@ impl<P: Parameter, S> ConditionallyTransformState<P, S> {
 /// instead. The step count starts at zero and advances on every call.
 ///
 /// The inner optimizer computes an update even when the condition is false. Array operations select between the
-/// incoming and transformed values in their [common data type](DataType::promoted), so both paths have the same output
-/// type in a compiled step.
+/// incoming and transformed values in their [common data type](ryft_core::DataType::promoted), so both paths have
+/// the same output type in a compiled step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionallyTransform<O, C> {
     /// Optimizer that computes the candidate updates.
@@ -284,19 +302,11 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ConditionallyTransformState { inner_state, step } = state;
+        let next_step = increment_count(&step)?;
         let condition = evaluate_condition(&self.condition, &step)?;
-        let previous_updates = gradients.parameters().cloned().collect::<Vec<_>>();
-        let previous_inner_state = inner_state.parameters().cloned().collect::<Vec<_>>();
-
-        let (mut updates, inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
-        validate_leaf_count("updates", previous_updates.len(), updates.parameter_count())?;
-        for (update, previous) in updates.parameters_mut().zip(previous_updates) {
-            let data_type = update_data_type(&previous, update)?;
-            *update = condition.select(&convert_to(update, data_type)?, &convert_to(&previous, data_type)?)?;
-        }
-
-        let inner_state = select_structure("inner_state", &condition, inner_state, previous_inner_state)?;
-        Ok((updates, ConditionallyTransformState { inner_state, step: increment_count(&step)? }))
+        let (updates, inner_state) =
+            conditional_update(&self.inner, &condition, gradients, inner_state, parameters, arguments, true)?;
+        Ok((updates, ConditionallyTransformState { inner_state, step: next_step }))
     }
 }
 
@@ -379,42 +389,25 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ConditionallyMaskState { step, inner_state } = state;
+        let next_step = increment_count(&step)?;
         let condition = evaluate_condition(&self.condition, &step)?;
-        let count = gradients.parameter_count();
-        let previous_inner_state = inner_state.parameters().cloned().collect::<Vec<_>>();
-
-        let (mut updates, inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
-        validate_leaf_count("updates", count, updates.parameter_count())?;
-        mask_updates(&condition, &mut updates)?;
-        let inner_state = select_structure("inner_state", &condition, inner_state, previous_inner_state)?;
-        Ok((updates, ConditionallyMaskState { step: increment_count(&step)?, inner_state }))
+        let (updates, inner_state) =
+            conditional_update(&self.inner, &condition, gradients, inner_state, parameters, arguments, false)?;
+        Ok((updates, ConditionallyMaskState { step: next_step, inner_state }))
     }
-}
-
-/// Replaces `updates` with zeros of the same data types when the rank-0 Boolean `condition` is false.
-fn mask_updates<P: OptimizerValue, S: Parameterized<P>>(condition: &P, updates: &mut S) -> Result<(), OptimizerError> {
-    for update in updates.parameters_mut() {
-        *update = condition.select(update, &update.fill_like(0f64)?)?;
-    }
-    Ok(())
 }
 
 /// Evaluates `condition` at `step` and checks that the result is a rank-0 Boolean array.
 fn evaluate_condition<P: OptimizerValue, C: StepCondition>(condition: &C, step: &P) -> Result<P, OptimizerError> {
     let value = condition.evaluate(step)?;
-    let r#type = value.r#type();
-    if r#type.rank() != 0 || r#type.data_type() != DataType::Boolean {
-        return Err(OptimizerError::InvalidConfiguration {
-            message: format!("expected the step condition to return a rank-0 boolean array but got `{}`", r#type),
-        });
-    }
+    validate_flag("the step condition result", &value)?;
     Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Rem, bf16};
+    use ryft_core::{Array, FillLike, Rem, bf16, differentiate_at};
 
     use crate::tests::{
         ArgumentProbe, PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters,
@@ -439,17 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_if_finite_state_parameterized() {
-        // The leaves of the inner state are nested under `$.inner_state`.
-        let parameters = vec![Array::scalar(1.0f32).unwrap()];
-        let state = ApplyIfFinite::new(ScaleBySchedule::new(1.0f64), 0).unwrap().initialize(&parameters).unwrap();
-        assert_eq!(
-            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec!["$.not_finite_count", "$.last_finite", "$.total_not_finite_count", "$.inner_state.count"],
-        );
-    }
-
-    #[test]
     fn test_apply_if_finite_new() {
         let optimizer = ApplyIfFinite::new(Scale::new(2.0).unwrap(), 3).unwrap();
         assert_eq!(optimizer.inner(), &Scale::new(2.0).unwrap());
@@ -465,6 +447,10 @@ mod tests {
     fn test_apply_if_finite_initialize() {
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = ApplyIfFinite::new(ScaleBySchedule::new(1.0f64), 0).unwrap().initialize(&parameters).unwrap();
+        assert_eq!(
+            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
+            vec!["$.not_finite_count", "$.last_finite", "$.total_not_finite_count", "$.inner_state.count"],
+        );
         assert_eq!(state.not_finite_count(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.last_finite(), &Array::scalar(true).unwrap());
         assert_eq!(state.total_not_finite_count(), &Array::scalar(0i32).unwrap());
@@ -492,6 +478,7 @@ mod tests {
         assert_eq!(state.not_finite_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.last_finite(), &Array::scalar(false).unwrap());
         assert_eq!(state.total_not_finite_count(), &Array::scalar(1i32).unwrap());
+
         let gradients = (Array::vector(vec![2.0f32, 1.0]).unwrap(), Array::scalar(bf16::INFINITY).unwrap());
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::vector(vec![0f32, 0.0]).unwrap(), Array::scalar(bf16::from_f32(0.0)).unwrap()));
@@ -506,6 +493,18 @@ mod tests {
         assert_eq!(state.not_finite_count(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.last_finite(), &Array::scalar(true).unwrap());
         assert_eq!(state.total_not_finite_count(), &Array::scalar(2i32).unwrap());
+    }
+
+    #[test]
+    fn test_apply_if_finite_update_rejected_derivative() {
+        let optimizer = ApplyIfFinite::new(Adam::new(0.1), 1).unwrap();
+        let result = differentiate_at(Array::scalar(f32::INFINITY).unwrap()).value_and_gradient(|gradient| {
+            let parameter = gradient.fill_like(1f32)?;
+            let state = optimizer.initialize(&parameter).unwrap();
+            Ok(optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap().0)
+        });
+        let zero = Array::scalar(0f32).unwrap();
+        assert_eq!(result, Ok((zero.clone(), zero)));
     }
 
     #[test]
@@ -550,15 +549,26 @@ mod tests {
         let arguments = UpdateArguments::new();
         let gradients = vec![Array::scalar(f32::NAN).unwrap()];
         let state = optimizer.initialize(&parameters).unwrap();
+
         let (updates, state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::scalar(0f32).unwrap()]);
         assert_eq!(state.inner_state().count(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.not_finite_count(), &Array::scalar(1i32).unwrap());
+
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert!(updates[0].elements::<f32>().unwrap()[0].is_nan());
         assert_eq!(state.inner_state().count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.not_finite_count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.total_not_finite_count(), &Array::scalar(2i32).unwrap());
+
+        // A zero limit records the failure but immediately applies even the first non-finite update.
+        let optimizer = ApplyIfFinite::new(ScaleBySchedule::new(1.0f64), 0).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        let invalid = vec![Array::scalar(f32::INFINITY).unwrap()];
+        let (updates, state) = optimizer.update(invalid.clone(), state, &parameters, &arguments).unwrap();
+        assert_eq!(updates, invalid);
+        assert_eq!(state.not_finite_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(state.inner_state().count(), &Array::scalar(1i32).unwrap());
     }
 
     #[test]
@@ -687,7 +697,7 @@ mod tests {
         assert!(matches!(
             optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected the step condition to return a rank-0 boolean array but got `i32[]`",
+                if message == "expected the step condition result to be a rank-0 Boolean array but got `i32[]`",
         ));
     }
 

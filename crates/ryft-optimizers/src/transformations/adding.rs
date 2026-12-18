@@ -4,18 +4,20 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use ryft_core::{Add, Mul, ParameterPath, Parameterized};
+use ryft_core::{Add, ComparisonDirection, DataType, Mul, ParameterPath, Parameterized};
 
+use crate::transformations::scaling::ScaleByScheduleState;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, statistic_data_type, validate_finite,
-    validate_parameters,
+    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, statistic_data_type,
+    validate_finite, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
 
 /// Adds `rate · θ` to the incoming update `u` for each selected parameter `θ`. By default all leaves decay. Use
 /// [`Self::with_mask`] to exclude leaves such as biases or normalization scales. A zero rate leaves every update
-/// unchanged, even when a parameter is infinite or NaN.
+/// unchanged, even when a parameter is infinite or NaN. To vary the rate with the step count, use
+/// [`ScheduledWeightDecay`].
 ///
 /// For decoupled weight decay, place this transformation after adaptive rescaling and before multiplying by the
 /// negative learning rate `−η`. The new parameter is `(1 − η · rate) · θ − η · u`, and the decay term stays out of the
@@ -37,16 +39,17 @@ impl AddDecayedWeights {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `rate` is not finite.
     pub fn new(rate: f64) -> Result<Self, OptimizerError> {
-        Self { rate: 0.0, mask: None }.with_rate(rate)
+        validate_finite("rate", rate)?;
+        Ok(Self { rate, mask: None })
     }
 
-    /// Changes the decay rate without replacing the mask already set on [`AdamW`](crate::AdamW).
+    /// Changes the decay rate without replacing this transformation’s mask.
     ///
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `rate` is not finite.
     pub(crate) fn with_rate(mut self, rate: f64) -> Result<Self, OptimizerError> {
-        validate_finite("rate", rate)?;
+        validate_finite("weight_decay", rate)?;
         self.rate = rate;
         Ok(self)
     }
@@ -63,11 +66,6 @@ impl AddDecayedWeights {
     #[inline]
     pub fn rate(&self) -> f64 {
         self.rate
-    }
-
-    /// Returns whether an optimizer that groups parameters needs to translate paths for a mask.
-    pub(crate) fn has_mask(&self) -> bool {
-        self.mask.is_some()
     }
 
     /// Returns whether the mask selects `path`, regardless of the decay rate. Without a mask, every path is selected.
@@ -122,7 +120,7 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
                 }
 
                 let data_type = update.r#type().data_type();
-                let statistic_type = statistic_data_type(data_type);
+                let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
                 let parameter = convert_to(parameter, statistic_type)?;
                 let decay = Mul::mul(&parameter.fill_like(self.rate)?, &parameter)?;
                 Ok(convert_to(&Add::add(&convert_to(&update, statistic_type)?, &decay)?, data_type)?)
@@ -130,6 +128,67 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
+}
+
+/// Adds `schedule(t) · θ` to each update, starting at step zero. A zero rate skips decay even for non-finite
+/// parameters. Use [`Masked`](crate::Masked) to restrict decay to selected leaves.
+///
+/// To vary the decay independently of the learning rate, place this transformation between
+/// [`ScaleByAdam`](crate::ScaleByAdam) and [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate).
+/// For a constant rate, [`AddDecayedWeights`] needs no state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledWeightDecay<Sc> {
+    /// Weight decay coefficient at each update.
+    schedule: Sc,
+}
+
+impl<Sc: Schedule> ScheduledWeightDecay<Sc> {
+    /// Uses the value returned by `schedule` at the current step as the decay rate.
+    #[inline]
+    pub fn new(schedule: Sc) -> Self {
+        Self { schedule }
+    }
+
+    /// Returns the schedule for the decay rate.
+    #[inline]
+    pub fn schedule(&self) -> &Sc {
+        &self.schedule
+    }
+}
+
+impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScheduledWeightDecay<Sc> {
+    type State<S: Parameterized<P>> = ScaleByScheduleState<P>;
+
+    fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
+        ScaleByScheduleState::new("ScheduledWeightDecay", parameters)
+    }
+
+    fn update<S: Parameterized<P>>(
+        &self,
+        mut gradients: S,
+        state: Self::State<S>,
+        parameters: &S,
+        arguments: &UpdateArguments<'_, P, S>,
+    ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let _ = arguments;
+        validate_parameters(&gradients, parameters)?;
+        let (rate, state) = state.advance(&self.schedule)?;
+        let disabled = rate.compare(&rate.fill_like(0f64)?, ComparisonDirection::Equal)?;
+
+        for (gradient, parameter) in gradients.parameters_mut().zip(parameters.parameters()) {
+            let data_type = gradient.r#type().data_type();
+            let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
+            let parameter = disabled.select(&parameter.fill_like(0f64)?, parameter)?;
+            let decay = Mul::mul(&convert_to(&rate, statistic_type)?, &convert_to(&parameter, statistic_type)?)?;
+            *gradient = convert_to(&Add::add(&convert_to(gradient, statistic_type)?, &decay)?, data_type)?;
+        }
+        Ok((gradients, state))
+    }
+}
+
+/// Keeps a wide parameter intact until multiplication by a possibly small decay rate.
+fn decay_data_type(update: DataType, parameter: DataType) -> DataType {
+    if parameter == DataType::F64 { DataType::F64 } else { statistic_data_type(update) }
 }
 
 #[cfg(test)]
@@ -154,7 +213,7 @@ mod tests {
     #[test]
     fn test_add_decayed_weights_with_mask() {
         let unmasked = AddDecayedWeights::new(0.5).unwrap();
-        let masked = unmasked.clone().with_mask(|path| path.to_string() != "$.1");
+        let masked = unmasked.clone().with_mask(|path| path != &ParameterPath::root().tuple_index(1));
         let first = ParameterPath::root().tuple_index(0);
         let second = ParameterPath::root().tuple_index(1);
         assert!(unmasked.decays(&first));
@@ -180,7 +239,7 @@ mod tests {
         assert_eq!(zero.update(updates.clone(), (), &infinite, &arguments), Ok((updates.clone(), ())));
 
         // A new rate must still respect the original mask.
-        let decay = zero.with_mask(|path| path.to_string() != "$.1").with_rate(0.5).unwrap();
+        let decay = zero.with_mask(|path| path != &ParameterPath::root().tuple_index(1)).with_rate(0.5).unwrap();
         let expected = (Array::vector(vec![1.0f32, 1.5]).unwrap(), Array::scalar(bf16::from_f32(0.25)).unwrap());
         assert_eq!(decay.update(updates, (), &parameters, &arguments), Ok((expected, ())));
     }
@@ -196,5 +255,37 @@ mod tests {
         ];
 
         assert_parity(&parity_updates(&AddDecayedWeights::new(0.1).unwrap()), &EXPECTED);
+    }
+
+    #[test]
+    fn test_add_decayed_weights_update_wide_parameter() {
+        let parameter = Array::scalar(1e40f64).unwrap();
+        let gradient = Array::scalar(0f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let decay = AddDecayedWeights::new(1e-20).unwrap();
+        let (update, ()) = decay.update(gradient.clone(), (), &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(1e20f32).unwrap());
+
+        let scheduled = ScheduledWeightDecay::new(1e-20);
+        let state = scheduled.initialize(&parameter).unwrap();
+        let (update, _) = scheduled.update(gradient, state, &parameter, &arguments).unwrap();
+        assert_eq!(update, Array::scalar((1e40 * f64::from(1e-20f32)) as f32).unwrap());
+    }
+
+    #[test]
+    fn test_scheduled_weight_decay_update() {
+        let schedule = crate::LinearSchedule::new(0.0, 0.5, 1).unwrap();
+        let decay = ScheduledWeightDecay::new(&schedule);
+        let parameters = Array::scalar(4.0f32).unwrap();
+        let state = decay.initialize(&parameters).unwrap();
+        let gradient = Array::scalar(1.0f32).unwrap();
+        let arguments = UpdateArguments::new();
+
+        let infinite = Array::scalar(f32::INFINITY).unwrap();
+        let (update, state) = decay.update(gradient.clone(), state, &infinite, &arguments).unwrap();
+        assert_eq!(update, gradient);
+        let (update, state) = decay.update(gradient, state, &parameters, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(3.0f32).unwrap());
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
     }
 }

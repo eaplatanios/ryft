@@ -2,12 +2,12 @@
 //! Provide the objective value with each update. The input sets the direction, so for descent pass a negated gradient
 //! as [`PolyakSgd`](crate::PolyakSgd) does.
 
-use ryft_core::{Add, Div, Mul, Parameterized};
+use ryft_core::{Add, DataType, Div, Mul, Parameterized, Sub};
 
-use crate::transformations::normalization::global_squared_norm;
+use crate::transformations::normalization::scaled_global_squared_norm;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, validate_finite, validate_non_negative,
-    validate_parameters,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, finite_elements, validate_finite,
+    validate_non_negative, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -21,13 +21,15 @@ pub enum PolyakVariant {
     Sps,
 
     /// Clamps negative gaps to zero, skipping the step when the objective falls below the target. This is the `sps+`
-    /// variant of [Garrigos et al. (2023)](https://arxiv.org/abs/2305.07283).
+    /// variant of [Garrigos et al. (2023)](https://arxiv.org/abs/2307.14528).
     SpsPlus,
 }
 
 /// Multiplies every leaf of an incoming update `g` by the same Polyak step size. For objective value `f`, target
 /// minimum `f*`, regularization term `ε` and upper bound `η_max`, the step size is `min((f − f*) / (‖g‖² + ε), η_max)`.
 /// The squared L2 norm `‖g‖²` includes all leaves. If the denominator is at most `f64::EPSILON`, the step size is zero.
+/// The gap and ratio use `f64` when the objective or any gradient uses `f64` and `f32` otherwise. The norm uses the
+/// precision of the gradients, with at least `f32` precision.
 ///
 /// The defaults are `f* = 0`, `η_max = 1` and `ε = 0`. [`PolyakVariant::Sps`] allows a negative step size when `f <
 /// f*`. Choose [`PolyakVariant::SpsPlus`] to skip the step in that case. This transformation keeps no state and applies
@@ -151,28 +153,60 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
 
         let structure = gradients.parameter_structure();
         let gradients = gradients.into_parameters().collect::<Vec<_>>();
-        let Some(squared_norm) = global_squared_norm(&gradients)? else {
+        let Some((magnitude, squared_norm)) = scaled_global_squared_norm(&gradients)? else {
             return Ok((S::from_parameters(structure, gradients)?, state));
         };
-        let statistic_type = squared_norm.r#type().data_type();
-        let gap = convert_to(&value.sub(&value.fill_like(self.minimum_value)?)?, statistic_type)?;
+
+        let statistic_type =
+            if value.r#type().data_type() == DataType::F64 { DataType::F64 } else { squared_norm.r#type().data_type() };
+        let value = convert_to(value, statistic_type)?;
+        let zero = value.fill_like(0f64)?;
+
+        // Divide the denominator by scale², and both the gap and gradient by scale. This avoids squaring a large
+        // magnitude or storing a step too small to represent. Leave small norms unscaled for the epsilon test.
+        let one = value.fill_like(1f64)?;
+        let magnitude = convert_to(&magnitude, statistic_type)?;
+        let scale = magnitude.max(&one)?;
+        let small = magnitude.min(&one)?;
+        let squared_norm = Mul::mul(&Mul::mul(&convert_to(&squared_norm, statistic_type)?, &small)?, &small)?;
+        let regularizer = Div::div(&Div::div(&value.fill_like(self.epsilon)?, &scale)?, &scale)?;
+        let denominator = Add::add(&squared_norm, &regularizer)?;
+
+        let vanishing = denominator.less_than_or_equal(&value.fill_like(f64::EPSILON)?)?;
+        let (gap, denominator) = if self.minimum_value == 0.0 {
+            (value, denominator)
+        } else {
+            // Subtract first to preserve small gaps. If the difference overflows, halve both operands and the
+            // denominator. Even a unit gradient can have a large squared norm across many elements.
+            let target = value.fill_like(self.minimum_value)?;
+            let gap = Sub::sub(&value, &target)?;
+            let finite = finite_elements(&gap)?;
+            let half = value.fill_like(0.5f64)?;
+            let half_gap = Sub::sub(&Mul::mul(&value, &half)?, &Mul::mul(&target, &half)?)?;
+            (finite.select(&gap, &half_gap)?, finite.select(&denominator, &Mul::mul(&denominator, &half)?)?)
+        };
+        let gap = Div::div(&gap, &scale)?;
         let gap = match self.variant {
             PolyakVariant::Sps => gap,
-            PolyakVariant::SpsPlus => gap.max(&gap.fill_like(0f64)?)?,
+            PolyakVariant::SpsPlus => gap.max(&zero)?,
         };
 
-        // Both branches are evaluated. Guard the division itself so the derivative of the inactive branch stays finite.
-        let denominator = Add::add(&squared_norm, &squared_norm.fill_like(self.epsilon)?)?;
-        let vanishing = denominator.less_than_or_equal(&denominator.fill_like(f64::EPSILON)?)?;
-        let denominator = vanishing.select(&denominator.fill_like(1f64)?, &denominator)?;
-        let step = Div::div(&gap, &denominator)?.min(&gap.fill_like(self.maximum_learning_rate)?)?;
-        let step = vanishing.select(&step.fill_like(0f64)?, &step)?;
+        // Guard the division itself so the derivative of the inactive branch stays finite.
+        let denominator = vanishing.select(&one, &denominator)?;
+        let limit = Mul::mul(&gap.fill_like(self.maximum_learning_rate)?, &scale)?;
+        let step = Div::div(&vanishing.select(&zero, &gap)?, &denominator)?.min(&limit)?;
+        let step = vanishing.select(&zero, &step)?;
 
+        // Cancel common factors before scaling individual elements. Dividing by a large scale first can erase a
+        // small component even at a unit step. The common factor cancels from the derivative as well.
+        let common = step.stop_gradient()?.abs()?.max(&one)?.min(&scale)?;
+        let step = Div::div(&step, &common)?;
+        let scale = Div::div(&scale, &common)?;
         let updates = gradients
             .into_iter()
             .map(|gradient| {
                 let data_type = gradient.r#type().data_type();
-                let gradient = convert_to(&gradient, statistic_type)?;
+                let gradient = Div::div(&convert_to(&gradient, statistic_type)?, &scale)?;
                 Ok(convert_to(&Mul::mul(&step, &gradient)?, data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
@@ -183,7 +217,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, differentiate_at};
+    use ryft_core::{Array, FillLike, differentiate_at, f16};
 
     use crate::Chain;
     use crate::macros::check_optimizer_builders;
@@ -220,8 +254,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_polyak_update() {
-        // The gradient `[3, 4]` has squared norm `25`, so an objective value of `5` gives a step size of `5 / 25 =
-        // 0.2`.
+        // The squared norm is `25`, so an objective of `5` gives a step size of `0.2`.
         let polyak = ScaleByPolyak::new();
         let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
         let value = Array::scalar(5.0f32).unwrap();
@@ -260,6 +293,53 @@ mod tests {
     }
 
     #[test]
+    fn test_scale_by_polyak_update_precision() {
+        // The target would round to the objective in `f16`.
+        let optimizer = ScaleByPolyak::new().with_minimum_value(0.9999).unwrap();
+        let value = Array::scalar(f16::from_f32(1.0)).unwrap();
+        let gradient = Array::scalar(1f32).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+        assert_eq!(
+            optimizer.update(gradient.clone(), (), &gradient, &arguments),
+            Ok((Array::scalar(1f32 - 0.9999).unwrap(), ())),
+        );
+
+        // The gap and gradient cancel even though the squared norm would overflow.
+        let large = Array::scalar(1e20f32).unwrap();
+        let arguments = UpdateArguments::new().with_value(&large);
+        assert_eq!(ScaleByPolyak::new().update(large.clone(), (), &large, &arguments), Ok((gradient, ())));
+
+        // The cap gives a unit step. Dividing the second element by the first would underflow.
+        let gradient = Array::vector(vec![2f64.powi(500), 2f64.powi(-700)]).unwrap();
+        let value = Array::scalar(2f64.powi(1001)).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+        assert_eq!(ScaleByPolyak::new().update(gradient.clone(), (), &gradient, &arguments), Ok((gradient, ())));
+    }
+
+    #[test]
+    fn test_scale_by_polyak_update_overflowing_gap() {
+        let optimizer = ScaleByPolyak::new().with_minimum_value(-2f64.powi(127)).unwrap();
+        let value = Array::scalar(2f32.powi(127)).unwrap();
+        let (update, derivative) = differentiate_at(value)
+            .value_and_gradient(|value| {
+                let gradient = value.fill_like(2f32.powi(100))?;
+                let arguments = UpdateArguments::new().with_value(&value);
+                Ok(optimizer.update(gradient.clone(), (), &gradient, &arguments).unwrap().0)
+            })
+            .unwrap();
+        assert_eq!(update, Array::scalar(2f32.powi(28)).unwrap());
+        assert_eq!(derivative, Array::scalar(2f32.powi(-100)).unwrap());
+
+        // No individual gradient is large enough to scale down the gap. The squared norm still divides it by four.
+        let optimizer = optimizer.with_maximum_learning_rate(2f64.powi(127)).unwrap();
+        let value = Array::scalar(2f32.powi(127)).unwrap();
+        let gradient = Array::vector(vec![1f32; 4]).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+        let (update, _) = optimizer.update(gradient.clone(), (), &gradient, &arguments).unwrap();
+        assert_eq!(update, Array::vector(vec![2f32.powi(126); 4]).unwrap());
+    }
+
+    #[test]
     fn test_scale_by_polyak_update_zero_norm() {
         // The step size is identically zero in a neighborhood of the origin.
         let zero = Array::scalar(0f32).unwrap();
@@ -291,17 +371,24 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_polyak_update_missing_value() {
+    fn test_scale_by_polyak_update_arguments() {
         let gradients = vec![Array::scalar(1.0f32).unwrap()];
         assert!(matches!(
             ScaleByPolyak::new().update(gradients.clone(), (), &gradients, &UpdateArguments::new()),
             Err(OptimizerError::MissingArgument { message })
                 if message == "`ScaleByPolyak` requires the `value` update argument, which was not provided",
         ));
+
+        let vector = Array::vector(vec![1f32]).unwrap();
+        assert!(matches!(
+            ScaleByPolyak::new().update(gradients.clone(), (), &gradients, &UpdateArguments::new().with_value(&vector)),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `value` to be a rank-0 signed floating-point array but got `f32[1]`",
+        ));
     }
 
     #[test]
-    fn test_scale_by_polyak_update_reference_values() {
+    fn test_scale_by_polyak_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(max_learning_rate=0.5, eps=1e-3), optax.scale(-1.0))` on
         // the parity quadratic.
         const POLYAK_SPS: [[f32; 9]; 3] = [

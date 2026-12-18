@@ -53,8 +53,15 @@
 //!
 //! For example, if your parameters include a field at `$.weights`, [`AdamWState`] stores its first moment at
 //! `$.adam.first_moments.weights`. [`Parameterized::named_parameters`] gives you these paths for checkpointing. To
-//! resume a run, restore the parameters and optimizer state together. A change in the parameter paths can cause
-//! [`OptimizerError::StructureMismatch`] on the next update.
+//! resume a run, restore the parameters and optimizer state together, with the same shapes, storage types, masks,
+//! group ordering and optimizer settings. Mismatched paths and statistic shapes can cause
+//! [`OptimizerError::StructureMismatch`]. A different schedule or partition can change the meaning of a checkpoint
+//! even if its leaves still fit.
+//!
+//! If a checkpoint stores a selected leaf under a key such as `[$.weights]`, see the
+//! [migration example](SelectedLeaves#loading-earlier-checkpoints). For mixed-precision models, also check the
+//! types of shared statistics. For example, [`Prodigy`] now initializes both shared scalars in `f64` if any
+//! parameter uses `f64`.
 //!
 //! The same rule works with host [arrays](ryft_core::Array) and with tracers for differentiation or staging. A compiled
 //! training step can take the state as an input and return its successor as an output. Optimizers that create a step
@@ -79,13 +86,22 @@
 //!
 //! # Numerics
 //!
-//! Use real floating-point arrays with matching shapes for each parameter and its gradient. Moments and norms generally
-//! use `f32` arithmetic for `f32` and narrower types such as `bf16`, and `f64` for `f64` inputs. [`ClipByGlobalNorm`]
-//! accumulates the global norm in `f64` if any gradient leaf has that type.
+//! Use signed floating-point arrays with matching shapes for each parameter and its gradient. By default, moments
+//! and norms use `f32` for `f32` and narrower types such as `bf16`, and `f64` for `f64` inputs. [`ClipByGlobalNorm`]
+//! accumulates the global norm in `f64` if any gradient leaf has that type. Built-in [schedules] return
+//! `f32` values even for `f64` parameters. For a fixed coefficient that needs double precision, use [`Scale`] on
+//! `f64` gradients.
 //!
 //! Most transformations return updates in the gradient data type. [`KeepParametersNonnegative`] and [`Lookahead`] can
 //! return wider updates to preserve a constraint or synchronize parameters. [`apply_updates`] adds each update in the
-//! common data type and rounds the sum back to the parameter data type.
+//! common data type and rounds the sum back to the parameter data type. A [`Chain`] passes each result directly
+//! to the next stage. Use at least `f32` gradients when an intermediate direction may overflow or underflow before
+//! a later scale brings it back into range. Named rules such as [`RmsProp`] keep these intermediates wider.
+//!
+//! For rules that square a gradient directly, its square must fit in the statistic type. For example, a gradient
+//! above about `1.84e19` in magnitude overflows when squared in `f32`. Place [`ClipByGlobalNorm`] before the
+//! adaptive rule to limit the inputs to its moments. An explicit narrower storage type must also accommodate the
+//! accumulated values.
 //!
 //! Initialization chooses the storage type of each statistic from the parameters and any explicit storage settings.
 //! Updates preserve those types so that the next call to a compiled step can accept the state. Step counts are rank-0
@@ -126,8 +142,8 @@ pub use transformations::{
     ScaleByOptimisticGradientState, ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByPolyak, ScaleByRadam,
     ScaleByRms, ScaleByRmsState, ScaleByRprop, ScaleByRpropState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
     ScaleByScheduleState, ScaleBySign, ScaleBySm3, ScaleBySm3State, ScaleByStddev, ScaleByStddevState,
-    ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLinesearch, ScaleByZoomLinesearchState, SetToZero, Trace, TraceState,
-    ZeroNans, ZeroNansState, ZoomLinesearchInfo,
+    ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLinesearch, ScaleByZoomLinesearchState, ScheduledWeightDecay, SetToZero,
+    Trace, TraceState, ZeroNans, ZeroNansState, ZoomLinesearchInfo, global_norm,
 };
 pub use wrappers::{
     ApplyEvery, ApplyEveryState, ApplyIfFinite, ApplyIfFiniteState, ConditionallyMask, ConditionallyMaskState,
@@ -138,7 +154,7 @@ pub use wrappers::{
 
 use ryft_core::{
     Add, ArrayOperations, ArrayType, ComparisonDirection, DataType, Div, Fill, Mul, Neg, Parameter, ParameterError,
-    ParameterPath, Parameterized, ProgramError, ReductionKind, Rem, Typed,
+    ParameterPath, Parameterized, ProgramError, ReductionKind, Rem, Sub, Typed,
 };
 use thiserror::Error;
 
@@ -193,7 +209,50 @@ impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain:
 /// You can differentiate through an update, pass the state into and out of a compiled function or checkpoint its leaves
 /// by path with [`Parameterized::named_parameters`]. The built-in rules use array operations such as selection for
 /// decisions that depend on array values. This lets a compiled step make those decisions without reading the values
-/// back to the host.
+/// back to the host. A selection still evaluates both candidates. If you differentiate through a custom rule used
+/// in a conditional wrapper, guard singular operations even on steps whose results will be discarded.
+///
+/// # Writing a Stateless Rule
+///
+/// This rule uses `tanh(g)` to approximate the sign of each gradient element smoothly. It rebuilds the
+/// parameter structure so [`Scale`] can check it against the model and apply the signed step size. Both rules
+/// use `()` as their state.
+///
+/// ```rust
+/// use ryft_core::{Array, Parameterized};
+/// use ryft_optimizers::{Optimizer, OptimizerError, OptimizerValue, Scale, UpdateArguments};
+///
+/// struct SmoothDescent(Scale);
+///
+/// impl<P: OptimizerValue> Optimizer<P> for SmoothDescent {
+///     type State<S: Parameterized<P>> = ();
+///
+///     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<(), OptimizerError> {
+///         self.0.initialize(parameters)
+///     }
+///
+///     fn update<S: Parameterized<P>>(
+///         &self,
+///         gradients: S,
+///         state: (),
+///         parameters: &S,
+///         arguments: &UpdateArguments<'_, P, S>,
+///     ) -> Result<(S, ()), OptimizerError> {
+///         let structure = gradients.parameter_structure();
+///         let updates = gradients.into_parameters().map(|g| g.tanh()).collect::<Result<Vec<_>, _>>()?;
+///         self.0.update(S::from_parameters(structure, updates)?, state, parameters, arguments)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), OptimizerError> {
+/// let rule = SmoothDescent(Scale::new(-0.1)?);
+/// let parameters = Array::scalar(0f32)?;
+/// let state = rule.initialize(&parameters)?;
+/// let (update, _) = rule.update(Array::scalar(1f32)?, state, &parameters, &UpdateArguments::new())?;
+/// assert!((update.elements::<f32>()?[0] + 0.1 * 1f32.tanh()).abs() < 1e-7);
+/// # Ok(())
+/// # }
+/// ```
 pub trait Optimizer<P: Parameter> {
     /// The [`Parameterized`] state to carry between updates for parameters of type `S`. Stateless transformations use
     /// `()`, which has no leaves. Stateful transformations can store a step count, statistics for each leaf or both.
@@ -223,7 +282,8 @@ pub trait Optimizer<P: Parameter> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::StructureMismatch`] for mismatched paths or gradient and parameter shapes,
+    /// Array transformations reject mismatched paths and shapes with [`OptimizerError::StructureMismatch`].
+    /// Generic combinators can pass unselected leaves through without inspecting their shapes. Rules return
     /// [`OptimizerError::MissingArgument`] for a missing input and [`OptimizerError::InvalidConfiguration`] for
     /// unsupported inputs. Array operations and caller-supplied functions can also fail.
     fn update<S: Parameterized<P>>(
@@ -474,6 +534,7 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
     }
 
     validate_structure("old_parameters", &new_parameters.parameter_paths().collect::<Vec<_>>(), &old_parameters)?;
+
     let step_type = steps.r#type();
     if step_type.rank() != 0 || !step_type.data_type().is_integer() {
         return Err(OptimizerError::InvalidConfiguration {
@@ -482,10 +543,7 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
     }
 
     // A period of 257 would wrap to 1 in `u8`. Widen small counters but preserve counts that exceed the `i32` range.
-    let steps = match step_type.data_type() {
-        DataType::U32 | DataType::I64 | DataType::U64 => steps.clone(),
-        _ => convert_to(steps, DataType::I32)?,
-    };
+    let steps = if step_type.data_type().bit_width() < 32 { convert_to(steps, DataType::I32)? } else { steps.clone() };
     let remainder = Rem::rem(&steps, &steps.fill_like(update_period as i32)?)?;
     let update = remainder.compare(&remainder.fill_like(0i32)?, ComparisonDirection::Equal)?;
 
@@ -524,6 +582,56 @@ pub(crate) fn statistic_data_type(data_type: DataType) -> DataType {
     if data_type == DataType::F64 { DataType::F64 } else { DataType::F32 }
 }
 
+/// Chooses a common precision for statistics that combine contributions from several leaves.
+pub(crate) fn statistic_type_for<P: OptimizerValue, S: Parameterized<P>>(parameters: &S) -> DataType {
+    if parameters.parameters().any(|parameter| parameter.r#type().data_type() == DataType::F64) {
+        DataType::F64
+    } else {
+        DataType::F32
+    }
+}
+
+/// Keeps intermediate directions in statistic precision through the final scale or sign of a named optimizer.
+/// An empty list lets the common single- and double-precision cases skip allocation and the return traversal.
+pub(crate) fn promote_gradients<P: OptimizerValue, S: Parameterized<P>>(
+    mut gradients: S,
+) -> Result<(S, Vec<DataType>), OptimizerError> {
+    if gradients
+        .parameters()
+        .all(|gradient| matches!(gradient.r#type().data_type(), DataType::F32 | DataType::F64))
+    {
+        return Ok((gradients, Vec::new()));
+    }
+
+    let mut original_types = Vec::with_capacity(gradients.parameter_count());
+    for gradient in gradients.parameters_mut() {
+        validate_real(gradient)?;
+        let data_type = gradient.r#type().data_type();
+        let promoted = statistic_data_type(data_type);
+        if data_type != promoted {
+            *gradient = gradient.convert_element_type(promoted)?;
+        }
+        original_types.push(data_type);
+    }
+    Ok((gradients, original_types))
+}
+
+/// Rounds the final updates back to the gradient types recorded by [`promote_gradients`].
+pub(crate) fn restore_precision<P: OptimizerValue, S: Parameterized<P>>(
+    mut updates: S,
+    data_types: &[DataType],
+) -> Result<S, OptimizerError> {
+    if !data_types.is_empty() {
+        validate_leaf_count("updates", data_types.len(), updates.parameter_count())?;
+        for (update, &data_type) in updates.parameters_mut().zip(data_types) {
+            if update.r#type().data_type() != data_type {
+                *update = update.convert_element_type(data_type)?;
+            }
+        }
+    }
+    Ok(updates)
+}
+
 /// Converts `value` to `data_type`. If the types already match, cloning avoids staging a redundant conversion.
 pub(crate) fn convert_to<P: OptimizerValue>(value: &P, data_type: DataType) -> Result<P, ProgramError> {
     if value.r#type().data_type() == data_type { Ok(value.clone()) } else { value.convert_element_type(data_type) }
@@ -549,29 +657,58 @@ pub(crate) fn initial_count<P: OptimizerValue, S: Parameterized<P>>(
 /// Increments the rank-0 `i32` step count `count`, saturating at `i32::MAX`. The selection uses array operations so
 /// that the increment can run inside compiled training steps.
 pub(crate) fn increment_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
+    validate_count("count", count)?;
+
     // Signed integer additions wrap, so the wrapped sum at the maximum is computed but never selected.
     let maximum = count.fill_like(i32::MAX)?;
     let incremented = Add::add(count, &count.fill_like(1i32)?)?;
     Ok(count.compare(&maximum, ComparisonDirection::LessThan)?.select(&incremented, &maximum)?)
 }
 
-/// Requires a rank-0 floating-point value so a vector cannot silently broadcast across a parameter or statistic.
-pub(crate) fn validate_scalar<P: Typed<Type = ArrayType>>(name: &str, value: &P) -> Result<(), OptimizerError> {
-    let r#type = value.r#type();
-    if r#type.rank() != 0 || !r#type.data_type().is_floating_point() {
-        return Err(OptimizerError::InvalidConfiguration {
-            message: format!("expected `{name}` to be a rank-0 floating-point array but got `{type}`"),
+/// Rejects restored counters that could broadcast into a statistic or change the step arithmetic.
+pub(crate) fn validate_count<P: Typed<Type = ArrayType>>(name: &str, count: &P) -> Result<(), OptimizerError> {
+    let r#type = count.r#type();
+    if r#type.rank() != 0 || r#type.data_type() != DataType::I32 {
+        return Err(OptimizerError::StructureMismatch {
+            message: format!("expected `{name}` to be a rank-0 `i32` array but got `{type}`"),
         });
     }
     Ok(())
 }
 
+/// Rejects a non-scalar or non-Boolean predicate before it can broadcast into an array.
+fn validate_flag<P: OptimizerValue>(name: &str, value: &P) -> Result<(), OptimizerError> {
+    let r#type = value.r#type();
+    if r#type.rank() != 0 || r#type.data_type() != DataType::Boolean {
+        return Err(OptimizerError::InvalidConfiguration {
+            message: format!("expected {name} to be a rank-0 Boolean array but got `{}`", r#type),
+        });
+    }
+    Ok(())
+}
+
+/// Requires a rank-0 floating-point value so a vector cannot silently broadcast across a parameter or statistic.
+pub(crate) fn validate_scalar<P: Typed<Type = ArrayType>>(name: &str, value: &P) -> Result<(), OptimizerError> {
+    let r#type = value.r#type();
+    if r#type.rank() != 0 || !supports_updates(r#type.data_type()) {
+        return Err(OptimizerError::InvalidConfiguration {
+            message: format!("expected `{name}` to be a rank-0 signed floating-point array but got `{type}`"),
+        });
+    }
+    Ok(())
+}
+
+/// Unsigned formats cannot represent a negative update. The exponent-only format also lacks zero.
+fn supports_updates(data_type: DataType) -> bool {
+    data_type.is_floating_point() && !matches!(data_type, DataType::F8E5M3FNU | DataType::F8E8M0FNU)
+}
+
 /// Requires real floating-point leaves so conversion to the statistic type cannot discard an imaginary component.
 fn validate_real<P: OptimizerValue>(value: &P) -> Result<(), OptimizerError> {
     let r#type = value.r#type();
-    if !r#type.data_type().is_floating_point() {
+    if !supports_updates(r#type.data_type()) {
         return Err(OptimizerError::InvalidConfiguration {
-            message: format!("expected a real floating-point array but got `{type}`"),
+            message: format!("expected a signed floating-point array but got `{type}`"),
         });
     }
     Ok(())
@@ -607,6 +744,35 @@ pub(crate) fn validate_parameters<P: OptimizerValue, S: Parameterized<P>>(
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Validates a full-size statistic against the paths and shapes of the current parameters. Reduced statistics
+/// and history buffers have their own shape contracts.
+pub(crate) fn validate_statistics<P: OptimizerValue, S: Parameterized<P>>(
+    name: &str,
+    paths: &[ParameterPath],
+    statistics: &S,
+    parameters: &S,
+) -> Result<(), OptimizerError> {
+    validate_leaf_count(name, paths.len(), statistics.parameter_count())?;
+    for (index, ((path, statistic), parameter)) in
+        statistics.named_parameters().zip(parameters.parameters()).enumerate()
+    {
+        validate_path(name, index, &paths[index], &path)?;
+        validate_real(statistic)?;
+        let expected = parameter.r#type();
+        let actual = statistic.r#type();
+        if expected.shape() != actual.shape() {
+            return Err(OptimizerError::StructureMismatch {
+                message: format!(
+                    "expected `{name}` at `{path}` to have shape `{}` but got `{}`",
+                    expected.shape(),
+                    actual.shape(),
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Checks that `value` visits exactly the paths in `expected_paths`, in order. Errors identify the input by `name`.
@@ -689,9 +855,9 @@ pub(crate) fn validate_decay_rate(name: &str, value: f64) -> Result<(), Optimize
 
 /// Checks that the storage type chosen for the statistic named by `name` is a floating-point type.
 pub(crate) fn validate_floating_point(name: &str, data_type: DataType) -> Result<(), OptimizerError> {
-    if !data_type.is_floating_point() {
+    if !supports_updates(data_type) {
         return Err(OptimizerError::InvalidConfiguration {
-            message: format!("`{name}` must be a floating-point data type but got `{data_type}`"),
+            message: format!("`{name}` must be a signed floating-point data type but got `{data_type}`"),
         });
     }
     Ok(())
@@ -715,14 +881,30 @@ pub(crate) fn filled_statistics<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(parameters.parameter_structure(), statistics)?)
 }
 
+/// Tests each element in statistic precision so formats without an infinity can use the same strict comparison.
+fn finite_elements<P: OptimizerValue>(value: &P) -> Result<P, OptimizerError> {
+    let value = convert_to(value, statistic_data_type(value.r#type().data_type()))?;
+    Ok(value.abs()?.compare(&value.fill_like(f64::INFINITY)?, ComparisonDirection::LessThan)?)
+}
+
+/// Updates a running mean with the sample that brings the total to `count`, a positive scalar of the same data type.
+pub(crate) fn running_mean<P: OptimizerValue>(previous: &P, value: &P, count: &P) -> Result<P, OptimizerError> {
+    // Subtract first to preserve small changes near the current mean. When finite inputs of opposite signs overflow
+    // the difference, divide first. The count is then at least two because the initial mean is zero.
+    let difference = Sub::sub(value, previous)?;
+    let increment = finite_elements(&difference)?
+        .select(&Div::div(&difference, count)?, &Sub::sub(&Div::div(value, count)?, &Div::div(previous, count)?)?)?;
+    Ok(Add::add(previous, &increment)?)
+}
+
 /// Returns the exponential moving average `(1 − decay) · value + decay · moment`. For a first moment, `value` is a
 /// gradient. For a second moment, it is the squared gradient. Both inputs must have the same data type.
 pub(crate) fn update_moment<P: OptimizerValue>(value: &P, moment: &P, decay: f64) -> Result<P, OptimizerError> {
     Ok(Add::add(&Mul::mul(&value.fill_like(1.0 - decay)?, value)?, &Mul::mul(&value.fill_like(decay)?, moment)?)?)
 }
 
-/// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average. The rank-0 `f32` array `step`
-/// holds the number of updates `t`. With zero decay, the factor is always one.
+/// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average. The rank-0 floating-point array
+/// `step` holds the number of updates `t`. With zero decay, the factor is always one.
 pub(crate) fn bias_correction<P: OptimizerValue>(step: &P, decay: f64) -> Result<P, OptimizerError> {
     // With zero decay, only the current sample contributes. Handle it separately to avoid `0 · ln(0)` when
     // `ScaleByStddev` asks for the previous step's correction on the first update.
@@ -742,11 +924,18 @@ pub(crate) fn bias_corrected<P: OptimizerValue>(moment: &P, correction: &P) -> R
 }
 
 /// Returns the rank-0 inner product `Σᵢ ⟨leftᵢ, rightᵢ⟩` of corresponding real leaves of `left` and `right`. The leaves
-/// must have matching shapes in the same order. Accumulation uses `f64` if any leaf is `f64` and `f32` otherwise. The
-/// error for an empty input identifies the product by `name`.
-pub(crate) fn inner_product<P: OptimizerValue>(name: &str, left: &[P], right: &[P]) -> Result<P, OptimizerError> {
+/// must have matching shapes in the same order. Multiply and accumulate in `f64` if any leaf or `minimum_type`
+/// requires it, and in `f32` otherwise. The error for an empty input identifies the product by `name`.
+pub(crate) fn inner_product<P: OptimizerValue>(
+    name: &str,
+    left: &[P],
+    right: &[P],
+    minimum_type: DataType,
+) -> Result<P, OptimizerError> {
     validate_leaf_count(name, left.len(), right.len())?;
-    let statistic_type = if left.iter().chain(right).any(|leaf| leaf.r#type().data_type() == DataType::F64) {
+    let statistic_type = if minimum_type == DataType::F64
+        || left.iter().chain(right).any(|leaf| leaf.r#type().data_type() == DataType::F64)
+    {
         DataType::F64
     } else {
         DataType::F32
@@ -789,9 +978,19 @@ mod tests {
     use std::fmt::{Debug, Formatter};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, FillLike, Reduce, Sub, bf16, f16};
+    use ryft_core::{Array, FillLike, Reduce, bf16, f8e8m0fnu, f16};
 
     use super::*;
+
+    /// Malformed schedule for checking that a non-scalar multiplier cannot broadcast into the updates.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct VectorSchedule;
+
+    impl Schedule for VectorSchedule {
+        fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+            Ok(convert_to(count, DataType::F32)?.reshape([1])?)
+        }
+    }
 
     /// Map key whose [`Debug`] representation gives distinct keys the same parameter path.
     #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1099,7 +1298,7 @@ mod tests {
         assert!(matches!(
             arguments.with_value(&vector).validate_value("Probe"),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected `value` to be a rank-0 floating-point array but got `f32[2]`",
+                if message == "expected `value` to be a rank-0 signed floating-point array but got `f32[2]`",
         ));
     }
 
@@ -1161,7 +1360,14 @@ mod tests {
         assert!(matches!(
             apply_updates(Array::scalar(1f32).unwrap(), Array::scalar(1i32).unwrap()),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected a real floating-point array but got `i32[]`",
+                if message == "expected a signed floating-point array but got `i32[]`",
+        ));
+
+        let unsigned = Array::scalar(f8e8m0fnu::from_bits(127)).unwrap();
+        assert!(matches!(
+            apply_updates(unsigned.clone(), unsigned),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected a signed floating-point array but got `f8e8m0fnu[]`",
         ));
 
         // Matching paths alone must not permit broadcasting.
@@ -1281,6 +1487,12 @@ mod tests {
         assert_eq!(increment_count(&Array::scalar(0i32).unwrap()), Ok(Array::scalar(1i32).unwrap()));
         assert_eq!(increment_count(&Array::scalar(i32::MAX - 1).unwrap()), Ok(Array::scalar(i32::MAX).unwrap()));
 
+        assert!(matches!(
+            increment_count(&Array::vector(vec![0i32]).unwrap()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `count` to be a rank-0 `i32` array but got `i32[1]`",
+        ));
+
         // Counts saturate at `i32::MAX` instead of wrapping to `i32::MIN`.
         assert_eq!(increment_count(&Array::scalar(i32::MAX).unwrap()), Ok(Array::scalar(i32::MAX).unwrap()));
     }
@@ -1319,6 +1531,6 @@ mod tests {
         let one = Array::scalar(1f32).unwrap();
         let left = [large, one.clone(), Array::scalar(-16_777_216f64).unwrap()];
         let right = [one.clone(), one.clone(), one];
-        assert_eq!(inner_product("gradients", &left, &right), Ok(Array::scalar(1f64).unwrap()));
+        assert_eq!(inner_product("gradients", &left, &right, DataType::F32), Ok(Array::scalar(1f64).unwrap()));
     }
 }

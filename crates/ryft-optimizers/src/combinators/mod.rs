@@ -39,6 +39,35 @@
 //! each label. Each optimizer initializes its state from its own [`SelectedLeaves`] map. If
 //! [`UpdateArguments`](crate::UpdateArguments) supplies an objective, a trial step within one group evaluates it with
 //! the other groups held fixed.
+//!
+//! # Selecting by Shape
+//!
+//! Masks and labels see the original model paths even inside another mask. To select by shape, collect the paths
+//! once from the model before initializing the optimizer. Keep that selection fixed for the lifetime of its state.
+//! For example, the following transformation adds weight decay to the matrix gradient and skips the scalar bias.
+//!
+//! ```rust
+//! use std::collections::HashSet;
+//!
+//! use ryft_core::{Array, Parameterized, Typed};
+//! use ryft_optimizers::{AddDecayedWeights, Masked, Optimizer, UpdateArguments};
+//!
+//! # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
+//! let parameters = (Array::matrix(1, 1, vec![4f32])?, Array::scalar(2f32)?);
+//! let matrices = parameters
+//!     .named_parameters()
+//!     .filter(|(_, parameter)| parameter.r#type().rank() == 2)
+//!     .map(|(path, _)| path)
+//!     .collect::<HashSet<_>>();
+//! let optimizer = Masked::new(AddDecayedWeights::new(0.25)?, move |path| matrices.contains(path));
+//!
+//! let gradients = (Array::matrix(1, 1, vec![0f32])?, Array::scalar(0f32)?);
+//! let state = optimizer.initialize(&parameters)?;
+//! let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
+//! assert_eq!(updates, (Array::matrix(1, 1, vec![1f32])?, Array::scalar(0f32)?));
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod chain;
 pub mod masking;

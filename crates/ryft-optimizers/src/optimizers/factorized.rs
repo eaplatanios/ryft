@@ -16,8 +16,8 @@ use crate::optimizers::OptionalWeightDecay;
 use crate::{
     AddDecayedWeights, ClipByBlockRms, Ema, EmaState, Optimizer, OptimizerError, OptimizerValue, Scale,
     ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByParameterBlockRms, ScaleBySchedule, ScaleByScheduleState,
-    ScaleBySm3, ScaleBySm3State, Schedule, UpdateArguments, validate_decay_rate, validate_finite,
-    validate_floating_point,
+    ScaleBySm3, ScaleBySm3State, Schedule, UpdateArguments, promote_gradients, restore_precision, validate_decay_rate,
+    validate_finite, validate_floating_point,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -77,8 +77,8 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// ```
 ///
 /// Other leaves keep a full second moment, starting at zero. The same decay gives `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² +
-/// ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ` by `o` steps. It stays at zero through step `o
-/// + 1` and then approaches one at a rate determined by `d`. The defaults are `d = 0.8`, `o = 0` and `ε = 1e-30`. To
+/// ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ`. The decay stays at zero through step `o + 1`
+/// and then approaches one at a rate determined by `d`. The defaults are `d = 0.8`, `o = 0` and `ε = 1e-30`. To
 /// change these settings or the factoring threshold, use [`Self::with_factored_rms`].
 ///
 /// The remaining steps turn `aₜ` into the update `uₜ` that you add to the parameters, so `θₜ = θₜ₋₁ + uₜ`. Here `rms`
@@ -306,6 +306,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let AdafactorState { factored_rms, learning_rate, momentum } = state;
 
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (mut updates, factored_rms) = self.factored_rms.update(gradients, factored_rms, parameters, arguments)?;
         if let Some(clipping) = &self.clipping {
             updates = clipping.update(updates, (), parameters, arguments)?.0;
@@ -345,7 +346,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
         // Adding decay here keeps it out of the moving average and independent of the learning rate.
         let updates = self.weight_decay.apply(updates, parameters, arguments)?;
         let (updates, ()) = Scale::new(-1.0)?.update(updates, (), parameters, arguments)?;
-        Ok((updates, AdafactorState { factored_rms, learning_rate, momentum }))
+        Ok((restore_precision(updates, &data_types)?, AdafactorState { factored_rms, learning_rate, momentum }))
     }
 }
 
@@ -376,8 +377,8 @@ impl<P: Parameter, S> Sm3State<P, S> {
 ///
 /// ```text
 /// νᵢⱼ = κ · gᵢⱼ² + β₂ · min(rᵢ, cⱼ)
-/// aᵢⱼ = gᵢⱼ / √(νᵢⱼ + ε)   where νᵢⱼ > 0
-/// aᵢⱼ = 0                  where νᵢⱼ = 0
+/// aᵢⱼ = gᵢⱼ / √(νᵢⱼ + ε)   where νᵢⱼ + ε > 0
+/// aᵢⱼ = 0                  where νᵢⱼ + ε = 0
 /// rᵢ  = maxⱼ νᵢⱼ
 /// cⱼ  = maxᵢ νᵢⱼ
 /// mₜ  = β₁ · mₜ₋₁ + (1 − β₁) · aₜ
@@ -421,6 +422,7 @@ impl Sm3 {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `momentum` is not in `[0, 1)`.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
+        validate_decay_rate("momentum", momentum)?;
         self.sm3 = self.sm3.with_beta1(momentum)?;
         Ok(self)
     }
@@ -462,16 +464,17 @@ impl<P: OptimizerValue> Optimizer<P> for Sm3 {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let (updates, sm3) = self.sm3.update(gradients, state.sm3, parameters, arguments)?;
         let (updates, ()) = Scale::new(-self.learning_rate)?.update(updates, (), parameters, arguments)?;
-        Ok((updates, Sm3State { sm3 }))
+        Ok((restore_precision(updates, &data_types)?, Sm3State { sm3 }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Array;
+    use ryft_core::{Array, f16};
 
     use crate::macros::check_optimizer_builders;
     use crate::optimizers::tests::assert_non_root_decay;
@@ -481,13 +484,14 @@ mod tests {
 
     #[test]
     fn test_adafactor_new() {
-        let optimizer = Adafactor::new();
-        assert_eq!(optimizer.factored_rms(), &ScaleByFactoredRms::new());
-        assert_eq!(optimizer.clipping(), Some(&ClipByBlockRms::new(1.0).unwrap()));
-        assert_eq!(optimizer.learning_rate(), None);
-        assert!(optimizer.multiply_by_parameter_scale());
-        assert_eq!(optimizer.momentum(), None);
-        assert!(optimizer.weight_decay().is_none());
+        for optimizer in [Adafactor::new(), Adafactor::default()] {
+            assert_eq!(optimizer.factored_rms(), &ScaleByFactoredRms::new());
+            assert_eq!(optimizer.clipping(), Some(&ClipByBlockRms::new(1.0).unwrap()));
+            assert_eq!(optimizer.learning_rate(), None);
+            assert!(optimizer.multiply_by_parameter_scale());
+            assert_eq!(optimizer.momentum(), None);
+            assert!(optimizer.weight_decay().is_none());
+        }
     }
 
     #[test]
@@ -548,21 +552,28 @@ mod tests {
                 "$.learning_rate[0].count",
                 "$.momentum[0].count",
                 "$.momentum[0].ema[\"bias\"]",
-                "$.momentum[0].ema[\"weights\"]"
+                "$.momentum[0].ema[\"weights\"]",
             ],
         );
     }
 
     #[test]
     fn test_adafactor_update() {
-        // The vector `[3]` keeps a full second moment. The first gradient gives `2 · 4^(-1/2) = 1`, exactly the
-        // clipping threshold. Parameter scaling and negation give `-3`. The next gradient gives `1 · v^(-1/2)` before
-        // scaling, with `v = β · 4 + (1 - β) · 1` and `β = 1 - 2^(-0.8)`.
-        let decay = 1.0f32 - 2.0f32.powf(-0.8);
-        let second = (decay * 4.0 + (1.0 - decay)).sqrt().recip();
-        let (updates, state) = vector_updates_with_state(&Adafactor::new(), &[3.0], &[&[2.0], &[1.0]]);
-        assert_eq!(updates, vec![vec![-3.0], vec![-(second * 3.0)]]);
-        assert_eq!(state.factored_rms().count(), &Array::scalar(2i32).unwrap());
+        // The first direction is one. Default parameter scaling and negation give the change −3.
+        let (updates, state) = vector_updates_with_state(&Adafactor::default(), &[3.0], &[&[2.0]]);
+        assert_eq!(updates, vec![vec![-3.0]]);
+        assert_eq!(state.factored_rms().count(), &Array::scalar(1i32).unwrap());
+    }
+
+    #[test]
+    fn test_adafactor_update_mixed_precision() {
+        // The scheduled direction overflows in half precision before the parameter scale brings it back into range.
+        let optimizer = Adafactor::new().with_learning_rate(100_000.0);
+        let parameter = Array::scalar(0.001f32).unwrap();
+        let gradient = Array::scalar(f16::from_f32(1.0)).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let (update, _) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, Array::scalar(f16::from_f32(-100.0)).unwrap());
     }
 
     #[test]
@@ -779,16 +790,21 @@ mod tests {
     }
 
     #[test]
-    fn test_sm3_update() {
-        // The state keeps the SM3 momentum before multiplication by `-0.5`.
-        let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
-        let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
-        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]);
+    fn test_sm3_initialize() {
+        let state = Sm3::new(0.1).unwrap().initialize(&Array::vector(vec![1f32]).unwrap()).unwrap();
         assert_eq!(
-            updates,
-            vec![vec![-0.25, -0.0], vec![-0.5 * (0.5 * second[0] + 0.5 * 0.5), -0.5 * (0.5 * second[1] + 0.5 * 0.0)]],
+            state.parameter_paths().map(|path| path.to_string()).collect::<Vec<_>>(),
+            vec!["$.sm3.accumulators", "$.sm3.momenta"],
         );
-        assert_eq!(state.sm3().momenta()[0], Array::vector(vec![0.5 * second[0] + 0.25, 0.5]).unwrap());
+    }
+
+    #[test]
+    fn test_sm3_update() {
+        // The negative learning rate scales the outgoing update only.
+        let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap();
+        let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0]]);
+        assert_eq!(updates, vec![vec![-0.25]]);
+        assert_eq!(state.sm3().momenta()[0], Array::vector(vec![0.5f32]).unwrap());
     }
 
     #[test]

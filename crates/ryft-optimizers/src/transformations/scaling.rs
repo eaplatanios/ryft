@@ -103,7 +103,7 @@ impl<P: OptimizerValue> Optimizer<P> for SetToZero {
     }
 }
 
-/// Records the step at which [`ScaleBySchedule`] will evaluate the schedule next.
+/// Records the next step for [`ScaleBySchedule`] or [`ScheduledWeightDecay`](crate::ScheduledWeightDecay).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ScaleByScheduleState<P: Parameter> {
@@ -120,11 +120,27 @@ impl<P: Parameter> ScaleByScheduleState<P> {
     }
 }
 
+impl<P: OptimizerValue> ScaleByScheduleState<P> {
+    /// Starts a schedule on the device holding the first parameter.
+    pub(super) fn new<S: Parameterized<P>>(name: &str, parameters: &S) -> Result<Self, OptimizerError> {
+        Ok(Self { count: initial_count(name, parameters)? })
+    }
+
+    /// Evaluates the current step once for the whole model, then advances the count.
+    pub(super) fn advance(self, schedule: &impl Schedule) -> Result<(P, Self), OptimizerError> {
+        let count = increment_count(&self.count)?;
+        let value = schedule.value(&self.count)?;
+        validate_scalar("schedule_value", &value)?;
+        Ok((value, Self { count }))
+    }
+}
+
 /// Multiplies every update leaf by the same scheduled scalar. [`Self::new`] uses the value as supplied, while
 /// [`Self::learning_rate`] negates it for descent. Both preserve the data type of each leaf.
 ///
 /// [`Optimizer::update`] evaluates the [`Schedule`] before incrementing the count, so the first step uses `0`. The
-/// schedule must return a rank-0 floating-point array or the update returns [`OptimizerError::InvalidConfiguration`].
+/// schedule must return a rank-0 floating-point array or the update returns [`OptimizerError::InvalidConfiguration`]
+/// identifying `schedule_value`.
 /// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
 /// create the counter.
 #[derive(Clone, Debug, PartialEq)]
@@ -166,7 +182,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
     type State<S: Parameterized<P>> = ScaleByScheduleState<P>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        Ok(ScaleByScheduleState { count: initial_count("ScaleBySchedule", parameters)? })
+        ScaleByScheduleState::new("ScaleBySchedule", parameters)
     }
 
     fn update<S: Parameterized<P>>(
@@ -178,8 +194,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         validate_parameters(&gradients, parameters)?;
-        let value = self.schedule.value(&state.count)?;
-        validate_scalar("learning_rate", &value)?;
+        let (value, state) = state.advance(&self.schedule)?;
         let value = if self.negated { Neg::neg(&value)? } else { value };
 
         let structure = gradients.parameter_structure();
@@ -192,8 +207,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
                 Ok(convert_to(&Mul::mul(&convert_to(&value, statistic_type)?, &gradient)?, data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
-        let count = increment_count(&state.count)?;
-        Ok((S::from_parameters(structure, updates)?, ScaleByScheduleState { count }))
+        Ok((S::from_parameters(structure, updates)?, state))
     }
 }
 
@@ -203,7 +217,7 @@ mod tests {
     use ryft_core::{Array, Complex, Typed, bf16};
 
     use crate::LinearSchedule;
-    use crate::tests::{assert_parity, parity_updates};
+    use crate::tests::{VectorSchedule, assert_parity, parity_updates};
 
     use super::*;
 
@@ -234,7 +248,7 @@ mod tests {
         assert!(matches!(
             scale.update(gradient.clone(), (), &gradient, &UpdateArguments::new()),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == format!("expected a real floating-point array but got `{}`", gradient.r#type()),
+                if message == format!("expected a signed floating-point array but got `{}`", gradient.r#type()),
         ));
     }
 
@@ -300,6 +314,19 @@ mod tests {
         let state = scale.initialize(&gradients).unwrap();
         let (updates, _) = scale.update(gradients.clone(), state, &gradients, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![-2.0f32, 4.0]).unwrap()]);
+    }
+
+    #[test]
+    fn test_scale_by_schedule_update_rejects_non_scalar_values() {
+        let gradients = vec![Array::vector(vec![1.0f32]).unwrap()];
+        let scale = ScaleBySchedule::new(VectorSchedule);
+        let state = scale.initialize(&gradients).unwrap();
+
+        assert!(matches!(
+            scale.update(gradients.clone(), state, &gradients, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `schedule_value` to be a rank-0 signed floating-point array but got `f32[1]`",
+        ));
     }
 
     #[test]

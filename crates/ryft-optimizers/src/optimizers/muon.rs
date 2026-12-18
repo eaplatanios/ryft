@@ -10,8 +10,7 @@
 //! applies the learning rate. Route vectors and scalars to another optimizer. Dimuon here is an unofficial
 //! reconstruction of the unpublished Thinking Machines algorithm.
 
-use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use ryft_core::{DataType, Parameter, ParameterError, ParameterPath, Parameterized};
@@ -21,7 +20,7 @@ use crate::optimizers::adam::{AdamW, AdamWState};
 use crate::{
     AddDecayedWeights, ClipByGlobalNorm, LeafPath, MuonDimensionNumbers, Optimizer, OptimizerError, OptimizerValue,
     ScaleByDimuon, ScaleByDimuonState, ScaleByMuon, ScaleByMuonState, ScaleBySchedule, ScaleByScheduleState, Schedule,
-    SelectedLeaves, UpdateArguments, validate_non_negative, validate_parameters,
+    SelectedLeaves, UpdateArguments, promote_gradients, restore_precision, validate_non_negative, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -31,7 +30,7 @@ parameterized_state! {
     /// vectors. An empty group has none, so a model with only matrices stores no [`AdamW`] state.
     ///
     /// Both groups keep their statistics in [`SelectedLeaves`] keyed by the original paths in `S`. For example, the
-    /// momentum of `$.weights` has the path `$.muon[0].first_moments[$.weights]`.
+    /// momentum of `$.weights` has the path `$.muon[0].first_moments.weights`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MuonState<P, S> with family MuonStateFamily and marker leaf {
         /// Momentum, step count and coefficients for the matrices handled by [`ScaleByMuon`].
@@ -77,9 +76,9 @@ impl<P: Parameter, S> MuonState<P, S> {
 ///
 /// Keep the selection stable across steps. [`MuonState`] holds separate statistics for each group. Both weight decay
 /// masks see the original parameter paths, which must be unique even across groups. Distinct map keys with the same
-/// [`Debug`] output can cause [`ParameterError::DuplicateParameterPaths`]. Muon handles this split itself because its
-/// default choice depends on rank and [`Partition`](crate::Partition) selects by path. Both groups receive empty
-/// [`UpdateArguments`] because neither needs additional inputs.
+/// [`Debug`](std::fmt::Debug) output can cause [`ParameterError::DuplicateParameterPaths`]. Muon handles this split
+/// itself because its default choice depends on rank and [`Partition`](crate::Partition) selects by path. Both groups
+/// receive empty [`UpdateArguments`] because neither needs additional inputs.
 ///
 /// # Matrix Update
 ///
@@ -121,7 +120,8 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// learning rate and no weight decay.
 ///
 /// [`Self::with_epsilon`], [`Self::with_nesterov`] and [`Self::with_first_moment_data_type`] change both groups. To
-/// give AdamW its own learning rate, decay rates or weight decay, replace it with [`Self::with_adam`].
+/// give AdamW its own schedule without changing any other settings, use [`Self::with_adam_learning_rate`].
+/// [`Self::with_adam`] replaces the whole fallback, including its weight decay and Nesterov settings.
 ///
 /// # References
 ///
@@ -129,8 +129,8 @@ impl<P: Parameter, S> MuonState<P, S> {
 ///     networks](https://kellerjordan.github.io/posts/muon/).
 ///   - Bernstein and Newhouse (2024). [Old Optimizer, New Norm: An Anthology](https://arxiv.org/abs/2409.20325).
 ///   - Liu et al. (2025). [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982).
-#[derive(Clone)]
-pub struct Muon<Sc: Schedule + Clone = f64> {
+#[derive(Clone, Debug)]
+pub struct Muon<Sc: Schedule = f64, AdamSchedule: Schedule = Sc> {
     /// Orthogonalizes momentum and determines which leaves count as matrices.
     muon: ScaleByMuon,
 
@@ -144,10 +144,10 @@ pub struct Muon<Sc: Schedule + Clone = f64> {
     learning_rate: ScaleBySchedule<Sc>,
 
     /// Updates all leaves outside the matrix group.
-    adam: AdamW<Sc>,
+    adam: AdamW<AdamSchedule>,
 }
 
-impl<Sc: Schedule + Clone> Muon<Sc> {
+impl<Sc: Clone + Schedule> Muon<Sc> {
     /// Creates a [`Muon`] optimizer with `learning_rate` for both groups. Pass an `f64` for a constant rate. Both
     /// groups use Nesterov momentum and start without weight decay.
     pub fn new(learning_rate: Sc) -> Self {
@@ -165,7 +165,9 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
             adam,
         }
     }
+}
 
+impl<Sc: Schedule, AdamSchedule: Schedule> Muon<Sc, AdamSchedule> {
     /// Replaces the matrix transformation with `muon`, including its momentum settings, coefficients and rule for
     /// selecting matrix leaves. The separate matrix schedule and weight decay stay in place.
     #[inline]
@@ -174,11 +176,31 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self
     }
 
-    /// Uses `adam` for every leaf outside the matrix group. Its weight decay mask sees each leaf's original path.
+    /// Replaces the whole fallback for leaves outside the matrix group. Its weight decay mask sees the original
+    /// paths. A fresh [`AdamW::new`] enables decay and disables Nesterov momentum, unlike [`Muon::new`].
     #[inline]
-    pub fn with_adam(mut self, adam: AdamW<Sc>) -> Self {
-        self.adam = adam;
-        self
+    pub fn with_adam<Learning: Schedule>(self, adam: AdamW<Learning>) -> Muon<Sc, Learning> {
+        Muon {
+            muon: self.muon,
+            consistent_root_mean_square: self.consistent_root_mean_square,
+            weight_decay: self.weight_decay,
+            learning_rate: self.learning_rate,
+            adam,
+        }
+    }
+
+    /// Changes only the learning rate for the fallback. For example, `Muon::new(0.02).with_adam_learning_rate(0.001)`
+    /// keeps Nesterov momentum enabled and weight decay disabled for both groups. The two schedules can have
+    /// different types.
+    #[inline]
+    pub fn with_adam_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> Muon<Sc, Learning> {
+        Muon {
+            muon: self.muon,
+            consistent_root_mean_square: self.consistent_root_mean_square,
+            weight_decay: self.weight_decay,
+            learning_rate: self.learning_rate,
+            adam: self.adam.with_learning_rate(learning_rate),
+        }
     }
 
     /// Sets `ε` in both groups. Muon uses it during preconditioning and AdamW adds it outside the square root.
@@ -257,7 +279,7 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
 
     /// Returns the [`AdamW`] optimizer that updates the other leaves.
     #[inline]
-    pub fn adam(&self) -> &AdamW<Sc> {
+    pub fn adam(&self) -> &AdamW<AdamSchedule> {
         &self.adam
     }
 
@@ -279,12 +301,12 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self.learning_rate.schedule()
     }
 
-    /// Splits `parameters` into matrix and AdamW groups. Calling `on_matrix` for each selected leaf lets the update
-    /// reuse its dimension numbers without calling a user predicate twice.
+    /// Splits `parameters` into matrix and AdamW groups. Keep the dimension numbers for each selected matrix so the
+    /// selector runs only once per leaf.
     fn partition<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         parameters: &S,
-        mut on_matrix: impl FnMut(&LeafPath, MuonDimensionNumbers),
+        dimension_numbers: &mut HashMap<ParameterPath, MuonDimensionNumbers>,
     ) -> Result<(SelectedLeaves<P>, SelectedLeaves<P>), OptimizerError> {
         let mut matrices = SelectedLeaves::new();
         let mut others = SelectedLeaves::new();
@@ -296,7 +318,7 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
             }
 
             if let Some(numbers) = self.muon.matrix_dimension_numbers(path.path(), leaf.r#type().rank()) {
-                on_matrix(&path, numbers);
+                dimension_numbers.insert(path.path().clone(), numbers);
                 matrices.insert(path, leaf.clone());
             } else {
                 others.insert(path, leaf.clone());
@@ -304,43 +326,17 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         }
         Ok((matrices, others))
     }
-
-    /// Evaluates `decay` on the original paths, then translates the selected paths into keys in `leaves` so the nested
-    /// optimizer can apply the mask.
-    fn selected_mask<P: Parameter>(
-        decay: &AddDecayedWeights,
-        leaves: &SelectedLeaves<P>,
-    ) -> impl 'static + Fn(&ParameterPath) -> bool + Send + Sync {
-        let decaying = leaves
-            .keys()
-            .filter(|path| decay.decays(path.path()))
-            .map(|path| ParameterPath::root().key(path.clone()))
-            .collect::<HashSet<_>>();
-        move |path| decaying.contains(path)
-    }
 }
 
-impl<Sc: Schedule + Clone + Debug> Debug for Muon<Sc> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Muon")
-            .field("muon", &self.muon)
-            .field("consistent_root_mean_square", &self.consistent_root_mean_square)
-            .field("weight_decay", &self.weight_decay)
-            .field("learning_rate", &self.learning_rate)
-            .field("adam", &self.adam)
-            .finish()
-    }
-}
-
-impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
+impl<P: OptimizerValue, Sc: Schedule, AdamSchedule: Schedule> Optimizer<P> for Muon<Sc, AdamSchedule> {
     type State<S: Parameterized<P>> = MuonState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let (matrices, others) = self.partition(parameters, |_, _| {})?;
+        let mut dimension_numbers = HashMap::new();
+        let (matrices, others) = self.partition(parameters, &mut dimension_numbers)?;
         let mut state = MuonState { muon: Vec::new(), learning_rate: Vec::new(), adam: Vec::new(), leaf: PhantomData };
         if !matrices.is_empty() {
-            state.muon.push(self.muon.initialize(&matrices)?);
+            state.muon.push(self.muon.initialize_matrices(&matrices, |path, _| dimension_numbers.remove(path))?);
             state.learning_rate.push(self.learning_rate.initialize(&matrices)?);
         }
         if !others.is_empty() {
@@ -357,14 +353,13 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let paths = validate_parameters(&gradients, parameters)?;
 
         // Use the same selection for each gradient and its parameter. Keep the original paths in order so we can
         // rebuild the structure after updating both groups.
         let mut dimension_numbers = HashMap::new();
-        let (matrix_parameters, other_parameters) = self.partition(parameters, |path, numbers| {
-            dimension_numbers.insert(ParameterPath::root().key(path.clone()), numbers);
-        })?;
+        let (matrix_parameters, other_parameters) = self.partition(parameters, &mut dimension_numbers)?;
         let structure = gradients.parameter_structure();
         let mut matrix_updates = SelectedLeaves::new();
         let mut other_updates = SelectedLeaves::new();
@@ -395,17 +390,7 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
             )?;
 
             if self.weight_decay.rate() != 0.0 {
-                let selected;
-                let decay = if self.weight_decay.has_mask() {
-                    selected = self
-                        .weight_decay
-                        .clone()
-                        .with_mask(Self::selected_mask(&self.weight_decay, &matrix_parameters));
-                    &selected
-                } else {
-                    &self.weight_decay
-                };
-                (updates, ()) = decay.update(updates, (), &matrix_parameters, &empty)?;
+                (updates, ()) = self.weight_decay.update(updates, (), &matrix_parameters, &empty)?;
             }
 
             let (updates, learning_rate) =
@@ -420,15 +405,7 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
         }
 
         if let Some(adam) = adam.into_iter().next() {
-            let selected_adam;
-            let optimizer = if self.adam.weight_decay().rate() == 0.0 || !self.adam.weight_decay().has_mask() {
-                &self.adam
-            } else {
-                let mask = Self::selected_mask(self.adam.weight_decay(), &other_parameters);
-                selected_adam = self.adam.clone().with_weight_decay_mask(mask);
-                &selected_adam
-            };
-            let (updates, adam) = optimizer.update(other_updates, adam, &other_parameters, &empty)?;
+            let (updates, adam) = self.adam.update(other_updates, adam, &other_parameters, &empty)?;
             other_updates = updates;
             next_state.adam.push(adam);
         } else if !other_updates.is_empty() {
@@ -449,7 +426,7 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
                 })
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
-        Ok((S::from_parameters(structure, updates)?, next_state))
+        Ok((restore_precision(S::from_parameters(structure, updates)?, &data_types)?, next_state))
     }
 }
 
@@ -654,6 +631,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Dimuon<Sc> {
         // Clip before accumulating momentum. Clipping the final direction instead would change the stored first
         // moments.
         let DimuonState { dimuon, learning_rate } = state;
+        let (gradients, data_types) = promote_gradients(gradients)?;
         let gradients = match &self.clipping {
             Some(clipping) => clipping.update(gradients, (), parameters, arguments)?.0,
             None => gradients,
@@ -661,7 +639,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Dimuon<Sc> {
 
         let (updates, dimuon) = self.dimuon.update(gradients, dimuon, parameters, arguments)?;
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
-        Ok((updates, DimuonState { dimuon, learning_rate }))
+        Ok((restore_precision(updates, &data_types)?, DimuonState { dimuon, learning_rate }))
     }
 }
 
@@ -670,13 +648,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::Array;
+    use ryft_core::{Array, ArrayType};
 
     use crate::tests::{RedactedKey, assert_parity, assert_parity_with_tolerance, parity_updates};
     use crate::transformations::muon::tests::{
         REFERENCE_TOLERANCE, assert_close, assert_reference, iterate, matrix_norms, reference_leaf, reference_updates,
         standard,
     };
+    use crate::{LinearSchedule, Masked, NewtonSchulzCoefficients};
 
     use super::*;
 
@@ -703,6 +682,16 @@ mod tests {
         let optimizer = Muon::new(0.02).with_adam(AdamW::new(0.01));
         assert_eq!(optimizer.learning_rate(), &0.02);
         assert_eq!(optimizer.adam().learning_rate(), &0.01);
+    }
+
+    #[test]
+    fn test_muon_with_adam_learning_rate() {
+        let schedule = LinearSchedule::new(0.001, 0.0, 100).unwrap();
+        let optimizer = Muon::new(0.02).with_adam_learning_rate(schedule.clone());
+        assert_eq!(optimizer.learning_rate(), &0.02);
+        assert_eq!(optimizer.adam().learning_rate(), &schedule);
+        assert!(optimizer.adam().adam().nesterov());
+        assert_eq!(optimizer.adam().weight_decay().rate(), 0.0);
     }
 
     #[test]
@@ -781,12 +770,12 @@ mod tests {
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
             vec![
                 "$.muon[0].count",
-                "$.muon[0].first_moments[$[\"weights\"]]",
+                "$.muon[0].first_moments[\"weights\"]",
                 "$.muon[0].newton_schulz_coefficients",
                 "$.learning_rate[0].count",
                 "$.adam[0].adam.count",
-                "$.adam[0].adam.first_moments[$[\"bias\"]]",
-                "$.adam[0].adam.second_moments[$[\"bias\"]]",
+                "$.adam[0].adam.first_moments[\"bias\"]",
+                "$.adam[0].adam.second_moments[\"bias\"]",
                 "$.adam[0].learning_rate.count",
             ],
         );
@@ -846,6 +835,29 @@ mod tests {
                 optimizer.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
             assert_close(&updates[0], &[1.0, 2.0, 2.0, 2.0, 4.0, 4.0].map(|element| -element * scale * shape_scale));
         }
+    }
+
+    #[test]
+    fn test_muon_update_with_dimension_numbers() {
+        // A nested selector receives the original path. The first leaf contains two column vectors along axis 0,
+        // batched along axis 1. Send the second leaf to AdamW despite its rank.
+        let muon = ScaleByMuon::new()
+            .with_dimension_numbers(|path| {
+                (*path == ParameterPath::root().tuple_index(0)).then(|| MuonDimensionNumbers::new(vec![0], vec![2]))
+            })
+            .with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 0)
+            .unwrap();
+        let optimizer = Muon::new(1.0).with_muon(muon).with_nesterov(false).with_adam_learning_rate(0.5);
+        let optimizer = Masked::new(optimizer, |_| true);
+        let r#type = ArrayType::new_static(DataType::F32, [2, 2, 1]);
+        let parameters =
+            (Array::from_elements(r#type.clone(), &[0f32; 4]).unwrap(), Array::matrix(1, 1, vec![0f32]).unwrap());
+        let gradients =
+            (Array::from_elements(r#type, &[3f32, 0.0, 4.0, 2.0]).unwrap(), Array::matrix(1, 1, vec![1f32]).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+        let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_close(&updates.0, &[-0.6, 0.0, -0.8, -1.0]);
+        assert_close(&updates.1, &[-0.5]);
     }
 
     #[test]
@@ -1084,9 +1096,9 @@ mod tests {
 
     #[test]
     fn test_dimuon_update() {
-        // The NumPy script `dimuon_reference.py` runs Dimuon with learning rate `0.02`, `β₁ = 0.8` and a clipping norm
-        // of `1` across all three reference leaves. Only step three avoids clipping because its gradients are scaled by
-        // `0.05`.
+        // Evaluate the Dimuon equations in NumPy `float64` with learning rate `0.02`, `β₁ = 0.8` and a clipping norm of
+        // `1` across all three leaves in `reference_gradients`, then round the updates to `float32`. Only step three
+        // avoids clipping because its gradients are scaled by `0.05`.
         const DIMUON_UPDATES: [[[f32; 12]; 3]; 4] = [
             [
                 [

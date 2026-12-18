@@ -40,7 +40,8 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
     /// uses this rate from the next update onward unless a schedule overrides it.
     ///
     /// Supply a rank-0 floating-point array such as `Array::scalar(0.01f32)`. The optimizer checks the rank and data
-    /// type when it uses the rate.
+    /// type when it uses the rate. Match the current rate's data type and placement to reuse a compiled step.
+    /// Changing either can require a new compilation.
     #[inline]
     pub fn with_learning_rate(mut self, learning_rate: P) -> Self {
         self.learning_rate = learning_rate;
@@ -67,8 +68,8 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
     }
 }
 
-/// Multiplies each inner update by `-η`, where `η` is the learning rate. For example,
-/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)` adds the learning rate scaling of [`Adam`](crate::Adam) to
+/// Multiplies each inner update by `−η`, where `η` is the learning rate. For example,
+/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)?` adds the learning rate scaling of [`Adam`](crate::Adam) to
 /// [`ScaleByAdam`](crate::ScaleByAdam). The result keeps the data type of each inner update.
 ///
 /// Both constructors initialize the rate as a rank-0 `f32` array. With [`Self::new`], each update reads the rate from
@@ -147,6 +148,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let InjectLearningRateState { count, learning_rate, inner_state } = state;
+        let next_count = increment_count(&count)?;
         let learning_rate = if self.scheduled { self.learning_rate.value(&count)? } else { learning_rate };
         validate_scalar("learning_rate", &learning_rate)?;
 
@@ -163,7 +165,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
 
-        let state = InjectLearningRateState { count: increment_count(&count)?, learning_rate, inner_state };
+        let state = InjectLearningRateState { count: next_count, learning_rate, inner_state };
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }
@@ -174,8 +176,8 @@ mod tests {
     use ryft_core::Array;
 
     use crate::tests::{
-        ArgumentProbe, PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_parameters, parity_updates,
-        state_paths, vector_updates,
+        ArgumentProbe, PARITY_GRADIENTS, PARITY_PARAMETERS, VectorSchedule, assert_parity, parity_elements,
+        parity_parameters, parity_updates, state_paths, vector_updates,
     };
     use crate::wrappers::tests::argument_probe_update;
     use crate::{LinearSchedule, Scale, ScaleByAdam, Trace};
@@ -199,29 +201,6 @@ mod tests {
         assert_eq!(state.inner_state().trace(), &Array::scalar(2f32).unwrap());
         assert_eq!(state.learning_rate(), &Array::scalar(0.25f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
-    }
-
-    #[test]
-    fn test_inject_learning_rate_state_with_learning_rate_invalid_type() {
-        let optimizer = InjectLearningRate::new(Scale::new(1.0).unwrap(), 0.5).unwrap();
-        let parameters = Array::scalar(1f32).unwrap();
-        let state = optimizer.initialize(&parameters).unwrap();
-        let arguments = UpdateArguments::new();
-
-        // A vector rate would broadcast a scalar update to a vector.
-        let vector = state.clone().with_learning_rate(Array::vector(vec![0.5f32, 1.0]).unwrap());
-        assert!(matches!(
-            optimizer.update(parameters.clone(), vector, &parameters, &arguments),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected `learning_rate` to be a rank-0 floating-point array but got `f32[2]`",
-        ));
-
-        let integer = state.with_learning_rate(Array::scalar(1i32).unwrap());
-        assert!(matches!(
-            optimizer.update(parameters.clone(), integer, &parameters, &arguments),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "expected `learning_rate` to be a rank-0 floating-point array but got `i32[]`",
-        ));
     }
 
     #[test]
@@ -267,10 +246,43 @@ mod tests {
     }
 
     #[test]
+    fn test_inject_learning_rate_initialize_invalid_schedule() {
+        let optimizer = InjectLearningRate::scheduled(Trace::new(0.9).unwrap(), VectorSchedule);
+        assert!(matches!(
+            optimizer.initialize(&Array::scalar(1f32).unwrap()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
+        ));
+    }
+
+    #[test]
     fn test_inject_learning_rate_update() {
         // With `μ = 0.5`, gradients `2` and `1` both give a trace of `2`, so `η = 0.1` gives two updates of `-0.2`.
         let optimizer = InjectLearningRate::new(Trace::new(0.5).unwrap(), 0.1).unwrap();
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-0.2], vec![-0.2]]);
+    }
+
+    #[test]
+    fn test_inject_learning_rate_update_invalid_learning_rate() {
+        let optimizer = InjectLearningRate::new(Scale::new(1.0).unwrap(), 0.5).unwrap();
+        let parameters = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        let arguments = UpdateArguments::new();
+
+        // A vector rate would broadcast a scalar update to a vector.
+        let vector = state.clone().with_learning_rate(Array::vector(vec![0.5f32, 1.0]).unwrap());
+        assert!(matches!(
+            optimizer.update(parameters.clone(), vector, &parameters, &arguments),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[2]`",
+        ));
+
+        let integer = state.with_learning_rate(Array::scalar(1i32).unwrap());
+        assert!(matches!(
+            optimizer.update(parameters.clone(), integer, &parameters, &arguments),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `i32[]`",
+        ));
     }
 
     #[test]
@@ -344,16 +356,18 @@ mod tests {
 
         let optimizer =
             InjectLearningRate::scheduled(Scale::new(1.0).unwrap(), LinearSchedule::new(0.1, 0.01, 3).unwrap());
-        assert_parity(&parity_updates(&optimizer), &SCHEDULED);
         let parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
+        let mut updates = Vec::new();
         let mut learning_rates = Vec::new();
         for gradients in &PARITY_GRADIENTS {
-            let (_, next_state) =
+            let (step_updates, next_state) =
                 optimizer.update(parity_parameters(gradients), state, &parameters, &UpdateArguments::new()).unwrap();
+            updates.push(parity_elements(&step_updates));
             learning_rates.push(next_state.learning_rate().elements::<f32>().unwrap()[0]);
             state = next_state;
         }
+        assert_parity(&updates, &SCHEDULED);
         assert_parity(&[learning_rates], &[LEARNING_RATES]);
     }
 }

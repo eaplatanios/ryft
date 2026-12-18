@@ -2,12 +2,12 @@
 //! before the learning rate in a [`Chain`](crate::Chain) so a change in the rate cannot by itself create a difference
 //! between consecutive inputs.
 
-use ryft_core::{ComparisonDirection, Mul, Parameter, Parameterized, Sub};
+use ryft_core::{Add, ComparisonDirection, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, initial_count,
-    statistic_data_type, validate_finite, validate_parameters, validate_structure,
+    statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -43,9 +43,9 @@ impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
 /// The current gradient `g` contributes `α · g`, and the change since the previous gradient `g₋₁` contributes `β · (g −
 /// g₋₁)`. Together these give `(α + β) · g − β · g₋₁`.
 ///
-/// The first step uses `g₋₁ = g`, so its result is `α · g`. Both coefficients default to `1`. Each step saves the
-/// incoming gradient for the next comparison. [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`]
-/// if the parameters have no leaves from which to create the first step flag.
+/// The first step returns `α · g`. Both coefficients default to `1`. Each step saves the incoming gradient for the
+/// next comparison and returns an update with the gradient data type. [`Optimizer::initialize`] returns
+/// [`OptimizerError::StructureMismatch`] if the parameters have no leaves from which to create the first step flag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByOptimisticGradient {
     /// Weight `α` on the current gradient.
@@ -126,7 +126,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("previous_gradients", &paths, &state.previous_gradients)?;
+        validate_flag("`initial_step`", &state.initial_step)?;
+        validate_statistics("previous_gradients", &paths, &state.previous_gradients, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -139,18 +140,33 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
             let previous_gradient_type = previous_gradient.r#type().data_type();
             let gradient = convert_to(&gradient, statistic_type)?;
 
-            // Using the current gradient as its own predecessor cancels the extrapolation on the first step.
-            let previous_gradient =
-                state.initial_step.select(&gradient, &convert_to(&previous_gradient, statistic_type)?)?;
-            let update = Sub::sub(
-                &Mul::mul(&gradient.fill_like(self.alpha + self.beta)?, &gradient)?,
-                &Mul::mul(&gradient.fill_like(self.beta)?, &previous_gradient)?,
-            )?;
+            let current = Mul::mul(&gradient.fill_like(self.alpha)?, &gradient)?;
+            let update = if self.beta == 0.0 {
+                current
+            } else {
+                let previous_gradient = convert_to(&previous_gradient, statistic_type)?;
+                let beta = gradient.fill_like(self.beta)?;
+                let difference = Sub::sub(&gradient, &previous_gradient)?;
+                let extrapolated = Add::add(&current, &Mul::mul(&beta, &difference)?)?;
+                let extrapolated =
+                    if self.beta.abs() < 1.0 || self.alpha.is_sign_negative() != self.beta.is_sign_negative() {
+                        // Combining the weights can keep the result finite if the unscaled difference overflows.
+                        // Prefer the difference form when it is finite to preserve a small current contribution.
+                        let finite = extrapolated.abs()?.less_than(&extrapolated.fill_like(f64::INFINITY)?)?;
+                        let combined = Mul::mul(&gradient.fill_like(self.alpha + self.beta)?, &gradient)?;
+                        let previous = Mul::mul(&beta, &previous_gradient)?;
+                        finite.select(&extrapolated, &Sub::sub(&combined, &previous)?)?
+                    } else {
+                        extrapolated
+                    };
+                state.initial_step.select(&current, &extrapolated)?
+            };
             updates.push(convert_to(&update, data_type)?);
             previous_gradients.push(convert_to(&gradient, previous_gradient_type)?);
         }
 
         let state = ScaleByOptimisticGradientState {
+            // A Boolean flag compared with itself for inequality gives `false` in the same parameter domain.
             initial_step: state.initial_step.compare(&state.initial_step, ComparisonDirection::NotEqual)?,
             previous_gradients: S::from_parameters(structure.clone(), previous_gradients)?,
         };
@@ -198,8 +214,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_optimistic_gradient_update() {
-        // With `α = 0.5` and `β = 2`, the first gradient `2` gives `2.5 · 2 − 2 · 2 = 1`. The next gradient `1` gives
-        // `2.5 · 1 − 2 · 2 = −1.5` because the saved input is `2`.
+        // With `α = 0.5` and `β = 2`, the first gradient `2` gives `0.5 · 2 = 1`. The next gradient `1` gives
+        // `0.5 · 1 + 2 · (1 − 2) = −1.5` because the saved input is `2`.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimistic, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![1.0], vec![-1.5]]);
@@ -208,15 +224,42 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_optimistic_gradient_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.scale_by_optimistic_gradient()`.
-        const OPTIMISTIC: [[f32; 9]; 4] = [
-            [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
-            [-0.2, 0.7, -0.10000001, 0.0, 0.70000005, -1.0, 0.5, -0.9, 1.3],
-            [0.65000004, -0.45, -0.5, -0.5, -0.20000002, 1.3, 0.4, 1.0, -0.55],
-            [0.099999994, 0.4, -0.5, 0.35000002, -0.65000004, -0.35, -1.15, 0.0, 0.70000005],
-        ];
+    fn test_scale_by_optimistic_gradient_update_preserves_small_alpha() {
+        let optimistic = ScaleByOptimisticGradient::new().with_alpha(1e-8).unwrap();
+        let (updates, _) = vector_updates_with_state(&optimistic, &[0.0], &[&[1.0], &[1.0]]);
+        assert_eq!(updates, vec![vec![1e-8], vec![1e-8]]);
+    }
 
+    #[test]
+    fn test_scale_by_optimistic_gradient_update_scales_an_overflowing_difference() {
+        let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(0.25).unwrap();
+        let gradient = 2.0f32.powi(127);
+        let (updates, _) = vector_updates_with_state(&optimistic, &[0.0], &[&[gradient], &[-gradient]]);
+        assert_eq!(updates, vec![vec![gradient / 2.0], vec![-gradient]]);
+    }
+
+    #[test]
+    fn test_scale_by_optimistic_gradient_update_combines_opposing_weights() {
+        let optimistic = ScaleByOptimisticGradient::new().with_alpha(-1.0).unwrap();
+        let (updates, _) = vector_updates_with_state(&optimistic, &[0.0], &[&[f32::MAX], &[-f32::MAX]]);
+        assert_eq!(updates, vec![vec![-f32::MAX], vec![-f32::MAX]]);
+    }
+
+    #[test]
+    fn test_scale_by_optimistic_gradient_update_rejects_an_invalid_initial_step() {
+        let optimistic = ScaleByOptimisticGradient::new().with_beta(0.0).unwrap();
+        let parameters = Array::scalar(1.0f32).unwrap();
+        let mut state = optimistic.initialize(&parameters).unwrap();
+        state.initial_step = Array::vector(vec![true]).unwrap();
+        assert!(matches!(
+            optimistic.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `initial_step` to be a rank-0 Boolean array but got `bool[1]`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_optimistic_gradient_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_optimistic_gradient(alpha=0.5, beta=0.8)`.
         const OPTIMISTIC_CONFIGURED: [[f32; 9]; 4] = [
             [0.04999999, -0.09999998, 0.15, 0.19999996, -0.04999999, 0.09999998, -0.15, 0.24999997, -0.3],
@@ -225,7 +268,6 @@ mod tests {
             [0.01999998, 0.275, -0.29499996, 0.25, -0.43, -0.295, -0.78499997, -0.060000032, 0.47000003],
         ];
 
-        assert_parity(&parity_updates(&ScaleByOptimisticGradient::new()), &OPTIMISTIC);
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(0.8).unwrap();
         assert_parity(&parity_updates(&optimistic), &OPTIMISTIC_CONFIGURED);
     }

@@ -8,15 +8,15 @@
 //! Initialize once at the starting parameters. Keep [`ProdigyState`] with your parameters when saving a checkpoint.
 //! Reinitializing at a later step would change the reference point for every subsequent distance estimate.
 
-use ryft_core::{Add, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
+use ryft_core::{Add, DataType, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
 
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, all_axes, bias_correction,
     convert_to, filled_statistics, increment_count, initial_count, inner_product, statistic_data_type,
-    validate_decay_rate, validate_finite, validate_non_negative, validate_parameters, validate_positive,
-    validate_scalar, validate_structure,
+    statistic_type_for, validate_decay_rate, validate_finite, validate_non_negative, validate_parameters,
+    validate_positive, validate_scalar, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -26,7 +26,9 @@ parameterized_state! {
     ///
     /// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `f64` for
     /// an `f64` parameter and `f32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
-    /// statistic type of the first parameter. Initialization therefore needs at least one leaf.
+    /// widest statistic type across all parameters at initialization. A restored pair can use either `f32` or `f64`.
+    /// Updates preserve that storage type so older mixed checkpoints keep their compiled signatures. To widen both
+    /// scalars, convert them together when restoring. Initialization needs at least one leaf for the counter.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ProdigyState<P, S> with family ProdigyStateFamily {
         /// First moments `mₜ` of the scaled gradients `dₜ₋₁ · gₜ`.
@@ -129,9 +131,10 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 /// [`Self::with_safeguard_warmup`]. This replaces `γₜ` with `dₜ₋₁` only in the equation for `sₜ`, so gradients can
 /// contribute to the denominator even when the schedule starts at zero.
 ///
-/// The new estimate `dₜ` scales the stabilizer `ε`, which defaults to `1e-8`. [`AddDecayedWeights`] adds decoupled
-/// weight decay after normalization and before multiplication by `−γₜ`. The decay rate `λ` defaults to zero. Use
-/// [`Self::with_weight_decay_mask`] to restrict decay to selected leaves.
+/// The new estimate `dₜ` scales the stabilizer `ε`, which defaults to `1e-8`. A zero denominator gives zero direction
+/// before weight decay. [`AddDecayedWeights`] adds decoupled weight decay after normalization and before multiplication
+/// by `−γₜ`. The decay rate `λ` defaults to zero. Use [`Self::with_weight_decay_mask`] to restrict decay to selected
+/// leaves.
 ///
 /// # References
 ///
@@ -207,7 +210,8 @@ impl<Sc: Schedule> Prodigy<Sc> {
     }
 
     /// Sets the decay `β₃` for the gradient sums and weighted numerator. Pass [`None`] to use `√β₂` again, including
-    /// after later changes to `β₂`.
+    /// after later changes to `β₂`. Any finite override is accepted. Values above one amplify older contributions,
+    /// while negative values alternate their signs.
     ///
     /// # Errors
     ///
@@ -349,7 +353,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("Prodigy", parameters)?;
-        let data_type = statistic_data_type(parameters.parameters().next().unwrap().r#type().data_type());
+        let data_type = statistic_type_for(parameters);
         let scalar = convert_to(&count, data_type)?;
         let initial_parameters = parameters
             .parameters()
@@ -375,10 +379,21 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("first_moments", &paths, &state.first_moments)?;
-        validate_structure("second_moments", &paths, &state.second_moments)?;
-        validate_structure("gradient_sum", &paths, &state.gradient_sum)?;
-        validate_structure("initial_parameters", &paths, &state.initial_parameters)?;
+        validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
+        validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
+        validate_statistics("gradient_sum", &paths, &state.gradient_sum, parameters)?;
+        validate_statistics("initial_parameters", &paths, &state.initial_parameters, parameters)?;
+
+        validate_scalar("learning_rate_estimate", &state.learning_rate_estimate)?;
+        validate_scalar("weighted_numerator", &state.weighted_numerator)?;
+        let storage_type = state.learning_rate_estimate.r#type().data_type();
+        if !matches!(storage_type, DataType::F32 | DataType::F64)
+            || state.weighted_numerator.r#type().data_type() != storage_type
+        {
+            return Err(OptimizerError::StructureMismatch {
+                message: "expected both shared statistics of `Prodigy` to use `f32` or both to use `f64`".to_string(),
+            });
+        }
 
         let ProdigyState {
             first_moments,
@@ -392,7 +407,15 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
         let learning_rate = self.learning_rate.value(&count)?;
         validate_scalar("learning_rate", &learning_rate)?;
 
-        let data_type = estimate.r#type().data_type();
+        // The shared reductions and their weights need the widest input precision even when a checkpoint stores
+        // the estimate in single precision. Narrow the two scalars only when writing the next state.
+        let data_type = if storage_type == DataType::F64 || statistic_type_for(parameters) == DataType::F64 {
+            DataType::F64
+        } else {
+            statistic_type_for(&gradients)
+        };
+        let estimate = convert_to(&estimate, data_type)?;
+        let weighted_numerator = convert_to(&weighted_numerator, data_type)?;
         let next_count = increment_count(&count)?;
         let step = convert_to(&next_count, data_type)?;
         let learning_rate = convert_to(&learning_rate, data_type)?;
@@ -409,13 +432,16 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             .parameters()
             .zip(parameters.parameters())
             .map(|(initial, parameter)| {
-                let data_type = initial.r#type().data_type();
-                Ok(Sub::sub(initial, &convert_to(parameter, data_type)?)?)
+                Ok(Sub::sub(&convert_to(initial, data_type)?, &convert_to(parameter, data_type)?)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
-        let accumulated_numerator =
-            convert_to(&inner_product("numerator", &gradient_leaves, &differences)?, data_type)?;
-        let sum_scale = if self.safeguard_warmup { estimate.clone() } else { step_size.clone() };
+        let accumulated_numerator = inner_product("numerator", &gradient_leaves, &differences, data_type)?;
+
+        // Form the ratio of estimates first. Dividing the step size by the initial estimate can overflow even
+        // when both weights fit.
+        let ratio = Div::div(&estimate, &initial_estimate)?;
+        let numerator_weight = Mul::mul(&ratio, &step_size)?;
+        let sum_weight = if self.safeguard_warmup { Mul::mul(&ratio, &estimate)? } else { numerator_weight.clone() };
 
         let structure = gradients.parameter_structure();
         let mut next_first_moments = Vec::with_capacity(paths.len());
@@ -447,14 +473,10 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             )?;
 
             let sum = Add::add(
-                &Mul::mul(&scaled.fill_like(beta3)?, &convert_to(&sum, leaf_type)?)?,
-                &Div::div(
-                    &Mul::mul(&convert_to(&sum_scale, leaf_type)?, &scaled)?,
-                    &convert_to(&initial_estimate, leaf_type)?,
-                )?,
+                &Mul::mul(&estimate.fill_like(beta3)?, &convert_to(&sum, data_type)?)?,
+                &Mul::mul(&sum_weight, &convert_to(gradient, data_type)?)?,
             )?;
-
-            let leaf_denominator = convert_to(&sum.abs()?.reduce(&all_axes(&sum), ReductionKind::Sum)?, data_type)?;
+            let leaf_denominator = sum.abs()?.reduce(&all_axes(&sum), ReductionKind::Sum)?;
             denominator = Some(match denominator {
                 None => leaf_denominator,
                 Some(denominator) => Add::add(&denominator, &leaf_denominator)?,
@@ -471,7 +493,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
 
         let weighted_numerator = Add::add(
             &Mul::mul(&weighted_numerator.fill_like(beta3)?, &weighted_numerator)?,
-            &Mul::mul(&Mul::mul(&Div::div(&estimate, &initial_estimate)?, &step_size)?, &accumulated_numerator)?,
+            &Mul::mul(&numerator_weight, &accumulated_numerator)?,
         )?;
 
         // A zero gradient sum gives no distance estimate. Guard the division itself because both branches run even when
@@ -490,7 +512,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             .map(|(first_moment, second_moment)| {
                 let leaf_type = first_moment.r#type().data_type();
                 let epsilon = Mul::mul(&convert_to(&estimate, leaf_type)?, &first_moment.fill_like(self.epsilon)?)?;
-                Ok(Div::div(first_moment, &Add::add(&safe_sqrt(second_moment)?, &epsilon)?)?)
+                let denominator = Add::add(&safe_sqrt(second_moment)?, &epsilon)?;
+                let zero = denominator.fill_like(0f64)?;
+                let singular = denominator.equal(&zero)?;
+                let safe = singular.select(&denominator.fill_like(1f64)?, &denominator)?;
+                Ok(singular.select(&zero, &Div::div(first_moment, &safe)?)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         let (ascent, ()) =
@@ -511,8 +537,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             second_moments: S::from_parameters(structure.clone(), stored_second_moments)?,
             gradient_sum: S::from_parameters(structure.clone(), next_gradient_sum)?,
             initial_parameters,
-            learning_rate_estimate: estimate,
-            weighted_numerator,
+            learning_rate_estimate: convert_to(&estimate, storage_type)?,
+            weighted_numerator: convert_to(&weighted_numerator, storage_type)?,
             count: next_count,
         };
         Ok((S::from_parameters(structure, updates)?, state))
@@ -522,11 +548,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Array;
+    use ryft_core::{Array, Typed};
 
     use crate::tests::{
-        PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, parity_quadratic, state_data_types,
-        state_paths,
+        PARITY_PARAMETERS, VectorSchedule, assert_parity, parity_elements, parity_parameters, parity_quadratic,
+        state_data_types, state_paths,
     };
     use crate::{LinearSchedule, apply_updates};
 
@@ -591,6 +617,11 @@ mod tests {
         let optimizer = Prodigy::new(1.0).with_beta3(Some(0.5)).unwrap().with_beta2(0.99).unwrap();
         assert_eq!((optimizer.beta2(), optimizer.beta3()), (0.99, 0.5));
         assert_eq!(optimizer.with_beta3(None).unwrap().beta3(), 0.99f64.sqrt());
+        assert!(matches!(
+            Prodigy::new(1.0).with_beta3(Some(f64::NAN)),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta3` must be finite but got `NaN`",
+        ));
     }
 
     #[test]
@@ -613,6 +644,11 @@ mod tests {
     fn test_prodigy_with_learning_rate_estimate_coefficient() {
         let optimizer = Prodigy::new(1.0).with_learning_rate_estimate_coefficient(2.0).unwrap();
         assert_eq!(optimizer.learning_rate_estimate_coefficient(), 2.0);
+        assert!(matches!(
+            optimizer.with_learning_rate_estimate_coefficient(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`learning_rate_estimate_coefficient` must be finite but got `inf`",
+        ));
     }
 
     #[test]
@@ -689,7 +725,7 @@ mod tests {
 
     #[test]
     fn test_prodigy_update_zero_gradient() {
-        let optimizer = Prodigy::new(1.0);
+        let optimizer = Prodigy::new(1.0).with_epsilon(0.0).unwrap();
         let parameters = Array::scalar(0f32).unwrap();
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&parameters).unwrap();
@@ -716,8 +752,9 @@ mod tests {
         assert_eq!(element(&update), 0.0);
         assert_eq!(element(state.learning_rate_estimate()), 1e-6);
 
-        // The safeguard keeps accumulating gradients even when the schedule sets the learning rate to zero.
         assert_eq!(element(state.gradient_sum()), 0.0);
+
+        // The safeguard keeps accumulating gradients even when the schedule sets the learning rate to zero.
         let guarded = optimizer.clone().with_safeguard_warmup(true);
         assert!(guarded.safeguard_warmup());
         let initial = guarded.initialize(&parameters).unwrap();
@@ -729,6 +766,124 @@ mod tests {
         let (update, state) = optimizer.update(gradient, state, &parameters, &arguments).unwrap();
         assert!((element(&update) + 1e-6).abs() < 1e-10);
         assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+    }
+
+    #[test]
+    fn test_prodigy_update_distance_estimate() {
+        // With both Adam decays zero, γ is 0.5 on both steps. The safeguard replaces it with 1 in the gradient
+        // sum, giving s₂ = 0.5 · 1 + 1. Only step two contributes to ρ₂ = 0.5 · 10. The coefficient doubles ρ₂.
+        let optimizer = Prodigy::new(0.5)
+            .with_beta1(0.0)
+            .unwrap()
+            .with_beta2(0.0)
+            .unwrap()
+            .with_beta3(Some(0.5))
+            .unwrap()
+            .with_initial_learning_rate_estimate(1.0)
+            .unwrap()
+            .with_learning_rate_estimate_coefficient(2.0)
+            .unwrap()
+            .with_safeguard_warmup(true);
+        let parameter = Array::scalar(0f32).unwrap();
+        let gradient = Array::scalar(1f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let (_, state) = optimizer.update(gradient.clone(), state, &parameter, &arguments).unwrap();
+        let (_, state) = optimizer.update(gradient, state, &Array::scalar(-10f32).unwrap(), &arguments).unwrap();
+        assert_eq!(element(state.gradient_sum()), 1.5);
+        assert_eq!(element(state.weighted_numerator()), 5.0);
+        assert_eq!(element(state.learning_rate_estimate()), 10.0 / 1.5);
+    }
+
+    #[test]
+    fn test_prodigy_update_mixed_precision() {
+        // The displacement and gradient each fit in single precision. Their inner product does not.
+        let optimizer = Prodigy::new(1.0);
+        let bias = Array::scalar(0f32).unwrap();
+        let weight = Array::scalar(0f64).unwrap();
+        for (index, mut parameters) in [vec![weight.clone(), bias.clone()], vec![bias, weight]].into_iter().enumerate()
+        {
+            let state = optimizer.initialize(&parameters).unwrap();
+            assert_eq!(state.learning_rate_estimate().r#type().data_type(), DataType::F64);
+            let mut gradients = parameters.clone();
+            parameters[index] = Array::scalar(-1e20f64).unwrap();
+            gradients[index] = Array::scalar(1e20f64).unwrap();
+            let (_, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+            assert!((state.learning_rate_estimate().elements::<f64>().unwrap()[0] / 1e20 - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_prodigy_update_shared_precision() {
+        // The estimates cancel in the gradient sum. Dividing the step by 1e-10 first would overflow.
+        let optimizer = Prodigy::new(1e38)
+            .with_beta1(0.999)
+            .unwrap()
+            .with_beta2(0.0)
+            .unwrap()
+            .with_initial_learning_rate_estimate(1e-10)
+            .unwrap();
+        let zero = Array::scalar(0f32).unwrap();
+        let state = optimizer.initialize(&zero).unwrap();
+        let (_, state) = optimizer.update(Array::scalar(1f32).unwrap(), state, &zero, &UpdateArguments::new()).unwrap();
+        assert!((element(state.gradient_sum()) / 1e31 - 1.0).abs() < 1e-5);
+
+        // An f64 gradient makes the unweighted numerator 1e40. The weighted numerator and the estimate both fit
+        // in the f32 state of the parameter.
+        let optimizer = Prodigy::new(1.0);
+        let zero = Array::scalar(0f32).unwrap();
+        let parameter = Array::scalar(-1e20f32).unwrap();
+        let gradient = Array::scalar(1e20f64).unwrap();
+        let state = optimizer.initialize(&zero).unwrap();
+        let (_, state) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
+        assert!((element(state.learning_rate_estimate()) / 1e20 - 1.0).abs() < 1e-6);
+
+        // Four contributions of 1e38 overflow if the leaf is reduced before promotion. The displacement is 2, so
+        // the numerator is twice the denominator.
+        let optimizer = Prodigy::new(1e19)
+            .with_beta1(0.0)
+            .unwrap()
+            .with_beta2(0.0)
+            .unwrap()
+            .with_initial_learning_rate_estimate(1.0)
+            .unwrap();
+        let zero = Array::scalar(0f64).unwrap();
+        let initial = (Array::vector(vec![0f32; 4]).unwrap(), zero.clone());
+        let parameters = (Array::vector(vec![-2f32; 4]).unwrap(), zero.clone());
+        let gradients = (Array::vector(vec![1e19f32; 4]).unwrap(), zero);
+        let state = optimizer.initialize(&initial).unwrap();
+        let (_, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(state.learning_rate_estimate(), &Array::scalar(2f64).unwrap());
+    }
+
+    #[test]
+    fn test_prodigy_update_restored_precision() {
+        // A mixed checkpoint can have both shared statistics in single precision. Keep that signature on output.
+        let optimizer = Prodigy::new(1.0);
+        let parameters = (Array::scalar(0f32).unwrap(), Array::scalar(0f64).unwrap());
+        let mut state = optimizer.initialize(&parameters).unwrap();
+        state.learning_rate_estimate = Array::scalar(1e-6f32).unwrap();
+        assert!(matches!(
+            optimizer.update(parameters.clone(), state.clone(), &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected both shared statistics of `Prodigy` to use `f32` or both to use `f64`",
+        ));
+        state.weighted_numerator = Array::scalar(0f32).unwrap();
+        let (_, state) = optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+        assert_eq!(element(state.weighted_numerator()), 0.0);
+    }
+
+    #[test]
+    fn test_prodigy_update_invalid_schedule() {
+        let optimizer = Prodigy::new(VectorSchedule);
+        let parameter = Array::scalar(0f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
+        ));
     }
 
     #[test]

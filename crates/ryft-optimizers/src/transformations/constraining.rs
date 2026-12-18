@@ -8,7 +8,7 @@ use ryft_core::{Add, ComparisonDirection, Neg, Parameter, Parameterized, Reducti
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, update_data_type,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, update_data_type, validate_flag,
     validate_parameters, validate_structure, zero_count_like,
 };
 
@@ -76,6 +76,9 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("found_nan", &paths, &state.found_nan)?;
+        for flag in state.found_nan.parameters() {
+            validate_flag("`found_nan`", flag)?;
+        }
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());

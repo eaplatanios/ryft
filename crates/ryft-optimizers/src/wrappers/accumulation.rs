@@ -8,17 +8,17 @@
 //! advance on every batch. For example, with momentum and `k = 2`, `ApplyEvery` sums two updates computed with
 //! different momentum values. `MultiSteps` advances momentum once using both gradients together.
 
-use ryft_core::{Add, ComparisonDirection, DataType, Div, Not, Parameter, Parameterized, ReductionKind, Sub};
+use ryft_core::{Add, ComparisonDirection, DataType, Not, Parameter, Parameterized, ReductionKind};
 
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::global_squared_norm;
+use crate::wrappers::conditional_update;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, all_axes, convert_to, filled_statistics,
-    increment_count, initial_count, statistic_data_type, update_data_type, validate_floating_point,
-    validate_non_negative, validate_parameters, validate_scalar, validate_structure,
+    finite_elements, increment_count, initial_count, running_mean, statistic_data_type, update_data_type,
+    validate_count, validate_flag, validate_floating_point, validate_leaf_count, validate_non_negative,
+    validate_parameters, validate_scalar, validate_statistics,
 };
-
-use super::select_structure;
 
 // TODO(eaplatanios): Review this module.
 
@@ -107,8 +107,8 @@ impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
         self.should_skip.first()
     }
 
-    /// Returns the number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array. Only
-    /// [`UpdateSkipCriterion::NotFinite`] records this count. Otherwise the result is [`None`].
+    /// Returns the number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array, saturated at
+    /// `i32::MAX`. Only [`UpdateSkipCriterion::NotFinite`] records this count. Otherwise the result is [`None`].
     #[inline]
     pub fn not_finite_count(&self) -> Option<&P> {
         self.not_finite_count.first()
@@ -131,18 +131,23 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
     ///
     /// Returns an [`OptimizerError`] if an array operation on the counts or skip decision fails.
     pub fn has_updated(&self) -> Result<P, OptimizerError> {
+        validate_count("mini_step", &self.mini_step)?;
+        validate_count("gradient_step", &self.gradient_step)?;
         let zero = self.mini_step.fill_like(0i32)?;
         let at_boundary = self.mini_step.compare(&zero, ComparisonDirection::Equal)?;
         let completed = at_boundary.and(&self.gradient_step.compare(&zero, ComparisonDirection::GreaterThan)?)?;
         match self.should_skip() {
-            Some(skipped) => Ok(completed.and(&Not::not(skipped)?)?),
+            Some(skipped) => {
+                validate_flag("`should_skip`", skipped)?;
+                Ok(completed.and(&Not::not(skipped)?)?)
+            }
             None => Ok(completed),
         }
     }
 }
 
 /// Combines `k` accepted mini-steps into one gradient step. [`Self::new`] fixes the window length at `k`. Use
-/// [`Self::with_every_k_schedule`] to change the effective batch size during training.
+/// [`Self::scheduled`] to change the effective batch size during training.
 ///
 /// After `n` accepted mini-steps, a new gradient `g` changes the running mean `a` to `a + (g − a) / (n + 1)`. With
 /// averaging disabled, the running sum becomes `a + g`. By default, each accumulator uses the [statistic data
@@ -152,7 +157,8 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
 /// accumulators. All other mini-steps return zeros and keep the previous inner state. If an [`UpdateSkipCriterion`]
 /// rejects a mini-step, both counts and the accumulated gradients also stay unchanged.
 ///
-/// The inner optimizer computes a candidate update on every mini-step, including rejected ones. Array operations select
+/// The inner optimizer computes a candidate update on every mini-step, using the previous accumulator instead of
+/// a rejected batch to keep non-finite gradients out of the inner rule. Array operations select
 /// which results to keep inside a compiled training step. Supply any [`UpdateArguments`] the inner optimizer requires
 /// on every call.
 #[derive(Clone, Debug, PartialEq)]
@@ -189,18 +195,25 @@ impl<O> MultiSteps<O> {
                 message: format!("`every_k` must be in `[1, {}]` but got `{every_k}`", i32::MAX),
             });
         }
-        Ok(Self {
-            inner,
-            every_k_schedule: every_k as f64,
-            fixed_every_k: Some(every_k as i32),
-            gradient_mean: true,
-            skip_criterion: None,
-            accumulator_data_type: None,
-        })
+        Ok(Self { fixed_every_k: Some(every_k as i32), ..Self::scheduled(inner, every_k as f64) })
     }
 }
 
 impl<O, Sc: Schedule> MultiSteps<O, Sc> {
+    /// Averages gradients over a window whose length `every_k_schedule` sets at the number of completed gradient
+    /// steps. The length rounds toward zero. An invalid length selects one mini-step, as in
+    /// [`Self::with_every_k_schedule`]. Use [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
+    pub fn scheduled(inner: O, every_k_schedule: Sc) -> Self {
+        Self {
+            inner,
+            every_k_schedule,
+            fixed_every_k: None,
+            gradient_mean: true,
+            skip_criterion: None,
+            accumulator_data_type: None,
+        }
+    }
+
     /// Sets the window length from `schedule` at the number of completed gradient steps. The result is rounded toward
     /// zero. A length outside `[1, i32::MAX]` after rounding, including NaN, selects a single mini-step.
     #[inline]
@@ -291,11 +304,9 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
             Some(UpdateSkipCriterion::NotFinite) => {
                 let mut count: Option<P> = None;
                 for gradient in gradients.parameters() {
-                    let gradient = convert_to(gradient, statistic_data_type(gradient.r#type().data_type()))?;
-                    let finite =
-                        gradient.abs()?.compare(&gradient.fill_like(f64::INFINITY)?, ComparisonDirection::LessThan)?;
-                    let leaf_count = convert_to(&Not::not(&finite)?, DataType::I32)?
-                        .reduce(&all_axes(&gradient), ReductionKind::Sum)?;
+                    // Count in `i64` both within and across leaves. A wrapped `i32` count could accept a bad batch.
+                    let leaf_count = convert_to(&Not::not(&finite_elements(gradient)?)?, DataType::I64)?
+                        .reduce(&all_axes(gradient), ReductionKind::Sum)?;
                     count = Some(match count {
                         None => leaf_count,
                         Some(count) => Add::add(&count, &leaf_count)?,
@@ -305,6 +316,7 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
                 let count = count.ok_or_else(|| OptimizerError::StructureMismatch {
                     message: "`MultiSteps` requires at least one gradient to evaluate its skip criterion".to_string(),
                 })?;
+                let count = saturated_non_finite_count(&count)?;
                 let should_skip = count.compare(&count.fill_like(0i32)?, ComparisonDirection::GreaterThan)?;
                 Ok((vec![should_skip], vec![count], Vec::new()))
             }
@@ -358,17 +370,20 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("accumulated_gradients", &paths, &state.accumulated_gradients)?;
+        validate_statistics("accumulated_gradients", &paths, &state.accumulated_gradients, parameters)?;
 
         let MultiStepsState {
             mini_step,
             gradient_step,
             inner_state,
             accumulated_gradients,
+            should_skip: previous_skip,
+            not_finite_count: previous_count,
             squared_norm: previous_squared_norm,
-            ..
         } = state;
 
+        let count = increment_count(&mini_step)?;
+        let next_gradient_step = increment_count(&gradient_step)?;
         let every_k = if let Some(length) = self.fixed_every_k {
             mini_step.fill_like(length)?
         } else {
@@ -385,18 +400,27 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
 
         // Only an accepted mini-step can complete the window. Rejections still update the recorded decision.
         let (should_skip, not_finite_count, mut squared_norm) = self.evaluate_skip_criterion(&gradients)?;
+        validate_leaf_count("should_skip", should_skip.len(), previous_skip.len())?;
+        validate_leaf_count("not_finite_count", not_finite_count.len(), previous_count.len())?;
+        validate_leaf_count("squared_norm", squared_norm.len(), previous_squared_norm.len())?;
+        if let Some(previous) = previous_skip.first() {
+            validate_flag("`should_skip`", previous)?;
+        }
+        if let Some(previous) = previous_count.first() {
+            validate_count("not_finite_count", previous)?;
+        }
         if let (Some(norm), Some(previous)) = (squared_norm.first_mut(), previous_squared_norm.first()) {
+            validate_scalar("squared_norm", previous)?;
             *norm = convert_to(norm, previous.r#type().data_type())?;
         }
-        let count = increment_count(&mini_step)?;
         let at_boundary = count.compare(&every_k, ComparisonDirection::GreaterThanOrEqual)?;
         let emit = match should_skip.first() {
             Some(skipped) => at_boundary.and(&Not::not(skipped)?)?,
             None => at_boundary,
         };
 
-        // The inner optimizer needs the candidate mean or sum even on a rejected mini-step. Select zeros explicitly
-        // because multiplying by zero would let NaNs or infinities reach the next window or a skipped update.
+        // Keep rejected gradients out of the inner computation. Multiplying them by zero would still propagate
+        // NaNs and infinities into the derivative of the discarded candidate.
         let structure = gradients.parameter_structure();
         let mut accumulated = Vec::with_capacity(paths.len());
         let mut inner_gradients = Vec::with_capacity(paths.len());
@@ -407,32 +431,29 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
             let accumulator = convert_to(&previous, statistic_type)?;
 
             let candidate = if self.gradient_mean {
-                let difference = Sub::sub(&gradient, &accumulator)?;
-                Add::add(&accumulator, &Div::div(&difference, &convert_to(&count, statistic_type)?)?)?
+                running_mean(&accumulator, &gradient, &convert_to(&count, statistic_type)?)?
             } else {
                 Add::add(&gradient, &accumulator)?
             };
-            inner_gradients.push(convert_to(&candidate, data_type)?);
+            let accepted = match should_skip.first() {
+                Some(skipped) => skipped.select(&accumulator, &candidate)?,
+                None => candidate,
+            };
+            inner_gradients.push(convert_to(&accepted, data_type)?);
 
-            let stored = convert_to(&candidate, previous.r#type().data_type())?;
-            let next = emit.select(&previous.fill_like(0f64)?, &stored)?;
-            accumulated.push(match should_skip.first() {
-                Some(skipped) => skipped.select(&previous, &next)?,
-                None => next,
-            });
+            let stored = convert_to(&accepted, previous.r#type().data_type())?;
+            accumulated.push(emit.select(&previous.fill_like(0f64)?, &stored)?);
         }
 
-        let previous_inner_state = inner_state.parameters().cloned().collect::<Vec<_>>();
-        let (inner_updates, next_inner_state) = self.inner.update(
+        let (updates, inner_state) = conditional_update(
+            &self.inner,
+            &emit,
             S::from_parameters(structure.clone(), inner_gradients)?,
             inner_state,
             parameters,
             arguments,
+            false,
         )?;
-        let updates = inner_updates
-            .into_parameters()
-            .map(|update| Ok(emit.select(&update, &update.fill_like(0f64)?)?))
-            .collect::<Result<Vec<_>, OptimizerError>>()?;
 
         let next_mini_step = emit.select(&mini_step.fill_like(0i32)?, &count)?;
         let state = MultiStepsState {
@@ -440,14 +461,14 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
                 Some(skipped) => skipped.select(&mini_step, &next_mini_step)?,
                 None => next_mini_step,
             },
-            gradient_step: emit.select(&increment_count(&gradient_step)?, &gradient_step)?,
-            inner_state: select_structure("inner_state", &emit, next_inner_state, previous_inner_state)?,
-            accumulated_gradients: S::from_parameters(structure.clone(), accumulated)?,
+            gradient_step: emit.select(&next_gradient_step, &gradient_step)?,
+            inner_state,
+            accumulated_gradients: S::from_parameters(structure, accumulated)?,
             should_skip,
             not_finite_count,
             squared_norm,
         };
-        Ok((S::from_parameters(structure, updates)?, state))
+        Ok((updates, state))
     }
 }
 
@@ -531,11 +552,11 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("accumulated_updates", &paths, &state.accumulated_updates)?;
+        validate_statistics("accumulated_updates", &paths, &state.accumulated_updates, parameters)?;
 
+        let count = increment_count(&state.count)?;
         let zero_count = state.count.fill_like(0i32)?;
         let reset = state.count.compare(&zero_count, ComparisonDirection::Equal)?;
-        let count = increment_count(&state.count)?;
         let emit = count.compare(&count.fill_like(self.every_k as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
 
         let structure = gradients.parameter_structure();
@@ -561,14 +582,20 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
     }
 }
 
+/// Narrows a nonnegative `i64` count only after clamping it to the diagnostic range in [`MultiStepsState`].
+fn saturated_non_finite_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
+    let maximum = count.fill_like(i32::MAX)?;
+    Ok(convert_to(&count.min(&maximum)?, DataType::I32)?)
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Array;
+    use ryft_core::{Array, FillLike, ProgramError, Typed, differentiate_at, trace};
 
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths, vector_updates};
     use crate::wrappers::tests::argument_probe_update;
-    use crate::{Adam, Chain, LinearSchedule, Scale, ScaleBySchedule, Sgd};
+    use crate::{Adam, AdamW, Chain, LinearSchedule, Scale, ScaleByAdam, ScaleBySchedule, Sgd};
 
     use super::*;
 
@@ -630,13 +657,11 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_steps_with_every_k_schedule() {
+    fn test_multi_steps_scheduled() {
         // The first window takes one mini-step and the second takes two. With a learning rate of `0.5`, the updates at
         // the window boundaries are `-0.5 · 2` and `-0.5 · (2 + 4) / 2`.
         let schedule = LinearSchedule::new(1.0, 2.0, 1).unwrap();
-        let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 1)
-            .unwrap()
-            .with_every_k_schedule(schedule.clone());
+        let optimizer = MultiSteps::scheduled(ScaleBySchedule::learning_rate(0.5f64), schedule.clone());
         assert_eq!(optimizer.every_k_schedule(), &schedule);
         assert_eq!(
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[2.0], &[4.0]]),
@@ -645,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_steps_with_every_k_schedule_invalid_length() {
+    fn test_multi_steps_with_every_k_schedule() {
         // Zero at the start of a schedule must still advance the gradient count.
         let schedule = LinearSchedule::new(0.0, 2.0, 1).unwrap();
         let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 2).unwrap().with_every_k_schedule(schedule);
@@ -653,6 +678,26 @@ mod tests {
             vector_updates(&optimizer, &[0.0], &[&[1.0], &[2.0], &[4.0]]),
             vec![vec![1.0], vec![0.0], vec![3.0]],
         );
+    }
+
+    #[test]
+    fn test_multi_steps_with_every_k_schedule_invalid_length() {
+        /// Produces a runtime NaN without passing an invalid constant through a built-in schedule constructor.
+        struct InvalidLength;
+
+        impl Schedule for InvalidLength {
+            fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+                Ok(convert_to(count, DataType::F32)?.fill_like(f32::NAN)?)
+            }
+        }
+
+        let scale = Scale::new(1.0).unwrap();
+        let optimizer = MultiSteps::scheduled(scale.clone(), InvalidLength);
+        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0]]), vec![vec![2.0]]);
+
+        // The first integer outside the supported range must fall back before conversion to `i32`.
+        let optimizer = MultiSteps::scheduled(scale, 2_147_483_648.0);
+        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0]]), vec![vec![2.0]]);
     }
 
     #[test]
@@ -701,8 +746,10 @@ mod tests {
                 "$.accumulated_gradients[\"weights\"]",
             ],
         );
+
         let optimizer = optimizer.with_skip_criterion(Some(UpdateSkipCriterion::NotFinite)).unwrap();
         assert_eq!(state_paths(&optimizer)[5..], ["$.should_skip[0]", "$.not_finite_count[0]"]);
+
         let optimizer = optimizer
             .with_skip_criterion(Some(UpdateSkipCriterion::LargeUpdates { maximum_squared_norm: 1.0 }))
             .unwrap();
@@ -718,6 +765,7 @@ mod tests {
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[4.0], &[1.0], &[3.0]]),
             vec![vec![0.0], vec![-1.5], vec![0.0], vec![-1.0]],
         );
+
         let parameters = vec![Array::vector(vec![0.0f32]).unwrap()];
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&parameters).unwrap();
@@ -728,6 +776,7 @@ mod tests {
         assert_eq!(state.gradient_step(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.inner_state().count(), &Array::scalar(0i32).unwrap());
         assert_eq!(state.accumulated_gradients(), &vec![Array::vector(vec![2.0f32]).unwrap()]);
+
         let (_, state) = optimizer
             .update(vec![Array::vector(vec![4.0f32]).unwrap()], state, &parameters, &arguments)
             .unwrap();
@@ -738,12 +787,97 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_steps_update_large_gradients() {
+        let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 2).unwrap();
+        let updates = vector_updates(&optimizer, &[0.0], &[&[2e38], &[-2e38], &[2e38], &[2e38]]);
+        assert_eq!(updates, vec![vec![0.0], vec![0.0], vec![0.0], vec![2e38]]);
+    }
+
+    #[test]
+    fn test_multi_steps_update_skipped_derivative() {
+        // The first mini-step emits a constant zero even at Adam's zero second moment.
+        let optimizer = MultiSteps::new(ScaleByAdam::new(), 2).unwrap();
+        let zero = Array::scalar(0f32).unwrap();
+        let result = differentiate_at(zero.clone()).value_and_gradient(|gradient| {
+            let state = optimizer.initialize(&gradient).unwrap();
+            Ok(optimizer.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap().0)
+        });
+        assert_eq!(result, Ok((zero.clone(), zero)));
+    }
+
+    #[test]
+    fn test_multi_steps_update_rejected_derivative() {
+        let optimizer = MultiSteps::new(ScaleByAdam::new(), 2)
+            .unwrap()
+            .with_skip_criterion(Some(UpdateSkipCriterion::NotFinite))
+            .unwrap();
+        let result = differentiate_at(Array::scalar(f32::INFINITY).unwrap()).value_and_gradient(|gradient| {
+            let one = gradient.fill_like(1f32)?;
+            let state = optimizer.initialize(&one).unwrap();
+            let arguments = UpdateArguments::new();
+            let (_, state) = optimizer.update(one.clone(), state, &one, &arguments).unwrap();
+            let (update, state) = optimizer.update(gradient, state, &one, &arguments).unwrap();
+
+            // The rejected sample leaves the previous mean at one and emits a constant zero.
+            Add::add(&update, state.accumulated_gradients())
+        });
+        assert_eq!(result, Ok((Array::scalar(1f32).unwrap(), Array::scalar(0f32).unwrap())));
+    }
+
+    #[test]
+    fn test_multi_steps_update_staged() {
+        // Cross both precision boundaries and reuse the same trace for an incomplete and a complete window.
+        let optimizer = MultiSteps::new(AdamW::new(0.1), 2)
+            .unwrap()
+            .with_skip_criterion(Some(UpdateSkipCriterion::NotFinite))
+            .unwrap();
+        let parameters = (Array::scalar(1f64).unwrap(), Array::scalar(1f32).unwrap());
+        let gradients = (parameters.1.clone(), parameters.0.clone());
+        let mut state = optimizer.initialize(&parameters).unwrap();
+        let (_, program) = trace(
+            |(gradients, state, parameters)| {
+                optimizer
+                    .update(gradients, state, &parameters, &UpdateArguments::new())
+                    .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
+            },
+            (gradients.clone(), state.clone(), parameters.clone()),
+        )
+        .unwrap();
+
+        for emitted in [false, true] {
+            let staged = program.interpret((gradients.clone(), state.clone(), parameters.clone())).unwrap();
+            let eager =
+                optimizer.update(gradients.clone(), state.clone(), &parameters, &UpdateArguments::new()).unwrap();
+            assert_eq!(staged, eager);
+            let (_, next) = staged;
+            assert_eq!(next.has_updated(), Ok(Array::scalar(emitted).unwrap()));
+            let before = state.named_parameters().map(|(path, leaf)| (path, leaf.r#type()));
+            let after = next.named_parameters().map(|(path, leaf)| (path, leaf.r#type()));
+            assert!(before.eq(after));
+            state = next;
+        }
+    }
+
+    #[test]
     fn test_multi_steps_update_non_finite_window() {
         let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 2).unwrap();
         let updates = vector_updates(&optimizer, &[0.0], &[&[f32::NAN], &[1.0], &[2.0], &[3.0]]);
         assert_eq!(updates[0], [0.0]);
         assert!(updates[1][0].is_nan());
         assert_eq!(updates[2..], [vec![0.0], vec![2.5]]);
+    }
+
+    #[test]
+    fn test_multi_steps_update_mismatched_skip_criterion() {
+        let optimizer = MultiSteps::new(Scale::new(1.0).unwrap(), 2).unwrap();
+        let parameter = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let optimizer = optimizer.with_skip_criterion(Some(UpdateSkipCriterion::NotFinite)).unwrap();
+        assert!(matches!(
+            optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the leaf count of `should_skip` to be 1 but got 0",
+        ));
     }
 
     #[test]
@@ -758,9 +892,11 @@ mod tests {
         let state = optimizer.initialize(&parameters).unwrap();
         assert_eq!(state.should_skip(), Some(&Array::scalar(false).unwrap()));
         assert_eq!(state.not_finite_count(), Some(&Array::scalar(0i32).unwrap()));
+
         let gradients = vec![Array::vector(vec![2.0f32, 2.0]).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
+
         let gradients = vec![Array::vector(vec![f32::NAN, f32::INFINITY]).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
@@ -768,6 +904,7 @@ mod tests {
         assert_eq!(state.not_finite_count(), Some(&Array::scalar(2i32).unwrap()));
         assert_eq!(state.mini_step(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.accumulated_gradients(), &vec![Array::vector(vec![2.0f32, 2.0]).unwrap()]);
+
         let gradients = vec![Array::vector(vec![4.0f32, 4.0]).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![-1.5f32, -1.5]).unwrap()]);
@@ -957,5 +1094,15 @@ mod tests {
         ];
 
         assert_parity(&parity_updates(&Chain::new(Sgd::new(0.1), ApplyEvery::new(3).unwrap())), &EXPECTED);
+    }
+
+    #[test]
+    fn test_saturated_non_finite_count() {
+        // Two partial counts can overflow a signed `i32` or wrap all the way to zero.
+        let partial = Array::scalar(1i64 << 30).unwrap();
+        let total = Add::add(&partial, &partial).unwrap();
+        let maximum = Array::scalar(i32::MAX).unwrap();
+        assert_eq!(saturated_non_finite_count(&total), Ok(maximum.clone()));
+        assert_eq!(saturated_non_finite_count(&Add::add(&total, &total).unwrap()), Ok(maximum));
     }
 }

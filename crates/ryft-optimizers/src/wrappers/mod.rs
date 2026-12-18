@@ -1,4 +1,4 @@
-//! Wrap an [`Optimizer`](crate::Optimizer) to control which updates reach the parameters and when its state advances.
+//! Wrap an [`Optimizer`] to control which updates reach the parameters and when its state advances.
 //!
 //! To train on four batches per update, for example, wrap a momentum optimizer in [`MultiSteps`]. Momentum then
 //! advances once for the four batches together. Placing [`ApplyEvery`] after the optimizer in a [`Chain`](crate::Chain)
@@ -11,7 +11,12 @@
 //!
 //! These decisions use array operations so they can run inside a compiled training step. Even when the wrapper discards
 //! a result, the inner optimizer still computes an update and can return an error. Supply any
-//! [`UpdateArguments`](crate::UpdateArguments) it needs on every call.
+//! [`UpdateArguments`] it needs on every call. If you differentiate through a wrapper, guard
+//! singular operations in the inner rule even on discarded steps. In reverse mode a zero cotangent can still produce
+//! NaN at a singularity. See [`Select`](ryft_core::Select).
+//!
+//! When implementing an inner rule, keep its state paths, shapes and static metadata fixed. The wrappers can select
+//! array values at runtime but must use the same structure for both outcomes.
 //!
 //! You can also change what you carry between steps. For example, [`InjectLearningRate`] in [`injection`] stores the
 //! learning rate in the state so you can adjust it during training.
@@ -37,23 +42,60 @@ pub use injection::{InjectLearningRate, InjectLearningRateState};
 pub use lookahead::{Lookahead, LookaheadParameters, LookaheadState};
 pub use schedule_free::{ScheduleFree, ScheduleFreeAdamW, ScheduleFreeSgd, ScheduleFreeState};
 
-use ryft_core::Parameterized;
+use ryft_core::{ParameterPath, Parameterized};
 
-use crate::{OptimizerError, OptimizerValue, convert_to, validate_leaf_count};
+use crate::{
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, update_data_type, validate_leaf_count,
+    validate_parameters, validate_path, validate_shape,
+};
 
 // TODO(eaplatanios): Review this module.
 
-/// Selects `selected` when the rank-0 Boolean `condition` is true and the previous values in `otherwise` when it is
-/// false. Converts each candidate to the previous data type so the state keeps its precision across steps. If the leaf
-/// counts differ, the error identifies the state by `name`.
+/// Returns the inner updates and state when `apply` is true. Otherwise keeps the previous state and either passes the
+/// gradients through in the common precision or emits zeros matching the inner updates.
+fn conditional_update<P: OptimizerValue, S: Parameterized<P>, O: Optimizer<P>>(
+    inner: &O,
+    apply: &P,
+    gradients: S,
+    state: O::State<S>,
+    parameters: &S,
+    arguments: &UpdateArguments<'_, P, S>,
+    pass_through: bool,
+) -> Result<(S, O::State<S>), OptimizerError> {
+    let incoming = pass_through
+        .then(|| gradients.named_parameters().map(|(path, gradient)| (path, gradient.clone())).collect::<Vec<_>>());
+    let previous = state.named_parameters().map(|(path, value)| (path, value.clone())).collect();
+    let (mut updates, state) = inner.update(gradients, state, parameters, arguments)?;
+    validate_parameters(&updates, parameters)?;
+
+    if let Some(incoming) = incoming {
+        validate_leaf_count("updates", incoming.len(), updates.parameter_count())?;
+        for (index, ((path, update), (expected, gradient))) in updates.named_parameters_mut().zip(incoming).enumerate()
+        {
+            validate_path("updates", index, &expected, &path)?;
+            let data_type = update_data_type(&gradient, update)?;
+            *update = apply.select(&convert_to(update, data_type)?, &convert_to(&gradient, data_type)?)?;
+        }
+    } else {
+        for update in updates.parameters_mut() {
+            *update = apply.select(update, &update.fill_like(0f64)?)?;
+        }
+    }
+    Ok((updates, select_structure("inner_state", apply, state, previous)?))
+}
+
+/// Selects the candidate state if `condition` holds and the previous values in `otherwise` if it does not. Reject
+/// changed paths or shapes before selection can broadcast one statistic into another. Preserve each storage type.
 fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
     name: &str,
     condition: &P,
     mut selected: S,
-    otherwise: Vec<P>,
+    otherwise: Vec<(ParameterPath, P)>,
 ) -> Result<S, OptimizerError> {
     validate_leaf_count(name, otherwise.len(), selected.parameter_count())?;
-    for (next, previous) in selected.parameters_mut().zip(otherwise) {
+    for (index, ((path, next), (expected, previous))) in selected.named_parameters_mut().zip(otherwise).enumerate() {
+        validate_path(name, index, &expected, &path)?;
+        validate_shape(&previous, next)?;
         *next = condition.select(&convert_to(next, previous.r#type().data_type())?, &previous)?;
     }
     Ok(selected)
@@ -63,7 +105,7 @@ fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
 mod tests {
     use ryft_core::Array;
 
-    use crate::{Optimizer, UpdateArguments};
+    use super::*;
 
     /// Returns the update from a wrapped [`crate::tests::ArgumentProbe`]. Before the wrapper transforms the result, the
     /// probe sums the supplied gradient `10`, the objective value `0.5` and the objective evaluated at the parameter
@@ -78,5 +120,24 @@ mod tests {
             .with_objective(&|parameter: &Array| Ok(parameter.clone()));
         let state = optimizer.initialize(&parameter).unwrap();
         optimizer.update(parameter.clone(), state, &parameter, &arguments).unwrap().0
+    }
+
+    #[test]
+    fn test_select_structure() {
+        let condition = Array::scalar(false).unwrap();
+        let old = Array::scalar(1f32).unwrap();
+        let previous = vec![(ParameterPath::root(), old.clone())];
+        assert!(matches!(
+            select_structure("state", &condition, vec![old], previous.clone()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected leaf 0 of `state` to have the path `$` but got `$[0]`",
+        ));
+
+        let next = Array::vector(vec![1f32, 2.0]).unwrap();
+        assert!(matches!(
+            select_structure("state", &condition, next, previous),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected an update of shape `[]` but got `[2]`",
+        ));
     }
 }

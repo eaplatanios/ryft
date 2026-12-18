@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added borrowed operands and numeric right-hand scalars for `+`, `-`, `*`, `/`, and `%` on arrays and tracers.
+  Added `Reduce::sum(axes)` for sums with inferred output sharding.
 - Added `CompilationCacheDomain` hooks for encoding fresh `LocalCompilation`s, verifying disk entries before
   deserialization, and restricting artifact exchange independently of local caching. Exchange leaders share the
   serialized program without its local disk envelope.

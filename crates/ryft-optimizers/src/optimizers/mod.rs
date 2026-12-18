@@ -12,10 +12,11 @@
 //!
 //! # Choosing What to Track
 //!
-//! To change how [`sgd`] uses a gradient, [`NoisySgd`] adds noise, [`OptimisticGradientDescent`] extrapolates from
+//! To change how [`Sgd`] uses a gradient, [`NoisySgd`] adds noise, [`OptimisticGradientDescent`] extrapolates from
 //! successive gradients and [`PolyakSgd`] chooses a step size from the objective value. In the [`sign`] family,
 //! [`SignSgd`] uses the sign of each gradient or its moving average (Signum). [`Lion`] uses separate decay rates for
-//! choosing a direction and storing momentum. [`Rprop`] adjusts the step size when the sign changes.
+//! choosing a direction and storing momentum. [`Rprop`] keeps a pending step. A sign reversal
+//! shrinks the step size and clears the pending step.
 //!
 //! The [`rms`] family adapts updates using squared gradients. [`RmsProp`] supports centering and momentum. [`Adagrad`]
 //! accumulates squares across all steps, [`Adadelta`] also tracks squared updates and [`NovoGrad`] shares a statistic
@@ -54,7 +55,6 @@ pub use adam::{
     AdaBelief, AdaBeliefState, Adam, AdamState, AdamW, AdamWState, Adamax, AdamaxState, Adan, AdanState, Amsgrad,
     AmsgradState, OptimisticAdam, OptimisticAdamState, Radam, RadamState, Yogi, YogiState,
 };
-
 pub use factorized::{Adafactor, AdafactorState, Sm3, Sm3State};
 pub use layerwise::{Fromage, Lamb, LambState, Lars, LarsState};
 pub use lbfgs::{Lbfgs, LbfgsState};
@@ -122,10 +122,11 @@ impl OptionalWeightDecay {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<S, OptimizerError> {
-        match self.transformation() {
-            Some(weight_decay) => Ok(weight_decay.update(updates, (), parameters, arguments)?.0),
-            None => Ok(updates),
+        // The preceding transformation already validated the inputs. Skip the extra traversal at zero decay.
+        if self.weight_decay.rate() == 0.0 {
+            return Ok(updates);
         }
+        Ok(self.weight_decay.update(updates, (), parameters, arguments)?.0)
     }
 }
 

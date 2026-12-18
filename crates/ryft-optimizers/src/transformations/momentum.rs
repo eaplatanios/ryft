@@ -1,7 +1,7 @@
 //! Combine successive updates before applying the learning rate. [`Trace`] keeps a decaying sum for SGD with momentum,
 //! while [`Ema`] keeps an exponential moving average. In a [`Chain`](crate::Chain), placing either one before the
 //! learning rate lets the current rate scale the whole history. Placing it afterward preserves the rate that scaled
-//! each past update.
+//! each past update. Both transformations round their output to the input data type before the next stage of a chain.
 
 use std::marker::PhantomData;
 
@@ -10,8 +10,8 @@ use ryft_core::{Add, DataType, Mul, Parameter, Parameterized};
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
-    filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_parameters, validate_structure,
+    filled_statistics, increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment,
+    validate_decay_rate, validate_finite, validate_floating_point, validate_parameters, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -61,7 +61,15 @@ impl Trace {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `decay` is not finite.
     pub fn new(decay: f64) -> Result<Self, OptimizerError> {
-        validate_finite("decay", decay)?;
+        Self::new_with_name("decay", decay)
+    }
+
+    pub(crate) fn for_momentum(momentum: f64) -> Result<Self, OptimizerError> {
+        Self::new_with_name("momentum", momentum)
+    }
+
+    fn new_with_name(name: &str, decay: f64) -> Result<Self, OptimizerError> {
+        validate_finite(name, decay)?;
         Ok(Self { decay, nesterov: false, accumulator_data_type: None })
     }
 
@@ -122,7 +130,7 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("trace", &paths, &state.trace)?;
+        validate_statistics("trace", &paths, &state.trace, parameters)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -181,7 +189,8 @@ impl<P: Parameter, S> EmaState<P, S> {
 ///
 /// The average starts at zero, which biases early updates toward zero. By default, step `t` returns `m′ / (1 − βᵗ)`,
 /// counting the current step from `1`. This makes the first output equal to the first input. Disable correction with
-/// [`Self::with_debias`] to return `m′` directly. Both modes store the uncorrected average.
+/// [`Self::with_debias`] to return `m′` directly. Both modes store the uncorrected average. The correction factor uses
+/// `f64` when any gradient uses `f64` and `f32` otherwise.
 ///
 /// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
 /// create the step counter.
@@ -268,11 +277,15 @@ impl<P: OptimizerValue> Optimizer<P> for Ema {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("ema", &paths, &state.ema)?;
+        validate_statistics("ema", &paths, &state.ema, parameters)?;
 
         let count = increment_count(&state.count)?;
-        let correction =
-            if self.debias { Some(bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?) } else { None };
+        let correction = if self.debias {
+            let step = convert_to(&count, statistic_type_for(&gradients))?;
+            Some(bias_correction(&step, self.decay)?)
+        } else {
+            None
+        };
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -334,7 +347,7 @@ mod tests {
         assert!(matches!(
             Trace::new(0.5).unwrap().with_accumulator_data_type(DataType::Boolean),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`accumulator_data_type` must be a floating-point data type but got `bool`",
+                if message == "`accumulator_data_type` must be a signed floating-point data type but got `bool`",
         ));
     }
 
@@ -350,6 +363,18 @@ mod tests {
         let trace = Trace::new(0.5).unwrap();
         assert_eq!(vector_updates(&trace, &[0.0], &[&[2.0], &[1.0]]), vec![vec![2.0], vec![2.0]]);
         assert_eq!(vector_updates(&trace.with_nesterov(true), &[0.0], &[&[2.0], &[1.0]]), vec![vec![3.0], vec![2.0]]);
+    }
+
+    #[test]
+    fn test_trace_update_rejects_a_broadcastable_state() {
+        let optimizer = Trace::new(0.5).unwrap();
+        let state = optimizer.initialize(&Array::scalar(1.0f32).unwrap()).unwrap();
+        let parameters = Array::vector(vec![1.0f32, 2.0, 3.0]).unwrap();
+        assert!(matches!(
+            optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `trace` at `$` to have shape `[3]` but got `[]`",
+        ));
     }
 
     #[test]
@@ -418,6 +443,16 @@ mod tests {
         assert_eq!(state.ema()[0], Array::vector(vec![1.0f32]).unwrap());
 
         assert_eq!(vector_updates(&ema.with_debias(false), &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![1.0]]);
+    }
+
+    #[test]
+    fn test_ema_update_corrects_bias_in_the_widest_gradient_precision() {
+        let ema = Ema::new(0.9).unwrap();
+        let parameters = (Array::scalar(0.0f64).unwrap(), Array::scalar(0.0f32).unwrap());
+        let gradients = (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f64).unwrap());
+        let state = ema.initialize(&parameters).unwrap();
+        let (updates, _) = ema.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, gradients);
     }
 
     #[test]

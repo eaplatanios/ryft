@@ -34,7 +34,7 @@ use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, batch, differentiate_at,
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce_sum(&[0], None)
+    samples.mul(&samples)?.sum(&[0])
 }
 
 fn main() -> Result<(), ProgramError> {

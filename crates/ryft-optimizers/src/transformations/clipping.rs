@@ -7,7 +7,9 @@
 
 use ryft_core::{Div, Mul, Parameterized, ReductionKind};
 
-use crate::transformations::normalization::{map_with_parameters, reduced_norm, scaled_global_norm};
+use crate::transformations::normalization::{
+    map_with_parameters, scaled_global_norm, scaled_norm, split_coefficient, split_scale,
+};
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, validate_non_negative,
     validate_parameters, validate_positive,
@@ -17,8 +19,8 @@ use crate::{
 
 /// Bounds the L2 norm of the entire update by `c`. A single large leaf can therefore shrink every other leaf.
 ///
-/// The global norm `‖g‖` is the square root of the sum of squared elements across all leaves of the update `g`. If `‖g‖
-/// < c`, the update passes through unchanged. Otherwise the result is `(g / ‖g‖) · c`. A structure without leaves
+/// The global norm `‖g‖` is the square root of the sum of squared elements across all leaves of the update `g`. The
+/// update passes through unchanged if `‖g‖ < c`. Otherwise the result is `(g / ‖g‖) · c`. A structure without leaves
 /// passes through unchanged.
 ///
 /// The sum accumulates in `f64` if any update leaf uses `f64` and in `f32` otherwise. Each output leaf keeps its
@@ -82,9 +84,8 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
         // For a large bound, shrink the divisor before scaling the updates. Otherwise a small component can underflow
         // before the bound restores its magnitude.
         let (divisor, multiplier) = if self.maximum_norm > 1.0 {
-            let gain = Div::div(&bound, &norm)?;
-            let divisor = Div::div(&scale, &gain.max(&one)?)?;
-            (unclipped.select(&one, &divisor)?, gain.min(&one)?)
+            let (divisor, multiplier) = split_scale(&scale, &Div::div(&bound, &norm)?)?;
+            (unclipped.select(&one, &divisor)?, unclipped.select(&one, &multiplier)?)
         } else {
             (scale, Div::div(&one, &norm)?)
         };
@@ -153,8 +154,8 @@ impl<P: OptimizerValue> Optimizer<P> for Clip {
     }
 }
 
-/// Limits the root mean square of each update leaf independently. For a leaf `u` and threshold `τ`, the result is `u /
-/// max(1, rms(u) / τ)`. Only leaves above the threshold shrink, and each keeps its direction.
+/// Limits the root mean square of each update leaf independently. For a leaf `u` and threshold `τ`, the result is
+/// `u / max(1, rms(u) / τ)`. Only leaves above the threshold shrink, and each keeps its direction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByBlockRms {
     /// Upper bound `τ` on the root mean square of each leaf.
@@ -196,11 +197,14 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, _| {
-            let norm = reduced_norm(update, &all_axes(update), ReductionKind::Mean)?;
+            let (scale, norm) = scaled_norm(update, &all_axes(update), ReductionKind::Mean, 0.0)?;
+            let norm = Mul::mul(&scale, &norm)?;
             let threshold = norm.fill_like(self.threshold)?;
             let unclipped = norm.less_than_or_equal(&threshold)?;
             let denominator = unclipped.select(&norm.fill_like(1f64)?, &norm)?;
-            let clipped = Mul::mul(&update.div(&denominator)?, &threshold)?;
+            let (divisor, multiplier) =
+                if self.threshold > 1.0 { split_scale(&denominator, &threshold)? } else { (denominator, threshold) };
+            let clipped = Mul::mul(&update.div(&divisor)?, &multiplier)?;
             Ok(unclipped.select(update, &clipped)?)
         })
         .map(|updates| (updates, state))
@@ -218,7 +222,8 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
 /// forms a single unit. For other rank-2 and rank-3 leaves, the norm reduces axis `0`. For rank-4 and rank-5
 /// convolution kernels, it reduces all axes except the last, giving one norm per output channel.
 ///
-/// Use [`Self::with_axes`] to override the defaults. Without explicit axes, [`Optimizer::update`] returns
+/// Axis inference treats a dynamic extent as non-unit even when its runtime value is one. Use [`Self::with_axes`] to
+/// keep the same units across static and dynamic shapes. Without explicit axes, [`Optimizer::update`] returns
 /// [`OptimizerError::InvalidConfiguration`] for ranks above 5 with more than one non-unit extent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdaptiveGradientClip {
@@ -281,34 +286,26 @@ impl AdaptiveGradientClip {
         self.axes.as_deref()
     }
 
-    /// Computes the L2 norm of each unit and broadcasts it back to the shape of `value`.
-    fn unit_norms<P: OptimizerValue>(&self, value: &P) -> Result<P, OptimizerError> {
+    /// Returns the axes within each unit, using only statically known extents to recognize a vector.
+    fn reduction_axes<P: OptimizerValue>(&self, value: &P) -> Result<Vec<usize>, OptimizerError> {
+        if let Some(axes) = &self.axes {
+            return Ok(axes.clone());
+        }
+
         let r#type = value.r#type();
         let rank = r#type.rank();
-        let axes = match &self.axes {
-            Some(axes) => axes.clone(),
-            None => {
-                let non_unit_axes = (0..rank).filter(|&axis| r#type.dimension(axis).value() != Some(1)).count();
-                match rank {
-                    _ if non_unit_axes <= 1 => (0..rank).collect(),
-                    2 | 3 => vec![0],
-                    4 => vec![0, 1, 2],
-                    5 => vec![0, 1, 2, 3],
-                    _ => {
-                        return Err(OptimizerError::InvalidConfiguration {
-                            message: format!(
-                                "`AdaptiveGradientClip` requires explicit axes for a rank-{rank} leaf with more than \
-                                 one non-unit dimension",
-                            ),
-                        });
-                    }
-                }
-            }
-        };
-
-        let kept_axes = (0..rank).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
-        let norms = reduced_norm(value, &axes, ReductionKind::Sum)?;
-        Ok(norms.broadcast_like(value, &kept_axes)?)
+        let non_unit_axes = (0..rank).filter(|&axis| r#type.dimension(axis).value() != Some(1)).count();
+        match rank {
+            _ if non_unit_axes <= 1 => Ok((0..rank).collect()),
+            2 | 3 => Ok(vec![0]),
+            4 | 5 => Ok((0..rank - 1).collect()),
+            _ => Err(OptimizerError::InvalidConfiguration {
+                message: format!(
+                    "`AdaptiveGradientClip` requires explicit axes for a rank-{rank} leaf with more than one non-unit \
+                     dimension",
+                ),
+            }),
+        }
     }
 }
 
@@ -329,18 +326,31 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, parameter| {
-            let update_norms = self.unit_norms(update)?;
+            let axes = self.reduction_axes(update)?;
             let parameter = convert_to(parameter, update.r#type().data_type())?;
-            let parameter_norms = self.unit_norms(&parameter)?;
-            let maximum_norms = Mul::mul(
-                &parameter_norms.max(&parameter_norms.fill_like(self.epsilon)?)?,
-                &parameter_norms.fill_like(self.clipping)?,
-            )?;
+            let (parameter_scale, parameter_norm) = scaled_norm(&parameter, &axes, ReductionKind::Sum, self.epsilon)?;
+            let (update_scale, update_norm) = scaled_norm(update, &axes, ReductionKind::Sum, 0.0)?;
+            let (parameter_scale, coefficient) = split_coefficient(parameter_scale, self.clipping)?;
+            let limit = Mul::mul(&parameter_norm, &coefficient)?;
 
-            let denominator = update_norms.max(&update_norms.fill_like(1e-6f64)?)?;
-            let clipped = update.mul(&Div::div(&maximum_norms, &denominator)?)?;
-            let unclipped = update_norms.less_than(&maximum_norms)?;
-            Ok(unclipped.select(update, &clipped)?)
+            // Compare norms in common units, without constructing either potentially overflowing norm. The denominator
+            // floor applies only to the clipped update, so it must not change this comparison.
+            let common = parameter_scale.max(&update_scale)?;
+            let magnitude = Mul::mul(&update_norm, &Div::div(&update_scale, &common)?)?;
+            let bound = Mul::mul(&limit, &Div::div(&parameter_scale, &common)?)?;
+            let unclipped = magnitude.less_than(&bound)?;
+
+            // Compute both factors per unit. Broadcast them only for the final division and multiplication.
+            let floor = update_scale.fill_like(1e-6f64)?;
+            let floored = update_norm.less_than(&Div::div(&floor, &update_scale)?)?;
+            let one = update_norm.fill_like(1f64)?;
+            let denominator = floored.select(&one, &update_norm)?;
+            let (divisor, multiplier) = split_scale(&floored.select(&floor, &update_scale)?, &parameter_scale)?;
+            let multiplier = Mul::mul(&multiplier, &Div::div(&limit, &denominator)?)?;
+            let kept_axes = (0..update.r#type().rank()).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
+            let divisor = unclipped.select(&one, &divisor)?.broadcast_like(update, &kept_axes)?;
+            let multiplier = unclipped.select(&one, &multiplier)?.broadcast_like(update, &kept_axes)?;
+            Ok(Mul::mul(&update.div(&divisor)?, &multiplier)?)
         })
         .map(|updates| (updates, state))
     }
@@ -418,6 +428,21 @@ mod tests {
         let mut gradient = [2f32.powi(60); 17];
         gradient[16] = 2f32.powi(-91);
         assert_eq!(vector_updates(&clip, &[0.0; 17], &[&gradient]), vec![gradient.map(|value| value * 0.5)]);
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_update_small_components() {
+        // Each small square is half an ulp at one. Verify the bound in double precision for both input orders.
+        let clip = ClipByGlobalNorm::new(1.0).unwrap();
+        let mut gradient = [1.0 / 4096.0; 257];
+        gradient[0] = 1.0;
+
+        for _ in 0..2 {
+            let updates = vector_updates(&clip, &[0.0; 257], &[&gradient]);
+            let norm = updates[0].iter().map(|&value| f64::from(value).powi(2)).sum::<f64>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-6, "clipped norm was {norm}");
+            gradient.reverse();
+        }
     }
 
     #[test]
@@ -523,6 +548,11 @@ mod tests {
             vec![vec![3.0 / 12.5f32.sqrt(), 4.0 / 12.5f32.sqrt()]],
         );
         assert_eq!(vector_updates(&ClipByBlockRms::new(10.0).unwrap(), &[0.0, 0.0], &gradients), vec![vec![3.0, 4.0]]);
+
+        // The RMS is `2⁹⁹`. A threshold half that size must halve even the smallest component.
+        let clip = ClipByBlockRms::new(2f64.powi(98)).unwrap();
+        let gradient = [2f32.powi(100), 2f32.powi(-100), 0.0, 0.0];
+        assert_eq!(vector_updates(&clip, &[0.0; 4], &[&gradient]), vec![gradient.map(|value| value * 0.5)]);
     }
 
     #[test]
@@ -603,6 +633,25 @@ mod tests {
     }
 
     #[test]
+    fn test_adaptive_gradient_clip_update_extreme_magnitudes() {
+        let clip = AdaptiveGradientClip::new(1.0).unwrap().with_epsilon(0.0).unwrap();
+        let largest = [f32::MAX; 4];
+        assert_eq!(vector_updates(&clip, &[1.0; 4], &[&largest]), vec![[1.0; 4]]);
+        assert_eq!(vector_updates(&clip, &largest, &[&largest]), vec![largest]);
+
+        // Computing the ratio before applying it would round it to zero.
+        assert_eq!(vector_updates(&clip, &[1e-30], &[&[1e20]]), vec![vec![1e-30]]);
+
+        // The tiny parameter scale brings the clipping bound below the first gradient and above the second.
+        let clip = AdaptiveGradientClip::new(f64::from(f32::MAX)).unwrap().with_epsilon(0.0).unwrap();
+        let bound = (2.0 * f64::from(1e-30f32) * f64::from(f32::MAX)) as f32;
+        assert_eq!(
+            vector_updates(&clip, &[1e-30; 4], &[&[1e9, 0.0, 0.0, 0.0], &[1e8, 0.0, 0.0, 0.0]]),
+            vec![[bound, 0.0, 0.0, 0.0], [1e8, 0.0, 0.0, 0.0]],
+        );
+    }
+
+    #[test]
     fn test_adaptive_gradient_clip_update_default_axes() {
         // Ranks 2 and 3 reduce the first axis. Convolution kernels reduce every axis except the output channel. In each
         // layout the second unit has parameter norm `1` despite its first element being zero, so its update clips to
@@ -658,6 +707,6 @@ mod tests {
             ],
         ];
 
-        assert_parity(&parity_updates(&AdaptiveGradientClip::new(0.1).unwrap().with_epsilon(1e-3).unwrap()), &EXPECTED);
+        assert_parity(&parity_updates(&AdaptiveGradientClip::new(0.1).unwrap()), &EXPECTED);
     }
 }

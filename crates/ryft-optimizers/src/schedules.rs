@@ -36,25 +36,57 @@ use crate::{OptimizerError, OptimizerValue, convert_to, validate_finite, validat
 /// Computes a hyperparameter from the number of updates already applied. The first update uses count `0`. Calling
 /// [`Self::value`] leaves the count unchanged. The optimizer owns and advances it.
 ///
-/// The built-in schedules convert the rank-0 `i32` count to `f32` and compute a rank-0 `f32` result without a host
-/// readback. All integer counts through `2^24` are exact in `f32`. Beyond that, consecutive counts can give the same
-/// value even during a transition.
+/// Built-in schedules use integer arithmetic for phase boundaries and offsets when given an integer count. Continuous
+/// curves return `f32`, so large elapsed counts can give the same result on consecutive steps. Evaluation uses array
+/// operations without reading the count back to the host.
 ///
-/// An `f64` implements a constant schedule. Each call returns that constant converted to `f32`.
+/// An `f64` implements a constant schedule if it remains finite after conversion to `f32`.
+///
+/// # Examples
+///
+/// Custom schedules can convert the count before applying a continuous formula.
+///
+/// ```
+/// use ryft_core::{Add, Array, DataType, Div};
+/// use ryft_optimizers::{OptimizerError, OptimizerValue, Schedule};
+///
+/// struct ReciprocalSchedule;
+///
+/// impl Schedule for ReciprocalSchedule {
+///     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+///         let count = count.convert_element_type(DataType::F32)?;
+///         let one = count.fill_like(1f32)?;
+///         Ok(Div::div(&one, &Add::add(&one, &count)?)?)
+///     }
+/// }
+///
+/// let count = Array::scalar(3i32)?;
+/// let rate = ReciprocalSchedule.value(&count)?;
+/// assert_eq!(rate, Array::scalar(0.25f32)?);
+/// # Ok::<(), OptimizerError>(())
+/// ```
 pub trait Schedule {
     /// Returns the hyperparameter at `count` as a rank-0 `f32` array.
     ///
-    /// Pass a rank-0 integer array, typically the `i32` count from optimizer state. Implementations must also accept a
-    /// rank-0 `f32` count because [`JoinedSchedule`] passes the elapsed steps in that form.
+    /// Pass a rank-0 integer array, typically the `i32` count from optimizer state. Implementations also accept
+    /// rank-0 `f32` counts for continuous evaluation. [`JoinedSchedule`] passes each child a count with the input
+    /// data type.
     ///
     /// # Errors
     ///
-    /// Returns an [`OptimizerError`] if an array operation fails while computing the value.
+    /// Returns an [`OptimizerError`] if the configuration is invalid or an array operation fails.
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError>;
+}
+
+impl<Sc: Schedule> Schedule for &Sc {
+    fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+        (*self).value(count)
+    }
 }
 
 impl Schedule for f64 {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+        validate_finite_f32("constant", *self)?;
         Ok(convert_to(count, DataType::F32)?.fill_like(*self)?)
     }
 }
@@ -99,10 +131,11 @@ impl LinearSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if either endpoint is nonfinite or `transition_steps` is zero.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either endpoint fails to stay finite in `f32` or
+    /// `transition_steps` is zero.
     pub fn new(initial_value: f64, end_value: f64, transition_steps: usize) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        validate_finite("end_value", end_value)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        validate_finite_f32("end_value", end_value)?;
         validate_positive_steps("transition_steps", transition_steps)?;
         Ok(Self { initial_value, end_value, transition_steps, transition_begin: 0 })
     }
@@ -192,9 +225,10 @@ impl CosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` is nonfinite or `decay_steps` is zero.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` fails to stay finite in `f32` or
+    /// `decay_steps` is zero.
     pub fn new(initial_value: f64, decay_steps: usize) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
+        validate_finite_f32("initial_value", initial_value)?;
         validate_positive_steps("decay_steps", decay_steps)?;
         Ok(Self { initial_value, decay_steps, alpha: 0.0, exponent: 1.0 })
     }
@@ -203,9 +237,11 @@ impl CosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is nonfinite or the derived end value fails to
+    /// stay finite in `f32`.
     pub fn with_alpha(mut self, alpha: f64) -> Result<Self, OptimizerError> {
         validate_finite("alpha", alpha)?;
+        validate_finite_f32("alpha * initial_value", alpha * self.initial_value)?;
         self.alpha = alpha;
         Ok(self)
     }
@@ -249,8 +285,7 @@ impl CosineDecaySchedule {
 
 impl Schedule for CosineDecaySchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
-        cosine_decay(step, self.decay_steps, self.exponent, self.initial_value, self.alpha * self.initial_value)
+        cosine_decay(count, self.decay_steps, self.exponent, self.initial_value, self.alpha * self.initial_value)
     }
 }
 
@@ -314,16 +349,16 @@ impl WarmupCosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if either value is nonfinite or `decay_steps` is less than or
-    /// equal to `warmup_steps`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either value fails to stay finite in `f32` or
+    /// `decay_steps` is less than or equal to `warmup_steps`.
     pub fn new(
         initial_value: f64,
         peak_value: f64,
         warmup_steps: usize,
         decay_steps: usize,
     ) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        validate_finite("peak_value", peak_value)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        validate_finite_f32("peak_value", peak_value)?;
         if decay_steps <= warmup_steps {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
@@ -338,9 +373,9 @@ impl WarmupCosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` is nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` fails to stay finite in `f32`.
     pub fn with_end_value(mut self, end_value: f64) -> Result<Self, OptimizerError> {
-        validate_finite("end_value", end_value)?;
+        validate_finite_f32("end_value", end_value)?;
         self.end_value = end_value;
         Ok(self)
     }
@@ -396,9 +431,8 @@ impl WarmupCosineDecaySchedule {
 
 impl Schedule for WarmupCosineDecaySchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
         if self.warmup_steps == 0 {
-            return cosine_decay(step, self.decay_steps, self.exponent, self.peak_value, self.end_value);
+            return cosine_decay(count, self.decay_steps, self.exponent, self.peak_value, self.end_value);
         }
 
         let warmup = LinearSchedule {
@@ -408,8 +442,7 @@ impl Schedule for WarmupCosineDecaySchedule {
             transition_begin: 0,
         };
 
-        let boundary = step.fill_like(self.warmup_steps as f64)?;
-        let elapsed = Sub::sub(step, &boundary)?.max(&step.fill_like(0f64)?)?;
+        let elapsed = elapsed_steps(count, self.warmup_steps)?;
         let decay = cosine_decay(
             &elapsed,
             self.decay_steps - self.warmup_steps,
@@ -418,8 +451,8 @@ impl Schedule for WarmupCosineDecaySchedule {
             self.end_value,
         )?;
 
-        let in_warmup = step.compare(&boundary, ComparisonDirection::LessThan)?;
-        Ok(in_warmup.select(&warmup.value(step)?, &decay)?)
+        let after_warmup = reached_boundary(count, self.warmup_steps)?;
+        Ok(after_warmup.select(&decay, &warmup.value(count)?)?)
     }
 }
 
@@ -467,16 +500,16 @@ impl PolynomialSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if either endpoint is nonfinite, `power` fails to stay positive
-    /// and finite in `f32`, or `transition_steps` is zero.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either endpoint fails to stay finite in `f32`, `power`
+    /// fails to stay positive and finite in `f32`, or `transition_steps` is zero.
     pub fn new(
         initial_value: f64,
         end_value: f64,
         power: f64,
         transition_steps: usize,
     ) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        validate_finite("end_value", end_value)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        validate_finite_f32("end_value", end_value)?;
         validate_positive_f32("power", power)?;
         validate_positive_steps("transition_steps", transition_steps)?;
         Ok(Self { initial_value, end_value, power, transition_steps, transition_begin: 0 })
@@ -522,17 +555,13 @@ impl PolynomialSchedule {
 
 impl Schedule for PolynomialSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
-        let transition_steps = step.fill_like(self.transition_steps as f64)?;
-        let count = Sub::sub(step, &step.fill_like(self.transition_begin as f64)?)?
-            .max(&step.fill_like(0f64)?)?
-            .min(&transition_steps)?;
-        let progress = Div::div(&count, &transition_steps)?;
+        let elapsed = elapsed_steps(count, self.transition_begin)?;
+        let progress = transition_fraction(&elapsed, self.transition_steps)?;
         if self.power == 1.0 {
             return weighted_sum(&progress, self.end_value, self.initial_value);
         }
 
-        let remaining = Sub::sub(&step.fill_like(1f64)?, &progress)?.pow(&step.fill_like(self.power)?)?;
+        let remaining = Sub::sub(&progress.fill_like(1f32)?, &progress)?.pow(&progress.fill_like(self.power)?)?;
         weighted_sum(&remaining, self.initial_value, self.end_value)
     }
 }
@@ -554,6 +583,8 @@ impl Schedule for PolynomialSchedule {
 ///
 /// [`Self::with_end_value`] applies a bound `ηₑ` even during the delay. The result is `max(η(t), ηₑ)` for `r < 1` and
 /// `min(η(t), ηₑ)` otherwise.
+///
+/// The power and product use scalar `f64` arithmetic before conversion to the `f32` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExponentialDecaySchedule {
     /// Starting value before applying any bound.
@@ -586,10 +617,19 @@ impl ExponentialDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` is nonfinite, `transition_steps` is zero or
-    /// `decay_rate` fails to stay positive and finite in `f32`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` fails to stay finite in `f32`,
+    /// `transition_steps` is zero or `decay_rate` fails to stay positive and finite in `f32`.
     pub fn new(initial_value: f64, transition_steps: usize, decay_rate: f64) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
+        Self::from_initial_value("initial_value", initial_value, transition_steps, decay_rate)
+    }
+
+    fn from_initial_value(
+        name: &str,
+        initial_value: f64,
+        transition_steps: usize,
+        decay_rate: f64,
+    ) -> Result<Self, OptimizerError> {
+        validate_finite_f32(name, initial_value)?;
         validate_positive_f32("decay_rate", decay_rate)?;
         validate_positive_steps("transition_steps", transition_steps)?;
         Ok(Self { initial_value, transition_steps, decay_rate, transition_begin: 0, staircase: false, end_value: None })
@@ -614,9 +654,9 @@ impl ExponentialDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` is nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` fails to stay finite in `f32`.
     pub fn with_end_value(mut self, end_value: f64) -> Result<Self, OptimizerError> {
-        validate_finite("end_value", end_value)?;
+        validate_finite_f32("end_value", end_value)?;
         self.end_value = Some(end_value);
         Ok(self)
     }
@@ -660,28 +700,31 @@ impl ExponentialDecaySchedule {
 
 impl Schedule for ExponentialDecaySchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
-        let mut value = step.fill_like(self.initial_value)?;
+        let value = if self.initial_value == 0.0 || self.decay_rate == 1.0 {
+            convert_to(count, DataType::F32)?.fill_like(self.initial_value)?
+        } else {
+            let elapsed = elapsed_steps(count, self.transition_begin)?;
+            let exponent = step_intervals(&elapsed, self.transition_steps, self.staircase)?;
 
-        // Skip the power when the initial value rounds to zero. An overflowing power would turn `0 · ∞` into NaN.
-        if self.initial_value as f32 != 0.0 {
-            let elapsed =
-                Sub::sub(step, &step.fill_like(self.transition_begin as f64)?)?.max(&step.fill_like(0f64)?)?;
-            let exponent = Div::div(&elapsed, &step.fill_like(self.transition_steps as f64)?)?;
-            let exponent = if self.staircase { exponent.floor()? } else { exponent };
-            value = Mul::mul(&value, &step.fill_like(self.decay_rate)?.pow(&exponent)?)?;
-        }
+            // Split the power so neither factor can overflow or underflow before multiplication by a nonzero initial
+            // value when the final result fits in `f32`, even if the initial value is subnormal in `f64`.
+            let half = Mul::mul(&exponent, &exponent.fill_like(0.5f64)?)?;
+            let factor = exponent.fill_like(self.decay_rate)?.pow(&half)?;
+            let scaled = Mul::mul(&exponent.fill_like(self.initial_value)?, &factor)?;
+            convert_to(&Mul::mul(&scaled, &factor)?, DataType::F32)?
+        };
 
         match self.end_value {
             None => Ok(value),
-            Some(end_value) if self.decay_rate < 1.0 => Ok(value.max(&step.fill_like(end_value)?)?),
-            Some(end_value) => Ok(value.min(&step.fill_like(end_value)?)?),
+            Some(end_value) if self.decay_rate < 1.0 => Ok(value.max(&value.fill_like(end_value)?)?),
+            Some(end_value) => Ok(value.min(&value.fill_like(end_value)?)?),
         }
     }
 }
 
 /// A [`Schedule`] that changes in jumps at the specified update counts. Start with `η₀`. At each boundary `bᵢ`,
 /// multiply the previous value by `sᵢ`. The product at count `t` includes a boundary at `t` itself.
+/// Scales accumulate in `f64` before the result is converted to `f32`.
 ///
 /// ```text
 /// η(t) = η₀ · ∏ { sᵢ : bᵢ ≤ t }
@@ -704,11 +747,11 @@ impl PiecewiseConstantSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` or any scale is nonfinite, or if a scale is
-    /// negative.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or nonfinite, or if the
+    /// starting value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(initial_value: f64, boundaries_and_scales: BTreeMap<usize, f64>) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        validate_scales(&boundaries_and_scales)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        validate_scales(initial_value, &boundaries_and_scales)?;
         Ok(Self { initial_value, boundaries_and_scales })
     }
 
@@ -727,11 +770,10 @@ impl PiecewiseConstantSchedule {
 
 impl Schedule for PiecewiseConstantSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
+        let step = convert_to(count, DataType::F32)?;
         let mut value = step.fill_like(self.initial_value)?;
-        for (&boundary, &scale) in &self.boundaries_and_scales {
-            let reached = step.compare(&step.fill_like(boundary as f64)?, ComparisonDirection::GreaterThanOrEqual)?;
-            value = reached.select(&Mul::mul(&value, &step.fill_like(scale)?)?, &value)?;
+        for (boundary, endpoint) in scaled_endpoints(self.initial_value, &self.boundaries_and_scales) {
+            value = reached_boundary(count, boundary)?.select(&step.fill_like(endpoint)?, &value)?;
         }
         Ok(value)
     }
@@ -752,8 +794,8 @@ pub enum Interpolation {
 /// `0.05`. Interpolation uses those accumulated values.
 ///
 /// Let `v₀ = η₀` be the initial value and `0 = b₀ ≤ b₁ < … < bₙ` the boundaries. The schedule computes each endpoint
-/// `vᵢ = vᵢ₋₁ · sᵢ` in `f32` using the scale `sᵢ` at boundary `bᵢ`. At update count `t`, `fᵢ(t)` measures the fraction
-/// of the current interval elapsed.
+/// `vᵢ = vᵢ₋₁ · sᵢ` using the scale `sᵢ` at boundary `bᵢ`. Scales accumulate in `f64` before the endpoints are
+/// converted to `f32`. At update count `t`, `fᵢ(t)` measures the fraction of the current interval elapsed.
 ///
 /// ```text
 /// fᵢ(t) = (t − bᵢ) / max(bᵢ₊₁ − bᵢ, 1)
@@ -788,15 +830,15 @@ impl PiecewiseInterpolateSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` or any scale is nonfinite, or if a scale is
-    /// negative.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or nonfinite, or if the
+    /// starting value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(
         interpolation: Interpolation,
         initial_value: f64,
         boundaries_and_scales: BTreeMap<usize, f64>,
     ) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        validate_scales(&boundaries_and_scales)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        validate_scales(initial_value, &boundaries_and_scales)?;
         Ok(Self { interpolation, initial_value, boundaries_and_scales })
     }
 
@@ -825,7 +867,7 @@ impl Schedule for PiecewiseInterpolateSchedule {
             count,
             self.interpolation,
             self.initial_value,
-            self.boundaries_and_scales.iter().map(|(&boundary, &scale)| (boundary, scale)),
+            scaled_endpoints(self.initial_value, &self.boundaries_and_scales),
         )
     }
 }
@@ -850,8 +892,7 @@ impl Schedule for PiecewiseInterpolateSchedule {
 /// move both together.
 ///
 /// [`Self::with_division_factor`] changes `d` and [`Self::with_final_division_factor`] changes `D`. The schedule uses
-/// the same calculation as [`PiecewiseInterpolateSchedule`] with [`Interpolation::Linear`] and successive multipliers
-/// `d`, `1 / d` and `1 / D`.
+/// the same linear interpolation as [`PiecewiseInterpolateSchedule`] between its computed endpoints.
 ///
 /// # References
 ///
@@ -884,11 +925,11 @@ impl LinearOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `peak_value` is nonfinite or `transition_steps` is below
-    /// `4`, which leaves the default rising phase empty.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `peak_value` fails to stay finite in `f32`
+    /// or `transition_steps` is below `4`, which leaves the default rising phase empty.
     pub fn new(transition_steps: usize, peak_value: f64) -> Result<Self, OptimizerError> {
         validate_positive_steps("transition_steps", transition_steps)?;
-        validate_finite("peak_value", peak_value)?;
+        validate_finite_f32("peak_value", peak_value)?;
         Self {
             transition_steps,
             peak_value,
@@ -905,7 +946,7 @@ impl LinearOneCycleSchedule {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] unless the peak count falls strictly between zero and the start
-    /// of the final descent in `f32`.
+    /// of the final descent.
     pub fn with_start_fraction(mut self, start_fraction: f64) -> Result<Self, OptimizerError> {
         self.start_fraction = start_fraction;
         self.validate_phases()
@@ -916,7 +957,7 @@ impl LinearOneCycleSchedule {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] unless the new count falls strictly between the peak and the
-    /// end of the cycle in `f32`.
+    /// end of the cycle.
     pub fn with_final_fraction(mut self, final_fraction: f64) -> Result<Self, OptimizerError> {
         self.final_fraction = final_fraction;
         self.validate_phases()
@@ -929,7 +970,7 @@ impl LinearOneCycleSchedule {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] unless both fractions give distinct, increasing counts strictly
-    /// inside the cycle after rounding down and converting to `f32`.
+    /// inside the cycle after rounding down.
     pub fn with_fractions(mut self, start_fraction: f64, final_fraction: f64) -> Result<Self, OptimizerError> {
         self.start_fraction = start_fraction;
         self.final_fraction = final_fraction;
@@ -941,9 +982,11 @@ impl LinearOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] unless `division_factor` is positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] unless `division_factor` is positive and finite and
+    /// the resulting start and end values stay finite in `f32`.
     pub fn with_division_factor(mut self, division_factor: f64) -> Result<Self, OptimizerError> {
         validate_positive("division_factor", division_factor)?;
+        validate_cycle_values(self.peak_value, division_factor, self.final_division_factor)?;
         self.division_factor = division_factor;
         Ok(self)
     }
@@ -952,9 +995,11 @@ impl LinearOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] unless `final_division_factor` is positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] unless `final_division_factor` is positive and
+    /// finite and the resulting end value stays finite in `f32`.
     pub fn with_final_division_factor(mut self, final_division_factor: f64) -> Result<Self, OptimizerError> {
         validate_positive("final_division_factor", final_division_factor)?;
+        validate_cycle_values(self.peak_value, self.division_factor, final_division_factor)?;
         self.final_division_factor = final_division_factor;
         Ok(self)
     }
@@ -995,10 +1040,20 @@ impl LinearOneCycleSchedule {
         self.final_division_factor
     }
 
-    /// Checks that rounding both boundaries to whole steps leaves three nonempty phases in `f32`.
+    /// Checks that rounding both boundaries to whole steps leaves three nonempty phases.
     fn validate_phases(self) -> Result<Self, OptimizerError> {
-        let peak = validate_phase_step("start_fraction", self.start_fraction, 0, self.transition_steps)?;
-        validate_phase_step("final_fraction", self.final_fraction, peak, self.transition_steps)?;
+        let steps = self.transition_steps;
+        let start = phase_step("start_fraction", self.start_fraction, steps)?;
+        let final_descent = phase_step("final_fraction", self.final_fraction, steps)?;
+        if start == 0 || final_descent <= start || final_descent >= steps {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: format!(
+                    "`start_fraction` ({}) and `final_fraction` ({}) must give increasing steps within `(0, {steps})` \
+                     but gave `{start}` and `{final_descent}`",
+                    self.start_fraction, self.final_fraction,
+                ),
+            });
+        }
         Ok(self)
     }
 }
@@ -1006,14 +1061,15 @@ impl LinearOneCycleSchedule {
 impl Schedule for LinearOneCycleSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
         let steps = self.transition_steps as f64;
+        let initial_value = self.peak_value / self.division_factor;
         interpolate(
             count,
             Interpolation::Linear,
-            self.peak_value / self.division_factor,
+            initial_value,
             [
-                ((self.start_fraction * steps) as usize, self.division_factor),
-                ((self.final_fraction * steps) as usize, 1.0 / self.division_factor),
-                (self.transition_steps, 1.0 / self.final_division_factor),
+                ((self.start_fraction * steps) as usize, self.peak_value),
+                ((self.final_fraction * steps) as usize, initial_value),
+                (self.transition_steps, initial_value / self.final_division_factor),
             ],
         )
     }
@@ -1033,8 +1089,8 @@ impl Schedule for LinearOneCycleSchedule {
 /// ```
 ///
 /// For a phase from `t₀` to `t₁`, the elapsed fraction at count `t` is `φ = (t − t₀) / (t₁ − t₀)` and the value is
-/// `η(t₁) + (η(t₀) − η(t₁)) · (cos(π · φ) + 1) / 2`. This matches [`PiecewiseInterpolateSchedule`] with
-/// [`Interpolation::Cosine`] and successive multipliers `d` and `1 / (d · D)`.
+/// `η(t₁) + (η(t₀) − η(t₁)) · (cos(π · φ) + 1) / 2`. This uses the same cosine interpolation as
+/// [`PiecewiseInterpolateSchedule`] between its computed endpoints.
 ///
 /// [`Self::with_start_fraction`] changes the default `s = 0.3`. Both phases must span at least one step.
 /// [`Self::with_division_factor`] and [`Self::with_final_division_factor`] change the defaults `d = 25` and `D = 1e4`.
@@ -1067,13 +1123,13 @@ impl CosineOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `peak_value` is nonfinite or `transition_steps` is below
-    /// `4`, which leaves the default rising phase empty.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `peak_value` fails to stay finite in `f32`
+    /// or `transition_steps` is below `4`, which leaves the default rising phase empty.
     pub fn new(transition_steps: usize, peak_value: f64) -> Result<Self, OptimizerError> {
         validate_positive_steps("transition_steps", transition_steps)?;
-        validate_finite("peak_value", peak_value)?;
+        validate_finite_f32("peak_value", peak_value)?;
         let start_fraction = 0.3;
-        validate_phase_step("start_fraction", start_fraction, 0, transition_steps)?;
+        validate_peak_step(start_fraction, transition_steps)?;
         Ok(Self { transition_steps, peak_value, start_fraction, division_factor: 25.0, final_division_factor: 1e4 })
     }
 
@@ -1082,9 +1138,9 @@ impl CosineOneCycleSchedule {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] unless the peak count falls strictly inside the cycle after
-    /// conversion to `f32`.
+    /// rounding down.
     pub fn with_start_fraction(mut self, start_fraction: f64) -> Result<Self, OptimizerError> {
-        validate_phase_step("start_fraction", start_fraction, 0, self.transition_steps)?;
+        validate_peak_step(start_fraction, self.transition_steps)?;
         self.start_fraction = start_fraction;
         Ok(self)
     }
@@ -1094,9 +1150,11 @@ impl CosineOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] unless `division_factor` is positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] unless `division_factor` is positive and finite and
+    /// the resulting start and end values stay finite in `f32`.
     pub fn with_division_factor(mut self, division_factor: f64) -> Result<Self, OptimizerError> {
         validate_positive("division_factor", division_factor)?;
+        validate_cycle_values(self.peak_value, division_factor, self.final_division_factor)?;
         self.division_factor = division_factor;
         Ok(self)
     }
@@ -1105,9 +1163,11 @@ impl CosineOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] unless `final_division_factor` is positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] unless `final_division_factor` is positive and
+    /// finite and the resulting end value stays finite in `f32`.
     pub fn with_final_division_factor(mut self, final_division_factor: f64) -> Result<Self, OptimizerError> {
         validate_positive("final_division_factor", final_division_factor)?;
+        validate_cycle_values(self.peak_value, self.division_factor, final_division_factor)?;
         self.final_division_factor = final_division_factor;
         Ok(self)
     }
@@ -1145,13 +1205,14 @@ impl CosineOneCycleSchedule {
 
 impl Schedule for CosineOneCycleSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
+        let initial_value = self.peak_value / self.division_factor;
         interpolate(
             count,
             Interpolation::Cosine,
-            self.peak_value / self.division_factor,
+            initial_value,
             [
-                ((self.start_fraction * self.transition_steps as f64) as usize, self.division_factor),
-                (self.transition_steps, 1.0 / (self.division_factor * self.final_division_factor)),
+                ((self.start_fraction * self.transition_steps as f64) as usize, self.peak_value),
+                (self.transition_steps, initial_value / self.final_division_factor),
             ],
         )
     }
@@ -1206,8 +1267,8 @@ impl WarmupExponentialDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` or `peak_value` is nonfinite,
-    /// `transition_steps` is zero or `decay_rate` fails to stay positive and finite in `f32`. See
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_value` or `peak_value` fails to stay finite
+    /// in `f32`, `transition_steps` is zero or `decay_rate` fails to stay positive and finite in `f32`. See
     /// [`ExponentialDecaySchedule::new`].
     pub fn new(
         initial_value: f64,
@@ -1216,8 +1277,9 @@ impl WarmupExponentialDecaySchedule {
         transition_steps: usize,
         decay_rate: f64,
     ) -> Result<Self, OptimizerError> {
-        validate_finite("initial_value", initial_value)?;
-        let decay = ExponentialDecaySchedule::new(peak_value, transition_steps, decay_rate)?;
+        validate_finite_f32("initial_value", initial_value)?;
+        let decay =
+            ExponentialDecaySchedule::from_initial_value("peak_value", peak_value, transition_steps, decay_rate)?;
         Ok(Self { initial_value, warmup_steps, decay })
     }
 
@@ -1241,7 +1303,7 @@ impl WarmupExponentialDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` is nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `end_value` fails to stay finite in `f32`.
     pub fn with_end_value(mut self, end_value: f64) -> Result<Self, OptimizerError> {
         self.decay = self.decay.with_end_value(end_value)?;
         Ok(self)
@@ -1342,12 +1404,11 @@ impl SgdrSchedule {
 
 impl Schedule for SgdrSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
-        let mut value = self.cycles[0].value(step)?;
+        let mut value = self.cycles[0].value(count)?;
         let mut boundary = 0usize;
         for (previous, cycle) in self.cycles.iter().zip(&self.cycles[1..]) {
             boundary += previous.decay_steps;
-            value = join(step, value, boundary, cycle)?;
+            value = join(count, value, boundary, cycle)?;
         }
         Ok(value)
     }
@@ -1416,14 +1477,7 @@ impl<A: Schedule, B: Schedule> JoinedSchedule<A, B> {
 
 impl<A: Schedule, B: Schedule> Schedule for JoinedSchedule<A, B> {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = &convert_to(count, DataType::F32)?;
-        join(step, self.first.value(step)?, self.boundary, &self.second)
-    }
-}
-
-impl<Sc: Schedule> Schedule for &Sc {
-    fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        (*self).value(count)
+        join(count, self.first.value(count)?, self.boundary, &self.second)
     }
 }
 
@@ -1442,69 +1496,119 @@ fn weighted_sum<P: OptimizerValue>(weight: &P, first: f64, second: f64) -> Resul
 /// Interpolates directly between the endpoints with a cosine raised to `exponent`. This avoids dividing by the initial
 /// value, so a zero peak can still reach a nonzero end value.
 fn cosine_decay<P: OptimizerValue>(
-    step: &P,
+    elapsed: &P,
     decay_steps: usize,
     exponent: f64,
     initial_value: f64,
     end_value: f64,
 ) -> Result<P, OptimizerError> {
-    let decay_steps = step.fill_like(decay_steps as f64)?;
-    let count = step.min(&decay_steps)?;
-    let angle = Div::div(&Mul::mul(&step.fill_like(PI)?, &count)?, &decay_steps)?;
-    let one = step.fill_like(1f64)?;
-    let cosine = Mul::mul(&step.fill_like(0.5f64)?, &Add::add(&one, &angle.cos()?)?)?;
-    let factor = if exponent == 1.0 { cosine } else { cosine.pow(&step.fill_like(exponent)?)? };
-
+    let fraction = transition_fraction(elapsed, decay_steps)?;
+    let angle = Mul::mul(&fraction.fill_like(PI)?, &fraction)?;
+    let one = fraction.fill_like(1f32)?;
+    let cosine = Mul::mul(&fraction.fill_like(0.5f32)?, &Add::add(&one, &angle.cos()?)?)?;
+    let factor = if exponent == 1.0 { cosine } else { cosine.pow(&fraction.fill_like(exponent)?)? };
     weighted_sum(&factor, initial_value, end_value)
 }
 
-/// Interpolates between cumulative values in boundary order. Keeping only one interval at a time lets the one-cycle
-/// schedules pass fixed boundaries without allocating a map or a table of values.
+/// Interpolates between supplied endpoints in boundary order. The one-cycle schedules can pass fixed endpoints
+/// without allocating a map or table.
 fn interpolate<P: OptimizerValue>(
     count: &P,
     interpolation: Interpolation,
     initial_value: f64,
-    boundaries_and_scales: impl IntoIterator<Item = (usize, f64)>,
+    endpoints: impl IntoIterator<Item = (usize, f64)>,
 ) -> Result<P, OptimizerError> {
     let step = &convert_to(count, DataType::F32)?;
     let mut begin = 0usize;
-    let mut start = initial_value as f32;
-    let mut value = step.fill_like(start)?;
-    for (boundary, scale) in boundaries_and_scales {
-        let end = start * scale as f32;
-
-        // A boundary at zero scales the starting value immediately. Skip the empty interval to avoid dividing by zero.
+    let mut start = initial_value;
+    let mut value = step.fill_like(initial_value)?;
+    for (boundary, end) in endpoints {
+        // A boundary at zero scales the starting value immediately and leaves no interval to interpolate.
         if boundary > begin {
-            let lower = step.fill_like(begin as f64)?;
-            let elapsed = Sub::sub(step, &lower)?;
-            let size = boundary - begin;
+            let elapsed = elapsed_steps(count, begin)?;
+            let duration = boundary - begin;
             let interpolated = match interpolation {
-                Interpolation::Linear => {
-                    let fraction = Div::div(&elapsed, &step.fill_like(size as f64)?)?;
-                    Add::add(&Mul::mul(&step.fill_like(end - start)?, &fraction)?, &step.fill_like(start)?)?
-                }
-                Interpolation::Cosine => cosine_decay(&elapsed, size, 1.0, start as f64, end as f64)?,
+                Interpolation::Linear => weighted_sum(&transition_fraction(&elapsed, duration)?, end, start)?,
+                Interpolation::Cosine => cosine_decay(&elapsed, duration, 1.0, start, end)?,
             };
-
-            let reached = lower.compare(step, ComparisonDirection::LessThanOrEqual)?;
-            value = reached.select(&interpolated, &value)?;
+            value = reached_boundary(count, begin)?.select(&interpolated, &value)?;
         }
 
         begin = boundary;
         start = end;
     }
 
-    let after_last = step.fill_like(begin as f64)?.compare(step, ComparisonDirection::LessThanOrEqual)?;
-    Ok(after_last.select(&step.fill_like(start)?, &value)?)
+    Ok(reached_boundary(count, begin)?.select(&step.fill_like(start)?, &value)?)
 }
 
-/// Selects `next` from `boundary` onward. Both branches run even before the boundary, so clamp the local count to zero
-/// to keep the unused branch and its derivatives in range.
-fn join<P: OptimizerValue, Sc: Schedule>(step: &P, value: P, boundary: usize, next: &Sc) -> Result<P, OptimizerError> {
-    let boundary = step.fill_like(boundary as f64)?;
-    let elapsed = Sub::sub(step, &boundary)?.max(&step.fill_like(0f64)?)?;
-    let before = step.compare(&boundary, ComparisonDirection::LessThan)?;
-    Ok(before.select(&value, &next.value(&elapsed)?)?)
+/// Selects `next` from `boundary` onward, evaluating both schedules with nonnegative local counts.
+fn join<P: OptimizerValue, Sc: Schedule>(count: &P, value: P, boundary: usize, next: &Sc) -> Result<P, OptimizerError> {
+    let elapsed = elapsed_steps(count, boundary)?;
+    Ok(reached_boundary(count, boundary)?.select(&next.value(&elapsed)?, &value)?)
+}
+
+/// Computes the fraction elapsed in a continuous transition, capped at both endpoints.
+fn transition_fraction<P: OptimizerValue>(elapsed: &P, duration: usize) -> Result<P, OptimizerError> {
+    let elapsed = convert_to(elapsed, DataType::F32)?;
+    let duration = elapsed.fill_like(duration as f64)?;
+    let elapsed = elapsed.max(&elapsed.fill_like(0f32)?)?.min(&duration)?;
+    Ok(Div::div(&elapsed, &duration)?)
+}
+
+/// Computes the number of elapsed intervals in `f64`. For integer counts, divide before conversion to keep staircase
+/// transitions at exact whole-step boundaries.
+fn step_intervals<P: OptimizerValue>(elapsed: &P, duration: usize, staircase: bool) -> Result<P, OptimizerError> {
+    if staircase && elapsed.r#type().data_type().is_integer() {
+        let Some(duration) = step_boundary(elapsed, duration)? else {
+            return Ok(convert_to(elapsed, DataType::F64)?.fill_like(0f64)?);
+        };
+        return Ok(convert_to(&Div::div(elapsed, &duration)?, DataType::F64)?);
+    }
+
+    let elapsed = convert_to(elapsed, DataType::F64)?;
+    let intervals = Div::div(&elapsed, &elapsed.fill_like(duration as f64)?)?;
+    if staircase { Ok(intervals.floor()?) } else { Ok(intervals) }
+}
+
+/// Returns whether the count has reached a boundary, including a boundary at zero.
+fn reached_boundary<P: OptimizerValue>(count: &P, boundary: usize) -> Result<P, OptimizerError> {
+    match step_boundary(count, boundary)? {
+        Some(boundary) => Ok(count.compare(&boundary, ComparisonDirection::GreaterThanOrEqual)?),
+        None => Ok(count.compare(count, ComparisonDirection::LessThan)?),
+    }
+}
+
+/// Returns the nonnegative offset from a boundary. Clamp before subtraction so negative counts cannot underflow.
+fn elapsed_steps<P: OptimizerValue>(count: &P, boundary: usize) -> Result<P, OptimizerError> {
+    match step_boundary(count, boundary)? {
+        Some(boundary) => Ok(Sub::sub(&count.max(&boundary)?, &boundary)?),
+        None => Ok(count.fill_like(0i32)?),
+    }
+}
+
+/// Represents a host boundary in the count's type, or returns `None` when an integer count cannot reach it.
+fn step_boundary<P: OptimizerValue>(count: &P, boundary: usize) -> Result<Option<P>, OptimizerError> {
+    let data_type = count.r#type().data_type();
+    if data_type.is_integer() {
+        let value_bits = data_type.bit_width() - usize::from(data_type.is_signed());
+        if boundary as u128 >= 1u128 << value_bits {
+            return Ok(None);
+        }
+        Ok(Some(count.fill_like(boundary as u64)?))
+    } else {
+        Ok(Some(count.fill_like(boundary as f64)?))
+    }
+}
+
+/// Checks a value stored in the public `f32` result while preserving the argument name and original value.
+fn validate_finite_f32(name: &str, value: f64) -> Result<(), OptimizerError> {
+    validate_finite(name, value)?;
+    if !(value as f32).is_finite() {
+        return Err(OptimizerError::InvalidConfiguration {
+            message: format!("`{name}` must be finite in `f32` but got `{value}`"),
+        });
+    }
+    Ok(())
 }
 
 /// Rejects a base or exponent that becomes zero, negative or nonfinite at the `f32` precision used for evaluation.
@@ -1526,44 +1630,72 @@ fn validate_positive_steps(name: &str, steps: usize) -> Result<(), OptimizerErro
     Ok(())
 }
 
-/// Checks the multipliers in boundary order, rejecting the first negative or nonfinite scale.
-fn validate_scales(boundaries_and_scales: &BTreeMap<usize, f64>) -> Result<(), OptimizerError> {
-    for (boundary, scale) in boundaries_and_scales {
-        if !scale.is_finite() || *scale < 0.0 {
+/// Accumulates static multipliers before narrowing each endpoint to the result data type.
+fn scaled_endpoints(
+    initial_value: f64,
+    boundaries_and_scales: &BTreeMap<usize, f64>,
+) -> impl Iterator<Item = (usize, f64)> + '_ {
+    boundaries_and_scales.iter().scan(initial_value, |value, (&boundary, &scale)| {
+        *value *= scale;
+        Some((boundary, *value))
+    })
+}
+
+/// Checks the multipliers and the values they produce in boundary order.
+fn validate_scales(initial_value: f64, boundaries_and_scales: &BTreeMap<usize, f64>) -> Result<(), OptimizerError> {
+    for ((boundary, endpoint), &scale) in
+        scaled_endpoints(initial_value, boundaries_and_scales).zip(boundaries_and_scales.values())
+    {
+        if !scale.is_finite() || scale < 0.0 {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
                     "the scale at boundary `{boundary}` must be finite and non-negative but got `{scale}`",
                 ),
             });
         }
+        if !(endpoint as f32).is_finite() {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: format!("the value at boundary `{boundary}` must be finite in `f32` but got `{endpoint}`"),
+            });
+        }
     }
     Ok(())
 }
 
-/// Rounds a phase boundary down to a whole step. Check the order in `f32` because distinct integer counts can coincide
-/// at the precision used to select a phase.
-fn validate_phase_step(name: &str, fraction: f64, previous: usize, steps: usize) -> Result<usize, OptimizerError> {
+/// Checks the two endpoints derived from a one-cycle peak and its divisors.
+fn validate_cycle_values(peak: f64, division: f64, final_division: f64) -> Result<(), OptimizerError> {
+    let initial = peak / division;
+    validate_finite_f32("peak_value / division_factor", initial)?;
+    validate_finite_f32("peak_value / division_factor / final_division_factor", initial / final_division)
+}
+
+/// Checks the fractional input before rounding the phase boundary down to a whole step.
+fn phase_step(name: &str, fraction: f64, steps: usize) -> Result<usize, OptimizerError> {
     if !(0.0..=1.0).contains(&fraction) {
         return Err(OptimizerError::InvalidConfiguration {
             message: format!("`{name}` must be in `[0, 1]` but got `{fraction}`"),
         });
     }
+    Ok((fraction * steps as f64) as usize)
+}
 
-    let step = (fraction * steps as f64) as usize;
-    if step as f32 <= previous as f32 || step as f32 >= steps as f32 {
+/// Checks the two-phase cycle's peak, which must fall strictly between the start and end.
+fn validate_peak_step(fraction: f64, steps: usize) -> Result<(), OptimizerError> {
+    let step = phase_step("start_fraction", fraction, steps)?;
+    if step == 0 || step >= steps {
         return Err(OptimizerError::InvalidConfiguration {
             message: format!(
-                "`{name}` must give a step strictly between `{previous}` and `{steps}` in `f32` but got `{step}`",
+                "`start_fraction` (`{fraction}`) must give a step strictly within `(0, {steps})` but gave `{step}`",
             ),
         });
     }
-    Ok(step)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, Typed, differentiate_at};
+    use ryft_core::{Array, ArrayType, ProgramError, Typed, differentiate_at, trace};
 
     use crate::tests::assert_parity;
 
@@ -1585,6 +1717,13 @@ mod tests {
     fn test_f64_schedule_value() {
         // Optax 9ecde04b: `optax.constant_schedule(0.5)`.
         assert_eq!(values_at(&0.5f64, [0, 1, 100]), [0.5, 0.5, 0.5]);
+
+        let count = Array::scalar(0i32).unwrap();
+        assert!(matches!(
+            f64::NAN.value(&count),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`constant` must be finite but got `NaN`",
+        ));
     }
 
     #[test]
@@ -1604,9 +1743,9 @@ mod tests {
                 if message == "`initial_value` must be finite but got `NaN`",
         ));
         assert!(matches!(
-            LinearSchedule::new(1.0, f64::INFINITY, 4),
+            LinearSchedule::new(1.0, 1e40, 4),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`end_value` must be finite but got `inf`",
+                if message == format!("`end_value` must be finite in `f32` but got `{}`", 1e40),
         ));
         assert!(matches!(
             LinearSchedule::new(1.0, 0.0, 0),
@@ -1625,12 +1764,19 @@ mod tests {
     fn test_linear_schedule_value() {
         // Optax 9ecde04b: `optax.linear_schedule(1.0, 0.25, 4, transition_begin=2)`.
         let schedule = LinearSchedule::new(1.0, 0.25, 4).unwrap().with_transition_begin(2);
-        assert_eq!(values_at(&schedule, 0..9), [1.0, 1.0, 1.0, 0.8125, 0.625, 0.4375, 0.25, 0.25, 0.25]);
+        assert_eq!(values_at(&schedule, [0, 2, 4, 6, 8]), [1.0, 1.0, 0.625, 0.25, 0.25]);
 
         // Subtracting `1` from `1e-8` rounds to `-1` in `f32`. Reconstructing the start from that difference would give
         // zero.
         let warmup = LinearSchedule::new(1e-8, 1.0, 10).unwrap();
         assert_eq!(value_at(&warmup, 0), 1e-8);
+    }
+
+    #[test]
+    fn test_linear_schedule_value_large_transition_begin() {
+        let begin = (1 << 24) + 1;
+        let schedule = LinearSchedule::new(1.0, 0.0, 2).unwrap().with_transition_begin(begin as usize);
+        assert_eq!(values_at(&schedule, [begin - 1, begin, begin + 1, begin + 2]), [1.0, 1.0, 0.5, 0.0]);
     }
 
     #[test]
@@ -1659,6 +1805,10 @@ mod tests {
         assert!(matches!(
             CosineDecaySchedule::new(2.0, 10).unwrap().with_alpha(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
+        ));
+        assert!(matches!(
+            CosineDecaySchedule::new(2.0, 10).unwrap().with_alpha(f64::from(f32::MAX)),
+            Err(OptimizerError::InvalidConfiguration { message }) if message.contains("`alpha * initial_value`"),
         ));
     }
 
@@ -1932,6 +2082,40 @@ mod tests {
     }
 
     #[test]
+    fn test_exponential_decay_schedule_value_extreme_powers() {
+        let growing = ExponentialDecaySchedule::new(-1e-10, 1, 2.0).unwrap();
+        let expected = (-1e-10 * 2f64.powi(130)) as f32;
+        assert!((value_at(&growing, 130) / expected - 1.0).abs() < 1e-5);
+
+        let decaying = ExponentialDecaySchedule::new(1e30, 1, 0.5).unwrap();
+        let expected = (1e30 * 0.5f64.powi(170)) as f32;
+        assert!((value_at(&decaying, 170) / expected - 1.0).abs() < 1e-5);
+
+        let rate = 0.99999999f64;
+        let slow = ExponentialDecaySchedule::new(1.0, 1, rate).unwrap();
+        assert!((value_at(&slow, 13_000_000) - rate.powi(13_000_000) as f32).abs() < 1e-7);
+
+        let slow_from_max = ExponentialDecaySchedule::new(f64::from(f32::MAX), 1, rate).unwrap();
+        assert_eq!(value_at(&slow_from_max, 1), (f64::from(f32::MAX) * rate) as f32);
+
+        let near_max = ExponentialDecaySchedule::new(f64::from(f32::MAX) / 2.0, 1, 2.0).unwrap();
+        assert_eq!(values_at(&near_max, 0..3), [f32::MAX / 2.0, f32::MAX, f32::INFINITY]);
+
+        let wide_power = ExponentialDecaySchedule::new(f64::from(f32::MAX) * 2f64.powi(-130), 1, 2.0).unwrap();
+        assert_eq!(value_at(&wide_power, 130), f32::MAX);
+
+        let tiny = ExponentialDecaySchedule::new(f64::from_bits(1), 1, 2.0).unwrap();
+        assert_eq!(value_at(&tiny, 1074), 1.0);
+    }
+
+    #[test]
+    fn test_exponential_decay_schedule_value_large_staircase_boundary() {
+        let boundary = (1 << 24) + 3;
+        let schedule = ExponentialDecaySchedule::new(1.0, boundary as usize, 0.5).unwrap().with_staircase(true);
+        assert_eq!(values_at(&schedule, [boundary - 1, boundary, boundary + 1]), [1.0, 0.5, 0.5]);
+    }
+
+    #[test]
     fn test_exponential_decay_schedule_value_reference_points() {
         // Optax 9ecde04b: `optax.exponential_decay(1.0, 2, 0.5, transition_begin=1)`.
         const EXPONENTIAL_DECAY: [f32; 10] =
@@ -1988,6 +2172,13 @@ mod tests {
     }
 
     #[test]
+    fn test_piecewise_constant_schedule_value_large_boundary() {
+        let boundary = (1 << 24) + 1;
+        let schedule = PiecewiseConstantSchedule::new(1.0, BTreeMap::from([(boundary as usize, 0.5)])).unwrap();
+        assert_eq!(values_at(&schedule, [boundary - 1, boundary]), [1.0, 0.5]);
+    }
+
+    #[test]
     fn test_piecewise_constant_schedule_value_reference_points() {
         let boundaries_and_scales = BTreeMap::from([(2, 0.5), (5, 0.1), (7, 3.0)]);
 
@@ -2022,13 +2213,12 @@ mod tests {
         let boundaries_and_scales = BTreeMap::from([(4, 0.1), (8, 0.01)]);
         let schedule =
             PiecewiseInterpolateSchedule::new(Interpolation::Linear, 1.0, boundaries_and_scales.clone()).unwrap();
-        let (first, second, third) = (1.0f32, 0.1f32, 0.1f32 * 0.01f32);
         assert_eq!(value_at(&schedule, 0), 1.0);
-        assert_eq!(value_at(&schedule, 2), (second - first) * 0.5 + first);
-        assert_eq!(value_at(&schedule, 4), second);
-        assert_eq!(value_at(&schedule, 6), (third - second) * 0.5 + second);
-        assert_eq!(value_at(&schedule, 8), third);
-        assert_eq!(value_at(&schedule, 10), third);
+        assert_eq!(value_at(&schedule, 2), 0.55);
+        assert_eq!(value_at(&schedule, 4), 0.1);
+        assert_eq!(value_at(&schedule, 6), 0.0505);
+        assert_eq!(value_at(&schedule, 8), 0.001);
+        assert_eq!(value_at(&schedule, 10), 0.001);
 
         // The cosine weight on the starting value is `(1 + √0.5) / 2` at a quarter of the interval and `0.5` halfway
         // through.
@@ -2036,7 +2226,7 @@ mod tests {
         assert_eq!(value_at(&schedule, 0), 1.0);
         assert!((value_at(&schedule, 1) - (0.55 + 0.45 * 0.5f32.sqrt())).abs() <= f32::EPSILON);
         assert!((value_at(&schedule, 6) - 0.0505).abs() <= f32::EPSILON);
-        assert_eq!(value_at(&schedule, 9), third);
+        assert_eq!(value_at(&schedule, 9), 0.001);
 
         // The first scale applies at count zero, so interpolation starts at `2` even though the configured value is
         // `4`.
@@ -2044,6 +2234,31 @@ mod tests {
             PiecewiseInterpolateSchedule::new(Interpolation::Linear, 4.0, BTreeMap::from([(0, 0.5), (2, 2.0)]))
                 .unwrap();
         assert_eq!(values_at(&schedule, 0..3), [2.0, 3.0, 4.0]);
+
+        let constant = PiecewiseInterpolateSchedule::new(Interpolation::Linear, 3.0, BTreeMap::new()).unwrap();
+        assert_eq!(value_at(&constant, 7), 3.0);
+    }
+
+    #[test]
+    fn test_piecewise_interpolate_schedule_value_large_boundary() {
+        let boundary = (1 << 24) + 1;
+        let scales = BTreeMap::from([(boundary as usize, 1.0), (boundary as usize + 2, 0.0)]);
+        let schedule = PiecewiseInterpolateSchedule::new(Interpolation::Linear, 1.0, scales).unwrap();
+        assert_eq!(values_at(&schedule, [boundary - 1, boundary, boundary + 1, boundary + 2]), [1.0, 1.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn test_piecewise_interpolate_schedule_value_wide_scales() {
+        let scales = BTreeMap::from([(0, 1e40), (2, 1e-40)]);
+        let schedule = PiecewiseInterpolateSchedule::new(Interpolation::Linear, 1e-40, scales).unwrap();
+        assert_eq!(value_at(&schedule, 0), 1.0);
+        assert_eq!(value_at(&schedule, 2), 1e-40);
+
+        assert!(matches!(
+            PiecewiseInterpolateSchedule::new(Interpolation::Linear, 1e30, BTreeMap::from([(2, 1e10)])),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message.starts_with("the value at boundary `2` must be finite in `f32`"),
+        ));
     }
 
     #[test]
@@ -2087,6 +2302,10 @@ mod tests {
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`transition_steps` must be positive but got `0`",
         ));
+        assert!(matches!(
+            LinearOneCycleSchedule::new(3, 1.0),
+            Err(OptimizerError::InvalidConfiguration { message }) if message.ends_with("but gave `0` and `2`"),
+        ));
     }
 
     #[test]
@@ -2109,7 +2328,8 @@ mod tests {
         assert!(matches!(
             schedule.with_final_fraction(0.2),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`final_fraction` must give a step strictly between `3` and `10` in `f32` but got `2`",
+                if message == "`start_fraction` (0.3) and `final_fraction` (0.2) must give increasing steps within \
+                               `(0, 10)` but gave `3` and `2`",
         ));
     }
 
@@ -2123,8 +2343,17 @@ mod tests {
         assert!(matches!(
             schedule.with_fractions(0.3, 0.35),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`final_fraction` must give a step strictly between `3` and `10` in `f32` but got `3`",
+                if message == "`start_fraction` (0.3) and `final_fraction` (0.35) must give increasing steps within \
+                               `(0, 10)` but gave `3` and `3`",
         ));
+
+        let steps = 1usize << 25;
+        let peak = 1usize << 24;
+        let schedule = LinearOneCycleSchedule::new(steps, 1.0)
+            .unwrap()
+            .with_fractions(0.5, (peak + 1) as f64 / steps as f64)
+            .unwrap();
+        assert_eq!(values_at(&schedule, [peak as i32, peak as i32 + 1]), [1.0, 0.04]);
     }
 
     #[test]
@@ -2147,19 +2376,10 @@ mod tests {
 
     #[test]
     fn test_linear_one_cycle_schedule_value() {
-        // The default boundaries fall at counts `3`, `8` and `10`. Apply the factors `25`, `1 / 25` and `1e-4` in order
-        // so each intermediate product rounds in `f32`.
         let schedule = LinearOneCycleSchedule::new(10, 1.0).unwrap();
-        let initial = (1.0f64 / 25.0) as f32;
-        let peak = initial * 25.0;
-        let low = peak * (1.0f64 / 25.0) as f32;
-        let last = low * 1e-4f32;
-        assert_eq!(value_at(&schedule, 0), initial);
-        assert_eq!(value_at(&schedule, 3), peak);
-        assert_eq!(value_at(&schedule, 4), (low - peak) * 0.2 + peak);
-        assert_eq!(value_at(&schedule, 8), low);
-        assert_eq!(value_at(&schedule, 9), (last - low) * 0.5 + low);
-        assert_eq!(value_at(&schedule, 12), last);
+        assert_eq!(values_at(&schedule, [0, 3, 8, 10, 12]), [0.04, 1.0, 0.04, 4e-6, 4e-6]);
+        assert!((value_at(&schedule, 4) - 0.808).abs() < f32::EPSILON);
+        assert!((value_at(&schedule, 9) - 0.020002).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -2203,7 +2423,7 @@ mod tests {
         assert!(matches!(
             CosineOneCycleSchedule::new(3, 1.0),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`start_fraction` must give a step strictly between `0` and `3` in `f32` but got `0`",
+                if message == "`start_fraction` (`0.3`) must give a step strictly within `(0, 3)` but gave `0`",
         ));
     }
 
@@ -2215,7 +2435,7 @@ mod tests {
         assert!(matches!(
             schedule.with_start_fraction(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`start_fraction` must give a step strictly between `0` and `10` in `f32` but got `10`",
+                if message == "`start_fraction` (`1`) must give a step strictly within `(0, 10)` but gave `10`",
         ));
     }
 
@@ -2234,6 +2454,11 @@ mod tests {
             schedule.with_final_division_factor(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`final_division_factor` must be positive and finite but got `inf`",
+        ));
+        assert!(matches!(
+            CosineOneCycleSchedule::new(10, 1.0).unwrap().with_final_division_factor(1e-40),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message.contains("`peak_value / division_factor / final_division_factor` must be finite in `f32`"),
         ));
     }
 
@@ -2311,6 +2536,11 @@ mod tests {
             WarmupExponentialDecaySchedule::new(f64::NAN, 1.0, 2, 1, 0.5),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`initial_value` must be finite but got `NaN`",
+        ));
+        assert!(matches!(
+            WarmupExponentialDecaySchedule::new(0.0, f64::NAN, 2, 1, 0.5),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`peak_value` must be finite but got `NaN`",
         ));
     }
 
@@ -2419,6 +2649,17 @@ mod tests {
     }
 
     #[test]
+    fn test_sgdr_schedule_value_large_restart_boundary() {
+        let boundary = (1 << 24) + 1;
+        let schedule = SgdrSchedule::new(vec![
+            WarmupCosineDecaySchedule::new(1.0, 1.0, 0, boundary as usize).unwrap().with_end_value(1.0).unwrap(),
+            WarmupCosineDecaySchedule::new(0.0, 2.0, 2, 3).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(values_at(&schedule, [boundary - 1, boundary, boundary + 1, boundary + 2]), [1.0, 0.0, 1.0, 2.0]);
+    }
+
+    #[test]
     fn test_sgdr_schedule_value_reference_points() {
         let cycles = vec![
             WarmupCosineDecaySchedule::new(0.0, 1.0, 1, 4).unwrap(),
@@ -2448,6 +2689,9 @@ mod tests {
             .then(4, LinearSchedule::new(0.25, 0.0, 4).unwrap());
         assert_eq!(schedule.boundary(), 4);
         assert_eq!(values_at(&schedule, [0, 1, 2, 3, 4, 6]), [0.0, 0.5, 0.5, 0.5, 0.25, 0.125]);
+
+        let overlapping = JoinedSchedule::new(1.0, 2, 2.0).then(0, 3.0);
+        assert_eq!(values_at(&overlapping, [0, 1, 2]), [3.0, 3.0, 3.0]);
     }
 
     #[test]
@@ -2457,7 +2701,8 @@ mod tests {
 
         impl Schedule for SquareRootSchedule {
             fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-                Ok(Add::add(count, &count.fill_like(1f64)?)?.sqrt()?)
+                let count = convert_to(count, DataType::F32)?;
+                Ok(Add::add(&count, &count.fill_like(1f32)?)?.sqrt()?)
             }
         }
 
@@ -2469,6 +2714,29 @@ mod tests {
         assert_eq!(value, Array::scalar(0.5f32).unwrap());
         assert_eq!(derivative, Array::scalar(0f32).unwrap());
         assert_eq!(value_at(&schedule, 2), 1.0);
+    }
+
+    #[test]
+    fn test_joined_schedule_value_large_boundary() {
+        let boundary = (1 << 24) + 1;
+        let schedule = JoinedSchedule::new(1.0, boundary as usize, LinearSchedule::new(2.0, 4.0, 2).unwrap());
+        assert_eq!(values_at(&schedule, [boundary - 1, boundary, boundary + 1]), [1.0, 2.0, 3.0]);
+
+        let unreachable = JoinedSchedule::new(1.0, usize::MAX, 2.0);
+        assert_eq!(value_at(&unreachable, i32::MAX), 1.0);
+        assert_eq!(
+            unreachable.value(&Array::scalar(usize::MAX as u64).unwrap()).unwrap(),
+            Array::scalar(2f32).unwrap()
+        );
+
+        let (_, program) = trace(
+            |count| {
+                schedule.value(&count).map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
+            },
+            Array::scalar(0i32).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(program.interpret(Array::scalar(boundary + 1).unwrap()).unwrap(), Array::scalar(3f32).unwrap());
     }
 
     #[test]

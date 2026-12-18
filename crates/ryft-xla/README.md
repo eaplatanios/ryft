@@ -37,7 +37,7 @@ use ryft::{Array, ArrayType, Mul, ProgramError, Reduce};
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce_sum(&[0], None)
+    samples.mul(&samples)?.sum(&[0])
 }
 
 fn main() -> Result<(), Error> {
@@ -224,7 +224,7 @@ use ryft::xla::{ArrayTracer, trace_with_context};
 use ryft::{ArrayType, DataType, composite};
 
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_jvp(|x, dx| Ok((x.clone() * x.clone(), (x.clone() + x) * dx)));
+    .with_jvp(|x, dx| Ok((&x * &x, (&x + &x) * dx)));
 let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
 
 println!("{}", program.into_flat_program().jvp()?);
@@ -242,7 +242,7 @@ cotangent by `2 × x`. A VJP alone supports reverse mode only.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok((x.clone() + x) * dy));
+    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok((&x + &x) * dy));
 ```
 
 Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
@@ -250,7 +250,7 @@ outputs and their axes. For example, a batch of scalar squares can be computed b
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_batching(|x, axis, _| Ok((x.clone() * x, axis)));
+    .with_batching(|x, axis, _| Ok((&x * &x, axis)));
 ```
 
 Each rule sees the input structure you choose for the composite. A tuple or a derived structure can group inputs,
@@ -274,7 +274,7 @@ let program = trace_with_context(
         let (definition, x, finish) = square::prepare(&x)?;
         let jvp = context.trace_projected_jvp(&x, |x, dx| {
             calls.set(calls.get() + 1);
-            Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
+            Ok((&x * &x, (&x + &x) * dx))
         })?;
         let outputs = context.stage_kernel_with_jvp(&definition, &jvp, &[x.into_value()])?;
         finish(outputs.project_parameters::<ArrayType>()?)

@@ -14,8 +14,8 @@ use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Paramet
 use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Chain, Optimizer, OptimizerError, OptimizerValue, ScaleByRms, ScaleBySchedule, Schedule, Sgd,
-    UpdateArguments, apply_update, convert_to, increment_count, initial_count, statistic_data_type, validate_finite,
-    validate_floating_point, validate_parameters, validate_scalar, validate_structure,
+    UpdateArguments, apply_update, convert_to, increment_count, initial_count, statistic_data_type, statistic_type_for,
+    validate_finite, validate_floating_point, validate_parameters, validate_scalar, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -25,8 +25,8 @@ parameterized_state! {
     /// parameters. [`ScheduleFree`] stores `z` with the same structure `S` as the parameters. Paths in the base
     /// optimizer state `I` start with `$.base_optimizer_state`.
     ///
-    /// The first parameter determines the [statistic data type](crate#numerics) for the interpolation coefficient,
-    /// weight sum and maximum learning rate.
+    /// The interpolation coefficient, weight sum and maximum learning rate use `f64` if any parameter uses `f64` and
+    /// `f32` otherwise. Restored states retain their stored precision and coefficient.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
         /// Weight `β₁` of the average in the training parameters, stored as a rank-0 array at `$.b1`.
@@ -105,6 +105,7 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
     /// also propagate.
     pub fn evaluation_parameters(&self, parameters: &S) -> Result<S, OptimizerError> {
         validate_parameters(&self.z, parameters)?;
+        validate_scalar("beta1", self.beta1())?;
         let leaves = parameters
             .parameters()
             .zip(self.z.parameters())
@@ -145,6 +146,8 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
 ///
 /// The running maximum `γₜᵐᵃˣ` starts at zero and stays fixed when the learning rate falls. The exponent `r` determines
 /// how that maximum weights each new iterate. While the total weight is zero, `cₜ = 0` and the average stays fixed.
+/// A negative exponent gives zero weight until the first positive rate, avoiding an infinite initial weight. An
+/// exponent of zero weights all iterates equally.
 ///
 /// The interpolation coefficient `β₁` sets the contribution of the average to the next training parameters. The
 /// defaults are `β₁ = 0.9` and `r = 2`. Set them with [`Self::with_beta1`] and
@@ -168,6 +171,8 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
 /// ```
 ///
 /// AdamW starts with `v₀ = 0` and defaults to `β₂ = 0.999` and `ε = 1e-8`. Both base optimizers default to `λ = 0`.
+/// The interpolation already carries information from earlier iterates, so neither base rule adds separate first
+/// moment momentum.
 ///
 /// # References
 ///
@@ -199,7 +204,9 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
     }
 
     /// Sets the weight `β₁` of the average in the training parameters. At `1`, training uses the average directly.
-    /// Recovering the average for evaluation requires dividing by `β₁`, so the weight must be positive.
+    /// Recovering the average for evaluation requires dividing by `β₁`, so the weight must be positive. Initialization
+    /// rejects a weight that rounds to zero in any parameter's statistic precision. Very small weights amplify rounding
+    /// errors in the stored parameters.
     ///
     /// # Errors
     ///
@@ -215,7 +222,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
     }
 
     /// Sets the exponent applied to the running maximum learning rate to weight each iterate. The default of `2`
-    /// weights each iterate by the square of that maximum.
+    /// weights each iterate by the square of that maximum. A negative exponent assigns zero weight while the maximum
+    /// is zero.
     ///
     /// # Errors
     ///
@@ -286,9 +294,8 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
-        let sgd = self.base_optimizer.second().clone();
-        let decay = self.base_optimizer.first().clone().with_rate(weight_decay)?;
-        self.base_optimizer = Chain::new(decay, sgd);
+        let (decay, sgd) = self.base_optimizer.into_parts();
+        self.base_optimizer = Chain::new(decay.with_rate(weight_decay)?, sgd);
         Ok(self)
     }
 }
@@ -320,9 +327,9 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
-        let rms = self.base_optimizer.first().first().clone().with_decay(beta2)?;
-        self.base_optimizer =
-            Chain::new(rms, self.base_optimizer.first().second().clone()).then(self.base_optimizer.second().clone());
+        let (direction, learning_rate) = self.base_optimizer.into_parts();
+        let (rms, decay) = direction.into_parts();
+        self.base_optimizer = Chain::new(rms.with_named_decay("beta2", beta2)?, decay).then(learning_rate);
         Ok(self)
     }
 
@@ -332,9 +339,9 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
-        let rms = self.base_optimizer.first().first().clone().with_epsilon(epsilon)?;
-        self.base_optimizer =
-            Chain::new(rms, self.base_optimizer.first().second().clone()).then(self.base_optimizer.second().clone());
+        let (direction, learning_rate) = self.base_optimizer.into_parts();
+        let (rms, decay) = direction.into_parts();
+        self.base_optimizer = Chain::new(rms.with_epsilon(epsilon)?, decay).then(learning_rate);
         Ok(self)
     }
 
@@ -344,9 +351,9 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
-        let decay = self.base_optimizer.first().second().clone().with_rate(weight_decay)?;
-        self.base_optimizer =
-            Chain::new(self.base_optimizer.first().first().clone(), decay).then(self.base_optimizer.second().clone());
+        let (direction, learning_rate) = self.base_optimizer.into_parts();
+        let (rms, decay) = direction.into_parts();
+        self.base_optimizer = Chain::new(rms, decay.with_rate(weight_decay)?).then(learning_rate);
         Ok(self)
     }
 }
@@ -356,14 +363,20 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("ScheduleFree", parameters)?;
-        let data_type = statistic_data_type(parameters.parameters().next().unwrap().r#type().data_type());
+        let data_type = statistic_type_for(parameters);
         let scalar = convert_to(&count, data_type)?;
         let z = parameters
             .parameters()
             .map(|parameter| {
-                convert_to(parameter, self.state_data_type.unwrap_or_else(|| parameter.r#type().data_type()))
+                let parameter_type = parameter.r#type().data_type();
+                if parameter_type != DataType::F64 && self.beta1 as f32 == 0.0 {
+                    return Err(OptimizerError::InvalidConfiguration {
+                        message: format!("`beta1` must remain positive in `f32` but got `{}`", self.beta1),
+                    });
+                }
+                Ok(convert_to(parameter, self.state_data_type.unwrap_or(parameter_type))?)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, OptimizerError>>()?;
 
         Ok(ScheduleFreeState {
             b1: scalar.fill_like(self.beta1)?,
@@ -383,16 +396,29 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let paths = validate_parameters(&gradients, parameters)?;
-        validate_structure("z", &paths, &state.z)?;
+        validate_statistics("z", &paths, &state.z, parameters)?;
+        validate_scalar("beta1", &state.b1)?;
+        validate_scalar("weight_sum", &state.weight_sum)?;
+        validate_scalar("maximum_learning_rate", &state.maximum_learning_rate)?;
 
         let ScheduleFreeState { b1: beta1, weight_sum, step_count, maximum_learning_rate, base_optimizer_state, z } =
             state;
         let data_type = maximum_learning_rate.r#type().data_type();
+        let next_step_count = increment_count(&step_count)?;
         let learning_rate = self.learning_rate.value(&step_count)?;
         validate_scalar("learning_rate", &learning_rate)?;
         let learning_rate = convert_to(&learning_rate, data_type)?;
         let maximum_learning_rate = maximum_learning_rate.max(&learning_rate)?;
-        let weight = maximum_learning_rate.pow(&maximum_learning_rate.fill_like(self.weight_learning_rate_power)?)?;
+        let power = maximum_learning_rate.fill_like(self.weight_learning_rate_power)?;
+        let weight = if self.weight_learning_rate_power < 0.0 {
+            // Before the first positive learning rate, exclude the iterate without raising zero to a negative power.
+            let zero = maximum_learning_rate.fill_like(0f64)?;
+            let waiting = maximum_learning_rate.compare(&zero, ComparisonDirection::Equal)?;
+            let rate = waiting.select(&maximum_learning_rate.fill_like(1f64)?, &maximum_learning_rate)?;
+            waiting.select(&zero, &rate.pow(&power)?)?
+        } else {
+            maximum_learning_rate.pow(&power)?
+        };
         let next_weight_sum = Add::add(&weight_sum, &weight)?;
 
         // Warmup can start with zero total weight. Avoid division by zero even when differentiating the update.
@@ -400,6 +426,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         let denominator = empty.select(&next_weight_sum.fill_like(1f64)?, &next_weight_sum)?;
         let ratio = Div::div(&weight, &denominator)?;
         let nan = weight.fill_like(f64::NAN)?;
+
         // An indeterminate ratio such as infinity divided by infinity gets zero weight. Preserve NaNs in the inputs.
         let ratio = is_nan(&ratio)?.select(&ratio.fill_like(0f64)?, &ratio)?;
         let coefficient = is_nan(&weight)?.or(&is_nan(&next_weight_sum)?)?.select(&nan, &ratio)?;
@@ -407,6 +434,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         let (base_updates, base_optimizer_state) =
             self.base_optimizer.update(gradients, base_optimizer_state, parameters, arguments)?;
 
+        validate_statistics("base_updates", &paths, &base_updates, parameters)?;
         let structure = base_updates.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut iterates = Vec::with_capacity(paths.len());
@@ -415,7 +443,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
         {
             let update_type = base_update.r#type().data_type();
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
-            let next_z = apply_update(&previous_z, &base_update)?;
+            let stored_z = apply_update(&previous_z, &base_update)?;
             let y = convert_to(parameter, statistic_type)?;
             let beta1 = convert_to(&beta1, statistic_type)?;
             let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, &beta1)?;
@@ -424,21 +452,21 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
             // Recover the previous average from the training parameters and the stored iterate. This saves a full copy
             // of the parameters in the optimizer state.
             let previous_x = interpolate_back(&y, &convert_to(&previous_z, statistic_type)?, &beta1)?;
-            let z_next = convert_to(&next_z, statistic_type)?;
+            let next_z = convert_to(&stored_z, statistic_type)?;
             let x = Add::add(
                 &Mul::mul(&Sub::sub(&coefficient.fill_like(1f64)?, &coefficient)?, &previous_x)?,
-                &Mul::mul(&coefficient, &z_next)?,
+                &Mul::mul(&coefficient, &next_z)?,
             )?;
-            let new_y = Add::add(&Mul::mul(&beta1, &x)?, &Mul::mul(&one_minus_beta1, &z_next)?)?;
+            let new_y = Add::add(&Mul::mul(&beta1, &x)?, &Mul::mul(&one_minus_beta1, &next_z)?)?;
 
             updates.push(convert_to(&Sub::sub(&new_y, &y)?, update_type)?);
-            iterates.push(next_z);
+            iterates.push(stored_z);
         }
 
         let state = ScheduleFreeState {
             b1: beta1,
             weight_sum: next_weight_sum,
-            step_count: increment_count(&step_count)?,
+            step_count: next_step_count,
             maximum_learning_rate,
             base_optimizer_state,
             z: S::from_parameters(structure.clone(), iterates)?,
@@ -457,8 +485,14 @@ pub type ScheduleFreeAdamW<Sc = f64> =
 /// Recovers the weighted average `(y − (1 − β₁) · z) / β₁` from the training parameter `y`, base iterate `z` and rank-0
 /// interpolation coefficient `beta1`.
 fn interpolate_back<P: OptimizerValue>(y: &P, z: &P, beta1: &P) -> Result<P, OptimizerError> {
-    let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, beta1)?;
-    Ok(Div::div(&Sub::sub(y, &Mul::mul(&one_minus_beta1, z)?)?, beta1)?)
+    // When `β₁` is small, `1 − β₁` can round to one. Subtract the nearby iterates first so identical training
+    // and base values survive recovery exactly. Use the direct form at larger weights to avoid an overflowing
+    // difference between iterates of opposite signs.
+    let small = beta1.compare(&beta1.fill_like(0.5f64)?, ComparisonDirection::LessThan)?;
+    let complement = Sub::sub(&beta1.fill_like(1f64)?, beta1)?;
+    let offset = small.select(z, &Mul::mul(&complement, z)?)?;
+    let quotient = Div::div(&Sub::sub(y, &offset)?, beta1)?;
+    Ok(small.select(&Add::add(z, &quotient)?, &quotient)?)
 }
 
 /// Returns a Boolean array indicating which elements of `value` are NaN.
@@ -479,13 +513,6 @@ mod tests {
     use crate::{LinearSchedule, Scale, apply_updates};
 
     use super::*;
-
-    /// Asserts that every element of `actual` is within `1e-5` of the corresponding element of `expected`.
-    fn assert_close(actual: &Array, expected: &[f32]) {
-        let actual = actual.elements::<f32>().unwrap();
-        assert_eq!(actual.len(), expected.len());
-        assert!(actual.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-5), "{actual:?}");
-    }
 
     /// Returns the updates of `optimizer` for [`PARITY_GRADIENTS`] and the evaluation parameters after each update.
     fn schedule_free_parity_updates<O: Optimizer<Array>, Sc: Schedule>(
@@ -511,20 +538,31 @@ mod tests {
         let optimizer = ScheduleFree::sgd(1.0);
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = optimizer.initialize(&parameters).unwrap();
+
         let (updates, state) = optimizer
             .update(vec![Array::scalar(2.0f32).unwrap()], state, &parameters, &UpdateArguments::new())
             .unwrap();
         let parameters = apply_updates(parameters, updates).unwrap();
+
         let (updates, state) = optimizer
             .update(vec![Array::scalar(1.0f32).unwrap()], state, &parameters, &UpdateArguments::new())
             .unwrap();
         let parameters = apply_updates(parameters, updates).unwrap();
-        assert_close(&state.evaluation_parameters(&parameters).unwrap()[0], &[-1.5]);
+        assert_parity(&[state.evaluation_parameters(&parameters).unwrap()[0].elements::<f32>().unwrap()], &[[-1.5]]);
         assert!(matches!(
             state.evaluation_parameters(&Vec::new()),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `parameters` to be 1 but got 0",
         ));
+    }
+
+    #[test]
+    fn test_schedule_free_state_evaluation_parameters_small_beta1() {
+        // The complement of this weight rounds to one in `f32`. Recovery must still preserve identical iterates.
+        let optimizer = ScheduleFree::sgd(0.1).with_beta1(1e-8).unwrap();
+        let parameter = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        assert_eq!(state.evaluation_parameters(&parameter), Ok(parameter.clone()));
     }
 
     #[test]
@@ -605,7 +643,7 @@ mod tests {
         assert!(matches!(
             ScheduleFree::adamw(0.0025).with_beta2(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`decay` must be in `[0, 1)` but got `1`",
+                if message == "`beta2` must be in `[0, 1)` but got `1`",
         ));
     }
 
@@ -636,9 +674,24 @@ mod tests {
                 "$.z[\"weights\"]",
             ],
         );
+
         let state = ScheduleFree::sgd(1.0).initialize(&vec![Array::scalar(2.0f32).unwrap()]).unwrap();
         assert_eq!(state.step_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.z(), &vec![Array::scalar(2.0f32).unwrap()]);
+
+        let parameters = (Array::scalar(1f32).unwrap(), Array::scalar(1f64).unwrap());
+
+        let state = ScheduleFree::sgd(1.0).initialize(&parameters).unwrap();
+        assert_eq!(state.weight_sum(), &Array::scalar(0f64).unwrap());
+        assert_eq!(state.beta1(), &Array::scalar(0.9f64).unwrap());
+
+        // A narrow parameter still needs a nonzero divisor when the shared coefficient is wide.
+        let optimizer = ScheduleFree::sgd(1.0).with_beta1(1e-50).unwrap();
+        assert!(matches!(
+            optimizer.initialize(&parameters),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!("`beta1` must remain positive in `f32` but got `{}`", 1e-50),
+        ));
     }
 
     #[test]
@@ -652,14 +705,16 @@ mod tests {
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let arguments = UpdateArguments::new();
         let state = optimizer.initialize(&parameters).unwrap();
+
         let (updates, state) =
             optimizer.update(vec![Array::scalar(2.0f32).unwrap()], state, &parameters, &arguments).unwrap();
-        assert_close(&updates[0], &[-2.0]);
+        assert_parity(&[updates[0].elements::<f32>().unwrap()], &[[-2.0]]);
         assert_eq!(state.weight_sum(), &Array::scalar(1.0f32).unwrap());
         let parameters = apply_updates(parameters, updates).unwrap();
+
         let (updates, state) =
             optimizer.update(vec![Array::scalar(1.0f32).unwrap()], state, &parameters, &arguments).unwrap();
-        assert_close(&updates[0], &[-0.55]);
+        assert_parity(&[updates[0].elements::<f32>().unwrap()], &[[-0.55]]);
         assert_eq!(state.z(), &vec![Array::scalar(-2.0f32).unwrap()]);
         assert_eq!(state.step_count(), &Array::scalar(3i32).unwrap());
         assert_eq!(state.maximum_learning_rate(), &Array::scalar(1.0f32).unwrap());
@@ -674,6 +729,7 @@ mod tests {
         let parameter = Array::scalar(1f32).unwrap();
         let state = optimizer.initialize(&parameter).unwrap();
         let gradient = Array::scalar(2f32).unwrap();
+
         let (update, state) = optimizer.update(gradient, state, &parameter, &UpdateArguments::new()).unwrap();
         assert_eq!(state.base_optimizer_state().1.learning_rate().count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.z(), &Array::scalar(-1f32).unwrap());
@@ -684,9 +740,46 @@ mod tests {
     }
 
     #[test]
+    fn test_schedule_free_update_negative_weight_power() {
+        let schedule = LinearSchedule::new(0.0, 1.0, 1).unwrap().with_transition_begin(1);
+        let optimizer = ScheduleFree::sgd(schedule).with_weight_learning_rate_power(-1.0).unwrap();
+        let zero = Array::scalar(0f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&zero).unwrap();
+
+        // The zero rate at step one must not give the first iterate infinite weight.
+        let (_, state) = optimizer.update(zero.clone(), state, &zero, &arguments).unwrap();
+        assert_eq!(state.weight_sum(), &zero);
+
+        let (_, state) = optimizer.update(zero.clone(), state, &zero, &arguments).unwrap();
+        assert_eq!(state.weight_sum(), &Array::scalar(1f32).unwrap());
+    }
+
+    #[test]
+    fn test_schedule_free_update_non_finite_weights() {
+        let optimizer = ScheduleFree::sgd(1.0);
+        let parameter = Array::scalar(1f32).unwrap();
+        let mut state = optimizer.initialize(&parameter).unwrap();
+        state.weight_sum = Array::scalar(f32::NAN).unwrap();
+        let (update, _) = optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert!(update.elements::<f32>().unwrap()[0].is_nan());
+
+        // An overflowing weight produces an indeterminate ratio. The wrapper keeps the previous average.
+        let optimizer = ScheduleFree::new(Scale::new(-1.0).unwrap(), 2.0)
+            .with_weight_learning_rate_power(200.0)
+            .unwrap()
+            .with_beta1(0.5)
+            .unwrap();
+        let state = optimizer.initialize(&parameter).unwrap();
+        let (update, state) = optimizer.update(parameter.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(state.weight_sum(), &Array::scalar(f32::INFINITY).unwrap());
+        assert_eq!(update, Array::scalar(-0.5f32).unwrap());
+    }
+
+    #[test]
     fn test_schedule_free_update_arguments() {
         let optimizer = ScheduleFree::new(ArgumentProbe, 1.0);
-        assert_close(&argument_probe_update(&optimizer), &[11.5]);
+        assert_parity(&[argument_probe_update(&optimizer).elements::<f32>().unwrap()], &[[11.5]]);
     }
 
     #[test]
@@ -737,11 +830,7 @@ mod tests {
             [0.3850734, -1.0428851, 2.0785096, 0.9778434, -0.5346948, 0.19420913, -2.0167565, 1.3819021, 0.64896727],
         ];
 
-        let optimizer = ScheduleFree::sgd(LinearSchedule::new(0.0, 0.5, 2).unwrap())
-            .with_beta1(0.9)
-            .unwrap()
-            .with_weight_decay(0.01)
-            .unwrap();
+        let optimizer = ScheduleFree::sgd(LinearSchedule::new(0.0, 0.5, 2).unwrap()).with_weight_decay(0.01).unwrap();
         let (updates, evaluation_parameters) = schedule_free_parity_updates(&optimizer);
         assert_parity(&updates, &SGD);
         assert_parity(&evaluation_parameters, &SGD_EVALUATION);
@@ -791,15 +880,7 @@ mod tests {
             [0.39607123, -1.0428911, 2.0756073, 0.99057424, -0.535738, 0.22757247, -2.0381267, 1.4410149, 0.7070889],
         ];
 
-        let optimizer = ScheduleFree::adamw(LinearSchedule::new(0.0, 0.1, 2).unwrap())
-            .with_beta1(0.9)
-            .unwrap()
-            .with_beta2(0.999)
-            .unwrap()
-            .with_epsilon(1e-8)
-            .unwrap()
-            .with_weight_decay(0.01)
-            .unwrap();
+        let optimizer = ScheduleFree::adamw(LinearSchedule::new(0.0, 0.1, 2).unwrap()).with_weight_decay(0.01).unwrap();
         let (updates, evaluation_parameters) = schedule_free_parity_updates(&optimizer);
         assert_parity(&updates, &ADAMW);
         assert_parity(&evaluation_parameters, &ADAMW_EVALUATION);
