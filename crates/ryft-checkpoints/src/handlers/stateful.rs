@@ -7,7 +7,7 @@
 //! Implement [`StatefulCheckpointable`] to choose what to save, how to write it to the directory Ryft provides and
 //! how to read it back into an existing object. [`StatefulHandler`] implements [`CheckpointableSaver`] and
 //! [`CheckpointableLoader`] by calling the object's [`save`](StatefulCheckpointable::save) and
-//! [`load`](StatefulCheckpointable::load) methods.
+//! [`load`](StatefulCheckpointable::load) functions.
 //!
 //! If each process reads a different shard of the dataset, use [`StatefulHandler::per_process`] so each loader saves
 //! its cursor in a separate directory. A [subset of processes](MultiprocessingOptions::with_participants) saves only

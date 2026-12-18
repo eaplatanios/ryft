@@ -77,12 +77,15 @@ impl Nvfp4OuterScale {
     /// Returns [`CodecError::InvalidValue`] unless `amax` is finite and nonnegative and `denominator` is finite and
     /// positive. The same error applies if the outer scale or the reciprocal of the encoder factor overflows.
     pub fn for_weights(amax: f32, denominator: f32) -> Result<Self, CodecError> {
-        if !amax.is_finite() || amax < 0.0 || !denominator.is_finite() || denominator <= 0.0 {
+        if !amax.is_finite() || amax < 0.0 {
             return Err(CodecError::InvalidValue {
-                message: format!(
-                    "NVFP4 weight outer scales need a finite non-negative `amax` and a finite positive denominator \
-                     but got {amax} and {denominator}",
-                ),
+                message: format!("expected a finite, non-negative NVFP4 `amax` but got {amax}"),
+            });
+        }
+
+        if !denominator.is_finite() || denominator <= 0.0 {
+            return Err(CodecError::InvalidValue {
+                message: format!("expected a finite, positive NVFP4 `denominator` but got {denominator}"),
             });
         }
 
@@ -93,7 +96,7 @@ impl Nvfp4OuterScale {
         let decoder_scale = 1.0 / encoder_scale;
         if !scale.is_finite() || !decoder_scale.is_finite() {
             return Err(CodecError::InvalidValue {
-                message: "NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
+                message: "the NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
             });
         }
 
@@ -148,7 +151,7 @@ pub fn encode_nvfp4(
     }
 
     if !outer_scale.scale.is_finite() {
-        return Err(CodecError::InvalidValue { message: "NVFP4 outer scale must be finite".to_string() });
+        return Err(CodecError::InvalidValue { message: "the NVFP4 outer scale must be finite".to_string() });
     }
 
     // Skip the reconstruction and reduction when only the target of 6 is in use.
@@ -164,7 +167,7 @@ pub fn encode_nvfp4(
         for (index, &value) in block.iter().enumerate() {
             // An overflowing scale product gives a zero reciprocal. Multiplying infinity by it produces NaN.
             let element = f4e2m1fn::from_f32(value * inverse)
-                .map_err(|_| CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() })?;
+                .map_err(|_| CodecError::InvalidValue { message: "cannot encode NaN values in NVFP4".to_string() })?;
             codes[index] = element.to_bits();
             if compare_errors {
                 errors[index] = ((element.to_f32() * scale_value) * outer_scale.scale - value).abs();
@@ -236,7 +239,7 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
 
     if !outer_scale.is_finite() || outer_scale < 0.0 {
         return Err(CodecError::InvalidValue {
-            message: format!("NVFP4 outer scale must be finite and non-negative but got {outer_scale}"),
+            message: format!("the NVFP4 outer scale must be finite and non-negative but got {outer_scale}"),
         });
     }
 
@@ -244,8 +247,9 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
     for (block, &scale_byte) in packed.as_chunks::<{ NVFP4_BLOCK_SIZE / 2 }>().0.iter().zip(block_scales) {
         let scale = E4M3_VALUES[scale_byte as usize];
         if !scale.is_finite() || scale.is_sign_negative() {
+            let reason = if scale.is_nan() { "encodes NaN" } else { "has its sign bit set" };
             return Err(CodecError::InvalidEncoding {
-                message: format!("NVFP4 block scale byte {scale_byte:#04x} is negative or not finite"),
+                message: format!("the NVFP4 block scale byte `{scale_byte:#04x}` {reason}"),
             });
         }
 
@@ -298,17 +302,13 @@ mod tests {
         assert_eq!(
             Nvfp4OuterScale::for_weights(-1.0, 2688.0),
             Err(CodecError::InvalidValue {
-                message: "NVFP4 weight outer scales need a finite non-negative `amax` and a finite positive \
-                          denominator but got -1 and 2688"
-                    .to_string(),
+                message: "expected a finite, non-negative NVFP4 `amax` but got -1".to_string(),
             }),
         );
         assert_eq!(
             Nvfp4OuterScale::for_weights(1.0, 0.0),
             Err(CodecError::InvalidValue {
-                message: "NVFP4 weight outer scales need a finite non-negative `amax` and a finite positive \
-                          denominator but got 1 and 0"
-                    .to_string(),
+                message: "expected a finite, positive NVFP4 `denominator` but got 0".to_string(),
             }),
         );
 
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(
             Nvfp4OuterScale::for_weights(f32::MAX, 0.5),
             Err(CodecError::InvalidValue {
-                message: "NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
+                message: "the NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
             }),
         );
     }
@@ -355,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             encode_nvfp4(&[f32::NAN; 16], outer_scale, Nvfp4ScaleSelection::Six),
-            Err(CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() }),
+            Err(CodecError::InvalidValue { message: "cannot encode NaN values in NVFP4".to_string() }),
         );
     }
 
@@ -370,14 +370,14 @@ mod tests {
         let scale = Nvfp4OuterScale::for_activations(&values);
         assert_eq!(
             encode_nvfp4(&values, scale, Nvfp4ScaleSelection::FourOverSix),
-            Err(CodecError::InvalidValue { message: "NVFP4 outer scale must be finite".to_string() }),
+            Err(CodecError::InvalidValue { message: "the NVFP4 outer scale must be finite".to_string() }),
         );
 
         // The scale product overflows, so the encoder multiplies infinity by zero and must reject the resulting NaN.
         let scale = Nvfp4OuterScale::for_weights(1e38, 1.0).unwrap();
         assert_eq!(
             encode_nvfp4(&values, scale, Nvfp4ScaleSelection::Six),
-            Err(CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() }),
+            Err(CodecError::InvalidValue { message: "cannot encode NaN values in NVFP4".to_string() }),
         );
     }
 
@@ -441,20 +441,18 @@ mod tests {
         assert_eq!(
             decode_nvfp4(&packed, &[0xb8], 0.5),
             Err(CodecError::InvalidEncoding {
-                message: "NVFP4 block scale byte 0xb8 is negative or not finite".to_string(),
+                message: "the NVFP4 block scale byte `0xb8` has its sign bit set".to_string(),
             }),
         );
         assert_eq!(
             decode_nvfp4(&packed, &[0x7f], 0.5),
-            Err(CodecError::InvalidEncoding {
-                message: "NVFP4 block scale byte 0x7f is negative or not finite".to_string(),
-            }),
+            Err(CodecError::InvalidEncoding { message: "the NVFP4 block scale byte `0x7f` encodes NaN".to_string() }),
         );
 
         assert_eq!(
             decode_nvfp4(&packed, &[0x38], f32::INFINITY),
             Err(CodecError::InvalidValue {
-                message: "NVFP4 outer scale must be finite and non-negative but got inf".to_string(),
+                message: "the NVFP4 outer scale must be finite and non-negative but got inf".to_string(),
             }),
         );
     }

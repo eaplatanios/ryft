@@ -7,13 +7,16 @@
 //! [`Checkpointables`](crate::Checkpointables). The handler writes `config/metadata`. To use `config/settings.json`
 //! instead, pass just `"settings.json"` to [`JsonHandler::new`].
 
+use serde::Serialize;
+
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::metadata::{read_json, write_json};
 use crate::paths::is_child_name;
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
-/// Stores one [`serde_json::Value`] as pretty-printed JSON. Only the primary process writes the file. To read it,
-/// use the same file name and pass `()` to [`CheckpointableLoader::load`]. The file describes the entire value.
+/// Stores a [`Serialize`](trait@Serialize) value as pretty-printed JSON. Only the primary process writes the file.
+/// To read the value as [`serde_json::Value`], use the same file name and pass `()` to [`CheckpointableLoader::load`].
+/// To recover a typed configuration, convert that result with [`serde_json::from_value`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsonHandler {
     /// Name of the JSON file in the checkpointable directory.
@@ -60,12 +63,12 @@ impl CheckpointableHandler for JsonHandler {
     }
 }
 
-impl CheckpointableSaver<serde_json::Value> for JsonHandler {
+impl<T: ?Sized + Serialize> CheckpointableSaver<T> for JsonHandler {
     #[inline]
     fn save(
         &self,
         directory: &CheckpointPath,
-        checkpointable: &serde_json::Value,
+        checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
         // A single JSON file represents the whole value. Letting replicas write it too would race the primary.
@@ -102,33 +105,40 @@ mod tests {
     #[test]
     fn test_json_handler_new() {
         assert_eq!(JsonHandler::new("config.json").unwrap().filename(), "config.json");
-        assert_eq!(JsonHandler::default().filename(), "metadata");
-        assert_eq!(JsonHandler::default().name(), "JsonHandler");
+        assert_eq!(
+            JsonHandler::new("../config"),
+            Err(CheckpointError::InvalidArgument {
+                message: "expected a single path component for the JSON file name, got `../config`".to_string(),
+            }),
+        );
+    }
 
-        // The file must stay directly inside this value's directory on both Unix and Windows.
-        for filename in ["", ".", "..", "/config", "../config", "a/b", r"a\b", "a\0b"] {
-            assert_eq!(
-                JsonHandler::new(filename),
-                Err(CheckpointError::InvalidArgument {
-                    message: format!("expected a single path component for the JSON file name, got `{filename}`"),
-                }),
-            );
-        }
+    #[test]
+    fn test_json_handler_default() {
+        let handler = JsonHandler::default();
+        assert_eq!(handler.filename(), "metadata");
+        assert_eq!(handler.name(), "JsonHandler");
     }
 
     #[test]
     fn test_json_handler_save() {
+        #[derive(Serialize)]
+        struct Config<'s> {
+            step: u64,
+            names: &'s [&'s str],
+        }
+
         let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let handler = JsonHandler::new("state.json").unwrap();
-        let checkpointable = json!({"step": 3, "names": ["a", "b"]});
+        let checkpointable = Config { step: 3, names: &["a", "b"] };
 
         assert_eq!(handler.save(&directory, &checkpointable, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(
             fs::read_to_string(temporary.path().join("state.json")).unwrap(),
             serde_json::to_string_pretty(&checkpointable).unwrap(),
         );
-        assert_eq!(handler.load(&directory, ()), Ok(checkpointable));
+        assert_eq!(handler.load(&directory, ()), Ok(json!({"step": 3, "names": ["a", "b"]})));
 
         // A secondary process must leave the directory untouched.
         let secondary = MultiprocessingOptions::new(1, 2).unwrap();

@@ -48,10 +48,9 @@ use crate::SafetensorsFormat;
 
 /// Converts one parameter to and from a host [`Array`].
 ///
-/// Use [`HostArrayHandler`] for host arrays. For a custom parameter, describe its stored type with
-/// [`Self::r#type`](ParameterHandler#tymethod.type), then implement [`Self::serialize`] and [`Self::deserialize`] for
-/// whole arrays. If the parameter spans several devices, override [`Self::save_shards`] and [`Self::load_parameter`] to
-/// transfer the pieces each process holds or needs.
+/// Use [`HostArrayHandler`] for host arrays. For other parameters, [describe the type](ParameterHandler#tymethod.type)
+/// and implement [`Self::serialize`] and [`Self::deserialize`] for whole arrays. If a parameter spans several devices,
+/// override [`Self::save_shards`] and [`Self::load_parameter`] to transfer the pieces each process holds or needs.
 pub trait ParameterHandler {
     /// Type of parameter that this handler converts.
     type Parameter: Parameter;
@@ -72,9 +71,9 @@ pub trait ParameterHandler {
         None
     }
 
-    /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](ParameterHandler#tymethod.type).
-    /// Borrow an existing host array when possible. A handler that copies a device array to the host can return an
-    /// owned array. Use `context` to check for cancellation before a transfer and to respect the memory limits.
+    /// Returns `parameter` as a host array with its [declared type](ParameterHandler#tymethod.type). Borrow an existing
+    /// host array when possible. A handler that copies a device array to the host can return an owned array. Use
+    /// `context` to check for cancellation before a transfer and to respect the memory limits.
     ///
     /// # Errors
     ///
@@ -215,7 +214,7 @@ impl ParameterHandler for HostArrayHandler {
 /// individual paths. If the checkpoint contains other arrays, enable [`Self::with_partial_load`].
 /// You can also [convert data types](Self::with_data_type_conversion) and
 /// [pad or truncate arrays](Self::with_shape_adjustment) on load.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ParameterizedOptions {
     /// Whether to ignore stored arrays left over after matching all requested paths.
     partial_load: bool,
@@ -324,18 +323,6 @@ impl ParameterizedOptions {
     }
 }
 
-impl Debug for ParameterizedOptions {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ParameterizedOptions")
-            .field("partial_load", &self.partial_load)
-            .field("convert_data_types", &self.convert_data_types)
-            .field("shape_adjustment", &self.shape_adjustment)
-            .field("renamed", &self.names.is_some())
-            .finish()
-    }
-}
-
 /// Stores each parameter of a [`Parameterized`] structure as a named array. On load the handler replaces each
 /// [`ArrayType`] in the requested structure with the corresponding parameter. See the [module documentation](self)
 /// for the stored layout and loading rules.
@@ -370,6 +357,9 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
 
     /// Sets how a load matches stored arrays to the requested structure. Saving still writes the complete structure
     /// under its original parameter paths.
+    ///
+    /// To change the options for a single load, pass `context.handler().clone().with_options(options)` as the
+    /// handler in a request to [`Context::load_checkpointables`](crate::Context::load_checkpointables).
     #[inline]
     pub fn with_options(mut self, options: ParameterizedOptions) -> Self {
         self.options = options;
@@ -442,6 +432,8 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
         let (parameters, specifications) = if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
             let recorder = context.recorder();
             let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared, recorder)?;
+
+            // Writers run the same binary. Rust type names can change between builds, so never persist this identifier.
             let handler = type_name::<H>().as_bytes();
             let handlers = multiprocessing.exchange(&format!("parameter_handler:{directory}"), handler, recorder)?;
             if handlers.iter().any(|name| name != handler) {
@@ -543,7 +535,7 @@ where
             }
 
             if !requested.insert(descriptor.name()) && !self.options.allows_shared_arrays() {
-                return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
+                return Err(ParameterError::DuplicateParameterPaths { paths: vec![path.to_string()] }.into());
             }
 
             names.push((path, descriptor.name()));
@@ -606,6 +598,15 @@ enum NameMapping {
 
     /// Maps distinct paths to arbitrary names, including the same name for shared weights.
     Custom(Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>),
+}
+
+impl Debug for NameMapping {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prefix(prefix) => formatter.debug_tuple("Prefix").field(prefix).finish(),
+            Self::Custom(_) => formatter.write_str("Custom"),
+        }
+    }
 }
 
 /// Converts dense chunks into their final positions. The limit excludes the format's decoding buffers. Reserve space
@@ -694,9 +695,7 @@ pub(crate) fn resolve_array<'o>(
         });
     }
 
-    descriptor
-        .validate_byte_range()
-        .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?;
+    descriptor.validate_byte_range()?;
 
     Ok(descriptor)
 }
@@ -878,7 +877,7 @@ mod tests {
         let original = values.r#type().into_owned();
         assert_eq!(
             HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, None, &context),
-            Ok(values)
+            Ok(values),
         );
         assert!(matches!(
             HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, None, &context),
@@ -946,7 +945,7 @@ mod tests {
         assert_eq!(
             format!("{options:?}"),
             "ParameterizedOptions { partial_load: false, convert_data_types: false, shape_adjustment: None, \
-             renamed: false }",
+             names: None }",
         );
     }
 
@@ -979,6 +978,7 @@ mod tests {
         let options = ParameterizedOptions::new().with_prefix("$.0").with_names(|path| format!("model/{path}"));
         assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "model/$.weight");
         assert!(options.allows_shared_arrays());
+        assert_eq!(format!("{:?}", options.names), "Some(Custom)");
     }
 
     #[test]
@@ -987,6 +987,7 @@ mod tests {
         assert_eq!(options.array_name(&ParameterPath::root()), "$.0");
         assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "$.0.weight");
         assert!(!options.allows_shared_arrays());
+        assert_eq!(format!("{:?}", options.names), r#"Some(Prefix("$.0"))"#);
     }
 
     #[test]
@@ -1083,7 +1084,7 @@ mod tests {
                 Err(CheckpointError::Barrier {
                     key: format!("parameters:{directory}"),
                     message: format!("process 1 failed: {error}"),
-                })
+                }),
             );
             assert_eq!(other.join().unwrap(), Err(error));
         });
@@ -1097,7 +1098,7 @@ mod tests {
                 result,
                 Err(CheckpointError::InvalidArgument {
                     message: format!("writers use different parameter handlers for `{directory}`"),
-                })
+                }),
             );
             assert_eq!(other.join().unwrap(), result);
         });
@@ -1162,8 +1163,9 @@ mod tests {
         handler.save(&directory, &state, &MultiprocessingOptions::default()).unwrap();
         assert_eq!(handler.load(&directory, structure.clone()), Err(error.clone()));
 
-        // Selecting a subtree does not authorize sharing an array between distinct parameters.
-        let handler = handler.with_options(ParameterizedOptions::new().with_prefix("$"));
+        // A prefix changes the array name, but the duplicate still belongs to the requested structure.
+        handler.save(&directory, &(state,), &MultiprocessingOptions::default()).unwrap();
+        let handler = handler.with_options(ParameterizedOptions::new().with_prefix("$.0"));
         assert_eq!(handler.load(&directory, structure), Err(error));
     }
 
@@ -1291,17 +1293,35 @@ mod tests {
         assert_eq!(handler.load(&directory, test_structure()), Ok(state.clone()));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
+        // Distinct parameters may explicitly select the same array.
+        let renamed = ParameterizedOptions::new()
+            .with_partial_load(true)
+            .with_names(|path| if path.to_string() == "$.0" { "$.1[1]".to_string() } else { "$.1[0]".to_string() });
+        let handler = handler.with_options(renamed);
+        let scalar = ArrayType::scalar(DataType::U8);
+        let swapped = (ArrayType::new_static(DataType::I32, [1, 2]), scalar.clone(), scalar);
+        let expected = (state.1[1].clone(), state.1[0].clone(), state.1[0].clone());
+        assert_eq!(handler.load(&directory, swapped), Ok(expected));
+    }
+
+    #[test]
+    fn test_parameterized_handler_load_prefix() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        save_test_state(&directory);
+        let state = test_state();
+
         // A prefix can name a single array or a whole substructure.
         let partial = ParameterizedOptions::new().with_partial_load(true);
         let first = partial.clone().with_prefix("$.0");
-        let handler = handler.with_options(first);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(first);
         assert_eq!(handler.load(&directory, test_structure().0), Ok(state.0));
 
         let second = partial.clone().with_prefix("$.1");
         let handler = handler.with_options(second);
-        assert_eq!(handler.load(&directory, test_structure().1), Ok(state.1.clone()));
+        assert_eq!(handler.load(&directory, test_structure().1), Ok(state.1));
 
-        let missing = partial.clone().with_prefix("$.9");
+        let missing = partial.with_prefix("$.9");
         let handler = handler.with_options(missing);
         assert_eq!(
             handler.load(&directory, test_structure().0),
@@ -1310,15 +1330,6 @@ mod tests {
                 message: "the checkpoint has no array for parameter `$`".to_string(),
             }),
         );
-
-        // Distinct parameters may explicitly select the same array.
-        let renamed = partial
-            .with_names(|path| if path.to_string() == "$.0" { "$.1[1]".to_string() } else { "$.1[0]".to_string() });
-        let handler = handler.with_options(renamed);
-        let scalar = ArrayType::scalar(DataType::U8);
-        let swapped = (ArrayType::new_static(DataType::I32, [1, 2]), scalar.clone(), scalar);
-        let expected = (state.1[1].clone(), state.1[0].clone(), state.1[0].clone());
-        assert_eq!(handler.load(&directory, swapped), Ok(expected));
     }
 
     #[test]

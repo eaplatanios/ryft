@@ -66,7 +66,13 @@ pub use local::LocalFileSystem;
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
-/// A 4 KiB table bounds the space used to gather even millions of rows.
+/// Suffix reserved for the file a local conditional write stages next to the published record.
+pub(crate) const PENDING_SUFFIX: &str = ".ryft-pending";
+
+/// Directory used for temporary array shards before a format assembles them into the final checkpoint.
+pub(crate) const SHARDS_DIRECTORY_NAME: &str = "_shards";
+
+/// Number of ranges gathered at once. The table takes 4 KiB even when reading millions of rows.
 pub(crate) const RANGE_BATCH_SIZE: usize = 256;
 
 /// Identifies a path in the underlying storage, even when multiple file system handles expose it under different names.
@@ -148,7 +154,7 @@ impl DirectoryEntry {
         &self.name
     }
 
-    /// Returns the file size in bytes when known. A zero-byte file has size `Some(0)`.
+    /// Returns the file size in bytes when known. An empty file has size `Some(0)`.
     #[inline]
     pub fn size(&self) -> Option<u64> {
         self.size
@@ -206,12 +212,13 @@ pub trait FileSystem: Debug + Send + Sync {
     }
 
     /// Lists immediate children in name order. Each name must identify the same child when joined back onto `path`.
-    /// Include file sizes when available so a copy can avoid a separate query for every chunk.
+    /// Include file sizes when available so a copy can avoid a separate query for every chunk. In
+    /// [discovery mode](ListingMode::Discovery), a missing directory has no children.
     ///
     /// # Errors
     ///
-    /// Propagate storage failures in both modes. In [`ListingMode::Strict`], also reject any directory that cannot
-    /// be traversed completely through its child names.
+    /// Propagate storage failures in both modes. In [`ListingMode::Strict`], also reject missing directories and any
+    /// directory that cannot be traversed completely through its child names.
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError>;
 
     /// Creates `path` and any missing parent directories. On an object store this validates the path without writing
@@ -282,13 +289,16 @@ pub trait FileSystem: Debug + Send + Sync {
     fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError>;
 
     /// Atomically publishes a small metadata file if its current bytes equal `expected`. Pass [`None`] to require
-    /// that the file does not exist. Competing writers must all use this method to publish a new generation.
+    /// that the file does not exist. Competing writers must all use this function to publish a new generation.
+    /// [`LocalFileSystem`] reserves the sibling path formed by appending `.ryft-pending` to the file name. The next
+    /// writer can remove a regular file left at that path after an interruption.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the comparison fails, storage fails or the backend cannot guarantee a
-    /// conditional update. A lost response can leave the outcome unknown. Keep both generations until a reader can
-    /// confirm which one is current.
+    /// Returns [`CheckpointError::Conflict`] if the file differs from `expected` or another writer wins the race.
+    /// Returns [`CheckpointError::Unsupported`] if the backend cannot guarantee a conditional update. A storage error
+    /// such as a lost response can leave the outcome unknown. Keep both generations until a reader can confirm which
+    /// one is current.
     fn compare_and_swap(
         &self,
         path: &Path,
@@ -296,7 +306,7 @@ pub trait FileSystem: Debug + Send + Sync {
         replacement: &[u8],
     ) -> Result<(), CheckpointError> {
         let _ = (expected, replacement);
-        Err(CheckpointError::Io {
+        Err(CheckpointError::Unsupported {
             path: path.display().to_string(),
             message: "the file system does not support conditional writes".to_string(),
         })
@@ -315,14 +325,15 @@ pub trait FileSystem: Debug + Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if this file system does not support shared writes or opening the file fails.
+    /// Returns [`CheckpointError::Unsupported`] if this file system does not support shared writes and
+    /// [`CheckpointError::Io`] if opening the file fails.
     fn shared_writer(
         &self,
         path: &Path,
         context: &CheckpointOperationContext,
     ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
         let _ = context;
-        Err(CheckpointError::Io {
+        Err(CheckpointError::Unsupported {
             path: path.display().to_string(),
             message: "the file system does not support shared writes".to_string(),
         })
@@ -519,8 +530,8 @@ impl CheckpointPath {
         if listed.is_some() || self.is_directory()? { Ok(listed) } else { self.size().map(Some) }
     }
 
-    /// Returns the sorted names of this directory's immediate children using [`ListingMode::Discovery`].
-    /// Pass a name to [`Self::join`] to obtain the child's path.
+    /// Returns the sorted names of this directory's immediate children using [`ListingMode::Discovery`], or an empty
+    /// list if the directory does not exist. Pass a name to [`Self::join`] to obtain the child's path.
     #[inline]
     pub fn list(&self) -> Result<Vec<String>, CheckpointError> {
         Ok(self
@@ -768,7 +779,7 @@ impl CheckpointPath {
                 continue;
             };
 
-            // Opening a multipart writer can reserve part of the write budget. Size the copy buffer afterwards.
+            // Opening a multipart writer can reserve part of the write budget. Size the copy buffer afterward.
             let mut writer = target.writer()?;
             let length = size.min(Budget::Staging.limit(context).clamp(1, 8 << 20) as u64) as usize;
 
@@ -823,7 +834,8 @@ impl CheckpointPath {
     /// Recognizes writes to an unpublished sibling directory or staged array shards.
     fn is_temporary(&self) -> bool {
         self.path.iter().any(|part| {
-            part == "_shards" || part.to_str().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
+            part == SHARDS_DIRECTORY_NAME
+                || part.to_str().is_some_and(|name| name.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX))
         })
     }
 }
@@ -1037,11 +1049,11 @@ fn read_nearby_ranges(
 
 /// Pairs file ranges with disjoint slices of the destination. Merging adjacent ranges as they arrive lets a reader
 /// process a strided shard without collecting all its rows. The iterator stops after the first error.
-pub(crate) fn read_ranges<'a>(
+pub(crate) fn read_ranges<'o>(
     path: &Path,
     ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
-    buffer: &'a mut [u8],
-) -> impl Iterator<Item = Result<(Range<u64>, &'a mut [u8]), CheckpointError>> {
+    buffer: &'o mut [u8],
+) -> impl Iterator<Item = Result<(Range<u64>, &'o mut [u8]), CheckpointError>> {
     let mut ranges = ranges.peekable();
     let mut remaining = Some(buffer);
     std::iter::from_fn(move || {
@@ -1142,6 +1154,10 @@ mod tests {
 
     /// Checks that joining each listed name reopens the original child, including names that resemble percent escapes.
     pub(super) fn check_file_system_list(root: &CheckpointPath) {
+        let missing = root.join("absent");
+        assert_eq!(missing.list(), Ok(Vec::new()));
+        assert!(matches!(missing.entries(), Err(CheckpointError::Io { path, .. }) if path == missing.to_string()));
+
         let step = root.join("step%_1");
         step.create_directory().unwrap();
         step.join("λ%2F").write(b"state").unwrap();
@@ -1236,7 +1252,10 @@ mod tests {
         assert_eq!(path.read_ranges_into(&mut ranges, &mut bytes), Ok(()));
         assert_eq!(&bytes, b"34012234");
         assert_eq!(path.read_ranges_into(&mut std::iter::empty(), &mut []), Ok(()));
-        assert!(matches!(path.read_ranges_into(&mut std::iter::once(7..7), &mut []), Err(CheckpointError::Io { .. })));
+        assert!(matches!(
+            path.read_ranges_into(&mut std::iter::once(7..7), &mut []),
+            Err(CheckpointError::Io { path: file, .. }) if file == path.to_string(),
+        ));
 
         // Joining two ranges must never hide a reversed one.
         let mut reversed = [Range { start: 4, end: 1 }, 1..5].into_iter();
@@ -1253,23 +1272,12 @@ mod tests {
 
     /// Two writers start with the same published record. Exactly one can replace it.
     pub(super) fn check_file_system_compare_and_swap(path: &CheckpointPath) {
-        assert!(matches!(
-            path.compare_and_swap(Some(b""), b"missing"),
-            Err(CheckpointError::Io { path: missing, .. }) if missing == path.to_string(),
-        ));
+        let conflict = Err(CheckpointError::Conflict { path: path.to_string() });
+        assert_eq!(path.compare_and_swap(Some(b""), b"missing"), conflict);
         assert_eq!(path.exists(), Ok(false));
         assert_eq!(path.compare_and_swap(None, b"start"), Ok(()));
-        assert!(matches!(
-            path.compare_and_swap(None, b"again"),
-            Err(CheckpointError::Io { path: existing, .. }) if existing == path.to_string(),
-        ));
-        assert_eq!(
-            path.compare_and_swap(Some(b"stale"), b"wrong"),
-            Err(CheckpointError::Io {
-                path: path.to_string(),
-                message: "the file no longer matches the expected contents".to_string(),
-            }),
-        );
+        assert_eq!(path.compare_and_swap(None, b"again"), conflict);
+        assert_eq!(path.compare_and_swap(Some(b"stale"), b"wrong"), conflict);
         assert_eq!(path.read(), Ok(b"start".to_vec()));
 
         let barrier = Barrier::new(2);
@@ -1283,8 +1291,14 @@ mod tests {
             });
             writers.map(|writer| writer.join().unwrap())
         });
-        let (winner, error) = if first.is_ok() { (b"first", second) } else { (b"other", first) };
-        assert!(matches!(error, Err(CheckpointError::Io { path: conflict, .. }) if conflict == path.to_string()));
+        let winner = if first.is_ok() {
+            assert_eq!(second, conflict);
+            b"first"
+        } else {
+            assert_eq!(first, conflict);
+            assert_eq!(second, Ok(()));
+            b"other"
+        };
         assert_eq!(path.read(), Ok(winner.to_vec()));
     }
 
@@ -1349,7 +1363,7 @@ mod tests {
         filesystem.write(&path, b"0123", &CheckpointOperationContext::default()).unwrap();
         let mut reader = CheckpointPath::new(filesystem.clone(), &path).reader().unwrap();
 
-        // Only a nonempty read requests bytes, even on a file system that implements only `read_range`.
+        // Only a non-empty read requests bytes, even on a file system that implements only `read_range`.
         reader.seek(SeekFrom::Start(1)).unwrap();
         assert_eq!(reader.read(&mut []).unwrap(), 0);
         assert_eq!(filesystem.take_reads(), Vec::new());
@@ -1504,10 +1518,13 @@ mod tests {
         assert_eq!(report.peak_reserved_bytes(), RANGE_BATCH_SIZE + 1);
 
         // Empty ranges beyond the file still fail even though they add no bytes to the destination.
-        assert!(matches!(
+        assert_eq!(
             file.read_ranges_into(&mut [0..1, 5..5].into_iter(), &mut [0]),
-            Err(CheckpointError::Io { .. })
-        ));
+            Err(CheckpointError::Io {
+                path: file.to_string(),
+                message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -1536,7 +1553,7 @@ mod tests {
         path.write(b"old").unwrap();
         assert_eq!(
             path.compare_and_swap(Some(b"old"), b"new"),
-            Err(CheckpointError::Io {
+            Err(CheckpointError::Unsupported {
                 path: path.to_string(),
                 message: "the file system does not support conditional writes".to_string(),
             }),
@@ -1655,5 +1672,14 @@ mod tests {
                 message: "cannot rename `a` to `b` on another file system".to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_checkpoint_path_is_temporary() {
+        let root = CheckpointPath::local("run");
+        assert!(root.join("1.ryft-checkpoint-tmp/file").is_temporary());
+        assert!(root.join("2.RYFT-CHECKPOINT-TMP/file").is_temporary());
+        assert!(root.join("3/_shards/file").is_temporary());
+        assert!(!root.join("4/not_shards/file").is_temporary());
     }
 }

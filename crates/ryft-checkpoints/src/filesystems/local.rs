@@ -4,7 +4,8 @@
 //!
 //! To edit a published checkpoint, [`FileSystem::compare_and_swap`] locks the containing directory while it checks
 //! and replaces the metadata file. This requires a file system that supports exclusive directory locks and atomic
-//! file replacement. Readers can open the old or new file throughout the update.
+//! file replacement. Readers can open the old or new file throughout the update. The writer reserves the sibling
+//! name ending in `.ryft-pending` and removes a partial staging file left there by an interrupted writer.
 //!
 //! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
 //! separated by gaps. Each read goes directly into its part of the destination buffer.
@@ -29,11 +30,11 @@ use std::path::{Path, absolute};
 use std::os::fd::AsRawFd;
 
 use crate::filesystems::{
-    DirectoryEntry, FileSystem, FileWriter, LOCAL_FILE_SYSTEM, ListingMode, SeekableFileWriter, StorageLocation,
-    buffer_range, read_buffer, read_ranges, validate_range,
+    DirectoryEntry, FileSystem, FileWriter, LOCAL_FILE_SYSTEM, ListingMode, PENDING_SUFFIX, SeekableFileWriter,
+    StorageLocation, buffer_range, read_buffer, read_ranges, validate_range,
 };
 use crate::memory::Budget;
-use crate::statistics::Reservation;
+use crate::statistics::StatisticsReservation;
 use crate::{CheckpointError, CheckpointOperationContext};
 
 /// A [`FileSystem`] with real directories, atomic renames and shared writes. See the [synchronization guarantees](self)
@@ -94,8 +95,16 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if mode == ListingMode::Discovery && error.kind() == ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(CheckpointError::from_io_error(path, error)),
+        };
+
         let mut children = Vec::new();
-        for entry in fs::read_dir(path).map_err(|error| CheckpointError::from_io_error(path, error))? {
+        for entry in entries {
             let entry = entry.map_err(|error| CheckpointError::from_io_error(path, error))?;
             let name = match entry.file_name().into_string() {
                 Ok(name) => name,
@@ -143,7 +152,11 @@ impl FileSystem for LocalFileSystem {
                 message: "the destination already exists".to_string(),
             });
         }
-        fs::rename(from, to).map_err(|error| CheckpointError::from_io_error(to, error))
+
+        fs::rename(from, to).map_err(|error| CheckpointError::Io {
+            path: from.display().to_string(),
+            message: format!("cannot rename to `{}`: {}", to.display(), error),
+        })
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
@@ -224,17 +237,23 @@ impl FileSystem for LocalFileSystem {
             (Err(error), _) => return Err(CheckpointError::from_io_error(path, error)),
         };
         if !matches {
-            return Err(CheckpointError::Io {
-                path: path.display().to_string(),
-                message: "the file no longer matches the expected contents".to_string(),
-            });
+            return Err(CheckpointError::Conflict { path: path.display().to_string() });
         }
 
-        // Only remove a staging file that this call created. Another entry or a previous interrupted write can
-        // already occupy the name.
-        let staged = path.with_added_extension("ryft-pending");
+        // The lock excludes a live writer. Reclaim its predecessor's reserved file without following a link
+        // or truncating a file that might have another hard link.
+        let mut staged = path.to_path_buf();
+        staged.as_mut_os_string().push(PENDING_SUFFIX);
+        let mut file = File::create_new(&staged)
+            .or_else(|error| {
+                if error.kind() != ErrorKind::AlreadyExists || !fs::symlink_metadata(&staged)?.is_file() {
+                    return Err(error);
+                }
 
-        let mut file = File::create_new(&staged).map_err(|error| CheckpointError::from_io_error(&staged, error))?;
+                fs::remove_file(&staged)?;
+                File::create_new(&staged)
+            })
+            .map_err(|error| CheckpointError::from_io_error(&staged, error))?;
         let written = file.write_all(replacement).and_then(|()| synchronize(&file));
 
         // Close the staged file before renaming it or removing it after a failed write.
@@ -283,7 +302,7 @@ struct LocalFileWriter {
     writer: BufWriter<File>,
 
     /// Count the local buffer until the writer releases it.
-    _reservation: Reservation,
+    _reservation: StatisticsReservation,
 }
 
 impl LocalFileWriter {
@@ -390,6 +409,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_local_file_system_supports_atomic_renames() {
+        assert!(LocalFileSystem.supports_atomic_renames());
+    }
+
+    #[test]
+    fn test_local_file_system_supports_shared_writes() {
+        assert!(LocalFileSystem.supports_shared_writes());
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_local_file_system_storage_location() {
@@ -406,6 +435,37 @@ mod tests {
     }
 
     #[test]
+    fn test_local_file_system_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        assert_eq!(LocalFileSystem.exists(&path), Ok(false));
+        fs::write(&path, b"").unwrap();
+        assert_eq!(LocalFileSystem.exists(&path), Ok(true));
+        assert_eq!(LocalFileSystem.exists(directory.path()), Ok(true));
+    }
+
+    #[test]
+    fn test_local_file_system_is_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        assert_eq!(LocalFileSystem.is_directory(&file), Ok(false));
+        fs::write(&file, b"").unwrap();
+        assert_eq!(LocalFileSystem.is_directory(&file), Ok(false));
+        assert_eq!(LocalFileSystem.is_directory(directory.path()), Ok(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_is_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("link");
+        assert_eq!(LocalFileSystem.is_symlink(&link), Ok(false));
+        symlink("missing", &link).unwrap();
+        assert_eq!(LocalFileSystem.exists(&link), Ok(false));
+        assert_eq!(LocalFileSystem.is_symlink(&link.join("")), Ok(true));
+    }
+
+    #[test]
     fn test_local_file_system_list() {
         let directory = tempfile::tempdir().unwrap();
         check_file_system_list(&CheckpointPath::from(directory.path()));
@@ -417,12 +477,27 @@ mod tests {
     fn test_local_file_system_create_directory() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::from(directory.path()).join("a/b");
-        assert_eq!(path.exists(), Ok(false));
-        assert_eq!(path.is_directory(), Ok(false));
-
         assert_eq!(path.create_directory(), Ok(()));
         assert_eq!(path.is_directory(), Ok(true));
         assert_eq!(path.list(), Ok(Vec::new()));
+
+        path.join("file").write(b"keep").unwrap();
+        assert_eq!(path.create_directory(), Ok(()));
+        assert_eq!(path.join("file").read(), Ok(b"keep".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_remove() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = directory.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        assert_eq!(LocalFileSystem.remove(&link.join("")), Ok(()));
+        assert!(!link.is_symlink());
+        assert!(target.is_dir());
     }
 
     #[test]
@@ -438,8 +513,20 @@ mod tests {
     #[test]
     fn test_local_file_system_rename() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(LocalFileSystem.supports_atomic_renames());
         check_file_system_rename(&CheckpointPath::from(directory.path()));
+    }
+
+    #[test]
+    fn test_local_file_system_rename_missing_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("missing");
+        let destination = directory.path().join("destination");
+        assert!(matches!(
+            LocalFileSystem.rename(&source, &destination),
+            Err(CheckpointError::Io { path, message })
+                if path == source.display().to_string()
+                    && message.starts_with(&format!("cannot rename to `{}`", destination.display())),
+        ));
     }
 
     #[cfg(unix)]
@@ -460,6 +547,18 @@ mod tests {
         );
         assert_eq!(fs::read(&source).unwrap(), b"data");
         assert_eq!(fs::read_link(&destination).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn test_local_file_system_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data");
+        assert!(matches!(
+            LocalFileSystem.read(&path),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+        ));
+        fs::write(&path, [0, 1, 255]).unwrap();
+        assert_eq!(LocalFileSystem.read(&path), Ok(vec![0, 1, 255]));
     }
 
     #[test]
@@ -516,6 +615,28 @@ mod tests {
     }
 
     #[test]
+    fn test_local_file_system_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data");
+        assert!(matches!(
+            LocalFileSystem.size(&path),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+        ));
+        fs::write(&path, b"data").unwrap();
+        assert_eq!(LocalFileSystem.size(&path), Ok(4));
+    }
+
+    #[test]
+    fn test_local_file_system_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data");
+        let context = CheckpointOperationContext::default();
+        assert_eq!(LocalFileSystem.write(&path, b"previous", &context), Ok(()));
+        assert_eq!(LocalFileSystem.write(&path, b"new", &context), Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
     fn test_local_file_system_write_cancelled() {
         let directory = tempfile::tempdir().unwrap();
         let file = CheckpointPath::local(directory.path().join("model"));
@@ -553,6 +674,45 @@ mod tests {
     }
 
     #[test]
+    fn test_local_file_system_compare_and_swap_interrupted_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let pending = root.join("record.ryft-pending");
+
+        // An interrupted writer may leave the staging file before the first publication or during an update.
+        pending.write(b"partial").unwrap();
+        assert_eq!(record.compare_and_swap(None, b"first"), Ok(()));
+        assert_eq!(record.read(), Ok(b"first".to_vec()));
+
+        pending.write(b"partial").unwrap();
+        let other = root.join("other");
+        fs::hard_link(pending.path(), other.path()).unwrap();
+        assert_eq!(record.compare_and_swap(Some(b"first"), b"second"), Ok(()));
+        assert_eq!(record.read(), Ok(b"second".to_vec()));
+        assert_eq!(pending.exists(), Ok(false));
+        assert_eq!(other.read(), Ok(b"partial".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_compare_and_swap_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let pending = root.join("record.ryft-pending");
+        record.write(b"old").unwrap();
+        symlink(record.path(), pending.path()).unwrap();
+
+        assert!(matches!(
+            record.compare_and_swap(Some(b"old"), b"new"),
+            Err(CheckpointError::Io { path, .. }) if path == pending.to_string(),
+        ));
+        assert_eq!(fs::read_link(pending.path()).unwrap(), record.path());
+        assert_eq!(record.read(), Ok(b"old".to_vec()));
+    }
+
+    #[test]
     fn test_local_file_system_writer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("streamed");
@@ -574,7 +734,6 @@ mod tests {
     fn test_local_file_system_shared_writer() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(directory.path().join("shared"));
-        assert!(path.filesystem().supports_shared_writes());
 
         // Flush the first byte before opening the second writer so an accidental truncation would be visible. Seeking
         // the second writer must also leave the first cursor at byte one.

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::array_byte_count;
 use crate::filesystems::read_buffer;
+use crate::manifests::sha256_hex;
 use crate::memory::Budget;
 use crate::recovery::SNAPSHOT;
 use crate::saving::validate_checkpointable_name;
@@ -26,12 +27,12 @@ use crate::formats::read_array_range;
 
 /// Selects which evidence is already available when inspecting a snapshot.
 #[derive(Copy, Clone)]
-pub(super) enum Inspection<'a> {
+pub(super) enum Inspection<'o> {
     /// A direct save or restart requires both file digests and logical array validation.
     Full,
 
     /// The first transfer computed the source digests. The source still needs logical array validation.
-    Source(&'a HashMap<PathBuf, [u8; 32]>),
+    Source(&'o HashMap<PathBuf, [u8; 32]>),
 
     /// Compare the copy against a source already validated during this save.
     Replica,
@@ -91,9 +92,7 @@ impl Inventory {
             let start = files.len();
             let mut directories = BTreeSet::new();
             visit_files(&entry, deadline, |path, relative, size| {
-                if handler == "StatefulHandler"
-                    && let Some((parent, _)) = relative.split_once('/')
-                {
+                if let Some((parent, _)) = relative.split_once('/') {
                     directories.insert(parent.to_string());
                 }
 
@@ -106,7 +105,7 @@ impl Inventory {
                     Inspection::Full | Inspection::Replica => sha256(path, size, deadline)?,
                 };
 
-                let checksum: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                let checksum = sha256_hex(&digest);
                 files.push(FileRecord::new(format!("{name}/{relative}"), size).with_sha256(checksum));
 
                 Ok(())
@@ -118,7 +117,7 @@ impl Inventory {
                 });
             }
 
-            // Both stateful variants share a handler name. Recognize the reserved process directory layout.
+            // Custom handlers can use the same reserved process directory layout as per-process state.
             if directories.iter().any(|name| {
                 name.strip_prefix("process-")
                     .and_then(|suffix| suffix.split_once("-of-"))

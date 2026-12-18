@@ -6,10 +6,9 @@
 //! [`saving`](crate::saving) module publishes both directories together and records each [`CheckpointableHandler`]'s
 //! name in the checkpoint metadata.
 //!
-//! To read just the configuration, pass its name, a JSON handler and `()` to
-//! [`load_checkpointable`](crate::load_checkpointable). To restore both entries together, pass their names, handlers
-//! and inputs to [`Context::load_checkpointables`](crate::Context::load_checkpointables). Either way, you choose the
-//! loader even though the metadata records the handler name.
+//! To read just the configuration, pass `(("config", JsonHandler::default(), ()),)` to
+//! [`Context::load_checkpointables`](crate::Context::load_checkpointables). Add a second request to restore the
+//! weights too. Either way, you choose the loader even though the metadata records the handler name.
 //!
 //! A handler can also implement [`CheckpointableInspector`] to describe a saved value without loading it. For example,
 //! [`ParameterizedHandler`] reports the shape and data type of each parameter. [`JsonHandler`] stores the entire value
@@ -154,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_borrowed_checkpointable_handler() {
+    fn test_checkpointable_handler_finalize_borrowed() {
         struct Handler;
 
         impl CheckpointableHandler for Handler {

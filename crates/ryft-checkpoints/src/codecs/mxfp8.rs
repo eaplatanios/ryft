@@ -38,7 +38,7 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     }
 
     if values.iter().any(|value| value.is_nan()) {
-        return Err(CodecError::InvalidValue { message: "MXFP8 cannot encode NaN values".to_string() });
+        return Err(CodecError::InvalidValue { message: "cannot encode NaN values in MXFP8".to_string() });
     }
 
     let minimum_scale = (-127.0f32).exp2();
@@ -85,10 +85,10 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
     if scale_exponents.len().checked_mul(MXFP8_BLOCK_SIZE) != Some(elements.len()) {
         return Err(CodecError::InvalidLayout {
             message: format!(
-                "{} MXFP8 values do not match {} block scales of {} values",
+                "expected the MXFP8 element count ({}) to be {} times the scale count ({})",
                 elements.len(),
-                scale_exponents.len(),
                 MXFP8_BLOCK_SIZE,
+                scale_exponents.len(),
             ),
         });
     }
@@ -96,9 +96,7 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
     let mut values = Vec::with_capacity(elements.len());
     for (block, &exponent) in elements.as_chunks::<MXFP8_BLOCK_SIZE>().0.iter().zip(scale_exponents) {
         if exponent == 255 {
-            return Err(CodecError::InvalidEncoding {
-                message: "MXFP8 scale exponent byte 0xff encodes NaN".to_string(),
-            });
+            return Err(CodecError::InvalidEncoding { message: "the MXFP8 scale byte `0xff` encodes NaN".to_string() });
         }
 
         let scale = (f32::from(exponent) - 127.0).exp2();
@@ -106,7 +104,7 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
             let element = E4M3_VALUES[byte as usize];
             if !element.is_finite() {
                 return Err(CodecError::InvalidEncoding {
-                    message: format!("MXFP8 element byte {byte:#04x} is not finite"),
+                    message: format!("the MXFP8 element byte `{byte:#04x}` encodes NaN"),
                 });
             }
             values.push(element * scale);
@@ -160,7 +158,7 @@ mod tests {
         );
         assert_eq!(
             encode_mxfp8(&[f32::NAN; 32]),
-            Err(CodecError::InvalidValue { message: "MXFP8 cannot encode NaN values".to_string() }),
+            Err(CodecError::InvalidValue { message: "cannot encode NaN values in MXFP8".to_string() }),
         );
     }
 
@@ -185,18 +183,18 @@ mod tests {
         assert_eq!(
             decode_mxfp8(&elements[..31], &[126]),
             Err(CodecError::InvalidLayout {
-                message: "31 MXFP8 values do not match 1 block scales of 32 values".to_string(),
+                message: "expected the MXFP8 element count (31) to be 32 times the scale count (1)".to_string(),
             }),
         );
         assert_eq!(
             decode_mxfp8(&elements, &[255]),
-            Err(CodecError::InvalidEncoding { message: "MXFP8 scale exponent byte 0xff encodes NaN".to_string() }),
+            Err(CodecError::InvalidEncoding { message: "the MXFP8 scale byte `0xff` encodes NaN".to_string() }),
         );
 
         elements[5] = 0x7f;
         assert_eq!(
             decode_mxfp8(&elements, &[126]),
-            Err(CodecError::InvalidEncoding { message: "MXFP8 element byte 0x7f is not finite".to_string() }),
+            Err(CodecError::InvalidEncoding { message: "the MXFP8 element byte `0x7f` encodes NaN".to_string() }),
         );
     }
 

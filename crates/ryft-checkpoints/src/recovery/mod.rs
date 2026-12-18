@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::metadata::read_json;
-use crate::paths::{is_child_name, read_finalized_checkpoint_metadata};
+use crate::manifests::sha256_hex;
+use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, is_child_name, read_finalized_checkpoint_metadata};
 use crate::recovery::manifest::{Inspection, Inventory, reject_symlink, validate_deadline, visit_files};
 use crate::synchronization::Worker;
 use crate::{
@@ -33,10 +33,13 @@ use crate::{
     STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata,
 };
 
-pub mod manifest;
+mod manifest;
 
 /// The presence of this record distinguishes announced snapshots from staging directories and incomplete copies.
 const SNAPSHOT: &str = "_SNAPSHOT";
+
+/// Reject an unreasonable inventory before allocating a buffer for a record supplied by storage.
+const MAXIMUM_SNAPSHOT_BYTES: u64 = 100_000_000;
 
 /// Configures the local tier of a [`MultiTierCheckpointer`]. All participants must see the same ordered mounts.
 /// A node name identifies a failure domain. Make sure different names refer to independent storage.
@@ -170,6 +173,29 @@ impl SnapshotOptions {
         Ok(())
     }
 
+    /// Reclaims interrupted writes before the first local save. The writer group owns these roots exclusively.
+    /// Leave all announcements intact, even if a manifest is corrupt or only one mount received it.
+    fn cleanup_unannounced(&self, operation: &CheckpointOperationContext) -> Result<(), CheckpointError> {
+        for (_, root) in &self.nodes {
+            let root = root.clone().with_context(operation);
+            reject_symlink(&root)?;
+            for name in root.list()? {
+                operation.check_cancellation()?;
+                let generation = name.strip_suffix(TEMPORARY_DIRECTORY_SUFFIX).unwrap_or(&name);
+                if generation_step(generation).is_none() {
+                    continue;
+                }
+
+                let path = root.join(&name);
+                reject_symlink(&path)?;
+                if path.is_directory()? && !path.join(SNAPSHOT).exists()? {
+                    path.remove_checkpoint()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes an ordinary checkpoint on the staging mount. A local commit alone never elects this generation.
     fn stage<H>(
         &self,
@@ -178,13 +204,21 @@ impl SnapshotOptions {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
         operation: &CheckpointOperationContext,
+        cleanup: bool,
     ) -> Result<Option<StagedSnapshot>, CheckpointError> {
         let processes = context.multiprocessing_options();
         let recorder = operation.recorder();
         let name = generation_name(step, processes.attempt_id());
         let source = self.nodes[0].1.join(&name).with_context(operation);
 
-        if let Err(error) = context.stage_entries(source.clone(), checkpointables, options) {
+        let prepared = if cleanup {
+            let result = if processes.is_primary() { self.cleanup_unannounced(operation) } else { Ok(()) };
+            processes.agree("snapshot_cleanup", result, recorder)
+        } else {
+            Ok(())
+        };
+
+        if let Err(error) = prepared.and_then(|()| context.stage_entries(source.clone(), checkpointables, options)) {
             // A full staging disk can fail the primary while its peers see only a failed vote. Retry on the
             // durable schedule only when the failure was confined to local I/O and coordination is still usable.
             if processes.interruption().is_some() {
@@ -218,11 +252,11 @@ impl SnapshotOptions {
         processes: &MultiprocessingOptions,
         step: u64,
         directory: &CheckpointPath,
-        metadata: &PersistedCheckpointMetadata,
+        metadata: &mut PersistedCheckpointMetadata,
     ) -> Result<(), CheckpointError> {
         let inventory = Inventory::read(directory, metadata.checkpointable_handlers(), None, Inspection::Full)?;
         let snapshot = Snapshot::new(self, processes, step, metadata, inventory)?;
-        Snapshot::write(directory, &snapshot.bytes()?)
+        snapshot.write_durable(directory, metadata)
     }
 
     /// Retires the generations found during the capacity check only after all nodes acknowledge the new copy.
@@ -303,6 +337,9 @@ pub struct MultiTierCheckpointer<H = ParameterizedHandler> {
 
     /// A local-only step and its worker. A step accepted by both tiers uses the durable worker for the entire save.
     replication: Option<(u64, Worker<SaveOutcome>)>,
+
+    /// Once per writer group, before the first stage needs space on disk.
+    cleanup_pending: bool,
 }
 
 impl<H> MultiTierCheckpointer<H> {
@@ -355,7 +392,7 @@ impl<H> MultiTierCheckpointer<H> {
 
         let mut durable = Checkpointer::open(directory, context, options)?;
         durable.reload_for_recovery()?;
-        Ok(Self { durable, snapshots, replication: None })
+        Ok(Self { durable, snapshots, replication: None, cleanup_pending: true })
     }
 
     /// Returns the context shared by both tiers. Use it to load a [recovered step](Self::recover).
@@ -414,7 +451,14 @@ impl<H> MultiTierCheckpointer<H> {
             SavePlan::Skip => return self.skip(step),
             SavePlan::Replicate => {
                 return context.measure(CheckpointOperation::Save, Some(step), |operation| {
-                    let Some(staged) = self.snapshots.stage(&context, step, checkpointables, options, operation)?
+                    let Some(staged) = self.snapshots.stage(
+                        &context,
+                        step,
+                        checkpointables,
+                        options,
+                        operation,
+                        std::mem::take(&mut self.cleanup_pending),
+                    )?
                     else {
                         operation.recorder().skip();
                         return Ok(SaveOutcome::Skipped);
@@ -429,7 +473,14 @@ impl<H> MultiTierCheckpointer<H> {
 
         if local {
             let snapshot = context.measure(CheckpointOperation::Save, Some(step), |operation| {
-                let snapshot = match self.snapshots.stage(&context, step, checkpointables, options, operation)? {
+                let snapshot = match self.snapshots.stage(
+                    &context,
+                    step,
+                    checkpointables,
+                    options,
+                    operation,
+                    std::mem::take(&mut self.cleanup_pending),
+                )? {
                     Some(staged) => staged.replicate(operation, false)?,
                     None => None,
                 };
@@ -571,6 +622,10 @@ impl<H> MultiTierCheckpointer<H> {
     /// for a fresh run. Use [`Context::load`] or [`Context::load_checkpointables`] on the returned path before saving
     /// again.
     ///
+    /// Ordinary durable steps are also eligible. Ryft checks their entries and compares inventories across readers,
+    /// but cannot detect changes since publication without a stored checksum. A multi-tier step must still match its
+    /// original manifest.
+    ///
     /// A replacement worker can take over an original process index. Changing the participant set or global count
     /// requires a checkpoint without [per-process state](crate::StatefulHandler::PerProcess). Arrays can use a
     /// different mesh. The caller supplies the desired structure, data types and placement at load time.
@@ -614,9 +669,13 @@ impl<H> MultiTierCheckpointer<H> {
 
             for generation in generations.iter().rev() {
                 let selected = candidates.verify(generation, &self.snapshots.run, processes);
-                let votes = processes.exchange("recovery_verified", &[u8::from(selected.is_some())], recorder)?;
-                if votes.iter().all(|vote| vote == &[1]) {
-                    return Ok(selected);
+                let vote = selected.as_ref().map_or(&[][..], |(_, digest)| digest.as_slice());
+                let votes = processes.exchange("recovery_verified", vote, recorder)?;
+                if votes.iter().all(|other| other == vote)
+                    && let Some((step, _)) = selected
+                {
+                    recorder.set_step(step.step());
+                    return Ok(Some(step));
                 }
             }
 
@@ -646,6 +705,7 @@ impl<H> MultiTierCheckpointer<H> {
             return self.skip(step);
         }
 
+        let cleanup = !matches!(plan, SavePlan::Save { local: false, .. }) && std::mem::take(&mut self.cleanup_pending);
         let context = self.context().without_default_handler();
         let mut settings = self.snapshots.clone();
         settings.async_replication = true;
@@ -659,7 +719,7 @@ impl<H> MultiTierCheckpointer<H> {
                     operation,
                     processes,
                     move |operation| {
-                        let staged = settings.stage(&context, step, &borrow(&values), &options, operation)?;
+                        let staged = settings.stage(&context, step, &borrow(&values), &options, operation, cleanup)?;
                         // A local-only save needs no fallback. Release device buffers before copying files.
                         drop(values);
                         StagedSnapshot::finish_local(staged, operation)
@@ -672,7 +732,7 @@ impl<H> MultiTierCheckpointer<H> {
 
         let accepted = self.durable.start_save(step, options, selected, move |path, options| {
             if local {
-                let staged = settings.stage(&context, step, &borrow(&values), options, path.context())?;
+                let staged = settings.stage(&context, step, &borrow(&values), options, path.context(), cleanup)?;
                 if let Some(staged) = staged
                     && let Some(snapshot) = staged.replicate(path.context(), true)?
                 {
@@ -918,7 +978,12 @@ impl StagedSnapshot {
                     transfer(destination, None)?;
                 }
                 let record = read_finalized_checkpoint_metadata(destination)?;
-                snapshot.verify(destination, &record, deadline, Inspection::Replica)?;
+                // A corrupt peer cannot establish local redundancy. The original values are still available for a
+                // direct durable save. Keep surfacing defects in the source inventory and publication itself.
+                match snapshot.verify(destination, &record, deadline, Inspection::Replica) {
+                    Err(CheckpointError::ManifestMismatch { .. }) => return Ok(None),
+                    result => result?,
+                }
             }
 
             validate_deadline(deadline)?;
@@ -963,7 +1028,9 @@ impl StagedSnapshot {
         };
 
         for path in paths {
-            Snapshot::write(path, &bytes)?;
+            let manifest = path.join(SNAPSHOT);
+            manifest.compare_and_swap(None, &bytes)?;
+            Snapshot::verify_write(&manifest, &bytes)?;
         }
 
         for ((_, root), older) in self.snapshots.nodes.iter().zip(older) {
@@ -1058,7 +1125,7 @@ impl Promotion {
             let mut snapshot = self.snapshot.unwrap();
             snapshot.metadata = metadata_digest(metadata);
             snapshot.verify(directory, metadata, None, Inspection::Replica)?;
-            Snapshot::write(directory, &snapshot.bytes()?)
+            snapshot.write_durable(directory, metadata)
         })
     }
 }
@@ -1158,16 +1225,53 @@ impl Snapshot {
         self.inventory.validate_participants(self.process_count, &self.participants)
     }
 
-    /// Encodes the same bytes for the capacity check and for every node's announcement.
-    fn bytes(&self) -> Result<Vec<u8>, CheckpointError> {
-        serde_json::to_vec(self).map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })
+    /// Bounds the allocation even if the file grows between inspection and reading.
+    fn read(path: &CheckpointPath) -> Result<Self, CheckpointError> {
+        let manifest = path.join(SNAPSHOT);
+        reject_symlink(&manifest)?;
+        let size = manifest.size()?;
+        Self::validate_size(size)?;
+        serde_json::from_slice(&manifest.read_range(0..size)?)
+            .map_err(|error| CheckpointError::InvalidFile { path: manifest.to_string(), message: error.to_string() })
     }
 
-    /// Publishes the inventory once. A failed acknowledgment cannot overwrite an older announcement.
-    fn write(path: &CheckpointPath, bytes: &[u8]) -> Result<(), CheckpointError> {
-        let manifest = path.join(SNAPSHOT);
-        manifest.compare_and_swap(None, bytes)?;
-        if manifest.read()? != bytes {
+    /// Applies the same limit at publication and recovery so every published inventory can be read.
+    fn validate_size(size: u64) -> Result<(), CheckpointError> {
+        if size > MAXIMUM_SNAPSHOT_BYTES {
+            return Err(CheckpointError::InvalidManifest {
+                message: format!("snapshot inventory exceeds {MAXIMUM_SNAPSHOT_BYTES} bytes"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Encodes the same bytes for the capacity check and for every node's announcement.
+    fn bytes(&self) -> Result<Vec<u8>, CheckpointError> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
+        Self::validate_size(bytes.len() as u64)?;
+        Ok(bytes)
+    }
+
+    /// The durable checkpoint is still private until the ordinary commit vote. Only a local announcement needs a
+    /// conditional write because its directory already contains a finalized checkpoint.
+    fn write_durable(
+        &self,
+        directory: &CheckpointPath,
+        metadata: &mut PersistedCheckpointMetadata,
+    ) -> Result<(), CheckpointError> {
+        let bytes = self.bytes()?;
+        let manifest = directory.join(SNAPSHOT);
+        manifest.write(&bytes)?;
+        Self::verify_write(&manifest, &bytes)?;
+        metadata.set_snapshot_digest(Some(Sha256::digest(bytes).into()));
+        Ok(())
+    }
+
+    /// Checks that the stored announcement matches the inventory the primary verified.
+    fn verify_write(manifest: &CheckpointPath, bytes: &[u8]) -> Result<(), CheckpointError> {
+        let length = bytes.len() as u64;
+        if manifest.size()? != length || manifest.read_range(0..length)? != bytes {
             return Err(CheckpointError::ManifestMismatch {
                 message: format!("written snapshot manifest `{manifest}` failed verification"),
             });
@@ -1219,7 +1323,7 @@ impl Candidates {
         generation: &Generation,
         run: &str,
         processes: &MultiprocessingOptions,
-    ) -> Option<StepMetadata> {
+    ) -> Option<(StepMetadata, [u8; 32])> {
         for path in self.paths.get(generation)? {
             let result = verify_candidate(path, generation, run, processes);
             match result {
@@ -1233,7 +1337,7 @@ impl Candidates {
 
 /// Keeps arbitrary attempt identifiers out of paths, including separators and empty strings.
 fn generation_name(step: u64, attempt: &str) -> String {
-    let digest: String = Sha256::digest(attempt).iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest = sha256_hex(&Sha256::digest(attempt).into());
     format!("{step}-{digest}")
 }
 
@@ -1252,14 +1356,27 @@ fn generation_step(name: &str) -> Option<u64> {
 
 /// The commit timestamp is assigned after the durable verification hook.
 fn metadata_digest(metadata: &PersistedCheckpointMetadata) -> [u8; 32] {
-    let record = metadata.clone().with_commit_timestamp_nanoseconds(0);
+    let mut record = metadata.clone().with_commit_timestamp_nanoseconds(0);
+    record.set_snapshot_digest(None);
     Sha256::digest(serde_json::to_vec(&record).unwrap()).into()
 }
 
 /// Identifies the candidate without transferring array data.
 fn generation(path: &CheckpointPath, durable: Option<u64>) -> Result<Generation, CheckpointError> {
     let metadata = read_finalized_checkpoint_metadata(path)?;
-    let snapshot: Snapshot = read_json(&path.join(SNAPSHOT))?;
+    let time = metadata.initialization_timestamp_nanoseconds();
+    if let Some(step) = durable {
+        // Defer reading the inventory until this step wins a vote. Plain checkpoints use the record as their
+        // identity and compare fresh inventories across readers. A lost required manifest must never downgrade.
+        if let Some(digest) = metadata.snapshot_digest() {
+            return Ok((step, time, digest));
+        }
+        if !path.join(SNAPSHOT).exists()? {
+            return Ok((step, time, metadata_digest(&metadata)));
+        }
+    }
+
+    let snapshot = Snapshot::read(path)?;
     let valid = match durable {
         Some(step) => step == snapshot.step,
         None => {
@@ -1274,7 +1391,7 @@ fn generation(path: &CheckpointPath, durable: Option<u64>) -> Result<Generation,
         });
     }
 
-    Ok((snapshot.step, metadata.initialization_timestamp_nanoseconds(), Sha256::digest(snapshot.bytes()?).into()))
+    Ok((snapshot.step, time, Sha256::digest(snapshot.bytes()?).into()))
 }
 
 /// Rechecks the elected identity when reading the contents so a changed record cannot inherit a previous vote.
@@ -1283,10 +1400,21 @@ fn verify_candidate(
     generation: &Generation,
     run: &str,
     processes: &MultiprocessingOptions,
-) -> Result<StepMetadata, CheckpointError> {
-    let snapshot: Snapshot = read_json(&path.join(SNAPSHOT))?;
+) -> Result<(StepMetadata, [u8; 32]), CheckpointError> {
+    let metadata = read_finalized_checkpoint_metadata(path)?;
+    let detached = path.clone().with_context(&CheckpointOperationContext::detached());
+    let step = StepMetadata::from_persisted_metadata(generation.0, detached, &metadata);
+    if metadata.snapshot_digest().is_none() && metadata_digest(&metadata) == generation.2 {
+        let directory = metadata.entry_directory(path)?;
+        let inventory = Inventory::read(&directory, metadata.checkpointable_handlers(), None, Inspection::Full)?;
+        let participants = processes.participants().collect::<Vec<_>>();
+        inventory.validate_participants(processes.process_count(), &participants)?;
+        return Ok((step, Sha256::digest(serde_json::to_vec(&inventory).unwrap()).into()));
+    }
+
+    let snapshot = Snapshot::read(path)?;
     let digest: [u8; 32] = Sha256::digest(snapshot.bytes()?).into();
-    if snapshot.run != run || digest != generation.2 {
+    if snapshot.run != run || snapshot.step != generation.0 || digest != generation.2 {
         return Err(CheckpointError::ManifestMismatch {
             message: format!("snapshot at `{path}` does not match the selected generation of run `{run}`"),
         });
@@ -1304,10 +1432,8 @@ fn verify_candidate(
         });
     }
 
-    let metadata = read_finalized_checkpoint_metadata(path)?;
     snapshot.verify(path, &metadata, None, Inspection::Full)?;
-    let path = path.clone().with_context(&CheckpointOperationContext::detached());
-    Ok(StepMetadata::from_persisted_metadata(snapshot.step, path, &metadata))
+    Ok((step, digest))
 }
 
 #[cfg(test)]
@@ -1620,9 +1746,9 @@ mod tests {
         let size = NodeUsage::read(&limits.nodes[1].1, &generation_name(1, ""), 1, None).unwrap().total;
         let manifest = replica(root, "b", 1).join(SNAPSHOT).size().unwrap();
 
-        // Only the peer lacks space for the announcement. Its unannounced files count toward capacity.
+        // Unrelated files on the peer still count toward capacity, leaving no space for the announcement.
         limits.capacity = 2 * size;
-        let orphan = replica(root, "b", 7);
+        let orphan = limits.nodes[1].1.join("unrelated");
         orphan.create_directory().unwrap();
         orphan.join("data").write(&vec![0; manifest as usize / 2]).unwrap();
         let mut restarted = writer(root, limits);
@@ -1631,6 +1757,48 @@ mod tests {
         assert_eq!(replica(root, "b", 3).exists(), Ok(false));
         assert_eq!(restarted.recover().unwrap().unwrap().step(), 1);
         assert_eq!(orphan.exists(), Ok(true));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_save_reclaims_interrupted_generations() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let settings = snapshots(root).with_max_to_keep(2);
+        let options = SaveOptions::new();
+        writer(root, settings.clone()).save(1, &json!(1), &options).unwrap();
+
+        let staged = replica(root, "a", 3).temporary_path();
+        let peer = replica(root, "b", 3);
+        for path in [&staged, &peer] {
+            path.create_directory().unwrap();
+            path.join("data").write(&vec![0; settings.capacity as usize]).unwrap();
+        }
+
+        let mut restarted = writer(root, settings);
+        assert_eq!(restarted.recover().unwrap().unwrap().step(), 1);
+        assert_eq!(peer.exists(), Ok(true));
+        assert_eq!(restarted.save(3, &json!(3), &options), Ok(SaveOutcome::Local));
+        assert_eq!(staged.exists(), Ok(false));
+        assert_eq!(peer.join("data").exists(), Ok(false));
+        assert_eq!(restarted.context().load(&peer, ()), Ok(json!(3)));
+        assert_eq!(restarted.context().load(replica(root, "a", 1), ()), Ok(json!(1)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_save_corrupt_peer() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let mut settings = snapshots(root);
+        let corrupt = RecordingFileSystem::default().with_corrupt_read("state/metadata");
+        settings.nodes[1].1 = CheckpointPath::new(Arc::new(corrupt), root.join("b/run"));
+        let mut writer = writer(root, settings);
+
+        assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Ok(SaveOutcome::Skipped));
+        assert_eq!(writer.save_async(2, json!(2), SaveOptions::new()), Ok(SaveOutcome::Saving));
+        assert_eq!(writer.wait(), Ok(()));
+        assert_eq!(replica(root, "a", 2).exists(), Ok(false));
+        assert_eq!(replica(root, "b", 2).exists(), Ok(false));
+        assert_eq!(writer.context().load(root.join("durable/run/2"), ()), Ok(json!(2)));
     }
 
     #[test]
@@ -1675,7 +1843,7 @@ mod tests {
         let manifest = replica(root, "b", 3).join(SNAPSHOT);
         assert!(matches!(
             writer.save(3, &json!(3), &SaveOptions::new()),
-            Err(CheckpointError::Io { path, message }) if path == manifest.to_string()
+            Err(CheckpointError::Unsupported { path, message }) if path == manifest.to_string()
                 && message == "the file system does not support conditional writes"
         ));
 
@@ -1836,13 +2004,14 @@ mod tests {
         let directory = tempdir().unwrap();
         let root = directory.path();
         let mut writer = writer(root, snapshots(root));
+        assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Ok(SaveOutcome::Local));
         let existing = replica(root, "b", 2);
         existing.create_directory().unwrap();
 
         assert_eq!(writer.save_async(2, json!(2), SaveOptions::new()), Ok(SaveOutcome::Saving));
         assert_eq!(writer.wait(), Err(CheckpointError::ExistingCheckpoint { path: existing.to_string() }));
         assert_eq!(writer.wait(), Ok(()));
-        assert_eq!(writer.recover(), Ok(None));
+        assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
         assert!(existing.exists().unwrap());
     }
 
@@ -2099,6 +2268,8 @@ mod tests {
         let directory = tempdir().unwrap();
         let root = directory.path();
         let mut writer = writer(root, snapshots(root).with_async_replication(true));
+        writer.save(0, &json!(0), &SaveOptions::new()).unwrap();
+        writer.wait().unwrap();
         let existing = replica(root, "b", 1);
         existing.create_directory().unwrap();
 
@@ -2136,6 +2307,53 @@ mod tests {
         let step = writer.recover().unwrap().unwrap();
         assert_eq!(step.step(), 2);
         assert_eq!(writer.context().load(step.path(), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_recover_ordinary_durable_steps() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let durable = root.join("durable/run");
+        let save = SaveOptions::new();
+        writer(root, snapshots(root)).save(1, &json!(1), &save).unwrap();
+        let context = Context::new(JsonHandler::default());
+        let mut original = Checkpointer::new(&durable, context.clone(), options()).unwrap();
+        assert_eq!(original.save(2, &json!(2), &save), Ok(true));
+
+        let (sender, reports) = channel();
+        let measured = context.clone().with_statistics_reporter(move |report| sender.send(report).unwrap());
+        let mut writer =
+            MultiTierCheckpointer::new(root.join("durable"), measured, options(), snapshots(root)).unwrap();
+        let step = writer.recover().unwrap().unwrap();
+        assert_eq!(step.step(), 2);
+        assert_eq!(reports.try_recv().unwrap().step(), Some(2));
+        assert_eq!(context.load(step.path(), ()), Ok(json!(2)));
+
+        context.save(durable.join("3"), &json!(3), &save).unwrap();
+        assert_eq!(writer.recover().unwrap().unwrap().step(), 3);
+        fs::remove_file(durable.join("3/state/metadata")).unwrap();
+        assert_eq!(writer.recover().unwrap().unwrap().step(), 2);
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_recover_missing_required_manifest() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+
+        // Durable publication uses the normal checkpoint commit protocol even without conditional writes.
+        let durable = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), root.join("durable"));
+        let context = Context::new(JsonHandler::default());
+        let mut writer =
+            MultiTierCheckpointer::new(durable, context, options(), snapshots(root).with_interval(3)).unwrap();
+
+        assert_eq!(writer.save(2, &json!(2), &SaveOptions::new()), Ok(SaveOutcome::Durable));
+        assert_eq!(writer.recover().unwrap().unwrap().step(), 2);
+        let manifest = root.join("durable/run/2").join(SNAPSHOT);
+        fs::remove_file(&manifest).unwrap();
+        assert!(matches!(
+            writer.recover(),
+            Err(CheckpointError::Io { path, .. }) if path == manifest.display().to_string(),
+        ));
     }
 
     #[test]
@@ -2293,5 +2511,27 @@ mod tests {
         };
         assert_eq!(Inventory::read(&directory, &handlers, None, Inspection::Full), Err(error.clone()));
         assert_eq!(NodeUsage::read(&directory, "step", 1, None), Err(error));
+    }
+
+    #[test]
+    fn test_snapshot_read_oversized() {
+        let root = tempdir().unwrap();
+        let path = CheckpointPath::local(root.path());
+        fs::File::create(root.path().join(SNAPSHOT)).unwrap().set_len(MAXIMUM_SNAPSHOT_BYTES + 1).unwrap();
+        assert!(matches!(
+            Snapshot::read(&path),
+            Err(CheckpointError::InvalidManifest { message })
+                if message == format!("snapshot inventory exceeds {MAXIMUM_SNAPSHOT_BYTES} bytes"),
+        ));
+    }
+
+    #[test]
+    fn test_generation_step() {
+        let name = generation_name(42, "attempt");
+        assert_eq!(generation_step(&name), Some(42));
+        assert_eq!(generation_step(&format!("0{name}")), None);
+        assert_eq!(generation_step(&name.to_uppercase()), None);
+        assert_eq!(generation_step(&name[..name.len() - 1]), None);
+        assert_eq!(generation_step("42-backup"), None);
     }
 }
