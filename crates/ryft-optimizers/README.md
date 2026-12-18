@@ -7,13 +7,10 @@
 ---
 
 <p align="center">
-  Composable Gradient-Based Optimizers
+  Composable Gradient-Based Optimizers for Ryft
 </p>
 
 ---
-
-> [!WARNING]
-> Ryft is under active development. APIs and module or crate boundaries may change.
 
 `ryft-optimizers` turns gradients into updates for [`ryft-core`][ryft-core] parameter structures. You can use a
 ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum and apply a
@@ -34,7 +31,7 @@ Run `cargo add ryft --no-default-features --features optimizers` in a Cargo proj
 
 ```rust
 use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
-use ryft::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
+use ryft::{Array, FillLike, Reduce, differentiate_at};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
@@ -43,8 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for _ in 0..200 {
         let (_, gradients) = differentiate_at(parameters.clone()).value_and_gradient(|parameters| {
-            let residuals = Sub::sub(&parameters, &parameters.fill_like(3.0f32)?)?;
-            Mul::mul(&residuals, &residuals)?.reduce(&[0], ReductionKind::Sum)
+            let target = parameters.fill_like(3.0f32)?;
+            let residuals = parameters - target;
+            (residuals.clone() * residuals).reduce_sum(&[0], None)
         })?;
 
         let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;

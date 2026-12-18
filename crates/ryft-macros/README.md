@@ -312,11 +312,11 @@ calculation into a Rust function so you can use it on the host and in a kernel. 
 and returns a pair of arrays, one vector and one scalar.
 
 ```rust
-use ryft::{Array, Mul, ProgramError, Reduce, ReductionKind, kernel};
+use ryft::{Array, Mul, ProgramError, Reduce, kernel};
 
 fn energy<V: Mul + Reduce>(samples: &V) -> Result<(V, V), ProgramError> {
     let squares = samples.mul(samples)?;
-    let total = squares.reduce(&[0], ReductionKind::Sum)?;
+    let total = squares.reduce_sum(&[0], None)?;
     Ok((squares, total))
 }
 

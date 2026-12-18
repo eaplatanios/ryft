@@ -97,11 +97,11 @@ Ryft uses. Run `rustup toolchain install 1.100.1` and then `cargo +1.100.1 run` 
 
 ```rust
 use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
-use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
+use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, batch, differentiate_at, trace};
 
 /// Computes the energy of one signal.
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+    samples.mul(&samples)?.reduce_sum(&[0], None)
 }
 
 fn main() -> Result<(), Error> {

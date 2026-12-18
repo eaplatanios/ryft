@@ -30,11 +30,11 @@ This sets `default-features = false` on the only dependency, [`ryft`][ryft]. The
 skips building XLA.
 
 ```rust
-use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
+use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, batch, differentiate_at, trace};
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+    samples.mul(&samples)?.reduce_sum(&[0], None)
 }
 
 fn main() -> Result<(), ProgramError> {

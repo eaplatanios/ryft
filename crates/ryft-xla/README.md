@@ -33,11 +33,11 @@ The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::
 
 ```rust
 use ryft::xla::{CompilationOptions, Error, PlacementOptions, Platform, Session, jit};
-use ryft::{Array, ArrayType, Mul, ProgramError, Reduce, ReductionKind};
+use ryft::{Array, ArrayType, Mul, ProgramError, Reduce};
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+    samples.mul(&samples)?.reduce_sum(&[0], None)
 }
 
 fn main() -> Result<(), Error> {

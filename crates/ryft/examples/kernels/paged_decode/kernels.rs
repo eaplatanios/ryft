@@ -1,8 +1,8 @@
 //! Shared attention kernels for the host example and the GPU qualification tests.
 
 use ryft::{
-    Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce, ReductionKind,
-    Reshape, Sub, kernel,
+    Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce, Reshape, Sub,
+    kernel,
 };
 
 /// Token offsets within each split and indices of splits and projection tiles must fit a `U32` scalar.
@@ -367,7 +367,7 @@ where
 {
     // When the maximum rises, both old sums must use the new scale. This is what makes the update
     // equivalent to a single softmax over every page seen so far.
-    let next = maximum.max(&scores.reduce(&[1], ReductionKind::Max)?.reshape([4, 1])?)?;
+    let next = maximum.max(&scores.reduce_max(&[1])?.reshape([4, 1])?)?;
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;
 
@@ -379,7 +379,7 @@ where
         DataType::F32,
     )?;
     let weighted = rescaled.add(&contribution)?;
-    let normalizer = normalizer.mul(&scale)?.add(&weights.reduce(&[1], ReductionKind::Sum)?.reshape([4, 1])?)?;
+    let normalizer = normalizer.mul(&scale)?.add(&weights.reduce_sum(&[1], None)?.reshape([4, 1])?)?;
 
     Ok((next, normalizer, weighted))
 }

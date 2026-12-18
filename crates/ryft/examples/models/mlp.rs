@@ -35,8 +35,8 @@ use std::error::Error;
 use ryft::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayOperations, Context, DifferentiableOperation, Domain,
     DotDimensionNumbers, EagerContext, LinearizationTracer, OneOperation, OperationProvider, Parameter, Parameterized,
-    Parameterwise, PartialEvaluationContext, ProgramError, ReductionKind, ReferenceFreezeOperation,
-    ReferenceMemberType, ReferenceNewOperation, ReverseModeDifferentiate, Value, Zero, differentiate_at,
+    Parameterwise, PartialEvaluationContext, ProgramError, ReferenceFreezeOperation, ReferenceMemberType,
+    ReferenceNewOperation, ReverseModeDifferentiate, Value, Zero, differentiate_at,
 };
 
 /// A linear layer with a weight matrix and an optional bias vector.
@@ -95,7 +95,7 @@ fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A, mean_scale:
     // Reverse mode starts from a scalar loss. Sum over the batch and output axes of the [4, 1] residuals
     // after squaring them, then multiply by 1/4 to give each XOR example equal weight.
     let residuals = model.forward(inputs)? - targets.clone();
-    Ok((residuals.clone() * residuals).reduce(&[0, 1], ReductionKind::Sum)? * mean_scale.clone())
+    Ok((residuals.clone() * residuals).reduce_sum(&[0, 1], None)? * mean_scale.clone())
 }
 
 /// Applies one gradient-descent update to all trainable arrays.
