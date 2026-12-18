@@ -1897,6 +1897,7 @@ name = "ryft-checkpoints"
 version = "0.0.1"
 dependencies = [
  "futures-util",
+ "hex",
  "indoc",
  "libc",
  "object_store",

@@ -93,6 +93,24 @@ struct PJRT_Distributed_Runtime_Client_Key_Value_Set_Args {
 RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Set(
     PJRT_Distributed_Runtime_Client_Key_Value_Set_Args *args);
 
+struct PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args {
+  PJRT_Distributed_Runtime_Client *client;
+  const char *key;
+  int64_t increment;
+  int64_t value;
+};
+
+RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Increment(
+    PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args *args);
+
+struct PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args {
+  PJRT_Distributed_Runtime_Client *client;
+  const char *key;
+};
+
+RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Delete(
+    PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args *args);
+
 struct PJRT_Distributed_Runtime_Client_Shutdown_Args {
   PJRT_Distributed_Runtime_Client *client;
 };

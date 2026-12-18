@@ -15,14 +15,16 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use ryft_core::{
     Array as HostArray, ArrayAddressing, ArrayType, DeviceMesh, Memory, ParameterPath, Parameterized, Sharding, Typed,
     decode_logical_bytes,
 };
-use ryft_pjrt::KeyValueStore;
+use ryft_pjrt::Error as PjrtError;
 use ryft_xla::{Array, ArrayError, DistributedRuntime, Error as XlaError, Session, ShardLayout};
 
 use crate::arrays::array_byte_count;
@@ -533,33 +535,27 @@ impl ParameterHandler for XlaArrayHandler {
 /// waits for the whole runtime. A checkpoint [exchange](ProcessBarrier::exchange) waits only for the
 /// [selected processes](MultiprocessingOptions::with_participants) and uses their original runtime indices.
 ///
-/// Reuse one barrier per process across saves. Each [`wait`](ProcessBarrier::wait) starts a new round for its key. The
-/// process announces its arrival in the coordination service's key-value store under the barrier key, round and process
-/// index. [`ProcessBarrier::exchange`] includes each writer's contribution in its announcement. A single participant
-/// needs no announcement.
+/// Each participant publishes its contribution in the coordination service and reads its peers' contributions. The
+/// last reader removes the entire exchange, including the reader count. A faster participant that reuses the same key
+/// waits for that cleanup before publishing again. A single participant needs no coordination.
 ///
-/// The coordination service keeps one entry per participant per round until it shuts down. This includes rounds that
-/// decide to skip a checkpoint. Each process also keeps one round counter per distinct key. Ryft's bindings do not
-/// expose XLA's key deletion function. For long jobs that need bounded storage, supply a [`ProcessBarrier`] that
-/// reclaims contributions after every participant has read them. Restarting a barrier on the same runtime requires a
-/// fresh [attempt identifier](MultiprocessingOptions::with_attempt_id) on every process.
+/// Every participant must use each key the same number of times and in the same order. Different keys can run
+/// concurrently. The timeout covers both key reuse and waiting for peers. It defaults to 24 hours. A zero timeout
+/// checks only entries already present.
 ///
-/// Every participant must wait on the same keys the same number of times. A failed wait still advances the local round,
-/// so stop the attempt after a failed exchange. If you omit the timeout, the barrier allows 24 hours for all peers
-/// together. A zero timeout checks only announcements already present.
+/// After a failure, stop the attempt. Once all its writers have stopped, one process can call
+/// [`cleanup_attempt`](Self::cleanup_attempt) to remove any remaining entries. Restart with a fresh
+/// [attempt identifier](MultiprocessingOptions::with_attempt_id).
 pub struct XlaProcessBarrier {
     /// Runtime that supplies the process identities and the shared key-value store.
     runtime: DistributedRuntime,
-
-    /// Number of waits started for each key, including failed waits.
-    rounds: Mutex<HashMap<String, u64>>,
 }
 
 impl XlaProcessBarrier {
     /// Creates a barrier for all processes of `runtime`.
     #[inline]
     pub fn new(runtime: DistributedRuntime) -> Self {
-        Self { runtime, rounds: Mutex::new(HashMap::new()) }
+        Self { runtime }
     }
 
     /// Returns the index of this process.
@@ -572,6 +568,37 @@ impl XlaProcessBarrier {
     #[inline]
     pub fn process_count(&self) -> usize {
         self.runtime.process_count()
+    }
+
+    /// Removes leftover exchanges for all participant groups that used `attempt_id` on this runtime. An empty
+    /// identifier includes calls to [`wait`](ProcessBarrier::wait) and exchanges with the default options.
+    ///
+    /// Call this only after every process has stopped using that identifier. Deleting an active exchange can
+    /// strand a reader. Cleanup leaves checkpoint files and other attempts untouched.
+    pub fn cleanup_attempt(&self, attempt_id: &str) -> Result<(), CheckpointError> {
+        let directory = Self::attempt_directory(attempt_id);
+        self.runtime
+            .key_value_store()
+            .client()
+            .key_value_delete(&directory)
+            .map_err(|error| CheckpointError::Barrier { key: directory, message: error.to_string() })
+    }
+
+    /// Keep arbitrary attempt identifiers, including the empty string, in distinct XLA path components.
+    fn attempt_directory(attempt_id: &str) -> String {
+        format!("ryft-checkpoints/barrier/a{}", hex::encode(attempt_id))
+    }
+
+    /// Only members of the same group can contribute to an exchange's reader count.
+    fn exchange_directory(key: &str, processes: &MultiprocessingOptions) -> String {
+        let mut digest = Sha256::new();
+        digest.update((processes.participant_count() as u64).to_le_bytes());
+        for index in processes.participants() {
+            digest.update((index as u64).to_le_bytes());
+        }
+        digest.update(key);
+        let attempt = Self::attempt_directory(processes.attempt_id());
+        format!("{}/{}", attempt, hex::encode(digest.finalize()))
     }
 }
 
@@ -625,20 +652,33 @@ impl ProcessBarrier for XlaProcessBarrier {
         let start = Instant::now();
         let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
 
-        // Reserve a fresh round before publishing. Release the lock before waiting on the store so other keys
-        // can make progress.
-        let round = {
-            let mut rounds = self.rounds.lock().expect("the process barrier lock was poisoned");
-            let round = rounds.entry(key.to_string()).or_insert(0);
-            *round += 1;
-            *round
-        };
+        let client = self.runtime.key_value_store().client();
+        let directory = Self::exchange_directory(key, processes);
+        let entry = format!("{directory}/{process_index}");
+        let encoded = hex::encode(value);
 
-        let store = self.runtime.key_value_store();
-        let prefix = format!("ryft-checkpoints/barrier/{key}/{round}");
-        store
-            .put(format!("{prefix}/{process_index}").as_bytes(), value)
-            .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
+        // XLA removes all children of a directory under one lock. Our previous entry stays present until every
+        // reader has finished, so an exclusive insert cannot succeed while any old contribution is still visible.
+        let mut delay = Duration::from_micros(100);
+        loop {
+            match client.key_value_set(&entry, &encoded) {
+                Ok(()) => break,
+                Err(PjrtError::AlreadyExists { .. }) => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(CheckpointError::Barrier {
+                            key: key.to_string(),
+                            message: "the previous exchange has not finished".to_string(),
+                        });
+                    }
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    return Err(CheckpointError::Barrier { key: key.to_string(), message: error.to_string() });
+                }
+            }
+        }
 
         // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
         let mut values = Vec::with_capacity(processes.participant_count());
@@ -648,18 +688,32 @@ impl ProcessBarrier for XlaProcessBarrier {
                 continue;
             }
 
-            let peer = format!("{prefix}/{peer_index}");
+            let peer = format!("{directory}/{peer_index}");
             let remaining = timeout.saturating_sub(start.elapsed());
-            let result = if remaining.is_zero() {
-                store.try_get(peer.as_bytes())
+            let encoded = if remaining.is_zero() {
+                client.key_value_try_get(peer)
             } else {
-                store.get(peer.as_bytes(), remaining)
-            };
-
-            values.push(result.map_err(|error| CheckpointError::Barrier {
+                client.blocking_key_value_get(peer, remaining)
+            }
+            .map_err(|error| CheckpointError::Barrier {
                 key: key.to_string(),
                 message: format!("process {peer_index} did not reach the barrier: {error}"),
+            })?;
+            values.push(hex::decode(encoded).map_err(|error| CheckpointError::Barrier {
+                key: key.to_string(),
+                message: format!("invalid contribution from process {peer_index}: {error}"),
             })?);
+        }
+
+        // Acknowledge only after copying every value. Never retry an ambiguous RPC. A second increment could
+        // count this reader twice, and a second deletion could remove a subsequent exchange.
+        let readers = client
+            .key_value_increment(format!("{directory}/readers"), 1)
+            .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
+        if readers == processes.participant_count() as i64 {
+            client
+                .key_value_delete(directory)
+                .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
         }
 
         Ok(values)
@@ -679,6 +733,7 @@ mod tests {
     use std::{ptr, thread};
 
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     use ryft_core::{DataType, Layout, MeshAxis, MeshAxisType, ShardingDimension, TiledLayout};
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
@@ -692,7 +747,7 @@ mod tests {
     use crate::statistics::StatisticsRecorder;
     use crate::{
         ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, Checkpointer, CheckpointerOptions, Context,
-        LocalProcessBarrier, ParameterizedHandler, ParameterizedOptions, SaveOptions,
+        FixedIntervalPolicy, JsonHandler, LocalProcessBarrier, ParameterizedHandler, ParameterizedOptions, SaveOptions,
     };
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
@@ -1687,6 +1742,40 @@ mod tests {
     }
 
     #[test]
+    fn test_xla_process_barrier_cleanup_attempt() {
+        with_two_processes(|index, runtime| {
+            if index != 0 {
+                return;
+            }
+
+            let barrier = XlaProcessBarrier::new(runtime.clone());
+            let client = runtime.key_value_store().client();
+            let processes = MultiprocessingOptions::new(index, 2).unwrap().with_attempt_id("run/1");
+            let other = processes.clone().with_attempt_id("run/10");
+            let key = "save/phase";
+            let directory = XlaProcessBarrier::exchange_directory(key, &processes);
+            let sibling = XlaProcessBarrier::exchange_directory(key, &other);
+
+            // A timed-out reader leaves its announcement for slow peers and never acknowledges the exchange.
+            for attempt in [&processes, &other] {
+                assert!(matches!(
+                    barrier.exchange(key, attempt, &[0xff], Some(Duration::ZERO)),
+                    Err(CheckpointError::Barrier { .. }),
+                ));
+            }
+            assert_eq!(client.key_value_try_get(format!("{directory}/0")), Ok("ff".to_string()));
+            assert!(matches!(
+                client.key_value_try_get(format!("{directory}/readers")),
+                Err(PjrtError::NotFound { .. })
+            ));
+            assert_eq!(barrier.cleanup_attempt("run/1"), Ok(()));
+            assert!(matches!(client.key_value_try_get(format!("{directory}/0")), Err(PjrtError::NotFound { .. })));
+            assert_eq!(client.key_value_try_get(format!("{sibling}/0")), Ok("ff".to_string()));
+            assert_eq!(barrier.cleanup_attempt("run/10"), Ok(()));
+        });
+    }
+
+    #[test]
     fn test_xla_process_barrier_wait() {
         with_two_processes(|index, runtime| {
             let barrier = XlaProcessBarrier::new(runtime.clone());
@@ -1723,18 +1812,23 @@ mod tests {
             assert_eq!(first.exchange("proposal", &[index as u8], &recorder), Ok(vec![vec![0], vec![1]]));
             assert_eq!(first.exchange("proposal", &[2, index as u8], &recorder), Ok(vec![vec![2, 0], vec![2, 1]]));
 
-            // A replacement barrier starts its counters at zero while the store still holds old announcements.
+            // A new attempt can use the same logical key on the same runtime.
             let replacement = Arc::new(XlaProcessBarrier::new(runtime.clone()));
             let restarted = first.with_barrier(replacement.clone()).with_attempt_id("restart");
             assert_eq!(restarted.exchange("proposal", &[3, index as u8], &recorder), Ok(vec![vec![3, 0], vec![3, 1]]));
 
-            // A writer waiting only for itself needs no announcement or round counter.
+            // A writer waiting only for itself needs no announcement.
             let single = restarted.with_primary_process(Some(index)).unwrap().with_participants([index]).unwrap();
             assert_eq!(
                 replacement.exchange("subset", &single, &[index as u8], Some(Duration::ZERO)),
                 Ok(vec![vec![index as u8]]),
             );
-            assert_eq!(replacement.rounds.lock().unwrap().get("subset"), None);
+            let directory = XlaProcessBarrier::exchange_directory("subset", &single);
+            let client = runtime.key_value_store().client();
+            assert!(matches!(
+                client.key_value_try_get(format!("{directory}/{index}")),
+                Err(PjrtError::NotFound { .. })
+            ));
 
             let wrong_index = 1 - index;
             assert_eq!(
@@ -1751,6 +1845,84 @@ mod tests {
                     message: "process count 3 does not match XLA process count 2".to_string(),
                 }),
             );
+        });
+    }
+
+    #[test]
+    fn test_xla_process_barrier_exchange_with_slow_reader() {
+        with_two_processes(|index, runtime| {
+            if index != 0 {
+                return;
+            }
+
+            let barrier = XlaProcessBarrier::new(runtime.clone());
+            let processes = MultiprocessingOptions::new(index, 2).unwrap();
+            let directory = XlaProcessBarrier::exchange_directory("save", &processes);
+            let client = runtime.key_value_store().client();
+
+            // Process 1 has published its contribution but has not yet read process 0's contribution.
+            client.key_value_set(format!("{directory}/1"), "00ff").unwrap();
+            assert_eq!(
+                barrier.exchange("save", &processes, &[1], Some(Duration::ZERO)),
+                Ok(vec![vec![1], vec![0, 255]]),
+            );
+            assert_eq!(
+                barrier.exchange("save", &processes, &[2], Some(Duration::ZERO)),
+                Err(CheckpointError::Barrier {
+                    key: "save".to_string(),
+                    message: "the previous exchange has not finished".to_string(),
+                }),
+            );
+            assert_eq!(client.key_value_try_get(format!("{directory}/0")), Ok("01".to_string()));
+            assert_eq!(client.key_value_try_get(format!("{directory}/readers")), Ok("1".to_string()));
+            assert_eq!(barrier.cleanup_attempt(""), Ok(()));
+            assert!(matches!(
+                client.key_value_try_get(format!("{directory}/readers")),
+                Err(PjrtError::NotFound { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn test_xla_process_barrier_exchange_reclaims_entries() {
+        let root = tempfile::tempdir().unwrap();
+        with_two_processes(|index, runtime| {
+            let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
+            let processes = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            let context = Context::new(JsonHandler::default()).with_multiprocessing_options(processes.clone());
+            let options = CheckpointerOptions::new().with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap());
+            let mut checkpointer = Checkpointer::new(root.path(), context, options).unwrap();
+            for step in [1, 3, 5, 7] {
+                assert_eq!(checkpointer.save(step, &json!(step), &SaveOptions::new()), Ok(false));
+            }
+
+            // Independent exchanges can use distinct keys concurrently.
+            let keys = ["save/1", "save/2", "save/3", "save/4"];
+            thread::scope(|scope| {
+                for key in keys {
+                    let barrier = &barrier;
+                    scope.spawn(move || barrier.wait(key, Some(Duration::from_secs(10))).unwrap());
+                }
+            });
+
+            // The first reader can return before the last reader has removed the entries.
+            barrier.wait("finished", Some(Duration::from_secs(10))).unwrap();
+            let client = runtime.key_value_store().client();
+            let directory = checkpointer.directory();
+            let proposal = format!("propose:{directory}");
+            let decision = format!("decision:{directory}");
+            for key in keys.into_iter().chain([proposal.as_str(), decision.as_str()]) {
+                let directory = XlaProcessBarrier::exchange_directory(key, &processes);
+                for entry in ["0", "1", "readers"] {
+                    assert!(matches!(
+                        client.key_value_try_get(format!("{directory}/{entry}")),
+                        Err(PjrtError::NotFound { .. })
+                    ));
+                }
+            }
         });
     }
 }

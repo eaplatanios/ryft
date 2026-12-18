@@ -621,7 +621,8 @@ use ryft::checkpoints::{
 
 let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
 let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.process_count())?
-    .with_barrier(barrier)
+    .with_barrier(barrier.clone())
+    .with_attempt_id("run-1")
     .with_barrier_timeout(Some(Duration::from_secs(600)));
 let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat));
 let context = Context::new(handler).with_multiprocessing_options(processes);
@@ -641,10 +642,14 @@ non-empty slice. To use a different primary, set it before selecting participant
 Per-process state keeps the original indices. In a four-process job, process 2 still saves its loader cursor under
 `process-2-of-4`. Cursors on excluded processes are absent. Use a fresh attempt identifier when changing participants.
 
-For multi-process saves, `XlaProcessBarrier` writes one entry per participant per exchange to the coordination service.
-The service retains these entries until shutdown, including the two exchanges for each step offered to a shared
-`Checkpointer`, even when the policy skips that step. For long jobs that need bounded storage, supply a `ProcessBarrier`
-that reclaims entries after every participant has read them.
+During each exchange, `XlaProcessBarrier` stores one contribution per participant and a reader count in the coordination
+service. The last reader removes all of these entries, including those for steps that the save policy skips. A process
+that reaches the same key again waits for the previous exchange to finish before publishing its next contribution.
+
+If a process crashes or an exchange fails, the service can still hold entries for that attempt. Once all its writers
+have stopped, one process can call `barrier.cleanup_attempt("run-1")?` to remove them. Pass the identifier you supplied
+to `with_attempt_id`, or `""` for the default. This removes entries for all groups using that identifier on the runtime.
+It leaves checkpoint files untouched. Use a fresh identifier when restarting, even if cleanup succeeded.
 
 A custom `ProcessBarrier::exchange` receives `&MultiprocessingOptions`. Return contributions in `participants()` order.
 Use `participant_index()` to locate the caller in that list and `process_index()` to identify its devices and data.

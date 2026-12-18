@@ -86,6 +86,17 @@ PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Set(
   return pjrt::StatusToPjRtError(args->client->KeyValueSet(std::string(args->key), std::string(args->value)));
 }
 
+PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Increment(
+    PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args *args) {
+  PJRT_ASSIGN_OR_RETURN(args->value, args->client->KeyValueIncrement(args->key, args->increment));
+  return nullptr;
+}
+
+PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Delete(
+    PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args *args) {
+  return pjrt::StatusToPjRtError(args->client->KeyValueDelete(args->key));
+}
+
 PJRT_Error *PJRT_Distributed_Runtime_Client_Shutdown(PJRT_Distributed_Runtime_Client_Shutdown_Args *args) {
   return pjrt::StatusToPjRtError(args->client->Shutdown());
 }
