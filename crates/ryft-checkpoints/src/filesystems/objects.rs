@@ -477,14 +477,14 @@ struct ObjectWriter {
     /// Maximum number of bytes buffered before starting another part.
     part_size: usize,
 
-    /// Keep the reservation until the last part is sent or the upload is aborted.
-    _reservation: Reservation,
-
     /// Upload to complete or abort once the file outgrows the first part.
     upload: Option<Box<dyn MultipartUpload>>,
 
     /// Remember the first failure so neither a later write nor `finish` can publish an incomplete object.
     failure: Option<CheckpointError>,
+
+    /// Keep this guard last so the buffer and upload are dropped before their space returns to the write budget.
+    _reservation: Reservation,
 }
 
 impl ObjectWriter {
@@ -507,9 +507,9 @@ impl ObjectWriter {
             key,
             bytes: Self::buffer(context),
             part_size,
-            _reservation: reservation,
             upload: None,
             failure: None,
+            _reservation: reservation,
         }
     }
 
