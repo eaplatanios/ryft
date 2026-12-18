@@ -283,9 +283,7 @@ impl DistributedRuntimeClient {
 
     /// Stores the provided `value` under the provided `key` in the [`DistributedRuntimeService`].
     pub fn key_value_set<K: AsRef<str>, V: AsRef<str>>(&self, key: K, value: V) -> Result<(), Error> {
-        let key = CString::new(key.as_ref()).map_err(|_| {
-            Error::invalid_argument("XLA distributed runtime key-value key contains interior NUL bytes")
-        })?;
+        let key = key_to_c_string(key.as_ref())?;
         let value = CString::new(value.as_ref()).map_err(|_| {
             Error::invalid_argument("XLA distributed runtime key-value value contains interior NUL bytes")
         })?;
@@ -304,9 +302,7 @@ impl DistributedRuntimeClient {
     /// the value is available or the provided `timeout` expires. Returns [`Error::NotFound`] if the provided `key` does
     /// not exist in the [`DistributedRuntimeService`].
     pub fn blocking_key_value_get<K: AsRef<str>>(&self, key: K, timeout: Duration) -> Result<String, Error> {
-        let key = CString::new(key.as_ref()).map_err(|_| {
-            Error::invalid_argument("XLA distributed runtime key-value key contains interior NUL bytes")
-        })?;
+        let key = key_to_c_string(key.as_ref())?;
         invoke_distributed_api_error_fn!(
             self.api,
             PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get,
@@ -333,9 +329,7 @@ impl DistributedRuntimeClient {
     /// Attempts to retrieve the value for the provided `key` without blocking from the [`DistributedRuntimeService`].
     /// Returns [`Error::NotFound`] if the provided `key` does not exist in the [`DistributedRuntimeService`].
     pub fn key_value_try_get<K: AsRef<str>>(&self, key: K) -> Result<String, Error> {
-        let key = CString::new(key.as_ref()).map_err(|_| {
-            Error::invalid_argument("XLA distributed runtime key-value key contains interior NUL bytes")
-        })?;
+        let key = key_to_c_string(key.as_ref())?;
         invoke_distributed_api_error_fn!(
             self.api,
             PJRT_Distributed_Runtime_Client_Key_Value_Try_Get,
@@ -356,6 +350,52 @@ impl DistributedRuntimeClient {
                 owned_value
             }
         })
+    }
+
+    /// Atomically adds `increment` to the integer at `key` and returns the new value. A missing counter starts at zero.
+    /// XLA reads the previous value as a signed 32-bit integer, so keep the counter in that range for successive
+    /// updates. A failed RPC can leave the result unknown. Retrying it could count the same event twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for an interior NUL in the key or an increment that could overflow XLA's
+    /// signed 64-bit addition. Returns [`Error::FailedPrecondition`] if the service cannot parse the previous value.
+    /// Propagates service errors.
+    pub fn key_value_increment<K: AsRef<str>>(&self, key: K, increment: i64) -> Result<i64, Error> {
+        let key = key_to_c_string(key.as_ref())?;
+        let safe = (i64::MIN - i64::from(i32::MIN))..=(i64::MAX - i64::from(i32::MAX));
+        if !safe.contains(&increment) {
+            return Err(Error::invalid_argument("increment could overflow the counter"));
+        }
+        invoke_distributed_api_error_fn!(
+            self.api,
+            PJRT_Distributed_Runtime_Client_Key_Value_Increment,
+            {
+                client = self.to_c_api(),
+                key = key.as_ptr(),
+                increment = increment,
+            },
+            { value },
+        )
+    }
+
+    /// Deletes `key` and all its descendants in the [`DistributedRuntimeService`]. Deleting `run/1` also removes
+    /// `run/1/ready` and leaves `run/10` alone. Deleting a missing key succeeds. Wait for readers and writers to finish
+    /// before deleting a shared directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if the key contains an interior NUL. Propagates service errors.
+    pub fn key_value_delete<K: AsRef<str>>(&self, key: K) -> Result<(), Error> {
+        let key = key_to_c_string(key.as_ref())?;
+        invoke_distributed_api_error_fn!(
+            self.api,
+            PJRT_Distributed_Runtime_Client_Key_Value_Delete,
+            {
+                client = self.to_c_api(),
+                key = key.as_ptr(),
+            },
+        )
     }
 
     /// Shuts down this [`DistributedRuntimeClient`]. Note that it _is not_ required to call this function to shut down
@@ -478,6 +518,12 @@ impl Api {
     }
 }
 
+/// Rejects keys that would be truncated at the C boundary.
+fn key_to_c_string(key: &str) -> Result<CString, Error> {
+    CString::new(key)
+        .map_err(|_| Error::invalid_argument("XLA distributed runtime key-value key contains interior NUL bytes"))
+}
+
 /// Converts the provided [`Duration`] to the number of seconds it corresponds to, rounding up any non-zero
 /// subsecond part and saturating at [`u32::MAX`], so that it can be passed to C API functions.
 fn duration_to_seconds(duration: Duration) -> u32 {
@@ -490,7 +536,10 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
     use std::time::{Duration, Instant};
+
+    use pretty_assertions::assert_eq;
 
     use crate::tests::test_cpu_plugin;
     use crate::{
@@ -513,15 +562,20 @@ mod tests {
         Some(format!("127.0.0.1:{}", listener.local_addr().unwrap().port()))
     }
 
-    #[test]
-    fn test_distributed_key_value_store() {
+    /// Starts a local service and connects its only client. Drop the client before the service.
+    fn test_service_and_client() -> (DistributedRuntimeService, DistributedRuntimeClient) {
         let plugin = test_cpu_plugin();
         let address = test_loopback_address().unwrap();
-        let service_options = DistributedRuntimeServiceOptions::default();
-        let _service = plugin.distributed_runtime_service(&address, service_options).unwrap();
-        let client_options = DistributedRuntimeClientOptions::default();
-        let client = plugin.distributed_runtime_client(&address, client_options).unwrap();
+        let service =
+            plugin.distributed_runtime_service(&address, DistributedRuntimeServiceOptions::default()).unwrap();
+        let client = plugin.distributed_runtime_client(&address, DistributedRuntimeClientOptions::default()).unwrap();
         client.connect().unwrap();
+        (service, client)
+    }
+
+    #[test]
+    fn test_distributed_key_value_store() {
+        let (_service, client) = test_service_and_client();
         let store = DistributedKeyValueStore::new(client);
 
         // Test using valid keys and values.
@@ -656,13 +710,7 @@ mod tests {
     fn test_distributed_runtime_client_key_value_lookups_return_value_deleters() {
         // The lookups copy their value into a native allocation that only its deleter can release, so a lookup
         // that returns no deleter leaks the value.
-        let plugin = test_cpu_plugin();
-        let address = test_loopback_address().unwrap();
-        let service_options = DistributedRuntimeServiceOptions::default();
-        let _service = plugin.distributed_runtime_service(&address, service_options).unwrap();
-        let client_options = DistributedRuntimeClientOptions::default();
-        let client = plugin.distributed_runtime_client(&address, client_options).unwrap();
-        client.connect().unwrap();
+        let (_service, client) = test_service_and_client();
         client.key_value_set("key", "value").unwrap();
         let key = CString::new("key").unwrap();
         unsafe {
@@ -681,6 +729,53 @@ mod tests {
             assert_eq!(CStr::from_ptr(arguments.value).to_str(), Ok("value"));
             arguments.value_deleter.unwrap()(arguments.value);
         }
+    }
+
+    #[test]
+    fn test_distributed_runtime_client_key_value_increment() {
+        let (_service, client) = test_service_and_client();
+
+        // Two readers finishing at the same time must receive different counts.
+        thread::scope(|scope| {
+            let other = scope.spawn(|| client.key_value_increment("readers", 1).unwrap());
+            let mut counts = [client.key_value_increment("readers", 1).unwrap(), other.join().unwrap()];
+            counts.sort_unstable();
+            assert_eq!(counts, [1, 2]);
+        });
+        assert_eq!(client.key_value_increment("readers", -3), Ok(-1));
+        assert_eq!(client.key_value_try_get("readers"), Ok("-1".to_string()));
+
+        client.key_value_set("label", "text").unwrap();
+        assert!(matches!(client.key_value_increment("label", 1), Err(Error::FailedPrecondition { .. })));
+        assert_eq!(client.key_value_try_get("label"), Ok("text".to_string()));
+        assert!(matches!(
+            client.key_value_increment("readers\0", 1),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "XLA distributed runtime key-value key contains interior NUL bytes",
+        ));
+        assert!(matches!(
+            client.key_value_increment("readers", i64::MIN),
+            Err(Error::InvalidArgument { message, .. }) if message == "increment could overflow the counter",
+        ));
+    }
+
+    #[test]
+    fn test_distributed_runtime_client_key_value_delete() {
+        let (_service, client) = test_service_and_client();
+        client.key_value_set("run/1", "round").unwrap();
+        client.key_value_set("run/1/ready/0", "done").unwrap();
+        client.key_value_set("run/10", "other").unwrap();
+
+        assert_eq!(client.key_value_delete("run/1"), Ok(()));
+        assert!(matches!(client.key_value_try_get("run/1"), Err(Error::NotFound { .. })));
+        assert!(matches!(client.key_value_try_get("run/1/ready/0"), Err(Error::NotFound { .. })));
+        assert_eq!(client.key_value_delete("run/1"), Ok(()));
+        assert!(matches!(
+            client.key_value_delete("run\0"),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "XLA distributed runtime key-value key contains interior NUL bytes",
+        ));
+        assert_eq!(client.key_value_try_get("run/10"), Ok("other".to_string()));
     }
 
     #[test]

@@ -148,20 +148,24 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, AddOperation, ArrayOperation, AssertOperation, BatchAxis, BatchedProgram, CompareOperation,
-        ComparisonDirection, CompositeTransposeOperation, Condition, Context, DataType, Dimension, DimensionBounds,
-        DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, DynamicBroadcastOperation,
-        Error as CoreError, GuardOperation, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation,
-        OneOperation, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, ReduceOperation,
-        ReductionKind, ScanOperation, Shape, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension,
-        StaticShape, SubOperation, TransposedProgramCotangent, Typed, WhileOperation, ZeroOperation, batch,
+        Add, AddOperation, ArrayOperation, AssertOperation, BatchAxis, BatchedProgram, Compare, CompareOperation,
+        ComparisonDirection, CompositeTransposeOperation, Condition, Context, DataType, Device, DeviceMesh, Dimension,
+        DimensionBounds, DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable,
+        DynamicBroadcastOperation, Error as CoreError, GuardOperation, MeshAxisType, Mul, MulOperation, NegOperation,
+        OneLikeOperation, OneOperation, ParallelReduce, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy,
+        ProgramBuilder, Reduce, ReduceOperation, ReductionKind, ScanOperation, Shape, ShardMapBoundary,
+        ShardMapOperation, ShardMapOptions, Sharding, ShardingDimension, StaticShape, SubOperation,
+        TransposedProgramCotangent, Typed, WhileOperation, ZeroLike, ZeroOperation, batch, differentiate_in_parent_at,
+        shard_map,
     };
     use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
+    use crate::distributed::tests::{run_cpu_processes, test_process};
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
-        MixedValue, dynamic_dimension, execute_mixed_program, identity_branch, neg_branch, unproject_plain_program,
+        MixedValue, dynamic_dimension, execute_mixed_program, identity_branch, neg_branch, test_manual_mesh,
+        unproject_plain_program,
     };
     use crate::operations::Operation;
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
@@ -170,13 +174,17 @@ mod tests {
     };
     use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
     use crate::sessions::tests::{
-        boolean_scalar, domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, replicated_scalar_type,
-        replicated_vector_type,
+        boolean_scalar, domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, read_sharded_f32_array,
+        replicated_scalar_type, replicated_vector_type,
     };
     use crate::tests::{
-        PrintCaptureExecution, execution_client, replicated_array, test_compilation_options, values_to_bytes,
+        PrintCaptureExecution, cpu_client, execution_client, replicated_array, test_compilation_options,
+        values_to_bytes,
     };
-    use crate::{Constant, LoweringOptions, ProgramLoweringExtension, Session, Value};
+    use crate::{
+        Array, ArrayTracer, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringOptions,
+        ProgramLoweringExtension, Session, Value,
+    };
 
     use super::*;
 
@@ -2444,5 +2452,79 @@ mod tests {
             vec![vec![vec![-3.0]], vec![vec![-4.0]]],
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "entry point of `test_condition_operation_lower_varying_predicate_gradient`"]
+    fn test_condition_operation_lower_gradient_cpu_process_helper() -> Result<(), Error> {
+        if test_process().is_none() {
+            return Ok(());
+        }
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build()?;
+        let mesh = test_manual_mesh("x", 4);
+        let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let device_mesh = DeviceMesh::new(mesh.clone(), devices)?;
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let values_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
+
+        let weighted_sum = |(weight, values): (ArrayTracer, ArrayTracer)| {
+            let sum = values.reduce(&[0], ReductionKind::Sum)?;
+            let predicate = sum.compare(&sum.zero_like()?, ComparisonDirection::GreaterThan)?;
+            let output = predicate.condition(
+                |(weight, values)| weight.mul(&values),
+                |(_, values)| Ok(values),
+                (weight, values),
+            )?;
+            output.reduce(&[0], ReductionKind::Sum)?.parallel_reduce(ReductionKind::Sum, "x")
+        };
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, (ArrayType, ArrayType))> =
+            CompiledFunction::compile(
+                |_, _, inputs| {
+                    Ok(differentiate_in_parent_at(inputs).value_and_gradient(|inputs| {
+                        Ok(shard_map(
+                            weighted_sum,
+                            inputs,
+                            mesh.clone(),
+                            (replicated.clone(), sharded.clone()),
+                            Sharding::replicated(mesh.clone(), 0),
+                            ShardMapOptions::new(),
+                        )?)
+                    })?)
+                },
+                Vec::new(),
+                (replicated_vector_type(&device_mesh, 1), values_type.clone()),
+                &session,
+                CompilationOptions::new(device_mesh.clone()),
+            )?;
+
+        // Only the positive entries contribute to the weight gradient. Every device must receive their sum.
+        let weight = f32_vector(&session, &device_mesh, &[2.0]);
+        let values = Array::from_host_buffer(
+            &session,
+            values_type,
+            device_mesh,
+            None,
+            values_to_bytes(&[1.0f32, -2.0, 3.0, -4.0]),
+        )?;
+        let (value, (weight_gradient, values_gradient)) = compiled.executable().execute(&session, (weight, values))?;
+        assert_eq!(value.sharding(), &Sharding::replicated(mesh, 0));
+        assert_eq!(weight_gradient.sharding(), &replicated);
+        assert_eq!(values_gradient.sharding(), &sharded);
+        assert_eq!(read_sharded_f32_array(&value), vec![2.0; 4]);
+        assert_eq!(read_sharded_f32_array(&weight_gradient), vec![4.0; 4]);
+        assert_eq!(read_sharded_f32_array(&values_gradient), vec![2.0, 1.0, 2.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_varying_predicate_gradient() {
+        // Run in a worker with a deadline. Summing the weight cotangent inside the positive branch would leave two
+        // devices waiting for the other two to enter the collective.
+        run_cpu_processes(
+            "operations::control_flow::condition::tests::test_condition_operation_lower_gradient_cpu_process_helper",
+            1,
+        );
     }
 }

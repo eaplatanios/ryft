@@ -230,6 +230,44 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
+pub struct PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args {
+    pub client: *mut PJRT_Distributed_Runtime_Client,
+    pub key: *const std::ffi::c_char,
+    pub increment: i64,
+    pub value: i64,
+}
+
+impl PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args {
+    pub fn new(client: *mut PJRT_Distributed_Runtime_Client, key: *const std::ffi::c_char, increment: i64) -> Self {
+        Self { client, key, increment, value: 0 }
+    }
+}
+
+unsafe extern "C" {
+    pub fn PJRT_Distributed_Runtime_Client_Key_Value_Increment(
+        args: *mut PJRT_Distributed_Runtime_Client_Key_Value_Increment_Args,
+    ) -> *mut PJRT_Error;
+}
+
+#[repr(C)]
+pub struct PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args {
+    pub client: *mut PJRT_Distributed_Runtime_Client,
+    pub key: *const std::ffi::c_char,
+}
+
+impl PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args {
+    pub fn new(client: *mut PJRT_Distributed_Runtime_Client, key: *const std::ffi::c_char) -> Self {
+        Self { client, key }
+    }
+}
+
+unsafe extern "C" {
+    pub fn PJRT_Distributed_Runtime_Client_Key_Value_Delete(
+        args: *mut PJRT_Distributed_Runtime_Client_Key_Value_Delete_Args,
+    ) -> *mut PJRT_Error;
+}
+
+#[repr(C)]
 pub struct PJRT_Distributed_Runtime_Client_Shutdown_Args {
     pub client: *mut PJRT_Distributed_Runtime_Client,
 }

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `ryft::checkpoints`, which re-exports the new `ryft-checkpoints` crate.
+- Added the default `checkpoints` feature to expose the checkpointing API through `ryft::checkpoints`.
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
 - Added the `cutile` feature to expose the cuTile compiler through `ryft::cuda::kernels::cutile`.

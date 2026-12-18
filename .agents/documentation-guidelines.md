@@ -77,6 +77,9 @@ For example, the [kernel benchmarks](../crates/ryft-kernels/tools/benchmarks/USA
 
 ## Guides and Runnable Examples
 
+Keep runnable Cargo examples in `crates/ryft/examples/<area>/`. Register them in `crates/ryft/Cargo.toml` with
+the area as the target name prefix (e.g., `models_inkling_2_import`). Link to that example from the owning crate.
+
 Use a guide to carry a task across APIs. Start from a result the reader can check. Follow a concrete value through
 each consequential step, introduce the next abstraction when it solves a problem, and show how to recover from a
 likely mistake. Link to rustdoc for the complete API contract.
@@ -149,6 +152,15 @@ an asynchronous launch. The useful information is when the allocation can be rel
 // fence keeps the callbacks alive until every participating device finishes.
 ```
 
+In production code, tests and examples, put a short `//` comment immediately above each explicit `drop(...)` call and
+each binding that keeps a guard alive.
+
+- For `drop(value)`, explain why the code releases the value at that point. For example, other readers may need the
+  reserved memory while the handler processes the result.
+- For a binding such as `let _reservation = ...`, say what the guard holds or tracks and how long it must stay alive.
+  For example, a writer may reuse one scratch buffer across all chunks. Replacing `_reservation` with `_` would drop a
+  newly returned guard immediately.
+
 Keep each `SAFETY:` explanation distinct and directly above the operation it justifies. Explain why that operation's
 preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.md#working-tree-and-index-safeguards).
 
@@ -175,8 +187,8 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
 
 ## Formatting
 
-- Use title case for Markdown headings in plans, guides, READMEs and USAGE files. Preserve the capitalization of
-  identifiers, crate names, acronyms and product names.
+- Use title case for Markdown headings in plans, guides, READMEs, USAGE files, skills and their references. Preserve the
+  capitalization of identifiers, crate names, acronyms and product names.
 - Reflow each edited paragraph in Markdown, rustdoc and code comments to 120 columns, counting indentation and comment
   markers. Check for lines over the limit and for short lines in the middle of a paragraph. If the next word fits,
   bring it up and reflow the rest of the paragraph. Preserve deliberate breaks, paragraph boundaries, list indentation,

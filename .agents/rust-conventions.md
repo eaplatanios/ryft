@@ -14,6 +14,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   consuming functions, then private helpers. Place `with_*` functions immediately after constructors. Keep private
   constructors with constructors, merge adjacent inherent impl blocks with identical bounds, and order the corresponding
   tests by the public functions while keeping edge cases together.
+- For paired functions and their tests, put `read` before `write` and `encode` before `decode`. This also applies to
+  helpers such as `read_json` and `write_json`.
 - Order the private items of a module as the private types (each followed by its implementation blocks), then the
   private helper functions, at the end of the module and before its tests. Keep both groups in the same order of the
   areas that they serve (e.g., boundary, interpretation, partial evaluation, batching, differentiation, transposition).
@@ -127,6 +129,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   data of a value or descriptor (e.g., `ArrayTypePayload`) and `payload` for a named field holding it. Payloads may use
   copy-on-write updates while preserving value semantics. Status enums such as `TracerState` also appropriately use
   `State`.
+- In `ryft-models`, name parent modules after model families (e.g., `inkling` and `gemma`). Throughout the workspace,
+  separate model versions in snake case names (e.g., `inkling_2` and `gemma_4`), including experiment modules, Cargo
+  targets, tests and environment variables. Preserve external spellings in checkpoint formats and URLs.
 - Write numeric type suffixes without a separating underscore (e.g., `0f32`, `1.0f64`, and `2usize`, instead of `0_f32`,
   `1.0_f64`, or `2_usize`). Keep underscores used as digit separators where useful.
 - Name types and functions after the values they handle or the work they do (e.g., `XlaArrayHandler`). Use `parameter`
@@ -167,9 +172,9 @@ two facades have the same shortest path length, use the owning module (e.g., `Ta
   `crate::arrays::addressing` imports `crate::arrays::types::arrays::ArrayType`. Import items defined directly in the
   shared module from that module. For a sibling's private submodule, use its nearest accessible intentional facade
   instead of widening visibility.
-- **Different Top-level Module:** Use the shortest re-export path by segment count. Named and glob re-exports in
-  `mod.rs` both count. Prefer `crate::arrays::ArrayType` and `crate::programs::Typed`. Use the defining path only
-  when no facade exports the item. Inside `ryft-core` and `ryft-kernels`, exclude crate-root re-exports, which serve
+- **Different Top-Level Module:** Use the shortest re-export path by segment count. Named and glob re-exports in
+  `mod.rs` both count. Prefer `crate::arrays::ArrayType` and `crate::programs::Typed`. Use the defining path only when
+  no facade exports the item. Inside `ryft-core` and `ryft-kernels`, exclude crate-root re-exports, which serve
   downstream users. In crates with a named public root API such as `ryft-xla`, use `crate::{...}` where available.
 - **Other Workspace Crate:** Use root re-exports when available (e.g., `ryft_core::Typed`, `ryft_pjrt::Event`),
   otherwise the shortest facade.
@@ -233,6 +238,8 @@ Keep internal helpers and fields at their narrowest visibility.
   borrows its producing operation), including in the types and higher-ranked bounds that carry it along. Do not use a
   generic `'a`.
 - Use `PhantomData` to encode ownership/lifetime relationships explicitly.
+- Follow the [code comment guidelines](documentation-guidelines.md#code-comments) for explicit `drop(...)` calls and
+  bindings that keep guards alive.
 
 ## Concurrency & Caching
 
