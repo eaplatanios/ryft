@@ -18,11 +18,11 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
+use ryft::Array;
 use ryft::checkpoints::{
     ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context, LatestN,
     SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
-use ryft::{Array, ArrayType};
 
 /// Saves the imported arrays at three steps and restores the latest checkpoint.
 fn main() -> Result<(), Box<dyn Error>> {
@@ -86,20 +86,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The last save published step 3. Collect any error from removing step 1 before starting the read.
     checkpointer.wait()?;
 
-    // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
-    let structure = checkpoint
-        .arrays()
-        .iter()
-        .map(|array| (array.name().to_string(), array.array_type()))
-        .collect::<BTreeMap<String, ArrayType>>();
-    let mut response = checkpointer.load_async(None, structure)?;
-
-    // The checkpointer caches the metrics, so we can inspect them while the worker reads the arrays.
     for checkpoint in checkpointer.checkpoints() {
         println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
     }
 
-    let loaded = response.result(None)?;
+    // The saved metadata supplies the original paths, data types and shapes. A reader can restore the arrays
+    // without the source file or a Rust model definition.
+    let loaded = checkpointer.load_parameters(None, "state")?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
 
     Ok(())

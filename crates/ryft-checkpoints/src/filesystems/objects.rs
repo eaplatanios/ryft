@@ -22,6 +22,10 @@
 //! [`PublicationMode::CommitFile`](crate::PublicationMode::CommitFile). Readers skip unfinished checkpoints
 //! even if individual files are already visible.
 //!
+//! Editing a published checkpoint requires conditional writes. [`FileSystem::compare_and_swap`] passes the version
+//! and `ETag` from the same response that supplied the old metadata. If the provider cannot enforce that condition,
+//! the edit fails.
+//!
 //! # Concurrent Reads and Copies
 //!
 //! [`FileSystem::read_ranges_into`] combines adjacent ranges and streams each response into its part of the buffer.
@@ -57,7 +61,8 @@ use std::sync::Arc;
 use futures_util::{StreamExt, TryStreamExt, future, stream};
 use object_store::path::{Path as ObjectPath, PathPart};
 use object_store::{
-    Error as ObjectStoreError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutPayloadMut,
+    Error as ObjectStoreError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
+    PutPayloadMut, UpdateVersion,
 };
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -439,6 +444,42 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
+    fn compare_and_swap(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+    ) -> Result<(), CheckpointError> {
+        let key = self.key(path)?;
+        self.block_on(async {
+            let mode = if let Some(expected) = expected {
+                let mut response = self.store.get(&key).await.map_err(|error| self.error(path, error))?;
+
+                let version =
+                    UpdateVersion { e_tag: response.meta.e_tag.take(), version: response.meta.version.take() };
+                if version.e_tag.is_none() && version.version.is_none() {
+                    return Err(self.error(path, "the object store returned neither an ETag nor a version"));
+                }
+
+                if response.meta.size != expected.len() as u64
+                    || response.bytes().await.map_err(|error| self.error(path, error))?.as_ref() != expected
+                {
+                    return Err(self.error(path, "the file no longer matches the expected contents"));
+                }
+
+                PutMode::Update(version)
+            } else {
+                PutMode::Create
+            };
+
+            self.store
+                .put_opts(&key, replacement.to_vec().into(), mode.into())
+                .await
+                .map(drop)
+                .map_err(|error| self.error(path, error))
+        })
+    }
+
     fn writer(
         &self,
         path: &Path,
@@ -640,8 +681,8 @@ pub(crate) mod tests {
 
     use crate::filesystems::CheckpointPath;
     use crate::filesystems::tests::{
-        check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
-        check_file_system_read_ranges_into, check_file_system_rename,
+        check_file_system_compare_and_swap, check_file_system_list, check_file_system_read_range,
+        check_file_system_read_range_into, check_file_system_read_ranges_into, check_file_system_rename,
     };
     use crate::{AsyncResponse, Cancellation, MemoryLimits};
 
@@ -940,6 +981,11 @@ pub(crate) mod tests {
         let end = bytes.len() as u64;
         assert_eq!(file.size(), Ok(end));
         assert_eq!(file.read_range(end - 2..end), Ok(b"ab".to_vec()));
+    }
+
+    #[test]
+    fn test_object_store_file_system_compare_and_swap() {
+        check_file_system_compare_and_swap(&test_object_store_root().join("record"));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use crate::statistics::{Recorder, StatisticsReporter};
+use crate::statistics::{StatisticsRecorder, StatisticsReporter};
 use crate::{
     Cancellation, CheckpointError, CheckpointOperation, CheckpointStatistics, CheckpointableHandler, MemoryLimits,
     MultiprocessingOptions, ParameterizedHandler, PublicationMode,
@@ -217,7 +217,7 @@ pub struct CheckpointOperationContext {
 
 impl CheckpointOperationContext {
     /// Starts an operation with the given memory limits and recorder.
-    pub(crate) fn new(memory_limits: MemoryLimits, recorder: Recorder) -> Self {
+    pub(crate) fn new(memory_limits: MemoryLimits, recorder: StatisticsRecorder) -> Self {
         Self { state: Arc::new(OperationState { memory_limits, recorder, cancellation: OnceLock::new() }) }
     }
 
@@ -247,9 +247,9 @@ impl CheckpointOperationContext {
         Ok(())
     }
 
-    /// Returns the recorder for this operation.
+    /// Returns the [`StatisticsRecorder`] for this operation.
     #[inline]
-    pub(crate) fn recorder(&self) -> &Recorder {
+    pub(crate) fn recorder(&self) -> &StatisticsRecorder {
         &self.state.recorder
     }
 
@@ -268,7 +268,7 @@ impl CheckpointOperationContext {
 impl From<MemoryLimits> for CheckpointOperationContext {
     #[inline]
     fn from(limits: MemoryLimits) -> Self {
-        Self::new(limits, Recorder::default())
+        Self::new(limits, StatisticsRecorder::default())
     }
 }
 
@@ -279,7 +279,7 @@ struct OperationState {
     memory_limits: MemoryLimits,
 
     /// Records contributions without keeping the report alive.
-    recorder: Recorder,
+    recorder: StatisticsRecorder,
 
     /// The first request to cancel or commit wins.
     cancellation: OnceLock<Cancellation>,
@@ -455,7 +455,8 @@ pub(crate) mod tests {
             format!("{context:?}"),
             concat!(
                 "Context { handler: ParameterizedHandler { parameter_handler: HostArrayHandler, format: \"test\", ",
-                "options: ParameterizedOptions { partial_load: false, convert_data_types: false, renamed: false } }, ",
+                "options: ParameterizedOptions { partial_load: false, convert_data_types: false, ",
+                "shape_adjustment: None, renamed: false } }, ",
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
                 "primary_process: Some(0), barrier: None, barrier_timeout: None, attempt_id: \"\" }, ",
                 "publication_mode: Some(CommitFile), memory_limits: MemoryLimits { read_bytes: None, ",

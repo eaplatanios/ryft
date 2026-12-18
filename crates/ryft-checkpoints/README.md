@@ -25,7 +25,8 @@ counts, such as training updates or batches processed. Set a `SaveDecisionPolicy
 Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or [store several named values
 together](#saving-and-loading-named-values). You can also [limit host memory](#limiting-and-measuring-transfers), [save
 across several processes](#saving-sharded-arrays), [restore on a different mesh](#restoring-sharded-arrays) and [resume
-after an interruption](#preemption-and-restart).
+after an interruption](#preemption-and-restart). You can [resize arrays](#changing-shapes-and-placement) on load or
+[edit individual entries](#saving-in-stages-and-editing-a-checkpoint).
 
 ## Example
 
@@ -79,7 +80,45 @@ the two arrays as a pair.
 The second context uses a `ParameterizedHandler` configured for partial loading. The prefix selects `$.0` and lets Ryft
 skip the bias. The load runs in the background. Change the prefix to `$.1` and `response.result(None)?` returns an error
 because the bias is a scalar. To read the bias instead, request `ArrayType::scalar(DataType::F32)` with that prefix.
-Shapes must always match.
+Ranks must always match. Changing a dimension requires an explicit [fill value](#changing-shapes-and-placement).
+
+If you do not have the model definition, `context.load_parameters(&path, "state")?` returns a `BTreeMap` from each
+original `ParameterPath` to its array. This also works with older checkpoints. New saves record container paths,
+including empty containers, in `ParameterizedMetadata::container_paths()`. The paths can tell you where a container
+belongs but cannot distinguish an empty vector from an empty map. To reconstruct a Rust type, supply a parameterized
+structure or implement an `Importer`. Ryft never instantiates a type by name from a checkpoint.
+
+## Changing Shapes and Placement
+
+Suppose `state` holds a pair of an embedding table and its optimizer state. A new vocabulary adds 128 tokens to a table
+of 32,000 rows and 768 columns. To load only the table, select `$.0` and allow the optimizer arrays to remain unread.
+The following excerpt uses the `xla` feature, an existing session, a new device mesh and a `Sharding` for the larger
+table on that mesh.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{Context, ParameterizedHandler, ParameterizedOptions, SafetensorsFormat, XlaArrayHandler};
+use ryft::{Array, ArrayType, DataType};
+
+let options = ParameterizedOptions::new()
+    .with_prefix("$.0")
+    .with_partial_load(true)
+    .with_shape_adjustment(Array::scalar(0.0f32)?);
+let arrays = XlaArrayHandler::new(&session, mesh);
+let handler = ParameterizedHandler::new(arrays, Arc::new(SafetensorsFormat)).with_options(options);
+let target = ArrayType::new_static(DataType::F32, [32_128, 768]).with_sharding(sharding)?;
+let embeddings = Context::new(handler).load(&path, target)?;
+```
+
+Rows 0 through 31,999 keep their values. The last 128 rows start at zero. Shrinking the table keeps its first rows.
+On each axis Ryft keeps indices from zero up to the smaller extent, so one axis can grow while another shrinks. Name
+mapping happens first. Changing shape is opt-in. Ryft requires a scalar in the destination data type for every array
+whose shape changes. If the saved table holds `BF16` values, also enable `with_data_type_conversion(true)`. The fill
+remains `F32`.
+
+For changes that require computation, use an `Importer`. For example, an importer can split a combined projection,
+read weights from two sources or initialize a layer that has no saved parameters.
 
 ## Saving and Loading in the Background
 
@@ -185,6 +224,9 @@ metrics and custom metadata. Call `into_metadata()` on the result to keep just t
   the name `model`. You can also supply a different handler that implements `CheckpointableInspector`.
 - `parameterized_metadata(&path, "model")?` reads the same parameter descriptions without a handler.
   You can use it even if the device runtime or storage format used to save the model is unavailable.
+- `context.inspect_checkpointables(&path, (("model", handler), ("optimizer", handler)))?` reads both descriptions
+  from the same published checkpoint. Here `handler` is a shared reference to a `ParameterizedHandler`. The result
+  contains a pair in request order. Only the checkpoint record and each entry's metadata need to be read.
 
 `context.state_metadata` is available when the default handler implements `CheckpointableInspector`. With `JsonHandler`,
 the file contains the entire value, so use `context.load(&path, ())` to read it.
@@ -220,6 +262,74 @@ Pass this context to `Checkpointer::new` to save the position by step. Call `che
 from the latest step. To name the entry `loader` instead of `state`, use `Context::without_handler()` and supply the
 JSON handler for `loader` in `save_checkpointables`.
 Use `checkpointer.load_checkpointable(None, "loader", &json, ())` to read it back.
+
+## Saving in Stages and Editing a Checkpoint
+
+If only one layer fits in memory at a time, save each layer separately. The session borrows the handlers until
+publication, but each value can go out of scope as soon as its save returns. The following program uses the
+[example project](#example) with `serde_json`. It saves two layers under `state` and a separate batch number.
+
+```rust
+use ryft::checkpoints::{Context, JsonHandler, SaveOptions};
+use ryft::{Array, ArrayType, DataType, ParameterPath};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("1");
+    let context = Context::default();
+    let handler = context.handler();
+    let json = JsonHandler::default();
+    let mut save = context.begin_save(&path, "initial", SaveOptions::new())?;
+    for index in 0..2 {
+        let prefix = ParameterPath::root().index(index);
+        let layer = Array::scalar(index as f32)?;
+        save.save_parameters("state", prefix, handler, &layer)?;
+    }
+    save.save("batch", &json, &serde_json::json!(42))?;
+    assert_eq!(save.load("batch", &json, ())?, 42);
+    save.finalize()?;
+
+    // Publish an inference checkpoint without the batch number. Keep the original available for training.
+    let inference = directory.path().join("inference");
+    let mut edit = context.begin_edit(&path, &inference, "export")?;
+    edit.remove("batch")?;
+    edit.finalize()?;
+    let structure = vec![ArrayType::scalar(DataType::F32); 2];
+    let layers = context.load(&inference, structure)?;
+    assert_eq!(layers[1], Array::scalar(1.0f32)?);
+    Ok(())
+}
+```
+
+Ordinary loads and step discovery see the checkpoint only after `finalize` publishes it. Before then, use
+`save.load_parameters("state", &prefix, handler, input)` to read one completed subtree with its original structure.
+Each prefix must be disjoint. Ryft records completed contributions in a manifest. Once all offsets are known, the
+primary streams the parts into one safetensors file or writes the final Zarr chunks. Allow space for the parts and
+the assembled entry. The primary runs each saved entry's finalization hook after publication.
+
+Choose a fresh attempt identifier for each session. All participating writers must use the same identifier and
+perform the same changes in order. After a failed contribution, call `abort`. Dropping the session leaves its staging
+directory for recovery. Once that attempt's writers have stopped, `context.cleanup_session(&path, "initial")?` removes
+only their staging files. After a failed `finalize`, check whether the destination was published before retrying. An
+interrupted local replacement can leave `_CHECKPOINT_METADATA.ryft-pending`. After all editors stop, verify that this
+is the abandoned file before removing it. Ryft leaves an existing file at that path untouched.
+
+To edit in place, pass `&path` as both arguments to `begin_edit`. Call `edit.save("batch", &json, &value)?` to
+replace the batch number. A set of parameter subtrees replaces an entire named entry. To remove the last entry, use
+`context.delete` or `checkpointer.delete`. Both a new destination and an in-place edit copy every untouched entry
+byte for byte, including all of its chunks. On object stores publication also copies staged files into the final
+generation. Keep the source available until the edit completes.
+
+Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local lock or
+with a conditional object-store update. If another editor publishes first, the stale edit fails. One grouped read
+uses one generation throughout. Separate calls can see different generations. Use Ryft's loading functions or
+`PersistedCheckpointMetadata::entry_directory` to locate the active files.
+
+Old generations and failed edits can occupy as much space as a full checkpoint each. Stop editors and wait for
+independent readers before calling `context.cleanup_generations(&path)?`. For a managed step, call
+`checkpointer.wait()?` before editing and `checkpointer.reload()?` afterwards to refresh the history. Use
+`checkpointer.cleanup_generations(step)?` to wait for its own readers before cleanup. Coordinate readers in other jobs
+or checkpointers separately.
 
 ## Choosing Storage and Placement
 
@@ -328,6 +438,12 @@ Pair `XlaArrayHandler::new(&session, mesh)` with either `SafetensorsFormat` or `
 `XlaArrayHandler::with_shardings`. Background loads can call the same selector concurrently, so the closure must be
 `Send + Sync + 'static`. Without a sharding, the handler replicates the array. The mesh and sharding can differ from
 those used to save the checkpoint.
+
+To reuse a saved partition, call `let saved = context.state_metadata(&path)?;` and construct the handler with
+`XlaArrayHandler::new(&session, mesh).with_saved_shardings(saved.metadata())?`. Ryft stores logical mesh axes and
+partitions alongside each parameter. Physical devices can change. The axis names, sizes, types and order must still
+match. If placement is missing or the topology changes, choose a new sharding or load on the host. A name mapping
+selects the saved placement by the original array name.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. Ryft gathers those ranges before converting the elements and
@@ -479,11 +595,11 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
+use ryft::Array;
 use ryft::checkpoints::{
     ArrayCheckpoint, ArraySpecification, CheckpointError, Checkpointer, CheckpointerOptions, Context, LatestN,
     SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
-use ryft::{Array, ArrayType};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let (model_path, run_directory) = ("gpt2/model.safetensors", "runs/gpt2");
@@ -540,20 +656,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The last save published step 3. Collect any error from removing step 1 before starting the read.
     checkpointer.wait()?;
 
-    // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
-    let structure = checkpoint
-        .arrays()
-        .iter()
-        .map(|array| (array.name().to_string(), array.array_type()))
-        .collect::<BTreeMap<String, ArrayType>>();
-    let mut response = checkpointer.load_async(None, structure)?;
-
-    // The checkpointer caches the metrics, so we can inspect them while the worker reads the arrays.
     for checkpoint in checkpointer.checkpoints() {
         println!("step {} at `{}` with metrics {:?}", checkpoint.step(), checkpoint.path(), checkpoint.metrics());
     }
 
-    let loaded = response.result(None)?;
+    // The saved metadata supplies the original paths, data types and shapes. A reader can restore the arrays
+    // without the source file or a Rust model definition.
+    let loaded = checkpointer.load_parameters(None, "state")?;
     println!("loaded {} arrays from the latest checkpoint", loaded.len());
 
     Ok(())
@@ -561,8 +670,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 After step 3, the run directory contains checkpoints for steps 2 and 3. Each has a `<step>/_CHECKPOINT_METADATA` file
-and a `<step>/state/` directory. Passing `None` to `checkpointer.load_async` selects step 3. Pass `Some(2)` to restore
-step 2, or use `checkpointer.load` if you need the arrays immediately.
+and a `<step>/state/` directory. Passing `None` to `checkpointer.load_parameters` selects step 3. Pass `Some(2)` to
+restore step 2. The result maps each `ParameterPath` to an array. A path includes the original map key, so a dot in
+a tensor name stays part of the key.
+
+To restore the original `BTreeMap<String, Array>`, pass a map with the same keys and an `ArrayType` for each value
+to `checkpointer.load`. Use `checkpointer.load_async` with that structure to read in the background while you inspect
+the cached metrics.
 
 To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. The result is a
 `StepMetadata<ParameterizedMetadata>`. It adds `step()` to the accessors you get from `context.state_metadata(&path)?`.

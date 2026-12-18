@@ -2,6 +2,10 @@
 //! into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can fill
 //! disjoint regions of the same file through [`FileSystem::shared_writer`].
 //!
+//! To edit a published checkpoint, [`FileSystem::compare_and_swap`] locks the containing directory while it checks
+//! and replaces the metadata file. This requires a file system that supports exclusive directory locks and atomic
+//! file replacement. Readers can open the old or new file throughout the update.
+//!
 //! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
 //! separated by gaps. Each read goes directly into its part of the destination buffer.
 //!
@@ -161,6 +165,49 @@ impl FileSystem for LocalFileSystem {
         synchronize(&file).map_err(|error| CheckpointError::from_io_error(path, error))
     }
 
+    fn compare_and_swap(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+    ) -> Result<(), CheckpointError> {
+        // A lock on the file itself would stay with the old inode after replacement. The directory is stable even
+        // when the first writer has yet to create the file.
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let directory = File::open(parent).map_err(|error| CheckpointError::from_io_error(parent, error))?;
+        directory.lock().map_err(|error| CheckpointError::from_io_error(parent, error))?;
+
+        let matches = match (fs::symlink_metadata(path), expected) {
+            (Ok(metadata), Some(bytes)) => {
+                metadata.is_file() && metadata.len() == bytes.len() as u64 && self.read(path)? == bytes
+            }
+            (Ok(_), None) => false,
+            (Err(error), _) if error.kind() == ErrorKind::NotFound => expected.is_none(),
+            (Err(error), _) => return Err(CheckpointError::from_io_error(path, error)),
+        };
+        if !matches {
+            return Err(CheckpointError::Io {
+                path: path.display().to_string(),
+                message: "the file no longer matches the expected contents".to_string(),
+            });
+        }
+
+        // Only remove a staging file that this call created. Another entry or a previous interrupted write can
+        // already occupy the name.
+        let staged = path.with_added_extension("ryft-pending");
+
+        let mut file = File::create_new(&staged).map_err(|error| CheckpointError::from_io_error(&staged, error))?;
+        let written = file.write_all(replacement).and_then(|()| synchronize(&file));
+        drop(file);
+
+        if let Err(error) = written.and_then(|()| fs::rename(&staged, path)) {
+            let cleanup = fs::remove_file(&staged).map_err(|error| CheckpointError::from_io_error(&staged, error));
+            return Err(CheckpointError::from_io_error(path, error).with_recovery(cleanup));
+        }
+
+        Ok(())
+    }
+
     fn writer(
         &self,
         path: &Path,
@@ -296,8 +343,8 @@ mod tests {
 
     use crate::filesystems::CheckpointPath;
     use crate::filesystems::tests::{
-        check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
-        check_file_system_read_ranges_into, check_file_system_rename,
+        check_file_system_compare_and_swap, check_file_system_list, check_file_system_read_range,
+        check_file_system_read_range_into, check_file_system_read_ranges_into, check_file_system_rename,
     };
     use crate::{Cancellation, MemoryLimits};
 
@@ -424,6 +471,28 @@ mod tests {
         assert_eq!(interrupted.write(b"replacement"), Err(CheckpointError::Cancelled));
         assert!(matches!(interrupted.writer(), Err(CheckpointError::Cancelled)));
         assert_eq!(file.read(), Ok(b"saved".to_vec()));
+    }
+
+    #[test]
+    fn test_local_file_system_compare_and_swap() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        check_file_system_compare_and_swap(&record);
+        assert_eq!(root.list(), Ok(vec!["record".to_string()]));
+
+        // The staging name belongs to an unrelated entry. Neither a failed update nor cleanup may touch it.
+        let sibling = root.join("record.ryft-pending");
+        sibling.create_directory().unwrap();
+        sibling.join("data").write(b"untouched").unwrap();
+        let current = record.read().unwrap();
+        assert!(matches!(
+            record.compare_and_swap(Some(&current), b"new"),
+            Err(CheckpointError::Io { path, .. }) if path == sibling.to_string(),
+        ));
+        assert_eq!(record.read(), Ok(current));
+        assert_eq!(sibling.list(), Ok(vec!["data".to_string()]));
+        assert_eq!(sibling.join("data").read(), Ok(b"untouched".to_vec()));
     }
 
     #[test]
