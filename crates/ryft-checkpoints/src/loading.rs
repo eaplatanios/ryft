@@ -11,8 +11,9 @@
 //!
 //! A checkpoint can also contain other named values. For example, [`checkpointables_metadata`] might list `state` and
 //! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read
-//! a JSON `config` without loading the model. Each entry can have its own input and result types, so you choose the
-//! loader for each name.
+//! a JSON `config` without loading the model. To load the two together, pass a tuple of [requests](CheckpointableLoads)
+//! to [`Context::load_checkpointables`] or [`Context::load_checkpointables_async`]. Ryft checks both names against one
+//! checkpoint record before either loader runs.
 //!
 //! These functions recognize a [finalized checkpoint](CheckpointPath::is_checkpoint_finalized) in either
 //! [publication mode](crate::PublicationMode), regardless of the current save settings. A missing path and a save
@@ -23,9 +24,74 @@ use std::collections::BTreeMap;
 use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
-    AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableInspector, CheckpointableLoader,
-    Context, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
+    AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointOperation, CheckpointPath, CheckpointableInspector,
+    CheckpointableLoader, Context, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
+
+/// A tuple of one to eight `(name, handler, input)` requests for [`Context::load_checkpointables`]. Each handler
+/// implements [`CheckpointableLoader`] for its own input. The result tuple has the same order as the requests. To read
+/// different parts of one entry, repeat its name with a different handler or input.
+///
+/// Synchronous requests can borrow their handlers and inputs. For a background read, move the handlers and inputs into
+/// the tuple so the worker can outlive the caller. A loader that updates a borrowed object in place, such as
+/// [`StatefulHandler`](crate::StatefulHandler), returns `()` in the corresponding position.
+pub trait CheckpointableLoads: private::Requests<Self::Output> {
+    /// Tuple of the values returned by the loaders.
+    type Output;
+}
+
+/// Keeps the read protocol internal so every supported group checks its names before running any loader.
+mod private {
+    use crate::{CheckpointError, CheckpointPath};
+
+    /// A group of requests that can restore `T` from one checkpoint.
+    pub trait Requests<T> {
+        /// Validates all names against the same checkpoint and calls each handler in order.
+        fn load_entries(self, path: &CheckpointPath) -> Result<T, CheckpointError>;
+    }
+}
+
+macro_rules! impl_checkpointable_loads {
+    // Pair each tuple position with its own name, handler and input types.
+    ($($index:tt: $name:ident $handler:ident $input:ident),+ $(,)?) => {
+        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),+> CheckpointableLoads
+            for ($(($name, $handler, $input),)+)
+        {
+            type Output = ($($handler::Output,)+);
+        }
+
+        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),+>
+            private::Requests<($($handler::Output,)+)> for ($(($name, $handler, $input),)+)
+        {
+            fn load_entries(self, path: &CheckpointPath) -> Result<($($handler::Output,)+), CheckpointError> {
+                let names = [$(self.$index.0.as_ref(),)+];
+                require_checkpointables(path, &names)?;
+                Ok(($({
+                    path.operation_context().check_cancellation()?;
+                    self.$index.1.load(&path.join(names[$index]), self.$index.2)?
+                },)+))
+            }
+        }
+    };
+}
+
+impl_checkpointable_loads!(0: N0 H0 I0);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4, 5: N5 H5 I5);
+impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4, 5: N5 H5 I5, 6: N6 H6 I6);
+impl_checkpointable_loads!(
+    0: N0 H0 I0,
+    1: N1 H1 I1,
+    2: N2 H2 I2,
+    3: N3 H3 I3,
+    4: N4 H4 I4,
+    5: N5 H5 I5,
+    6: N6 H6 I6,
+    7: N7 H7 I7,
+);
 
 impl<H> Context<H> {
     /// Restores the `state` entry ([`STATE_CHECKPOINTABLE_NAME`]) at `path`. The [default handler](Self::handler)
@@ -47,10 +113,17 @@ impl<H> Context<H> {
     where
         H: CheckpointableLoader<Input>,
     {
-        load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, self.handler(), input)
+        self.measure(CheckpointOperation::Load, None, |operation_context| {
+            load_checkpointable(
+                path.into().with_operation_context(operation_context),
+                STATE_CHECKPOINTABLE_NAME,
+                self.handler(),
+                input,
+            )
+        })
     }
 
-    /// Runs [`Self::load`] on a worker thread. The worker owns `input` and a clone of this context. Keep the checkpoint
+    /// Runs [`Self::load`] on a worker thread. The worker owns `input` and a clone of the handler. Keep the checkpoint
     /// at `path` intact until the read finishes. Use [`Self::load`] to restore into a borrowed object.
     ///
     /// Call [`AsyncResponse::result`] with `None` to wait for the restored state. A timeout leaves the load running.
@@ -71,9 +144,60 @@ impl<H> Context<H> {
         Input: 'static + Send,
         H::Output: 'static + Send,
     {
-        let path = path.into();
-        let context = self.clone();
-        AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), move || context.load(path, input))
+        self.measure(CheckpointOperation::Load, None, |operation_context| {
+            let path = path.into().with_operation_context(operation_context);
+            let handler = self.handler().clone();
+            AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), operation_context, move |_| {
+                load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, &handler, input)
+            })
+        })
+    }
+
+    /// Restores a tuple of [named values](CheckpointableLoads) from one finalized checkpoint. Supply a handler and
+    /// input for each name, even for `state`. As with [`load_checkpointable`], the caller chooses the loader.
+    ///
+    /// Ryft checks every requested name before loading any value. Handlers then run in tuple order. If a handler fails,
+    /// Ryft cannot undo changes to objects already restored in place. Put those requests last when possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid name, [`CheckpointError::UnfinalizedCheckpoint`] for
+    /// a missing or unfinished checkpoint and [`CheckpointError::MissingCheckpoint`] for a missing entry. Propagates
+    /// errors from reading the checkpoint metadata and from the first loader that fails.
+    #[inline]
+    pub fn load_checkpointables<P: Into<CheckpointPath>, R: CheckpointableLoads>(
+        &self,
+        path: P,
+        requests: R,
+    ) -> Result<R::Output, CheckpointError> {
+        self.measure(CheckpointOperation::Load, None, |operation_context| {
+            requests.load_entries(&path.into().with_operation_context(operation_context))
+        })
+    }
+
+    /// Runs [`Self::load_checkpointables`] on a worker thread that owns the requests. Keep the checkpoint
+    /// intact until the worker finishes. Call [`AsyncResponse::result`] to collect the tuple of restored values.
+    /// See [`Self::save_checkpointables_async`] for a complete example.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if the worker cannot start. The response reports errors from
+    /// [`Self::load_checkpointables`].
+    #[inline]
+    pub fn load_checkpointables_async<P: Into<CheckpointPath>, R: 'static + Send + CheckpointableLoads>(
+        &self,
+        path: P,
+        requests: R,
+    ) -> Result<AsyncResponse<R::Output>, CheckpointError>
+    where
+        R::Output: 'static + Send,
+    {
+        self.measure(CheckpointOperation::Load, None, |operation_context| {
+            let path = path.into().with_operation_context(operation_context);
+            AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), operation_context, move |_| {
+                requests.load_entries(&path)
+            })
+        })
     }
 
     /// Inspects `state` at `path` with the [default handler](Self::handler). For example,
@@ -116,7 +240,8 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
     input: Input,
 ) -> Result<H::Output, CheckpointError> {
     let path = path.into();
-    require_checkpointable(&path, name)?;
+    path.operation_context().check_cancellation()?;
+    require_checkpointables(&path, &[name])?;
     handler.load(&path.join(name), input)
 }
 
@@ -183,26 +308,36 @@ fn inspect_checkpointable<M>(
     name: &str,
     inspect: impl FnOnce(&CheckpointPath) -> Result<M, CheckpointError>,
 ) -> Result<CheckpointMetadata<M>, CheckpointError> {
-    let persisted = require_checkpointable(&path, name)?;
+    let persisted = require_checkpointables(&path, &[name])?;
     let metadata = inspect(&path.join(name))?;
     Ok(CheckpointMetadata::new(path, metadata, &persisted))
 }
 
-/// Returns the metadata of the finalized checkpoint at `path` or [`CheckpointError::MissingCheckpoint`] if the
-/// checkpoint omits `name`. Both loading and inspection check the saved names before opening an entry's directory.
-fn require_checkpointable(path: &CheckpointPath, name: &str) -> Result<PersistedCheckpointMetadata, CheckpointError> {
-    validate_checkpointable_name(name)?;
-    let persisted = read_finalized_checkpoint_metadata(path)?;
-    if !persisted.checkpointable_handlers().contains_key(name) {
-        return Err(CheckpointError::MissingCheckpoint {
-            message: format!("checkpoint `{path}` has no checkpointable named `{name}`"),
-        });
+/// Reads the checkpoint record once and checks every requested name before opening an entry's directory.
+fn require_checkpointables(
+    path: &CheckpointPath,
+    names: &[&str],
+) -> Result<PersistedCheckpointMetadata, CheckpointError> {
+    for name in names {
+        validate_checkpointable_name(name)?;
     }
+
+    let persisted = read_finalized_checkpoint_metadata(path)?;
+    for &name in names {
+        if !persisted.checkpointable_handlers().contains_key(name) {
+            return Err(CheckpointError::MissingCheckpoint {
+                message: format!("checkpoint `{path}` has no checkpointable named `{name}`"),
+            });
+        }
+    }
+
     Ok(persisted)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::time::Duration;
     use std::{fs, thread};
 
@@ -214,7 +349,11 @@ mod tests {
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE;
-    use crate::{Checkpointables, JsonHandler, ParameterMetadata, ParameterizedOptions, SaveOptions};
+    use crate::tests::RecordingFileSystem;
+    use crate::{
+        Cancellation, CheckpointableHandler, Checkpointables, JsonHandler, ParameterMetadata, ParameterizedOptions,
+        SaveOptions, StatefulCheckpointable, StatefulHandler,
+    };
 
     use super::*;
 
@@ -294,6 +433,135 @@ mod tests {
                 message: "parameter `$` must have type `f32[]` but the stored array has type `u8[]`".to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_context_load_checkpointables() {
+        struct Cursor(Vec<u8>);
+
+        impl StatefulCheckpointable for Cursor {
+            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                directory.join("cursor").write(&self.0)
+            }
+
+            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                self.0 = directory.join("cursor").read()?;
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let path = CheckpointPath::new(filesystem.clone(), root.path().join("step"));
+        let context = Context::without_handler();
+        let loader = StatefulHandler::per_process(context.multiprocessing_options());
+        let json = JsonHandler::default();
+        let mut cursor = Cursor(vec![42]);
+        let config = json!({"batch_size": 16});
+        context
+            .save_checkpointables(
+                &path,
+                &Checkpointables::new().with("config", &json, &config).with("loader", &loader, &cursor),
+                &SaveOptions::new(),
+            )
+            .unwrap();
+        cursor.0.clear();
+
+        // A missing or invalid second name must leave the first request's borrowed cursor untouched.
+        let requests = (("loader", &loader, &mut cursor), ("missing", &json, ()));
+        assert_eq!(
+            context.load_checkpointables(&path, requests),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("checkpoint `{path}` has no checkpointable named `missing`"),
+            }),
+        );
+        let requests = (("loader", &loader, &mut cursor), ("..", &json, ()));
+        assert_eq!(
+            context.load_checkpointables(&path, requests),
+            Err(CheckpointError::InvalidArgument {
+                message: "`..` is not a valid checkpointable name, which must be a single path component".to_string(),
+            }),
+        );
+        assert!(cursor.0.is_empty());
+
+        // A different process count must not restore the wrong shard.
+        let other = StatefulHandler::PerProcess { process_index: 0, process_count: 2 };
+        assert_eq!(
+            context.load_checkpointables(&path, (("loader", other, &mut cursor),)),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("no state for process 0 of 2 in `{}`", path.join("loader")),
+            }),
+        );
+        assert!(cursor.0.is_empty());
+
+        // The two payloads share one metadata read.
+        let reads = filesystem.whole_read_count();
+        let requests = (("loader", &loader, &mut cursor), ("config", &json, ()));
+        assert_eq!(context.load_checkpointables(&path, requests), Ok(((), config)));
+        assert_eq!(cursor.0, [42]);
+        assert_eq!(filesystem.whole_read_count() - reads, 3);
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_async() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let model = Array::scalar(3u8).unwrap();
+        let mut response = {
+            let context = test_context();
+            let json = JsonHandler::default();
+            let config = json!(1);
+            let entries =
+                Checkpointables::new().with("model", context.handler(), &model).with("config", &json, &config);
+            context.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
+
+            let requests = (
+                ("config".to_string(), json.clone(), ()),
+                ("model", context.handler().clone(), ArrayType::scalar(DataType::U8)),
+            );
+            context.load_checkpointables_async(&path, requests).unwrap()
+        };
+        assert_eq!(response.result(Some(Duration::from_secs(10))), Ok((json!(1), model)));
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_async_cancel() {
+        struct Pause {
+            started: SyncSender<()>,
+            resume: Receiver<()>,
+        }
+
+        impl CheckpointableHandler for Pause {
+            fn name(&self) -> String {
+                "Pause".to_string()
+            }
+        }
+
+        impl CheckpointableLoader<()> for Pause {
+            type Output = ();
+
+            fn load(&self, directory: &CheckpointPath, input: ()) -> Result<(), CheckpointError> {
+                let _ = (directory, input);
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &json!(42), &SaveOptions::new()).unwrap();
+
+        // Cancel inside the first handler. Trying to run the second one would return an I/O error.
+        let (started, waiting) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let requests = (("state", Pause { started, resume }, ()), ("state", JsonHandler::new("missing").unwrap(), ()));
+        let mut response = context.load_checkpointables_async(&path, requests).unwrap();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(response.cancel(), Cancellation::Requested);
+        release.send(()).unwrap();
+        assert_eq!(response.result(Some(Duration::from_secs(10))), Err(CheckpointError::Cancelled));
     }
 
     #[test]

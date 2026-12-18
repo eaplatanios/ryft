@@ -404,7 +404,7 @@ pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, Checkp
 /// whole elements in logical order and reuse one buffer. Leave half of the budget available for a multipart writer.
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 pub(crate) fn write_little_endian_bytes(
-    operation: &CheckpointOperationContext,
+    context: &CheckpointOperationContext,
     array: &Array,
     mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
@@ -417,7 +417,7 @@ pub(crate) fn write_little_endian_bytes(
 
     if cfg!(target_endian = "little") && addressing.is_dense_row_major() {
         for (index, chunk) in bytes.chunks(MAXIMUM_CHUNK_BYTES).enumerate() {
-            operation.check_cancellation()?;
+            context.check_cancellation()?;
             write((index * MAXIMUM_CHUNK_BYTES) as u64, chunk)?;
         }
 
@@ -430,16 +430,16 @@ pub(crate) fn write_little_endian_bytes(
 
     let width = addressing.element_byte_width();
     let limit = Budget::Write
-        .limit(operation)
-        .min(Budget::Write.capacity(operation).div_ceil(2))
+        .limit(context)
+        .min(Budget::Write.capacity(context).div_ceil(2))
         .min(MAXIMUM_CHUNK_BYTES);
     let elements = (limit / width).max(1).min(addressing.element_count());
 
-    let _reservation = Budget::Write.reserve(operation, elements * width)?;
-
+    // Hold space for one scratch buffer across all writes. Each iteration refills the same allocation.
+    let _reservation = Budget::Write.reserve(context, elements * width)?;
     let mut buffer = Vec::with_capacity(elements * width);
     for start in (0..addressing.element_count()).step_by(elements) {
-        operation.check_cancellation()?;
+        context.check_cancellation()?;
         buffer.clear();
         for element in start..start.saturating_add(elements).min(addressing.element_count()) {
             buffer.extend_from_slice(&bytes[addressing.byte_range_for_flat_index(element)]);
@@ -727,28 +727,28 @@ pub(crate) mod tests {
             ArrayType::new_static(DataType::U16, [5]).with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         let array = Array::from_elements(r#type, &[1u16, 2, 3, 4, 5]).unwrap();
         let mut chunks = Vec::new();
-        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
-        write_little_endian_bytes(&operation, &array, |offset, bytes| {
-            assert_eq!(Budget::Write.limit(&operation), 4);
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
+        write_little_endian_bytes(&context, &array, |offset, bytes| {
+            assert_eq!(Budget::Write.limit(&context), 4);
             chunks.push((offset, bytes.to_vec()));
             Ok(())
         })
         .unwrap();
-        assert_eq!(Budget::Write.limit(&operation), 8);
+        assert_eq!(Budget::Write.limit(&context), 8);
         assert_eq!(chunks, vec![(0, vec![1, 0, 2, 0]), (4, vec![3, 0, 4, 0]), (8, vec![5, 0])]);
 
         // Cancellation during the first write must release the buffer before gathering another chunk.
-        let result = write_little_endian_bytes(&operation, &array, |offset, _| {
+        let result = write_little_endian_bytes(&context, &array, |offset, _| {
             assert_eq!(offset, 0);
-            operation.cancel();
+            context.cancel();
             Ok(())
         });
         assert_eq!(result, Err(CheckpointError::Cancelled));
-        assert_eq!(Budget::Write.limit(&operation), 8);
+        assert_eq!(Budget::Write.limit(&context), 8);
 
         // A single element cannot be gathered if the scratch space only fits one of its bytes.
-        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(1));
-        let result = write_little_endian_bytes(&operation, &array, |_, _| panic!("wrote a partial element"));
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(1));
+        let result = write_little_endian_bytes(&context, &array, |_, _| panic!("wrote a partial element"));
         assert_eq!(
             result,
             Err(CheckpointError::InvalidArgument {

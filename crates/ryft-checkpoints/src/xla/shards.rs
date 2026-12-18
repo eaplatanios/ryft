@@ -1,8 +1,8 @@
-//! Save an array spread across processes without gathering the whole value on one host.
+//! Save an array in bounded transfers from the local devices on one or more processes.
 //!
-//! During a shared save, [`XlaArrayHandler`](super::XlaArrayHandler) uses the global shard descriptors to assign each
-//! distinct slice of an array (a tile) to one process. Replicas therefore contribute only one copy. Each owner
-//! transfers its tiles from the device in bounded pieces.
+//! [`XlaArrayHandler`](super::XlaArrayHandler) uses the global shard descriptors to assign each distinct slice of an
+//! array (a tile) to one process. Replicas therefore contribute only one copy. An independent save needs a local copy
+//! of every tile. A shared save can use a different process for each tile.
 //!
 //! Consider a matrix split by columns. With [shared writes](crate::FileSystem::supports_shared_writes), each owner can
 //! write its part of every row directly to the final file. A sequential [`ShardWriter`] can also write directly if each
@@ -20,22 +20,23 @@ use std::ops::Range;
 
 use sha2::{Digest, Sha256};
 
-use ryft_core::{ArrayAddressing, DataType};
+use ryft_core::ArrayAddressing;
 use ryft_pjrt::{Event, Layout};
 use ryft_xla::{Array, ArrayShard};
 
 use crate::arrays::{array_byte_count, convert_byte_order};
 use crate::filesystems::read_buffer;
 use crate::formats::{validate_chunk, write_chunks};
+use crate::memory::Budget;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, CheckpointPath, MultiprocessingOptions,
-    ParameterMetadata, ShardWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath,
+    MultiprocessingOptions, ParameterMetadata, ShardWriter,
 };
 
 /// Saves the tiles this process owns and verifies agreement with its peers after preparation and writing.
 ///
-/// Every participant must use the same primary and barrier. The digest covers the primary, format settings, parameter
-/// metadata, tile owners and writing strategy. It excludes local device buffers and transfer sizes.
+/// For a shared save, the digest covers the primary, format settings, parameter metadata, tile owners and writing
+/// strategy. It excludes local device buffers and transfer sizes.
 pub(super) fn save(
     directory: &CheckpointPath,
     format: &dyn ArrayFormat,
@@ -43,16 +44,15 @@ pub(super) fn save(
     chunk_byte_size: usize,
     multiprocessing: &MultiprocessingOptions,
 ) -> Result<(), CheckpointError> {
-    if multiprocessing.primary_process().is_none() || multiprocessing.barrier().is_none() {
-        return Err(CheckpointError::InvalidArgument {
-            message: "saving distributed shards requires a shared primary process and a barrier".to_string(),
-        });
-    }
-
+    // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
+    let local = MultiprocessingOptions::default().with_operation_context(directory.operation_context());
+    let multiprocessing = if multiprocessing.is_shared() { multiprocessing } else { &local };
     let staging = directory.join("_shards");
+
     let mut digest = Sha256::new();
     digest.update((multiprocessing.primary_process().unwrap() as u64).to_le_bytes());
     digest.update(format.distributed_write_key());
+
     let prepared = ShardedCheckpoint::new(&staging, parameters, chunk_byte_size, multiprocessing, &mut digest)
         .and_then(|checkpoint| {
             let writer = format.shard_writer(
@@ -62,23 +62,36 @@ pub(super) fn save(
                 multiprocessing.is_primary(),
             )?;
             digest.update([u8::from(writer.is_some())]);
-            checkpoint.stage_tiles(parameters, chunk_byte_size, writer.as_deref(), &mut digest)?;
+            checkpoint.stage_tiles(chunk_byte_size, writer.as_deref(), &mut digest)?;
             Ok((checkpoint, writer))
         });
-    let agreement = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let (checkpoint, writer) = complete(&staging, "prepared", &agreement, multiprocessing, prepared)?;
+
+    let (checkpoint, writer) = multiprocessing.agree(&format!("prepared:{staging}"), prepared)?;
+    if multiprocessing.is_shared() {
+        let digest = digest.finalize();
+        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest)?;
+        if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("processes disagree on the shards or storage layout for `{directory}`"),
+            });
+        }
+    }
+
+    // A sequential writer may open a multipart upload during the first call to `write_at`. Leave room for its
+    // buffer even when no writer is open yet. Staged tiles already open their file before downloading any bytes.
+    let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
+        chunk_byte_size
+    } else {
+        chunk_byte_size.min(Budget::Write.capacity(directory.operation_context()) / 2)
+    };
 
     let written = match writer {
-        Some(writer) => checkpoint.write_tiles(parameters, chunk_byte_size, writer, multiprocessing),
+        Some(writer) => checkpoint.write_tiles(chunk_byte_size, writer, multiprocessing),
         None => format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing),
     };
 
-    complete(&staging, "written", &agreement, multiprocessing, written)?;
-
-    // The last barrier in `complete` precedes the marker checks. Wait again so the primary cannot remove the markers
-    // while another process is still listing them.
-    multiprocessing.synchronize(&format!("shards_complete:{directory}"))?;
-    if multiprocessing.is_primary() {
+    multiprocessing.agree(&format!("written:{staging}"), written)?;
+    if multiprocessing.is_primary() && staging.exists()? {
         staging.remove()?;
     }
 
@@ -113,7 +126,9 @@ impl<'o> ShardedCheckpoint<'o> {
         let mut offset = 0u64;
         for (index, (metadata, array)) in parameters.iter().enumerate() {
             let name = metadata.path().to_string();
-            if let Some(runtime) = array.session().distributed_runtime()
+            directory.operation_context().check_cancellation()?;
+            if multiprocessing.is_shared()
+                && let Some(runtime) = array.session().distributed_runtime()
                 && (runtime.process_index() != process || runtime.process_count() != multiprocessing.process_count())
             {
                 return Err(CheckpointError::ParameterConversion {
@@ -168,7 +183,7 @@ impl<'o> ShardedCheckpoint<'o> {
 
                 // Every process sees the same first replica in mesh order unless each chose its own devices.
                 // In that case only the primary supplies the value.
-                let owner = if array.is_locally_assigned() {
+                let owner = if !multiprocessing.is_shared() || array.is_locally_assigned() {
                     multiprocessing.primary_process().unwrap()
                 } else {
                     shard.device().process_index()
@@ -196,7 +211,7 @@ impl<'o> ShardedCheckpoint<'o> {
                     let replica = array.addressable_shards().find(|local| local.slice() == shard.slice());
                     Some(replica.ok_or_else(|| CheckpointError::ParameterConversion {
                         path: name.clone(),
-                        message: format!("process {} has no local copy of shard {}", process, shard.index()),
+                        message: format!("no local copy of shard {}", shard.index()),
                     })?)
                 };
 
@@ -246,7 +261,6 @@ impl<'o> ShardedCheckpoint<'o> {
     /// all arrays need staging. With one, stage an entire array if even one chunk crosses a tile boundary.
     fn stage_tiles(
         &self,
-        parameters: &[(ParameterMetadata, &Array)],
         chunk_byte_size: usize,
         writer: Option<&dyn ShardWriter>,
         digest: &mut Sha256,
@@ -266,8 +280,8 @@ impl<'o> ShardedCheckpoint<'o> {
             for tile in &self.tiles[array.name()].1 {
                 let Some(shard) = tile.local else { continue };
                 let mut file = tile.file.writer()?;
-                read_tile(shard, &parameters[index].0, array.data_type(), chunk_byte_size, |_, bytes| {
-                    file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(tile.file.path(), error))
+                read_tile(tile.file.operation_context(), shard, array, chunk_byte_size, |_, bytes| {
+                    file.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(&tile.file, error))
                 })?;
                 file.finish()?;
             }
@@ -280,28 +294,29 @@ impl<'o> ShardedCheckpoint<'o> {
     /// order and reads this process's chunks from the temporary files. Finishes the writer before reporting success.
     fn write_tiles(
         &self,
-        parameters: &[(ParameterMetadata, &Array)],
         chunk_byte_size: usize,
         mut writer: Box<dyn ShardWriter>,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
+        let context = multiprocessing.operation_context();
         let process = multiprocessing.process_index();
         let mut owners = (0..multiprocessing.process_count()).cycle();
         for (index, array) in self.arrays.iter().enumerate() {
             if writer.chunk_shape(index).is_some_and(|shape| !self.aligned(index, shape)) {
-                write_chunks(writer.as_mut(), self, index, chunk_byte_size, process, &mut owners)?;
+                write_chunks(context, writer.as_mut(), self, index, chunk_byte_size, process, &mut owners)?;
                 continue;
             }
 
             let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
             for tile in &self.tiles[array.name()].1 {
                 let Some(shard) = tile.local else { continue };
-                read_tile(shard, &parameters[index].0, array.data_type(), chunk_byte_size, |mut start, mut bytes| {
+                read_tile(context, shard, array, chunk_byte_size, |mut start, mut bytes| {
                     validate_chunk(array.data_type(), bytes)?;
 
                     // One transfer can include several rows of a column shard. At each block boundary, skip the columns
                     // owned by other writers before resuming in the next row.
                     while !bytes.is_empty() {
+                        context.check_cancellation()?;
                         let offset = tile.global_offset(array.shape(), width, start);
                         let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
                         writer.write_at(index, offset as u64, &bytes[..count])?;
@@ -346,22 +361,30 @@ impl ArrayCheckpoint for ShardedCheckpoint<'_> {
                 continue;
             }
 
-            // A range inside one contiguous block can go straight into the output. Otherwise, read it once and scatter
-            // its blocks around the gaps that other tiles fill.
-            let count = (end - start) as usize;
-            if count <= tile.block_bytes - start as usize % tile.block_bytes {
-                let offset = tile.global_offset(array.shape(), width, start as usize) - byte_range.start as usize;
-                tile.file.read_range_into(start, &mut bytes[offset..offset + count])?;
-                continue;
-            }
+            // Under a staging limit, read each span straight into the output so the full reservation is available
+            // for the assembled chunk. Otherwise read a strided tile once and scatter its blocks around the gaps.
+            let length = (end - start) as usize;
+            let contiguous = length <= tile.block_bytes - start as usize % tile.block_bytes;
+            let context = tile.file.operation_context();
+            let part = if contiguous || Budget::Staging.capacity(context) != usize::MAX {
+                None
+            } else {
+                // Pair the guard with the tile buffer so it stays accounted for until we copy the last block.
+                Some((Budget::Staging.reserve(context, length)?, tile.file.read_range(start..end)?))
+            };
 
-            let part = tile.file.read_range(start..end)?;
             let mut copied = 0;
-            while copied < part.len() {
+            while copied < length {
+                context.check_cancellation()?;
                 let local = start as usize + copied;
                 let offset = tile.global_offset(array.shape(), width, local) - byte_range.start as usize;
-                let count = (part.len() - copied).min(tile.block_bytes - local % tile.block_bytes);
-                bytes[offset..offset + count].copy_from_slice(&part[copied..copied + count]);
+                let count = (length - copied).min(tile.block_bytes - local % tile.block_bytes);
+                let output = &mut bytes[offset..offset + count];
+                if let Some((_, data)) = &part {
+                    output.copy_from_slice(&data[copied..copied + count]);
+                } else {
+                    tile.file.read_range_into(local as u64, output)?;
+                }
                 copied += count;
             }
         }
@@ -421,56 +444,27 @@ impl Tile<'_> {
     }
 }
 
-/// Writes a marker only on success, then joins the phase barrier even on failure so peers can detect a missing marker.
-/// After the barrier, a failing process returns its own error. The others require one marker per process with the same
-/// agreement digest before proceeding, including the primary that would publish the checkpoint.
-fn complete<T>(
-    directory: &CheckpointPath,
-    phase: &str,
-    agreement: &str,
-    multiprocessing: &MultiprocessingOptions,
-    result: Result<T, CheckpointError>,
-) -> Result<T, CheckpointError> {
-    let markers = directory.join(phase);
-    let result = result.and_then(|value| {
-        markers.create_directory()?;
-
-        let marker = markers.join(format!("{}-{agreement}", multiprocessing.process_index()));
-        if let Err(error) = marker.write(&[]) {
-            // A failed flush can still leave a visible file that peers would interpret as success.
-            let cleanup = marker.exists().and_then(|exists| if exists { marker.remove() } else { Ok(()) });
-            return Err(error.with_recovery(cleanup));
-        }
-
-        Ok(value)
-    });
-
-    multiprocessing.synchronize(&format!("{phase}:{directory}"))?;
-
-    let value = result?;
-    let entries = markers.list()?;
-    if entries.len() != multiprocessing.process_count() || entries.iter().any(|entry| !entry.ends_with(agreement)) {
-        return Err(CheckpointError::InvalidArgument {
-            message: format!("processes did not complete `{phase}` with the same shards and layout for `{directory}`"),
-        });
-    }
-
-    Ok(value)
-}
-
 /// Reads one tile in dense logical order and calls `consume` with each tile-relative byte offset and its little-endian
 /// bytes. Each copy finishes before `consume` runs. A transfer error, an unexpected byte count or an error from
 /// `consume` stops the read before the next copy.
 fn read_tile(
+    context: &CheckpointOperationContext,
     shard: &ArrayShard,
-    metadata: &ParameterMetadata,
-    data_type: DataType,
+    array: &ArrayDescriptor,
     chunk_byte_size: usize,
     mut consume: impl FnMut(usize, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
-    let path = metadata.path();
+    let path = array.name();
+    let data_type = array.data_type();
     let shape = shard.shape();
     let width = ArrayAddressing::element_byte_width_for_data_type(data_type);
+    let chunk_byte_size = chunk_byte_size.min(Budget::Download.limit(context));
+    if chunk_byte_size < width {
+        return Err(CheckpointError::ParameterConversion {
+            path: path.to_string(),
+            message: format!("cannot store `{data_type}` in {chunk_byte_size}-byte chunks"),
+        });
+    }
     let length = array_byte_count(data_type, shape.as_slice())
         .and_then(|count| usize::try_from(count).ok())
         .ok_or_else(|| CheckpointError::ParameterConversion {
@@ -489,10 +483,14 @@ fn read_tile(
     };
 
     if length <= chunk_byte_size {
+        // Keep the whole shard in the download budget until the writer has consumed its host copy.
+        let _reservation = Budget::Download.reserve(context, length)?;
+
         let bytes = shard.copy_to_host_bytes().map_err(|error| CheckpointError::ParameterConversion {
             path: path.to_string(),
             message: error.to_string(),
         })?;
+
         write(0, bytes, length)?;
     } else {
         // Partial reads copy raw bytes. PJRT converts packed, transposed or padded layouts only on whole-buffer copies,
@@ -522,6 +520,10 @@ fn read_tile(
         let step = chunk_byte_size / width * width;
         for start in (0..length).step_by(step) {
             let count = step.min(length - start);
+
+            // Hold only this chunk's bytes through the copy and write. Release them before the next download.
+            let _reservation = Budget::Download.reserve(context, count)?;
+
             let bytes = buffer.copy_raw_to_host(start, count).and_then(Event::r#await).map_err(|error| {
                 CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
             })?;
@@ -534,11 +536,9 @@ fn read_tile(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use pretty_assertions::assert_eq;
 
-    use crate::tests::RecordingFileSystem;
+    use ryft_core::DataType;
 
     use super::*;
 
@@ -585,20 +585,5 @@ mod tests {
             let local = offsets.partition_point(|&offset| offset < boundary);
             assert_eq!(tile.local_offset(&array, boundary as u64), local as u64);
         }
-    }
-
-    #[test]
-    fn test_complete_failed_marker_write() {
-        let temporary = tempfile::tempdir().unwrap();
-        let filesystem = RecordingFileSystem::default().with_failing_write("0-digest");
-        let directory = CheckpointPath::new(Arc::new(filesystem), temporary.path());
-        let marker = directory.join("prepared/0-digest");
-
-        // A failed flush must not leave a marker that peers could mistake for a successful write.
-        assert_eq!(
-            complete(&directory, "prepared", "digest", &MultiprocessingOptions::default(), Ok(())),
-            Err(CheckpointError::Io { path: marker.to_string(), message: "full".to_string() }),
-        );
-        assert_eq!(marker.exists(), Ok(false));
     }
 }

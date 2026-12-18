@@ -4,6 +4,7 @@
 //! not match the stored arrays, or a failure in storage or synchronization.
 
 use std::any::Any;
+use std::fmt::Display;
 use std::path::Path;
 
 use ryft_core::{ParameterError, ProgramError};
@@ -66,6 +67,9 @@ pub enum CheckpointError {
     #[error("checkpoint worker panicked: {message}")]
     WorkerPanicked { message: String },
 
+    #[error("checkpoint operation was canceled")]
+    Cancelled,
+
     #[error("checkpoint operation timed out: {message}")]
     Timeout { message: String },
 
@@ -86,9 +90,17 @@ pub enum CheckpointError {
 }
 
 impl CheckpointError {
-    /// Creates a [`CheckpointError::Io`] with the affected path so callers can identify the file.
+    /// Converts an I/O error using the affected file's path for diagnostics.
     pub(crate) fn from_io_error(path: &Path, error: std::io::Error) -> Self {
-        Self::Io { path: path.display().to_string(), message: error.to_string() }
+        Self::from_stream_error(path.display(), error)
+    }
+
+    /// Recovers a checkpoint error such as [`Self::Cancelled`] carried through [`std::io::Read`] or [`std::io::Write`].
+    /// For other errors [`Self::Io`] identifies the source or destination.
+    pub(crate) fn from_stream_error(path: impl Display, error: std::io::Error) -> Self {
+        error
+            .downcast::<Self>()
+            .unwrap_or_else(|error| Self::Io { path: path.to_string(), message: error.to_string() })
     }
 
     /// Converts a worker's panic payload to [`Self::WorkerPanicked`]. The message comes from the `String` or `&str`
@@ -125,6 +137,16 @@ mod tests {
         assert_eq!(
             error,
             CheckpointError::Io { path: "weights.safetensors".to_string(), message: "read failed".to_string() },
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_error_from_stream_error() {
+        let error = io::Error::other(CheckpointError::Cancelled);
+        assert_eq!(CheckpointError::from_stream_error("weights", error), CheckpointError::Cancelled);
+        assert_eq!(
+            CheckpointError::from_stream_error("weights", io::Error::other("write failed")),
+            CheckpointError::Io { path: "weights".to_string(), message: "write failed".to_string() },
         );
     }
 

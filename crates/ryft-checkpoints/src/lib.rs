@@ -389,9 +389,9 @@ mod tests {
             &self,
             path: &Path,
             bytes: &[u8],
-            operation: &CheckpointOperationContext,
+            context: &CheckpointOperationContext,
         ) -> Result<(), CheckpointError> {
-            LocalFileSystem.write(path, bytes, operation)?;
+            LocalFileSystem.write(path, bytes, context)?;
             self.check_write(path)?;
             #[cfg(feature = "zarr")]
             self.writes.lock().unwrap().push((path.to_path_buf(), thread::current().id()));
@@ -401,17 +401,17 @@ mod tests {
         fn writer(
             &self,
             path: &Path,
-            operation: &CheckpointOperationContext,
+            context: &CheckpointOperationContext,
         ) -> Result<Box<dyn FileWriter>, CheckpointError> {
-            LocalFileSystem.writer(path, operation)
+            LocalFileSystem.writer(path, context)
         }
 
         fn shared_writer(
             &self,
             path: &Path,
-            operation: &CheckpointOperationContext,
+            context: &CheckpointOperationContext,
         ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
-            LocalFileSystem.shared_writer(path, operation)
+            LocalFileSystem.shared_writer(path, context)
         }
     }
 }

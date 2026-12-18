@@ -7,9 +7,9 @@
 //! restore it split by columns. Each process reads just the ranges its devices need from each row.
 //!
 //! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
-//! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
-//! every process save the same steps to the same paths. End the job after a failed save because the processes may have
-//! reached different [barrier rounds](crate::multiprocessing). Loading requires no barrier.
+//! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime.
+//! Have every process propose the same steps. If a barrier fails, stop all writers and choose a fresh
+//! [attempt identifier](MultiprocessingOptions::with_attempt_id) before restarting. Loading requires no barrier.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -27,9 +27,11 @@ use ryft_xla::{Array, DistributedRuntime, Error as XlaError, Session};
 use crate::arrays::convert_byte_order;
 use crate::filesystems::read_buffer;
 use crate::handlers::parameterized::resolve_array;
+use crate::memory::Budget;
+use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
 use crate::{
-    ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointPath, MultiprocessingOptions, ParameterHandler,
-    ParameterMetadata, ProcessBarrier,
+    ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MultiprocessingOptions,
+    ParameterHandler, ParameterMetadata, ProcessBarrier,
 };
 
 pub mod shards;
@@ -51,18 +53,19 @@ pub mod shards;
 /// [`Self::with_shardings`] to choose a runtime sharding for each parameter. Any layout in the requested type
 /// is a device layout that the backend must support.
 ///
-/// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA finishes
-/// uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one. When data
-/// types match, [`Array::from_host_chunk_reader`] passes the ranges of each strided upload to
-/// [`ArrayCheckpoint::read_ranges_into`]. Safetensors can then read several ranges concurrently on an object store and
-/// Zarr can combine rows from the same storage chunk. For data type conversion, [`Array::from_host_reader`] supplies
-/// one contiguous range at a time.
+/// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA
+/// finishes uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one.
+/// [`Array::from_host_chunk_reader`] passes the ranges of each strided upload to [`ArrayCheckpoint::read_ranges_into`].
+/// Safetensors can then read several ranges concurrently on an object store and Zarr can combine rows from the same
+/// storage chunk. Ryft converts the gathered elements to the requested data type before uploading them.
 ///
 /// # Saving Arrays
 ///
-/// An independent save uses [`Array::copy_to_host`] for one complete array at a time. The process must have a local
-/// copy of every contribution to that array. When several processes share a primary, each distinct rectangular slice
-/// (a tile) has one writer. The sharding must describe [one value per slice](Sharding::holds_one_value_per_slice).
+/// An independent save needs a local copy of every contribution to each array. If all arrays fit the transfer size
+/// and there is no memory limit on downloads, Ryft uses [`Array::copy_to_host`] for one complete array at a time.
+/// Otherwise, it streams the [tiles](shards) in bounded transfers, as it does on a shared save. Each distinct
+/// rectangular slice (a tile) has one writer. Streaming requires
+/// [one value per slice](Sharding::holds_one_value_per_slice).
 ///
 /// With [`ArrayFormat::shard_writer`] and [shared writes](crate::FileSystem::supports_shared_writes), each process
 /// writes directly to disjoint ranges of the safetensors file or Zarr chunks. On object stores, processes can write
@@ -96,9 +99,9 @@ impl XlaArrayHandler {
     /// For example, you can split large projection matrices across devices and replicate the biases. Clones of the
     /// handler share the callback and may call it concurrently. Use a `move` closure to capture an owned sharding.
     ///
-    /// Return [`None`] to let [`Array::from_host_reader`] use the type's sharding or replicate an unsharded array.
-    /// A selected sharding must match any sharding in the type after [removing auto axes](Sharding::without_auto_axes)
-    /// from the selection. A conflict fails the restore.
+    /// Return [`None`] to let XLA use the type's sharding or replicate an unsharded array. A selected sharding must
+    /// match any sharding in the type after [removing auto axes](Sharding::without_auto_axes) from the selection.
+    /// A conflict fails the restore.
     #[inline]
     pub fn with_shardings<F>(mut self, shardings: F) -> Self
     where
@@ -108,14 +111,15 @@ impl XlaArrayHandler {
         self
     }
 
-    /// Limits each transfer during a distributed save or restore to `chunk_byte_size` bytes (64 MiB by default).
-    /// The transfer fails if one element in either the stored or requested data type exceeds the limit. For example,
-    /// restoring `F64` as `F32` with a limit of 24 bytes transfers at most three elements at a time.
+    /// Limits each transfer during a save or restore to `chunk_byte_size` bytes (64 MiB by default). The transfer fails
+    /// if one element in either the stored or requested data type exceeds the limit. For example, restoring `F64` as
+    /// `F32` with a limit of 24 bytes transfers at most three elements at a time.
     ///
     /// A shard larger than the limit in either representation requires dense row-major device storage and a backend
-    /// that supports partial transfers in the requested direction. Gathering a strided shard or converting elements may
-    /// require several buffers of this size. Zarr chunk sizes and file system buffering are independent of this limit.
-    /// An independent save still copies one whole array at a time.
+    /// that supports partial transfers in the requested direction. [`MemoryLimits`](crate::MemoryLimits) can further
+    /// reduce the transfer size. The same conversion under a 24-byte shared budget transfers at most two elements,
+    /// since each needs eight bytes of input and four bytes of output. Smaller chunks still leave device buffers
+    /// shared until the worker releases its clone.
     #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: usize) -> Self {
         self.chunk_byte_size = chunk_byte_size;
@@ -134,7 +138,7 @@ impl XlaArrayHandler {
         &self.mesh
     }
 
-    /// Returns the maximum number of bytes per transfer during distributed saves and restores.
+    /// Returns the maximum number of bytes per transfer during saves and restores.
     #[inline]
     pub fn chunk_byte_size(&self) -> usize {
         self.chunk_byte_size
@@ -151,7 +155,20 @@ impl ParameterHandler for XlaArrayHandler {
     }
 
     #[inline]
-    fn serialize<'o>(&self, path: &ParameterPath, array: &'o Array) -> Result<Cow<'o, HostArray>, CheckpointError> {
+    fn serialize<'o>(
+        &self,
+        path: &ParameterPath,
+        array: &'o Array,
+        context: &CheckpointOperationContext,
+    ) -> Result<Cow<'o, HostArray>, CheckpointError> {
+        let length = array.size_in_bytes().map_err(|error| CheckpointError::ParameterConversion {
+            path: path.to_string(),
+            message: error.to_string(),
+        })?;
+
+        // Hold the download budget until the device copy finishes and the caller takes the host array.
+        let _reservation = Budget::Download.reserve(context, length)?;
+
         array.copy_to_host().map(Cow::Owned).map_err(|error| CheckpointError::ParameterConversion {
             path: path.to_string(),
             message: error.to_string(),
@@ -182,6 +199,15 @@ impl ParameterHandler for XlaArrayHandler {
         parameters: &[(ParameterMetadata, &Array)],
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<bool, CheckpointError> {
+        multiprocessing.validate_barrier()?;
+        if !multiprocessing.is_shared()
+            && Budget::Download.limit(directory.operation_context()) == usize::MAX
+            && parameters
+                .iter()
+                .all(|(_, array)| array.size_in_bytes().is_ok_and(|size| size <= self.chunk_byte_size))
+        {
+            return Ok(false);
+        }
         shards::save(directory, format, parameters, self.chunk_byte_size, multiprocessing)?;
         Ok(true)
     }
@@ -192,6 +218,7 @@ impl ParameterHandler for XlaArrayHandler {
         checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
+        context: &CheckpointOperationContext,
     ) -> Result<Array, CheckpointError> {
         let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
         let sharding = (self.shardings)(path, &r#type);
@@ -208,40 +235,46 @@ impl ParameterHandler for XlaArrayHandler {
             });
         }
 
-        let limit = self.chunk_byte_size / width * target_width;
-        let element_bytes = stored_width as u64;
-        if stored == target {
-            // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format
-            // so it can combine adjacent reads in storage and gather directly into the upload buffer.
-            Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
-                let mut ranges =
-                    ranges.map(|range| range.start as u64 * element_bytes..range.end as u64 * element_bytes).peekable();
-                let first = ranges.peek().unwrap();
-                let length = count * stored_width;
-                let data = if first.end - first.start == length as u64 {
-                    checkpoint.read_bytes(name, first.clone()).map_err(XlaError::custom)?
-                } else {
-                    let mut buffer = read_buffer(name, length).map_err(XlaError::custom)?;
-                    checkpoint.read_ranges_into(name, &mut ranges, &mut buffer).map_err(XlaError::custom)?;
-                    buffer
-                };
-                Ok(convert_byte_order(data, stored))
-            })
-        } else {
-            // Convert each span before gathering the next so a strided shard needs no second full chunk of source data.
-            Array::from_host_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |range| {
-                let bytes = range.start as u64 * element_bytes..range.end as u64 * element_bytes;
-                checkpoint
-                    .read_bytes(name, bytes)
-                    .and_then(|data| {
-                        let data = convert_byte_order(data, stored);
-                        let array = HostArray::new(ArrayType::new_static(stored, [range.len()]), data)?;
-                        let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
-                        Ok(Arc::unwrap_or_clone(converted))
-                    })
-                    .map_err(XlaError::custom)
-            })
+        // Conversion needs the input and output in memory at the same time.
+        let working_width = if stored == target { width } else { stored_width + target_width };
+        let capacity = (self.chunk_byte_size / width).min(Budget::Upload.limit(context) / working_width);
+        if capacity == 0 && descriptor.byte_count() != 0 {
+            return Err(CheckpointError::ParameterConversion {
+                path: path.to_string(),
+                message: format!("restoring `{stored}` as `{target}` requires {working_width} bytes of host memory"),
+            });
         }
+
+        let elements = descriptor.element_count().unwrap_or(usize::MAX).min(capacity);
+
+        // Hold space for one chunk until XLA finishes all uploads, including copies to multiple local devices.
+        let _reservation = Budget::Upload.reserve(context, elements * working_width)?;
+
+        // XLA still requires a positive chunk size when the array has no elements.
+        let limit = capacity.max(1) * target_width;
+        let element_bytes = stored_width as u64;
+        Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
+            context.check_cancellation().map_err(XlaError::custom)?;
+            let mut ranges =
+                ranges.map(|range| range.start as u64 * element_bytes..range.end as u64 * element_bytes).peekable();
+            let first = ranges.peek().unwrap();
+            let length = count * stored_width;
+            let data = if first.end - first.start == length as u64 {
+                checkpoint.read_bytes(name, first.clone()).map_err(XlaError::custom)?
+            } else {
+                let mut buffer = read_buffer(name, length).map_err(XlaError::custom)?;
+                checkpoint.read_ranges_into(name, &mut ranges, &mut buffer).map_err(XlaError::custom)?;
+                buffer
+            };
+
+            let data = convert_byte_order(data, stored);
+            if stored == target {
+                return Ok(data);
+            }
+            let array = HostArray::new(ArrayType::new_static(stored, [count]), data)?;
+            let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
+            Ok(Arc::unwrap_or_clone(converted))
+        })
         .map_err(|error| {
             // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
             error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| {
@@ -251,18 +284,17 @@ impl ParameterHandler for XlaArrayHandler {
     }
 }
 
-/// The runtime's key-value store requires a finite wait even when the caller omits the timeout.
-const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// A [`ProcessBarrier`] that waits for every process in a [`DistributedRuntime`] to reach the same round of a save.
 ///
 /// Reuse one barrier per process across saves. Each [`wait`](ProcessBarrier::wait) starts a new round for its key. The
 /// process announces its arrival in the coordination service's key-value store under the barrier key, round and process
-/// index. The store never overwrites an announcement. Starting over with a new barrier would reuse old keys.
+/// index. [`ProcessBarrier::exchange`] includes each writer's contribution in its announcement. The store never
+/// overwrites an announcement. If you need to start over with a new barrier on the same runtime, use a fresh [attempt
+/// identifier](MultiprocessingOptions::with_attempt_id) on every process.
 ///
 /// Every process must wait on the same keys the same number of times. A failed wait still advances the local round, so
-/// end the job after a failed save. If you omit the timeout, the barrier allows 24 hours for all peers together. A zero
-/// timeout checks only announcements already present.
+/// stop the attempt after a failed exchange. If you omit the timeout, the barrier allows 24 hours for all peers
+/// together. A zero timeout checks only announcements already present.
 pub struct XlaProcessBarrier {
     /// Runtime that supplies the process identities and the shared key-value store.
     runtime: DistributedRuntime,
@@ -302,12 +334,30 @@ impl Debug for XlaProcessBarrier {
 }
 
 impl ProcessBarrier for XlaProcessBarrier {
+    #[inline]
     fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+        self.exchange(key, self.process_index(), b"reached", timeout).map(|_| ())
+    }
+
+    fn exchange(
+        &self,
+        key: &str,
+        process_index: usize,
+        value: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Vec<u8>>, CheckpointError> {
+        if process_index != self.process_index() {
+            return Err(CheckpointError::Barrier {
+                key: key.to_string(),
+                message: format!("process {process_index} does not match XLA process {}", self.process_index()),
+            });
+        }
+
         let start = Instant::now();
         let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
 
-        // Reserve a fresh round before publishing. Release the lock before waiting on the store so other keys can make
-        // progress.
+        // Reserve a fresh round before publishing. Release the lock before waiting on the store so other keys
+        // can make progress.
         let round = {
             let mut rounds = self.rounds.lock().map_err(|_| CheckpointError::Barrier {
                 key: key.to_string(),
@@ -321,16 +371,18 @@ impl ProcessBarrier for XlaProcessBarrier {
         let store = self.runtime.key_value_store();
         let prefix = format!("ryft-checkpoints/barrier/{key}/{round}");
         store
-            .put(format!("{}/{}", prefix, self.process_index()).as_bytes(), b"reached")
+            .put(format!("{prefix}/{process_index}").as_bytes(), value)
             .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
 
         // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
-        for process_index in 0..self.process_count() {
-            if process_index == self.process_index() {
+        let mut values = Vec::with_capacity(self.process_count());
+        for peer_index in 0..self.process_count() {
+            if peer_index == process_index {
+                values.push(value.to_vec());
                 continue;
             }
 
-            let peer = format!("{prefix}/{process_index}");
+            let peer = format!("{prefix}/{peer_index}");
             let remaining = timeout.saturating_sub(start.elapsed());
             let result = if remaining.is_zero() {
                 store.try_get(peer.as_bytes())
@@ -338,23 +390,25 @@ impl ProcessBarrier for XlaProcessBarrier {
                 store.get(peer.as_bytes(), remaining)
             };
 
-            result.map_err(|error| CheckpointError::Barrier {
+            values.push(result.map_err(|error| CheckpointError::Barrier {
                 key: key.to_string(),
-                message: format!("process {process_index} did not reach the barrier: {error}"),
-            })?;
+                message: format!("process {peer_index} did not reach the barrier: {error}"),
+            })?);
         }
 
-        Ok(())
+        Ok(values)
     }
 }
 
 /// Chooses a runtime [`Sharding`] from a [`ParameterPath`] and requested type. Returning [`None`] leaves placement to
-/// [`Array::from_host_reader`].
+/// [`Array::from_host_chunk_reader`].
 type ShardingSelector = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + Send + Sync;
 
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::ops::Range;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::thread;
 
     use pretty_assertions::assert_eq;
@@ -365,16 +419,16 @@ mod tests {
 
     use crate::formats::tests::TestFormat;
     use crate::{
-        ArraySpecification, Checkpointer, CheckpointerOptions, Context, LocalProcessBarrier, ParameterizedHandler,
-        SaveOptions,
+        ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, Checkpointer, CheckpointerOptions, Context,
+        LocalProcessBarrier, MemoryLimits, ParameterizedHandler, SaveOptions,
     };
 
-    #[cfg(any(feature = "safetensors", feature = "zarr"))]
-    use crate::HostArrayHandler;
     #[cfg(feature = "safetensors")]
     use crate::SafetensorsFormat;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use crate::{HostArrayHandler, ParameterizedOptions};
 
     #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
     use crate::filesystems::objects::tests::test_object_store_root;
@@ -386,44 +440,14 @@ mod tests {
 
     use super::*;
 
-    /// Measures how many bytes the writers staged before the primary removes the temporary files.
-    #[cfg(all(feature = "object-store", feature = "zarr"))]
-    #[derive(Debug)]
-    struct RecordingBarrier {
-        /// Barrier shared by the distributed CPU job.
-        barrier: Arc<dyn ProcessBarrier>,
-
-        /// Directory containing the temporary tiles and coordination markers.
-        staging: CheckpointPath,
-
-        /// Total size of the temporary tiles, excluding coordination markers.
-        bytes: Mutex<Option<u64>>,
-    }
-
-    #[cfg(all(feature = "object-store", feature = "zarr"))]
-    impl ProcessBarrier for RecordingBarrier {
-        fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
-            self.barrier.wait(key, timeout)?;
-            if key.starts_with("prepared:") {
-                let mut bytes = 0;
-                for name in self.staging.list()? {
-                    let path = self.staging.join(name);
-                    if !path.is_directory()? {
-                        bytes += path.size()?;
-                    }
-                }
-                *self.bytes.lock().unwrap() = Some(bytes);
-            }
-            Ok(())
-        }
-    }
-
     /// Runs both participants of a distributed CPU job on separate threads. Skips the test if loopback is unavailable.
     fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return;
         };
         let address = listener.local_addr().unwrap().to_string();
+
+        // Release the port so the distributed runtime can bind to the address we just selected.
         drop(listener);
 
         let plugin = load_cpu_plugin().unwrap();
@@ -505,8 +529,9 @@ mod tests {
         TestFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&vector))).unwrap();
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root();
+        let context = directory.operation_context();
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone()).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone(), context).map(|_| ()),
             Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "restoring `i32` as `i32` requires at least 4 bytes per chunk".to_string(),
@@ -517,8 +542,19 @@ mod tests {
         directory.join("array_0").write(&1i32.to_le_bytes()).unwrap();
         let handler = handler.with_chunk_byte_size(4);
         assert_eq!(
-            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type).map(|_| ()),
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type, context).map(|_| ()),
             Err(checkpoint.read_bytes("vector", 4..8).unwrap_err()),
+        );
+
+        // The source alone fits, but a converted element would need space for the output as well.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(5));
+        let target = ArrayType::new_static(DataType::U16, [2]);
+        assert_eq!(
+            handler.load_parameter(&path, checkpoint.as_ref(), "vector", target, &context).map(|_| ()),
+            Err(CheckpointError::ParameterConversion {
+                path: "$".to_string(),
+                message: "restoring `i32` as `u16` requires 6 bytes of host memory".to_string(),
+            }),
         );
     }
 
@@ -573,15 +609,15 @@ mod tests {
         let parameters = [(ParameterMetadata::new(path, DataType::I32, []), &step)];
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
-        let options = MultiprocessingOptions::default();
+        let options = MultiprocessingOptions::new(0, 2).unwrap();
         assert_eq!(
             handler.save_shards(&directory, &TestFormat, &parameters, &options),
             Err(CheckpointError::InvalidArgument {
-                message: "saving distributed shards requires a shared primary process and a barrier".to_string(),
+                message: "2 processes that share a primary process need a barrier".to_string(),
             }),
         );
 
-        let options = options.with_barrier(Arc::new(LocalProcessBarrier::new(1)));
+        let options = MultiprocessingOptions::default();
         assert_eq!(
             handler.save_shards(&directory, &TestFormat, &parameters, &options),
             Err(CheckpointError::ParameterConversion {
@@ -589,6 +625,53 @@ mod tests {
                 message: "cannot store `i32` in 3-byte chunks".to_string(),
             }),
         );
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    #[test]
+    fn test_xla_array_handler_save_shards_independent() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let columns = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh).with_shardings(move |_, _| Some(columns.clone()));
+        let host = HostArray::matrix(3, 5, (0..15).map(f64::from).collect::<Vec<_>>()).unwrap();
+        let state = handler.deserialize(&ParameterPath::root(), host.clone()).unwrap();
+        let formats: &[Arc<dyn ArrayFormat>] = &[
+            #[cfg(feature = "safetensors")]
+            Arc::new(SafetensorsFormat),
+            #[cfg(feature = "zarr")]
+            Arc::new(ZarrFormat::new()),
+        ];
+
+        // The larger shard holds three elements per row. Each download fits two elements, and the restore has room
+        // to convert just one element at a time because the input and output coexist.
+        for format in formats {
+            let temporary = tempfile::tempdir().unwrap();
+            let path = temporary.path().join("checkpoint");
+            let limits = MemoryLimits::new().with_write_bytes(16).with_read_bytes(12).with_transfer_bytes(16);
+            let options = ParameterizedOptions::new().with_data_type_conversion(true);
+            let (send, reports) = sync_channel(2);
+            let context =
+                Context::new(ParameterizedHandler::new(handler.clone(), format.clone()).with_options(options))
+                    .with_memory_limits(limits)
+                    .with_statistics(move |report| send.send(report.peak_reserved_bytes()).unwrap());
+            assert_eq!(context.save(&path, &state, &SaveOptions::new()), Ok(()));
+            assert_eq!(reports.try_recv(), Ok(16));
+            assert!(!path.join("state/_shards").exists());
+
+            let restored = context.load(&path, ArrayType::new_static(DataType::F32, [3, 5])).unwrap();
+            assert_eq!(reports.try_recv(), Ok(12));
+            assert_eq!(restored.copy_to_host().unwrap(), host.convert_element_type(DataType::F32).unwrap());
+        }
     }
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
@@ -644,15 +727,16 @@ mod tests {
             );
 
             // A local job cannot claim ownership of shards that belong to the other runtime participant.
-            let local = MultiprocessingOptions::default().with_barrier(Arc::new(LocalProcessBarrier::new(1)));
+            let local = MultiprocessingOptions::default();
             let parameters = [(ParameterMetadata::new(ParameterPath::root(), DataType::U8, [3, 5]), &state.0)];
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
             let local_path = CheckpointPath::local(directory.path().join(format!("local-{index}")));
+            let remote = state.0.shards().iter().find(|shard| !shard.is_addressable()).unwrap();
             assert_eq!(
                 handler.save_shards(&local_path, &TestFormat, &parameters, &local),
                 Err(CheckpointError::ParameterConversion {
                     path: "$".to_string(),
-                    message: "the saving processes must match the distributed XLA runtime".to_string(),
+                    message: format!("no local copy of shard {}", remote.index()),
                 }),
             );
 
@@ -713,8 +797,16 @@ mod tests {
                 }
                 #[cfg(feature = "object-store")]
                 {
+                    // Half the write budget holds a multipart upload. Safetensors uses the remaining six bytes
+                    // to assemble each output range, which can include the end of one row and the start of the next.
                     let path = storage.join(format.name());
+                    let limits = MemoryLimits::new().with_write_bytes(12).with_read_bytes(6).with_transfer_bytes(4);
+                    let (send, reports) = sync_channel(1);
+                    let context = context
+                        .with_memory_limits(limits)
+                        .with_statistics(move |report| send.send(report.peak_reserved_bytes()).unwrap());
                     assert_eq!(context.save(&path, &state, &SaveOptions::default()), Ok(()));
+                    assert!(reports.try_recv().unwrap() <= 12);
                     if multiprocessing.is_primary() {
                         check(&path);
                     }
@@ -725,19 +817,16 @@ mod tests {
             // bytes fit one row. Eight-byte chunks cross the shard boundary at byte 12, so all 20 bytes must pass
             // through staging.
             #[cfg(all(feature = "object-store", feature = "zarr"))]
-            for (size, rows, staged) in [(None, 3, 0), (Some(5), 1, 0), (Some(8), 2, 20)] {
+            for (size, rows, staged) in [(None, 3, [0, 0]), (Some(5), 1, [0, 0]), (Some(8), 2, [12, 8])] {
                 let path = storage.join(format!("rows-{rows}"));
-                let barrier = Arc::new(RecordingBarrier {
-                    barrier: multiprocessing.barrier().unwrap().clone(),
-                    staging: path.join("state/_shards"),
-                    bytes: Mutex::new(None),
-                });
                 let format = Arc::new(ZarrFormat::new().with_chunk_byte_size(size));
+                let (send, reports) = sync_channel(1);
                 let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()))
-                    .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
+                    .with_multiprocessing_options(multiprocessing.clone())
+                    .with_statistics(move |report| send.send(report.temporary_bytes_written()).unwrap());
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
                 assert_eq!(context.save(&path, &values, &SaveOptions::default()), Ok(()));
-                assert_eq!(*barrier.bytes.lock().unwrap(), Some(staged));
+                assert_eq!(reports.try_recv(), Ok(staged[index]));
                 if multiprocessing.is_primary() {
                     let metadata: serde_json::Value = read_json(&path.join("state/$.0/zarr.json")).unwrap();
                     assert_eq!(metadata["chunk_grid"]["configuration"]["chunk_shape"], serde_json::json!([rows, 2]));
@@ -760,13 +849,11 @@ mod tests {
                         .with_multiprocessing_options(multiprocessing.clone());
                 let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
-                    let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
+                    let state = CheckpointPath::local(&path).temporary_path().join("state");
                     assert_eq!(
                         error,
                         CheckpointError::InvalidArgument {
-                            message: format!(
-                                "processes did not complete `prepared` with the same shards and layout for `{staging}`",
-                            ),
+                            message: format!("processes disagree on the shards or storage layout for `{state}`"),
                         },
                     );
                     assert!(!path.exists());
@@ -808,20 +895,17 @@ mod tests {
 
             // Five-byte transfers cut across rows and planes. Both inner dimensions have shorter edge shards, so the
             // corner chunk needs padding along both dimensions even though it has a single writer.
-            let barrier = Arc::new(RecordingBarrier {
-                barrier: Arc::new(XlaProcessBarrier::new(runtime.clone())),
-                staging: path.join("state/_shards"),
-                bytes: Mutex::new(None),
-            });
             let processes = MultiprocessingOptions::new(index, 2)
                 .unwrap()
-                .with_barrier(barrier.clone())
+                .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
             let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(5);
+            let (send, reports) = sync_channel(1);
             let context = Context::new(ParameterizedHandler::new(handler, Arc::new(ZarrFormat::new())))
-                .with_multiprocessing_options(processes);
+                .with_multiprocessing_options(processes)
+                .with_statistics(move |report| send.send(report.temporary_bytes_written()).unwrap());
             assert_eq!(context.save(&path, &array, &SaveOptions::default()), Ok(()));
-            assert_eq!(*barrier.bytes.lock().unwrap(), Some(0));
+            assert_eq!(reports.try_recv(), Ok(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
 
             let restored = context.load(&path, r#type).unwrap();
@@ -845,8 +929,8 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let varying = replicated.clone().with_varying_manual_axes(["m"]).unwrap();
 
-        // Only the second process sees two different values for one slice. Its missing marker must prevent the primary
-        // from publishing the complete array it has already staged.
+        // Only the second process sees two different values for one slice. Its error must prevent the primary from
+        // publishing the complete array it has already staged.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let barrier = Arc::new(LocalProcessBarrier::new(2));
@@ -865,20 +949,17 @@ mod tests {
         };
         thread::scope(|scope| {
             let primary = scope.spawn(|| run(0, replicated, 1));
-            assert_eq!(
-                run(1, varying, 2),
-                Err(CheckpointError::ParameterConversion {
-                    path: "$".to_string(),
-                    message: "distributed saving requires a single value per slice".to_string(),
-                }),
-            );
+            let failure = CheckpointError::ParameterConversion {
+                path: "$".to_string(),
+                message: "distributed saving requires a single value per slice".to_string(),
+            };
+            assert_eq!(run(1, varying, 2), Err(failure.clone()));
             let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
             assert_eq!(
                 primary.join().unwrap(),
-                Err(CheckpointError::InvalidArgument {
-                    message: format!(
-                        "processes did not complete `prepared` with the same shards and layout for `{staging}`"
-                    ),
+                Err(CheckpointError::Barrier {
+                    key: format!("prepared:{staging}"),
+                    message: format!("process 1 failed: {failure}"),
                 }),
             );
             assert_eq!(staging.exists(), Ok(false));
@@ -916,10 +997,11 @@ mod tests {
             let checkpoint = format.open(&path).unwrap();
             filesystem.take_reads();
 
+            let context = path.operation_context();
             let path = ParameterPath::root();
             let wrong_shape = ArrayType::new_static(DataType::F32, [3, 2]);
             assert_eq!(
-                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", wrong_shape).map(|_| ()),
+                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", wrong_shape, context).map(|_| ()),
                 Err(CheckpointError::InvalidArray {
                     name: "matrix".to_string(),
                     message: "parameter `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
@@ -928,7 +1010,8 @@ mod tests {
             );
             assert!(filesystem.take_reads().is_empty());
 
-            let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", r#type.clone()).unwrap();
+            let restored =
+                handler.load_parameter(&path, checkpoint.as_ref(), "matrix", r#type.clone(), context).unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix.convert_element_type(DataType::F32).unwrap());
 
@@ -956,11 +1039,96 @@ mod tests {
             SafetensorsFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
             let checkpoint = SafetensorsFormat.open(&directory).unwrap();
             let target = stored.with_sharding(sharding.clone()).unwrap();
-            let restored =
-                handler.load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target).unwrap();
+            let restored = handler
+                .load_parameter(
+                    &ParameterPath::root(),
+                    checkpoint.as_ref(),
+                    "matrix",
+                    target,
+                    directory.operation_context(),
+                )
+                .unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix);
         }
+    }
+
+    #[test]
+    fn test_xla_array_handler_load_parameter_layout() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let matrix = HostArray::matrix(2, 2, vec![1i32, 2, 3, 4]).unwrap();
+        let specification = ArraySpecification::new("matrix", matrix.r#type().into_owned());
+        TestFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
+        let checkpoint = TestFormat.open(&directory).unwrap();
+        let path = ParameterPath::root();
+
+        // A partial upload cannot transpose a matrix into column-major device storage. With enough space to upload
+        // the whole shard, PJRT can apply that layout.
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new()));
+        let target = matrix.r#type().into_owned().with_layout(layout);
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(8));
+        assert_eq!(
+            handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target.clone(), &context).map(|_| ()),
+            Err(CheckpointError::ParameterConversion {
+                path: "$".to_string(),
+                message: "partial uploads require a dense row-major layout".to_string(),
+            }),
+        );
+
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(16));
+        let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target, &context).unwrap();
+        assert_eq!(restored.copy_to_host().unwrap(), matrix);
+    }
+
+    #[test]
+    fn test_xla_array_handler_load_parameter_cancellation() {
+        struct BlockingCheckpoint {
+            array: ArrayDescriptor,
+            started: SyncSender<()>,
+            resume: Receiver<()>,
+        }
+
+        impl ArrayCheckpoint for BlockingCheckpoint {
+            fn arrays(&self) -> &[ArrayDescriptor] {
+                std::slice::from_ref(&self.array)
+            }
+
+            fn array(&self, name: &str) -> Option<&ArrayDescriptor> {
+                (self.array.name() == name).then_some(&self.array)
+            }
+
+            fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+                assert_eq!(name, "weights");
+                assert_eq!(byte_range, 0..4);
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(1i32.to_le_bytes().to_vec())
+            }
+        }
+
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(4);
+        let (started, wait) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let array = ArrayDescriptor::new("weights", DataType::I32, [2], 0..8);
+        let checkpoint = BlockingCheckpoint { array, started, resume };
+
+        // Cancel during the first read. A second read would violate the range assertion in the checkpoint.
+        let context = CheckpointOperationContext::default();
+        let mut response = AsyncResponse::spawn("test", "weights", &context, move |context| {
+            let target = checkpoint.array.array_type();
+            handler.load_parameter(&ParameterPath::root(), &checkpoint, "weights", target, context)
+        })
+        .unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(response.cancel(), Cancellation::Requested);
+        release.send(()).unwrap();
+        assert_eq!(response.result(Some(Duration::from_secs(10))).map(|_| ()), Err(CheckpointError::Cancelled));
     }
 
     #[test]
@@ -986,6 +1154,32 @@ mod tests {
                         if key == "commit" && message.starts_with("process 1 did not reach the barrier"),
                 ));
             }
+        });
+    }
+
+    #[test]
+    fn test_xla_process_barrier_exchange() {
+        with_two_processes(|index, runtime| {
+            let first = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            assert_eq!(first.exchange("proposal", &[index as u8]), Ok(vec![vec![0], vec![1]]));
+            assert_eq!(first.exchange("proposal", &[2, index as u8]), Ok(vec![vec![2, 0], vec![2, 1]]));
+
+            // A replacement barrier starts its counters at zero while the store still holds old announcements.
+            let replacement = Arc::new(XlaProcessBarrier::new(runtime.clone()));
+            let restarted = first.with_barrier(replacement.clone()).with_attempt_id("restart");
+            assert_eq!(restarted.exchange("proposal", &[3, index as u8]), Ok(vec![vec![3, 0], vec![3, 1]]));
+
+            let wrong_index = 1 - index;
+            assert_eq!(
+                replacement.exchange("invalid", wrong_index, &[], None),
+                Err(CheckpointError::Barrier {
+                    key: "invalid".to_string(),
+                    message: format!("process {wrong_index} does not match XLA process {index}"),
+                }),
+            );
         });
     }
 }

@@ -26,10 +26,13 @@ use ryft_core::Array;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
+use crate::memory::Budget;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArraySpecification, CheckpointError, CheckpointPath, MultiprocessingOptions,
 };
 
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
+use crate::CheckpointOperationContext;
 #[cfg(any(feature = "zarr", feature = "xla"))]
 use crate::arrays::array_byte_count;
 
@@ -123,7 +126,7 @@ pub trait ArrayFormat: Send + Sync {
     ///
     /// Propagates errors from [`Self::write`] and [`ArrayCheckpoint::read`], including [`ArrayCheckpoint::read_bytes`]
     /// failures. Returns [`CheckpointError::InvalidArgument`] if the format cannot write the arrays within the
-    /// specified limit.
+    /// specified limit or the largest array cannot fit the available [memory limits](crate::MemoryLimits).
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
@@ -135,15 +138,19 @@ pub trait ArrayFormat: Send + Sync {
             return Ok(());
         }
 
-        if checkpoint.arrays().iter().any(|array| array.byte_count() > chunk_byte_size as u64) {
+        let largest = checkpoint.arrays().iter().map(ArrayDescriptor::byte_count).max().unwrap_or(0);
+        if largest > chunk_byte_size as u64 {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("the `{}` format cannot write arrays larger than one chunk", self.name()),
             });
         }
 
-        let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        // A format may keep an array until the next call. Hold space for the largest one until `write` returns.
+        let _reservation = Budget::Staging.reserve(directory.operation_context(), largest as usize)?;
 
+        let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
         self.write(directory, &specifications, &mut |index| {
+            directory.operation_context().check_cancellation()?;
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
@@ -214,6 +221,7 @@ pub(crate) fn validate_shard_write(
 /// across arrays to continue a round-robin assignment. Empty arrays consume no entries.
 #[cfg(any(feature = "zarr", feature = "xla"))]
 pub(crate) fn write_chunks(
+    context: &CheckpointOperationContext,
     writer: &mut dyn ShardWriter,
     checkpoint: &dyn ArrayCheckpoint,
     index: usize,
@@ -242,7 +250,7 @@ pub(crate) fn write_chunks(
         if owner == process {
             let start = chunk * size;
             let end = start.saturating_add(size).min(array.byte_count());
-            read_array_range(checkpoint, array, start..end, chunk_byte_size, |offset, bytes| {
+            read_array_range(context, checkpoint, array, start..end, chunk_byte_size, |offset, bytes| {
                 writer.write_at(index, offset, bytes)
             })?;
         }
@@ -255,6 +263,7 @@ pub(crate) fn write_chunks(
 /// calling `write` with its offset relative to the array. An error stops the transfer after any earlier writes.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn read_array_range(
+    context: &CheckpointOperationContext,
     checkpoint: &dyn ArrayCheckpoint,
     array: &ArrayDescriptor,
     byte_range: Range<u64>,
@@ -268,7 +277,13 @@ pub(crate) fn read_array_range(
     let name = array.name();
     let mut start = byte_range.start;
     while start < byte_range.end {
-        let end = start.saturating_add(chunk_byte_size as u64).min(byte_range.end);
+        // A multipart writer can acquire or release a part between chunks. Keep enough space for its active buffer.
+        let size = chunk_byte_size.min(Budget::Staging.limit(context)).max(1);
+        let end = start.saturating_add(size as u64).min(byte_range.end);
+
+        // Hold space in the read and write budgets until the writer consumes this chunk.
+        let _reservation = Budget::Staging.reserve(context, (end - start) as usize)?;
+
         let bytes = checkpoint.read_bytes(name, start..end)?;
         if bytes.len() as u64 != end - start {
             return Err(CheckpointError::InvalidArray {
@@ -302,6 +317,7 @@ pub(crate) mod tests {
 
     use ryft_core::Typed;
 
+    use crate::MemoryLimits;
     use crate::arrays::little_endian_bytes;
     use crate::metadata::{read_json, write_json};
 
@@ -424,6 +440,16 @@ pub(crate) mod tests {
         ));
         assert_eq!(destination.list(), Ok(Vec::new()));
 
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(1));
+        let bounded = destination.clone().with_operation_context(&context);
+        let result = TestFormat.write_from_checkpoint(&bounded, checkpoint.as_ref(), 2, &primary);
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the checkpoint buffer needs 2 bytes but its limit allows 1",
+        ));
+        assert_eq!(destination.list(), Ok(Vec::new()));
+
         assert_eq!(TestFormat.write_from_checkpoint(&destination, checkpoint.as_ref(), 2, &primary), Ok(()));
         let copy = TestFormat.open(&destination).unwrap();
         assert_eq!(copy.arrays(), checkpoint.arrays());
@@ -434,11 +460,12 @@ pub(crate) mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_read_array_range() {
+        let context = CheckpointOperationContext::default();
         let checkpoint = test_checkpoint();
         let array = checkpoint.array("stack").unwrap();
         let mut writes = Vec::new();
         assert_eq!(
-            read_array_range(&checkpoint, array, 4..12, 5, |offset, bytes| {
+            read_array_range(&context, &checkpoint, array, 4..12, 5, |offset, bytes| {
                 writes.push((offset, bytes.to_vec()));
                 Ok(())
             }),
@@ -446,16 +473,33 @@ pub(crate) mod tests {
         );
         assert_eq!(writes, vec![(4, vec![0, 0, 128, 63, 0]), (9, vec![0, 0, 64])]);
 
+        {
+            let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(5));
+
+            // Hold two bytes for an active upload so the reader can stage at most three bytes at a time.
+            let _upload = Budget::Write.reserve(&context, 2).unwrap();
+            writes.clear();
+            read_array_range(&context, &checkpoint, array, 4..9, 5, |offset, bytes| {
+                writes.push((offset, bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(writes, vec![(4, vec![0, 0, 128]), (7, vec![63, 0])]);
+            assert_eq!(Budget::Write.limit(&context), 3);
+        }
+
         // A zero transfer limit or a short read must fail before the first write.
         assert!(matches!(
-            read_array_range(&checkpoint, array, 4..12, 0, |_, _| panic!("unexpected write")),
+            read_array_range(&context, &checkpoint, array, 4..12, 0, |_, _| panic!("unexpected write")),
             Err(CheckpointError::InvalidArgument { message }) if message == "chunk byte size must be positive",
         ));
         let short = ShortReadCheckpoint::new(array.clone());
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
         assert!(matches!(
-            read_array_range(&short, array, 4..12, 5, |_, _| panic!("unexpected write")),
+            read_array_range(&context, &short, array, 4..12, 5, |_, _| panic!("unexpected write")),
             Err(CheckpointError::InvalidArray { name, message })
                 if name == "stack" && message == "read 0 bytes for range 4..9",
         ));
+        assert_eq!(Budget::Read.limit(&context), 5);
     }
 }

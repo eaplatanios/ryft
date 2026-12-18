@@ -66,7 +66,7 @@ pub trait ParameterHandler {
 
     /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](ParameterHandler#tymethod.type).
     /// Borrow an existing host array when possible. A handler that copies a device array to the host can return an
-    /// owned array. Use `operation` to check for cancellation before a transfer and to respect the memory limits.
+    /// owned array. Use `context` to check for cancellation before a transfer and to respect the memory limits.
     ///
     /// # Errors
     ///
@@ -75,7 +75,7 @@ pub trait ParameterHandler {
         &self,
         path: &ParameterPath,
         parameter: &'o Self::Parameter,
-        operation: &CheckpointOperationContext,
+        context: &CheckpointOperationContext,
     ) -> Result<Cow<'o, Array>, CheckpointError>;
 
     /// Takes ownership of the host `array` and converts it to the parameter at `path`. For example, a device handler
@@ -113,7 +113,7 @@ pub trait ParameterHandler {
     /// checks the conversion policy for all parameters before loading any of them.
     ///
     /// The default reads the array, converts its elements and layout as needed, then calls [`Self::deserialize`]. When
-    /// a conversion would exceed the [read limit](crate::MemoryLimits::with_read_bytes) of `operation`, it converts
+    /// a conversion would exceed the [read limit](crate::MemoryLimits::with_read_bytes) of `context`, it converts
     /// smaller chunks into the final buffer. A sharded handler can use [`ArrayCheckpoint::read_bytes`] to read only
     /// local shards.
     ///
@@ -127,7 +127,7 @@ pub trait ParameterHandler {
         checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
-        operation: &CheckpointOperationContext,
+        context: &CheckpointOperationContext,
     ) -> Result<Self::Parameter, CheckpointError> {
         let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
 
@@ -139,8 +139,8 @@ pub trait ParameterHandler {
             let addressing = ArrayAddressing::new(r#type.clone())?;
             let intermediate = if convert && layout { addressing.logical_byte_len() } else { 0 };
             let scratch = (descriptor.byte_count() as usize).saturating_add(intermediate);
-            if scratch > Budget::Read.limit(operation) {
-                let array = load_chunks(checkpoint, descriptor, addressing, operation)?;
+            if scratch > Budget::Read.limit(context) {
+                let array = load_chunks(checkpoint, descriptor, addressing, context)?;
                 return self.deserialize(path, array);
             }
             scratch
@@ -148,7 +148,9 @@ pub trait ParameterHandler {
             0
         };
 
-        let reservation = Budget::Read.reserve(operation, scratch)?;
+        // Hold space for any temporary arrays while converting the data type and layout.
+        let reservation = Budget::Read.reserve(context, scratch)?;
+
         let mut array = checkpoint.read(name)?;
         if convert {
             array = array.convert_element_type(r#type.data_type())?;
@@ -164,6 +166,7 @@ pub trait ParameterHandler {
             };
         }
 
+        // Return the scratch space to the read budget so other readers can use it while `deserialize` runs.
         drop(reservation);
 
         self.deserialize(path, array)
@@ -189,9 +192,9 @@ impl ParameterHandler for HostArrayHandler {
         &self,
         path: &ParameterPath,
         array: &'o Array,
-        operation: &CheckpointOperationContext,
+        context: &CheckpointOperationContext,
     ) -> Result<Cow<'o, Array>, CheckpointError> {
-        let _ = (path, operation);
+        let _ = (path, context);
         Ok(Cow::Borrowed(array))
     }
 
@@ -564,7 +567,7 @@ fn load_chunks(
     checkpoint: &dyn ArrayCheckpoint,
     descriptor: &ArrayDescriptor,
     addressing: ArrayAddressing,
-    operation: &CheckpointOperationContext,
+    context: &CheckpointOperationContext,
 ) -> Result<Array, CheckpointError> {
     descriptor
         .validate_byte_range()
@@ -575,12 +578,14 @@ fn load_chunks(
     let target_width = addressing.element_byte_width();
     let scratch = source_width + if source == target { 0 } else { target_width };
     let count = addressing.element_count();
-    let size = (Budget::Read.limit(operation) / scratch).max(1).min(count);
-    let _reservation = Budget::Read.reserve(operation, size * scratch)?;
-    let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
+    let size = (Budget::Read.limit(context) / scratch).max(1).min(count);
 
+    // Hold space for one source chunk and its conversion throughout the loop. The final array has its own storage.
+    let _reservation = Budget::Read.reserve(context, size * scratch)?;
+
+    let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
     for start in (0..count).step_by(size) {
-        operation.check_cancellation()?;
+        context.check_cancellation()?;
         let end = start.saturating_add(size).min(count);
         let bytes =
             checkpoint.read_bytes(descriptor.name(), (start * source_width) as u64..(end * source_width) as u64)?;
@@ -684,9 +689,9 @@ mod tests {
             &self,
             path: &ParameterPath,
             values: &'o Values,
-            operation: &CheckpointOperationContext,
+            context: &CheckpointOperationContext,
         ) -> Result<Cow<'o, Array>, CheckpointError> {
-            let _ = (path, operation);
+            let _ = (path, context);
             Ok(Cow::Owned(Array::from_elements(values.0.clone(), &values.1)?))
         }
 
@@ -750,19 +755,19 @@ mod tests {
         save_test_state(&directory);
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root().field("weight");
-        let operation = CheckpointOperationContext::default();
+        let context = CheckpointOperationContext::default();
 
         // A direct call permits conversion and applies the requested placement without an explicit layout.
         let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone(), &operation),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone(), &context),
             Ok(Array::new(target, 7i32.to_ne_bytes().to_vec()).unwrap()),
         );
 
         let size = DimensionVariable::new("n", DimensionBounds::unbounded());
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![size.into()]));
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic, &operation),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic, &context),
             Err(CheckpointError::InvalidArray {
                 name: "$.0".to_string(),
                 message: "parameter `$.weight` must have type `f32[n]` but the stored array has type `f32[2]`"
@@ -783,25 +788,23 @@ mod tests {
         let target = ArrayType::new_static(DataType::I16, [5]);
 
         // Two source elements and their converted values fit together. The last chunk has just one element.
-        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(12));
-        let dense = HostArrayHandler
-            .load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), &operation)
-            .unwrap();
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(12));
+        let dense = HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), &context).unwrap();
         assert_eq!(dense.elements::<i16>().unwrap(), vec![1, -2, 3, 4, 5]);
 
         let reversed = target.clone().with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
         let array = HostArrayHandler
-            .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), &operation)
+            .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), &context)
             .unwrap();
         assert_eq!(array, Array::from_elements(reversed, &[1i16, -2, 3, 4, 5]).unwrap());
-        assert_eq!(Budget::Read.limit(&operation), 12);
+        assert_eq!(Budget::Read.limit(&context), 12);
 
         // The final host allocation is exempt. Converting even one element still requires both encodings.
-        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
         let original = values.r#type().into_owned();
-        assert_eq!(HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, &operation), Ok(values));
+        assert_eq!(HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, &context), Ok(values));
         assert!(matches!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, &operation),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, &context),
             Err(CheckpointError::InvalidArgument { message })
                 if message == "the checkpoint buffer needs 6 bytes but its limit allows 5",
         ));
