@@ -56,10 +56,15 @@ mod tests {
     /// Returns the same small decoder with a configurable middle loop. One pass omits the loop and its gates,
     /// as in Small. Three passes exercise the complete Mini traversal.
     pub(super) fn test_configuration_with_passes(passes: usize) -> Inkling2Configuration {
+        test_configuration_with_schedule(8, passes)
+    }
+
+    /// Varies the visit count independently of the hidden width for paired drafter tests.
+    pub(super) fn test_configuration_with_schedule(layers: usize, passes: usize) -> Inkling2Configuration {
         let settings =
             (passes != 1).then(|| json!({"core_start": 2, "core_end": 6, "num_passes": passes, "gate_rank": 8}));
         let configuration = json!({"text_config": {
-            "hidden_size": 32, "num_hidden_layers": 8, "vocab_size": 64, "unpadded_vocab_size": 60,
+            "hidden_size": 32, "num_hidden_layers": layers, "vocab_size": 64, "unpadded_vocab_size": 60,
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "swa_num_attention_heads": 4,
             "swa_num_key_value_heads": 2, "swa_head_dim": 8, "d_rel": 4, "rel_extent": 6, "sliding_window_size": 4,
             "local_layer_ids": [0, 2, 4, 6], "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,

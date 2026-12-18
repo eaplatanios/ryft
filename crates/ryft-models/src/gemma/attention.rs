@@ -1,11 +1,12 @@
-//! Gemma 4 grouped-query attention. Layers of the same kind share position-dependent masks and rotary frequencies.
+//! Gemma 4 grouped-query attention. Layers of the same kind share position metadata and rotary frequencies.
 //! Shared keys and values include the full current chunk even if its oldest positions have already left the cache.
 
 use ryft_checkpoints::ArraySpecification;
-use ryft_core::{Add, And, ArrayMemberType, ArrayOperations, DataType, Div, Mul, Or, Parameter, ProgramError, Sub};
+use ryft_core::{Add, ArrayMemberType, ArrayOperations, DataType, Div, Mul, Parameter, ProgramError, Sub};
 use ryft_macros::Parameterized;
 
 use crate::DecoderInputs;
+use crate::attention::AttentionMask;
 use crate::gemma::cache::Gemma4Cache;
 use crate::gemma::configuration::Gemma4Configuration;
 use crate::gemma::decoder::specification;
@@ -113,10 +114,10 @@ where
             debug_assert_eq!(*producer, configuration.shared_layer(layer).unwrap_or(layer));
         }
         let query = query.reshape([batch, length, keys, group, size])?;
-        let scores = V::einsum("btkgd,bskd->bkgts", [&query, key])?.convert_element_type(DataType::F32)?;
-        let visible = positions.visible.broadcast_to([batch, keys, group, length, positions.key_count])?;
-        let weights = scores.masked_softmax(&visible, 4)?.convert_element_type(compute)?;
-        let context = V::einsum("bkgts,bskd->btkgd", [&weights, value])?.reshape([batch, length, heads * size])?;
+        let context = positions.mask.attend(&query, key, value, positions.window, |_, scores, _, visible| {
+            scores.masked_softmax(&visible, 4)?.convert_element_type(compute)
+        })?;
+        let context = context.reshape([batch, length, heads * size])?;
         linear(&context, &self.output, compute, DataType::F32)?.convert_element_type(compute)
     }
 }
@@ -128,8 +129,8 @@ pub(super) struct Positions<V> {
 
     batch: usize,
     length: usize,
-    key_count: usize,
-    visible: V,
+    mask: AttentionMask<V>,
+    window: Option<usize>,
     cosine: V,
     sine: V,
     slots: Option<V>,
@@ -140,7 +141,7 @@ impl<V: ArrayOperations> Positions<V>
 where
     V::Type: ArrayMemberType,
 {
-    /// Builds the mask once for each layer kind. A positive visual group can also admit later visual tokens.
+    /// Shares the position metadata across each layer kind. A positive visual group can also admit later visual tokens.
     pub(super) fn new(
         configuration: &Gemma4Configuration,
         layer: usize,
@@ -152,71 +153,23 @@ where
         let (batch, length) = (shape[0], shape[1]);
         let local = configuration.is_local_layer(layer);
         let (cosine, sine) = Self::rotary(configuration, layer, inputs.positions(), batch, length)?;
-        if let Some((_, next)) = caches
-            && (length == 1 || !local)
-        {
-            // The global slots are in position order. A single local query sees the entire updated ring
-            // after the first wrap, and its occupied prefix before the wrap.
-            let key_count = static_shape(&next.history(layer).unwrap().0)?[1];
-            let slots = Some(next.slots(inputs, key_count, batch, length)?);
-            let positions = inputs.positions().reshape([batch, length, 1])?.broadcast_to([batch, length, key_count])?;
-            let prefix = positions.iota_like(2, DataType::I32)?.less_than_or_equal(&positions)?;
-            let valid = inputs.valid().clone();
-            let visible =
-                And::and(&prefix, &valid.reshape([batch, length, 1])?)?.reshape([batch, 1, 1, length, key_count])?;
-            return Ok(Self { valid, batch, length, key_count, visible, cosine, sine, slots, producer: None });
-        }
-
-        let query = |array: &V| array.reshape([batch, length, 1]);
-        let key = |array: &V| array.reshape([batch, 1, length]);
-        let matches = |array: &V| {
-            let pairs = [batch, length, length];
-            query(array)?.broadcast_to(pairs)?.equal(&key(array)?.broadcast_to(pairs)?)
-        };
-        let distances = Sub::sub(&query(inputs.positions())?, &key(inputs.positions())?)?;
-        let mut causal = distances.greater_than_or_equal(&distances.zero_like()?)?;
-        if local {
-            if configuration.bidirectional_vision()
-                && let Some(groups) = visual_groups
-            {
-                let visual = query(&groups.greater_than(&groups.zero_like()?)?)?;
-                causal = Or::or(&causal, &And::and(&visual, &matches(groups)?)?)?;
-            }
-            let within = distances.less_than(&distances.fill_like(configuration.local_window_size() as i32)?)?;
-            causal = And::and(&causal, &within)?;
-        }
-        let valid = And::and(&query(inputs.valid())?, &key(inputs.valid())?)?;
-        let current = And::and(&And::and(&causal, &valid)?, &matches(inputs.segments())?)?;
-
-        // Cached slots precede the chunk in the score array. Distances use absolute positions across ring wraps.
-        let (visible, slots) = match caches {
-            None => (current, None),
+        let window = local.then(|| configuration.local_window_size());
+        let groups = visual_groups.filter(|_| local && configuration.bidirectional_vision());
+        let (mask, slots) = match caches {
+            None => (AttentionMask::packed(inputs, groups)?, None),
             Some((previous, next)) => {
                 let extent = static_shape(&next.history(layer).unwrap().0)?[1];
                 let slots = next.slots(inputs, extent, batch, length)?;
-                let positions = previous.positions(batch, extent)?.reshape([batch, 1, extent])?;
-                let previous =
-                    And::and(&query(inputs.valid())?, &positions.greater_than_or_equal(&positions.zero_like()?)?)?;
-                let distance = Sub::sub(&query(inputs.positions())?, &positions)?;
-                let within = distance.less_than(&distance.fill_like(configuration.local_window_size() as i32)?)?;
-                let previous = And::and(&previous, &within)?;
-                (previous.concatenate_with([&current], 2)?, Some(slots))
+                let mask = if local {
+                    AttentionMask::ring(inputs.positions(), inputs.valid(), previous.lengths(), extent, groups)?
+                } else {
+                    AttentionMask::prefix(inputs.positions(), inputs.valid(), extent)?
+                };
+                (mask, Some(slots))
             }
         };
-        let key_count = static_shape(&visible)?[2];
-        let visible = visible.reshape([batch, 1, 1, length, key_count])?;
 
-        Ok(Self {
-            valid: inputs.valid().clone(),
-            batch,
-            length,
-            key_count,
-            visible,
-            cosine,
-            sine,
-            slots,
-            producer: None,
-        })
+        Ok(Self { valid: inputs.valid().clone(), batch, length, mask, window, cosine, sine, slots, producer: None })
     }
 
     /// Supplies a single assistant query with the most recent local or global producer in a validated cache.
@@ -233,11 +186,11 @@ where
 
         // Each ring has a valid prefix until it fills. After wrapping, every slot is visible. Keys already
         // encode their rotary positions, so their physical order does not affect attention.
-        let lengths = cache.lengths().broadcast_to([batch, key_count])?;
-        let visible = lengths.iota_like(1, DataType::I32)?.less_than(&lengths)?.reshape([batch, 1, 1, 1, key_count])?;
+        let last = Sub::sub(cache.lengths(), &cache.lengths().one_like()?)?;
+        let mask = AttentionMask::prefix(&last, &valid, key_count)?;
         let (cosine, sine) = Self::rotary(target, layer, cache.lengths(), batch, 1)?;
         let producer = Some((layer, keys.clone(), values.clone()));
-        Ok(Self { valid, batch, length: 1, key_count, visible, cosine, sine, slots: None, producer })
+        Ok(Self { valid, batch, length: 1, mask, window: None, cosine, sine, slots: None, producer })
     }
 
     /// Returns the active token mask shared with the expert router.

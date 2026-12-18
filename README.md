@@ -210,6 +210,8 @@ rules][xla-accelerators].
 - The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
 - The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
   latest two checkpoints and restores the newest one.
+- The [checkpoint timing example][checkpoint-timing] compares safetensors and Zarr. It shows how long each asynchronous
+  save or load blocks the caller and how long it takes to finish.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
 - The [kernel selection example][kernel-selection] shows how Ryft selects an implementation on a CPU without a native
@@ -225,6 +227,7 @@ The name comes from **Rust + Lift**. Tracing “lifts” a computation into a pr
 differentiation and just-in-time compilation. That suggested **`rift`**. Since the name was already taken, I chose
 **`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
 
+[checkpoint-timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs

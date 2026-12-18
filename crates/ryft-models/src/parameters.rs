@@ -5,6 +5,28 @@ use std::collections::HashSet;
 use ryft_checkpoints::{ArrayCheckpoint, ArraySpecification, CheckpointError, import_arrays};
 use ryft_core::{Array, DataType, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
+/// Checks the stored shape and element type before reading a parameter or placing it on a device.
+pub(crate) fn validate_parameter(
+    checkpoint: &dyn ArrayCheckpoint,
+    name: &str,
+    shape: &[usize],
+    types: &[DataType],
+) -> Result<(), CheckpointError> {
+    let array = checkpoint.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
+    if array.shape() != shape || !types.contains(&array.data_type()) {
+        let types = types.iter().map(|data_type| format!("`{data_type}`")).collect::<Vec<_>>().join(" or ");
+        return Err(CheckpointError::InvalidArray {
+            name: name.to_string(),
+            message: format!(
+                "expected {types} with shape `{shape:?}` but got `{}` with shape `{:?}`",
+                array.data_type(),
+                array.shape(),
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Checks a floating-point parameter group before placing its first array. The prefixes select the part of the
 /// checkpoint owned by this group. A single empty prefix selects a standalone checkpoint.
 pub(crate) fn import_parameters<P: Parameter, S: Parameterized<ArraySpecification>>(
@@ -20,19 +42,7 @@ where
     let mut expected = HashSet::new();
     for parameter in specifications.parameters() {
         let name = parameter.name();
-        let array = checkpoint.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
-        let shape = parameter.r#type().static_dimensions().unwrap();
-        if array.shape() != shape || !types.contains(&array.data_type()) {
-            let types = types.iter().map(|data_type| format!("`{data_type}`")).collect::<Vec<_>>().join(" or ");
-            return Err(CheckpointError::InvalidArray {
-                name: name.to_string(),
-                message: format!(
-                    "expected {types} with shape `{shape:?}` but got `{}` with shape `{:?}`",
-                    array.data_type(),
-                    array.shape(),
-                ),
-            });
-        }
+        validate_parameter(checkpoint, name, &parameter.r#type().static_dimensions().unwrap(), types)?;
         expected.insert(name);
     }
 

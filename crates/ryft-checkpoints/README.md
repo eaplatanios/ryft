@@ -23,8 +23,9 @@ counts, such as training updates or batches processed. Set a `SaveDecisionPolicy
 `PreservationPolicy` to choose which checkpoints to keep.
 
 Both APIs can [save and load in the background](#saving-and-loading-in-the-background) or [store several named values
-together](#saving-and-loading-named-values). You can also [save across several processes](#saving-sharded-arrays) and
-[restore the arrays on a different mesh](#restoring-sharded-arrays).
+together](#saving-and-loading-named-values). You can also [limit host memory](#limiting-and-measuring-transfers), [save
+across several processes](#saving-sharded-arrays), [restore on a different mesh](#restoring-sharded-arrays) and [resume
+after an interruption](#preemption-and-restart).
 
 ## Example
 
@@ -97,9 +98,15 @@ When you save by step, `checkpointer.save_async` returns `Ok(true)` if the save 
 checkpointer skips it. The checkpointer keeps the worker so it can update the checkpoint history. Call
 `checkpointer.check_for_errors()?` to collect a finished save without waiting for one in progress.
 
+To stop a pending operation, call `response.cancel()` or `checkpointer.cancel(step)` for a managed save.
+`Cancellation::Requested` means that the worker received your request. `Cancellation::TooLate` means that the worker
+finished, passed its last cancellation point or has no pending save for that step. A handler already running can delay
+cancellation. Still call `response.result(None)` or `checkpointer.wait()`. Successful cancellation returns
+`CheckpointError::Cancelled`. A failed cleanup can leave unpublished files behind.
+
 A worker can outlive its caller, so values sent to or from the worker must be `Send` and `'static`. Both host and XLA
-arrays meet these requirements. With the `xla` feature, `XlaArrayHandler::new(&session, mesh)` clones the session
-handle. The worker uses the same XLA client and compilation cache.
+handlers support background saves and loads. `XlaArrayHandler` keeps a clone of the session handle. The worker uses the
+same XLA client and compilation cache.
 
 If you pass `state.clone()` to `save_async`, the XLA arrays share their device buffers with the worker. A training step
 can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
@@ -138,8 +145,31 @@ configuration. The call to `context.save_checkpointables` borrows both values an
 together.
 
 On startup, use `load_checkpointable` with the JSON handler to read just `config`. Once you know which model to build,
-pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
-and result types.
+pass its structure to `context.load` or `context.load_async` to restore `state`.
+
+If you know the structure, load both entries together. Add `serde_json` to the project with `cargo add serde_json`. In
+the [first example](#example), replace the code between the `layer` declaration and `Ok(())` with the following lines.
+The background save takes ownership of each handler and value.
+
+```rust
+use ryft::checkpoints::{JsonHandler, OwnedCheckpointables};
+
+let entries = OwnedCheckpointables::new()
+    .with("state", context.handler().clone(), layer)
+    .with("config", JsonHandler::default(), serde_json::json!({"width": 2}));
+context.save_checkpointables_async(&path, entries, SaveOptions::new())?.result(None)?;
+
+let structure = (ArrayType::new_static(DataType::F32, [2]), ArrayType::scalar(DataType::F32));
+let requests = (("state", context.handler().clone(), structure), ("config", JsonHandler::default(), ()));
+let (restored, config) = context.load_checkpointables_async(&path, requests)?.result(None)?;
+assert_eq!(config["width"], 2);
+assert_eq!(restored.1, Array::scalar(0.5f32)?);
+```
+
+A group can request one to eight entries. Each result occupies the same tuple position as its request. For borrowed
+values, use `load_checkpointables`. Ryft checks all the names before running the first handler, but it cannot undo
+changes a loader made in place if a later handler fails. Restore mutable cursors last. The same functions on
+`Checkpointer` take a step number for saves and `Some(step)` or `None` for loads.
 
 You can inspect a finalized checkpoint without loading its values. Each query returns the checkpoint path, timestamps,
 metrics and custom metadata. Call `into_metadata()` on the result to keep just the details you asked for.
@@ -237,6 +267,56 @@ When called from Tokio, the object store backend uses one helper thread per file
 batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into`
 also accepts iterators that borrow data local to the calling thread.
 
+## Limiting and Measuring Transfers
+
+Multiple workers can hold temporary buffers at the same time. To share one budget, configure a context once and clone
+it, or pass clones of the same `MemoryLimits` to several contexts. For example, this context allows up to 128 MiB each
+for reads and writes. Device transfers also count against a shared 64 MiB limit.
+
+```rust
+use ryft::checkpoints::{Context, MemoryLimits};
+
+let limits = MemoryLimits::new()
+    .with_read_bytes(128 << 20)
+    .with_write_bytes(128 << 20)
+    .with_transfer_bytes(64 << 20);
+let context = Context::default().with_memory_limits(limits).with_statistics(|report| {
+    println!(
+        "{:?} {:?} took {:?}, blocked the caller for {:?} and reserved up to {} bytes",
+        report.operation(),
+        report.outcome(),
+        report.completion_time(),
+        report.blocking_time(),
+        report.peak_reserved_bytes(),
+    );
+});
+```
+
+The limits cover temporary array payloads managed by Ryft, including conversion buffers and multipart uploads. They
+exclude the original state, restored outputs, metadata, device memory and allocations inside third-party libraries.
+Custom handlers manage their own buffers. Ryft splits a transfer when possible and returns an error if even one required
+unit cannot fit. With a finite write limit, writers take turns holding temporary buffers and Zarr writes chunks
+sequentially.
+
+The callback receives one report for the operation, including a skipped step or an error. It can run on a worker thread.
+The byte and request counts describe logical file transfers and exclude storage retries. Compare `barrier_time()`,
+`publication_time()` and `retention_time()` to see where a save spent time. These intervals can overlap.
+
+If you write a custom handler, derive file paths from the directory Ryft gives you. These paths share its
+`CheckpointOperationContext`, so file transfers on helper threads count toward the same report. Between chunks, call
+`directory.operation_context().check_cancellation()?`. Join any helpers before returning. Starting a separate save or
+load inside the handler gives it its own report and cancellation decision, even on the same thread.
+
+Run the [timing example][timing] from the workspace root to compare local safetensors and Zarr transfers.
+
+```sh
+cargo run --release -p ryft --no-default-features --features zarr --example checkpoints_timing -- 20
+```
+
+The example verifies each round trip and prints CSV rows for 10,000 small arrays and a single 64 MiB array. Compare
+caller time, total time and throughput on the same machine and storage device. For a separate run with request counts,
+byte totals and peak reservations, replace `20` with `1 --statistics`.
+
 ## Restoring Sharded Arrays
 
 Pair `XlaArrayHandler::new(&session, mesh)` with either `SafetensorsFormat` or `ZarrFormat` in
@@ -246,13 +326,12 @@ Pair `XlaArrayHandler::new(&session, mesh)` with either `SafetensorsFormat` or `
 those used to save the checkpoint.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
-matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
-each upload before reading the next chunk. `XlaArrayHandler::with_chunk_byte_size` limits each read and upload to 64 MiB
-by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers of
-that size. The whole parameter need not fit in host memory.
+matrix by columns reads just the local columns of each row. Ryft gathers those ranges before converting the elements and
+waits for each upload before starting the next. `XlaArrayHandler::with_chunk_byte_size` limits each transfer to 64 MiB
+by default, independently of the Zarr chunk size.
 
-When the stored and requested data types match, Ryft passes the ranges for each upload to the format together. Data type
-conversion reads one contiguous range at a time to limit host memory usage.
+Converting from `F64` to `F32` with a 24-byte transfer size allows three elements per upload. A 24-byte shared memory
+limit allows only two because each element needs eight bytes of input and four bytes of output at the same time.
 
 - **Safetensors** reads ranges in batches, combining adjacent ranges and skipping unrequested columns. Local reads open
   the file once per batch. On an object store, each response streams directly into its part of the upload buffer, so
@@ -306,10 +385,56 @@ If any chunk crosses a shard boundary, the processes stage just that array and d
 safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
 copy of the staged arrays until the primary removes the temporary tiles before publication.
 
-`XlaArrayHandler::with_chunk_byte_size` bounds device readbacks and reads of staged data independently of the Zarr chunk
-size. A larger shard needs dense row-major device storage and a PJRT plugin that supports partial readback. Streaming to
-an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole array at
-a time.
+On a single process, Ryft copies one whole array at a time when every array fits the transfer size and downloads have no
+shared limit. Otherwise, the same tile streaming rules apply as for a distributed save. A shard larger than the transfer
+limit requires dense row-major device storage and a PJRT plugin that supports partial readback. A format without a
+direct writer can require one temporary copy on disk.
+
+A streaming object writer buffers up to 64 MiB for an upload part. With a finite write limit, Ryft allows up to half of
+that budget for the part so there is room for input buffers. Choose a limit large enough for your provider's minimum
+part size.
+
+## Preemption and Restart
+
+Have your scheduler notify a `PreemptionSignal` when the job is about to stop. Only set the flag in a signal handler.
+Let the training loop save a consistent state between updates. For example, combine the usual interval with
+`PreemptionCheckpointingPolicy` and keep a clone of the signal for the scheduler.
+
+```rust
+use ryft::checkpoints::{
+    AnySavePolicy, CheckpointerOptions, FixedIntervalPolicy, PreemptionCheckpointingPolicy, PreemptionSignal,
+};
+
+let signal = PreemptionSignal::new();
+let options = CheckpointerOptions::new()
+    .with_save_decision_policy(AnySavePolicy::new(vec![
+        Box::new(FixedIntervalPolicy::new(100)?),
+        Box::new(PreemptionCheckpointingPolicy),
+    ]))
+    .with_preemption_signal(signal.clone());
+```
+
+Pass these options to `Checkpointer::new`. When the scheduler calls `signal.notify()`, the next new step can be saved
+even if it falls between multiples of 100. Every process must call `checkpointer.save_async(step, state.clone(),
+SaveOptions::new())?` for each proposed step. `should_save` sees only local information. Using it to skip the call on
+one process can leave other processes waiting.
+
+The primary considers notices from every participant and evaluates the policy once using its own clock. A notice that
+arrives after a process submits its proposal may take effect on the next step. Keep the writers together until they
+agree to stop. Call `checkpointer.wait()?` on every process before exiting. Allow time for any pending worker and the
+final save. Set a barrier timeout that fits your scheduler's grace period. It applies to each wait separately and cannot
+interrupt an ongoing storage request.
+
+If a participant disappears, stop all writers. Give all processes the same fresh
+`MultiprocessingOptions::with_attempt_id` value before restarting, especially if the coordination service still holds
+messages from the old job. Reopen the checkpointer to discover finalized steps. A save can report an error after
+publication, so check the recovered history before deciding which step to repeat. Use
+`with_cleanup_temporary_directories(true)` only when the old writers have stopped.
+
+To inspect a run without creating or cleaning any directories, call `options.step_name_format().find_latest(&root)?`
+with a `CheckpointPath`. Ryft checks step numbers from highest to lowest and stops at the first finalized checkpoint.
+Use `find_step(&root, step)` for a known step or `history(&root)` for all finalized steps. Opening a `Checkpointer`
+loads the full history so its policies can consider earlier steps.
 
 ## Importing Weights and Saving by Step
 
@@ -383,9 +508,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // Saving step 3 will retire step 1 once the new checkpoint is complete.
-    let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
-    let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
+    // Saving and retention are separate decisions. The default policy saves every step. Once step 3 is committed,
+    // `LatestN` keeps steps 2 and 3 and removes step 1, regardless of the recorded loss.
+    let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2)).with_background_deletion(true);
+    let context = Context::default().with_statistics(|report| {
+        println!(
+            "{:?} took {:?}, including {:?} for retention",
+            report.operation(),
+            report.completion_time(),
+            report.retention_time(),
+        );
+    });
+
+    let mut checkpointer = Checkpointer::new(run_directory, context, options)?;
 
     for step in 1..=3 {
         // A training step would update `state` here.
@@ -397,6 +532,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Release the imported weights before loading them again so we do not hold two copies in memory.
     drop(state);
+
+    // The last save published step 3. Collect any error from removing step 1 before starting the read.
+    checkpointer.wait()?;
 
     // Build the same map with an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
     let structure = checkpoint
@@ -429,17 +567,26 @@ result.
 
 Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and their handlers. To inspect one entry with
 your own handler, call `checkpointer.checkpointable_metadata(2, "state", &handler)?`. All three queries wait for a
-pending save. For metrics alone, you can read the cached history with `checkpointer.checkpoints()` while a save is in
+pending change. For metrics alone, you can read the cached history with `checkpointer.checkpoints()` while a save is in
 progress.
 
 For metadata shared across steps, pass a JSON value to `CheckpointerOptions::with_custom_metadata`. The checkpointer
 writes it only if the run has no root metadata yet. Call `checkpointer.root_metadata()?` to read the saved
-`RootMetadata` without waiting for a pending save. It returns `None` if the file is absent.
+`RootMetadata` without waiting for a pending save or deletion. It returns `None` if the file is absent.
 
-If a save is in progress, `checkpointer.load_async` waits for it before selecting a step. The call reports a failed save
-or a missing step before it starts a worker. Call `response.result` to collect the restored state or a read error. The
-checkpointer waits for readers before saving or deleting a step, so its retention policy cannot remove a checkpoint
-while you are loading it.
+Use `CustomSteps` to protect particular steps, `LatestDuration` for a trailing time window or `EveryNStepsClosest` to
+keep the closest checkpoints to periodic targets. `AnyPreservationPolicy::for_continuous_checkpointing` keeps exact
+interval matches and the two newest steps. To rank checkpoints by several metrics, supply a scoring function to
+`BestN::from_metric`. The newest step always survives retention.
+
+Call `checkpointer.delete_async(step)?` to remove a checkpoint in the background. To let synchronous saves return before
+pruning finishes, enable `CheckpointerOptions::with_background_deletion(true)`. The cached history can still include the
+old steps until `checkpointer.wait()?` collects the result. Call `checkpointer.close()?` before exiting to report any
+outstanding save or deletion error.
+
+`checkpointer.load_async` waits for a pending save or deletion before selecting a step. Call `response.result` to
+collect the restored state or a read error. The checkpointer waits for readers before removing a step. If another
+checkpointer or job reads the same directory, coordinate its readers separately.
 
 The loss changes in this example, but the weights stay fixed. In a training loop, update the weights before each save.
 
@@ -450,6 +597,7 @@ can reuse `import_arrays` to check each array's data type and shape before passi
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
 
 #### License
 

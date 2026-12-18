@@ -33,6 +33,17 @@ Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimi
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 
+## Training and Replaying Inkling 2
+
+The [trainer](src/inkling_2.rs) runs the reduced decoder on a synthetic batch. Use `--checkpoint-directory`
+to save training state and `--resume` to continue from the latest step. The [replay test](tests/inkling_2_replay.rs)
+compares cached action scores with scores from a packed batch before a learner update.
+
+```sh
+cargo run --release -p ryft-experiments --bin inkling_2_training -- --platform cpu
+cargo test --locked -p ryft-experiments --test inkling_2_replay
+```
+
 ## Running the Inkling 2 Decoder
 
 Use `inkling_2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [keep expert weights

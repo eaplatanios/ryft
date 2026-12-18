@@ -14,8 +14,9 @@ use crate::tokenizers::{SpecialTokenHandling, TokenId, Tokenizer, TokenizerError
 
 /// [`Tokenizer`] for the byte pair encoding (BPE) definitions of Inkling 2 and Gemma 4.
 ///
-/// [`Tokenizer::encode`] matches added tokens from left to right before applying the model to the remaining spans.
-/// The longest match at a position wins. [`SpecialTokenHandling::Literal`] excludes special tokens from matching,
+/// [`Tokenizer::encode`] first matches unnormalized added tokens, then normalized added tokens in the remaining
+/// spans. Each pass proceeds from left to right, preferring the longest match at a position. Finally, the model
+/// encodes the unmatched text. [`SpecialTokenHandling::Literal`] excludes special tokens from matching,
 /// direct vocabulary lookups and merges. Use [`Self::encode_prompt`] for a plain completion prompt and
 /// [`Self::decoder`] to decode text as tokens arrive.
 ///
@@ -61,11 +62,14 @@ pub struct HuggingFaceTokenizer {
     /// Whether a piece whose byte level string is a vocabulary token becomes that token without merging.
     ignore_merges: bool,
 
-    /// Pattern that matches the contents of all added tokens, or [`None`] if there are no added tokens.
-    added_token_pattern: Option<Regex>,
+    /// First pass pattern for added tokens with `normalized: false`, including special tokens.
+    unnormalized_pattern: Option<Regex>,
 
-    /// Pattern that matches the contents of the added tokens that are not special, or [`None`] if there are none.
-    non_special_added_token_pattern: Option<Regex>,
+    /// First pass pattern for [`SpecialTokenHandling::Literal`], which excludes special tokens.
+    literal_pattern: Option<Regex>,
+
+    /// Second pass pattern for added tokens with `normalized: true`.
+    normalized_pattern: Option<Regex>,
 }
 
 impl HuggingFaceTokenizer {
@@ -144,11 +148,11 @@ impl HuggingFaceTokenizer {
 
         let (mut vocabulary, mut entries) = parse_vocabulary(model.get_mut("vocab").map(Value::take))?;
         let mut merges = parse_merges(model.get("merges"), &vocabulary)?;
-        let start_token = parse_start_token(definition.get("post_processor"), &vocabulary)?;
 
         let mut added_token_ids = HashMap::new();
-        let mut added_token_contents = Vec::new();
-        let mut non_special_added_token_contents = Vec::new();
+        let mut unnormalized_contents = Vec::new();
+        let mut literal_contents = Vec::new();
+        let mut normalized_contents = Vec::new();
         let added_tokens = match definition.get("added_tokens") {
             None => &Vec::new(),
             Some(Value::Array(added_tokens)) => added_tokens,
@@ -174,28 +178,22 @@ impl HuggingFaceTokenizer {
                     });
                 }
             };
-            let special = match added_token.get("special") {
-                None => false,
-                Some(Value::Bool(special)) => *special,
+            let flag = |key: &str, default| match added_token.get(key) {
+                None => Ok(default),
+                Some(Value::Bool(value)) => Ok(*value),
                 Some(_) => {
-                    return Err(TokenizerError::InvalidDefinition {
-                        message: format!("`{path}.special` must be a boolean"),
-                    });
+                    Err(TokenizerError::InvalidDefinition { message: format!("`{path}.{key}` must be a boolean") })
                 }
             };
+            let special = flag("special", false)?;
+            let normalized = flag("normalized", !special)?;
             for key in ["single_word", "lstrip", "rstrip"] {
                 validate_option(added_token, key, &Value::Bool(false), &Value::Bool(false), &format!("{path}.{key}"))?;
             }
-            if special || matches!(alphabet, Alphabet::Unicode) {
-                // Added tokens that are not special are normalized by default, but special ones are not.
-                let normalized_path = format!("{path}.normalized");
-                validate_option(
-                    added_token,
-                    "normalized",
-                    &Value::Bool(false),
-                    &Value::Bool(!special),
-                    &normalized_path,
-                )?;
+            if normalized && (special || matches!(alphabet, Alphabet::Unicode)) {
+                return Err(TokenizerError::UnsupportedDefinition {
+                    message: format!("`{path}.normalized` must be `false` but is `true`"),
+                });
             }
 
             match entries.get(&id) {
@@ -222,12 +220,16 @@ impl HuggingFaceTokenizer {
                 });
             }
 
-            if special {
-                vocabulary.remove(&content);
+            if normalized {
+                normalized_contents.push(content.clone());
             } else {
-                non_special_added_token_contents.push(content.clone());
+                unnormalized_contents.push(content.clone());
+                if special {
+                    vocabulary.remove(&content);
+                } else {
+                    literal_contents.push(content.clone());
+                }
             }
-            added_token_contents.push(content.clone());
             entries.insert(id, VocabularyEntry { content, added: true, special });
         }
 
@@ -243,6 +245,7 @@ impl HuggingFaceTokenizer {
                 message: "byte fallback requires an ordinary token for every byte".to_string(),
             });
         }
+        let start_token = parse_start_token(definition.get("post_processor"), &added_token_ids)?;
         if start_token.is_some_and(|id| !entries[&id].special) {
             return Err(TokenizerError::InvalidDefinition {
                 message: "the `<bos>` token of the template must be special".to_string(),
@@ -266,9 +269,34 @@ impl HuggingFaceTokenizer {
             byte_tokens,
             merges,
             ignore_merges,
-            added_token_pattern: added_token_pattern(added_token_contents)?,
-            non_special_added_token_pattern: added_token_pattern(non_special_added_token_contents)?,
+            unnormalized_pattern: added_token_pattern(unnormalized_contents)?,
+            literal_pattern: added_token_pattern(literal_contents)?,
+            normalized_pattern: added_token_pattern(normalized_contents)?,
         })
+    }
+
+    /// Matches added tokens in pass order. Only unmatched spans reach the next pass or the BPE model.
+    fn encode_added_tokens(
+        &self,
+        text: &str,
+        patterns: &[Option<&Regex>],
+        tokens: &mut Vec<TokenId>,
+    ) -> Result<(), TokenizerError> {
+        let Some((pattern, remaining)) = patterns.split_first() else {
+            return self.encode_segment(text, tokens);
+        };
+        let mut start = 0;
+        if let Some(pattern) = pattern {
+            for found in pattern.find_iter(text) {
+                let found = found.map_err(|error| TokenizerError::Encoding {
+                    message: format!("the added token pattern failed: {error}"),
+                })?;
+                self.encode_added_tokens(&text[start..found.start()], remaining, tokens)?;
+                tokens.push(self.added_token_ids[found.as_str()]);
+                start = found.end();
+            }
+        }
+        self.encode_added_tokens(&text[start..], remaining, tokens)
     }
 
     /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens`.
@@ -398,23 +426,12 @@ impl HuggingFaceTokenizer {
 
 impl Tokenizer for HuggingFaceTokenizer {
     fn encode(&self, text: &str, special_tokens: SpecialTokenHandling) -> Result<Vec<TokenId>, TokenizerError> {
-        let pattern = match special_tokens {
-            SpecialTokenHandling::Parse => self.added_token_pattern.as_ref(),
-            SpecialTokenHandling::Literal => self.non_special_added_token_pattern.as_ref(),
+        let unnormalized = match special_tokens {
+            SpecialTokenHandling::Parse => self.unnormalized_pattern.as_ref(),
+            SpecialTokenHandling::Literal => self.literal_pattern.as_ref(),
         };
         let mut tokens = Vec::new();
-        let mut start = 0;
-        if let Some(pattern) = pattern {
-            for found in pattern.find_iter(text) {
-                let found = found.map_err(|error| TokenizerError::Encoding {
-                    message: format!("the added token pattern failed: {error}"),
-                })?;
-                self.encode_segment(&text[start..found.start()], &mut tokens)?;
-                tokens.push(self.added_token_ids[found.as_str()]);
-                start = found.end();
-            }
-        }
-        self.encode_segment(&text[start..], &mut tokens)?;
+        self.encode_added_tokens(text, &[unnormalized, self.normalized_pattern.as_ref()], &mut tokens)?;
         Ok(tokens)
     }
 
@@ -668,7 +685,7 @@ const fn character_bytes() -> [Option<u8>; 324] {
 /// Returns the start token requested by the single-sequence template. Paired prompts are outside this API.
 fn parse_start_token(
     processor: Option<&Value>,
-    vocabulary: &HashMap<String, TokenId>,
+    added_token_ids: &HashMap<String, TokenId>,
 ) -> Result<Option<TokenId>, TokenizerError> {
     let Some(processor) = processor.filter(|processor| !processor.is_null()) else {
         return Ok(None);
@@ -687,8 +704,8 @@ fn parse_start_token(
                 return Err(unsupported_type("post_processor", kind));
             }
 
-            let id = vocabulary.get("<bos>").ok_or_else(|| TokenizerError::InvalidDefinition {
-                message: "the template requires a `<bos>` token in the vocabulary".to_string(),
+            let id = added_token_ids.get("<bos>").ok_or_else(|| TokenizerError::InvalidDefinition {
+                message: "the template requires `<bos>` in `added_tokens`".to_string(),
             })?;
             let token = json!({"id": "<bos>", "ids": [id], "tokens": ["<bos>"]});
             if processor["special_tokens"]["<bos>"] != token {
@@ -1254,6 +1271,11 @@ mod tests {
                 if message == "`added_tokens[1].special` must be a boolean",
         ));
         assert!(matches!(
+            modified_tokenizer(|definition| definition["added_tokens"][2]["normalized"] = json!("false")),
+            Err(TokenizerError::InvalidDefinition { message })
+                if message == "`added_tokens[2].normalized` must be a boolean",
+        ));
+        assert!(matches!(
             modified_tokenizer(|definition| definition["added_tokens"][1]["id"] = json!(15)),
             Err(TokenizerError::InvalidDefinition { message })
                 if message == "`added_tokens[1]` reuses the identifier 15 of added token `<c>`",
@@ -1343,6 +1365,15 @@ mod tests {
         assert_eq!(tokenizer.encode_prompt(" aé"), Ok(vec![259, 258, 0xc3, 0xa9]));
         assert_eq!(tokenizer.encode(" aé", SpecialTokenHandling::Literal), Ok(vec![258, 0xc3, 0xa9]));
         assert_eq!(tokenizer.encode_prompt("<bos>"), Ok(vec![259, 60, 98, 111, 115, 62]));
+
+        // The template can also refer to an added token absent from the model vocabulary.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][0]["content"] = json!("<bos>");
+            definition["post_processor"] = unicode_definition()["post_processor"].take();
+            definition["post_processor"]["special_tokens"]["<bos>"]["ids"] = json!([15]);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.encode_prompt("a"), Ok(vec![15, 0]));
     }
 
     #[test]
@@ -1365,6 +1396,16 @@ mod tests {
         assert_eq!(tokenizer.encode("ca", SpecialTokenHandling::Parse), Ok(vec![13]));
         assert_eq!(tokenizer.encode(" abc", SpecialTokenHandling::Parse), Ok(vec![9, 2]));
         assert_eq!(tokenizer.encode("ab  !", SpecialTokenHandling::Parse), Ok(vec![7, 3, 3, 4]));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_normalized_added_tokens() {
+        let tokenizer =
+            modified_tokenizer(|definition| definition["added_tokens"][2]["content"] = json!("<c>!a")).unwrap();
+
+        // A longer normalized token cannot cross a match from the first pass.
+        assert_eq!(tokenizer.encode("<c>!a", SpecialTokenHandling::Parse), Ok(vec![16, 0]));
+        assert_eq!(tokenizer.encode("<c>!a", SpecialTokenHandling::Literal), Ok(vec![17]));
     }
 
     #[test]

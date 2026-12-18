@@ -374,13 +374,17 @@ where
         if let Some(groups) = visual_groups {
             validate_array(groups, "visual groups", DataType::I32, &[batch, length])?;
         }
+
+        let valid = inputs.valid().reshape([batch, length, 1])?;
         let mut state = match embeddings {
             None => self.lookup(inputs.tokens(), &self.decoder.embedding, width)?,
             Some(input)
                 if static_shape(input)? == [batch, length, width]
                     && matches!(input.r#type().as_array_type()?.data_type(), DataType::BF16 | DataType::F32) =>
             {
-                input.convert_element_type(compute)?
+                // A masked attention weight of zero still propagates NaNs from unused value rows.
+                let input = input.convert_element_type(compute)?;
+                valid.select(&input, &input.zero_like()?)?
             }
             Some(_) => {
                 return Err(ProgramError::InvalidArgument {
@@ -423,7 +427,6 @@ where
         }
 
         let output = normalize(configuration, &state, &self.decoder.output_norm)?;
-        let valid = inputs.valid().reshape([batch, length, 1])?;
         Ok((valid.select(&output, &output.zero_like()?)?, next))
     }
 }
@@ -655,6 +658,27 @@ mod tests {
             assert_eq!(first(Some(&separate)), causal);
             assert_eq!(first(Some(&both)) != causal, variant == Gemma4Variant::Dense31B);
         }
+    }
+
+    #[test]
+    fn test_gemma_4_model_hidden_states_nan_padding() {
+        let configuration = Gemma4Configuration::reduced(Gemma4Variant::E2B);
+        let decoder = Gemma4Decoder::random(&configuration, 0).unwrap();
+        let model = configuration.bind(&decoder).unwrap();
+        let inputs = DecoderInputs::new(
+            Array::matrix(1, 2, vec![1i32, 0]).unwrap(),
+            Array::matrix(1, 2, vec![0i32, 0]).unwrap(),
+            Array::matrix(1, 2, vec![0i32, 0]).unwrap(),
+            Array::matrix(1, 2, vec![true, false]).unwrap(),
+        );
+        let expected = model.hidden_states(&inputs, None, None).unwrap();
+
+        // Unused rows in a supplied embedding buffer must not affect valid queries.
+        let embeddings = model.embed(inputs.tokens()).unwrap();
+        let mut values = embeddings.elements::<f32>().unwrap();
+        values[configuration.hidden_size()..].fill(f32::NAN);
+        let padded = Array::from_elements(embeddings.r#type().as_ref().clone(), &values).unwrap();
+        assert_eq!(model.hidden_states(&inputs, Some(&padded), None).unwrap(), expected);
     }
 
     #[test]

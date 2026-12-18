@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Use `inkling_2` and `inkling_2_decode` for the experiment modules, `inkling_2_training`, `inkling_2_checkpoint`
+  and `inkling_2_decode` for the binaries, and `inkling_2_replay` for the replay test. Comparison flags in the
+  environment now start with `RYFT_INKLING_2_COMPARE_`.
 - `inkling_2_decode` requests full F32 products for F32 runs and both sides of cuTile append comparisons.
   Other BF16 runs keep the backend default. Use `--f32-dot-precision` to override the reported setting.
   The append timing comparison now rejects any differing logit bits.

@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+#[cfg(any(feature = "zarr", test))]
 use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,9 +21,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, Parameter};
 
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
-use ryft_core::{Typed, decode_logical_bytes};
+use ryft_core::Typed;
+#[cfg(any(feature = "zarr", test))]
+use ryft_core::decode_logical_bytes;
 
 use crate::CheckpointError;
+
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use crate::CheckpointOperationContext;
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use crate::memory::Budget;
 
 /// Describes one array as stored in an [`ArrayCheckpoint`], including its name, element [`DataType`], shape and byte
 /// range. The range locates the array in the checkpoint's logical data section. A format that splits arrays across
@@ -202,6 +209,22 @@ impl ArraySpecification {
     pub fn r#type(&self) -> &ArrayType {
         &self.r#type
     }
+
+    /// Checks that the produced array matches the type used to lay out the checkpoint.
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    pub(crate) fn validate_array(&self, array: &Array) -> Result<(), CheckpointError> {
+        if array.r#type().as_ref() != self.r#type() {
+            return Err(CheckpointError::InvalidArray {
+                name: self.name.clone(),
+                message: format!(
+                    "the produced array has type `{}` but its specification has type `{}`",
+                    array.r#type(),
+                    self.r#type,
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Parameter for ArraySpecification {}
@@ -364,7 +387,7 @@ pub(crate) fn array_byte_count(data_type: DataType, shape: &[usize]) -> Option<u
 /// Validates and returns the logical elements in little-endian row-major order. A synchronous writer can borrow dense
 /// row-major storage on a little-endian host. Otherwise, the returned buffer omits holes and padding and converts the
 /// byte order as needed.
-#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+#[cfg(any(feature = "zarr", test))]
 pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, CheckpointError> {
     let addressing = ArrayAddressing::new(array.r#type().into_owned())?;
     let bytes = array.storage_bytes();
@@ -375,6 +398,57 @@ pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, Checkp
 
     let bytes = decode_logical_bytes(addressing.r#type(), bytes)?;
     Ok(Cow::Owned(convert_byte_order(bytes, addressing.r#type().data_type())))
+}
+
+/// Streams logical bytes to a sequential writer. Dense little-endian arrays need no scratch space. Otherwise, gather
+/// whole elements in logical order and reuse one buffer. Leave half of the budget available for a multipart writer.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+pub(crate) fn write_little_endian_bytes(
+    operation: &CheckpointOperationContext,
+    array: &Array,
+    mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    const MAXIMUM_CHUNK_BYTES: usize = 8 << 20;
+
+    let addressing = ArrayAddressing::new(array.r#type().into_owned())?;
+    let bytes = array.storage_bytes();
+
+    addressing.validate_storage_bytes(bytes)?;
+
+    if cfg!(target_endian = "little") && addressing.is_dense_row_major() {
+        for (index, chunk) in bytes.chunks(MAXIMUM_CHUNK_BYTES).enumerate() {
+            operation.check_cancellation()?;
+            write((index * MAXIMUM_CHUNK_BYTES) as u64, chunk)?;
+        }
+
+        return Ok(());
+    }
+
+    if addressing.logical_byte_len() == 0 {
+        return Ok(());
+    }
+
+    let width = addressing.element_byte_width();
+    let limit = Budget::Write
+        .limit(operation)
+        .min(Budget::Write.capacity(operation).div_ceil(2))
+        .min(MAXIMUM_CHUNK_BYTES);
+    let elements = (limit / width).max(1).min(addressing.element_count());
+
+    let _reservation = Budget::Write.reserve(operation, elements * width)?;
+
+    let mut buffer = Vec::with_capacity(elements * width);
+    for start in (0..addressing.element_count()).step_by(elements) {
+        operation.check_cancellation()?;
+        buffer.clear();
+        for element in start..start.saturating_add(elements).min(addressing.element_count()) {
+            buffer.extend_from_slice(&bytes[addressing.byte_range_for_flat_index(element)]);
+        }
+        buffer = convert_byte_order(buffer, addressing.r#type().data_type());
+        write((start * width) as u64, &buffer)?;
+    }
+
+    Ok(())
 }
 
 /// Converts between native and little-endian order in either direction.
@@ -435,10 +509,14 @@ pub(crate) mod tests {
 
     #[cfg(feature = "safetensors")]
     use ryft_core::bf16;
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use ryft_core::{Layout, StridedLayout};
 
     use crate::formats::tests::TestFormat;
     use crate::{ArrayFormat, CheckpointPath};
 
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use crate::MemoryLimits;
     #[cfg(feature = "safetensors")]
     use crate::{SafetensorsCheckpoint, write_safetensors};
 
@@ -640,5 +718,42 @@ pub(crate) mod tests {
         let array = ArrayDescriptor::new("empty", DataType::U8, [0, 2], 0..0);
         let expected = Array::new(array.array_type(), Vec::new()).unwrap();
         assert_eq!(ShortReadCheckpoint::new(array).read_leading("empty", 0..0), Ok(expected));
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    #[test]
+    fn test_write_little_endian_bytes() {
+        let r#type =
+            ArrayType::new_static(DataType::U16, [5]).with_layout(Layout::Strided(StridedLayout::new(vec![4])));
+        let array = Array::from_elements(r#type, &[1u16, 2, 3, 4, 5]).unwrap();
+        let mut chunks = Vec::new();
+        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
+        write_little_endian_bytes(&operation, &array, |offset, bytes| {
+            assert_eq!(Budget::Write.limit(&operation), 4);
+            chunks.push((offset, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Budget::Write.limit(&operation), 8);
+        assert_eq!(chunks, vec![(0, vec![1, 0, 2, 0]), (4, vec![3, 0, 4, 0]), (8, vec![5, 0])]);
+
+        // Cancellation during the first write must release the buffer before gathering another chunk.
+        let result = write_little_endian_bytes(&operation, &array, |offset, _| {
+            assert_eq!(offset, 0);
+            operation.cancel();
+            Ok(())
+        });
+        assert_eq!(result, Err(CheckpointError::Cancelled));
+        assert_eq!(Budget::Write.limit(&operation), 8);
+
+        // A single element cannot be gathered if the scratch space only fits one of its bytes.
+        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(1));
+        let result = write_little_endian_bytes(&operation, &array, |_, _| panic!("wrote a partial element"));
+        assert_eq!(
+            result,
+            Err(CheckpointError::InvalidArgument {
+                message: "the checkpoint buffer needs 2 bytes but its limit allows 1".to_string(),
+            }),
+        );
     }
 }

@@ -2442,24 +2442,24 @@ overlap the prerequisites. Reuse the existing kernel benchmarks. The estimate ex
 <details>
 <summary>crates/ryft-experiments · 15 files · 9,502 lines</summary>
 
-| Path                                    | Status   | Items | Prod | Tests | Docs | Total |
-|-----------------------------------------|----------|-------|-----:|------:|-----:|------:|
-| `Cargo.toml`                            | Existing | S3    |   18 |     6 |    0 |    24 |
-| `README.md`                             | Existing | S3    |    0 |     0 |  310 |   310 |
-| `src/bin/inkling_2_training.rs`         | Existing | S3    |  145 |   235 |   40 |   420 |
-| `src/inkling_2.rs`                      | Existing | S3    |  495 |   985 |  120 | 1,600 |
-| `src/inkling_2_decode/client.rs`        | New      | S3    |    0 |   840 |    0 |   840 |
-| `src/inkling_2_decode/cohorts.rs`       | New      | S3    |    0 | 1,220 |    0 | 1,220 |
-| `src/inkling_2_decode/learner.rs`       | New      | S3    |    0 | 1,340 |    0 | 1,340 |
-| `src/inkling_2_decode/metrics.rs`       | New      | S3    |    0 |   880 |    0 |   880 |
-| `src/inkling_2_decode/mod.rs`           | Existing | S3    |    0 |    20 |    0 |    20 |
-| `src/inkling_2_decode/traces.rs`        | New      | S3    |    0 |   845 |    0 |   845 |
-| `tools/inkling_2_baselines.py`          | New      | S3    |    0 |   750 |    0 |   750 |
-| `tools/inkling_2_baselines_test.py`     | New      | S3    |    0 |   465 |    0 |   465 |
-| `tools/inkling_2_requirements.txt`      | New      | S3    |    0 |    18 |    0 |    18 |
-| `tools/inkling_2_service_report.py`     | New      | S3    |    0 |   435 |    0 |   435 |
+| Path                                     | Status   | Items | Prod | Tests | Docs | Total |
+|------------------------------------------|----------|-------|-----:|------:|-----:|------:|
+| `Cargo.toml`                             | Existing | S3    |   18 |     6 |    0 |    24 |
+| `README.md`                              | Existing | S3    |    0 |     0 |  310 |   310 |
+| `src/bin/inkling_2_training.rs`          | Existing | S3    |  145 |   235 |   40 |   420 |
+| `src/inkling_2.rs`                       | Existing | S3    |  495 |   985 |  120 | 1,600 |
+| `src/inkling_2_decode/client.rs`         | New      | S3    |    0 |   840 |    0 |   840 |
+| `src/inkling_2_decode/cohorts.rs`        | New      | S3    |    0 | 1,220 |    0 | 1,220 |
+| `src/inkling_2_decode/learner.rs`        | New      | S3    |    0 | 1,340 |    0 | 1,340 |
+| `src/inkling_2_decode/metrics.rs`        | New      | S3    |    0 |   880 |    0 |   880 |
+| `src/inkling_2_decode/mod.rs`            | Existing | S3    |    0 |    20 |    0 |    20 |
+| `src/inkling_2_decode/traces.rs`         | New      | S3    |    0 |   845 |    0 |   845 |
+| `tools/inkling_2_baselines.py`           | New      | S3    |    0 |   750 |    0 |   750 |
+| `tools/inkling_2_baselines_test.py`      | New      | S3    |    0 |   465 |    0 |   465 |
+| `tools/inkling_2_requirements.txt`       | New      | S3    |    0 |    18 |    0 |    18 |
+| `tools/inkling_2_service_report.py`      | New      | S3    |    0 |   435 |    0 |   435 |
 | `tools/inkling_2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
-| Total                                   |          |       |  658 | 8,374 |  470 | 9,502 |
+| Total                                    |          |       |  658 | 8,374 |  470 | 9,502 |
 
 </details>
 

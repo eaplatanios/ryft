@@ -15,7 +15,10 @@ use crate::gemma::audio::Gemma4AudioEncoder;
 use crate::gemma::configuration::{Gemma4Configuration, Gemma4Variant};
 use crate::gemma::decoder::Gemma4Decoder;
 use crate::gemma::vision::Gemma4VisionEncoder;
-use crate::parameters::{export_parameters, import_parameters};
+use crate::parameters::{export_parameters, import_parameters, validate_parameter};
+
+/// Floating-point encodings accepted for Gemma 4 checkpoint parameters.
+pub(super) const FLOAT_TYPES: &[DataType] = &[DataType::F32, DataType::BF16, DataType::F16];
 
 /// Imports a [`Gemma4Decoder`] by checkpoint name. [`Importer::import`] places whole parameters.
 /// [`Self::import_slices`] lets the caller read a large embedding or expert stack in bounded pieces.
@@ -85,7 +88,7 @@ impl Gemma4Importer {
         import_parameters(
             Gemma4VisionEncoder::specification(&self.configuration),
             &["model.vision_tower.", "model.vision_embedder.", "model.embed_vision."],
-            &[DataType::F32, DataType::BF16, DataType::F16],
+            FLOAT_TYPES,
             checkpoint,
             place,
         )
@@ -104,7 +107,7 @@ impl Gemma4Importer {
         import_parameters(
             Gemma4AudioEncoder::specification(&self.configuration)?,
             &["model.audio_tower.", "model.embed_audio."],
-            &[DataType::F32, DataType::BF16, DataType::F16],
+            FLOAT_TYPES,
             checkpoint,
             place,
         )
@@ -119,7 +122,12 @@ impl Gemma4Importer {
         let decoder = Gemma4Decoder::specification(configuration);
         let mut expected = HashSet::new();
         for parameter in decoder.parameters() {
-            validate_array(checkpoint, parameter.name(), &parameter.r#type().static_dimensions().unwrap())?;
+            validate_parameter(
+                checkpoint,
+                parameter.name(),
+                &parameter.r#type().static_dimensions().unwrap(),
+                FLOAT_TYPES,
+            )?;
             expected.insert(parameter.name().to_string());
         }
 
@@ -133,9 +141,9 @@ impl Gemma4Importer {
                 let projection = [configuration.key_value_head_count(layer) * width, configuration.hidden_size()];
                 let value = format!("{prefix}.v_proj.weight");
                 let gain = format!("{prefix}.k_norm.weight");
-                validate_array(checkpoint, &key, &projection)?;
-                validate_array(checkpoint, &value, &projection)?;
-                validate_array(checkpoint, &gain, &[width])?;
+                validate_parameter(checkpoint, &key, &projection, FLOAT_TYPES)?;
+                validate_parameter(checkpoint, &value, &projection, FLOAT_TYPES)?;
+                validate_parameter(checkpoint, &gain, &[width], FLOAT_TYPES)?;
                 expected.extend([key, value, gain]);
             }
         }
@@ -193,27 +201,6 @@ pub fn export_gemma_4_decoder(
     decoder: &Gemma4Decoder<Array>,
 ) -> Result<Vec<(String, Array)>, CheckpointError> {
     export_parameters(&Gemma4Decoder::specification(configuration), decoder)
-}
-
-/// Validates one parameter's shape and supported floating-point encoding.
-pub(super) fn validate_array(
-    checkpoint: &dyn ArrayCheckpoint,
-    name: &str,
-    shape: &[usize],
-) -> Result<(), CheckpointError> {
-    let array = checkpoint.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
-    if array.shape() != shape || !matches!(array.data_type(), DataType::F32 | DataType::BF16 | DataType::F16) {
-        return Err(CheckpointError::InvalidArray {
-            name: name.to_string(),
-            message: format!(
-                "expected `f32`, `bf16` or `f16` with shape {shape:?} but got `{}` with shape {:?}",
-                array.data_type(),
-                array.shape(),
-            ),
-        });
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

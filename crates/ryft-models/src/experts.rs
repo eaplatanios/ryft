@@ -664,7 +664,20 @@ where
         let activation = activate(&output, &routing)?;
         layout.validate_activation(&activation, rows)?;
         let activation = activation.reshape([layout.tokens, layout.experts, layout.intermediate])?;
-        self.project(layer, visit, true, &activation, down)?
+        let output = self.project(layer, visit, true, &activation, down)?;
+
+        // Mask the output too. Otherwise an unrelated token's cotangent can set the quantization scale for
+        // an entire block of this expert's weight gradient. A selected route can have a zero weight and still
+        // need its routing gradient, so derive membership from the indices.
+        let selected = match active {
+            Some(mask) => mask.convert_element_type(DataType::I32)?.broadcast_to([layout.tokens, layout.selected])?,
+            None => layout.indices.one_like()?,
+        };
+        let selected = dense_weights(&layout.indices, &selected, layout.experts)?
+            .convert_element_type(DataType::Boolean)?
+            .reshape([layout.tokens, layout.experts, 1])?;
+        selected
+            .select(&output, &output.zero_like()?)?
             .convert_element_type(DataType::F32)?
             .reduce(&[1], ReductionKind::Sum)?
             .convert_element_type(input.r#type().data_type())
@@ -1165,7 +1178,8 @@ mod tests {
     use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_mxfp8, encode_nvfp4};
     use ryft_checkpoints::{Nvfp4OuterScale, Nvfp4ScaleSelection};
     use ryft_core::{
-        Array, ArrayOperation, AssertionError, EagerContext, RandomAlgorithm, Slice, TypeError, differentiate_at,
+        Array, ArrayOperation, AssertionError, EagerContext, OneLike, RandomAlgorithm, Slice, TypeError,
+        differentiate_at,
     };
 
     use super::*;
@@ -1587,6 +1601,41 @@ mod tests {
         assert_eq!(first.elements::<f32>().unwrap()[..32], [0.; 32]);
         assert_ne!(gradient(1), first);
         assert_eq!(gradient(0), first);
+    }
+
+    #[test]
+    fn test_block_scaled_expert_projector_project_routed_masked_weight_gradients() {
+        // The first row is padding and the second selects only expert one. Neither row's cotangent should
+        // affect the shared quantization scale of the other rows in expert zero's weight gradient.
+        let projections = BlockScaledProjections::<TestDomain>::new().unwrap();
+        let gradient = |ignored| {
+            let indices = Array::matrix(32, 1, (0..32).map(|row| i32::from(row == 1)).collect()).unwrap();
+            let active = Array::matrix(32, 1, (0..32).map(|row| row != 0).collect()).unwrap();
+            let seed = Array::matrix(32, 1, (0..32).map(|row| if row < 2 { ignored } else { 1f32 }).collect()).unwrap();
+            let input = random_array(&[32, 32], 17);
+            let gate = random_array(&[2, 32, 32], 18);
+            differentiate_at(random_array(&[2, 32, 32], 19))
+                .with_captures((random_state(20), input, gate, indices, active, seed))
+                .gradient(|down, (state, input, gate, indices, active, seed)| {
+                    let projector = BlockScaledExpertProjector::new(&projections, 1, DataType::F32, state);
+                    let output = projector.project_routed(
+                        (0, 0),
+                        &input,
+                        &indices,
+                        &seed.one_like()?,
+                        Some(&active),
+                        [ExpertProjection::Floating(&gate), ExpertProjection::Floating(&down)],
+                        &Mul::mul,
+                    )?;
+                    Mul::mul(&output, &seed)?.reduce(&[0, 1], ReductionKind::Sum)
+                })
+                .unwrap()
+                .slice_axis(0, 0, 1, 1)
+                .unwrap()
+        };
+        let expected = gradient(0.0);
+        assert!(expected.elements::<f32>().unwrap().iter().any(|&value| value != 0.0));
+        assert_eq!(gradient(1e12), expected);
     }
 
     #[test]

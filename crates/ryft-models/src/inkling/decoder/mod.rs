@@ -22,7 +22,7 @@
 //! weights and scales from a release checkpoint. Both run the same routing and attention code. The projector determines
 //! how to contract the expert weights with the activations.
 //!
-//! [Full sequences](Inkling2Model::logits) materialize scores for all pairs of positions. For incremental
+//! [Full sequences](Inkling2Model::logits) compute attention in blocks of queries. For incremental
 //! inference, [one step](Inkling2Model::decode_step) reads and advances an explicit [cache](Inkling2Cache),
 //! scoring one query position against the bounded history. [`Inkling2Model::extend`] consumes a chunk per row.
 //! The [`ExpertProjector`] receives compact routes and executes both projections, including the activation
@@ -40,8 +40,9 @@ use ryft_core::{
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
+use crate::attention::AttentionMask;
 use crate::inkling::configuration::Inkling2Configuration;
-use crate::layers::{random_array, residual_read, rms_norm, static_shape};
+use crate::layers::{random_array, residual_mixture, residual_read, rms_norm, static_shape};
 use crate::sequences::{validate_array, validate_indices};
 use crate::{DecoderInputs, ExpertProjector, FloatingExpertProjector, Targets, scoring};
 
@@ -385,21 +386,13 @@ where
 
     /// Reads the messages for the core layer at `offset` from the start of the core out of the block states `bank`
     /// of the previous pass of the loop.
-    fn loop_messages(
-        &self,
-        configuration: &Inkling2Configuration,
-        bank: &[V],
-        offset: usize,
-    ) -> Result<Inkling2LoopMessages<V>, ProgramError> {
+    fn loop_messages(&self, bank: &[V], offset: usize) -> Result<Inkling2LoopMessages<V>, ProgramError> {
         let (Some(queries), Some(key_value_queries)) = (&self.loop_queries, &self.loop_key_value_queries) else {
             return Err(ProgramError::InvalidArgument {
                 message: "Inkling 2 decoder with a loop has no loop queries".to_string(),
             });
         };
-        let sources = bank.iter().collect::<Vec<_>>();
-        let read = |queries: &V, row: usize| {
-            residual_read(&sources, &queries.index_axis(0, row, false)?, true, configuration.normalization_epsilon())
-        };
+        let read = |queries: &V, row: usize| residual_mixture(bank, &queries.index_axis(0, row, false)?, None);
         Ok(Inkling2LoopMessages {
             query: read(queries, 2 * offset)?,
             experts: read(queries, 2 * offset + 1)?,
@@ -530,8 +523,26 @@ where
         cache: &Inkling2Cache<V>,
         rows: &V,
     ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
-        let (hidden, next) = self.advance(Inkling2Chunk::Tokens(tokens), active, cache, None)?;
+        let (hidden, _, next) = self.extend_with_taps(tokens, active, cache, &[])?;
         Ok((scoring::select_rows(&hidden, rows)?, next))
+    }
+
+    /// Advances the cache as in [`Self::extend`] and returns all normalized states of the new chunk, the
+    /// requested [intermediate states](Self::hidden_states_with_taps) and the updated cache. Each state has
+    /// shape `[batch, sequence, hidden]` with zeros at inactive positions. To draft without replaying a prefix,
+    /// concatenate the active positions of each tap across chunks in sequence order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for invalid taps, incompatible inputs or cache layouts, or failed operations.
+    pub fn extend_with_taps(
+        &self,
+        tokens: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        taps: &[usize],
+    ) -> Result<(V, Vec<V>, Inkling2Cache<V>), ProgramError> {
+        self.advance(Inkling2Chunk::Tokens(tokens), active, cache, taps, None)
     }
 
     /// Extends the cache as in [`Self::extend`] from already normalized embeddings of shape
@@ -543,7 +554,7 @@ where
         cache: &Inkling2Cache<V>,
         rows: &V,
     ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
-        let (hidden, next) = self.advance(Inkling2Chunk::Embeddings(embeddings), active, cache, None)?;
+        let (hidden, _, next) = self.advance(Inkling2Chunk::Embeddings(embeddings), active, cache, &[], None)?;
         Ok((scoring::select_rows(&hidden, rows)?, next))
     }
 
@@ -653,7 +664,7 @@ where
     ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
         let batch = static_shape(cache.lengths())?.first().copied().unwrap_or(0);
         validate_array(active, "active rows", DataType::Boolean, &[batch, 1])?;
-        let (hidden, next) = self.advance(Inkling2Chunk::Tokens(tokens), active, cache, append)?;
+        let (hidden, _, next) = self.advance(Inkling2Chunk::Tokens(tokens), active, cache, &[], append)?;
         Ok((self.project(&hidden)?, next))
     }
 
@@ -663,8 +674,9 @@ where
         chunk: Inkling2Chunk<'_, V>,
         active: &V,
         cache: &Inkling2Cache<V>,
+        taps: &[usize],
         append: Option<&mut Inkling2Append<'_, V>>,
-    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+    ) -> Result<(V, Vec<V>, Inkling2Cache<V>), ProgramError> {
         let configuration = self.configuration;
         let (batch, capacity) = cache.validate(configuration)?;
         let shape = static_shape(active)?;
@@ -719,9 +731,14 @@ where
 
         let mut next = cache.clone();
         let step = Inkling2Step { cache: &mut next, active: &active, visit: 0, append, local_masks };
-        let (hidden, _) = self.forward(&embeddings, &masks, Some(step), &[], None)?;
+        let (hidden, mut tapped) = self.forward(&embeddings, &masks, Some(step), taps, None)?;
         next.lengths = Add::add(lengths, &counts)?;
-        Ok((active.reshape([batch, length, 1])?.select(&hidden, &hidden.zero_like()?)?, next))
+
+        let active = active.reshape([batch, length, 1])?;
+        for state in &mut tapped {
+            *state = active.select(state, &state.zero_like()?)?;
+        }
+        Ok((active.select(&hidden, &hidden.zero_like()?)?, tapped, next))
     }
 
     /// Applies the physical layers in visit order, optionally advancing state and retaining diagnostic taps.
@@ -760,15 +777,20 @@ where
                     match &start {
                         None => start = Some(state.clone()),
                         Some(prelude) => {
-                            let mut previous = state.completed[prelude.completed.len() + 1..].to_vec();
-                            previous.push(state.current.clone());
-                            bank = Some(previous);
+                            // All four reads in every core layer share these normalized block states.
+                            let previous =
+                                state.completed[prelude.completed.len() + 1..].iter().chain([&state.current]);
+                            bank = Some(
+                                previous
+                                    .map(|source| rms_norm(source, None, configuration.normalization_epsilon()))
+                                    .collect::<Result<_, _>>()?,
+                            );
                             state = prelude.clone();
                         }
                     }
                 }
                 bank.as_deref()
-                    .map(|bank| self.decoder.loop_messages(configuration, bank, layer - r#loop.core_start()))
+                    .map(|bank| self.decoder.loop_messages(bank, layer - r#loop.core_start()))
                     .transpose()?
             } else {
                 None
@@ -839,23 +861,8 @@ struct Inkling2Masks<V> {
     /// belongs to the same document, as an `f32` array of shape `[batch, sequence, 1]`.
     delays: Vec<V>,
 
-    /// Whether a query position (second axis) of a global layer attends to a key position (third axis), as a Boolean
-    /// array of shape `[batch, sequence, key_count]`. In a decode step the sequence length is one and the
-    /// key count is the cache capacity.
-    global: V,
-
-    /// Local visibility, including the sliding window cutoff. A chunk that can evict earlier keys
-    /// reads both the preceding ring and the current chunk.
-    local: V,
-
-    /// Backward distance from every query position to every key position, clipped to the range of the columns of the
-    /// relative position table that the sequence length can reach, as an `i32` array of shape
-    /// `[batch, sequence, key_count]`.
-    distances: V,
-
-    /// Whether the backward distance from a query position to a key position has a relative position table entry, as
-    /// an `f32` array of shape `[batch, sequence, 1, key_count]`.
-    in_band: V,
+    /// Positions shared by the attention layers that read this history.
+    attention: AttentionMask<V>,
 
     /// Logarithmic position scale of the queries of global layers, as an `f32` array of shape
     /// `[batch, sequence, 1, 1]`.
@@ -866,9 +873,6 @@ struct Inkling2Masks<V> {
 
     /// Slots updated by each row. Out-of-range slots discard masked positions and overwritten writes.
     slots: Option<V>,
-
-    /// Number of leading columns of the relative position table that [`Self::distances`] index.
-    table_extent: usize,
 }
 
 /// Messages that one core layer reads from the block states of the previous pass of the loop.
@@ -1662,7 +1666,8 @@ mod tests {
         let decoder = test_decoder(&configuration);
         let model = configuration.bind(&decoder).unwrap();
         let inputs = test_inputs(&[&[11, 42, 7, 30, 5, 9, 13, 2, 57, 15], &[8, 14, 24, 10]], 0);
-        let reference = model.hidden_states(&inputs).unwrap();
+        let taps = [2, 6, 12];
+        let (reference, expected) = model.hidden_states_with_taps(&inputs, None, &taps).unwrap();
         let empty = Inkling2Cache::zeros(&configuration, 2, 10).unwrap();
 
         // The second row stops at the first inactive slot. A prefill can skip prediction altogether.
@@ -1689,12 +1694,15 @@ mod tests {
         // The next step sees both the retained keys and all convolution histories, even for the shorter row.
         let tokens = Array::matrix(2, 1, vec![15, 10]).unwrap();
         let active = Array::matrix(2, 1, vec![true, true]).unwrap();
-        let rows = Array::vector(vec![0i32, 1]).unwrap();
-        let (selected, cache) = model.extend(&tokens, &active, &cache, &rows).unwrap();
+        let (hidden, actual, cache) = model.extend_with_taps(&tokens, &active, &cache, &taps).unwrap();
         assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![10, 4]);
-        let selected = selected.elements::<f32>().unwrap();
-        assert_close(&selected[..32], &position_values(&reference, 9), 1e-4);
-        assert_close(&selected[32..], &position_values(&reference, 13), 1e-4);
+        assert_eq!(actual.len(), taps.len());
+        assert_eq!(actual[2], hidden);
+        for (state, expected) in actual.iter().zip(expected) {
+            let values = state.elements::<f32>().unwrap();
+            assert_close(&values[..32], &position_values(&expected, 9), 1e-4);
+            assert_close(&values[32..], &position_values(&expected, 13), 1e-4);
+        }
     }
 
     #[test]

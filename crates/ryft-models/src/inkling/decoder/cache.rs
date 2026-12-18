@@ -6,6 +6,7 @@ use ryft_core::{
 };
 
 use crate::DecoderInputs;
+use crate::attention::AttentionMask;
 use crate::inkling::configuration::Inkling2Configuration;
 use crate::inkling::decoder::{Inkling2Cache, Inkling2Masks, Inkling2VisitCache};
 use crate::layers::{delay, scale, static_shape};
@@ -129,7 +130,6 @@ where
             });
         }
 
-        let pairs = [batch, length, length];
         let delays = (1..configuration.convolution_width())
             .map(|lag| {
                 inputs
@@ -140,25 +140,8 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Positions are within documents, so the backward distance between two positions of one document is the
-        // difference of their positions, and it is below the sequence length.
-        let query_positions = inputs.positions().reshape([batch, length, 1])?.broadcast_to(pairs)?;
-        let key_positions = inputs.positions().reshape([batch, 1, length])?.broadcast_to(pairs)?;
-        let distances = Sub::sub(&query_positions, &key_positions)?;
-        let causal = distances
-            .iota_like(1, DataType::I32)?
-            .greater_than_or_equal(&distances.iota_like(2, DataType::I32)?)?;
-        let same_document = inputs
-            .segments()
-            .reshape([batch, length, 1])?
-            .broadcast_to(pairs)?
-            .equal(&inputs.segments().reshape([batch, 1, length])?.broadcast_to(pairs)?)?;
-        let both_valid = And::and(
-            &inputs.valid().reshape([batch, length, 1])?.broadcast_to(pairs)?,
-            &inputs.valid().reshape([batch, 1, length])?.broadcast_to(pairs)?,
-        )?;
-        let global = And::and(&And::and(&causal, &same_document)?, &both_valid)?;
-        Self::from_distances(configuration, inputs.positions(), inputs.valid(), delays, distances, global)
+        let attention = AttentionMask::packed(inputs, None)?;
+        Self::from_positions(configuration, inputs.positions(), inputs.valid(), delays, attention)
     }
 
     /// Computes absolute distances for a prefix or a circular local window. The chunk can wrap more than
@@ -172,53 +155,23 @@ where
         circular: bool,
     ) -> Result<Self, ProgramError> {
         let shape = static_shape(active)?;
-        let (batch, length) = (shape[0], shape[1]);
+        let length = shape[1];
         let offsets = active.iota_like(1, DataType::I32)?;
         let positions = Add::add(lengths, &offsets)?;
         let positions = active.select(&positions, &offsets.zero_like()?)?;
-        let queries = positions.reshape([batch, length, 1])?;
-        let slots = queries.broadcast_to([batch, length, capacity])?.iota_like(2, DataType::I32)?;
-        let width = lengths.fill_like(capacity as i32)?;
-        let mut writes = positions.clone();
-        let mut keep = active.clone();
 
-        let (distances, visible) = if circular {
-            // Locate each physical slot's most recent absolute position. With a single token the cache can
-            // be read after the write. Longer chunks read the original ring followed by the entire chunk.
-            let end = if length == 1 {
-                positions.clone()
-            } else {
-                Sub::sub(&lengths.max(&lengths.fill_like(1i32)?)?, &lengths.fill_like(1i32)?)?
-            };
-            let last_slot = Rem::rem(&end, &width)?.reshape([batch, 1, 1])?;
-            let backward = Sub::sub(&last_slot, &slots)?;
-            let backward = backward
-                .less_than(&backward.zero_like()?)?
-                .select(&Add::add(&backward, &width.reshape([batch, 1, 1])?)?, &backward)?;
-            let keys = Sub::sub(&end.reshape([batch, 1, 1])?, &backward)?;
-            writes = Rem::rem(&positions, &width)?;
-            if length == 1 {
-                (backward, keys.greater_than_or_equal(&keys.zero_like()?)?)
-            } else {
-                let retained = Sub::sub(counts, &width)?;
-                keep = And::and(active, &offsets.greater_than_or_equal(&retained)?)?;
-                let old = And::and(
-                    &keys.greater_than_or_equal(&keys.zero_like()?)?,
-                    &keys.less_than(&lengths.reshape([batch, 1, 1])?)?,
-                )?;
-                let new = Sub::sub(&queries, &positions.reshape([batch, 1, length])?)?;
-                let causal =
-                    And::and(&new.greater_than_or_equal(&new.zero_like()?)?, &active.reshape([batch, 1, length])?)?;
-                (Sub::sub(&queries, &keys)?.concatenate_with([&new], 2)?, old.concatenate_with([&causal], 2)?)
-            }
+        let (attention, writes, keep) = if circular {
+            let attention = AttentionMask::ring(&positions, active, lengths, capacity, None)?;
+            let width = lengths.fill_like(capacity as i32)?;
+            let writes = Rem::rem(&positions, &width)?;
+            let retained = Sub::sub(counts, &width)?;
+            let keep = And::and(active, &offsets.greater_than_or_equal(&retained)?)?;
+            (attention, writes, keep)
         } else {
-            let distances = Sub::sub(&queries, &slots)?;
-            let visible = distances.greater_than_or_equal(&distances.zero_like()?)?;
-            (distances, visible)
+            (AttentionMask::prefix(&positions, active, capacity)?, positions.clone(), active.clone())
         };
 
-        let global = And::and(&active.reshape([batch, length, 1])?, &visible)?;
-        let mut masks = Self::from_distances(configuration, &positions, active, Vec::new(), distances, global)?;
+        let mut masks = Self::from_positions(configuration, &positions, active, Vec::new(), attention)?;
         masks.slots = Some(keep.select(&writes, &writes.fill_like(-1i32)?)?);
         if length > 1 {
             masks.history_start = Some(Sub::sub(&counts.fill_like(length as i32)?, counts)?);
@@ -226,47 +179,25 @@ where
         Ok(masks)
     }
 
-    /// Builds the same position scaling, relative table indices and local window in both evaluation modes.
-    fn from_distances(
+    /// Derives the routing and convolution masks and the scale for global queries.
+    fn from_positions(
         configuration: &Inkling2Configuration,
         positions: &V,
         valid: &V,
         delays: Vec<V>,
-        distances: V,
-        global: V,
+        attention: AttentionMask<V>,
     ) -> Result<Self, ProgramError> {
-        let shape = static_shape(&distances)?;
-        let (batch, length, key_count) = (shape[0], shape[1], shape[2]);
-        let table_extent = configuration.relative_extent().min(key_count);
+        let shape = static_shape(positions)?;
+        let (batch, length) = (shape[0], shape[1]);
         let active = valid.reshape([batch * length, 1])?;
         let valid = valid.convert_element_type(DataType::F32)?.reshape([batch, length, 1])?;
-        let at_least = |limit: i32| distances.greater_than_or_equal(&distances.fill_like(limit)?);
-        let below = |limit: usize| distances.less_than(&distances.fill_like(limit as i32)?);
-        let local = And::and(&global, &And::and(&at_least(0)?, &below(configuration.local_window_size())?)?)?;
-        let in_band = And::and(&at_least(0)?, &below(configuration.relative_extent())?)?
-            .convert_element_type(DataType::F32)?
-            .reshape([batch, length, 1, key_count])?;
 
         let positions = positions.convert_element_type(DataType::F32)?;
         let scaled =
             scale(&Add::add(&positions, &positions.fill_like(1.0f32)?)?, 1.0 / configuration.log_scaling_floor())?;
         let log_scale = scale(&scaled.max(&scaled.fill_like(1.0f32)?)?.log()?, configuration.log_scaling_alpha())?;
         let log_scale = Add::add(&log_scale, &log_scale.fill_like(1.0f32)?)?.reshape([batch, length, 1, 1])?;
-        let distances =
-            distances.clamp(&distances.fill_like(0i32)?, &distances.fill_like((table_extent - 1) as i32)?)?;
-        Ok(Self {
-            active,
-            valid,
-            delays,
-            global,
-            local,
-            distances,
-            in_band,
-            log_scale,
-            table_extent,
-            slots: None,
-            history_start: None,
-        })
+        Ok(Self { active, valid, delays, attention, log_scale, slots: None, history_start: None })
     }
 }
 

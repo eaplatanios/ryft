@@ -212,17 +212,30 @@ pub fn residual_read<V: ArrayOperations>(
 where
     V::Type: ArrayMemberType,
 {
-    let Some(first) = sources.first() else {
+    let keys = sources.iter().map(|source| rms_norm(*source, None, epsilon)).collect::<Result<Vec<_>, _>>()?;
+    residual_mixture(&keys, query, (!normalize_values).then_some(sources))
+}
+
+/// Reads a mixture using precomputed normalized keys. Without separate values, the keys serve as values too.
+pub(crate) fn residual_mixture<V: ArrayOperations>(
+    keys: &[V],
+    query: &V,
+    values: Option<&[&V]>,
+) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let Some(first) = keys.first() else {
         return Err(ProgramError::InvalidArgument { message: "a residual read needs at least one source".to_string() });
     };
-    let shape = static_shape(*first)?;
+    let shape = static_shape(first)?;
     let axis = vector_axis(&shape)?;
     let size = shape[axis];
     if static_shape(query)? != [size] {
         return Err(ProgramError::InvalidArgument { message: format!("expected residual query of shape `[{size}]`") });
     }
-    for source in &sources[1..] {
-        if static_shape(*source)? != shape {
+    for key in &keys[1..] {
+        if static_shape(key)? != shape {
             return Err(ProgramError::InvalidArgument {
                 message: "residual sources must have identical shapes".to_string(),
             });
@@ -233,7 +246,6 @@ where
     logit_shape[axis] = 1;
 
     let query = query.convert_element_type(DataType::F32)?;
-    let keys = sources.iter().map(|source| rms_norm(*source, None, epsilon)).collect::<Result<Vec<_>, _>>()?;
     let logits = keys
         .iter()
         .map(|key| {
@@ -245,7 +257,10 @@ where
 
     let mut output = None;
     for (index, key) in keys.iter().enumerate() {
-        let value = if normalize_values { key.clone() } else { sources[index].convert_element_type(DataType::F32)? };
+        let value = match values {
+            Some(values) => values[index].convert_element_type(DataType::F32)?,
+            None => key.clone(),
+        };
         let term = Mul::mul(&value, &weights.slice_axis(axis, index, index + 1, 1)?)?;
         output = Some(match output {
             Some(output) => Add::add(&output, &term)?,

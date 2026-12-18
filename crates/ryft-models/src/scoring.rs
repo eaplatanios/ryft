@@ -5,8 +5,7 @@
 //! Sampling policies and their normalizers belong to the caller.
 
 use ryft_core::{
-    Add, And, ArrayMemberType, ArrayOperations, DataType, Div, GatherDimensionNumbers, GatherMode, GatherOptions, Mul,
-    ProgramError, ReductionKind, Sub,
+    Add, ArrayMemberType, ArrayOperations, DataType, Div, GatherMode, Mul, Neg, ProgramError, ReductionKind, Sub,
 };
 
 use crate::Targets;
@@ -84,48 +83,45 @@ where
     }
     validate_array(labels, "labels", DataType::I32, &shape)?;
 
-    // A prefill chunk can have no prediction requests. Skip both the projection and the empty gather.
+    // A prefill chunk can have no prediction requests. Skip the projection and normalization.
     if shape.contains(&0) {
         return labels.convert_element_type(DataType::F32);
     }
     validate_indices(labels, vocabulary_size, "label outside the vocabulary")?;
 
     let axis = shape.len();
+    if tile_size >= vocabulary_size {
+        let values = logits(hidden, weight, vocabulary_size, compute_type, cap)?;
+        return Neg::neg(&values.softmax_cross_entropy_with_integer_labels(labels, axis)?);
+    }
+
     shape.push(1);
-    let dimensions = GatherDimensionNumbers::new(Vec::new(), vec![axis], vec![axis])
-        .with_batching_dimensions((0..axis).map(|index| (index, index)).collect());
-    let options = GatherOptions::new().with_mode(GatherMode::Clip);
-    let sizes = vec![1; axis + 1];
-    let mut normalizer: Option<V> = None;
+    let labels = labels.reshape(shape)?;
     let mut selected: Option<V> = None;
+    let mut others: Option<V> = None;
     for start in (0..vocabulary_size).step_by(tile_size) {
         let end = start.saturating_add(tile_size).min(vocabulary_size);
         let tile = weight.slice_axis(0, start, end, 1)?;
         let values = softcap(&linear(hidden, &tile, compute_type, DataType::F32)?, cap)?;
 
-        // Combining log normalizers keeps the reduction stable even for large differences between tiles.
-        let sum = values.reduce_log_sum_exp(&[axis])?;
-        normalizer = Some(match normalizer {
-            Some(previous) => previous.log_add_exp(&sum)?,
-            None => sum,
-        });
-
-        // Gather one logit per row. Clipping makes every read valid, and only the tile containing the
-        // requested class contributes to the score or its gradient.
-        let local = Sub::sub(labels, &labels.fill_like(start as i32)?)?;
-        let contains = And::and(
-            &local.greater_than_or_equal(&local.zero_like()?)?,
-            &local.less_than(&local.fill_like((end - start) as i32)?)?,
-        )?;
-        let target = values.gather(&local.reshape(shape.clone())?, &dimensions, &sizes, &options)?;
-        let target = contains.select(&target, &target.zero_like()?)?;
+        // Keep the target separate. Subtracting the log normalizer from a dominant logit would round
+        // its log probability to zero, losing both the small tail probability and its gradient.
+        let local = Sub::sub(&labels, &labels.fill_like(start as i32)?)?;
+        let target = values.iota_like(axis, DataType::I32)?.equal(&local)?;
+        let logit = target.select(&values, &values.zero_like()?)?.reduce(&[axis], ReductionKind::Sum)?;
+        let rest = target.select(&values.fill_like(f32::NEG_INFINITY)?, &values)?.reduce_log_sum_exp(&[axis])?;
         selected = Some(match selected {
-            Some(previous) => Add::add(&previous, &target)?,
-            None => target,
+            Some(previous) => Add::add(&previous, &logit)?,
+            None => logit,
+        });
+        others = Some(match others {
+            Some(previous) => previous.log_add_exp(&rest)?,
+            None => rest,
         });
     }
 
-    Sub::sub(&selected.unwrap(), &normalizer.unwrap())
+    let difference = Sub::sub(&others.unwrap(), &selected.unwrap())?;
+    Neg::neg(&difference.log_add_exp(&difference.zero_like()?)?)
 }
 
 /// Returns the weighted sum of cross entropies and sum of weights, both `f32` scalars. Sum these across
@@ -154,13 +150,23 @@ where
 }
 
 /// Computes the loss after a decoder has checked the targets against its inputs, including padding.
-pub(crate) fn decoder_loss<V: ArrayOperations>(logits: &V, labels: &V, weights: &V) -> Result<V, ProgramError> {
+pub(crate) fn decoder_loss<V: ArrayOperations>(logits: &V, labels: &V, weights: &V) -> Result<V, ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
     mean(totals(logits, labels, weights)?)
 }
 
 /// Accumulates the numerator and denominator without averaging individual sequences.
-fn totals<V: ArrayOperations>(logits: &V, labels: &V, weights: &V) -> Result<(V, V), ProgramError> {
-    let losses = logits.softmax_cross_entropy_with_integer_labels(labels, 2)?;
+fn totals<V: ArrayOperations>(logits: &V, labels: &V, weights: &V) -> Result<(V, V), ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    // Exclude ignored rows before normalization. Multiplying an infinite loss by zero would still give NaN.
+    let shape = static_shape(logits)?;
+    let supervised = weights.greater_than(&weights.zero_like()?)?.reshape([shape[0], shape[1], 1])?;
+    let losses =
+        logits.masked_softmax_cross_entropy_with_integer_labels(labels, &supervised.broadcast_to(shape)?, 2)?;
     let total = Mul::mul(&losses, weights)?.reduce(&[0, 1], ReductionKind::Sum)?;
     let count = weights.reduce(&[0, 1], ReductionKind::Sum)?;
     Ok((total, count))
@@ -260,6 +266,28 @@ mod tests {
     }
 
     #[test]
+    fn test_scores_dominant_class() {
+        let hidden = Array::vector(vec![1f32]).unwrap();
+        let weight = Array::matrix(2, 1, vec![10f32, -10.]).unwrap();
+        let labels = Array::scalar(0i32).unwrap();
+        let capped = (10f64 / 30.).tanh();
+        let tail = (-60. * capped).exp();
+        let expected = tail / (1. + tail) * (1. - capped * capped);
+        for tile_size in [1, 2] {
+            let (score, gradient) = differentiate_at(weight.clone())
+                .with_captures((hidden.clone(), labels.clone()))
+                .value_and_gradient(|weight, (hidden, labels)| {
+                    scores(&hidden, &weight, &labels, 2, DataType::F32, 30., tile_size)
+                })
+                .unwrap();
+            assert!((score.elements::<f32>().unwrap()[0] as f64 / -tail.ln_1p() - 1.).abs() < 1e-5);
+            for (actual, expected) in gradient.elements::<f32>().unwrap().iter().zip([expected, -expected]) {
+                assert!((*actual as f64 / expected - 1.).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
     fn test_scores_empty_selection() {
         let hidden = Array::matrix(0, 1, Vec::<f32>::new()).unwrap();
         let weight = Array::matrix(2, 1, vec![1f32, -1.]).unwrap();
@@ -276,6 +304,22 @@ mod tests {
         let (total, count) = loss_totals(&logits, &Targets::new(labels, weights)).unwrap();
         assert_eq!(count, Array::scalar(2f32).unwrap());
         assert!((total.elements::<f32>().unwrap()[0] - 2. * std::f32::consts::LN_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_loss_ignored_nonfinite_logits() {
+        let logits = Array::vector(vec![0f32, 0., f32::NEG_INFINITY, 0., f32::NAN, f32::INFINITY])
+            .unwrap()
+            .reshape([1, 3, 2])
+            .unwrap();
+        let labels = Array::matrix(1, 3, vec![0i32, -100, -100]).unwrap();
+        let weights = Array::matrix(1, 3, vec![1f32, 0., 0.]).unwrap();
+        let (value, gradient) = differentiate_at(logits)
+            .with_captures(Targets::new(labels, weights))
+            .value_and_gradient(|logits, targets| loss(&logits, &targets))
+            .unwrap();
+        assert_eq!(value, Array::scalar(std::f32::consts::LN_2).unwrap());
+        assert_eq!(gradient.elements::<f32>().unwrap(), vec![-0.5, 0.5, 0., 0., 0., 0.]);
     }
 
     #[test]

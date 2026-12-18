@@ -130,8 +130,8 @@ impl Gemma4Configuration {
         }
     }
 
-    /// Reads the text decoder of a released `config.json`. Tokenization, generation and media metadata are independent
-    /// of this layout and are ignored here.
+    /// Reads the text decoder of a released `config.json`. The embedding tables require padding ID zero.
+    /// Generation and media settings are independent of this layout and are ignored here.
     ///
     /// # Errors
     ///
@@ -161,6 +161,7 @@ impl Gemma4Configuration {
         let last = configuration.layer_count() - 1;
         if !release.tie_word_embeddings
             || !text.tie_word_embeddings
+            || text.pad_token_id != 0
             || text.vocab_size != configuration.vocabulary_size
             || text.vocab_size_per_layer_input != configuration.vocabulary_size
             || text.hidden_size_per_layer_input != configuration.per_layer_input_size
@@ -198,6 +199,7 @@ impl Gemma4Configuration {
             || local.partial_rotary_factor.unwrap_or(1.0) != 1.0
             || global.rope_type != "proportional"
             || global.rope_theta != configuration.rotary_base(last)
+            || global.factor.unwrap_or(1.0) != 1.0
             || global.partial_rotary_factor != Some(configuration.rotary_fraction(last))
         {
             return Err(Gemma4ConfigurationError::Invalid {
@@ -463,6 +465,8 @@ struct TextConfiguration {
     num_hidden_layers: usize,
     num_key_value_heads: usize,
     num_kv_shared_layers: usize,
+    #[serde(default)]
+    pad_token_id: usize,
     rms_norm_eps: f64,
     rope_parameters: RotaryParameters,
     sliding_window: usize,
@@ -490,11 +494,12 @@ struct RotaryParameters {
     full_attention: RotaryEmbedding,
 }
 
-/// Frequency base and active fraction of one rotary embedding.
+/// Frequency base, scaling factor and active fraction of one rotary embedding.
 #[derive(Deserialize)]
 struct RotaryEmbedding {
     rope_type: String,
     rope_theta: f64,
+    factor: Option<f64>,
     partial_rotary_factor: Option<f64>,
 }
 
@@ -560,6 +565,7 @@ mod tests {
                 "num_hidden_layers": 30,
                 "num_key_value_heads": 8,
                 "num_kv_shared_layers": 0,
+                "pad_token_id": 0,
                 "rms_norm_eps": 0.000001,
                 "rope_parameters": {
                     "full_attention": {
@@ -585,6 +591,24 @@ mod tests {
             Gemma4Configuration::from_json(&release.to_string()),
             Ok(Gemma4Configuration::new(Gemma4Variant::Moe26BA4B)),
         );
+
+        // Scaling the global rotary frequencies changes attention even when the head widths match.
+        let mut scaled = release.clone();
+        scaled["text_config"]["rope_parameters"]["full_attention"]["factor"] = json!(2.0);
+        assert!(matches!(
+            Gemma4Configuration::from_json(&scaled.to_string()),
+            Err(Gemma4ConfigurationError::Invalid { message })
+                if message == "rotary embeddings disagree with the released decoder",
+        ));
+
+        // Both embedding lookups suppress gradients for the padding row.
+        let mut shifted = release.clone();
+        shifted["text_config"]["pad_token_id"] = json!(1);
+        assert!(matches!(
+            Gemma4Configuration::from_json(&shifted.to_string()),
+            Err(Gemma4ConfigurationError::Invalid { message })
+                if message == "embeddings or layer schedule disagree with the released decoder",
+        ));
 
         // A checkpoint can have the right dimensions but use a different attention schedule.
         release["text_config"]["layer_types"][0] = json!("full_attention");

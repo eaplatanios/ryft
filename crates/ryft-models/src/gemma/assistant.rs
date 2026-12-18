@@ -17,8 +17,9 @@ use crate::gemma::attention::Positions;
 use crate::gemma::cache::Gemma4Cache;
 use crate::gemma::configuration::{Gemma4Configuration, Gemma4Variant};
 use crate::gemma::decoder::{Gemma4Layer, specification};
-use crate::gemma::importer::{Gemma4Importer, validate_array};
+use crate::gemma::importer::{FLOAT_TYPES, Gemma4Importer};
 use crate::layers::{linear, rms_norm, static_shape};
+use crate::parameters::validate_parameter;
 
 /// Parameters paired with a target decoder. Load them with [`Gemma4Importer::import_assistant`] and use
 /// [`Self::draft`] to predict a token before verifying it with the target.
@@ -99,20 +100,8 @@ impl Gemma4Importer {
         }
 
         for parameter in assistant.parameters() {
-            let name = parameter.name();
-            let shape = parameter.r#type().static_dimensions().unwrap();
-            if parameter.r#type().data_type() == DataType::I64 {
-                let descriptor =
-                    checkpoint.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
-                if descriptor.shape() != shape || descriptor.data_type() != DataType::I64 {
-                    return Err(CheckpointError::InvalidArray {
-                        name: name.to_string(),
-                        message: format!("expected an `i64` token permutation with shape {shape:?}"),
-                    });
-                }
-            } else {
-                validate_array(checkpoint, name, &shape)?;
-            }
+            let types = if parameter.r#type().data_type() == DataType::I64 { &[DataType::I64] } else { FLOAT_TYPES };
+            validate_parameter(checkpoint, parameter.name(), &parameter.r#type().static_dimensions().unwrap(), types)?;
         }
 
         import_arrays(

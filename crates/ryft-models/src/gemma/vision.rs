@@ -55,9 +55,7 @@ impl Gemma4Image {
         let target_width = columns * TOKEN_SIZE;
         let target_height = rows * TOKEN_SIZE;
 
-        // The reference rounds to bytes between the horizontal and vertical passes, so their order matters.
-        let horizontal = resize_axis(pixels, width, target_width, height, 1);
-        let resized = resize_axis(&horizontal, height, target_height, 1, target_width);
+        let resized = resize(width, height, pixels, target_width, target_height);
         let pixels =
             Array::from_fn_elements(ArrayType::new_static(DataType::F32, [target_height, target_width, 3]), |index| {
                 Ok(resized[index] as f32 * (1.0 / 255.0))
@@ -428,61 +426,98 @@ fn array<const N: usize>(name: &str, shape: [usize; N]) -> ArraySpecification {
     ArraySpecification::new(name, ArrayType::new_static(DataType::F32, shape))
 }
 
-/// Resizes the middle dimension of a row-major `[outer, source, inner, 3]` byte image. Expand the cubic kernel
-/// when shrinking and renormalize at the edges. Round to whole bytes after each pass as in the PyTorch RGB path.
-fn resize_axis(pixels: &[u8], source: usize, target: usize, outer: usize, inner: usize) -> Vec<u8> {
-    if source == target {
-        return pixels.to_vec();
-    }
-
-    let stride = inner * 3;
+/// Returns the fixed-point precision and, for each output pixel, the first source pixel and the coefficients of
+/// the antialiased bicubic filter. Generate the coefficients lazily so the vertical pass can consume them
+/// without storing a table proportional to the input height.
+fn bicubic_filters(source: usize, target: usize) -> (u32, impl Iterator<Item = (usize, impl Iterator<Item = i64>)>) {
     let ratio = source as f64 / target as f64;
     let radius = ratio.max(1.0);
-    let mut output = vec![0; outer * target * stride];
-    let mut weights = Vec::new();
-    let mut ranges = Vec::with_capacity(target);
-    for index in 0..target {
-        let center = (index as f64 + 0.5) * ratio;
+    let weights = move |center: f64| {
         let start = (center - 2.0 * radius + 0.5) as usize;
         let end = ((center + 2.0 * radius + 0.5) as usize).min(source);
-        let offset = weights.len();
-        for position in start..end {
+        let taps = (start..end).map(move |position| {
             let distance = (position as f64 + 0.5 - center).abs() / radius;
-            weights.push(if distance < 1.0 {
+            if distance < 1.0 {
                 1.0 + distance * distance * (1.5 * distance - 2.5)
             } else {
                 -0.5 * (distance - 1.0) * (distance - 2.0).powi(2)
-            });
-        }
+            }
+        });
+        (start, taps)
+    };
 
-        let total = weights[offset..].iter().sum::<f64>();
-        for weight in &mut weights[offset..] {
-            *weight /= total;
-        }
-        ranges.push((start, offset..weights.len()));
+    // PyTorch selects one precision for the entire axis. Normalize at the edges before finding the largest
+    // coefficient that must fit in a signed 16-bit integer.
+    let mut maximum = 0f64;
+    let mut filters = Vec::with_capacity(target);
+    for index in 0..target {
+        let center = (index as f64 + 0.5) * ratio;
+        let (_, taps) = weights(center);
+        let (total, peak) = taps.fold((0.0, 0f64), |(sum, peak), tap| (sum + tap, peak.max(tap)));
+        maximum = maximum.max(peak / total);
+        filters.push((center, total));
     }
 
-    // PyTorch chooses one fixed-point precision per axis that fits the strongest coefficient in a signed
-    // 16-bit integer. Quantizing before filtering matters even for ordinary two- and four-tap kernels.
-    let maximum = weights.iter().copied().fold(0.0, f64::max);
     let mut bits = 0;
     while bits < 22 && (maximum * (2 << bits) as f64).round() <= i16::MAX as f64 {
         bits += 1;
     }
-    let weights = weights.into_iter().map(|w| (w * (1 << bits) as f64).round() as i64).collect::<Vec<_>>();
-    for row in 0..outer {
-        for (index, (start, range)) in ranges.iter().enumerate() {
-            for channel in 0..stride {
-                let offset = (row * source + start) * stride + channel;
-                let sum = weights[range.clone()]
-                    .iter()
-                    .enumerate()
-                    .map(|(position, weight)| weight * pixels[offset + position * stride] as i64)
-                    .sum::<i64>();
-                let rounded = (sum + (1 << (bits - 1))) >> bits;
-                output[(row * target + index) * stride + channel] = rounded.clamp(0, 255) as u8;
+
+    let filters = filters.into_iter().map(move |(center, total)| {
+        let (start, taps) = weights(center);
+        (start, taps.map(move |weight| (weight / total * (1 << bits) as f64).round() as i64))
+    });
+    (bits, filters)
+}
+
+/// Resizes interleaved RGB pixels, rounding to bytes between the horizontal and vertical passes.
+fn resize(width: usize, height: usize, pixels: &[u8], target_width: usize, target_height: usize) -> Vec<u8> {
+    if width == target_width && height == target_height {
+        return pixels.to_vec();
+    }
+
+    // Every source row uses the same horizontal coefficients. A vertical coefficient is needed only once,
+    // so generate it as its row enters the sum.
+    let (horizontal_bits, horizontal) = bicubic_filters(width, target_width);
+    let horizontal = horizontal.map(|(start, weights)| (start, weights.collect::<Vec<_>>())).collect::<Vec<_>>();
+    let (vertical_bits, vertical) = bicubic_filters(height, target_height);
+    let round = |sum: i64, bits: u32| ((sum + (1 << (bits - 1))) >> bits).clamp(0, 255) as u8;
+
+    let pixels = pixels.as_chunks::<3>().0;
+    let filter_row = |position: usize, row: &mut [u8]| {
+        let source = &pixels[position * width..][..width];
+        for (pixel, (offset, taps)) in row.as_chunks_mut::<3>().0.iter_mut().zip(&horizontal) {
+            let mut rgb = [0i64; 3];
+            for (sample, tap) in source[*offset..].iter().zip(taps) {
+                for channel in 0..3 {
+                    rgb[channel] += sample[channel] as i64 * tap;
+                }
+            }
+            *pixel = rgb.map(|sum| round(sum, horizontal_bits));
+        }
+    };
+
+    // Adjacent vertical filters overlap. Cache one filter's worth of horizontally resized rows, capped at
+    // the output height. On extremely tall inputs, recompute any evicted rows that the next filter needs.
+    let stride = target_width * 3;
+    let rows = (4 * height.div_ceil(target_height)).min(height).min(target_height);
+    let mut cache = vec![(usize::MAX, vec![0u8; stride]); rows];
+    let mut sums = vec![0i64; stride];
+    let mut output = Vec::with_capacity(target_height * stride);
+    for (start, weights) in vertical {
+        sums.fill(0);
+        for (position, weight) in (start..).zip(weights) {
+            let (cached, row) = &mut cache[position % rows];
+            if *cached != position {
+                filter_row(position, row);
+                *cached = position;
+            }
+
+            for (sum, byte) in sums.iter_mut().zip(row) {
+                *sum += weight * *byte as i64;
             }
         }
+        output.extend(sums.iter().map(|&sum| round(sum, vertical_bits)));
     }
     output
 }
@@ -540,12 +575,16 @@ mod tests {
 
     #[test]
     fn test_gemma_4_image_pixels() {
-        // FNV-1a fingerprints of the complete PyTorch 2.13.0 antialiased bicubic RGB outputs, for both
-        // upsampling and downsampling to the same 5 × 11 token grid.
-        for (width, height, expected) in [(4, 2, 0x835805c0cccda121), (600, 300, 0xbb6237d5ac83c09f)] {
+        // FNV-1a fingerprints of the complete PyTorch 2.13.0 antialiased bicubic RGB outputs. The last
+        // image expands horizontally and shrinks vertically, reusing rows across many cache wraps.
+        for (width, height, shape, expected) in [
+            (4, 2, [240, 528, 3], 0x835805c0cccda121),
+            (600, 300, [240, 528, 3], 0xbb6237d5ac83c09f),
+            (5, 16423, [3360, 48, 3], 0x16a0360c633be21e),
+        ] {
             let bytes = (0..width * height * 3).map(|index| (index * 11) as u8).collect::<Vec<_>>();
             let image = Gemma4Image::from_rgb(width, height, &bytes, 70).unwrap();
-            assert_eq!(image.pixels().r#type().as_ref(), &ArrayType::new_static(DataType::F32, [240, 528, 3]));
+            assert_eq!(image.pixels().r#type().as_ref(), &ArrayType::new_static(DataType::F32, shape));
             let fingerprint =
                 image.pixels().elements::<f32>().unwrap().iter().fold(0xcbf29ce484222325u64, |hash, v| {
                     (hash ^ (v * 255.0).round() as u64).wrapping_mul(0x100000001b3)
@@ -678,5 +717,19 @@ mod tests {
         assert_eq!(&red[..width], &blue[..width]);
         assert_ne!(&red[2 * width..3 * width], &blue[2 * width..3 * width]);
         assert_eq!(&red[3 * width..], &blue[3 * width..]);
+    }
+
+    #[test]
+    fn test_resize() {
+        // Both vertical filters span more rows than the cache can hold. The expected bytes come from
+        // filtering the whole image horizontally before applying the vertical filters.
+        let bytes = (0..3 * 19 * 3).map(|index| (index * 11) as u8).collect::<Vec<_>>();
+        assert_eq!(
+            resize(3, 19, &bytes, 4, 2),
+            [
+                120, 133, 115, 124, 130, 131, 127, 120, 134, 125, 112, 122, 124, 117, 128, 134, 125, 116, 135, 130,
+                122, 125, 129, 141
+            ],
+        );
     }
 }

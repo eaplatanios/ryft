@@ -77,6 +77,9 @@ For example, the [kernel benchmarks](../crates/ryft-kernels/tools/benchmarks/USA
 
 ## Guides and Runnable Examples
 
+Keep runnable Cargo examples in `crates/ryft/examples/<area>/`. Register them in `crates/ryft/Cargo.toml` with
+the area as the target name prefix (e.g., `models_inkling_2_import`). Link to that example from the owning crate.
+
 Use a guide to carry a task across APIs. Start from a result the reader can check. Follow a concrete value through
 each consequential step, introduce the next abstraction when it solves a problem, and show how to recover from a
 likely mistake. Link to rustdoc for the complete API contract.

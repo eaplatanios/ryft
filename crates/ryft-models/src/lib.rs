@@ -49,6 +49,7 @@
 //! inside a transformation to differentiate or compile the same [layers] and [scoring] functions. Keep a cache
 //! with the weights that produced it. After an optimizer update, recompute the prefix before resuming generation.
 
+mod attention;
 pub mod errors;
 pub mod experts;
 pub mod gemma;

@@ -157,15 +157,6 @@ where
         Ok(())
     }
 
-    /// Computes the absolute positions of the keys in a local ring before a chunk is appended. A negative
-    /// position marks a slot that has never been written.
-    pub(super) fn positions(&self, batch: usize, extent: usize) -> Result<V, ProgramError> {
-        let latest = Sub::sub(&self.lengths, &self.lengths.fill_like(1i32)?)?.broadcast_to([batch, extent])?;
-        let distance = Sub::sub(&latest, &latest.iota_like(1, DataType::I32)?)?;
-        let modulus = distance.fill_like(extent as i32)?;
-        Sub::sub(&latest, &Rem::rem(&Add::add(&distance, &modulus)?, &modulus)?)
-    }
-
     /// Computes each write slot. The global history also works as a ring because positions cannot exceed capacity.
     pub(super) fn slots(
         &self,

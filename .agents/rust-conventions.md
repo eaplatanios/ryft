@@ -129,6 +129,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   data of a value or descriptor (e.g., `ArrayTypePayload`) and `payload` for a named field holding it. Payloads may use
   copy-on-write updates while preserving value semantics. Status enums such as `TracerState` also appropriately use
   `State`.
+- In `ryft-models`, name parent modules after model families (e.g., `inkling` and `gemma`). Throughout the workspace,
+  separate model versions in snake case names (e.g., `inkling_2` and `gemma_4`), including experiment modules, Cargo
+  targets, tests and environment variables. Preserve external spellings in checkpoint formats and URLs.
 - Write numeric type suffixes without a separating underscore (e.g., `0f32`, `1.0f64`, and `2usize`, instead of `0_f32`,
   `1.0_f64`, or `2_usize`). Keep underscores used as digit separators where useful.
 - Name types and functions after the values they handle or the work they do (e.g., `XlaArrayHandler`). Use `parameter`

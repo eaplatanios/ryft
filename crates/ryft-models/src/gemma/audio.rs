@@ -337,7 +337,7 @@ where
     fn forward(&self, input: &V, compute_type: DataType) -> Result<V, ProgramError> {
         let state = normalize(input, &self.before, compute_type)?;
         let state = self.expand.forward(&state, compute_type)?;
-        let state = self.contract.forward(&Mul::mul(&state, &state.logistic()?)?, compute_type)?;
+        let state = self.contract.forward(&silu(&state)?, compute_type)?;
         Add::add(input, &scale(&normalize(&state, &self.after, compute_type)?, 0.5)?)
     }
 }
@@ -375,9 +375,13 @@ where
         let shape = static_shape(input)?;
         let (time, hidden) = (shape[0], shape[1]);
         let state = rms_norm(input, Some(&self.before.convert_element_type(compute_type)?), 1e-6)?;
-        let state = self.start.forward(&state, compute_type)?;
+
+        // Round the GLU product once before the depthwise convolution. The sigmoid stays in single precision.
+        let state = self.start.forward(&state, compute_type)?.convert_element_type(DataType::F32)?;
         let gate = state.slice_axis(1, hidden, 2 * hidden, 1)?.logistic()?;
-        let state = Mul::mul(&state.slice_axis(1, 0, hidden, 1)?, &gate)?.convert_element_type(DataType::F32)?;
+        let state = Mul::mul(&state.slice_axis(1, 0, hidden, 1)?, &gate)?
+            .convert_element_type(compute_type)?
+            .convert_element_type(DataType::F32)?;
 
         // Checkpoint taps run from oldest to newest. Accumulate the depthwise product in single precision.
         let zero = state.index_axis(0, 0, false)?.index_axis(0, 0, false)?.zero_like()?;
@@ -395,7 +399,7 @@ where
         }
 
         let state = normalize(&convolved.convert_element_type(compute_type)?, &self.after, compute_type)?;
-        let output = self.end.forward(&Mul::mul(&state, &state.logistic()?)?, compute_type)?;
+        let output = self.end.forward(&silu(&state)?, compute_type)?;
         Add::add(input, &output)
     }
 }
@@ -452,8 +456,13 @@ where
         let query = self.query.forward(input, compute_type)?.convert_element_type(DataType::F32)?;
         let query =
             query.pad(&context.zero, &[0; 2], &[padded, 0], &[0; 2])?.reshape([blocks, 12, heads, head_size])?;
+
+        // The learned gain is the softplus rounded to the parameter precision before scaling the F32 query.
         let gain = self.scale.convert_element_type(compute_type)?.convert_element_type(DataType::F32)?;
-        let gain = gain.log_add_exp(&gain.zero_like()?)?;
+        let gain = gain
+            .log_add_exp(&gain.zero_like()?)?
+            .convert_element_type(compute_type)?
+            .convert_element_type(DataType::F32)?;
         let query = Mul::mul(&scale(&query, 1.0 / ((head_size as f64).sqrt() * LN_2))?, &gain)?;
 
         let windows = |projection: &Gemma4ClippedLinear<V>| {
@@ -519,10 +528,15 @@ where
             .index_axis(0, 0, false)?
             .convert_element_type(DataType::F32)?
             .zero_like()?;
+
+        // The reference stores the inverse timescales at model precision. Round them before multiplying by
+        // the distance so the trigonometric functions also see the rounded angles.
+        let compute_type = input.r#type().as_array_type()?.data_type();
         let grid = zero.broadcast_to([13, half])?;
         let distances = Sub::sub(&grid.fill_like(12f32)?, &grid.iota_like(0, DataType::F32)?)?;
         let frequencies = scale(&grid.iota_like(1, DataType::F32)?, -10000f64.ln() / (half - 1) as f64)?.exp()?;
-        let angle = Mul::mul(&distances, &frequencies)?;
+        let angle =
+            Mul::mul(&distances.convert_element_type(compute_type)?, &frequencies.convert_element_type(compute_type)?)?;
         let positions = angle.sin()?.concatenate_with([&angle.cos()?], 1)?;
 
         // A block's first 12 keys come from the previous block. The first block has none. The padded final
@@ -544,6 +558,12 @@ where
 /// Names the weight matrix or vector of an audio component.
 fn parameter(prefix: &str, name: &str, shape: &[usize]) -> ArraySpecification {
     ArraySpecification::new(format!("{prefix}.{name}.weight"), ArrayType::new_static(DataType::F32, shape.to_vec()))
+}
+
+/// Computes SiLU in single precision. The following projection rounds the product to the compute type.
+fn silu<V: ArrayOperations>(input: &V) -> Result<V, ProgramError> {
+    let input = input.convert_element_type(DataType::F32)?;
+    Mul::mul(&input, &input.logistic()?)
 }
 
 /// Applies the release's clipping before RMS normalization and rounds the result to the working precision.
@@ -726,6 +746,11 @@ mod tests {
             assert!((values[index] - expected).abs() < 2e-5, "{index}: {}", values[index]);
         }
 
+        // The same Transformers model in BF16. These channels distinguish rounding the GLU and SiLU
+        // outputs from rounding their sigmoid first, and check the precision of the attention gain.
+        let narrow = encoder.encode(&features, DataType::BF16).unwrap().to_f64s();
+        assert_eq!([narrow[8], narrow[18], narrow[34]], [0.419921875, -0.0634765625, -0.04736328125]);
+
         let gradients = differentiate_at(encoder)
             .with_captures(features)
             .gradient(|encoder, features| encoder.encode(&features, DataType::F32)?.reduce(&[0, 1], ReductionKind::Sum))
@@ -787,5 +812,13 @@ mod tests {
         let width = configuration.vocabulary_size();
         assert_eq!(&silence[..width], &pulse[..width]);
         assert_ne!(&silence[2 * width..], &pulse[2 * width..]);
+    }
+
+    #[test]
+    fn test_audio_context_new() {
+        // Transformers 5.14.1 with BF16 buffers, width eight and relative distances 12 and 11.
+        let input = Array::matrix(1, 8, vec![0f32; 8]).unwrap().converted_to(DataType::BF16).unwrap();
+        let positions = AudioContext::new(&input).unwrap().positions.to_f64s();
+        assert_eq!([positions[5], positions[9]], [0.8515625, 0.490234375]);
     }
 }

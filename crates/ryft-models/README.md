@@ -133,13 +133,19 @@ count when constructing the conversation. Encode the media and insert its featur
 `Gemma4Media::pack` prepares the padding identifiers and visual groups for Gemma. Keep mutually visible patches
 in a single prefill chunk. For Inkling, use `sequences::insert_features` with normalized token embeddings.
 Pass the result to `model.hidden_states_with_taps(&inputs, Some(&embeddings), taps)` for scoring or drafting.
-Pass `&[]` for `taps` when you need only the final states.
+Pass `&[]` for `taps` when you need only the final states. For cached text decoding, use
+`model.extend_with_taps(&tokens, &active, &cache, configuration.drafter_taps())`. Accumulate the active states
+of each tap in order to reuse the prefix for drafting. The released drafters require 48 target visits.
 
 Load a matched Inkling drafter or Gemma IT assistant from its separate checkpoint. The caller owns sampling,
 acceptance and recovery after a rejected draft. Gemma import currently targets floating-point Safetensors.
-GGUF and quantized Gemma containers need their own conversion. Full-sequence attention can use quadratic
-memory. Cache extension uses contiguous arrays and bounded local histories. Account for backend temporaries and
-retained values during differentiation when sizing a batch.
+GGUF and quantized Gemma containers need their own conversion.
+
+Both text decoders compute attention in blocks of up to 128 queries. Each block normalizes over all eligible
+keys, including later patches in the same bidirectional visual group. Global attention still takes quadratic
+work. Account for backend temporaries and blocks retained during differentiation when sizing a batch.
+Cache extension uses contiguous arrays and bounded local histories. Gemma image resizing caches at most one
+output image's worth of horizontally filtered rows, even for very tall inputs.
 
 [decoder]: https://docs.rs/crate/ryft-models/latest/source/src/inkling/decoder/mod.rs
 [experiments]:

@@ -108,18 +108,22 @@ where
         // Only the unbiased scores of the selected experts carry gradients. Sum them in expert order so that
         // compact routing agrees with the dense reference even when the router bias changes their ranking.
         let router = self.router.convert_element_type(compute_type)?;
-        let scores = linear(&input, &router, DataType::F32, DataType::F32)?.logistic()?;
+        let logits = linear(&input, &router, DataType::F32, DataType::F32)?;
+        let scores = logits.logistic()?;
         let (_, indices) = Add::add(&scores, &self.router_bias.reshape([1, experts])?)?.top_k(selected, 1)?;
         let indices = V::sort(&[indices], 1, SortDirection::Ascending)?.remove(0);
-        let selected_scores = selected_scores(&scores, &indices)?;
-        let total = selected_scores.reduce(&[1], ReductionKind::Sum)?.reshape([tokens, 1])?;
+        let logits = selected_scores(&logits, &indices)?;
+        let scores = logits.logistic()?;
+        let total = scores.reduce(&[1], ReductionKind::Sum)?.reshape([tokens, 1])?;
 
-        // If all selected sigmoid scores underflow to zero, give each of those experts equal weight. Avoid a
-        // division by zero even on the unselected branch so the backward pass stays finite.
-        let empty = total.equal(&total.zero_like()?)?;
-        let numerator = empty.select(&selected_scores.one_like()?, &selected_scores)?;
-        let denominator = empty.select(&total.fill_like(selected as f32)?, &total)?;
-        let routing = scale(&Div::div(&numerator, &denominator)?, configuration.route_scale())?;
+        // Differentiating the quotient can underflow its squared denominator or overflow the gradient
+        // with respect to a tiny score. In this range sigmoid(x) rounds to exp(x), so use softmax directly
+        // on the logits. If every score underflowed, equal logits give the uniform fallback.
+        let tiny = total.less_than(&total.fill_like(f32::MIN_POSITIVE.sqrt())?)?;
+        let denominator = tiny.select(&total.one_like()?, &total)?;
+        let logits = total.equal(&total.zero_like()?)?.select(&logits.zero_like()?, &logits)?;
+        let weights = tiny.select(&logits.softmax(1)?, &Div::div(&scores, &denominator)?)?;
+        let routing = scale(&weights, configuration.route_scale())?;
 
         let weights = diagnostics
             .then(|| {
@@ -490,7 +494,7 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ConvertElementType, FillLike, ZeroLike};
+    use ryft_core::{Array, ConvertElementType, FillLike, Reshape, Slice, ZeroLike, differentiate_at};
 
     use crate::FloatingExpertProjector;
     use crate::inkling::decoder::Inkling2Decoder;
@@ -524,6 +528,32 @@ mod tests {
         let (output, routing) = experts.forward(&configuration, &projector, (0, 0), &input, &active, true).unwrap();
         assert_eq!(routing, Some(Array::matrix(1, 4, vec![0.0f32, 4.0, 0.0, 4.0]).unwrap()));
         assert!(output.elements::<f32>().unwrap().iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn test_inkling_2_experts_forward_tiny_routing_scores() {
+        // Both selected logits are -88. Their sigmoid scores are positive, but the square of their sum
+        // underflows in f32. Each route has weight 4 with derivatives +2 and -2 for the two logits.
+        let configuration = test_configuration();
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let mut decoder = test_decoder(&configuration);
+        let experts = &mut decoder.layers[0].experts;
+        experts.router = experts.router.fill_like(-88.0f32 / 32.0).unwrap();
+        experts.router_bias = Array::vector(vec![0.0f32, 1.0, 0.0, 2.0]).unwrap();
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 1, 32]), &[1.0f32; 32]).unwrap();
+        let active = Array::matrix(1, 1, vec![true]).unwrap();
+        let (weight, gradients) = differentiate_at(experts.clone())
+            .with_captures((input, active))
+            .value_and_gradient(|experts, (input, active)| {
+                let (_, routing) = experts.forward(&configuration, &projector, (0, 0), &input, &active, true)?;
+                routing.unwrap().slice_axis(1, 1, 2, 1)?.reshape([])
+            })
+            .unwrap();
+        assert_eq!(weight.elements::<f32>().unwrap(), vec![4.0]);
+        let gradients = gradients.router.elements::<f32>().unwrap();
+        for (actual, expected) in gradients.iter().step_by(32).zip([0.0, 2.0, 0.0, -2.0]) {
+            assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+        }
     }
 
     #[test]

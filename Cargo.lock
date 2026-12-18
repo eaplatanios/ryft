@@ -1889,6 +1889,7 @@ dependencies = [
  "ryft-triton",
  "ryft-xla",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

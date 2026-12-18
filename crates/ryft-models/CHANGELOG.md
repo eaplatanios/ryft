@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use `Inkling2Model::extend_with_taps` to retain drafter inputs while advancing the target cache.
 - Initial release.
 - Added Inkling 2 Small and Small `MXFP8` alongside Mini, and Gemma 4 E2B, E4B, 12B Unified, 26B-A4B and 31B.
 - Added incremental decoding, selected predictions, tiled log probabilities, media encoders and companion models.
@@ -17,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Compute text decoder attention in query blocks and stream Gemma image resizing to reduce peak memory.
 - Import model components from `ryft_models::inkling` or `ryft_models::gemma`. Versioned functions include
   `export_inkling_2_decoder` and `export_gemma_4_decoder`. The `ryft` package now owns the
   `models_inkling_2_import` example.
@@ -33,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Preserve small log probabilities and gradients for dominant predictions. Exclude ignored logits before computing loss.
+- Keep Inkling router gradients finite for tiny scores and exclude inactive routes from block-scaled weight gradients.
+- Match Gemma audio rounding in BF16 and isolate padded embedding rows from valid predictions.
+- Resolve added start tokens and respect added-token matching order in the Hugging Face tokenizer.
 - Keep block-scaled rounding streams distinct across steps and layer visits. Resuming block-scaled training
   requires a checkpoint that identifies the rounding scheme.
 - Exclude padding from expert routing and Gemma embedding lookup gradients. Reject incompatible assistant caches.

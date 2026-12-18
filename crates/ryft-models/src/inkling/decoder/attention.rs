@@ -391,52 +391,53 @@ where
         };
         let key = key.convert_element_type(DataType::F32)?;
         let value = value.convert_element_type(DataType::F32)?;
-        let key_count = static_shape(&key)?[1];
-
-        // Scores have shape `[batch, key_value_heads, group, query, key]`, with the query heads of one key and value
-        // head forming a group.
         let query = query.reshape([batch, length, key_value_heads, group_size, head_size])?;
-        let scores = scale(&V::einsum("btkgd,bskd->bkgts", [&query, &key])?, 1.0 / (head_size as f64).sqrt())?;
-
-        // Project once per relative distance before gathering the required scores. A lookup of the vectors
-        // themselves would allocate a relative feature vector for every pair of query and key positions.
-        let table = rounded(&self.relative_table)?.slice_axis(1, 0, masks.table_extent, 1)?;
-        let relative_scores = rounded(&V::einsum("btnr,rs->btns", [&relative, &table])?)?;
+        let window = local.then(|| configuration.local_window_size());
+        let extent = configuration.relative_extent().min(static_shape(&key)?[1]);
+        let table = rounded(&self.relative_table)?.slice_axis(1, 0, extent, 1)?;
         let dimensions =
             GatherDimensionNumbers::new(vec![2], vec![3], vec![3]).with_batching_dimensions(vec![(0, 0), (1, 1)]);
-        let relative_scores = relative_scores.gather(
-            &masks.distances.reshape([batch, length, key_count, 1])?,
-            &dimensions,
-            &[1, 1, heads, 1],
-            &GatherOptions::new(),
-        )?;
-        let relative_scores = Mul::mul(&relative_scores, &masks.in_band)?.transpose([0, 2, 1, 3])?.reshape([
-            batch,
-            key_value_heads,
-            group_size,
-            length,
-            key_count,
-        ])?;
-        let scores = Add::add(&scores, &relative_scores)?;
+        let context = masks.attention.attend(&query, &key, &value, window, |rows, scores, distances, visible| {
+            let length = rows.len();
+            let key_count = static_shape(&distances)?[2];
+            let scores = scale(&scores, 1.0 / (head_size as f64).sqrt())?;
 
-        // The sink is one additional key that is visible to every query and has a zero value.
-        let sink = sink.reshape([batch, length, key_value_heads, group_size, 1])?.transpose([0, 2, 3, 1, 4])?;
-        let visible = if local { &masks.local } else { &masks.global };
-        let visible = visible.reshape([batch, 1, 1, length, key_count])?.broadcast_to([
-            batch,
-            key_value_heads,
-            group_size,
-            length,
-            key_count,
-        ])?;
-        let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
-        let weights = scores
-            .concatenate_with([&sink], 4)?
-            .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
-            .slice_axis(4, 0, key_count, 1)?;
+            // Project once per relative distance before gathering scores. Only visible keys at distances
+            // below the extent have a relative contribution. Clipping also keeps masked reads in bounds.
+            let relative = relative.slice_axis(1, rows.start, rows.end, 1)?;
+            let relative = rounded(&V::einsum("btnr,rs->btns", [&relative, &table])?)?;
+            let in_band = distances
+                .less_than(&distances.fill_like(extent as i32)?)?
+                .convert_element_type(DataType::F32)?
+                .reshape([batch, length, 1, key_count])?;
+            let indices = distances.clamp(&distances.zero_like()?, &distances.fill_like((extent - 1) as i32)?)?;
+            let relative = relative.gather(
+                &indices.reshape([batch, length, key_count, 1])?,
+                &dimensions,
+                &[1, 1, heads, 1],
+                &GatherOptions::new(),
+            )?;
+            let relative = Mul::mul(&relative, &in_band)?.transpose([0, 2, 1, 3])?.reshape([
+                batch,
+                key_value_heads,
+                group_size,
+                length,
+                key_count,
+            ])?;
+            let scores = Add::add(&scores, &relative)?;
 
-        let context =
-            V::einsum("bkgts,bskd->btkgd", [&weights, &value])?.reshape([batch, length, heads * head_size])?;
+            // Include the learned sink exactly once per query. Its value is zero.
+            let sink = sink
+                .slice_axis(1, rows.start, rows.end, 1)?
+                .reshape([batch, length, key_value_heads, group_size, 1])?
+                .transpose([0, 2, 3, 1, 4])?;
+            let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
+            scores
+                .concatenate_with([&sink], 4)?
+                .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
+                .slice_axis(4, 0, key_count, 1)
+        })?;
+        let context = context.reshape([batch, length, heads * head_size])?;
         let context = Mul::mul(&context, &gate.logistic()?)?;
         let output = project(&context, &self.output)?;
         Mul::mul(&output, &masks.valid.convert_element_type(compute_type)?)

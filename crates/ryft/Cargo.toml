@@ -48,6 +48,7 @@ ryft-xla = { workspace = true, optional = true }
 [dev-dependencies]
 ryft-models.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [features]
 default = ["xla", "checkpoints", "optimizers"]
@@ -88,6 +89,11 @@ triton = ["dep:ryft-triton"]
 name = "checkpoints_hugging_face"
 path = "examples/checkpoints/hugging_face.rs"
 required-features = ["checkpoints"]
+
+[[example]]
+name = "checkpoints_timing"
+path = "examples/checkpoints/timing.rs"
+required-features = ["zarr"]
 
 [[example]]
 name = "kernels_cutile"

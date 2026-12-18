@@ -30,6 +30,16 @@ impl Inkling2Configuration {
     pub fn drafter_taps(&self) -> &'static [usize] {
         if self.r#loop().is_some() { &[5, 23, 41, 48] } else { &[5, 11, 17, 23, 29, 35, 41, 48] }
     }
+
+    /// The last tap must read the normalized output, even when a custom schedule reaches visit 48 mid-loop.
+    fn validate_drafter_target(&self) -> Result<(), String> {
+        let repeats = self.r#loop().map_or(0, |core| (core.core_end() - core.core_start()) * (core.pass_count() - 1));
+        let visits = self.layer_count() + repeats;
+        if visits != 48 {
+            return Err(format!("the Inkling 2 drafter requires 48 target visits but got {visits}"));
+        }
+        Ok(())
+    }
 }
 
 /// Parameters of a drafter paired with an [`Inkling2Decoder`]. Load them with [`Inkling2Importer::import_drafter`].
@@ -178,6 +188,9 @@ impl Inkling2Importer {
         checkpoint: &dyn ArrayCheckpoint,
         place: impl FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>,
     ) -> Result<Inkling2Drafter<P>, CheckpointError> {
+        self.configuration()
+            .validate_drafter_target()
+            .map_err(|message| CheckpointError::Import { message })?;
         import_parameters(
             Inkling2Drafter::specification(self.configuration()),
             &[""],
@@ -196,8 +209,10 @@ where
     ///
     /// Pass the [taps](Inkling2Configuration::drafter_taps) returned by
     /// [`hidden_states_with_taps`](crate::inkling::Inkling2Model::hidden_states_with_taps) for one non-empty,
-    /// contiguous, unpadded prefix per row, starting at position zero. The `anchor` of shape `[batch]` is the
-    /// token sampled from the last target prediction. It has not yet been appended to the prefix.
+    /// contiguous, unpadded prefix per row, starting at position zero. For cached decoding, accumulate the
+    /// taps returned by [`extend_with_taps`](crate::inkling::Inkling2Model::extend_with_taps) instead.
+    /// The `anchor` of shape `[batch]` is the token sampled from the last target prediction. It has not yet
+    /// been appended to the prefix.
     ///
     /// For each zero-based step, `select` receives `f32` logits of shape `[batch, usable_vocabulary]` and returns
     /// one `i32` token identifier per row. During training it can return the label. During inference the caller
@@ -217,6 +232,7 @@ where
         anchor: &V,
         mut select: impl FnMut(usize, &V) -> Result<V, ProgramError>,
     ) -> Result<V, ProgramError> {
+        target.validate_drafter_target().map_err(|message| ProgramError::InvalidArgument { message })?;
         let compute = target.compute_type();
         let width = target.hidden_size();
         let rank = width.min(256);
@@ -404,7 +420,7 @@ mod tests {
     use ryft_checkpoints::{SafetensorsCheckpoint, write_safetensors};
     use ryft_core::{Parameterized, Reshape, Slice, differentiate_at};
 
-    use crate::inkling::tests::{test_configuration, test_configuration_with_passes, test_inputs};
+    use crate::inkling::tests::{test_configuration_with_passes, test_configuration_with_schedule, test_inputs};
 
     use super::*;
 
@@ -454,7 +470,7 @@ mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_inkling_2_importer_import_drafter() {
-        let importer = Inkling2Importer::new(test_configuration());
+        let importer = Inkling2Importer::new(test_configuration_with_passes(11));
         let specification = Inkling2Drafter::specification(importer.configuration());
         let mut arrays = specification
             .parameters()
@@ -470,6 +486,14 @@ mod tests {
             assert_eq!(value, &stored.converted_to(DataType::F32).unwrap());
         }
 
+        // A longer traversal still has a state at visit 48, but it is an intermediate residual.
+        let longer = Inkling2Importer::new(test_configuration_with_passes(12));
+        assert!(matches!(
+            longer.import_drafter::<Array>(&checkpoint(&arrays), |_, _| panic!()),
+            Err(CheckpointError::Import { message })
+                if message == "the Inkling 2 drafter requires 48 target visits but got 52",
+        ));
+
         // Catch a mismatch at the end of the checkpoint before any parameter reaches the destination.
         arrays.last_mut().unwrap().1 = Array::scalar(0.0f32).unwrap();
         assert!(matches!(
@@ -482,7 +506,7 @@ mod tests {
 
     #[test]
     fn test_inkling_2_drafter_draft() {
-        let target = test_configuration();
+        let target = test_configuration_with_passes(11);
         let decoder = Inkling2Decoder::specification(&target).map_parameters(parameter).unwrap();
         let drafter = Inkling2Drafter::specification(&target).map_parameters(parameter).unwrap();
         let anchor = Array::vector(vec![2i32]).unwrap();
@@ -560,7 +584,7 @@ mod tests {
 
     #[test]
     fn test_inkling_2_drafter_draft_small() {
-        let target = test_configuration_with_passes(1).with_compute_type(DataType::BF16);
+        let target = test_configuration_with_schedule(48, 1).with_compute_type(DataType::BF16);
         let decoder = Inkling2Decoder::specification(&target).map_parameters(parameter).unwrap();
         let drafter = Inkling2Drafter::specification(&target).map_parameters(parameter).unwrap();
         let anchor = Array::vector(vec![2i32]).unwrap();

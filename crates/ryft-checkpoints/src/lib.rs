@@ -101,8 +101,9 @@
 //! To save a training configuration alongside `state`, pair each value with a [`CheckpointableSaver`] in
 //! [`Checkpointables`] and call [`Context::save_checkpointables`]. Use [`Context::handler`] for the model and
 //! [`JsonHandler`] for the configuration. To restore one value, look up its name with [`checkpointables_metadata`] and
-//! pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`]. If every entry has its own handler,
-//! [`Context::without_handler`] lets you omit the default.
+//! pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`]. Use [`Context::load_checkpointables`] to
+//! read a group in one call. If every entry has its own handler, [`Context::without_handler`] lets you omit the
+//! default.
 //!
 //! To resume reading a dataset without reopening connections, implement [`StatefulCheckpointable`] on your data loader.
 //! Use [`StatefulHandler::PerProcess`] if each process reads a different shard or [`StatefulHandler::Replicated`] if
@@ -133,9 +134,19 @@
 //! save succeeded. A timeout leaves the worker running. Dropping the response waits for the worker and discards its
 //! result.
 //!
-//! [`Checkpointer::load_async`] also returns an [`AsyncResponse`]. With [`Checkpointer::save_async`], the checkpointer
-//! manages the worker so it can update the step history. Call [`Checkpointer::wait`] to collect the result. Deleting a
-//! checkpoint and saving several named values together are synchronous.
+//! For several named values, move their handlers and data into [`OwnedCheckpointables`] and call
+//! [`Context::save_checkpointables_async`]. Pass a tuple of requests to [`Context::load_checkpointables_async`]
+//! to read the entries from one checkpoint.
+//!
+//! A [`Checkpointer`] keeps the worker for [saves](Checkpointer::save_async) and
+//! [deletions](Checkpointer::delete_async) so it can update the history. Call [`Checkpointer::wait`] to
+//! collect the result. Background reads return their own [`AsyncResponse`]. You can request cancellation with
+//! [`AsyncResponse::cancel`] or [`Checkpointer::cancel`]. Always collect the result to find out whether a save
+//! published its checkpoint.
+//!
+//! Use [`Context::with_statistics`] to compare the time on the calling thread with the time until completion. If
+//! workers compete for host memory, share a [`MemoryLimits`] value across them. Each save, load or deletion has its own
+//! [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::operation_context`].
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase
@@ -154,10 +165,11 @@
 //! arrays on a regular chunk grid without OCDBT or sharded chunks.
 //!
 //! If several processes save one model together, give each process its role through [`MultiprocessingOptions`] and use
-//! a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. All processes must agree on the steps, global arrays and
-//! format options. With `XlaArrayHandler` they write disjoint ranges on shared file systems. On object stores they
-//! stream aligned Zarr chunks directly and stage other arrays. End the job after a distributed save fails because the
-//! processes can fall out of sync. See [`multiprocessing`] for the protocol.
+//! a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Offer the same steps on every process, including steps the
+//! primary might skip. The primary makes one decision using preemption notices from all participants. With
+//! `XlaArrayHandler`, writers fill disjoint ranges on shared file systems. On object stores they stream aligned Zarr
+//! chunks directly and stage other arrays. After losing a participant, stop the writers and restart with a fresh
+//! [attempt identifier](MultiprocessingOptions::with_attempt_id). See [`multiprocessing`] for the protocol.
 //!
 //! # Importing Released Weights
 //!
@@ -183,10 +195,12 @@ pub mod importers;
 pub mod loading;
 pub mod management;
 pub mod manifests;
+pub mod memory;
 pub mod metadata;
 pub mod multiprocessing;
 pub mod paths;
 pub mod saving;
+pub mod statistics;
 pub mod synchronization;
 
 #[cfg(feature = "safetensors")]
@@ -200,7 +214,7 @@ pub mod xla;
 
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
-pub use contexts::Context;
+pub use contexts::{CheckpointOperationContext, Context};
 pub use errors::CheckpointError;
 pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SeekableFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
@@ -209,19 +223,23 @@ pub use handlers::{
     JsonHandler, ParameterHandler, ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
-pub use loading::{checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata};
+pub use loading::{
+    CheckpointableLoads, checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata,
+};
 pub use management::{
     AnyPreservationPolicy, AnySavePolicy, BestN, Checkpointer, CheckpointerOptions, ContinuousCheckpointingPolicy,
-    EveryNSeconds, EveryNSteps, FixedIntervalPolicy, InitialSavePolicy, LatestN, MetricMode,
-    PreemptionCheckpointingPolicy, PreemptionSignal, PreservationPolicy, PreserveAll, RootMetadata,
-    SaveDecisionContext, SaveDecisionPolicy, SpecificStepsPolicy, StepMetadata,
+    CustomSteps, EveryNSeconds, EveryNSteps, EveryNStepsClosest, FixedIntervalPolicy, InitialSavePolicy,
+    LatestDuration, LatestN, MetricMode, PreemptionCheckpointingPolicy, PreemptionSignal, PreservationPolicy,
+    PreserveAll, RootMetadata, SaveDecisionContext, SaveDecisionPolicy, SpecificStepsPolicy, StepMetadata,
 };
 pub use manifests::{FileRecord, Manifest};
+pub use memory::MemoryLimits;
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
-pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
-pub use synchronization::AsyncResponse;
+pub use saving::{Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
+pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};
+pub use synchronization::{AsyncResponse, Cancellation};
 
 #[cfg(feature = "safetensors")]
 pub use safetensors::{
@@ -242,6 +260,7 @@ mod tests {
     use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
@@ -252,6 +271,9 @@ mod tests {
     /// records which threads write each file.
     #[derive(Debug, Default)]
     pub(crate) struct RecordingFileSystem {
+        /// Number of whole files requested, including checkpoint metadata.
+        whole_read_count: AtomicUsize,
+
         /// Byte ranges in the order the file system received the requests.
         reads: Mutex<Vec<(PathBuf, Range<u64>)>>,
 
@@ -285,6 +307,11 @@ mod tests {
         pub(crate) fn with_interrupted_removal(mut self, suffix: &'static str) -> Self {
             self.interrupted_removal = Mutex::new(Some(suffix));
             self
+        }
+
+        /// Returns the number of whole-file reads since the file system was created.
+        pub(crate) fn whole_read_count(&self) -> usize {
+            self.whole_read_count.load(Ordering::Relaxed)
         }
 
         /// Drains the log of byte range requests, including the path of each file.
@@ -345,6 +372,7 @@ mod tests {
         }
 
         fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
+            self.whole_read_count.fetch_add(1, Ordering::Relaxed);
             LocalFileSystem.read(path)
         }
 
@@ -357,20 +385,33 @@ mod tests {
             LocalFileSystem.size(path)
         }
 
-        fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
-            LocalFileSystem.write(path, bytes)?;
+        fn write(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            operation: &CheckpointOperationContext,
+        ) -> Result<(), CheckpointError> {
+            LocalFileSystem.write(path, bytes, operation)?;
             self.check_write(path)?;
             #[cfg(feature = "zarr")]
             self.writes.lock().unwrap().push((path.to_path_buf(), thread::current().id()));
             Ok(())
         }
 
-        fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
-            LocalFileSystem.writer(path)
+        fn writer(
+            &self,
+            path: &Path,
+            operation: &CheckpointOperationContext,
+        ) -> Result<Box<dyn FileWriter>, CheckpointError> {
+            LocalFileSystem.writer(path, operation)
         }
 
-        fn shared_writer(&self, path: &Path) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
-            LocalFileSystem.shared_writer(path)
+        fn shared_writer(
+            &self,
+            path: &Path,
+            operation: &CheckpointOperationContext,
+        ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
+            LocalFileSystem.shared_writer(path, operation)
         }
     }
 }
