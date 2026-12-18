@@ -232,7 +232,10 @@ pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{CheckpointOperationContext, Context};
 pub use errors::CheckpointError;
-pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SeekableFileWriter};
+pub use filesystems::{
+    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSystem,
+    SeekableFileWriter, StorageLocation,
+};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
@@ -353,6 +356,10 @@ mod tests {
             true
         }
 
+        fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
+            LocalFileSystem.storage_location(path)
+        }
+
         fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
             LocalFileSystem.exists(path)
         }
@@ -365,8 +372,8 @@ mod tests {
             LocalFileSystem.is_symlink(path)
         }
 
-        fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
-            LocalFileSystem.list(path)
+        fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+            LocalFileSystem.list(path, mode)
         }
 
         fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {

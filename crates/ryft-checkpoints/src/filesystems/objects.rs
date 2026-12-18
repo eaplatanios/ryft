@@ -9,7 +9,9 @@
 //! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
 //!
 //! Creating a directory only checks the path. The root always exists. For other paths, [`FileSystem::is_directory`]
-//! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children.
+//! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children. For staged
+//! saves and edits, [`ListingMode::Strict`] rejects keys that cannot round-trip through a child name and
+//! objects that share a key with a directory. This keeps copies from silently dropping files.
 //!
 //! Before removing or renaming a path, Ryft checks for an object at that exact key and collects all descendant keys,
 //! including those that listings skip. A failed listing leaves the store untouched. Ryft passes the keys to the store
@@ -25,6 +27,9 @@
 //! Editing a published checkpoint requires conditional writes. [`FileSystem::compare_and_swap`] passes the version
 //! and `ETag` from the same response that supplied the old metadata. If the provider cannot enforce that condition,
 //! the edit fails.
+//!
+//! Use the same [`Arc`] for all views of a store. [`FileSystem::storage_location`] includes the configured prefix
+//! and compares the identity of the shared client. Separate clients for the same bucket appear as distinct stores.
 //!
 //! # Concurrent Reads and Copies
 //!
@@ -66,7 +71,10 @@ use object_store::{
 };
 use tokio::runtime::{Builder, Handle, Runtime};
 
-use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_ranges, validate_range, validate_read_length};
+use crate::filesystems::{
+    DirectoryEntry, FileSystem, FileWriter, ListingMode, StorageLocation, buffer_range, read_ranges, validate_range,
+    validate_read_length,
+};
 use crate::memory::{Budget, Reservation};
 use crate::{CheckpointError, CheckpointOperationContext};
 
@@ -304,6 +312,11 @@ impl FileSystem for ObjectStoreFileSystem {
         false
     }
 
+    #[inline]
+    fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
+        Ok(StorageLocation::new(self.store.clone(), self.key(path)?.as_ref()))
+    }
+
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
         let key = self.key(path)?;
         self.block_on(self.path_exists(&key)).map_err(|error| self.error(path, error))
@@ -314,19 +327,51 @@ impl FileSystem for ObjectStoreFileSystem {
         self.block_on(self.directory_exists(&key)).map_err(|error| self.error(path, error))
     }
 
-    fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
+    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
         let key = self.key(path)?;
+        if mode == ListingMode::Strict
+            && self.block_on(self.object_exists(&key)).map_err(|error| self.error(path, error))?
+        {
+            return Err(CheckpointError::InvalidFile {
+                path: path.display().to_string(),
+                message: "an object and a directory share the same key".to_string(),
+            });
+        }
+
+        // One listing supplies the sizes of all chunks in this directory. Avoid a separate request for each chunk.
         let prefix = (!key.is_root()).then_some(&key);
         let listing = self.block_on(self.store.list_with_delimiter(prefix)).map_err(|error| self.error(path, error))?;
-        let mut names = listing
-            .common_prefixes
-            .iter()
-            .chain(listing.objects.iter().map(|object| &object.location))
-            .filter_map(|location| decode_name(location.filename()?))
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        Ok(names)
+        let directories = listing.common_prefixes.iter().map(|key| (key, None));
+        let files = listing.objects.iter().map(|object| (&object.location, Some(object.size)));
+        let mut children = Vec::with_capacity(listing.common_prefixes.len() + listing.objects.len());
+        for (location, size) in directories.chain(files) {
+            match location.filename().and_then(decode_name) {
+                Some(name) => children.push(DirectoryEntry::new(name, size)),
+                None if mode == ListingMode::Discovery => continue,
+                None => {
+                    return Err(CheckpointError::InvalidFile {
+                        path: path.display().to_string(),
+                        message: "an object key cannot be represented as a child name".to_string(),
+                    });
+                }
+            }
+        }
+
+        children.sort_by(|left, right| left.name().cmp(right.name()));
+
+        match mode {
+            ListingMode::Discovery => children.dedup_by(|left, right| left.name() == right.name()),
+            ListingMode::Strict => {
+                if let Some(pair) = children.windows(2).find(|pair| pair[0].name() == pair[1].name()) {
+                    return Err(CheckpointError::InvalidFile {
+                        path: path.join(pair[0].name()).display().to_string(),
+                        message: "an object and a directory share the same key".to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(children)
     }
 
     fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
@@ -733,6 +778,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_object_store_file_system_storage_location() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let prefixed = filesystem.clone().with_prefix("run").unwrap();
+        let other = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let source = filesystem.storage_location(Path::new("run/1")).unwrap();
+        assert!(source.is_ancestor_of(&prefixed.storage_location(Path::new("/1/state")).unwrap()));
+        assert!(!source.is_ancestor_of(&other.storage_location(Path::new("run/1/state")).unwrap()));
+    }
+
+    #[test]
     fn test_object_store_file_system_list() {
         check_file_system_list(&test_object_store_root());
     }
@@ -748,7 +803,14 @@ pub(crate) mod tests {
         let parent = ObjectPath::parse("run/%2E%2E").unwrap();
         filesystem.block_on(filesystem.store().put(&parent, PutPayload::default())).unwrap();
         assert_eq!(filesystem.is_directory(directory), Ok(true));
-        assert_eq!(filesystem.list(directory), Ok(Vec::new()));
+        assert_eq!(filesystem.list(directory, ListingMode::Discovery), Ok(Vec::new()));
+        assert_eq!(
+            filesystem.list(directory, ListingMode::Strict),
+            Err(CheckpointError::InvalidFile {
+                path: "run".to_string(),
+                message: "an object key cannot be represented as a child name".to_string(),
+            }),
+        );
 
         // Recursive operations use the original keys even when a listing hides both names.
         let moved = Path::new("moved");
@@ -760,6 +822,21 @@ pub(crate) mod tests {
         assert_eq!(keys, ["moved/%2E%2E", "moved/a%2Fb"]);
         assert_eq!(filesystem.remove(moved), Ok(()));
         assert_eq!(filesystem.exists(moved), Ok(false));
+    }
+
+    #[test]
+    fn test_object_store_file_system_list_ambiguous_prefix() {
+        let root = test_object_store_root();
+        let step = root.join("step");
+        step.write(b"object").unwrap();
+        step.join("state").write(b"value").unwrap();
+        assert_eq!(root.list(), Ok(vec!["step".to_string()]));
+        let error = CheckpointError::InvalidFile {
+            path: step.to_string(),
+            message: "an object and a directory share the same key".to_string(),
+        };
+        assert_eq!(root.entries(), Err(error.clone()));
+        assert_eq!(step.entries(), Err(error));
     }
 
     #[test]
@@ -802,9 +879,9 @@ pub(crate) mod tests {
 
         assert_eq!(prefixed.remove(root), Ok(()));
         assert_eq!(prefixed.exists(root), Ok(false));
-        assert_eq!(filesystem.list(root), Ok(vec!["other".to_string()]));
+        assert_eq!(filesystem.list(root, ListingMode::Discovery), Ok(vec![DirectoryEntry::new("other", Some(4))]));
         assert_eq!(filesystem.remove(root), Ok(()));
-        assert_eq!(filesystem.list(root), Ok(Vec::new()));
+        assert_eq!(filesystem.list(root, ListingMode::Discovery), Ok(Vec::new()));
         assert_eq!(filesystem.is_directory(root), Ok(true));
     }
 

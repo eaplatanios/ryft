@@ -303,39 +303,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Ordinary loads and step discovery see the checkpoint only after `finalize` publishes it. Before then, use
 `save.load_parameters("state", &prefix, handler, input)` to read one completed subtree with its original structure.
-Each prefix must be disjoint. Ryft records completed contributions in a manifest. Once all offsets are known, the
-primary streams the parts into one safetensors file or writes the final Zarr chunks. Allow space for the parts and
-the assembled entry. The primary runs each saved entry's finalization hook after publication.
+Each prefix must be disjoint. Ryft reserves each entry's directory before writing so two names cannot overwrite
+one another on file systems that treat them as equivalent.
+
+Ryft records completed contributions in a manifest. Before publication, the primary checks the file names and sizes
+of each whole entry. This catches missing or truncated files. A change that preserves the file size can go undetected.
+For parameter subtrees, the primary checks the saved arrays and streams the parts into one safetensors file or writes
+the final Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's
+finalization hook after publication.
 
 Choose a fresh attempt identifier for each session. All participating writers must use the same identifier and
 perform the same changes in order. After a failed contribution, call `abort`. Dropping the session leaves its staging
 directory for recovery. Once that attempt's writers have stopped, `context.cleanup_session(&path, "initial")?` removes
-only their staging files. After a failed `finalize`, check whether the destination was published before retrying. An
-interrupted local replacement can leave `_CHECKPOINT_METADATA.ryft-pending`. After all editors stop, verify that this
-is the abandoned file before removing it. Ryft leaves an existing file at that path untouched.
+only their staging files. This also works if setup stopped before Ryft finished writing the attempt marker.
 
-To edit in place, pass `&path` as both arguments to `begin_edit`. Call `edit.save("batch", &json, &value)?` to
-replace the batch number. A set of parameter subtrees replaces an entire named entry. To remove the last entry, use
-`context.delete` or `checkpointer.delete`. Both a new destination and an in-place edit copy every untouched entry
-byte for byte, including all of its chunks. On object stores publication also copies staged files into the final
-generation. Keep the source available until the edit completes.
+After a failed `finalize`, check whether the destination was published before retrying. An interrupted local
+replacement can leave `_CHECKPOINT_METADATA.ryft-pending`. After all editors stop, verify that this is the abandoned
+file before removing it. Ryft leaves an existing file at that path untouched.
+
+To edit in place, pass `&path` as both arguments to `begin_edit`. For a separate copy, choose a destination outside
+the source. Call `edit.save("batch", &json, &value)?` to replace the batch number. A set of parameter subtrees
+replaces an entire named entry. To remove the last entry, use `context.delete` or `checkpointer.delete`.
+
+Both forms copy every untouched entry byte for byte, including all of its chunks. Keep the source available until
+the edit completes. On object stores, publication also copies staged files into the final generation. If an object
+is also a directory prefix, as with `state/a` and `state/a/b`, Ryft rejects the copy to avoid losing an object.
+When using multiple prefixes in the same store, share the underlying `Arc` so Ryft can recognize nested destinations.
+Separate clients for the same bucket appear as distinct stores.
 
 Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local lock or
 with a conditional object-store update. If another editor publishes first, the stale edit fails. One grouped read
 uses one generation throughout. Separate calls can see different generations. Use Ryft's loading functions or
-`PersistedCheckpointMetadata::entry_directory` to locate the active files.
+`PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original `state`
+directory under the checkpoint root can still hold the previous values.
 
-Old generations and failed edits can occupy as much space as a full checkpoint each. Stop editors and wait for
-independent readers before calling `context.cleanup_generations(&path)?`. For a managed step, call
+Old generations and failed edits can occupy as much space as a full checkpoint each. Stop editors and
+wait for independent readers before calling `context.cleanup_generations(&path)?`. For a managed step, call
 `checkpointer.wait()?` before editing and `checkpointer.reload()?` afterwards to refresh the history. Use
-`checkpointer.cleanup_generations(step)?` to wait for its own readers before cleanup. Coordinate readers in other jobs
-or checkpointers separately.
+`checkpointer.cleanup_generations(step)?` to wait for its own readers before cleanup. Coordinate readers
+in other jobs or checkpointers separately.
 
 ## Choosing Storage and Placement
 
 `Context::new(handler)` uses `handler` for `save`, `load` and their asynchronous counterparts. Use
 `context.with_handler(other)` to change the handler while keeping the same process and publication settings. The path
 selects the file system for every checkpoint.
+
+If you implement `FileSystem`, use `storage_location` to pair a normalized path with a shared handle to its storage.
+A wrapper can delegate this to the underlying file system. Implement `list` to return sorted `DirectoryEntry` values.
+`CheckpointPath::list()` uses `ListingMode::Discovery` to find checkpoint names among unrelated files. Staging and
+copying use `ListingMode::Strict`, which must fail if any child would be lost. Include file sizes when available
+so Ryft can validate a directory without querying each file separately.
 
 For a model, `ParameterizedHandler::new(parameter_handler, format)` pairs a `ParameterHandler` that moves parameters to
 and from host arrays with an `ArrayFormat` that stores those arrays. Pass the resulting handler to `Context::new`.

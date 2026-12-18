@@ -536,10 +536,13 @@ impl ParameterizedMetadata {
         &self.custom_metadata
     }
 
-    /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a parameterized structure
-    /// saved with [`Context::save`](crate::Context::save), pass the checkpoint's `state` subdirectory. To also check
-    /// that the checkpoint is finalized and lists the entry, use
-    /// [`parameterized_metadata`](crate::parameterized_metadata).
+    /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the physical directory of a saved structure. If you have a
+    /// checkpoint path and an entry name, use [`parameterized_metadata`](crate::parameterized_metadata) to check
+    /// publication and read the current generation. After an in-place edit, `state` under the checkpoint root can
+    /// still contain the original values until cleanup removes it.
+    ///
+    /// To read a particular generation, join the entry name to [`PersistedCheckpointMetadata::entry_directory`]
+    /// using the checkpoint record for that generation. Keep its files available until the read finishes.
     ///
     /// # Errors
     ///

@@ -23,13 +23,14 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, absolute};
 
 #[cfg(target_vendor = "apple")]
 use std::os::fd::AsRawFd;
 
 use crate::filesystems::{
-    FileSystem, FileWriter, SeekableFileWriter, buffer_range, read_buffer, read_ranges, validate_range,
+    DirectoryEntry, FileSystem, FileWriter, LOCAL_FILE_SYSTEM, ListingMode, SeekableFileWriter, StorageLocation,
+    buffer_range, read_buffer, read_ranges, validate_range,
 };
 use crate::memory::Budget;
 use crate::statistics::Reservation;
@@ -49,6 +50,25 @@ impl FileSystem for LocalFileSystem {
     #[inline]
     fn supports_shared_writes(&self) -> bool {
         true
+    }
+
+    fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
+        // Resolve links in the longest existing ancestor. A missing parent followed by `..` would change how
+        // the path resolves as directories are created, so reject that case.
+        let path = absolute(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        let mut ancestor = path.as_path();
+        loop {
+            match ancestor.canonicalize() {
+                Ok(resolved) => {
+                    let suffix = path.strip_prefix(ancestor).unwrap();
+                    return Ok(StorageLocation::new(LOCAL_FILE_SYSTEM.clone(), resolved.join(suffix)));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound && ancestor.file_name().is_some() => {
+                    ancestor = ancestor.parent().unwrap();
+                }
+                Err(error) => return Err(CheckpointError::from_io_error(ancestor, error)),
+            }
+        }
     }
 
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
@@ -73,17 +93,35 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
-    fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
-        // Only Unicode names can round-trip through a checkpoint listing.
-        let mut names = Vec::new();
+    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+        let mut children = Vec::new();
         for entry in fs::read_dir(path).map_err(|error| CheckpointError::from_io_error(path, error))? {
             let entry = entry.map_err(|error| CheckpointError::from_io_error(path, error))?;
-            if let Ok(name) = entry.file_name().into_string() {
-                names.push(name);
-            }
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) if mode == ListingMode::Discovery => continue,
+                Err(_) => {
+                    return Err(CheckpointError::InvalidFile {
+                        path: path.display().to_string(),
+                        message: "a child name is not valid Unicode".to_string(),
+                    });
+                }
+            };
+
+            // Listing a history of steps needs only their names. Avoid a metadata query per step.
+            let size = match mode {
+                ListingMode::Discovery => None,
+                ListingMode::Strict => {
+                    let metadata =
+                        entry.metadata().map_err(|error| CheckpointError::from_io_error(&entry.path(), error))?;
+                    metadata.is_file().then_some(metadata.len())
+                }
+            };
+
+            children.push(DirectoryEntry::new(name, size));
         }
-        names.sort();
-        Ok(names)
+        children.sort_unstable_by(|left, right| left.name().cmp(right.name()));
+        Ok(children)
     }
 
     fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
@@ -198,6 +236,8 @@ impl FileSystem for LocalFileSystem {
 
         let mut file = File::create_new(&staged).map_err(|error| CheckpointError::from_io_error(&staged, error))?;
         let written = file.write_all(replacement).and_then(|()| synchronize(&file));
+
+        // Close the staged file before renaming it or removing it after a failed write.
         drop(file);
 
         if let Err(error) = written.and_then(|()| fs::rename(&staged, path)) {
@@ -350,10 +390,27 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_storage_location() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&source, &alias).unwrap();
+        let source = LocalFileSystem.storage_location(&source).unwrap();
+        let child = LocalFileSystem.storage_location(&alias.join("new/checkpoint")).unwrap();
+        let sibling = LocalFileSystem.storage_location(&directory.path().join("source2/checkpoint")).unwrap();
+        assert!(source.is_ancestor_of(&child));
+        assert!(!source.is_ancestor_of(&sibling));
+    }
+
     #[test]
     fn test_local_file_system_list() {
         let directory = tempfile::tempdir().unwrap();
         check_file_system_list(&CheckpointPath::from(directory.path()));
+        let children = LocalFileSystem.list(directory.path(), ListingMode::Discovery).unwrap();
+        assert_eq!(children, [DirectoryEntry::new("metadata", None), DirectoryEntry::new("step%_1", None)]);
     }
 
     #[test]

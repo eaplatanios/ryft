@@ -13,7 +13,6 @@
 //! or stop its writers and use [`Context::cleanup_session`]. Dropping a session performs no storage operations.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -174,8 +173,9 @@ impl<'h> CheckpointSession<'h> {
         handler.load(directory, input)
     }
 
-    /// Publishes all contributions together. Only the primary assembles the entries and runs finalization hooks.
-    /// After this call the session is closed, even on error.
+    /// Publishes all contributions together. The primary checks the names and sizes of each complete entry's files,
+    /// assembles parameter subtrees and runs finalization hooks after publication. The check does not detect changes
+    /// that preserve file sizes. After this call the session is closed, even on error.
     ///
     /// # Errors
     ///
@@ -258,7 +258,12 @@ impl<'h> CheckpointSession<'h> {
         self.require_open()?;
         self.state = SessionState::Failed;
 
-        let change = Contribution { name: name.to_string(), handler: handler.map(CheckpointableHandler::name), prefix };
+        let change = Contribution {
+            name: name.to_string(),
+            handler: handler.map(CheckpointableHandler::name),
+            prefix,
+            inventory: None,
+        };
 
         agree_plan(&self.processes, &self.staging, &change)?;
 
@@ -300,7 +305,26 @@ impl<'h> CheckpointSession<'h> {
         value: &T,
         directory: &CheckpointPath,
     ) -> Result<(), CheckpointError> {
-        primary(&self.processes, directory, "create", || directory.create_directory())?;
+        primary(&self.processes, directory, "create", || {
+            if !self.handlers.contains_key(name) {
+                // Reserve the final directory even for subtrees. The file system can treat distinct Unicode
+                // spellings as the same name, so checking the Rust strings alone cannot prevent an overwrite.
+                let entry = self.staging.join("data").join(name);
+                if entry.exists()? || entry.filesystem().is_symlink(entry.path())? {
+                    return Err(CheckpointError::InvalidArgument {
+                        message: format!("checkpointable `{name}` conflicts with another entry"),
+                    });
+                }
+                entry.create_directory()?;
+            }
+
+            if self.parts.contains_key(name) {
+                directory.create_directory()?;
+            }
+
+            Ok(())
+        })?;
+
         let result = handler.save(directory, value, &self.processes);
         self.processes
             .agree(&format!("session_write:{directory}"), result, directory.context().recorder())?;
@@ -311,6 +335,10 @@ impl<'h> CheckpointSession<'h> {
     /// Replaces the manifest atomically so an interrupted update leaves the previous contributions intact.
     fn complete_change(&mut self) -> Result<(), CheckpointError> {
         primary(&self.processes, &self.staging, "record", || {
+            let change = self.manifest.last_mut().unwrap();
+            if change.handler.is_some() && change.prefix.is_none() {
+                change.inventory = Some(entry_inventory(&self.staging.join("data").join(&change.name))?);
+            }
             let previous = serde_json::to_vec(&self.manifest[..self.manifest.len() - 1]).unwrap();
             let current = serde_json::to_vec(&self.manifest).unwrap();
             self.staging.join("manifest").compare_and_swap(Some(&previous), &current)
@@ -328,10 +356,18 @@ impl<'h> CheckpointSession<'h> {
             });
         }
 
+        for change in &self.manifest {
+            if let Some(expected) = change.inventory
+                && entry_inventory(&data.join(&change.name))? != expected
+            {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("the files of staged entry `{}` changed after saving", change.name),
+                });
+            }
+        }
+
         for (name, parts) in &self.parts {
-            let directory = data.join(name);
-            directory.create_directory()?;
-            parts.assemble(&directory)?;
+            parts.assemble(&data.join(name))?;
         }
 
         let mut names = self
@@ -423,8 +459,8 @@ impl<H> Context<H> {
     }
 
     /// Starts an edit from a published checkpoint. Supply a fresh `attempt_id` as for [`Self::begin_save`].
-    /// To create a separate checkpoint, choose a new `destination`. To replace the original atomically, supply the
-    /// same path twice. Both forms preserve the source metrics and custom metadata and copy untouched entries.
+    /// Choose a new `destination` outside the source for a separate checkpoint. To replace the original atomically,
+    /// pass the same path twice. Both forms preserve the source metrics and custom metadata and copy untouched entries.
     ///
     /// Keep the source available until the edit finishes. For in-place edits, [`CheckpointSession::finalize`] fails
     /// if another editor publishes first. Wait for all readers before calling [`Self::cleanup_generations`].
@@ -443,7 +479,8 @@ impl<H> Context<H> {
     }
 
     /// Removes only the staging files for `attempt_id`. Stop that attempt's writers first. Other attempts at
-    /// `path` may remain active. This leaves all published checkpoints and their generations intact.
+    /// `path` may remain active. If setup stopped before the attempt marker was published, cleanup accepts only
+    /// an empty staging directory or the unfinished marker for this attempt.
     ///
     /// # Errors
     ///
@@ -458,8 +495,8 @@ impl<H> Context<H> {
         })
     }
 
-    /// Reclaims old and abandoned generations of a published checkpoint. First stop editors and wait for all readers
-    /// of that checkpoint, including readers on other processes. For a managed step, use
+    /// Reclaims old and abandoned generations of a published checkpoint. First stop editors and wait
+    /// for all readers of that checkpoint, including readers on other processes. For a managed step, use
     /// [`Checkpointer::cleanup_generations`](crate::Checkpointer::cleanup_generations) to wait for tracked loads.
     ///
     /// # Errors
@@ -508,10 +545,8 @@ impl<H> Context<H> {
                 }
 
                 if !in_place
-                    && source.as_ref().is_some_and(|path| {
-                        Arc::ptr_eq(path.filesystem(), destination.filesystem())
-                            && destination.path().starts_with(path.path())
-                    })
+                    && let Some(path) = &source
+                    && path.is_ancestor_of(&destination)?
                 {
                     return Err(CheckpointError::InvalidArgument {
                         message: "the edited checkpoint cannot be nested inside its source".to_string(),
@@ -634,6 +669,39 @@ struct Contribution {
 
     /// The path to prepend to each parameter in a subtree.
     prefix: Option<ParameterPath>,
+
+    /// Digest of the file names and sizes for a whole entry. Subtrees are validated during assembly.
+    inventory: Option<[u8; 32]>,
+}
+
+/// Checks a handler's entire directory without reading tensor contents. Sorted listings give the same traversal
+/// order on every pass. Include empty directories because a handler may use them to represent state.
+fn entry_inventory(directory: &CheckpointPath) -> Result<[u8; 32], CheckpointError> {
+    let mut digest = Sha256::new();
+    let mut pending = vec![(directory.clone(), None)];
+    while let Some((path, size)) = pending.pop() {
+        path.context().check_cancellation()?;
+        if path.filesystem().is_symlink(path.path())? {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("staged entry contains a symbolic link at `{path}`"),
+            });
+        }
+
+        // A path component cannot contain a null byte. Separate the path from the kind and fixed-width size.
+        digest.update(path.path().strip_prefix(directory.path()).unwrap().as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        if let Some(size) = path.file_size(size)? {
+            digest.update([0]);
+            digest.update(size.to_le_bytes());
+        } else {
+            digest.update([1]);
+            for entry in path.entries()? {
+                pending.push((path.join(entry.name()), entry.size()));
+            }
+        }
+    }
+
+    Ok(digest.finalize().into())
 }
 
 /// Derives one sibling name without embedding untrusted path components from an attempt identifier.
@@ -650,17 +718,40 @@ fn session_path(destination: &CheckpointPath, attempt_id: &str) -> Result<(Strin
     Ok((id, staging))
 }
 
-/// A successful rename can leave an empty directory or no remaining objects on a remote file system.
+/// Recover a claim interrupted before the first conditional write completed. Once a writer adds other files,
+/// only a complete, matching attempt marker authorizes their removal.
 fn remove_staging(staging: &CheckpointPath, id: &str) -> Result<(), CheckpointError> {
-    if staging.exists()? {
-        if staging.filesystem().is_symlink(staging.path())? || staging.join("attempt").read()? != id.as_bytes() {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!("the directory `{staging}` does not belong to this attempt"),
-            });
-        }
-        staging.remove()?;
+    let filesystem = staging.filesystem();
+    if !staging.exists()? {
+        return Ok(());
     }
-    Ok(())
+
+    let marker = staging.join("attempt");
+
+    let owned = if filesystem.is_symlink(staging.path())? || !staging.is_directory()? {
+        false
+    } else if marker.exists()? {
+        !filesystem.is_symlink(marker.path())? && marker.read()? == id.as_bytes()
+    } else {
+        match staging.entries()?.as_slice() {
+            [] => true,
+            [entry] if entry.name() == "attempt.ryft-pending" => {
+                let pending = staging.join(entry.name());
+                !filesystem.is_symlink(pending.path())?
+                    && pending.size()? <= id.len() as u64
+                    && id.as_bytes().starts_with(&pending.read()?)
+            }
+            _ => false,
+        }
+    };
+
+    if !owned {
+        return Err(CheckpointError::InvalidArgument {
+            message: format!("the directory `{staging}` does not belong to this attempt"),
+        });
+    }
+
+    staging.remove()
 }
 
 /// All changes use the same round key so disagreement about the next action fails before a collective handler runs.
@@ -694,6 +785,7 @@ fn primary(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::mpsc::channel;
     use std::thread;
     use std::time::Duration;
@@ -708,7 +800,9 @@ mod tests {
 
     use crate::contexts::tests::test_context;
     use crate::tests::RecordingFileSystem;
-    use crate::{CheckpointOutcome, JsonHandler, LocalProcessBarrier, StepNameFormat, load_checkpointable};
+    use crate::{
+        CheckpointOutcome, JsonHandler, LocalFileSystem, LocalProcessBarrier, StepNameFormat, load_checkpointable,
+    };
 
     #[cfg(feature = "object-store")]
     use crate::ObjectStoreFileSystem;
@@ -762,6 +856,40 @@ mod tests {
         let metadata = PersistedCheckpointMetadata::read(&destination).unwrap();
         assert_eq!(metadata.metric("loss"), Some(0.25));
         assert_eq!(metadata.custom_metadata(), &json!("v1"));
+    }
+
+    #[test]
+    fn test_context_begin_edit_nested_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let context = Context::new(JsonHandler::default());
+        let source = CheckpointPath::local(root.path().join("source"));
+        context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
+        let before = source.list().unwrap();
+
+        // A second local handle and a different spelling still point inside the published checkpoint.
+        let nested = CheckpointPath::new(Arc::new(LocalFileSystem), root.path().join("source/../source/new/child"));
+        assert!(matches!(
+            context.begin_edit(&source, &nested, "nested"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the edited checkpoint cannot be nested inside its source",
+        ));
+        assert_eq!(source.list(), Ok(before));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_context_begin_edit_nested_object_prefix() {
+        let store = Arc::new(InMemory::new());
+        let source = CheckpointPath::new(Arc::new(ObjectStoreFileSystem::new(store.clone()).unwrap()), "run/1");
+        let nested = ObjectStoreFileSystem::new(store).unwrap().with_prefix("run").unwrap();
+        let destination = CheckpointPath::new(Arc::new(nested), "./1/child");
+        let context = Context::new(JsonHandler::default());
+        context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
+        assert!(matches!(
+            context.begin_edit(&source, destination, "nested"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the edited checkpoint cannot be nested inside its source",
+        ));
     }
 
     #[test]
@@ -819,6 +947,7 @@ mod tests {
         let mut stale = context.begin_save(&path, "../first", SaveOptions::new()).unwrap();
         stale.save("state", context.handler(), &json!(1)).unwrap();
         let abandoned = stale.staging.clone();
+        // Simulate a stopped writer that left its files behind without calling abort.
         drop(stale);
 
         let mut active = context.begin_save(&path, "second", SaveOptions::new()).unwrap();
@@ -827,6 +956,39 @@ mod tests {
         assert!(!abandoned.exists().unwrap());
         assert_eq!(active.finalize(), Ok(()));
         assert_eq!(context.load(&path, ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_context_cleanup_session_interrupted_claim() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(root.path().join("1"));
+        let context = Context::without_handler();
+        let (id, staging) = session_path(&path, "first").unwrap();
+
+        // Setup can stop before the conditional write starts or while its temporary file is being written.
+        staging.create_directory().unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), Ok(()));
+        assert_eq!(staging.exists(), Ok(false));
+        staging.create_directory().unwrap();
+        staging.join("attempt.ryft-pending").write(&id.as_bytes()[..8]).unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), Ok(()));
+        assert_eq!(staging.exists(), Ok(false));
+
+        // Without a complete claim, another file must never be mistaken for abandoned session data.
+        staging.create_directory().unwrap();
+        staging.join("other").write(b"keep").unwrap();
+        assert!(matches!(
+            context.cleanup_session(&path, "first"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == format!("the directory `{staging}` does not belong to this attempt"),
+        ));
+        staging.join("attempt").write(b"another writer").unwrap();
+        assert!(matches!(
+            context.cleanup_session(&path, "first"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == format!("the directory `{staging}` does not belong to this attempt"),
+        ));
+        assert_eq!(staging.join("other").read(), Ok(b"keep".to_vec()));
     }
 
     #[test]
@@ -882,6 +1044,30 @@ mod tests {
             if message == "the session is no longer open"));
         assert_eq!(session.abort(), Ok(()));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_checkpoint_session_save_physical_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let context = Context::new(JsonHandler::default());
+        let mut session = context.begin_save(root.path().join("1"), "one", SaveOptions::new()).unwrap();
+        session.save("café", context.handler(), &json!(1)).unwrap();
+        let alias = "cafe\u{301}";
+        let occupied = session.staging.join("data").join(alias);
+
+        // On normalizing file systems the first save already occupies both spellings. Simulate an occupied
+        // directory on file systems that distinguish them.
+        if !occupied.exists().unwrap() {
+            occupied.create_directory().unwrap();
+            occupied.join(context.handler().filename()).write(b"1").unwrap();
+        }
+        assert!(matches!(
+            session.save(alias, context.handler(), &json!(2)),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == format!("checkpointable `{alias}` conflicts with another entry"),
+        ));
+        assert_eq!(context.handler().load(&occupied, ()), Ok(json!(1)));
+        assert_eq!(session.abort(), Ok(()));
     }
 
     #[test]
@@ -998,6 +1184,39 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpoint_session_finalize_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1");
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
+        let mut edit = context.begin_edit(&path, &path, "replace").unwrap();
+        edit.save("state", context.handler(), &json!(2)).unwrap();
+        edit.staging.join("data/state").join(context.handler().filename()).remove().unwrap();
+        assert!(matches!(
+            edit.finalize(),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the files of staged entry `state` changed after saving",
+        ));
+        assert_eq!(context.load(&path, ()), Ok(json!(1)));
+    }
+
+    #[test]
+    fn test_checkpoint_session_finalize_truncated_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1");
+        let context = Context::new(JsonHandler::default());
+        let mut session = context.begin_save(&path, "one", SaveOptions::new()).unwrap();
+        session.save("state", context.handler(), &json!(123)).unwrap();
+        session.staging.join("data/state").join(context.handler().filename()).write(b"1").unwrap();
+        assert!(matches!(
+            session.finalize(),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the files of staged entry `state` changed after saving",
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn test_checkpoint_session_finalize_incomplete_manifest() {
         let root = tempfile::tempdir().unwrap();
         let context = Context::new(JsonHandler::default());
@@ -1044,6 +1263,30 @@ mod tests {
             }
         });
         assert_eq!(Context::new(JsonHandler::default()).load(&path, ()), Ok(json!(0)));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_checkpoint_session_finalize_ambiguous_object() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let path = CheckpointPath::new(Arc::new(filesystem), "run/1");
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
+        let object = path.join("state/a");
+        object.write(b"parent").unwrap();
+        object.join("b").write(b"child").unwrap();
+
+        let mut edit = context.begin_edit(&path, &path, "copy").unwrap();
+        assert_eq!(
+            edit.finalize(),
+            Err(CheckpointError::InvalidFile {
+                path: object.to_string(),
+                message: "an object and a directory share the same key".to_string(),
+            }),
+        );
+        assert_eq!(context.load(&path, ()), Ok(json!(1)));
+        assert_eq!(object.read(), Ok(b"parent".to_vec()));
+        assert_eq!(object.join("b").read(), Ok(b"child".to_vec()));
     }
 
     #[cfg(feature = "object-store")]

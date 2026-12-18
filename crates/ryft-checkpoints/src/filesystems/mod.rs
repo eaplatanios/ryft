@@ -6,6 +6,16 @@
 //! on `ryft-checkpoints` and wrap a store from the [`object_store`](https://docs.rs/object_store) crate in an
 //! `ObjectStoreFileSystem`. Pass that file system in an [`Arc`] to [`CheckpointPath::new`].
 //!
+//! # Locating and Listing Checkpoints
+//!
+//! A [`FileSystem`] resolves each [`StorageLocation`] before a copy so Ryft can reject destinations inside the source.
+//! Two handles can reach the same location through different prefixes or local aliases. Wrappers should delegate
+//! [`FileSystem::storage_location`] to the file system that owns the storage.
+//!
+//! [`CheckpointPath::list`] uses [`ListingMode::Discovery`] to find readable names among unrelated files. When
+//! validating or copying entries, Ryft uses [`ListingMode::Strict`] so a name that cannot be reopened stops the
+//! operation. A [`DirectoryEntry`] can carry the size of a file along with its name.
+//!
 //! # Writing and Publishing a Checkpoint
 //!
 //! A [`FileWriter`] accepts successive writes to one file. Call [`FileWriter::finish`] after the last write. For
@@ -51,6 +61,73 @@ pub use local::LocalFileSystem;
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
+/// Identifies a path in the underlying storage, even when multiple file system handles expose it under different names.
+/// Ryft compares these locations before staging an edit or copying a directory into a new destination.
+#[derive(Clone, Debug)]
+pub struct StorageLocation {
+    /// All views of the same storage share this allocation.
+    storage: Arc<dyn Debug + Send + Sync>,
+
+    /// Normalized path including any prefix configured on the file system.
+    path: PathBuf,
+}
+
+impl StorageLocation {
+    /// Pairs a shared storage handle with a normalized path. Pass a clone of the same [`Arc`] for every view of
+    /// one store. A wrapper around another file system can delegate to its [`FileSystem::storage_location`].
+    #[inline]
+    pub fn new(storage: Arc<dyn Debug + Send + Sync>, path: impl Into<PathBuf>) -> Self {
+        Self { storage, path: path.into() }
+    }
+
+    /// Returns whether `other` lies strictly below this location in the same storage.
+    #[inline]
+    pub fn is_ancestor_of(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage) && self.path != other.path && other.path.starts_with(&self.path)
+    }
+}
+
+/// Determines how [`FileSystem::list`] handles names that cannot be represented by a checkpoint path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ListingMode {
+    /// Find checkpoints among unrelated files. Skip unrepresentable names and return each visible name once.
+    Discovery,
+
+    /// Account for every child when copying, validating or cleaning up a staged checkpoint. Reject any omission
+    /// or ambiguity, including an object that shares its key with a directory.
+    Strict,
+}
+
+/// One immediate child returned by [`FileSystem::list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    /// Name relative to the listed directory.
+    name: String,
+
+    /// File size in bytes when available.
+    size: Option<u64>,
+}
+
+impl DirectoryEntry {
+    /// Creates an entry for a file or directory. Pass [`None`] for directories and files of unknown size.
+    #[inline]
+    pub fn new(name: impl Into<String>, size: Option<u64>) -> Self {
+        Self { name: name.into(), size }
+    }
+
+    /// Returns the child name to pass to [`CheckpointPath::join`].
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the file size in bytes when known. A zero-byte file has size `Some(0)`.
+    #[inline]
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+}
+
 /// Provides file and directory operations for [`CheckpointPath`].
 ///
 /// Each implementation interprets paths within its own storage, such as an object store prefix. Report storage failures
@@ -70,6 +147,14 @@ pub trait FileSystem: Debug + Send + Sync {
         false
     }
 
+    /// Resolves `path` for containment checks, including destinations that do not exist yet. Resolve aliases in
+    /// existing ancestors and include the file system's prefix. Views of the same storage must share its identity.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if the location cannot be determined safely.
+    fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError>;
+
     /// Returns `true` if a file or a directory exists at `path`.
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError>;
 
@@ -85,9 +170,14 @@ pub trait FileSystem: Debug + Send + Sync {
         Ok(false)
     }
 
-    /// Lists the immediate files and directories under `path` in sorted order. Each name must identify the same child
-    /// when joined back onto `path`.
-    fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError>;
+    /// Lists immediate children in name order. Each name must identify the same child when joined back onto `path`.
+    /// Include file sizes when available so a copy can avoid a separate query for every chunk.
+    ///
+    /// # Errors
+    ///
+    /// Propagate storage failures in both modes. In [`ListingMode::Strict`], also reject any directory that cannot
+    /// be traversed completely through its child names.
+    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError>;
 
     /// Creates `path` and any missing parent directories. On an object store this validates the path without writing
     /// an object.
@@ -388,11 +478,36 @@ impl CheckpointPath {
         self.filesystem.size(&self.path)
     }
 
-    /// Returns the [sorted names](FileSystem::list) of this directory's immediate children. Pass a name to
-    /// [`Self::join`] to obtain the child's path.
+    /// Resolves a listing's size hint during traversal. Only directories return [`None`].
+    #[inline]
+    pub(crate) fn file_size(&self, listed: Option<u64>) -> Result<Option<u64>, CheckpointError> {
+        if listed.is_some() || self.is_directory()? { Ok(listed) } else { self.size().map(Some) }
+    }
+
+    /// Returns the sorted names of this directory's immediate children using [`ListingMode::Discovery`].
+    /// Pass a name to [`Self::join`] to obtain the child's path.
     #[inline]
     pub fn list(&self) -> Result<Vec<String>, CheckpointError> {
-        self.filesystem.list(&self.path)
+        Ok(self
+            .filesystem
+            .list(&self.path, ListingMode::Discovery)?
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect())
+    }
+
+    /// Validates the entire listing before joining any child to a staging or destination directory.
+    pub(crate) fn entries(&self) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+        let children = self.filesystem.list(&self.path, ListingMode::Strict)?;
+        for entry in &children {
+            if !is_child_name(entry.name()) {
+                return Err(CheckpointError::InvalidFile {
+                    path: self.to_string(),
+                    message: format!("invalid child name `{}`", entry.name()),
+                });
+            }
+        }
+        Ok(children)
     }
 
     /// [Reads the whole file](FileSystem::read) into memory.
@@ -519,19 +634,27 @@ impl CheckpointPath {
         Ok(Box::new(MeasuredWriter::new(writer, self)))
     }
 
+    /// Checks containment before creating any directories. Separate handles can refer to the same local disk or
+    /// to different prefixes of one object store.
+    pub(crate) fn is_ancestor_of(&self, destination: &Self) -> Result<bool, CheckpointError> {
+        let source = self.filesystem.storage_location(self.path())?;
+        let target = destination.filesystem.storage_location(destination.path())?;
+        Ok(source.is_ancestor_of(&target))
+    }
+
     /// Copies a file or directory tree into a fresh destination, using its operation context for both ends. The caller
     /// supplies trusted parent directories, keeps the source unchanged and removes any partial copy on failure. Reject
     /// links at either root or below it and validate every child name before joining it.
     pub(crate) fn copy_to(&self, destination: &Self) -> Result<(), CheckpointError> {
-        if Arc::ptr_eq(&self.filesystem, &destination.filesystem) && destination.path.starts_with(&self.path) {
+        if self.is_ancestor_of(destination)? {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("cannot copy `{self}` into itself at `{destination}`"),
             });
         }
 
         let context = destination.context();
-        let mut pending = vec![(self.clone().with_context(context), destination.clone())];
-        while let Some((source, target)) = pending.pop() {
+        let mut pending = vec![(self.clone().with_context(context), destination.clone(), None)];
+        while let Some((source, target, size)) = pending.pop() {
             context.check_cancellation()?;
 
             if source.filesystem.is_symlink(&source.path)? || target.filesystem.is_symlink(&target.path)? {
@@ -547,25 +670,19 @@ impl CheckpointPath {
                 });
             }
 
-            if source.is_directory()? {
-                for name in source.list()? {
-                    if !is_child_name(&name) {
-                        return Err(CheckpointError::InvalidFile {
-                            path: source.to_string(),
-                            message: format!("invalid child name `{name}`"),
-                        });
-                    }
-                    pending.push((source.join(&name), target.join(&name)));
+            let Some(size) = source.file_size(size)? else {
+                for entry in source.entries()? {
+                    pending.push((source.join(entry.name()), target.join(entry.name()), entry.size()));
                 }
                 target.create_directory()?;
                 continue;
-            }
+            };
 
             // Opening a multipart writer can reserve part of the write budget. Size the copy buffer afterwards.
-            let size = source.size()?;
             let mut writer = target.writer()?;
             let length = size.min(Budget::Staging.limit(context).clamp(1, 8 << 20) as u64) as usize;
 
+            // Charge the copy buffer to both budgets until the last chunk reaches the writer.
             let _reservation = Budget::Staging.reserve(context, length)?;
 
             let mut buffer = read_buffer(&source, length)?;
@@ -832,10 +949,15 @@ mod tests {
 
         let children = root.list().unwrap();
         assert_eq!(children, ["metadata", "step%_1"]);
+        assert_eq!(
+            root.entries(),
+            Ok(vec![DirectoryEntry::new("metadata", Some(3)), DirectoryEntry::new("step%_1", None)])
+        );
         let directory = root.join(&children[1]);
         assert_eq!(directory.is_directory(), Ok(true));
         let files = directory.list().unwrap();
         assert_eq!(files, ["λ%2F"]);
+        assert_eq!(directory.entries(), Ok(vec![DirectoryEntry::new("λ%2F", Some(5))]));
         let file = directory.join(&files[0]);
         assert_eq!(file.exists(), Ok(true));
         assert_eq!(file.is_directory(), Ok(false));
@@ -964,6 +1086,43 @@ mod tests {
         let (winner, error) = if first.is_ok() { (b"first", second) } else { (b"other", first) };
         assert!(matches!(error, Err(CheckpointError::Io { path: conflict, .. }) if conflict == path.to_string()));
         assert_eq!(path.read(), Ok(winner.to_vec()));
+    }
+
+    #[test]
+    fn test_storage_location_new() {
+        let storage: Arc<dyn Debug + Send + Sync> = Arc::new(());
+        let location = StorageLocation::new(storage.clone(), "run/1");
+        assert!(Arc::ptr_eq(&location.storage, &storage));
+        assert_eq!(location.path, Path::new("run/1"));
+    }
+
+    #[test]
+    fn test_storage_location_is_ancestor_of() {
+        let storage = Arc::new(());
+        let source = StorageLocation::new(storage.clone(), "run/1");
+        assert!(source.is_ancestor_of(&StorageLocation::new(storage.clone(), "run/1/state")));
+        assert!(!source.is_ancestor_of(&source));
+        assert!(!source.is_ancestor_of(&StorageLocation::new(storage, "run/10")));
+        assert!(!source.is_ancestor_of(&StorageLocation::new(Arc::new(()), "run/1/state")));
+    }
+
+    #[test]
+    fn test_directory_entry_new() {
+        assert_eq!(
+            DirectoryEntry::new("weights", Some(5)),
+            DirectoryEntry { name: "weights".to_string(), size: Some(5) }
+        );
+    }
+
+    #[test]
+    fn test_directory_entry_name() {
+        assert_eq!(DirectoryEntry::new("λ%2F", None).name(), "λ%2F");
+    }
+
+    #[test]
+    fn test_directory_entry_size() {
+        assert_eq!(DirectoryEntry::new("empty", Some(0)).size(), Some(0));
+        assert_eq!(DirectoryEntry::new("unknown", None).size(), None);
     }
 
     #[test]
@@ -1136,6 +1295,16 @@ mod tests {
             }),
         );
         assert_eq!(path.read(), Ok(b"old".to_vec()));
+    }
+
+    #[test]
+    fn test_checkpoint_path_is_ancestor_of() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = CheckpointPath::local(directory.path());
+        let nested = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), directory.path().join("step"));
+        // A wrapper can delegate location resolution even though the paths have different file system handles.
+        assert_ne!(source.join("step"), nested);
+        assert_eq!(source.is_ancestor_of(&nested), Ok(true));
     }
 
     #[test]
