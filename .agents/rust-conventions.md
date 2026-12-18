@@ -238,6 +238,8 @@ Keep internal helpers and fields at their narrowest visibility.
   borrows its producing operation), including in the types and higher-ranked bounds that carry it along. Do not use a
   generic `'a`.
 - Use `PhantomData` to encode ownership/lifetime relationships explicitly.
+- Follow the [code comment guidelines](documentation-guidelines.md#code-comments) for explicit `drop(...)` calls and
+  bindings that keep guards alive.
 
 ## Concurrency & Caching
 

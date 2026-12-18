@@ -8,7 +8,13 @@
 //! readers can see it. Pass the context to a [`Checkpointer`](crate::Checkpointer) to apply those settings to every
 //! step of a run.
 
-use crate::{CheckpointableHandler, MultiprocessingOptions, ParameterizedHandler, PublicationMode};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use crate::statistics::{Recorder, Statistics};
+use crate::{
+    Cancellation, CheckpointError, CheckpointOperation, CheckpointStatistics, CheckpointableHandler, MemoryLimits,
+    MultiprocessingOptions, ParameterizedHandler, PublicationMode,
+};
 
 /// Coordinates checkpoint publication and deletion. The default handler `H` determines
 /// which operations you can use on `state`. For example, [`Self::state_metadata`]
@@ -27,6 +33,12 @@ pub struct Context<H = ParameterizedHandler> {
 
     /// How to publish a checkpoint. [`None`] lets the destination file system choose.
     publication_mode: Option<PublicationMode>,
+
+    /// Reservations shared across calls using this context or its clones.
+    memory_limits: MemoryLimits,
+
+    /// Optional callback shared by clones of the context.
+    statistics: Statistics,
 }
 
 impl<H: CheckpointableHandler> Context<H> {
@@ -83,7 +95,13 @@ impl Context<()> {
     /// ```
     #[inline]
     pub fn without_handler() -> Self {
-        Self { handler: (), multiprocessing_options: MultiprocessingOptions::default(), publication_mode: None }
+        Self {
+            handler: (),
+            multiprocessing_options: MultiprocessingOptions::default(),
+            publication_mode: None,
+            memory_limits: MemoryLimits::default(),
+            statistics: Statistics::default(),
+        }
     }
 }
 
@@ -95,6 +113,20 @@ impl<H> Context<H> {
             handler,
             multiprocessing_options: self.multiprocessing_options,
             publication_mode: self.publication_mode,
+            memory_limits: self.memory_limits,
+            statistics: self.statistics,
+        }
+    }
+
+    /// Copies the settings for an operation that supplies its own handlers. The worker can own these settings even
+    /// when the default handler borrows from the caller.
+    pub(crate) fn without_default_handler(&self) -> Context<()> {
+        Context {
+            handler: (),
+            multiprocessing_options: self.multiprocessing_options.clone(),
+            publication_mode: self.publication_mode,
+            memory_limits: self.memory_limits.clone(),
+            statistics: self.statistics.clone(),
         }
     }
 
@@ -114,6 +146,23 @@ impl<H> Context<H> {
         self
     }
 
+    /// Shares `limits` across calls, including background workers. The default context imposes no byte limits.
+    /// See [`MemoryLimits`] for which allocations count toward each limit.
+    #[inline]
+    pub fn with_memory_limits(mut self, limits: MemoryLimits) -> Self {
+        self.memory_limits = limits;
+        self
+    }
+
+    /// Reports one [`CheckpointStatistics`] per save, load or deletion, including skipped or failed operations.
+    /// The callback can run on the calling thread or a background worker. Return promptly so a worker can finish.
+    /// A [`Checkpointer`](crate::Checkpointer) includes policy decisions and cleanup in the same report.
+    #[inline]
+    pub fn with_statistics(mut self, report: impl 'static + Send + Sync + Fn(CheckpointStatistics)) -> Self {
+        self.statistics = Statistics::new(report);
+        self
+    }
+
     /// Returns this process's role and synchronization settings for a save.
     #[inline]
     pub fn multiprocessing_options(&self) -> &MultiprocessingOptions {
@@ -125,6 +174,22 @@ impl<H> Context<H> {
     pub fn publication_mode(&self) -> Option<PublicationMode> {
         self.publication_mode
     }
+
+    /// Returns the shared limits for temporary host memory.
+    #[inline]
+    pub fn memory_limits(&self) -> &MemoryLimits {
+        &self.memory_limits
+    }
+
+    /// Starts an independent operation even when a handler calls another context on this thread.
+    pub(crate) fn measure<T>(
+        &self,
+        operation: CheckpointOperation,
+        step: Option<u64>,
+        run: impl FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        self.statistics.measure(operation, step, &self.memory_limits, run)
+    }
 }
 
 #[cfg(feature = "safetensors")]
@@ -135,14 +200,103 @@ impl Default for Context {
     }
 }
 
+/// The memory limits, statistics and cancellation decision for one save, load or deletion.
+///
+/// A handler can call [`directory.operation_context()`](crate::CheckpointPath::operation_context) to check for
+/// cancellation between chunks. Paths derived from the directory share this context, including on helper threads.
+/// Finish any helper work before returning from the handler.
+///
+/// Each public save, load or deletion on [`Context`] starts an independent operation, even within a handler.
+/// Operations on the same context share the memory limits. Each has its own outcome and cancellation decision.
+#[derive(Clone, Debug, Default)]
+pub struct CheckpointOperationContext {
+    /// Cloning a path or handing work to a worker keeps the same operation.
+    state: Arc<OperationState>,
+}
+
+impl CheckpointOperationContext {
+    /// Starts an operation with the given budget and statistics destination.
+    pub(crate) fn new(memory_limits: MemoryLimits, statistics: Recorder) -> Self {
+        Self { state: Arc::new(OperationState { memory_limits, statistics, cancellation: OnceLock::new() }) }
+    }
+
+    /// Standalone paths have no caller to cancel them or collect a report.
+    pub(crate) fn detached() -> Self {
+        static DETACHED: LazyLock<CheckpointOperationContext> = LazyLock::new(CheckpointOperationContext::default);
+        DETACHED.clone()
+    }
+
+    /// Returns the limits shared with other operations on the same [`Context`].
+    #[inline]
+    pub fn memory_limits(&self) -> &MemoryLimits {
+        &self.state.memory_limits
+    }
+
+    /// Checks whether the caller requested cancellation before the final commit decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Cancelled`] if cancellation won. Propagate this error so Ryft can coordinate cleanup
+    /// with the other writers.
+    #[inline]
+    pub fn check_cancellation(&self) -> Result<(), CheckpointError> {
+        if self.state.cancellation.get() == Some(&Cancellation::Requested) {
+            return Err(CheckpointError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Returns the recorder for this operation.
+    #[inline]
+    pub(crate) fn statistics(&self) -> &Recorder {
+        &self.state.statistics
+    }
+
+    /// Requests cancellation unless publication or delivery of the result already won the race.
+    pub(crate) fn cancel(&self) -> Cancellation {
+        *self.state.cancellation.get_or_init(|| Cancellation::Requested)
+    }
+
+    /// Closes cancellation before voting to publish a save or returning a completed load.
+    pub(crate) fn begin_commit(&self) -> Result<(), CheckpointError> {
+        self.state.cancellation.get_or_init(|| Cancellation::TooLate);
+        self.check_cancellation()
+    }
+}
+
+impl From<MemoryLimits> for CheckpointOperationContext {
+    #[inline]
+    fn from(limits: MemoryLimits) -> Self {
+        Self::new(limits, Recorder::default())
+    }
+}
+
+/// State shared by the caller and all helpers for one operation.
+#[derive(Debug, Default)]
+struct OperationState {
+    /// Shared across calls on the same context.
+    memory_limits: MemoryLimits,
+
+    /// Records contributions without keeping the report alive.
+    statistics: Recorder,
+
+    /// The first request to cancel or commit wins.
+    cancellation: OnceLock<Cancellation>,
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
 
     use crate::formats::tests::TestFormat;
-    use crate::{HostArrayHandler, JsonHandler};
+    use crate::{
+        CheckpointOutcome, CheckpointPath, CheckpointableSaver, HostArrayHandler, JsonHandler, LocalProcessBarrier,
+        OwnedCheckpointables, ProcessBarrier, SaveOptions,
+    };
 
     use super::*;
 
@@ -190,6 +344,100 @@ pub(crate) mod tests {
         assert_eq!(context.publication_mode(), Some(PublicationMode::CommitFile));
     }
 
+    #[test]
+    fn test_context_with_memory_limits() {
+        let context = Context::without_handler().with_memory_limits(MemoryLimits::new().with_read_bytes(32));
+        let json = context.with_handler(JsonHandler::default());
+        assert_eq!(json.memory_limits().read_bytes(), 32);
+        assert_eq!(json.without_default_handler().memory_limits().read_bytes(), 32);
+    }
+
+    #[test]
+    fn test_context_with_statistics() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkpoint");
+        let (send, receive) = channel();
+        let context = Context::without_handler().with_statistics(move |statistics| send.send(statistics).unwrap());
+        let group = OwnedCheckpointables::new().with("batch", JsonHandler::default(), serde_json::json!(17));
+        let mut save = context.save_checkpointables_async(&path, group, SaveOptions::new()).unwrap();
+        assert_eq!(save.result(None), Ok(()));
+
+        let mut load = context.load_checkpointables_async(&path, (("batch", JsonHandler::default(), ()),)).unwrap();
+        assert_eq!(load.result(None), Ok((serde_json::json!(17),)));
+        let reports = receive.try_iter().collect::<Vec<_>>();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].operation(), CheckpointOperation::Save);
+        assert_eq!(reports[0].outcome(), CheckpointOutcome::Completed);
+        assert_eq!(reports[0].step(), None);
+        assert_eq!(reports[1].operation(), CheckpointOperation::Load);
+        assert_eq!(reports[1].bytes_read(), reports[0].bytes_written());
+        assert!(reports[1].bytes_read() > 0);
+    }
+
+    #[test]
+    fn test_context_with_statistics_nested_operations() {
+        /// Publishes an independent checkpoint, then reloads it after the caller cancels the outer save.
+        #[derive(Clone)]
+        struct NestedSave {
+            inner: Context<JsonHandler>,
+            barrier: Arc<LocalProcessBarrier>,
+        }
+
+        impl CheckpointableHandler for NestedSave {
+            fn name(&self) -> String {
+                "NestedSave".to_string()
+            }
+        }
+
+        impl CheckpointableSaver<()> for NestedSave {
+            fn save(
+                &self,
+                directory: &CheckpointPath,
+                checkpointable: &(),
+                multiprocessing: &MultiprocessingOptions,
+            ) -> Result<(), CheckpointError> {
+                let _ = (checkpointable, multiprocessing);
+                let timeout = Some(Duration::from_secs(10));
+                let sibling = directory.parent().unwrap().parent().unwrap().join("independent");
+                self.inner.save(&sibling, &serde_json::json!(17), &SaveOptions::new())?;
+                directory.join("partial").write(b"abc")?;
+                self.barrier.wait("saved", timeout)?;
+                self.barrier.wait("canceled", timeout)?;
+                assert_eq!(self.inner.load(&sibling, ())?, serde_json::json!(17));
+                assert_eq!(directory.operation_context().memory_limits().write_bytes(), 64);
+                directory.operation_context().check_cancellation()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let (first, inner_reports) = channel();
+        let (second, outer_reports) = channel();
+        let inner = Context::new(JsonHandler::default()).with_statistics(move |report| first.send(report).unwrap());
+        let outer = Context::new(NestedSave { inner, barrier: barrier.clone() })
+            .with_memory_limits(MemoryLimits::new().with_write_bytes(64))
+            .with_statistics(move |report| second.send(report).unwrap());
+        let timeout = Some(Duration::from_secs(10));
+        let path = root.path().join("outer");
+        let mut save = outer.save_async(&path, (), SaveOptions::new()).unwrap();
+        barrier.wait("saved", timeout).unwrap();
+        assert_eq!(save.cancel(), Cancellation::Requested);
+        barrier.wait("canceled", timeout).unwrap();
+        assert_eq!(save.result(timeout), Err(CheckpointError::Cancelled));
+        assert!(!path.exists());
+        assert!(root.path().join("independent").exists());
+
+        let reports = inner_reports.try_iter().collect::<Vec<_>>();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].bytes_written(), reports[1].bytes_read());
+        assert!(reports.iter().all(|report| report.outcome() == CheckpointOutcome::Completed));
+        let reports = outer_reports.try_iter().collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome(), CheckpointOutcome::Cancelled);
+        assert_eq!(reports[0].bytes_written(), 3);
+        assert_eq!(reports[0].bytes_read(), 0);
+    }
+
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_context_default() {
@@ -207,8 +455,9 @@ pub(crate) mod tests {
                 "Context { handler: ParameterizedHandler { parameter_handler: HostArrayHandler, format: \"test\", ",
                 "options: ParameterizedOptions { partial_load: false, convert_data_types: false, renamed: false } }, ",
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
-                "primary_process: Some(0), barrier: None, barrier_timeout: None }, ",
-                "publication_mode: Some(CommitFile) }",
+                "primary_process: Some(0), barrier: None, barrier_timeout: None, attempt_id: \"\" }, ",
+                "publication_mode: Some(CommitFile), memory_limits: MemoryLimits { read_bytes: None, ",
+                "write_bytes: None, transfer_bytes: None }, statistics: Statistics { enabled: false } }",
             ),
         );
     }

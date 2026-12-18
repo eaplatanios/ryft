@@ -5,6 +5,9 @@
 //! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
 //! separated by gaps. Each read goes directly into its part of the destination buffer.
 //!
+//! With a finite [write budget](crate::MemoryLimits), local writers skip their usual buffering. This leaves the entire
+//! budget available for assembling and transferring array data.
+//!
 //! [`FileSystem::write`] and [`FileWriter::finish`] synchronize each file before returning success. This puts file
 //! synchronization before publication. Ryft does not synchronize the containing directory, so a power failure can still
 //! lose the rename.
@@ -21,10 +24,12 @@ use std::path::Path;
 #[cfg(target_vendor = "apple")]
 use std::os::fd::AsRawFd;
 
-use crate::CheckpointError;
 use crate::filesystems::{
     FileSystem, FileWriter, SeekableFileWriter, buffer_range, read_buffer, read_ranges, validate_range,
 };
+use crate::memory::Budget;
+use crate::statistics::Reservation;
+use crate::{CheckpointError, CheckpointOperationContext};
 
 /// A [`FileSystem`] with real directories, atomic renames and shared writes. See the [synchronization guarantees](self)
 /// for what can survive a power failure.
@@ -113,9 +118,15 @@ impl FileSystem for LocalFileSystem {
         Ok(bytes)
     }
 
-    fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+    fn read_range_into(
+        &self,
+        path: &Path,
+        offset: u64,
+        buffer: &mut [u8],
+        context: &CheckpointOperationContext,
+    ) -> Result<(), CheckpointError> {
         let range = buffer_range(path, offset, buffer.len())?;
-        self.read_ranges_into(path, &mut std::iter::once(range), buffer)
+        self.read_ranges_into(path, &mut std::iter::once(range), buffer, context)
     }
 
     fn read_ranges_into(
@@ -123,9 +134,11 @@ impl FileSystem for LocalFileSystem {
         path: &Path,
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
+        context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
         let mut file = None;
         for request in read_ranges(path, ranges, buffer) {
+            context.check_cancellation()?;
             let (range, bytes) = request?;
             let (file, size) = match &mut file {
                 Some(open) => open,
@@ -141,25 +154,36 @@ impl FileSystem for LocalFileSystem {
         Ok(fs::metadata(path).map_err(|error| CheckpointError::from_io_error(path, error))?.len())
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+    fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
+        context.check_cancellation()?;
         let mut file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
         synchronize(&file).map_err(|error| CheckpointError::from_io_error(path, error))
     }
 
-    fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
+    fn writer(
+        &self,
+        path: &Path,
+        context: &CheckpointOperationContext,
+    ) -> Result<Box<dyn FileWriter>, CheckpointError> {
+        context.check_cancellation()?;
         let file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
-        Ok(Box::new(LocalFileWriter { path: path.display().to_string(), writer: BufWriter::new(file) }))
+        Ok(Box::new(LocalFileWriter::new(path, file, context)))
     }
 
-    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
+    fn shared_writer(
+        &self,
+        path: &Path,
+        context: &CheckpointOperationContext,
+    ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
+        context.check_cancellation()?;
         let file = File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
             .map_err(|error| CheckpointError::from_io_error(path, error))?;
-        Ok(Box::new(LocalFileWriter { path: path.display().to_string(), writer: BufWriter::new(file) }))
+        Ok(Box::new(LocalFileWriter::new(path, file, context)))
     }
 }
 
@@ -170,6 +194,25 @@ struct LocalFileWriter {
 
     /// Each writer has a separate buffer and file cursor, including writers that share a file.
     writer: BufWriter<File>,
+
+    /// Count the local buffer until the writer releases it.
+    _reservation: Reservation,
+}
+
+impl LocalFileWriter {
+    /// Leaves the caller's entire write budget available when a limit applies.
+    fn new(path: &Path, file: File, context: &CheckpointOperationContext) -> Self {
+        let writer = if Budget::Write.capacity(context) == usize::MAX {
+            BufWriter::new(file)
+        } else {
+            BufWriter::with_capacity(0, file)
+        };
+
+        // Keep the buffer in the memory statistics until the writer releases it, even between writes.
+        let reservation = context.statistics().reserve(writer.capacity());
+
+        Self { path: path.display().to_string(), writer, _reservation: reservation }
+    }
 }
 
 impl Write for LocalFileWriter {
@@ -256,6 +299,7 @@ mod tests {
         check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
         check_file_system_read_ranges_into, check_file_system_rename,
     };
+    use crate::{Cancellation, MemoryLimits};
 
     use super::*;
 
@@ -368,14 +412,36 @@ mod tests {
     }
 
     #[test]
+    fn test_local_file_system_write_cancelled() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = CheckpointPath::local(directory.path().join("model"));
+        file.write(b"saved").unwrap();
+
+        // Check cancellation before opening the file for writing, since opening it would truncate the old data.
+        let context = CheckpointOperationContext::default();
+        let interrupted = file.clone().with_operation_context(&context);
+        assert_eq!(context.cancel(), Cancellation::Requested);
+        assert_eq!(interrupted.write(b"replacement"), Err(CheckpointError::Cancelled));
+        assert!(matches!(interrupted.writer(), Err(CheckpointError::Cancelled)));
+        assert_eq!(file.read(), Ok(b"saved".to_vec()));
+    }
+
+    #[test]
     fn test_local_file_system_writer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("streamed");
         fs::write(&path, b"previous contents").unwrap();
-        let mut writer = LocalFileSystem.writer(&path).unwrap();
+        let mut writer = LocalFileSystem.writer(&path, &CheckpointOperationContext::default()).unwrap();
         writer.write_all(b"abc").unwrap();
         assert_eq!(writer.finish(), Ok(()));
         assert_eq!(fs::read(&path).unwrap(), b"abc");
+
+        // With no buffer space, the first write reaches the file before the final flush.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(0));
+        let mut writer = LocalFileSystem.writer(&path, &context).unwrap();
+        writer.write_all(b"direct").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"direct");
+        assert_eq!(writer.finish(), Ok(()));
     }
 
     #[test]

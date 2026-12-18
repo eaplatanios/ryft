@@ -152,6 +152,15 @@ an asynchronous launch. The useful information is when the allocation can be rel
 // fence keeps the callbacks alive until every participating device finishes.
 ```
 
+In production code, tests and examples, put a short `//` comment immediately above each explicit `drop(...)` call and
+each binding that keeps a guard alive.
+
+- For `drop(value)`, explain why the code releases the value at that point. For example, other readers may need the
+  reserved memory while the handler processes the result.
+- For a binding such as `let _reservation = ...`, say what the guard holds or tracks and how long it must stay alive.
+  For example, a writer may reuse one scratch buffer across all chunks. Replacing `_reservation` with `_` would drop a
+  newly returned guard immediately.
+
 Keep each `SAFETY:` explanation distinct and directly above the operation it justifies. Explain why that operation's
 preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.md#working-tree-and-index-safeguards).
 

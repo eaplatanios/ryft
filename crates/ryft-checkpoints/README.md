@@ -166,10 +166,13 @@ assert_eq!(config["width"], 2);
 assert_eq!(restored.1, Array::scalar(0.5f32)?);
 ```
 
-A group can request one to eight entries. Each result occupies the same tuple position as its request. For borrowed
-values, use `load_checkpointables`. Ryft checks all the names before running the first handler, but it cannot undo
-changes a loader made in place if a later handler fails. Restore mutable cursors last. The same functions on
-`Checkpointer` take a step number for saves and `Some(step)` or `None` for loads.
+A grouped load accepts a tuple of zero to twelve requests. Each result occupies the same position as its request.
+Calling `context.load_checkpointables(&path, ())?` checks that the checkpoint is finalized and its metadata is
+readable. It leaves the contents of the individual entries unchecked.
+
+For borrowed values, use `load_checkpointables`. Ryft checks all the names before running the first handler, but it
+cannot undo changes a loader made in place if a later handler fails. Restore mutable cursors last. The same functions
+on `Checkpointer` take a step number for saves and `Some(step)` or `None` for loads.
 
 You can inspect a finalized checkpoint without loading its values. Each query returns the checkpoint path, timestamps,
 metrics and custom metadata. Call `into_metadata()` on the result to keep just the details you asked for.
