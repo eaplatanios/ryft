@@ -7,8 +7,9 @@
 //! name in the checkpoint metadata.
 //!
 //! To read just the configuration, pass its name, a JSON handler and `()` to
-//! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
-//! handler name.
+//! [`load_checkpointable`](crate::load_checkpointable). To restore both entries together, pass their names, handlers
+//! and inputs to [`Context::load_checkpointables`](crate::Context::load_checkpointables). Either way, you choose the
+//! loader even though the metadata records the handler name.
 //!
 //! A handler can also implement [`CheckpointableInspector`] to describe a saved value without loading it. For example,
 //! [`ParameterizedHandler`] reports the shape and data type of each parameter. [`JsonHandler`] stores the entire value
@@ -56,6 +57,18 @@ pub trait CheckpointableHandler {
     }
 }
 
+impl<H: ?Sized + CheckpointableHandler> CheckpointableHandler for &H {
+    #[inline]
+    fn name(&self) -> String {
+        (*self).name()
+    }
+
+    #[inline]
+    fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        (*self).finalize(directory)
+    }
+}
+
 /// Writes a value of type `T` to its own directory in a checkpoint.
 pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// Writes `checkpointable` into `directory`. The primary process creates the directory first on file systems
@@ -66,6 +79,9 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// settings. Other processes may already be writing there. For a replicated value, let only the primary write.
     /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`].
     /// See [`multiprocessing`](crate::multiprocessing) for the order of operations.
+    ///
+    /// Use [`CheckpointPath::operation_context`] to check for cancellation between writes. Derive paths from
+    /// `directory` so helper threads contribute to this save's statistics and respect its memory limits.
     ///
     /// # Errors
     ///
@@ -86,12 +102,22 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     /// Result of restoring the value, or `()` if the handler updates an existing object in place.
     type Output;
 
-    /// Reads the value from its `directory` in a finalized checkpoint using the supplied `input`.
+    /// Reads the value from its `directory` in a finalized checkpoint using the supplied `input`. For a long read, use
+    /// [`CheckpointPath::operation_context`] to check for cancellation between chunks.
     ///
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the handler cannot read the value or the stored data does not match `input`.
     fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
+}
+
+impl<Input, H: ?Sized + CheckpointableLoader<Input>> CheckpointableLoader<Input> for &H {
+    type Output = H::Output;
+
+    #[inline]
+    fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError> {
+        (*self).load(directory, input)
+    }
 }
 
 /// Describes a saved value without restoring it. The same inspector can serve the `state` entry through
@@ -108,4 +134,33 @@ pub trait CheckpointableInspector: CheckpointableHandler {
     ///
     /// Returns a [`CheckpointError`] if the metadata cannot be read or decoded.
     fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn test_borrowed_checkpointable_handler() {
+        struct Handler;
+
+        impl CheckpointableHandler for Handler {
+            fn name(&self) -> String {
+                "Handler".to_string()
+            }
+
+            fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                directory.join("ready").write(b"done")
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(directory.path());
+        let handler = &&Handler;
+        assert_eq!(handler.name(), "Handler");
+        assert_eq!(handler.finalize(&path), Ok(()));
+        assert_eq!(path.join("ready").read(), Ok(b"done".to_vec()));
+    }
 }

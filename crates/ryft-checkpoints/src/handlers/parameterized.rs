@@ -23,6 +23,7 @@
 //! [save local shards](ParameterHandler::save_shards) and [load just the ranges its devices
 //! need](ParameterHandler::load_parameter).
 
+use std::any::type_name;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
@@ -33,10 +34,13 @@ use ryft_core::{
     ParameterizedFamily, Typed,
 };
 
+use crate::arrays::convert_byte_order;
+use crate::filesystems::read_buffer;
 use crate::handlers::{CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver};
+use crate::memory::Budget;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath,
-    MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
+    CheckpointPath, MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata,
 };
 
 #[cfg(feature = "safetensors")]
@@ -62,7 +66,7 @@ pub trait ParameterHandler {
 
     /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](ParameterHandler#tymethod.type).
     /// Borrow an existing host array when possible. A handler that copies a device array to the host can return an
-    /// owned array.
+    /// owned array. Use `operation` to check for cancellation before a transfer and to respect the memory limits.
     ///
     /// # Errors
     ///
@@ -71,6 +75,7 @@ pub trait ParameterHandler {
         &self,
         path: &ParameterPath,
         parameter: &'o Self::Parameter,
+        operation: &CheckpointOperationContext,
     ) -> Result<Cow<'o, Array>, CheckpointError>;
 
     /// Takes ownership of the host `array` and converts it to the parameter at `path`. For example, a device handler
@@ -81,13 +86,13 @@ pub trait ParameterHandler {
     /// Returns a [`CheckpointError`] if `array` cannot be converted.
     fn deserialize(&self, path: &ParameterPath, array: Array) -> Result<Self::Parameter, CheckpointError>;
 
-    /// Saves the shards this process contributes to a shared checkpoint. Each entry in `parameters` pairs the
-    /// parameter's metadata with this process's value.
+    /// Saves the shards this process contributes to a checkpoint. Each entry in `parameters` pairs the parameter's
+    /// metadata with this process's value.
     ///
-    /// [`ParameterizedHandler`] calls this function on every participant when several processes share one primary. All
-    /// participants must agree on the result. Return `Ok(true)` once the processes have written the arrays together.
-    /// The default returns `Ok(false)` without writing anything, so the primary must be able to save complete
-    /// parameters with [`Self::serialize`]. In either case the primary writes the parameter metadata.
+    /// [`ParameterizedHandler`] calls this function even on a single process so a device handler can stream bounded
+    /// transfers. For a shared checkpoint all participants must agree on the result. Return `Ok(true)` once all the
+    /// arrays have been written. The default returns `Ok(false)` without writing anything, so the primary must be able
+    /// to save complete parameters with [`Self::serialize`]. In either case the primary writes the parameter metadata.
     ///
     /// # Errors
     ///
@@ -107,8 +112,10 @@ pub trait ParameterHandler {
     /// stored shape. A direct call allows data type conversion. When loading a structure, [`ParameterizedHandler`]
     /// checks the conversion policy for all parameters before loading any of them.
     ///
-    /// The default reads the whole array, converts its elements and layout as needed, then calls [`Self::deserialize`].
-    /// A handler for sharded arrays can use [`ArrayCheckpoint::read_bytes`] to read only local shards.
+    /// The default reads the array, converts its elements and layout as needed, then calls [`Self::deserialize`]. When
+    /// a conversion would exceed the [read limit](crate::MemoryLimits::with_read_bytes) of `operation`, it converts
+    /// smaller chunks into the final buffer. A sharded handler can use [`ArrayCheckpoint::read_bytes`] to read only
+    /// local shards.
     ///
     /// # Errors
     ///
@@ -120,23 +127,44 @@ pub trait ParameterHandler {
         checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
+        operation: &CheckpointOperationContext,
     ) -> Result<Self::Parameter, CheckpointError> {
-        resolve_array(checkpoint, name, path, &r#type, true)?;
+        let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
 
+        // A dense read in the requested data type returns the final buffer. Otherwise, the source is temporary,
+        // as is a dense conversion result that must be copied into a different layout.
+        let convert = descriptor.data_type() != r#type.data_type();
+        let layout = r#type.layout().is_some();
+        let scratch = if convert || layout {
+            let addressing = ArrayAddressing::new(r#type.clone())?;
+            let intermediate = if convert && layout { addressing.logical_byte_len() } else { 0 };
+            let scratch = (descriptor.byte_count() as usize).saturating_add(intermediate);
+            if scratch > Budget::Read.limit(operation) {
+                let array = load_chunks(checkpoint, descriptor, addressing, operation)?;
+                return self.deserialize(path, array);
+            }
+            scratch
+        } else {
+            0
+        };
+
+        let reservation = Budget::Read.reserve(operation, scratch)?;
         let mut array = checkpoint.read(name)?;
-        if array.r#type().data_type() != r#type.data_type() {
+        if convert {
             array = array.convert_element_type(r#type.data_type())?;
         }
 
         // The checkpoint and element conversion both produce dense row-major bytes. A change of placement alone can
         // reuse those bytes. An explicit layout may need padding or different strides.
         if array.r#type().as_ref() != &r#type {
-            array = if r#type.layout().is_none() {
-                Array::new_unchecked(r#type, array.shared_storage_bytes().clone())
-            } else {
+            array = if layout {
                 Array::from_logical_bytes(r#type, array.storage_bytes())?
+            } else {
+                Array::new_unchecked(r#type, array.shared_storage_bytes().clone())
             };
         }
+
+        drop(reservation);
 
         self.deserialize(path, array)
     }
@@ -157,8 +185,13 @@ impl ParameterHandler for HostArrayHandler {
     }
 
     #[inline]
-    fn serialize<'o>(&self, path: &ParameterPath, array: &'o Array) -> Result<Cow<'o, Array>, CheckpointError> {
-        let _ = path;
+    fn serialize<'o>(
+        &self,
+        path: &ParameterPath,
+        array: &'o Array,
+        operation: &CheckpointOperationContext,
+    ) -> Result<Cow<'o, Array>, CheckpointError> {
+        let _ = (path, operation);
         Ok(Cow::Borrowed(array))
     }
 
@@ -365,45 +398,64 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        // Resolve all names and types before converting any parameter so the format can write its header first.
-        let named_parameters = checkpointable.named_parameters();
-        let count = named_parameters.size_hint().0;
-        let mut parameters = Vec::with_capacity(count);
-        let mut specifications = Vec::with_capacity(count);
+        let prepared = (|| {
+            // Resolve all names and types before converting any parameter so the format can write its header first.
+            let named_parameters = checkpointable.named_parameters();
+            let count = named_parameters.size_hint().0;
+            let mut parameters = Vec::with_capacity(count);
+            let mut specifications = Vec::with_capacity(count);
 
-        for (path, parameter) in named_parameters {
-            let name = path.to_string();
-            let r#type = self.parameter_handler.r#type(&path, parameter)?;
-            let shape = r#type.static_dimensions().ok_or_else(|| CheckpointError::InvalidArray {
-                name: name.clone(),
-                message: format!("type `{type}` does not have a static shape"),
-            })?;
+            for (path, parameter) in named_parameters {
+                let name = path.to_string();
+                let r#type = self.parameter_handler.r#type(&path, parameter)?;
+                let shape = r#type.static_dimensions().ok_or_else(|| CheckpointError::InvalidArray {
+                    name: name.clone(),
+                    message: format!("type `{type}` does not have a static shape"),
+                })?;
 
-            parameters.push((ParameterMetadata::new(path, r#type.data_type(), shape), parameter));
-            specifications.push(ArraySpecification::new(name, r#type));
-        }
-
-        // The format identifies parameters by their displayed paths. Even distinct map keys can print identically.
-        let mut names = HashSet::with_capacity(specifications.len());
-        for specification in &specifications {
-            if !names.insert(specification.name()) {
-                return Err(
-                    ParameterError::DuplicateParameterPaths { paths: vec![specification.name().to_string()] }.into()
-                );
+                parameters.push((ParameterMetadata::new(path, r#type.data_type(), shape), parameter));
+                specifications.push(ArraySpecification::new(name, r#type));
             }
-        }
 
-        let distributed = multiprocessing.process_count() > 1 && multiprocessing.primary_process().is_some();
-        let written = distributed
-            && self.parameter_handler.save_shards(directory, self.format(), &parameters, multiprocessing)?;
+            // The format identifies parameters by their displayed paths. Even distinct map keys can print identically.
+            let mut names = HashSet::with_capacity(specifications.len());
+            for specification in &specifications {
+                if !names.insert(specification.name()) {
+                    return Err(ParameterError::DuplicateParameterPaths {
+                        paths: vec![specification.name().to_string()],
+                    }
+                    .into());
+                }
+            }
+
+            Ok((parameters, specifications))
+        })();
+
+        // Peers must agree before entering a handler that can perform its own collective operations.
+        let (parameters, specifications) = if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
+            let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared)?;
+            let handler = type_name::<H>().as_bytes();
+            let handlers = multiprocessing.exchange(&format!("parameter_handler:{directory}"), handler)?;
+            if handlers.iter().any(|name| name != handler) {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("writers use different parameter handlers for `{directory}`"),
+                });
+            }
+            prepared
+        } else {
+            prepared?
+        };
+
+        let written = self.parameter_handler.save_shards(directory, self.format(), &parameters, multiprocessing)?;
         if !multiprocessing.is_primary() {
             return Ok(());
         }
 
         if !written {
             self.format.write(directory, &specifications, &mut |index| {
+                directory.operation_context().check_cancellation()?;
                 let (metadata, parameter) = &parameters[index];
-                self.parameter_handler.serialize(metadata.path(), parameter)
+                self.parameter_handler.serialize(metadata.path(), parameter, directory.operation_context())
             })?;
         }
 
@@ -472,8 +524,15 @@ where
         // `Parameterized` guarantees that this traversal visits parameters in the same order as `named_parameters`.
         let mut names = names.into_iter();
         structure.try_map_parameters(|r#type| {
+            directory.operation_context().check_cancellation()?;
             let (path, name) = names.next().unwrap();
-            self.parameter_handler.load_parameter(&path, checkpoint.as_ref(), name, r#type)
+            self.parameter_handler.load_parameter(
+                &path,
+                checkpoint.as_ref(),
+                name,
+                r#type,
+                directory.operation_context(),
+            )
         })
     }
 }
@@ -497,6 +556,46 @@ enum NameMapping {
 
     /// Maps distinct paths to arbitrary names, including the same name for shared weights.
     Custom(Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>),
+}
+
+/// Converts dense chunks into their final positions. Reserve space for both the source and any converted elements
+/// before the first allocation so simultaneous conversions can each make progress within a shared limit.
+fn load_chunks(
+    checkpoint: &dyn ArrayCheckpoint,
+    descriptor: &ArrayDescriptor,
+    addressing: ArrayAddressing,
+    operation: &CheckpointOperationContext,
+) -> Result<Array, CheckpointError> {
+    descriptor
+        .validate_byte_range()
+        .map_err(|message| CheckpointError::InvalidArray { name: descriptor.name().to_string(), message })?;
+    let source = descriptor.data_type();
+    let target = addressing.r#type().data_type();
+    let source_width = ArrayAddressing::element_byte_width_for_data_type(source);
+    let target_width = addressing.element_byte_width();
+    let scratch = source_width + if source == target { 0 } else { target_width };
+    let count = addressing.element_count();
+    let size = (Budget::Read.limit(operation) / scratch).max(1).min(count);
+    let _reservation = Budget::Read.reserve(operation, size * scratch)?;
+    let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
+
+    for start in (0..count).step_by(size) {
+        operation.check_cancellation()?;
+        let end = start.saturating_add(size).min(count);
+        let bytes =
+            checkpoint.read_bytes(descriptor.name(), (start * source_width) as u64..(end * source_width) as u64)?;
+        let chunk = Array::new(ArrayType::new_static(source, [end - start]), convert_byte_order(bytes, source))?;
+        let converted = chunk.convert_element_type(target)?;
+        if addressing.is_dense_row_major() {
+            storage[start * target_width..end * target_width].copy_from_slice(converted.storage_bytes());
+        } else {
+            for (index, element) in (start..end).zip(converted.storage_bytes().chunks_exact(target_width)) {
+                storage[addressing.byte_range_for_flat_index(index)].copy_from_slice(element);
+            }
+        }
+    }
+
+    Ok(Array::new(addressing.r#type().clone(), storage)?)
 }
 
 /// Checks the descriptor without reading data. Both structural validation and [`ParameterHandler::load_parameter`]
@@ -536,7 +635,8 @@ pub(crate) fn resolve_array<'o>(
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{fs, ptr};
+    use std::time::Duration;
+    use std::{fs, ptr, thread};
 
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
@@ -544,6 +644,7 @@ mod tests {
     use ryft_core::{DataType, DimensionBounds, DimensionVariable, Layout, Memory, Shape, StridedLayout, bf16};
 
     use crate::formats::tests::TestFormat;
+    use crate::{LocalProcessBarrier, MemoryLimits};
 
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::filesystems::objects::tests::test_object_store_root;
@@ -579,8 +680,13 @@ mod tests {
             Ok(values.0.clone())
         }
 
-        fn serialize<'o>(&self, path: &ParameterPath, values: &'o Values) -> Result<Cow<'o, Array>, CheckpointError> {
-            let _ = path;
+        fn serialize<'o>(
+            &self,
+            path: &ParameterPath,
+            values: &'o Values,
+            operation: &CheckpointOperationContext,
+        ) -> Result<Cow<'o, Array>, CheckpointError> {
+            let _ = (path, operation);
             Ok(Cow::Owned(Array::from_elements(values.0.clone(), &values.1)?))
         }
 
@@ -626,7 +732,7 @@ mod tests {
         let path = ParameterPath::root();
         let array = Array::scalar(7u8).unwrap();
         assert!(matches!(
-            HostArrayHandler.serialize(&path, &array),
+            HostArrayHandler.serialize(&path, &array, &CheckpointOperationContext::default()),
             Ok(Cow::Borrowed(value)) if ptr::eq(value, &array),
         ));
     }
@@ -644,24 +750,61 @@ mod tests {
         save_test_state(&directory);
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root().field("weight");
+        let operation = CheckpointOperationContext::default();
 
         // A direct call permits conversion and applies the requested placement without an explicit layout.
         let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone()),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone(), &operation),
             Ok(Array::new(target, 7i32.to_ne_bytes().to_vec()).unwrap()),
         );
 
         let size = DimensionVariable::new("n", DimensionBounds::unbounded());
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![size.into()]));
         assert_eq!(
-            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic, &operation),
             Err(CheckpointError::InvalidArray {
                 name: "$.0".to_string(),
                 message: "parameter `$.weight` must have type `f32[n]` but the stored array has type `f32[2]`"
                     .to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_host_array_handler_load_parameter_memory_limit() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let values = Array::vector(vec![1i32, -2, 3, 4, 5]).unwrap();
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        handler.save(&directory, &values, &MultiprocessingOptions::default()).unwrap();
+        let checkpoint = TestFormat.open(&directory).unwrap();
+        let path = ParameterPath::root();
+        let target = ArrayType::new_static(DataType::I16, [5]);
+
+        // Two source elements and their converted values fit together. The last chunk has just one element.
+        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(12));
+        let dense = HostArrayHandler
+            .load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), &operation)
+            .unwrap();
+        assert_eq!(dense.elements::<i16>().unwrap(), vec![1, -2, 3, 4, 5]);
+
+        let reversed = target.clone().with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
+        let array = HostArrayHandler
+            .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), &operation)
+            .unwrap();
+        assert_eq!(array, Array::from_elements(reversed, &[1i16, -2, 3, 4, 5]).unwrap());
+        assert_eq!(Budget::Read.limit(&operation), 12);
+
+        // The final host allocation is exempt. Converting even one element still requires both encodings.
+        let operation = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
+        let original = values.r#type().into_owned();
+        assert_eq!(HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, &operation), Ok(values));
+        assert!(matches!(
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, &operation),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the checkpoint buffer needs 6 bytes but its limit allows 5",
+        ));
     }
 
     #[test]
@@ -768,6 +911,56 @@ mod tests {
         other.create_directory().unwrap();
         assert_eq!(handler.save(&other, &test_state(), &MultiprocessingOptions::new(1, 2).unwrap()), Ok(()));
         assert_eq!(other.list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_parameterized_handler_save_shared_validation() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let [primary, peer] = [0, 1].map(|index| {
+            MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)))
+        });
+        let handler = ParameterizedHandler::new(ValuesHandler, Arc::new(TestFormat));
+        let values = Values(ArrayType::scalar(DataType::F32), vec![1.0]);
+        let size = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let invalid = Values(ArrayType::new(DataType::F32, Shape::new(vec![size.into()])), vec![1.0]);
+
+        // Neither writer may enter the shard protocol if one writer cannot describe its parameters.
+        thread::scope(|scope| {
+            let other = scope.spawn(|| handler.save(&directory, &invalid, &peer));
+            let result = handler.save(&directory, &values, &primary);
+            let error = CheckpointError::InvalidArray {
+                name: "$".to_string(),
+                message: "type `f32[n]` does not have a static shape".to_string(),
+            };
+            assert_eq!(
+                result,
+                Err(CheckpointError::Barrier {
+                    key: format!("parameters:{directory}"),
+                    message: format!("process 1 failed: {error}"),
+                })
+            );
+            assert_eq!(other.join().unwrap(), Err(error));
+        });
+
+        // Matching array types alone cannot guarantee that both handlers participate in the same collectives.
+        let host = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        thread::scope(|scope| {
+            let other = scope.spawn(|| host.save(&directory, &Array::scalar(1f32).unwrap(), &peer));
+            let result = handler.save(&directory, &values, &primary);
+            assert_eq!(
+                result,
+                Err(CheckpointError::InvalidArgument {
+                    message: format!("writers use different parameter handlers for `{directory}`"),
+                })
+            );
+            assert_eq!(other.join().unwrap(), result);
+        });
+        assert_eq!(directory.list(), Ok(Vec::new()));
     }
 
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
