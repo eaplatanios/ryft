@@ -35,6 +35,11 @@
 //! For a larger file, the writer starts a [`MultipartUpload`] and waits for each part before buffering the next.
 //! Only `finish` publishes the object. Dropping an unfinished writer attempts to abort any multipart upload.
 //!
+//! A [write budget](crate::MemoryLimits) limits the writer's part size to half the budget, leaving room for a
+//! concurrent transfer or layout conversion. A whole-file write already has its source bytes and can use the entire
+//! remaining budget for one part. Choose a budget that allows the provider's minimum part size. For example, a store
+//! with a 5 MiB minimum needs a budget of at least 10 MiB for streamed multipart uploads.
+//!
 //! # Calling From Async Code
 //!
 //! [`FileSystem`] calls are synchronous. The file system drives the asynchronous object store on a private
@@ -56,8 +61,9 @@ use object_store::{
 };
 use tokio::runtime::{Builder, Handle, Runtime};
 
-use crate::CheckpointError;
 use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_ranges, validate_range, validate_read_length};
+use crate::memory::{Budget, Reservation};
+use crate::{CheckpointError, CheckpointOperationContext};
 
 /// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes
 /// and concurrency limits. See the [module documentation](self) for how paths map to keys, how readers recognize a
@@ -222,7 +228,9 @@ impl ObjectStoreFileSystem {
         key: &ObjectPath,
         range: Range<u64>,
         buffer: &mut [u8],
+        context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
+        context.check_cancellation()?;
         if buffer.is_empty() {
             return self.validate_empty_range(path, key, range.start).await;
         }
@@ -232,6 +240,7 @@ impl ObjectStoreFileSystem {
         let mut stream = response.into_stream();
         let mut written = 0;
         while let Some(part) = stream.try_next().await.map_err(|error| self.error(path, error))? {
+            context.check_cancellation()?;
             let end = written + part.len();
             if end > buffer.len() {
                 return validate_read_length(path, buffer.len(), end);
@@ -372,10 +381,16 @@ impl FileSystem for ObjectStoreFileSystem {
         Ok(bytes.into())
     }
 
-    fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+    fn read_range_into(
+        &self,
+        path: &Path,
+        offset: u64,
+        buffer: &mut [u8],
+        context: &CheckpointOperationContext,
+    ) -> Result<(), CheckpointError> {
         let range = buffer_range(path, offset, buffer.len())?;
         let key = self.key(path)?;
-        self.block_on(self.read_into(path, &key, range, buffer))
+        self.block_on(self.read_into(path, &key, range, buffer, context))
     }
 
     fn read_ranges_into(
@@ -383,10 +398,13 @@ impl FileSystem for ObjectStoreFileSystem {
         path: &Path,
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
+        context: &CheckpointOperationContext,
     ) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
         let requests = stream::iter(read_ranges(path, ranges, buffer))
-            .try_for_each_concurrent(self.concurrency, |(range, bytes)| self.read_into(path, &key, range, bytes));
+            .try_for_each_concurrent(self.concurrency, |(range, bytes)| {
+                self.read_into(path, &key, range, bytes, context)
+            });
         self.block_on(requests)
     }
 
@@ -395,10 +413,14 @@ impl FileSystem for ObjectStoreFileSystem {
         Ok(self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size)
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+    fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
+        let part_size = Budget::Write.limit(context).clamp(1, ObjectWriter::PART_BYTE_SIZE);
+
+        // Each upload copies at most one part at a time. Hold that space until the last request finishes.
+        let reservation = Budget::Write.reserve(context, bytes.len().min(part_size))?;
         self.block_on(async {
-            if bytes.len() <= ObjectWriter::PART_BYTE_SIZE {
+            if bytes.len() <= part_size {
                 return self
                     .store
                     .put(&key, bytes.to_vec().into())
@@ -407,8 +429,8 @@ impl FileSystem for ObjectStoreFileSystem {
                     .map_err(|error| self.error(path, error));
             }
 
-            let mut writer = ObjectWriter::new(self, path, key);
-            let mut parts = bytes.chunks(ObjectWriter::PART_BYTE_SIZE);
+            let mut writer = ObjectWriter::new(self, path, key, part_size, reservation, context);
+            let mut parts = bytes.chunks(part_size);
             while let Some(part) = parts.next() {
                 writer.upload_part(part.to_vec().into(), parts.len() == 0).await?;
             }
@@ -417,8 +439,20 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
-    fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        Ok(Box::new(ObjectWriter::new(self, path, self.key(path)?)))
+    fn writer(
+        &self,
+        path: &Path,
+        context: &CheckpointOperationContext,
+    ) -> Result<Box<dyn FileWriter>, CheckpointError> {
+        let part_size = Budget::Write
+            .capacity(context)
+            .div_ceil(2)
+            .min(Budget::Write.limit(context))
+            .clamp(1, ObjectWriter::PART_BYTE_SIZE);
+
+        // The writer keeps one part buffered between calls and releases its reservation when it closes.
+        let reservation = Budget::Write.reserve(context, part_size)?;
+        Ok(Box::new(ObjectWriter::new(self, path, self.key(path)?, part_size, reservation, context)))
     }
 }
 
@@ -427,6 +461,9 @@ impl FileSystem for ObjectStoreFileSystem {
 struct ObjectWriter {
     /// Keeps the store and its runtime alive through publication or abort.
     filesystem: ObjectStoreFileSystem,
+
+    /// Check the original operation for cancellation before sending each part, even on a runtime thread.
+    operation_context: CheckpointOperationContext,
 
     /// Original path for diagnostics, before prefixing and encoding.
     path: PathBuf,
@@ -437,6 +474,12 @@ struct ObjectWriter {
     /// Pending part, or the entire file if one request suffices.
     bytes: PutPayloadMut,
 
+    /// Maximum number of bytes buffered before starting another part.
+    part_size: usize,
+
+    /// Keep the reservation until the last part is sent or the upload is aborted.
+    _reservation: Reservation,
+
     /// Upload to complete or abort once the file outgrows the first part.
     upload: Option<Box<dyn MultipartUpload>>,
 
@@ -445,24 +488,48 @@ struct ObjectWriter {
 }
 
 impl ObjectWriter {
-    /// Size of each nonfinal part. This exceeds the 5 MiB minimum that many stores impose.
+    /// Default size of each nonfinal part. This exceeds the 5 MiB minimum that many stores impose.
     const PART_BYTE_SIZE: usize = 64 << 20;
 
     /// Keeps the original path for diagnostics and the encoded key for requests.
-    fn new(filesystem: &ObjectStoreFileSystem, path: &Path, key: ObjectPath) -> Self {
+    fn new(
+        filesystem: &ObjectStoreFileSystem,
+        path: &Path,
+        key: ObjectPath,
+        part_size: usize,
+        reservation: Reservation,
+        context: &CheckpointOperationContext,
+    ) -> Self {
         Self {
             filesystem: filesystem.clone(),
+            operation_context: context.clone(),
             path: path.to_path_buf(),
             key,
-            bytes: PutPayloadMut::new(),
+            bytes: Self::buffer(context),
+            part_size,
+            _reservation: reservation,
             upload: None,
             failure: None,
+        }
+    }
+
+    /// The default payload builder allocates at least 8 KiB per block, even for the last byte of a full part. With a
+    /// limit, allocate exactly the bytes supplied by the caller so the buffers fit their reservation.
+    fn buffer(context: &CheckpointOperationContext) -> PutPayloadMut {
+        if Budget::Write.capacity(context) == usize::MAX {
+            PutPayloadMut::new()
+        } else {
+            PutPayloadMut::new().with_block_size(0)
         }
     }
 
     /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
     /// aborting it so dropping the writer cannot attempt a second abort.
     async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
+        if let Err(error) = self.operation_context.check_cancellation() {
+            return Err(error.with_recovery(self.abort().await));
+        }
+
         let (filesystem, path) = (&self.filesystem, &self.path);
         let store = filesystem.store();
         if self.upload.is_none() {
@@ -479,14 +546,21 @@ impl ObjectWriter {
         };
 
         if let Err(source) = result {
-            let recovery = self.upload.take().unwrap().abort().await.map_err(|error| filesystem.error(path, error));
-            return Err(filesystem.error(path, source).with_recovery(recovery));
+            return Err(filesystem.error(path, source).with_recovery(self.abort().await));
         }
 
         if last {
             self.upload = None;
         }
 
+        Ok(())
+    }
+
+    /// Abort on the same runtime that sent the part, even when cancellation interrupts a whole-file write.
+    async fn abort(&mut self) -> Result<(), CheckpointError> {
+        if let Some(mut upload) = self.upload.take() {
+            upload.abort().await.map_err(|error| self.filesystem.error(&self.path, error))?;
+        }
         Ok(())
     }
 }
@@ -499,15 +573,15 @@ impl Write for ObjectWriter {
 
         // Wait for the full part to upload before buffering the next byte. Even a large `write_all`
         // then needs only one part in the writer's buffer.
-        if !bytes.is_empty() && self.bytes.content_length() == Self::PART_BYTE_SIZE {
-            let part = std::mem::take(&mut self.bytes).freeze();
+        if !bytes.is_empty() && self.bytes.content_length() == self.part_size {
+            let part = std::mem::replace(&mut self.bytes, Self::buffer(&self.operation_context)).freeze();
             if let Err(error) = self.filesystem.clone().block_on(self.upload_part(part, false)) {
                 self.failure = Some(error.clone());
                 return Err(std::io::Error::other(error));
             }
         }
 
-        let count = bytes.len().min(Self::PART_BYTE_SIZE - self.bytes.content_length());
+        let count = bytes.len().min(self.part_size - self.bytes.content_length());
         self.bytes.extend_from_slice(&bytes[..count]);
         Ok(count)
     }
@@ -532,10 +606,9 @@ impl FileWriter for ObjectWriter {
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
         // A writer can be dropped while unwinding, so report a cleanup failure without panicking.
-        if let Some(mut upload) = self.upload.take()
-            && let Err(error) = self.filesystem.block_on(upload.abort())
+        if self.upload.is_some()
+            && let Err(error) = self.filesystem.clone().block_on(self.abort())
         {
-            let error = self.filesystem.error(&self.path, error);
             eprintln!("failed to abort a multipart upload: {error}");
         }
     }
@@ -558,7 +631,9 @@ fn decode_name(segment: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::mpsc::sync_channel;
     use std::thread;
+    use std::time::Duration;
 
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
@@ -568,6 +643,7 @@ pub(crate) mod tests {
         check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
         check_file_system_read_ranges_into, check_file_system_rename,
     };
+    use crate::{AsyncResponse, Cancellation, MemoryLimits};
 
     use super::*;
 
@@ -679,8 +755,9 @@ pub(crate) mod tests {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
         let root = Path::new("");
         let prefixed = filesystem.clone().with_prefix("run").unwrap();
-        prefixed.write(Path::new("step/model/weights"), b"weights").unwrap();
-        filesystem.write(Path::new("other"), b"keep").unwrap();
+        let context = CheckpointOperationContext::default();
+        prefixed.write(Path::new("step/model/weights"), b"weights", &context).unwrap();
+        filesystem.write(Path::new("other"), b"keep", &context).unwrap();
 
         assert_eq!(prefixed.remove(root), Ok(()));
         assert_eq!(prefixed.exists(root), Ok(false));
@@ -810,6 +887,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_object_store_file_system_read_ranges_into_cancelled() {
+        let file = test_object_store_root().join("model");
+        file.write(b"0123").unwrap();
+        let context = CheckpointOperationContext::default();
+        let interrupted = file.clone().with_operation_context(&context);
+        assert_eq!(context.cancel(), Cancellation::Requested);
+
+        // The helper thread checks the caller's operation. Another operation can still read the same file.
+        let runtime = Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let mut bytes = [0; 2];
+            assert_eq!(
+                interrupted.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes),
+                Err(CheckpointError::Cancelled),
+            );
+            assert_eq!(file.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes), Ok(()));
+            assert_eq!(&bytes, b"02");
+        });
+    }
+
+    #[test]
     fn test_object_store_file_system_read_ranges_into_inside_tokio() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(2);
         let path = CheckpointPath::new(Arc::new(filesystem), "file");
@@ -857,9 +955,10 @@ pub(crate) mod tests {
             assert_eq!(writer.finish(), Ok(()));
             assert_eq!(file.read(), Ok(b"abc".to_vec()));
 
-            // Dropping an unfinished replacement leaves the published object intact.
             let mut replacement = file.writer().unwrap();
             replacement.write_all(b"d").unwrap();
+
+            // Abandon the replacement without calling `finish` to verify that the published object stays intact.
             drop(replacement);
             assert_eq!(file.read(), Ok(b"abc".to_vec()));
         });
@@ -883,6 +982,51 @@ pub(crate) mod tests {
         assert_eq!(file.size(), Ok(end));
         assert_eq!(file.read_range(0..2), Ok(b"ab".to_vec()));
         assert_eq!(file.read_range(end - 3..end), Ok(b"bcd".to_vec()));
+    }
+
+    #[test]
+    fn test_object_store_file_system_writer_with_memory_limit() {
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
+        let file = test_object_store_root().with_operation_context(&context).join("model");
+        let runtime = Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            // A whole-file write uses both parts. A streaming writer must also leave space for its input.
+            assert_eq!(file.write(b"original"), Ok(()));
+            assert_eq!(file.read(), Ok(b"original".to_vec()));
+            let mut writer = file.writer().unwrap();
+            assert_eq!(Budget::Write.limit(&context), 3);
+            assert_eq!(writer.write(b"abcdefgh").unwrap(), 3);
+            writer.write_all(b"defgh").unwrap();
+            assert_eq!(writer.finish(), Ok(()));
+            assert_eq!(Budget::Write.limit(&context), 6);
+            assert_eq!(file.read(), Ok(b"abcdefgh".to_vec()));
+        });
+    }
+
+    #[test]
+    fn test_object_store_file_system_writer_cancelled() {
+        let file = test_object_store_root().join("model");
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
+        let (started, ready) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let output = file.clone();
+        let mut response = AsyncResponse::spawn("multipart", "model", &context, move |context| {
+            let mut writer = output.with_operation_context(context).writer()?;
+            writer.write_all(b"four").unwrap();
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            let result = writer.finish();
+            assert_eq!(Budget::Write.limit(context), 6);
+            result
+        })
+        .unwrap();
+
+        // The first part reached the store. Cancellation must still abort the upload before completing the object.
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(response.cancel(), Cancellation::Requested);
+        release.send(()).unwrap();
+        assert_eq!(response.result(None), Err(CheckpointError::Cancelled));
+        assert_eq!(file.exists(), Ok(false));
     }
 
     #[test]

@@ -28,9 +28,12 @@ use crate::{
     CheckpointableLoader, Context, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
-/// A tuple of one to eight `(name, handler, input)` requests for [`Context::load_checkpointables`]. Each handler
+/// A tuple of zero to twelve `(name, handler, input)` requests for [`Context::load_checkpointables`]. Each handler
 /// implements [`CheckpointableLoader`] for its own input. The result tuple has the same order as the requests. To read
 /// different parts of one entry, repeat its name with a different handler or input.
+///
+/// The empty tuple `()` checks that the checkpoint is finalized and its metadata is readable. It returns `()` without
+/// loading any entries.
 ///
 /// Synchronous requests can borrow their handlers and inputs. For a background read, move the handlers and inputs into
 /// the tuple so the worker can outlive the caller. A loader that updates a borrowed object in place, such as
@@ -52,36 +55,40 @@ mod private {
 }
 
 macro_rules! impl_checkpointable_loads {
-    // Pair each tuple position with its own name, handler and input types.
-    ($($index:tt: $name:ident $handler:ident $input:ident),+ $(,)?) => {
-        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),+> CheckpointableLoads
-            for ($(($name, $handler, $input),)+)
+    // Group each position with its name, handler and input types. Start with an empty prefix to include `()`.
+    ($($index:tt: $name:ident $handler:ident $input:ident),* $(,)?) => {
+        impl_checkpointable_loads!(@impl [] $(($index: $name $handler $input))*);
+    };
+
+    // Implement the current tuple before appending the next request to the prefix.
+    (@impl [$($prefix:tt)*] $next:tt $($rest:tt)*) => {
+        impl_checkpointable_loads!(@impl [$($prefix)*]);
+        impl_checkpointable_loads!(@impl [$($prefix)* $next] $($rest)*);
+    };
+
+    // Implement both traits for the accumulated tuple, keeping the results in request order.
+    (@impl [$(($index:tt: $name:ident $handler:ident $input:ident))*]) => {
+        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),*> CheckpointableLoads
+            for ($(($name, $handler, $input),)*)
         {
-            type Output = ($($handler::Output,)+);
+            type Output = ($($handler::Output,)*);
         }
 
-        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),+>
-            private::Requests<($($handler::Output,)+)> for ($(($name, $handler, $input),)+)
+        impl<$($name: AsRef<str>, $handler: CheckpointableLoader<$input>, $input),*>
+            private::Requests<($($handler::Output,)*)> for ($(($name, $handler, $input),)*)
         {
-            fn load_entries(self, path: &CheckpointPath) -> Result<($($handler::Output,)+), CheckpointError> {
-                let names = [$(self.$index.0.as_ref(),)+];
+            fn load_entries(self, path: &CheckpointPath) -> Result<($($handler::Output,)*), CheckpointError> {
+                let names = [$(self.$index.0.as_ref(),)*];
                 require_checkpointables(path, &names)?;
                 Ok(($({
                     path.operation_context().check_cancellation()?;
                     self.$index.1.load(&path.join(names[$index]), self.$index.2)?
-                },)+))
+                },)*))
             }
         }
     };
 }
 
-impl_checkpointable_loads!(0: N0 H0 I0);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4, 5: N5 H5 I5);
-impl_checkpointable_loads!(0: N0 H0 I0, 1: N1 H1 I1, 2: N2 H2 I2, 3: N3 H3 I3, 4: N4 H4 I4, 5: N5 H5 I5, 6: N6 H6 I6);
 impl_checkpointable_loads!(
     0: N0 H0 I0,
     1: N1 H1 I1,
@@ -91,6 +98,10 @@ impl_checkpointable_loads!(
     5: N5 H5 I5,
     6: N6 H6 I6,
     7: N7 H7 I7,
+    8: N8 H8 I8,
+    9: N9 H9 I9,
+    10: N10 H10 I10,
+    11: N11 H11 I11,
 );
 
 impl<H> Context<H> {
@@ -159,6 +170,20 @@ impl<H> Context<H> {
     /// Ryft checks every requested name before loading any value. Handlers then run in tuple order. If a handler fails,
     /// Ryft cannot undo changes to objects already restored in place. Put those requests last when possible.
     ///
+    /// Pass `()` to check that the checkpoint is finalized and its metadata is readable without loading any entries:
+    ///
+    /// ```rust
+    /// # use ryft_checkpoints::{Context, JsonHandler, SaveOptions};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let directory = tempfile::tempdir()?;
+    /// # let path = directory.path().join("checkpoint");
+    /// # Context::new(JsonHandler::default()).save(&path, &serde_json::json!(42), &SaveOptions::new())?;
+    /// let context = Context::without_handler();
+    /// context.load_checkpointables(&path, ())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] for an invalid name, [`CheckpointError::UnfinalizedCheckpoint`] for
@@ -175,9 +200,9 @@ impl<H> Context<H> {
         })
     }
 
-    /// Runs [`Self::load_checkpointables`] on a worker thread that owns the requests. Keep the checkpoint
-    /// intact until the worker finishes. Call [`AsyncResponse::result`] to collect the tuple of restored values.
-    /// See [`Self::save_checkpointables_async`] for a complete example.
+    /// Runs [`Self::load_checkpointables`] on a worker thread that owns the [requests](CheckpointableLoads). Keep the
+    /// checkpoint intact until the worker finishes. Call [`AsyncResponse::result`] to collect the tuple of restored
+    /// values. See [`Self::save_checkpointables_async`] for a complete example.
     ///
     /// # Errors
     ///
@@ -503,6 +528,56 @@ mod tests {
     }
 
     #[test]
+    fn test_context_load_checkpointables_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let path = CheckpointPath::new(filesystem.clone(), root.path().join("step"));
+        let context = Context::new(JsonHandler::default());
+        assert_eq!(
+            context.load_checkpointables(&path, ()),
+            Err(CheckpointError::UnfinalizedCheckpoint { path: path.to_string() }),
+        );
+
+        // Only the checkpoint metadata is needed, even when the checkpoint contains a payload.
+        context.save(&path, &json!(42), &SaveOptions::new()).unwrap();
+        let reads = filesystem.whole_read_count();
+        assert_eq!(context.load_checkpointables(&path, ()), Ok(()));
+        assert_eq!(filesystem.whole_read_count() - reads, 1);
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_twelve_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("step");
+        let context = Context::without_handler();
+        let handler = JsonHandler::default();
+        let values = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|index| json!(index));
+        let mut entries = Checkpointables::new();
+        for (index, value) in values.iter().enumerate() {
+            entries = entries.with(index.to_string(), &handler, value);
+        }
+        context.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
+
+        // Request order differs from the lexicographic order of names in the metadata.
+        let requests = (
+            ("0", &handler, ()),
+            ("1", &handler, ()),
+            ("2", &handler, ()),
+            ("3", &handler, ()),
+            ("4", &handler, ()),
+            ("5", &handler, ()),
+            ("6", &handler, ()),
+            ("7", &handler, ()),
+            ("8", &handler, ()),
+            ("9", &handler, ()),
+            ("10", &handler, ()),
+            ("11", &handler, ()),
+        );
+        let (a, b, c, d, e, f, g, h, i, j, k, l) = context.load_checkpointables(&path, requests).unwrap();
+        assert_eq!([a, b, c, d, e, f, g, h, i, j, k, l], values);
+    }
+
+    #[test]
     fn test_context_load_checkpointables_async() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("checkpoint");
@@ -522,6 +597,17 @@ mod tests {
             context.load_checkpointables_async(&path, requests).unwrap()
         };
         assert_eq!(response.result(Some(Duration::from_secs(10))), Ok((json!(1), model)));
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_async_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing");
+        let mut response = Context::without_handler().load_checkpointables_async(&path, ()).unwrap();
+        assert_eq!(
+            response.result(Some(Duration::from_secs(10))),
+            Err(CheckpointError::UnfinalizedCheckpoint { path: path.display().to_string() }),
+        );
     }
 
     #[test]
