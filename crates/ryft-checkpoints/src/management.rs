@@ -1288,7 +1288,7 @@ impl<H> Checkpointer<H> {
         &self.context
     }
 
-    /// Shares this checkpointer's context with a worker that can outlive the call to [`Self::start_save`].
+    /// Returns a shared handle to this checkpointer's context so a worker can keep using it after the call returns.
     #[inline]
     pub fn shared_context(&self) -> Arc<Context<H>> {
         self.context.clone()
@@ -1394,7 +1394,7 @@ impl<H> Checkpointer<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<bool, CheckpointError> {
-        self.save_step(step, options, None, |context, path| context.save_entries(path, checkpointables, options))
+        self.save_step(step, options, None, None, |context, path| context.save_entries(path, checkpointables, options))
     }
 
     /// Lets the policy skip a step while a promotion runs. For an accepted step, the primary calls `before_commit`
@@ -1404,9 +1404,10 @@ impl<H> Checkpointer<H> {
         step: u64,
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
+        selected: Option<CheckpointPath>,
         before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
     ) -> Result<bool, CheckpointError> {
-        self.save_step(step, options, self.in_progress_step(), |context, path| {
+        self.save_step(step, options, self.in_progress_step(), selected, |context, path| {
             context.save_entries_with(path, checkpointables, options, before_commit)
         })
     }
@@ -1440,7 +1441,7 @@ impl<H> Checkpointer<H> {
         S: 'static + Send,
     {
         let context = self.shared_context();
-        self.start_save(step, options, move |path, options| {
+        self.start_save(step, options, None, move |path, options| {
             let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
             context.save_entries(path, &entries, options)
         })
@@ -1461,7 +1462,7 @@ impl<H> Checkpointer<H> {
         options: SaveOptions,
     ) -> Result<bool, CheckpointError> {
         let context = self.context.without_default_handler();
-        self.start_save(step, options, move |path, options| {
+        self.start_save(step, options, None, move |path, options| {
             context.save_entries(path, &checkpointables.borrow(), options)
         })
     }
@@ -1832,11 +1833,14 @@ impl<H> Checkpointer<H> {
         step: u64,
         options: &SaveOptions,
         in_progress_step: Option<u64>,
+        selected: Option<CheckpointPath>,
         save: impl FnOnce(&Context<H>, CheckpointPath) -> Result<(), CheckpointError>,
     ) -> Result<bool, CheckpointError> {
         let context = self.shared_context();
         context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
-            let Some(path) = self.prepare_save(step, options, in_progress_step, operation_context.recorder())? else {
+            let Some(path) =
+                self.prepare_save(step, options, in_progress_step, selected, operation_context.recorder())?
+            else {
                 return Ok(false);
             };
 
@@ -1871,12 +1875,14 @@ impl<H> Checkpointer<H> {
         &mut self,
         step: u64,
         options: SaveOptions,
+        selected: Option<CheckpointPath>,
         save: impl 'static + Send + FnOnce(CheckpointPath, &SaveOptions) -> Result<(), CheckpointError>,
     ) -> Result<bool, CheckpointError> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
             let in_progress = self.in_progress_step();
-            let Some(path) = self.prepare_save(step, &options, in_progress, operation_context.recorder())? else {
+            let Some(path) = self.prepare_save(step, &options, in_progress, selected, operation_context.recorder())?
+            else {
                 return Ok(false);
             };
 
@@ -1890,10 +1896,11 @@ impl<H> Checkpointer<H> {
             let processes = context.multiprocessing_options().clone();
             let policies = self.options.clone();
             let loads = self.loads.clone();
-            let worker = Worker::spawn(
+            let worker = Worker::spawn_coordinated(
                 "ryft-checkpointer-save",
                 &self.directory,
                 operation_context,
+                context.multiprocessing_options(),
                 move |operation_context| {
                     loads.wait();
                     save(path.clone().with_context(operation_context), &options)?;
@@ -1988,6 +1995,7 @@ impl<H> Checkpointer<H> {
         step: u64,
         options: &SaveOptions,
         in_progress_step: Option<u64>,
+        selected: Option<CheckpointPath>,
         recorder: &StatisticsRecorder,
     ) -> Result<Option<CheckpointPath>, CheckpointError> {
         // Use the same observation for both decisions. If the policy sees no save in progress, it must also see the
@@ -1996,12 +2004,12 @@ impl<H> Checkpointer<H> {
             self.wait()?;
         }
 
-        let path = if self.context.multiprocessing_options().is_shared() {
-            self.shared_decision(step, options, recorder)?
-        } else {
-            self.accepted_path(step, options.force(), in_progress_step, self.reached_preemption())
+        // Reuse the path chosen before local replication. A clock, preemption signal or stateful policy may have
+        // changed since then. The normal destination check still applies.
+        let path = match selected {
+            Some(path) => Some(path),
+            None => self.decide_save(step, options, in_progress_step, recorder)?,
         };
-
         let Some(path) = path else {
             recorder.skip();
             return Ok(None);
@@ -2027,6 +2035,22 @@ impl<H> Checkpointer<H> {
         }
 
         Ok(Some(path))
+    }
+
+    /// Makes one policy decision for the whole group. A multi-tier writer can decide before replication so it knows
+    /// whether it must keep borrowing the state for a possible direct durable save.
+    pub(crate) fn decide_save(
+        &self,
+        step: u64,
+        options: &SaveOptions,
+        in_progress_step: Option<u64>,
+        recorder: &StatisticsRecorder,
+    ) -> Result<Option<CheckpointPath>, CheckpointError> {
+        if self.context.multiprocessing_options().is_shared() {
+            self.shared_decision(step, options, recorder)
+        } else {
+            Ok(self.accepted_path(step, options.force(), in_progress_step, self.reached_preemption()))
+        }
     }
 
     /// Combines notices before the primary consults its clock and policy. The key excludes the step so writers
@@ -3408,7 +3432,7 @@ mod tests {
             let entries = Checkpointables::new().with("state", &handler, &value);
             let options = with_loss(0.5).with_custom_metadata(json!("run"));
             let error = CheckpointError::InvalidArgument { message: "verification failed".to_string() };
-            let result = checkpointer.save_checkpointables_with(2, &entries, &options, |directory, metadata| {
+            let result = checkpointer.save_checkpointables_with(2, &entries, &options, None, |directory, metadata| {
                 assert_eq!(directory, &working);
                 assert_eq!(handler.load(&directory.join("state"), ()), Ok(value.clone()));
                 assert_eq!(directory.join(CHECKPOINT_METADATA_FILE_NAME).exists(), Ok(false));
@@ -3551,7 +3575,7 @@ mod tests {
 
         // A direct fallback can also skip a step while a promotion runs, without invoking its verifier.
         let skipped =
-            checkpointer.save_checkpointables_with(2, &Checkpointables::new(), &SaveOptions::new(), |_, _| {
+            checkpointer.save_checkpointables_with(2, &Checkpointables::new(), &SaveOptions::new(), None, |_, _| {
                 panic!("the skipped step must never reach verification")
             });
         assert_eq!(skipped, Ok(false));
@@ -3572,7 +3596,7 @@ mod tests {
 
         // A worker finishing between the poll and the decision must not make a provisional entry look committed.
         assert_eq!(
-            checkpointer.prepare_save(2, &SaveOptions::new(), in_progress, &StatisticsRecorder::default()),
+            checkpointer.prepare_save(2, &SaveOptions::new(), in_progress, None, &StatisticsRecorder::default()),
             Ok(None)
         );
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));

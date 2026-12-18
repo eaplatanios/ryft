@@ -686,9 +686,10 @@ cargo run --release -p ryft --no-default-features --features checkpoints --examp
 cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_recovery -- --large
 ```
 
-Each run compares the time and throughput of 59 updates with durable saves alone and with both tiers. The timer includes
-waiting for the final promotion. Restart time runs separately from reopening the checkpointer through the first update.
-The larger example reuses the arrays across updates so the training computation stays the same.
+Add `-- --async-replication` to the first command or `--async-replication` after `--large` in the second to overlap
+local replication with training. Each run compares 59 updates with durable saves alone and with both tiers. The timer
+includes waiting for the final worker. Restart time covers reopening the checkpointer through the first update. The
+larger example reuses the arrays across updates so the training computation stays the same.
 
 Use `MultiTierCheckpointer` when the reduction in lost work justifies the cost of copying and verifying every file.
 Set a target for lost updates and restart time, then measure both on your storage. On a tiny model the file operations
@@ -723,6 +724,8 @@ on the source. It reads each peer's files back independently and compares their 
 inventory. Only then does it publish the same `_SNAPSHOT` manifest on every mount. This name is reserved. Handlers must
 write self-contained entries and leave the files unchanged after publication.
 
+- `SaveOutcome::Replicating` means all writers finished on the first mount and a worker is copying the files. The
+  snapshot becomes a recovery point only after verification and publication.
 - `SaveOutcome::Local` means all local copies are ready. The durable history stays unchanged.
 - `SaveOutcome::Promoting` means a worker is copying that snapshot to durable storage. Call `writer.wait()?` to
   confirm the durable commit before stopping. The worker reads files, so training can reuse its device buffers.
@@ -732,14 +735,36 @@ write self-contained entries and leave the files unchanged after publication.
   committed. This also covers a forced durable save between local snapshots.
 - `SaveOutcome::Skipped` means neither tier saved the step.
 
-Local replication runs on the calling thread. Allow room for the retained snapshots and their replacement. The first
-mount needs workspace for one new checkpoint before Ryft knows its size. If local space runs out or replication exceeds
-its deadline, the durable policy still sees the step. A direct save can invoke the handlers again. Set `with_timeout`
-on `SnapshotOptions` to change the one-minute replication deadline. Ryft checks between transfers. Set separate storage
-and barrier timeouts for blocked calls. Copies share the [read and write budgets](#limiting-and-measuring-transfers).
-Allow additional memory for file digests and array inventories. For Zarr, Ryft reads the logical arrays on the source
-to detect missing chunks. Once the files match, peers and durable promotions can reuse that check. On restart Ryft
-checks logical coverage again because the inventory now comes from storage.
+Allow room for the retained snapshots and their replacement. The first mount needs workspace for one new checkpoint
+before Ryft knows its size. If local space runs out or replication exceeds its deadline, a step accepted by the durable
+policy can still be saved directly. A direct save can invoke the handlers again. Set `SnapshotOptions::with_timeout` to
+change the one-minute replication deadline. Ryft checks between transfers. Set separate storage and barrier timeouts for
+blocked calls. Copies share the [read and write budgets](#limiting-and-measuring-transfers). Allow additional memory for
+file digests and array inventories. For Zarr, Ryft reads the logical arrays on the source to detect missing chunks. Once
+the files match, peers and durable promotions can reuse that check. On restart Ryft checks logical coverage again
+because the inventory now comes from storage.
+
+### Overlapping Local Replication With Training
+
+By default `save` waits for all local copies. To resume training after writing the first mount, add
+`.with_async_replication(true)` to the `SnapshotOptions` above. The worker reads files, so the next update can reuse or
+donate device buffers. Steps that both tiers skip can proceed while the worker runs. The next accepted save waits for
+the worker. On a shared run, the barrier must support concurrent exchanges on different keys.
+
+With this option, the durable policy decides before staging. In the example, steps 5, 10 and 15 can replicate in the
+background. At step 20 the caller waits for local verification so Ryft can still use the borrowed state if it needs to
+save directly to durable storage. After local success the worker promotes step 20 as usual.
+
+After `Replicating`, call `writer.wait_for_replication()?` to collect `Some(SaveOutcome::Local)` or
+`Some(SaveOutcome::Skipped)`. It returns `None` when no local result remains. Use `writer.is_replication_in_progress()`
+to poll first. If you only need errors, `writer.check_for_errors()?` collects finished work without blocking on a
+running worker. Call `writer.wait()?` before shutdown to collect any remaining errors. Dropping the writer waits but
+discards the result.
+
+A cancellation on any writer before its publication vote prevents announcement. Call `writer.cancel(step)` and then
+`writer.wait()?` to learn the result. If a job fails after update 59 while step 55 is still unannounced, step 50 may be
+the newest surviving snapshot. That means repeating nine updates. The example waits for step 55 before simulating
+failure, so it repeats only four after losing one node.
 
 ### Restarting From a Surviving Copy
 

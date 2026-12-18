@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
-use crate::{CheckpointError, CheckpointOperationContext};
+use crate::{CheckpointError, CheckpointOperationContext, MultiprocessingOptions};
 
 /// Whether a cancellation request reached the worker in time. Call [`AsyncResponse::result`] or
 /// [`Checkpointer::wait`](crate::Checkpointer::wait) to collect the final outcome.
@@ -130,6 +130,36 @@ impl<T: 'static + Send> Worker<T> {
         run: F,
     ) -> Result<Self, CheckpointError> {
         Self::spawn_with_completion(name, path, context, run, None)
+    }
+
+    /// Waits until all writers have a worker before entering the first collective. If a spawn fails, dropping the
+    /// sender releases the other workers so they can exit without waiting for the missing writer.
+    pub(crate) fn spawn_coordinated<F>(
+        name: &str,
+        path: impl Display,
+        context: &CheckpointOperationContext,
+        processes: &MultiprocessingOptions,
+        run: F,
+    ) -> Result<Self, CheckpointError>
+    where
+        F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
+    {
+        if !processes.is_shared() {
+            return Self::spawn(name, path, context, run);
+        }
+
+        // Declare the worker first so unwinding drops the sender before joining the worker.
+        let worker;
+        let (start, ready) = sync_channel(1);
+        worker = Self::spawn(name, path, context, move |operation| {
+            ready.recv().map_err(|_| CheckpointError::Cancelled)?;
+            run(operation)
+        });
+
+        let status = worker.as_ref().map(|_| ()).map_err(Clone::clone);
+        processes.agree(name, status, context.recorder())?;
+        start.send(()).unwrap();
+        worker
     }
 
     /// Starts the operation and optionally signals timed waiters after the worker finishes reporting the outcome.

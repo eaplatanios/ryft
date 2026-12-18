@@ -196,8 +196,9 @@ impl Debug for Checkpointables<'_> {
     }
 }
 
-/// A worker takes ownership of these named values and handlers when you call [`Context::save_checkpointables_async`]
-/// or [`Checkpointer::save_checkpointables_async`](crate::Checkpointer::save_checkpointables_async).
+/// A worker takes ownership of these values and handlers when you call [`Context::save_checkpointables_async`],
+/// [`Checkpointer::save_checkpointables_async`](crate::Checkpointer::save_checkpointables_async) or
+/// [`MultiTierCheckpointer::save_checkpointables_async`](crate::MultiTierCheckpointer::save_checkpointables_async).
 /// Use [`Checkpointables`] to borrow them on the calling thread.
 #[derive(Default)]
 pub struct OwnedCheckpointables {
@@ -424,7 +425,17 @@ impl<H> Context<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
-        self.write_entries(directory, checkpointables, options, None::<fn(&_, &_) -> _>)
+        self.write_entries(directory, checkpointables, options, false, None::<fn(&_, &_) -> _>)
+    }
+
+    /// Finishes the first mount without closing cancellation. Readers still need a verified snapshot announcement.
+    pub(crate) fn stage_entries(
+        &self,
+        directory: CheckpointPath,
+        checkpointables: &Checkpointables<'_>,
+        options: &SaveOptions,
+    ) -> Result<(), CheckpointError> {
+        self.write_entries(directory, checkpointables, options, true, None::<fn(&_, &_) -> _>)
     }
 
     /// Lets the primary verify all entries in the working directory before the writers vote to publish. The metadata
@@ -436,7 +447,7 @@ impl<H> Context<H> {
         options: &SaveOptions,
         before_commit: impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
-        self.write_entries(directory, checkpointables, options, Some(before_commit))
+        self.write_entries(directory, checkpointables, options, false, Some(before_commit))
     }
 
     /// Coordinates preparation, writes and publication. Only saves with a verification hook need the extra barriers
@@ -446,6 +457,7 @@ impl<H> Context<H> {
         directory: CheckpointPath,
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
+        staging: bool,
         before_commit: Option<
             impl FnOnce(&CheckpointPath, &PersistedCheckpointMetadata) -> Result<(), CheckpointError>,
         >,
@@ -537,15 +549,19 @@ impl<H> Context<H> {
                 }
             }
 
-            // Freeze cancellation on each writer before its vote. A single cancellation prevents publication.
+            // Only a final publication closes cancellation. A staged generation can still be discarded.
+            let vote = || {
+                if staging { operation_context.check_cancellation() } else { operation_context.begin_commit() }
+            };
+
             let key = format!("write_complete:{directory}");
             if multiprocessing.is_shared() {
-                let vote = result.and_then(|()| operation_context.begin_commit());
+                let vote = result.and_then(|()| vote());
                 multiprocessing.agree(&key, vote, recorder)
             } else {
                 result?;
                 multiprocessing.synchronize(&key, recorder)?;
-                operation_context.begin_commit()
+                vote()
             }
         });
 

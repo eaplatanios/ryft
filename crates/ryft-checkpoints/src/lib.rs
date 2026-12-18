@@ -190,8 +190,10 @@
 //!
 //! Use a [`MultiTierCheckpointer`] when the job can afford to write to nearby disks more often than to durable storage.
 //! Each [snapshot](recovery) includes the model, optimizer and loader state for the same step. Ryft verifies the copies
-//! before announcing the step and can promote one in the background. On restart, [`MultiTierCheckpointer::recover`].
-//! checks the surviving copies and durable steps. Pass the returned path to the same loaders you normally use.
+//! before announcing the step. Enable [`SnapshotOptions::with_async_replication`] to resume training while Ryft copies
+//! local-only snapshots. Call [`MultiTierCheckpointer::wait_for_replication`] to confirm that a snapshot is ready.
+//! On restart, [`MultiTierCheckpointer::recover`] checks the surviving copies and durable steps. Pass the returned
+//! path to the same loaders you normally use.
 //!
 //! # Importing Released Weights
 //!
