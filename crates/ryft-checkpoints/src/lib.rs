@@ -146,7 +146,7 @@
 //!
 //! Use [`Context::with_statistics`] to compare the time on the calling thread with the time until completion. If
 //! workers compete for host memory, share a [`MemoryLimits`] value across them. Each save, load or deletion has its own
-//! [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::operation_context`].
+//! [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::context`].
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase

@@ -201,7 +201,7 @@ impl ParameterHandler for XlaArrayHandler {
     ) -> Result<bool, CheckpointError> {
         multiprocessing.validate_barrier()?;
         if !multiprocessing.is_shared()
-            && Budget::Download.limit(directory.operation_context()) == usize::MAX
+            && Budget::Download.limit(directory.context()) == usize::MAX
             && parameters
                 .iter()
                 .all(|(_, array)| array.size_in_bytes().is_ok_and(|size| size <= self.chunk_byte_size))
@@ -529,7 +529,7 @@ mod tests {
         TestFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&vector))).unwrap();
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root();
-        let context = directory.operation_context();
+        let context = directory.context();
         assert_eq!(
             handler.load_parameter(&path, checkpoint.as_ref(), "vector", r#type.clone(), context).map(|_| ()),
             Err(CheckpointError::ParameterConversion {
@@ -997,7 +997,7 @@ mod tests {
             let checkpoint = format.open(&path).unwrap();
             filesystem.take_reads();
 
-            let context = path.operation_context();
+            let context = path.context();
             let path = ParameterPath::root();
             let wrong_shape = ArrayType::new_static(DataType::F32, [3, 2]);
             assert_eq!(
@@ -1040,13 +1040,7 @@ mod tests {
             let checkpoint = SafetensorsFormat.open(&directory).unwrap();
             let target = stored.with_sharding(sharding.clone()).unwrap();
             let restored = handler
-                .load_parameter(
-                    &ParameterPath::root(),
-                    checkpoint.as_ref(),
-                    "matrix",
-                    target,
-                    directory.operation_context(),
-                )
+                .load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target, directory.context())
                 .unwrap();
             assert_eq!(restored.sharding(), &sharding);
             assert_eq!(restored.copy_to_host().unwrap(), matrix);

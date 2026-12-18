@@ -419,7 +419,7 @@ mod tests {
 
         // Check cancellation before opening the file for writing, since opening it would truncate the old data.
         let context = CheckpointOperationContext::default();
-        let interrupted = file.clone().with_operation_context(&context);
+        let interrupted = file.clone().with_context(&context);
         assert_eq!(context.cancel(), Cancellation::Requested);
         assert_eq!(interrupted.write(b"replacement"), Err(CheckpointError::Cancelled));
         assert!(matches!(interrupted.writer(), Err(CheckpointError::Cancelled)));

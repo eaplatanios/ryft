@@ -211,7 +211,7 @@ impl ZarrFormat {
         let mut node_names = HashSet::with_capacity(specifications.len());
         let mut offset = 0u64;
         for (index, specification) in specifications.iter().enumerate() {
-            directory.operation_context().check_cancellation()?;
+            directory.context().check_cancellation()?;
             let name = specification.name();
             let r#type = specification.r#type();
             let data_type = ZarrDataType::from_data_type(r#type.data_type())
@@ -280,7 +280,7 @@ impl ZarrFormat {
         let layouts = self.prepare_group(directory, &specifications, shard_shape, primary)?;
         if primary {
             for (array, layout) in arrays.iter().zip(&layouts) {
-                directory.operation_context().check_cancellation()?;
+                directory.context().check_cancellation()?;
                 layout.write_metadata(directory, array.name())?;
             }
         }
@@ -312,7 +312,7 @@ impl ArrayFormat for ZarrFormat {
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
-        let context = directory.operation_context();
+        let context = directory.context();
         let layouts = self.prepare_group(directory, specifications, &|_| None, true)?;
 
         // Stream directly to the same sequential writer used for distributed chunks. The writer pads the last chunk
@@ -432,7 +432,7 @@ impl ArrayFormat for ZarrFormat {
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let context = directory.operation_context();
+        let context = directory.context();
         let mut writer =
             self.prepare_writer(directory, checkpoint.arrays(), &|_| None, multiprocessing.is_primary(), false)?;
 
@@ -536,7 +536,7 @@ impl ZarrCheckpoint {
         let mut indices = HashMap::with_capacity(nodes.len());
         let mut offset = 0u64;
         for (name, node_name) in nodes {
-            directory.operation_context().check_cancellation()?;
+            directory.context().check_cancellation()?;
             let mut node = directory.join(&node_name);
 
             if let Some(name) = name {
@@ -649,7 +649,7 @@ impl ShardWriter for ZarrShardWriter {
         let layout = &self.layouts[index];
         let size = layout.grid.chunk_byte_count;
         while !bytes.is_empty() {
-            self.directory.operation_context().check_cancellation()?;
+            self.directory.context().check_cancellation()?;
             let span = layout.grid.span(&layout.shape, layout.byte_count, offset);
             let chunk = span.chunk;
             if self.current.as_ref().is_none_or(|&(array, part, _)| (array, part) != (index, chunk)) {
@@ -700,7 +700,7 @@ impl ShardWriter for ZarrShardWriter {
                 .map_err(|error| CheckpointError::from_stream_error(&layout.node_name, error))?;
 
             while padding != 0 {
-                self.directory.operation_context().check_cancellation()?;
+                self.directory.context().check_cancellation()?;
                 let count = padding.min(ZEROES.len() as u64) as usize;
                 writer
                     .write_all(&ZEROES[..count])
@@ -1002,7 +1002,7 @@ impl ZarrArrayStorage {
     /// Returns the requested logical bytes without padding. A single contiguous run goes straight from storage to the
     /// result. An empty range needs no storage access.
     fn read(&self, array: &ArrayDescriptor, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        self.node.operation_context().check_cancellation()?;
+        self.node.context().check_cancellation()?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
@@ -1031,7 +1031,7 @@ impl ZarrArrayStorage {
         let byte_count = array.byte_count();
         let mut ranges = ranges.peekable();
         while let Some(range) = ranges.next() {
-            self.node.operation_context().check_cancellation()?;
+            self.node.context().check_cancellation()?;
             let count = array.validate_read_range(&range)?;
             if count == 0 {
                 continue;
@@ -1272,7 +1272,7 @@ impl ZarrGrid {
     ) -> Result<(), CheckpointError> {
         // Combining rows from a chunk needs a second buffer. When the caller limits read memory, let it reserve the
         // whole budget for its destination and fill each row directly.
-        let context = path.operation_context();
+        let context = path.context();
         let combine = Budget::Read.capacity(context) == usize::MAX;
         loop {
             context.check_cancellation()?;
@@ -1366,7 +1366,7 @@ fn write_arrays<'o>(
     produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     write: &mut dyn FnMut(CheckpointPath, Cow<'_, [u8]>) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
-    let context = directory.operation_context();
+    let context = directory.context();
     for (index, (specification, layout)) in specifications.iter().zip(layouts).enumerate() {
         context.check_cancellation()?;
         let node = directory.join(&layout.node_name);
@@ -1625,7 +1625,7 @@ mod tests {
     fn test_zarr_format_write_with_memory_limit() {
         let temporary = tempfile::tempdir().unwrap();
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(2));
-        let directory = CheckpointPath::from(temporary.path()).with_operation_context(&context);
+        let directory = CheckpointPath::from(temporary.path()).with_context(&context);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let r#type = ArrayType::new_static(DataType::U8, [6]).with_layout(Layout::Strided(StridedLayout::new(vec![2])));
         let weights = Array::from_elements(r#type, &[1u8, 2, 3, 4, 5, 6]).unwrap();
@@ -1654,11 +1654,7 @@ mod tests {
         let (sender, receiver) = sync_channel(1);
         let statistics = Statistics::new(move |report| sender.send(report).unwrap());
         let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::default(), |context| {
-            write(
-                ZarrFormat::new().with_write_concurrency(4),
-                &directory.clone().with_operation_context(context),
-                &arrays,
-            )
+            write(ZarrFormat::new().with_write_concurrency(4), &directory.clone().with_context(context), &arrays)
         });
         assert_eq!(result, Ok(()));
         let writes = filesystem.take_writes();
@@ -1990,7 +1986,7 @@ mod tests {
         write(ZarrFormat::new(), &root, &[("rows", rows.clone())]).unwrap();
         let checkpoint = ZarrCheckpoint::open(&root).unwrap();
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(4));
-        let output = root.join("copy").with_operation_context(&context);
+        let output = root.join("copy").with_context(&context);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
 
         // The staged bytes and the multipart writer share the four-byte limit, even across a chunk boundary.
@@ -2219,7 +2215,7 @@ mod tests {
 
         // Without scratch space, read directly into the destination one row at a time, skipping all padding.
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(0));
-        let direct = ZarrCheckpoint::open(&directory.with_operation_context(&context)).unwrap();
+        let direct = ZarrCheckpoint::open(&directory.with_context(&context)).unwrap();
         assert_eq!(direct.read_bytes("stack", 0..60).as_ref(), Ok(&bytes));
         let reads = filesystem.take_reads();
         assert_eq!(reads.len(), 12);

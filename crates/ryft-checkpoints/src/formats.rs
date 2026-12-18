@@ -146,11 +146,11 @@ pub trait ArrayFormat: Send + Sync {
         }
 
         // A format may keep an array until the next call. Hold space for the largest one until `write` returns.
-        let _reservation = Budget::Staging.reserve(directory.operation_context(), largest as usize)?;
+        let _reservation = Budget::Staging.reserve(directory.context(), largest as usize)?;
 
         let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
         self.write(directory, &specifications, &mut |index| {
-            directory.operation_context().check_cancellation()?;
+            directory.context().check_cancellation()?;
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
@@ -441,7 +441,7 @@ pub(crate) mod tests {
         assert_eq!(destination.list(), Ok(Vec::new()));
 
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(1));
-        let bounded = destination.clone().with_operation_context(&context);
+        let bounded = destination.clone().with_context(&context);
         let result = TestFormat.write_from_checkpoint(&bounded, checkpoint.as_ref(), 2, &primary);
         assert!(matches!(
             result,

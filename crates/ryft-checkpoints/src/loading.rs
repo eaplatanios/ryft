@@ -81,7 +81,7 @@ macro_rules! impl_checkpointable_loads {
                 let names = [$(self.$index.0.as_ref(),)*];
                 require_checkpointables(path, &names)?;
                 Ok(($({
-                    path.operation_context().check_cancellation()?;
+                    path.context().check_cancellation()?;
                     self.$index.1.load(&path.join(names[$index]), self.$index.2)?
                 },)*))
             }
@@ -126,7 +126,7 @@ impl<H> Context<H> {
     {
         self.measure(CheckpointOperation::Load, None, |operation_context| {
             load_checkpointable(
-                path.into().with_operation_context(operation_context),
+                path.into().with_context(operation_context),
                 STATE_CHECKPOINTABLE_NAME,
                 self.handler(),
                 input,
@@ -156,7 +156,7 @@ impl<H> Context<H> {
         H::Output: 'static + Send,
     {
         self.measure(CheckpointOperation::Load, None, |operation_context| {
-            let path = path.into().with_operation_context(operation_context);
+            let path = path.into().with_context(operation_context);
             let handler = self.handler().clone();
             AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), operation_context, move |_| {
                 load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, &handler, input)
@@ -196,7 +196,7 @@ impl<H> Context<H> {
         requests: R,
     ) -> Result<R::Output, CheckpointError> {
         self.measure(CheckpointOperation::Load, None, |operation_context| {
-            requests.load_entries(&path.into().with_operation_context(operation_context))
+            requests.load_entries(&path.into().with_context(operation_context))
         })
     }
 
@@ -218,7 +218,7 @@ impl<H> Context<H> {
         R::Output: 'static + Send,
     {
         self.measure(CheckpointOperation::Load, None, |operation_context| {
-            let path = path.into().with_operation_context(operation_context);
+            let path = path.into().with_context(operation_context);
             AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), operation_context, move |_| {
                 requests.load_entries(&path)
             })
@@ -265,7 +265,7 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
     input: Input,
 ) -> Result<H::Output, CheckpointError> {
     let path = path.into();
-    path.operation_context().check_cancellation()?;
+    path.context().check_cancellation()?;
     require_checkpointables(&path, &[name])?;
     handler.load(&path.join(name), input)
 }

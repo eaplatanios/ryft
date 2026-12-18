@@ -114,7 +114,7 @@ pub(crate) struct Worker<T> {
     thread: Option<JoinHandle<Result<T, CheckpointError>>>,
 
     /// Shares the cancellation decision with the worker and its helper threads.
-    operation_context: CheckpointOperationContext,
+    context: CheckpointOperationContext,
 }
 
 impl<T: 'static + Send> Worker<T> {
@@ -160,7 +160,7 @@ impl<T: 'static + Send> Worker<T> {
             })
             .map_err(|error| CheckpointError::Io { path: path.to_string(), message: error.to_string() })?;
 
-        Ok(Self { thread: Some(thread), operation_context: context.clone() })
+        Ok(Self { thread: Some(thread), context: context.clone() })
     }
 }
 
@@ -175,7 +175,7 @@ impl<T> Worker<T> {
         if self.is_finished() {
             return Cancellation::TooLate;
         }
-        self.operation_context.cancel()
+        self.context.cancel()
     }
 
     /// Waits for the worker to finish and returns the operation's result once.

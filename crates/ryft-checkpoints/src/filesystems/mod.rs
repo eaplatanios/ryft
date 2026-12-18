@@ -280,14 +280,14 @@ pub struct CheckpointPath {
     path: PathBuf,
 
     /// Tracks transfers for this operation without changing the identity of the path.
-    operation_context: CheckpointOperationContext,
+    context: CheckpointOperationContext,
 }
 
 impl CheckpointPath {
     /// Pairs `path` with `filesystem` without checking whether the file or directory exists.
     #[inline]
     pub fn new<P: Into<PathBuf>>(filesystem: Arc<dyn FileSystem>, path: P) -> Self {
-        Self { filesystem, path: path.into(), operation_context: CheckpointOperationContext::detached() }
+        Self { filesystem, path: path.into(), context: CheckpointOperationContext::detached() }
     }
 
     /// Pairs `path` with the same [`LocalFileSystem`] that local path conversions use.
@@ -298,8 +298,8 @@ impl CheckpointPath {
 
     /// Shares the caller's operation context with this path and all paths derived from it.
     #[inline]
-    pub(crate) fn with_operation_context(mut self, operation_context: &CheckpointOperationContext) -> Self {
-        self.operation_context = operation_context.clone();
+    pub(crate) fn with_context(mut self, context: &CheckpointOperationContext) -> Self {
+        self.context = context.clone();
         self
     }
 
@@ -318,8 +318,8 @@ impl CheckpointPath {
     /// Returns the operation context shared by this path, its parents and its children. Paths created outside a
     /// checkpoint operation have no memory limits, cancellation requests or statistics to record.
     #[inline]
-    pub fn operation_context(&self) -> &CheckpointOperationContext {
-        &self.operation_context
+    pub fn context(&self) -> &CheckpointOperationContext {
+        &self.context
     }
 
     /// Returns the final file or directory name. Returns [`None`] for a path without a final name or a name that is not
@@ -336,7 +336,7 @@ impl CheckpointPath {
         self.path.parent().map(|parent| Self {
             filesystem: self.filesystem.clone(),
             path: parent.to_path_buf(),
-            operation_context: self.operation_context.clone(),
+            context: self.context.clone(),
         })
     }
 
@@ -344,11 +344,7 @@ impl CheckpointPath {
     /// child. An absolute path replaces the base path.
     #[inline]
     pub fn join<P: AsRef<Path>>(&self, name: P) -> Self {
-        Self {
-            filesystem: self.filesystem.clone(),
-            path: self.path.join(name),
-            operation_context: self.operation_context.clone(),
-        }
+        Self { filesystem: self.filesystem.clone(), path: self.path.join(name), context: self.context.clone() }
     }
 
     /// Checks whether a [file or directory exists](FileSystem::exists) at this path.
@@ -381,7 +377,7 @@ impl CheckpointPath {
     #[inline]
     pub fn read(&self) -> Result<Vec<u8>, CheckpointError> {
         let bytes = self.filesystem.read(&self.path);
-        self.operation_context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
+        self.context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
         bytes
     }
 
@@ -390,7 +386,7 @@ impl CheckpointPath {
     #[inline]
     pub fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
         let bytes = self.filesystem.read_range(&self.path, range);
-        self.operation_context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
+        self.context.statistics().record_read(1, bytes.as_ref().map_or(0, Vec::len));
         bytes
     }
 
@@ -398,8 +394,8 @@ impl CheckpointPath {
     /// buffer partially filled.
     #[inline]
     pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
-        let result = self.filesystem.read_range_into(&self.path, offset, buffer, &self.operation_context);
-        self.operation_context.statistics().record_read(1, if result.is_ok() { buffer.len() } else { 0 });
+        let result = self.filesystem.read_range_into(&self.path, offset, buffer, &self.context);
+        self.context.statistics().record_read(1, if result.is_ok() { buffer.len() } else { 0 });
         result
     }
 
@@ -412,9 +408,9 @@ impl CheckpointPath {
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
     ) -> Result<(), CheckpointError> {
-        let statistics = self.operation_context.statistics();
+        let statistics = self.context.statistics();
         if !statistics.enabled() {
-            return self.filesystem.read_ranges_into(&self.path, ranges, buffer, &self.operation_context);
+            return self.filesystem.read_ranges_into(&self.path, ranges, buffer, &self.context);
         }
 
         // Count adjacent ranges as a single transfer just as `read_ranges` does. The file system can consume the
@@ -427,7 +423,7 @@ impl CheckpointPath {
             }
             end = Some(range.end);
         });
-        let result = self.filesystem.read_ranges_into(&self.path, &mut counted, buffer, &self.operation_context);
+        let result = self.filesystem.read_ranges_into(&self.path, &mut counted, buffer, &self.context);
         statistics.record_read(requests, if result.is_ok() { buffer.len() } else { 0 });
         result
     }
@@ -455,9 +451,9 @@ impl CheckpointPath {
     /// file system.
     #[inline]
     pub fn write(&self, bytes: &[u8]) -> Result<(), CheckpointError> {
-        let statistics = self.operation_context.statistics();
+        let statistics = self.context.statistics();
         statistics.record_write();
-        self.filesystem.write(&self.path, bytes, &self.operation_context)?;
+        self.filesystem.write(&self.path, bytes, &self.context)?;
         if statistics.enabled() {
             statistics.record_written(bytes.len() as u64, self.is_temporary());
         }
@@ -468,9 +464,9 @@ impl CheckpointPath {
     /// write.
     #[inline]
     pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        let statistics = self.operation_context.statistics();
+        let statistics = self.context.statistics();
         statistics.record_write();
-        let writer = self.filesystem.writer(&self.path, &self.operation_context)?;
+        let writer = self.filesystem.writer(&self.path, &self.context)?;
         if !statistics.enabled() {
             return Ok(writer);
         }
@@ -481,9 +477,9 @@ impl CheckpointPath {
     /// writes among processes.
     #[inline]
     pub fn shared_writer(&self) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
-        let statistics = self.operation_context.statistics();
+        let statistics = self.context.statistics();
         statistics.record_write();
-        let writer = self.filesystem.shared_writer(&self.path, &self.operation_context)?;
+        let writer = self.filesystem.shared_writer(&self.path, &self.context)?;
         if !statistics.enabled() {
             return Ok(writer);
         }
@@ -603,12 +599,7 @@ struct MeasuredWriter<W: ?Sized> {
 impl<W: ?Sized> MeasuredWriter<W> {
     /// Counts bytes for this file without retaining the path or its file system.
     fn new(writer: Box<W>, path: &CheckpointPath) -> Self {
-        Self {
-            writer,
-            statistics: path.operation_context.statistics().clone(),
-            temporary: path.is_temporary(),
-            bytes: 0,
-        }
+        Self { writer, statistics: path.context.statistics().clone(), temporary: path.is_temporary(), bytes: 0 }
     }
 }
 
@@ -908,14 +899,14 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_path_operation_context() {
+    fn test_checkpoint_path_context() {
         let path = CheckpointPath::local("root/1");
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(4));
-        let child = path.clone().with_operation_context(&context).join("state");
+        let child = path.clone().with_context(&context).join("state");
         let parent = child.parent().unwrap();
-        assert_eq!(child.operation_context().memory_limits().write_bytes(), 4);
-        assert_eq!(parent.operation_context().memory_limits().write_bytes(), 4);
-        assert_eq!(path.operation_context().memory_limits().write_bytes(), usize::MAX);
+        assert_eq!(child.context().memory_limits().write_bytes(), 4);
+        assert_eq!(parent.context().memory_limits().write_bytes(), 4);
+        assert_eq!(path.context().memory_limits().write_bytes(), usize::MAX);
         assert_eq!(parent, path);
         assert_eq!(format!("{parent:?}"), format!("{path:?}"));
     }

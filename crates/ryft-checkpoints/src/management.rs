@@ -1370,7 +1370,7 @@ impl<H> Checkpointer<H> {
     ) -> Result<bool, CheckpointError> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
-            let processes = context.multiprocessing_options().clone().with_operation_context(operation_context);
+            let processes = context.multiprocessing_options().clone().with_context(operation_context);
             let Some(path) = self.prepare_save(step, options, None, &processes)? else {
                 return Ok(false);
             };
@@ -1378,7 +1378,7 @@ impl<H> Checkpointer<H> {
             self.loads.wait();
             let previous_count = self.checkpoints.len();
             let result = context
-                .save_entries(path.clone().with_operation_context(operation_context), checkpointables, options)
+                .save_entries(path.clone().with_context(operation_context), checkpointables, options)
                 .and_then(|()| {
                     self.checkpoints.push(saved_step(step, path, &processes)?);
                     if self.options.background_deletion() && previous_count > 0 {
@@ -1709,7 +1709,7 @@ impl<H> Checkpointer<H> {
     pub fn delete(&mut self, step: u64) -> Result<(), CheckpointError> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Delete, Some(step), |operation_context| {
-            let path = self.checkpoint_path(Some(step))?.with_operation_context(operation_context);
+            let path = self.checkpoint_path(Some(step))?.with_context(operation_context);
             self.loads.wait();
             if let Err(error) = delete_step(&context, &path) {
                 return Err(error.with_recovery(self.reload()));
@@ -1730,7 +1730,7 @@ impl<H> Checkpointer<H> {
     pub fn delete_async(&mut self, step: u64) -> Result<(), CheckpointError> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Delete, Some(step), |operation_context| {
-            let path = self.checkpoint_path(Some(step))?.with_operation_context(operation_context);
+            let path = self.checkpoint_path(Some(step))?.with_context(operation_context);
             let context = context.without_default_handler();
             self.start_deletion(operation_context, move |checkpoints| {
                 delete_step(&context, &path)?;
@@ -1776,7 +1776,7 @@ impl<H> Checkpointer<H> {
     ) -> Result<bool, CheckpointError> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Save, Some(step), |operation_context| {
-            let processes = context.multiprocessing_options().clone().with_operation_context(operation_context);
+            let processes = context.multiprocessing_options().clone().with_context(operation_context);
             let Some(path) = self.prepare_save(step, &options, self.in_progress_step(), &processes)? else {
                 return Ok(false);
             };
@@ -1796,7 +1796,7 @@ impl<H> Checkpointer<H> {
                 operation_context,
                 move |operation_context| {
                     loads.wait();
-                    save(path.clone().with_operation_context(operation_context), &options)?;
+                    save(path.clone().with_context(operation_context), &options)?;
                     checkpoints.push(saved_step(step, path, &processes)?);
                     prune(&mut checkpoints, policies.preservation_policy(), &processes)?;
                     Ok(checkpoints)
@@ -1904,7 +1904,7 @@ impl<H> Checkpointer<H> {
         };
 
         let Some(path) = path else {
-            processes.operation_context().statistics().skip();
+            processes.context().statistics().skip();
             return Ok(None);
         };
 
@@ -1981,7 +1981,7 @@ impl<H> Checkpointer<H> {
         if step.is_none() {
             context.statistics().set_step(self.latest().unwrap().step());
         }
-        Ok(path.with_operation_context(context))
+        Ok(path.with_context(context))
     }
 
     /// Waits for pending changes, then looks up `step` in the cached history. [`None`] selects the largest step.
@@ -2085,8 +2085,7 @@ fn saved_step(
     path: CheckpointPath,
     processes: &MultiprocessingOptions,
 ) -> Result<StepMetadata, CheckpointError> {
-    let metadata =
-        PersistedCheckpointMetadata::read(&path.clone().with_operation_context(processes.operation_context()));
+    let metadata = PersistedCheckpointMetadata::read(&path.clone().with_context(processes.context()));
     let metadata =
         if processes.is_shared() { processes.agree(&format!("saved_step:{path}"), metadata)? } else { metadata? };
     Ok(StepMetadata::from_persisted_metadata(step, path, &metadata))
@@ -2098,7 +2097,7 @@ fn prune(
     policy: &dyn PreservationPolicy,
     processes: &MultiprocessingOptions,
 ) -> Result<(), CheckpointError> {
-    processes.operation_context().statistics().retention(|| {
+    processes.context().statistics().retention(|| {
         // Include the newest step in rankings but never remove it. Missing decisions preserve their entries.
         let mut keep = Vec::new();
         if processes.is_primary() {
@@ -2135,7 +2134,7 @@ fn prune(
 
         let result = if processes.is_primary() {
             checkpoints.iter().zip(&keep).filter(|(_, preserve)| !**preserve).try_for_each(|(checkpoint, _)| {
-                checkpoint.path().clone().with_operation_context(processes.operation_context()).remove_checkpoint()
+                checkpoint.path().clone().with_context(processes.context()).remove_checkpoint()
             })
         } else {
             Ok(())
@@ -2158,7 +2157,7 @@ fn prune(
 /// Waits for readers on every participant before removing publication markers. No process may reuse the path until
 /// the primary reports the outcome.
 fn delete_step<H>(context: &Context<H>, path: &CheckpointPath) -> Result<(), CheckpointError> {
-    let processes = context.multiprocessing_options().clone().with_operation_context(path.operation_context());
+    let processes = context.multiprocessing_options().clone().with_context(path.context());
     if processes.process_count() == 1 {
         return context.delete_path(path);
     }

@@ -202,9 +202,9 @@ impl Default for Context {
 
 /// The memory limits, statistics and cancellation decision for one save, load or deletion.
 ///
-/// A handler can call [`directory.operation_context()`](crate::CheckpointPath::operation_context) to check for
-/// cancellation between chunks. Paths derived from the directory share this context, including on helper threads.
-/// Finish any helper work before returning from the handler.
+/// A handler can call [`directory.context()`](crate::CheckpointPath::context) to check for cancellation between chunks.
+/// Paths derived from the directory share this context, including on helper threads. Finish any helper work before
+/// returning from the handler.
 ///
 /// Each public save, load or deletion on [`Context`] starts an independent operation, even within a handler.
 /// Operations on the same context share the memory limits. Each has its own outcome and cancellation decision.
@@ -404,8 +404,8 @@ pub(crate) mod tests {
                 self.barrier.wait("saved", timeout)?;
                 self.barrier.wait("canceled", timeout)?;
                 assert_eq!(self.inner.load(&sibling, ())?, serde_json::json!(17));
-                assert_eq!(directory.operation_context().memory_limits().write_bytes(), 64);
-                directory.operation_context().check_cancellation()
+                assert_eq!(directory.context().memory_limits().write_bytes(), 64);
+                directory.context().check_cancellation()
             }
         }
 

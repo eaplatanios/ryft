@@ -463,7 +463,7 @@ struct ObjectWriter {
     filesystem: ObjectStoreFileSystem,
 
     /// Check the original operation for cancellation before sending each part, even on a runtime thread.
-    operation_context: CheckpointOperationContext,
+    context: CheckpointOperationContext,
 
     /// Original path for diagnostics, before prefixing and encoding.
     path: PathBuf,
@@ -502,7 +502,7 @@ impl ObjectWriter {
     ) -> Self {
         Self {
             filesystem: filesystem.clone(),
-            operation_context: context.clone(),
+            context: context.clone(),
             path: path.to_path_buf(),
             key,
             bytes: Self::buffer(context),
@@ -526,7 +526,7 @@ impl ObjectWriter {
     /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
     /// aborting it so dropping the writer cannot attempt a second abort.
     async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
-        if let Err(error) = self.operation_context.check_cancellation() {
+        if let Err(error) = self.context.check_cancellation() {
             return Err(error.with_recovery(self.abort().await));
         }
 
@@ -574,7 +574,7 @@ impl Write for ObjectWriter {
         // Wait for the full part to upload before buffering the next byte. Even a large `write_all`
         // then needs only one part in the writer's buffer.
         if !bytes.is_empty() && self.bytes.content_length() == self.part_size {
-            let part = std::mem::replace(&mut self.bytes, Self::buffer(&self.operation_context)).freeze();
+            let part = std::mem::replace(&mut self.bytes, Self::buffer(&self.context)).freeze();
             if let Err(error) = self.filesystem.clone().block_on(self.upload_part(part, false)) {
                 self.failure = Some(error.clone());
                 return Err(std::io::Error::other(error));
@@ -891,7 +891,7 @@ pub(crate) mod tests {
         let file = test_object_store_root().join("model");
         file.write(b"0123").unwrap();
         let context = CheckpointOperationContext::default();
-        let interrupted = file.clone().with_operation_context(&context);
+        let interrupted = file.clone().with_context(&context);
         assert_eq!(context.cancel(), Cancellation::Requested);
 
         // The helper thread checks the caller's operation. Another operation can still read the same file.
@@ -987,7 +987,7 @@ pub(crate) mod tests {
     #[test]
     fn test_object_store_file_system_writer_with_memory_limit() {
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
-        let file = test_object_store_root().with_operation_context(&context).join("model");
+        let file = test_object_store_root().with_context(&context).join("model");
         let runtime = Builder::new_current_thread().build().unwrap();
         runtime.block_on(async {
             // A whole-file write uses both parts. A streaming writer must also leave space for its input.
@@ -1011,7 +1011,7 @@ pub(crate) mod tests {
         let (release, resume) = sync_channel(1);
         let output = file.clone();
         let mut response = AsyncResponse::spawn("multipart", "model", &context, move |context| {
-            let mut writer = output.with_operation_context(context).writer()?;
+            let mut writer = output.with_context(context).writer()?;
             writer.write_all(b"four").unwrap();
             started.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(10)).unwrap();

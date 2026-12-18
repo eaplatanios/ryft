@@ -307,8 +307,8 @@ The byte and request counts describe logical file transfers and exclude storage 
 
 If you write a custom handler, derive file paths from the directory Ryft gives you. These paths share its
 `CheckpointOperationContext`, so file transfers on helper threads count toward the same report. Between chunks, call
-`directory.operation_context().check_cancellation()?`. Join any helpers before returning. Starting a separate save or
-load inside the handler gives it its own report and cancellation decision, even on the same thread.
+`directory.context().check_cancellation()?`. Join any helpers before returning. Starting a separate save or load inside
+the handler gives it its own report and cancellation decision, even on the same thread.
 
 Run the [timing example][timing] from the workspace root to compare local safetensors and Zarr transfers.
 

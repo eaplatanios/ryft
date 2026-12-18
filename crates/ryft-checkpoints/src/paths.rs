@@ -273,7 +273,7 @@ impl CheckpointPath {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(TEMPORARY_DIRECTORY_SUFFIX);
         path.set_file_name(name);
-        Self::new(self.filesystem().clone(), path).with_operation_context(self.operation_context())
+        Self::new(self.filesystem().clone(), path).with_context(self.context())
     }
 
     /// Returns `true` if the last path component ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. This checks the name alone.
@@ -398,7 +398,7 @@ impl<H> Context<H> {
     /// [`CheckpointError::Io`] if the existence check fails, or an error from [`CheckpointPath::remove_checkpoint`].
     pub fn delete<P: Into<CheckpointPath>>(&self, path: P) -> Result<(), CheckpointError> {
         self.measure(CheckpointOperation::Delete, None, |operation_context| {
-            self.delete_path(&path.into().with_operation_context(operation_context))
+            self.delete_path(&path.into().with_context(operation_context))
         })
     }
 

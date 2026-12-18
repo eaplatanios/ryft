@@ -80,8 +80,8 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`].
     /// See [`multiprocessing`](crate::multiprocessing) for the order of operations.
     ///
-    /// Use [`CheckpointPath::operation_context`] to check for cancellation between writes. Derive paths from
-    /// `directory` so helper threads contribute to this save's statistics and respect its memory limits.
+    /// Use [`CheckpointPath::context`] to check for cancellation between writes. Derive paths from `directory` so
+    /// helper threads contribute to this save's statistics and respect its memory limits.
     ///
     /// # Errors
     ///
@@ -103,7 +103,7 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     type Output;
 
     /// Reads the value from its `directory` in a finalized checkpoint using the supplied `input`. For a long read, use
-    /// [`CheckpointPath::operation_context`] to check for cancellation between chunks.
+    /// [`CheckpointPath::context`] to check for cancellation between chunks.
     ///
     /// # Errors
     ///

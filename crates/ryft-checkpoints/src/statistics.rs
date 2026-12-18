@@ -638,7 +638,7 @@ mod tests {
 
         let mut bytes = [0; 6];
         let report = measure(|context| {
-            let path = path.clone().with_operation_context(context);
+            let path = path.clone().with_context(context);
             path.read_ranges_into(&mut [0..2, 2..4, 6..8].into_iter(), &mut bytes).unwrap();
         });
         assert_eq!(&bytes, b"012367");
@@ -655,7 +655,7 @@ mod tests {
         let (sender, receiver) = channel();
         let statistics = Statistics::new(move |report| sender.send(report).unwrap());
         let result = statistics.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |context| {
-            path.clone().with_operation_context(context).write(b"incomplete")
+            path.clone().with_context(context).write(b"incomplete")
         });
         assert_eq!(result, Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() }));
 
@@ -674,7 +674,7 @@ mod tests {
         // Only reads made through the operation's path contribute, even when a helper thread reads the file.
         let report = measure(|context| {
             assert_eq!(path.read(), Ok(b"1234".to_vec()));
-            let path = path.with_operation_context(context);
+            let path = path.with_context(context);
             thread::scope(|scope| {
                 assert_eq!(scope.spawn(|| path.read()).join().unwrap(), Ok(b"1234".to_vec()));
             });
@@ -690,7 +690,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(temporary.path().join("numbers"));
         let report = measure(|context| {
-            let path = path.clone().with_operation_context(context);
+            let path = path.clone().with_context(context);
             let mut writer = path.writer().unwrap();
             writer.write_all(b"01").unwrap();
             writer.write_all(b"23").unwrap();
@@ -712,7 +712,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(temporary.path());
         let report = measure(|context| {
-            let path = path.with_operation_context(context);
+            let path = path.with_context(context);
             path.join("state").write(b"12").unwrap();
             path.join("other").temporary_path().write(b"345").unwrap();
             path.join("_shards").create_directory().unwrap();

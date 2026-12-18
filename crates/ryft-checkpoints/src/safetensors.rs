@@ -253,7 +253,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         let mut offsets = ranges.iter().cloned();
         match &self.reader {
             SafetensorsReader::Path(path) => {
-                path.operation_context().check_cancellation()?;
+                path.context().check_cancellation()?;
                 if ranges.len() == 1 {
                     path.read_range_into(ranges[0].start, bytes)
                 } else {
@@ -421,7 +421,7 @@ impl IndexedSafetensorsCheckpoint {
         let mut indices = HashMap::with_capacity(index.weight_map.len());
         let mut offset = 0u64;
         for file in files {
-            path.operation_context().check_cancellation()?;
+            path.context().check_cancellation()?;
             if !is_child_name(file) {
                 return Err(CheckpointError::InvalidFile {
                     path: path.to_string(),
@@ -593,7 +593,7 @@ impl ArrayFormat for SafetensorsFormat {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let mut writer = directory.join(Self::FILE_NAME).writer()?;
-        write_arrays(directory.operation_context(), &mut writer, specifications, &BTreeMap::new(), produce)?;
+        write_arrays(directory.context(), &mut writer, specifications, &BTreeMap::new(), produce)?;
         writer.finish()
     }
 
@@ -631,7 +631,7 @@ impl ArrayFormat for SafetensorsFormat {
         let data_offset = if primary {
             let mut header = path.shared_writer()?;
             let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
-            let offset = write_header(directory.operation_context(), &mut header, &specifications, &BTreeMap::new())?;
+            let offset = write_header(directory.context(), &mut header, &specifications, &BTreeMap::new())?;
             header.finish()?;
             Some(offset)
         } else {
@@ -658,7 +658,7 @@ impl ArrayFormat for SafetensorsFormat {
         // in the same order used to compute the header offsets.
         let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
         let mut writer = directory.join(Self::FILE_NAME).writer()?;
-        let context = directory.operation_context();
+        let context = directory.context();
         write_header(context, &mut writer, &specifications, &BTreeMap::new())?;
         for array in checkpoint.arrays() {
             read_array_range(context, checkpoint, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
@@ -763,7 +763,7 @@ struct SafetensorsShardWriter {
 
 impl ShardWriter for SafetensorsShardWriter {
     fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError> {
-        self.path.operation_context().check_cancellation()?;
+        self.path.context().check_cancellation()?;
 
         validate_shard_write(index, offset, bytes, self.ranges.get(index).map(|range| range.end - range.start))?;
 
@@ -1574,7 +1574,7 @@ mod tests {
     #[test]
     fn test_safetensors_format_write_from_checkpoint_with_memory_limit() {
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
-        let directory = test_object_store_root().with_operation_context(&context);
+        let directory = test_object_store_root().with_context(&context);
         let checkpoint = test_checkpoint();
         let format = SafetensorsFormat;
         let result = format.write_from_checkpoint(&directory, &checkpoint, 64, &MultiprocessingOptions::default());

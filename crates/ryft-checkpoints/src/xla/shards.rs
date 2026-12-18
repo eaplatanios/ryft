@@ -45,7 +45,7 @@ pub(super) fn save(
     multiprocessing: &MultiprocessingOptions,
 ) -> Result<(), CheckpointError> {
     // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
-    let local = MultiprocessingOptions::default().with_operation_context(directory.operation_context());
+    let local = MultiprocessingOptions::default().with_context(directory.context());
     let multiprocessing = if multiprocessing.is_shared() { multiprocessing } else { &local };
     let staging = directory.join("_shards");
 
@@ -82,7 +82,7 @@ pub(super) fn save(
     let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
         chunk_byte_size
     } else {
-        chunk_byte_size.min(Budget::Write.capacity(directory.operation_context()) / 2)
+        chunk_byte_size.min(Budget::Write.capacity(directory.context()) / 2)
     };
 
     let written = match writer {
@@ -126,7 +126,7 @@ impl<'o> ShardedCheckpoint<'o> {
         let mut offset = 0u64;
         for (index, (metadata, array)) in parameters.iter().enumerate() {
             let name = metadata.path().to_string();
-            directory.operation_context().check_cancellation()?;
+            directory.context().check_cancellation()?;
             if multiprocessing.is_shared()
                 && let Some(runtime) = array.session().distributed_runtime()
                 && (runtime.process_index() != process || runtime.process_count() != multiprocessing.process_count())
@@ -280,7 +280,7 @@ impl<'o> ShardedCheckpoint<'o> {
             for tile in &self.tiles[array.name()].1 {
                 let Some(shard) = tile.local else { continue };
                 let mut file = tile.file.writer()?;
-                read_tile(tile.file.operation_context(), shard, array, chunk_byte_size, |_, bytes| {
+                read_tile(tile.file.context(), shard, array, chunk_byte_size, |_, bytes| {
                     file.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(&tile.file, error))
                 })?;
                 file.finish()?;
@@ -298,7 +298,7 @@ impl<'o> ShardedCheckpoint<'o> {
         mut writer: Box<dyn ShardWriter>,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let context = multiprocessing.operation_context();
+        let context = multiprocessing.context();
         let process = multiprocessing.process_index();
         let mut owners = (0..multiprocessing.process_count()).cycle();
         for (index, array) in self.arrays.iter().enumerate() {
@@ -365,7 +365,7 @@ impl ArrayCheckpoint for ShardedCheckpoint<'_> {
             // for the assembled chunk. Otherwise read a strided tile once and scatter its blocks around the gaps.
             let length = (end - start) as usize;
             let contiguous = length <= tile.block_bytes - start as usize % tile.block_bytes;
-            let context = tile.file.operation_context();
+            let context = tile.file.context();
             let part = if contiguous || Budget::Staging.capacity(context) != usize::MAX {
                 None
             } else {

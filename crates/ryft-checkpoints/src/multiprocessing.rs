@@ -246,7 +246,7 @@ pub struct MultiprocessingOptions {
     interruption: Option<Arc<OnceLock<CheckpointError>>>,
 
     /// Records this operation's coordination time, including waits on its worker threads.
-    operation_context: CheckpointOperationContext,
+    context: CheckpointOperationContext,
 }
 
 impl MultiprocessingOptions {
@@ -318,10 +318,10 @@ impl MultiprocessingOptions {
         self
     }
 
-    /// Records wait times in `operation_context` while keeping the same barrier and shared attempt.
+    /// Records wait times in `context` while keeping the same barrier and shared attempt.
     #[inline]
-    pub(crate) fn with_operation_context(mut self, operation_context: &CheckpointOperationContext) -> Self {
-        self.operation_context = operation_context.clone();
+    pub(crate) fn with_context(mut self, context: &CheckpointOperationContext) -> Self {
+        self.context = context.clone();
         self
     }
 
@@ -363,8 +363,8 @@ impl MultiprocessingOptions {
 
     /// Returns the operation context shared by the writers and storage paths on this process.
     #[inline]
-    pub(crate) fn operation_context(&self) -> &CheckpointOperationContext {
-        &self.operation_context
+    pub(crate) fn context(&self) -> &CheckpointOperationContext {
+        &self.context
     }
 
     /// Returns `true` if this process manages the directory, including when every process acts as its own primary.
@@ -409,7 +409,7 @@ impl MultiprocessingOptions {
         if let Some(barrier) = &self.barrier {
             let start = Instant::now();
             let result = barrier.wait(&self.attempt_key(key), self.barrier_timeout);
-            self.operation_context.statistics().record_barrier(start.elapsed());
+            self.context.statistics().record_barrier(start.elapsed());
             result?;
         }
 
@@ -438,7 +438,7 @@ impl MultiprocessingOptions {
         let timeout = self.barrier_timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
         let result = barrier.exchange(&self.attempt_key(key), self.process_index, &contribution, Some(timeout));
 
-        self.operation_context.statistics().record_barrier(start.elapsed());
+        self.context.statistics().record_barrier(start.elapsed());
 
         let interruption = self.interruption.as_ref().unwrap();
         let mut contributions = result.map_err(|error| interruption.get_or_init(|| error).clone())?;
@@ -526,7 +526,7 @@ impl Default for MultiprocessingOptions {
             barrier_timeout: None,
             attempt_id: String::new(),
             interruption: None,
-            operation_context: CheckpointOperationContext::detached(),
+            context: CheckpointOperationContext::detached(),
         }
     }
 }
@@ -735,7 +735,7 @@ mod tests {
             .unwrap()
             .with_barrier(barrier.clone())
             .with_barrier_timeout(Some(Duration::ZERO));
-        let worker = first.clone().with_operation_context(&CheckpointOperationContext::detached());
+        let worker = first.clone().with_context(&CheckpointOperationContext::detached());
         let error = CheckpointError::Barrier {
             key: "write".to_string(),
             message: "timed out after 1 of 2 participants arrived".to_string(),

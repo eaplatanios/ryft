@@ -456,9 +456,9 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
 
         if !written {
             self.format.write(directory, &specifications, &mut |index| {
-                directory.operation_context().check_cancellation()?;
+                directory.context().check_cancellation()?;
                 let (metadata, parameter) = &parameters[index];
-                self.parameter_handler.serialize(metadata.path(), parameter, directory.operation_context())
+                self.parameter_handler.serialize(metadata.path(), parameter, directory.context())
             })?;
         }
 
@@ -527,15 +527,9 @@ where
         // `Parameterized` guarantees that this traversal visits parameters in the same order as `named_parameters`.
         let mut names = names.into_iter();
         structure.try_map_parameters(|r#type| {
-            directory.operation_context().check_cancellation()?;
+            directory.context().check_cancellation()?;
             let (path, name) = names.next().unwrap();
-            self.parameter_handler.load_parameter(
-                &path,
-                checkpoint.as_ref(),
-                name,
-                r#type,
-                directory.operation_context(),
-            )
+            self.parameter_handler.load_parameter(&path, checkpoint.as_ref(), name, r#type, directory.context())
         })
     }
 }

@@ -285,7 +285,7 @@ impl<H> Context<H> {
         S: 'static + Send,
     {
         self.measure(CheckpointOperation::Save, None, |operation_context| {
-            let path = path.into().with_operation_context(operation_context);
+            let path = path.into().with_context(operation_context);
             let context = self.clone();
             AsyncResponse::spawn("ryft-checkpoint-save", &path.to_string(), operation_context, move |_| {
                 let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
@@ -363,7 +363,7 @@ impl<H> Context<H> {
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
         self.measure(CheckpointOperation::Save, None, |operation_context| {
-            self.save_entries(path.into().with_operation_context(operation_context), checkpointables, options)
+            self.save_entries(path.into().with_context(operation_context), checkpointables, options)
         })
     }
 
@@ -408,7 +408,7 @@ impl<H> Context<H> {
         options: SaveOptions,
     ) -> Result<AsyncResponse<()>, CheckpointError> {
         self.measure(CheckpointOperation::Save, None, |operation_context| {
-            let path = path.into().with_operation_context(operation_context);
+            let path = path.into().with_context(operation_context);
             let context = self.without_default_handler();
             AsyncResponse::spawn("ryft-checkpoint-save", &path.to_string(), operation_context, move |_| {
                 context.save_entries(path, &checkpointables.borrow(), &options)
@@ -423,8 +423,8 @@ impl<H> Context<H> {
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
-        let operation_context = directory.operation_context();
-        let multiprocessing = &self.multiprocessing_options().clone().with_operation_context(operation_context);
+        let operation_context = directory.context();
+        let multiprocessing = &self.multiprocessing_options().clone().with_context(operation_context);
         let primary = multiprocessing.is_primary();
         let publication_mode = self
             .publication_mode()
@@ -873,7 +873,7 @@ mod tests {
                 let state = json!(2);
                 let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
                 context.save_entries(
-                    destination.with_operation_context(operation_context),
+                    destination.with_context(operation_context),
                     &entries,
                     &SaveOptions::new().with_overwrite(true),
                 )
