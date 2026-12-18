@@ -11941,8 +11941,8 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:i64[], %2:f64[3], %3:f64[3], %4:bool[3] .
                             let %5:f64[] = div %0 %0
-                                %6:f64[] = mul %0 %0
-                                %7:f64[] = div %0 %6
+                                %6:f64[] = div %0 %0
+                                %7:f64[] = div %6 %0
                                 %8:f64[] = neg %7
                                 %9:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
                                 %10:f64[3] = dynamic_update_slice %2 %9 %1

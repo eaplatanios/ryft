@@ -37,10 +37,10 @@
 //! # Example
 //!
 //! ```rust
-//! # use ryft_core::{Array, ArgMax, ProgramError, Reduce, ReductionKind};
+//! # use ryft_core::{Array, ArgMax, ProgramError, Reduce};
 //! # fn main() -> Result<(), ProgramError> {
 //! let input = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0])?;
-//! let output = input.reduce(&[1], ReductionKind::Sum)?;
+//! let output = input.sum(&[1])?;
 //! assert_eq!(output.elements::<f32>()?, vec![6.0, 15.0]);
 //! assert_eq!(input.argmax(1)?, Array::vector(vec![2i32, 2])?);
 //! # Ok(())
@@ -116,7 +116,9 @@ pub const REDUCE_OPERATION_NAME: &str = "reduce";
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReductionKind {
     /// Numeric sum reduction. The identity is `0` and the combiner is addition. Floating-point inputs narrower
-    /// than `f32` accumulate in `f32`. Also, formats without a zero representation cannot supply the identity.
+    /// than `f32` accumulate in `f32`. Long eager floating-point and complex sums use pairwise addition to limit
+    /// rounding error. The order of addition can differ across backends. Formats without a zero representation
+    /// cannot supply the identity.
     Sum,
 
     /// Numeric product reduction. The identity is `1` and the combiner is multiplication. Floating-point inputs
@@ -1157,12 +1159,12 @@ where
 /// # Example
 ///
 /// ```rust
-/// # use ryft_core::{Array, ProgramError, Reduce, ReductionKind};
+/// # use ryft_core::{Array, ProgramError, Reduce};
 /// # fn main() -> Result<(), ProgramError> {
 /// // Shapes: input [2, 3] -> output [3] when reducing axis 0 and output [2] when reducing axis 1.
-/// let input = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-/// assert_eq!(input.reduce(&[0], ReductionKind::Sum)?.to_f64s(), vec![5.0, 7.0, 9.0]);
-/// assert_eq!(input.reduce(&[1], ReductionKind::Max)?.to_f64s(), vec![3.0, 6.0]);
+/// let input = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?;
+/// assert_eq!(input.sum(&[0])?.to_f64s(), vec![5.0, 7.0, 9.0]);
+/// assert_eq!(input.max(&[1])?.to_f64s(), vec![3.0, 6.0]);
 /// # Ok(())
 /// # }
 /// ```
@@ -1215,12 +1217,25 @@ pub trait Reduce<T = <Self as Capability>::Universe>: Capability + Sized {
         output_sharding: Option<Sharding>,
     ) -> Result<Self, ProgramError>;
 
+    /// Sums `self` along `axes`, inferring the output sharding from the input. Use [`Self::reduce_sum`] to request
+    /// a particular output sharding. Refer to [`Self::reduce`] for the semantics of `axes` and possible errors.
+    #[inline]
+    fn sum(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_sum(axes, None)
+    }
+
     /// Sums `self` along `axes` using [`ReductionKind::Sum`], optionally requesting `output_sharding` for the output.
     /// Refer to [`Self::reduce_with_output_sharding`] for the semantics of its parameters and for the errors that this
     /// function may return.
     #[inline]
     fn reduce_sum(&self, axes: &[usize], output_sharding: Option<Sharding>) -> Result<Self, ProgramError> {
         self.reduce_with_output_sharding(axes, ReductionKind::Sum, output_sharding)
+    }
+
+    /// Alias for [`Self::reduce_product`].
+    #[inline]
+    fn prod(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_product(axes)
     }
 
     /// Multiplies `self` along `axes` using [`ReductionKind::Product`]. Refer to [`Self::reduce`] for the semantics
@@ -1230,11 +1245,23 @@ pub trait Reduce<T = <Self as Capability>::Universe>: Capability + Sized {
         self.reduce(axes, ReductionKind::Product)
     }
 
+    /// Alias for [`Self::reduce_mean`].
+    #[inline]
+    fn mean(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_mean(axes)
+    }
+
     /// Averages `self` along `axes` using [`ReductionKind::Mean`]. Refer to [`Self::reduce`] for the semantics of
     /// `axes` and for the errors that this function may return.
     #[inline]
     fn reduce_mean(&self, axes: &[usize]) -> Result<Self, ProgramError> {
         self.reduce(axes, ReductionKind::Mean)
+    }
+
+    /// Alias for [`Self::reduce_log_sum_exp`].
+    #[inline]
+    fn log_sum_exp(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_log_sum_exp(axes)
     }
 
     /// Computes the numerically stable `log(sum(exp(self)))` along `axes` using [`ReductionKind::LogSumExp`], whose
@@ -1245,11 +1272,23 @@ pub trait Reduce<T = <Self as Capability>::Universe>: Capability + Sized {
         self.reduce(axes, ReductionKind::LogSumExp)
     }
 
+    /// Alias for [`Self::reduce_max`].
+    #[inline]
+    fn max(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_max(axes)
+    }
+
     /// Computes the maximum of `self` along `axes` using [`ReductionKind::Max`]. Refer to [`Self::reduce`] for the
     /// semantics of `axes` and for the errors that this function may return.
     #[inline]
     fn reduce_max(&self, axes: &[usize]) -> Result<Self, ProgramError> {
         self.reduce(axes, ReductionKind::Max)
+    }
+
+    /// Alias for [`Self::reduce_min`].
+    #[inline]
+    fn min(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_min(axes)
     }
 
     /// Computes the minimum of `self` along `axes` using [`ReductionKind::Min`]. Refer to [`Self::reduce`] for the
@@ -1259,11 +1298,23 @@ pub trait Reduce<T = <Self as Capability>::Universe>: Capability + Sized {
         self.reduce(axes, ReductionKind::Min)
     }
 
+    /// Alias for [`Self::reduce_any`].
+    #[inline]
+    fn any(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_any(axes)
+    }
+
     /// Computes the disjunction of the Boolean elements of `self` along `axes` using [`ReductionKind::Any`]. Refer to
     /// [`Self::reduce`] for the semantics of `axes` and for the errors that this function may return.
     #[inline]
     fn reduce_any(&self, axes: &[usize]) -> Result<Self, ProgramError> {
         self.reduce(axes, ReductionKind::Any)
+    }
+
+    /// Alias for [`Self::reduce_all`].
+    #[inline]
+    fn all(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+        self.reduce_all(axes)
     }
 
     /// Computes the conjunction of the Boolean elements of `self` along `axes` using [`ReductionKind::All`]. Refer to
@@ -1377,21 +1428,23 @@ impl Reduce for Array {
                 })
             }
             ReductionKind::Sum | ReductionKind::Mean => {
+                // Every output has the same number of terms. An empty output needs no divisor, even when the product
+                // of the reduced extents alone would overflow.
+                let count = Self::element_count(&self.r#type())? / Self::element_count(&output_type)?.max(1);
                 dispatch_on_array_element_type!(@numeric data_type, |Element| {
+                    // Keep the simple left fold for short slices where the tree setup would dominate.
+                    let sum = if Element::data_type().is_integer() || count <= 16 {
+                        self.reduce_elements(output_type.clone(), axes, Element::zero()?, NumericArrayElement::add)?
+                    } else {
+                        self.pairwise_sum::<Element>(output_type.clone(), axes, count)?
+                    };
+
                     // A mean is a sum divided by the reduced element count. Integer arithmetic wraps in the element
                     // type, and so an empty integer mean divides by one to retain its zero sum, while empty
                     // floating-point and complex means divide by zero and produce NaNs.
-                    let sum = self.reduce_elements(
-                        output_type.clone(),
-                        axes,
-                        Element::zero()?,
-                        NumericArrayElement::add,
-                    )?;
                     if kind == ReductionKind::Sum {
                         Ok(sum)
                     } else {
-                        let shape = self.r#type().static_shape().unwrap();
-                        let count = axes.iter().map(|axis| shape[*axis]).product::<usize>();
                         let count = if Element::data_type().is_integer() { count.max(1) } else { count };
                         sum.map_elements::<Element, Element>(output_type, |value| value.divide_by_count(count))
                     }
@@ -1600,6 +1653,85 @@ impl Array {
             value.encode(&mut bytes[output_range]);
             input_addressing.advance_index(&mut input_index);
         }
+        Ok(Self::new_unchecked(output_type, Arc::new(bytes)))
+    }
+
+    /// Sums the `count` terms of each output slice in a balanced tree, reusing one partial sum per tree level.
+    /// Visiting one slice at a time keeps this storage independent of both the input and the output size.
+    fn pairwise_sum<T: NumericArrayElement>(
+        &self,
+        output_type: ArrayType,
+        axes: &[usize],
+        count: usize,
+    ) -> Result<Self, ProgramError> {
+        let shape = self.r#type().static_shape().unwrap();
+        let input = ArrayAddressing::new(self.r#type().into_owned())?;
+        let output = ArrayAddressing::new(output_type.clone())?;
+        let mut bytes = output.allocate_storage()?;
+
+        // Visit the reduced axes in logical row-major order regardless of the order supplied by the caller.
+        let mut axes = axes.to_vec();
+        axes.sort_unstable();
+        let retained = (0..shape.rank()).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
+        let contiguous = input.is_dense_row_major() && axes[0] == output_type.rank();
+        let width = input.element_byte_width();
+        let mut input_index = vec![0; shape.rank()];
+        let mut output_index = vec![0; output_type.rank()];
+        let zero = T::zero()?;
+        let mut partials = [zero; usize::BITS as usize];
+        for index in 0..output.element_count() {
+            for (&axis, &coordinate) in retained.iter().zip(&output_index) {
+                input_index[axis] = coordinate;
+            }
+
+            let mut read = |term: usize| {
+                let range = if contiguous {
+                    let start = (index * count + term) * width;
+                    start..start + width
+                } else {
+                    let range = input.byte_range_unchecked(&input_index);
+                    for &axis in axes.iter().rev() {
+                        input_index[axis] += 1;
+                        if input_index[axis] < shape[axis] {
+                            break;
+                        }
+                        input_index[axis] = 0;
+                    }
+                    range
+                };
+
+                T::decode(&self.storage_bytes()[range])
+            };
+
+            for term in 0..count {
+                // Each set bit in the number of terms already visited represents a complete subtree. Adding
+                // one term merges equally sized subtrees, just as carrying through the trailing ones of a counter.
+                let mut value = read(term);
+                let level = term.trailing_ones() as usize;
+                for &partial in &partials[..level] {
+                    value = partial.add(value)?;
+                }
+                partials[level] = value;
+            }
+
+            // Combine any remaining subtrees from smallest to largest.
+            let mut remaining = count;
+            let mut sum = zero;
+            while remaining != 0 {
+                sum = partials[remaining.trailing_zeros() as usize].add(sum)?;
+                remaining &= remaining - 1;
+            }
+
+            // Reassociation may overflow a subtree before cancellation. Retry that slice in input order.
+            // A complete pass through the reduced axes above resets their coordinates to zero.
+            if !sum.convert_to::<Complex<f64>>()?.is_finite() {
+                sum = (0..count).try_fold(zero, |sum, term| sum.add(read(term)))?;
+            }
+
+            sum.encode(&mut bytes[output.byte_range_unchecked(&output_index)]);
+            output.advance_index(&mut output_index);
+        }
+
         Ok(Self::new_unchecked(output_type, Arc::new(bytes)))
     }
 }
@@ -3890,6 +4022,21 @@ mod tests {
     }
 
     #[test]
+    fn test_reduce_sum() {
+        let input = Array::vector(vec![1.0f32, 4.0]).unwrap();
+        assert_eq!(input.sum(&[0]), Array::scalar(5.0f32));
+
+        let (loss, gradient) = differentiate_at(input)
+            .value_and_gradient(|input| {
+                let residuals = 3.0f32 - input;
+                (&residuals * &residuals).sum(&[0])
+            })
+            .unwrap();
+        assert_eq!(loss, Array::scalar(5.0f32).unwrap());
+        assert_eq!(gradient, Array::vector(vec![-4.0f32, 2.0]).unwrap());
+    }
+
+    #[test]
     fn test_reduce_reduce_sum() {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let input_type = ArrayType::new_static(DataType::F64, [2, 3])
@@ -3963,23 +4110,23 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_reduce_product() {
+    fn test_reduce_prod() {
         let matrix = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-        assert_eq!(matrix.reduce_product(&[1]), Ok(Array::vector(vec![6f32, 120.0]).unwrap()));
+        assert_eq!(matrix.prod(&[1]), Ok(Array::vector(vec![6f32, 120.0]).unwrap()));
         assert_eq!(matrix.reduce_product(&[1, 0]), Ok(Array::scalar(720f32).unwrap()));
         assert_eq!(matrix.reduce_product(&[]), Ok(matrix.clone()));
     }
 
     #[test]
-    fn test_reduce_reduce_mean() {
+    fn test_reduce_mean() {
         let matrix = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-        assert_eq!(matrix.reduce_mean(&[1]), Ok(Array::vector(vec![2.0, 5.0]).unwrap()));
+        assert_eq!(matrix.mean(&[1]), Ok(Array::vector(vec![2.0, 5.0]).unwrap()));
     }
 
     #[test]
-    fn test_reduce_reduce_log_sum_exp() {
+    fn test_reduce_log_sum_exp() {
         let vector = Array::vector(vec![0.0, 0.0]).unwrap();
-        assert_eq!(vector.reduce_log_sum_exp(&[0]), Ok(Array::scalar(std::f64::consts::LN_2).unwrap()));
+        assert_eq!(vector.log_sum_exp(&[0]), Ok(Array::scalar(std::f64::consts::LN_2).unwrap()));
 
         // Complex logarithmic sums still need an operation with no reduced axes: the principal logarithm wraps phase.
         let context = TracingContext::<Array, ArrayOperation<Array>>::new();
@@ -4001,27 +4148,27 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_reduce_max() {
+    fn test_reduce_max() {
         let matrix = Array::matrix(2, 3, vec![1.0, 5.0, 3.0, 4.0, 2.0, 6.0]).unwrap();
-        assert_eq!(matrix.reduce_max(&[0]), Ok(Array::vector(vec![4.0, 5.0, 6.0]).unwrap()));
+        assert_eq!(matrix.max(&[0]), Ok(Array::vector(vec![4.0, 5.0, 6.0]).unwrap()));
     }
 
     #[test]
-    fn test_reduce_reduce_min() {
+    fn test_reduce_min() {
         let matrix = Array::matrix(2, 3, vec![1.0, 5.0, 3.0, 4.0, 2.0, 6.0]).unwrap();
-        assert_eq!(matrix.reduce_min(&[0]), Ok(Array::vector(vec![1.0, 2.0, 3.0]).unwrap()));
+        assert_eq!(matrix.min(&[0]), Ok(Array::vector(vec![1.0, 2.0, 3.0]).unwrap()));
     }
 
     #[test]
-    fn test_reduce_reduce_any() {
+    fn test_reduce_any() {
         let matrix = Array::matrix(2, 3, vec![false, true, false, false, false, false]).unwrap();
-        assert_eq!(matrix.reduce_any(&[1]), Ok(Array::vector(vec![true, false]).unwrap()));
+        assert_eq!(matrix.any(&[1]), Ok(Array::vector(vec![true, false]).unwrap()));
     }
 
     #[test]
-    fn test_reduce_reduce_all() {
+    fn test_reduce_all() {
         let matrix = Array::matrix(2, 3, vec![true, true, true, true, false, true]).unwrap();
-        assert_eq!(matrix.reduce_all(&[1]), Ok(Array::vector(vec![true, false]).unwrap()));
+        assert_eq!(matrix.all(&[1]), Ok(Array::vector(vec![true, false]).unwrap()));
     }
 
     #[test]
@@ -4046,6 +4193,40 @@ mod tests {
         assert_eq!(booleans.reduce(&[0], ReductionKind::All).unwrap().elements::<bool>(), Ok(vec![false]));
         assert_eq!(booleans.reduce(&[0], ReductionKind::Max).unwrap().elements::<bool>(), Ok(vec![true]));
         assert_eq!(booleans.reduce(&[0], ReductionKind::Min).unwrap().elements::<bool>(), Ok(vec![false]));
+    }
+
+    #[test]
+    fn test_array_reduce_pairwise_sum() {
+        // Each small term is half an ulp at one. A left fold loses all of them in the first row.
+        let mut elements = vec![f32::EPSILON / 2.0; 130];
+        elements[0] = 1.0;
+        elements[129] = 1.0;
+        let matrix = Array::matrix(2, 65, elements).unwrap();
+        let sum = 1.0 + 32.0 * f32::EPSILON;
+        assert_eq!(matrix.reduce_sum(&[1], None), Ok(Array::vector(vec![sum; 2]).unwrap()));
+        assert_eq!(matrix.reduce_mean(&[1]), Ok(Array::vector(vec![sum / 65.0; 2]).unwrap()));
+
+        // Interleaved slices in reversed storage still follow the logical axes, including unsorted reductions.
+        let input = Array::from_elements(
+            ArrayType::new_static(DataType::F32, [2, 2, 9])
+                .with_layout(Layout::Strided(StridedLayout::new(vec![-72, 36, 4]))),
+            &(1..=36).map(|value| value as f32).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(input.reduce_sum(&[2, 0], None), Ok(Array::vector(vec![252f32, 414.0]).unwrap()));
+
+        // Pairing the two large positive terms first overflows before the negative term cancels one of them.
+        let mut elements = vec![0f32; 32];
+        elements[..4].copy_from_slice(&[-f32::MAX, 0.0, f32::MAX, f32::MAX]);
+        let finite = Array::vector(elements.clone()).unwrap();
+        assert_eq!(finite.reduce_sum(&[0], None), Ok(Array::scalar(f32::MAX).unwrap()));
+
+        elements[0] = f32::NEG_INFINITY;
+        let infinite = Array::vector(elements.clone()).unwrap();
+        assert_eq!(infinite.reduce_sum(&[0], None), Ok(Array::scalar(f32::NEG_INFINITY).unwrap()));
+        elements[2] = f32::INFINITY;
+        let opposite = Array::vector(elements).unwrap();
+        assert!(opposite.reduce_sum(&[0], None).unwrap().elements::<f32>().unwrap()[0].is_nan());
     }
 
     #[test]
