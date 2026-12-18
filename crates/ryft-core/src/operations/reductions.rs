@@ -1234,7 +1234,7 @@ pub trait Reduce<T = <Self as Capability>::Universe>: Capability + Sized {
 
     /// Alias for [`Self::reduce_product`].
     #[inline]
-    fn prod(&self, axes: &[usize]) -> Result<Self, ProgramError> {
+    fn product(&self, axes: &[usize]) -> Result<Self, ProgramError> {
         self.reduce_product(axes)
     }
 
@@ -4110,9 +4110,9 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_prod() {
+    fn test_reduce_product() {
         let matrix = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-        assert_eq!(matrix.prod(&[1]), Ok(Array::vector(vec![6f32, 120.0]).unwrap()));
+        assert_eq!(matrix.product(&[1]), Ok(Array::vector(vec![6f32, 120.0]).unwrap()));
         assert_eq!(matrix.reduce_product(&[1, 0]), Ok(Array::scalar(720f32).unwrap()));
         assert_eq!(matrix.reduce_product(&[]), Ok(matrix.clone()));
     }

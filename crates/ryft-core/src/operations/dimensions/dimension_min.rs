@@ -9,11 +9,11 @@ use crate::programs::{Operation, OperationFoldOutput, ProgramError, Typed, Value
 pub const DIMENSION_MIN_OPERATION_NAME: &str = "dimension_min";
 
 define_dimension_arithmetic_operation!(
-    /// Dimension-minimum operation used by [`DimensionMin`].
+    /// Dimension-minimum operation used by [`DimensionMinimum`].
     ///
-    /// Refer to [`DimensionMin`] for semantic details and an example.
+    /// Refer to [`DimensionMinimum`] for semantic details and an example.
     DimensionMinOperation, DIMENSION_MIN_OPERATION_NAME,
-    DimensionMin, dimension_min,
+    DimensionMinimum, dimension_minimum,
     output_name = |left: &DimensionType, right: &DimensionType| {
         format!("min({}, {})", left.dimension(), right.dimension())
     },
@@ -40,9 +40,9 @@ define_dimension_arithmetic_operation!(
         /// # Example
         ///
         /// ```rust
-        /// # use ryft_core::{DimensionMin, DimensionValue, ProgramError};
+        /// # use ryft_core::{DimensionMinimum, DimensionValue, ProgramError};
         /// # fn main() -> Result<(), ProgramError> {
-        /// let output = DimensionValue::constant(7)?.dimension_min(&DimensionValue::constant(3)?)?;
+        /// let output = DimensionValue::constant(7)?.dimension_minimum(&DimensionValue::constant(3)?)?;
         /// assert_eq!(output.extent(), 3);
         /// # Ok(())
         /// # }
@@ -60,8 +60,8 @@ impl<A: Value<Type = ArrayType>> From<DimensionMinOperation> for ArrayIrOperatio
     }
 }
 
-impl DimensionMin for DimensionValue {
-    fn dimension_min(&self, right: &Self) -> Result<Self, ProgramError> {
+impl DimensionMinimum for DimensionValue {
+    fn dimension_minimum(&self, right: &Self) -> Result<Self, ProgramError> {
         let operation = DimensionMinOperation::new(self.r#type().as_ref(), right.r#type().as_ref())?;
         let inputs = &[self.r#type().into_owned(), right.r#type().into_owned()];
         let output_type = operation.infer_output_types(inputs, &[])?.remove(0);
@@ -82,7 +82,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dimension_min() {
+    fn test_dimension_minimum() {
         let left = DimensionType::new("left", DimensionBounds::new(2, Some(9)).unwrap());
         let right = DimensionType::new("right", DimensionBounds::new(1, Some(5)).unwrap());
         let operation = DimensionMinOperation::new(&left, &right).unwrap();
@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(
             DimensionValue::constant(7)
                 .unwrap()
-                .dimension_min(&DimensionValue::constant(3).unwrap())
+                .dimension_minimum(&DimensionValue::constant(3).unwrap())
                 .unwrap()
                 .extent(),
             3,
@@ -110,10 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_min_identity() {
+    fn test_dimension_minimum_identity() {
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
             |(value, _zero, one)| {
-                Ok(vec![value.dimension_min(&value)?, value.dimension_min(&one)?, one.dimension_min(&value)?])
+                Ok(vec![
+                    value.dimension_minimum(&value)?,
+                    value.dimension_minimum(&one)?,
+                    one.dimension_minimum(&value)?,
+                ])
             },
             (
                 DimensionType::new("value", DimensionBounds::new(2, Some(9)).unwrap()),
@@ -131,9 +135,9 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_min_identity_bounds() {
+    fn test_dimension_minimum_identity_bounds() {
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
-            |(left, right)| left.dimension_min(&right),
+            |(left, right)| left.dimension_minimum(&right),
             (
                 DimensionType::new("left", DimensionBounds::new(1, Some(9)).unwrap()),
                 DimensionType::new("right", DimensionBounds::new(1, Some(9)).unwrap()),
@@ -150,7 +154,7 @@ mod tests {
 
         // Inclusive ordering also proves the boundary case with unbounded positive dimensions.
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
-            |(positive, one)| Ok((positive.dimension_min(&one)?, one.dimension_min(&positive)?)),
+            |(positive, one)| Ok((positive.dimension_minimum(&one)?, one.dimension_minimum(&positive)?)),
             (
                 DimensionType::new("positive", DimensionBounds::new(1, None).unwrap()),
                 DimensionValue::constant(1).unwrap().r#type().into_owned(),
@@ -169,7 +173,7 @@ mod tests {
             let context = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::new();
             let invalid =
                 context.input(DimensionType::new("invalid", DimensionBounds::new(invalid_extent, None).unwrap()));
-            let error = invalid.dimension_min(&invalid).unwrap_err();
+            let error = invalid.dimension_minimum(&invalid).unwrap_err();
             assert_eq!(
                 error.downcast_custom::<DimensionError>(),
                 Some(&DimensionError::ExtentExceedsBackendWidth {

@@ -127,7 +127,7 @@ pub use dimensions::{
     DIMENSION_MUL_OPERATION_NAME, DIMENSION_POW_OPERATION_NAME, DIMENSION_REM_OPERATION_NAME,
     DIMENSION_SIZE_OPERATION_NAME, DIMENSION_SUB_OPERATION_NAME, DIMENSION_TO_SCALAR_OPERATION_NAME,
     DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionMax, DimensionMaxOperation, DimensionMin, DimensionMinOperation,
+    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
     DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation,
 };
@@ -149,8 +149,8 @@ pub use exponential::{
     Log, LogAddExp, LogAddExpOperation, LogOperation, Logistic, LogisticOperation,
 };
 pub use extrema::{
-    CLAMP_OPERATION_NAME, Clamp, ClampOperation, ExtremaOperations, MAX_OPERATION_NAME, MIN_OPERATION_NAME, Max,
-    MaxOperation, Min, MinOperation,
+    CLAMP_OPERATION_NAME, Clamp, ClampOperation, ExtremaOperations, MAX_OPERATION_NAME, MIN_OPERATION_NAME,
+    MaxOperation, Maximum, MinOperation, Minimum,
 };
 pub use logical::{
     AND_OPERATION_NAME, And, AndOperation, LogicalOperations, NOT_OPERATION_NAME, Not, NotOperation, OR_OPERATION_NAME,

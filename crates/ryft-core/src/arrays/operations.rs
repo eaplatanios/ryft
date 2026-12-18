@@ -21,7 +21,7 @@ use crate::operations::{
     ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations, ConstrainShardingOperation,
     ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall, CustomCallOperation,
     CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionMax, DimensionMaxOperation, DimensionMin, DimensionMinOperation,
+    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
     DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation, Div, DivOperation,
     DotOperation, DotOperations, Dropout, DropoutOperation, DynamicBroadcastOperation, DynamicManipulationOperations,
@@ -1169,8 +1169,8 @@ pub enum DimensionOperationKey {
 /// Value-level capability bundle that groups every operation Ryft supports on first-class dimension values, so that
 /// generic first-class-dimension code can state one bound instead of listing each capability it uses. Its members are
 /// the capabilities through which values stage or execute [`DimensionOperation`] variants, listed in variant order.
-/// Checked arithmetic reuses the shared [`Add`], [`Sub`], [`SaturatingSub`], [`Mul`], [`Div`] (flooring division), and
-/// [`Rem`] capabilities, alongside the dedicated [`DimensionMin`], [`DimensionMax`], and [`DimensionPow`] capabilities.
+/// Checked arithmetic reuses the shared [`Add`], [`Sub`], [`SaturatingSub`], [`Mul`], [`Div`] (i.e., flooring
+/// division), and [`Rem`] capabilities, alongside [`DimensionMinimum`], [`DimensionMaximum`], and [`DimensionPow`].
 /// It is implemented automatically for every value that implements all of its members, and so it must never be
 /// implemented manually.
 ///
@@ -1178,8 +1178,8 @@ pub enum DimensionOperationKey {
 /// so that first-class dimension values implement this bundle for [`DimensionType`].
 pub trait DimensionOperations<T = <Self as Capability>::Universe>:
     Value
-    + DimensionMax<T>
-    + DimensionMin<T>
+    + DimensionMaximum<T>
+    + DimensionMinimum<T>
     + Add<T>
     + Sub<T>
     + SaturatingSub<T>
@@ -1193,8 +1193,8 @@ pub trait DimensionOperations<T = <Self as Capability>::Universe>:
 impl<
     T,
     V: Value
-        + DimensionMin<T>
-        + DimensionMax<T>
+        + DimensionMinimum<T>
+        + DimensionMaximum<T>
         + Add<T>
         + Sub<T>
         + SaturatingSub<T>
@@ -4947,7 +4947,7 @@ mod tests {
                     Div::div(&trimmed, &columns)?.into_value(),
                     Rem::rem(&trimmed, &columns)?.into_value(),
                     rows.dimension_pow(&columns)?.into_value(),
-                    Sub::sub(&rows.dimension_max(&columns)?, &rows.dimension_min(&columns)?)?.into_value(),
+                    Sub::sub(&rows.dimension_maximum(&columns)?, &rows.dimension_minimum(&columns)?)?.into_value(),
                 ))
             },
             (ArrayIrType::Dimension(rows), ArrayIrType::Dimension(columns)),

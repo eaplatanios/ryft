@@ -228,7 +228,7 @@ fn project<T: ArrayElement, const ROWS: usize, const DEPTH: usize, const UNROLL:
     output: &mut Array,
 ) {
     let route = indices.load().reshape([]);
-    let expert = route.max(0i32).min(scalar::<i32>(weights.shape()[0] - 1)) as u32;
+    let expert = route.maximum(0i32).minimum(scalar::<i32>(weights.shape()[0] - 1)) as u32;
     let mut row = 0u32;
     #[specialize]
     if input.shape()[0] > 1 {

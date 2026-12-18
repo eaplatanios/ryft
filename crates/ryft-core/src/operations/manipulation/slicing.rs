@@ -37,7 +37,7 @@ use crate::operations::constants::zero::{DynamicZero, Zero, ZeroOperation};
 use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::control_flow::select::Select;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
-use crate::operations::dimensions::dimension_min::DimensionMin;
+use crate::operations::dimensions::dimension_min::DimensionMinimum;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
 use crate::operations::dimensions::dimension_to_scalar::DimensionToScalar;
 use crate::operations::extrema::Clamp;
@@ -1585,7 +1585,7 @@ impl DynamicSliceOperation<ArrayIrType> {
     where
         <V as ValueProjection<ArrayType>>::Projected:
             Add + Mul + Clamp + Concatenate + ConvertElementType + Scatter + TransferToMemory,
-        <V as ValueProjection<DimensionType>>::Projected: Add + SaturatingSub + Mul + DimensionMin,
+        <V as ValueProjection<DimensionType>>::Projected: Add + SaturatingSub + Mul + DimensionMinimum,
     {
         let context = cotangent.domain();
         let cotangent_type = cotangent.r#type();
@@ -1625,7 +1625,7 @@ impl DynamicSliceOperation<ArrayIrType> {
                 let span = dimension
                     .saturating_sub(&one)?
                     .mul(&ValueProjection::<DimensionType>::into_projected(step.clone())?)?
-                    .add(&dimension.dimension_min(&one)?)?;
+                    .add(&dimension.dimension_minimum(&one)?)?;
                 let size = ValueProjection::<DimensionType>::into_projected(zeros.dimension_size(axis)?)?;
                 Some(size.saturating_sub(&span)?)
             } else {
@@ -1640,7 +1640,7 @@ impl DynamicSliceOperation<ArrayIrType> {
                 (true, _) => None,
                 (false, Some(maximum_start)) => {
                     let start = ValueProjection::<DimensionType>::into_projected(starts[axis].clone())?;
-                    Some(ValueProjection::<DimensionType>::from_projected(start.dimension_min(maximum_start)?))
+                    Some(ValueProjection::<DimensionType>::from_projected(start.dimension_minimum(maximum_start)?))
                 }
                 (false, None) => Some(starts[axis].clone()),
             };
@@ -2544,7 +2544,7 @@ impl_differentiable_operation! {
         <Tracer<NestedTracingContext<C>> as ValueProjection<ArrayType>>::Projected:
             Add + Mul + Clamp + Concatenate + ConvertElementType + Scatter + TransferToMemory,
         <Tracer<NestedTracingContext<C>> as ValueProjection<DimensionType>>::Projected:
-            Add + SaturatingSub + Mul + DimensionMin,
+            Add + SaturatingSub + Mul + DimensionMinimum,
         NestedTracingContext<C>: StagingContext<
                 Type = ArrayIrType, Constant = C::Constant, Operation = C::Operation,
             > + DimensionConstant + DynamicIota<Tracer<NestedTracingContext<C>>>
@@ -2616,7 +2616,7 @@ impl_differentiable_operation! {
         <Tracer<TracingContext<V, O>> as ValueProjection<ArrayType>>::Projected:
             Add + Mul + Clamp + Concatenate + ConvertElementType + Scatter + TransferToMemory,
         <Tracer<TracingContext<V, O>> as ValueProjection<DimensionType>>::Projected:
-            Add + SaturatingSub + Mul + DimensionMin,
+            Add + SaturatingSub + Mul + DimensionMinimum,
         TracingContext<V, O>: DimensionConstant + DynamicIota<Tracer<TracingContext<V, O>>>
             + DynamicZero<Tracer<TracingContext<V, O>>>,
     {

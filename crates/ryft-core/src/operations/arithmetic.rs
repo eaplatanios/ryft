@@ -26,6 +26,11 @@
 //! sugar. Ordinary integer arithmetic wraps at the element width for eager arrays and reports overflow for host
 //! primitives. Saturating subtraction instead clamps integer arrays and host integers to their numeric bounds.
 //!
+//! For [`Array`]s and array tracers, `+`, `-`, `*`, `/`, and `%` accept owned or borrowed inputs in either position.
+//! A numeric scalar on either side is converted to the array's element type before broadcasting. Give a leading
+//! literal a type (e.g., `3.0f32 - &input`) when Rust cannot infer which operator implementation to use. A staged
+//! [`Tracer`] reports operator errors when tracing finishes. To handle errors directly, use the fallible capabilities.
+//!
 //! Negation, addition, and subtraction are linear. Multiplication is linear in either input when the other one is
 //! known, and inexact division is linear in its numerator when its denominator is known, so all of them can be
 //! transposed. Real [`Sign`] has zero derivative. Its complex derivative projects onto the tangent of the unit circle
@@ -36,24 +41,25 @@
 //! # Example
 //!
 //! ```rust
-//! # use ryft_core::{Add, Array, ProgramError, Sqrt};
+//! # use ryft_core::{Array, ProgramError, Sqrt};
 //! # fn main() -> Result<(), ProgramError> {
 //! let input = Array::vector(vec![0.0f64, 3.0, 8.0])?;
-//! let output = input.add(&Array::scalar(1.0f64)?)?.sqrt()?;
+//! let output = (&input + 1.0).sqrt()?;
 //! assert_eq!(output.elements::<f64>()?, vec![1.0, 2.0, 3.0]);
 //! # Ok(())
 //! # }
 //! ```
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::arrays::{
-    Array, ArrayAddressing, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, Broadcastable,
-    DataType, Dimension, DimensionBounds, DimensionOperation, DimensionType, DimensionValue, FloatingPointArrayElement,
-    NumericArrayElement, RealArrayElement, i1, i2, i4, u1, u2, u4,
+    Array, ArrayAddressing, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation,
+    ArrayType, Broadcastable, DataType, Dimension, DimensionBounds, DimensionOperation, DimensionType, DimensionValue,
+    FloatingPointArrayElement, NumericArrayElement, RealArrayElement, i1, i2, i4, u1, u2, u4,
 };
-use crate::contexts::StagingContext;
+use crate::contexts::{Context, Domain, StagingContext};
 use crate::differentiation::{
     DifferentiableType, DifferentiationDual, DifferentiationError, ElementwiseDerivativeAlignment,
     binary_elementwise_jvp,
@@ -65,6 +71,7 @@ use crate::macros::{
 };
 use crate::operations::comparisons::{Compare, ComparisonDirection};
 use crate::operations::complex::{Complex, Conjugate, Imaginary, Real};
+use crate::operations::constants::constant::ConstantOperation;
 use crate::operations::constants::one_like::OneLike;
 use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::control_flow::select::Select;
@@ -73,8 +80,8 @@ use crate::operations::exponential::Log;
 use crate::operations::rounding::Floor;
 use crate::operations::{Accuracy, Capability};
 use crate::programs::{
-    MaybeZero, Operation, OperationFoldOutput, OperationProvider, ProgramError, RegionInterface, Type, TypeError,
-    Typed, Value,
+    MaybeZero, Operation, OperationFoldOutput, OperationProjection, OperationProvider, ProgramError, RegionInterface,
+    Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -602,16 +609,6 @@ impl_array_elementwise_operation!(
     |left, right| NumericArrayElement::add(left, right),
 );
 
-impl std::ops::Add for Array {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, right: Self) -> Self::Output {
-        Add::add(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl_tracer_operator!(@binary std::ops::Add, add, Add, add);
 impl_parameterwise_operator!(@binary Add, add);
 
 /// Implements [`Add`] for one host primitive type.
@@ -700,16 +697,6 @@ impl_array_elementwise_operation!(
     |left, right| NumericArrayElement::sub(left, right),
 );
 
-impl std::ops::Sub for Array {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, right: Self) -> Self::Output {
-        Sub::sub(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl_tracer_operator!(@binary std::ops::Sub, sub, Sub, sub);
 impl_parameterwise_operator!(@binary Sub, sub);
 
 /// Implements [`Sub`] for one host primitive type.
@@ -1157,49 +1144,6 @@ impl Mul for Array {
     }
 }
 
-impl std::ops::Mul for Array {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, right: Self) -> Self::Output {
-        Mul::mul(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl<S: NumericArrayElement> std::ops::Mul<S> for Array {
-    type Output = Self;
-
-    fn mul(self, right: S) -> Self::Output {
-        // Scales every element by `right`, converting `right` into this array's element data type first so that scaling
-        // preserves its data type. The literal coefficient matches the array's memory and manual variation and is
-        // reduced over all of its reduction axes, so multiplying preserves pending and completed reductions.
-        let input_type = self.r#type();
-        let data_type = input_type.data_type();
-        let sharding = input_type
-            .sharding()
-            .map(|sharding| {
-                let reduced_axes =
-                    sharding.unreduced_axes().union(sharding.reduced_axes()).cloned().collect::<Vec<_>>();
-                sharding
-                    .with_dimensions(Vec::new())?
-                    .with_unreduced_axes(Vec::<String>::new())?
-                    .with_reduced_axes(reduced_axes)
-            })
-            .transpose()
-            .unwrap_or_else(|error| panic!("{error}"));
-        let factor_type = ArrayType::scalar(data_type)
-            .with_memory(input_type.memory())
-            .with_sharding(sharding)
-            .unwrap_or_else(|error| panic!("{error}"));
-        let factor = dispatch_on_array_element_type!(data_type, |Element| {
-            Self::from_elements(factor_type, &[right.convert_to::<Element>().unwrap_or_else(|error| panic!("{error}"))])
-                .unwrap()
-        });
-        Mul::mul(&self, &factor).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl_tracer_operator!(@binary std::ops::Mul, mul, Mul, mul);
 impl_parameterwise_operator!(@binary Mul, mul);
 
 /// Implements [`Mul`] for one host primitive type.
@@ -1338,8 +1282,8 @@ impl_differentiable_operation! {
             }
 
             // A reduced denominator scales the numerator's partial sums. Keep each coefficient's reduction state
-            // while widening its element type before arithmetic. Squaring a narrow denominator first can underflow
-            // even when the promoted directional derivative is finite.
+            // while widening its element type before arithmetic. Divide twice for the denominator coefficient.
+            // Squaring even a widened denominator can overflow or underflow while the derivative is finite.
             let coefficient = |value: &C::Value| -> Result<C::Value, DifferentiationError> {
                 context.primal_to_tangent(value.clone())?.align_coefficient(&target)
             };
@@ -1356,7 +1300,7 @@ impl_differentiable_operation! {
                 .map(|tangent| -> Result<_, DifferentiationError> {
                     let numerator = coefficient(inputs[0].primal())?;
                     let denominator = coefficient(inputs[1].primal())?;
-                    Ok(numerator.div(&denominator.mul(&denominator)?)?.neg()?.mul(tangent)?)
+                    Ok(numerator.div(&denominator)?.div(&denominator)?.neg()?.mul(tangent)?)
                 })
                 .transpose()?;
             let tangent = match (numerator, denominator) {
@@ -1442,16 +1386,6 @@ impl Div for Array {
     }
 }
 
-impl std::ops::Div for Array {
-    type Output = Self;
-
-    #[inline]
-    fn div(self, right: Self) -> Self::Output {
-        Div::div(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl_tracer_operator!(@binary std::ops::Div, div, Div, div);
 impl_parameterwise_operator!(@binary Div, div);
 
 /// Implements [`Div`] for one host primitive type.
@@ -1565,16 +1499,6 @@ impl_array_elementwise_operation!(
     |left, right| RealArrayElement::rem(left, right),
 );
 
-impl std::ops::Rem for Array {
-    type Output = Self;
-
-    #[inline]
-    fn rem(self, right: Self) -> Self::Output {
-        Rem::rem(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl_tracer_operator!(@binary std::ops::Rem, rem, Rem, rem);
 impl_parameterwise_operator!(@binary Rem, rem);
 
 /// Implements [`Rem`] for one host primitive type.
@@ -1946,6 +1870,88 @@ impl<
         + Rsqrt<T>,
 > ArithmeticOperations<T> for V
 {
+}
+
+/// Supplies an array operand by reference, converting a numeric scalar to match the other input when needed.
+/// A single right operand bound lets Rust infer the result before it knows the right input's type.
+trait ArithmeticOperand<V> {
+    /// Original value or reference, or a scalar materialized in the input's domain.
+    type Operand: Borrow<V>;
+
+    /// Uses `input` to determine the scalar's element type and placement.
+    fn into_operand(self, input: &V) -> Result<Self::Operand, ProgramError>;
+}
+
+impl<E: NumericArrayElement> ArithmeticOperand<Array> for E {
+    type Operand = Array;
+
+    #[inline]
+    fn into_operand(self, input: &Array) -> Result<Array, ProgramError> {
+        arithmetic_literal(&input.r#type(), self)
+    }
+}
+
+impl<E: NumericArrayElement> ArithmeticOperand<ArrayIrValue<Array>> for E {
+    type Operand = ArrayIrValue<Array>;
+
+    #[inline]
+    fn into_operand(self, input: &ArrayIrValue<Array>) -> Result<Self::Operand, ProgramError> {
+        let array = <ArrayIrValue<Array> as ValueProjection<ArrayType>>::projected(input)?;
+        arithmetic_literal(&array.r#type(), self).map(ArrayIrValue::Array)
+    }
+}
+
+impl<V, E: NumericArrayElement> ArithmeticOperand<V> for E
+where
+    V: Value<Type: ArrayMemberType, Dispatch = ValueDomainDispatch>,
+    V::Domain: Context<Operation: OperationProjection<ArrayType, Projected: From<ConstantOperation<Array>>>>,
+{
+    type Operand = V;
+
+    fn into_operand(self, input: &V) -> Result<V, ProgramError> {
+        let scalar = arithmetic_literal(input.r#type().as_array_type()?, self)?;
+        let constant: <<V::Domain as Domain>::Operation as OperationProjection<ArrayType>>::Projected =
+            ConstantOperation::new(scalar).into();
+        let mut outputs = input.domain().bind(constant, Vec::new(), &[])?;
+        check_count!("output", outputs, 1, ProgramError);
+        Ok(outputs.remove(0))
+    }
+}
+
+impl_tracer_operator!(@arithmetic panic [] Array);
+impl_tracer_operator!(@families [arithmetic]);
+
+/// Converts a numeric operand to a rank-zero literal with the input's element type and placement.
+fn arithmetic_literal<S: NumericArrayElement>(input_type: &ArrayType, scalar: S) -> Result<Array, ProgramError> {
+    let data_type = input_type.data_type();
+    if !data_type.is_numeric() {
+        return Err(
+            TypeError::invalid(format!("scalar arithmetic requires a numeric input but got `{data_type}`")).into()
+        );
+    }
+
+    // The constant shares the input's manual variation and is reduced over every reduction axis. This lets
+    // a coefficient scale partial sums while addition and subtraction still reject an unmatched partial sum.
+    let sharding = input_type
+        .sharding()
+        .map(|sharding| {
+            let reduced_axes = sharding.unreduced_axes().union(sharding.reduced_axes()).cloned().collect::<Vec<_>>();
+            sharding
+                .with_dimensions(Vec::new())?
+                .with_unreduced_axes(Vec::<String>::new())?
+                .with_reduced_axes(reduced_axes)
+        })
+        .transpose()
+        .map_err(|error| TypeError::invalid(error.to_string()))?;
+
+    let scalar_type = ArrayType::scalar(data_type)
+        .with_memory(input_type.memory())
+        .with_sharding(sharding)
+        .map_err(|error| TypeError::invalid(error.to_string()))?;
+
+    dispatch_on_array_element_type!(@numeric data_type, |Element| {
+        Array::from_elements(scalar_type, &[scalar.convert_to::<Element>()?])
+    })
 }
 
 #[cfg(test)]
@@ -3501,6 +3507,62 @@ mod tests {
     }
 
     #[test]
+    fn test_array_scalar_arithmetic() {
+        let input = Array::vector(vec![1.0f32, 4.0]).unwrap();
+        let expected = Array::vector(vec![-2.0f32, 1.0]).unwrap();
+        assert_eq!(&input - 3.0f64, expected);
+        assert_eq!(3.0f32 - &input, Array::vector(vec![2.0f32, -1.0]).unwrap());
+        assert_eq!(8i32 / &input, Array::vector(vec![8.0f32, 2.0]).unwrap());
+        assert_eq!(7i32 % &input, Array::vector(vec![0.0f32, 3.0]).unwrap());
+        assert_eq!(ArrayIrValue::Array(input) - 3i32, ArrayIrValue::Array(expected));
+    }
+
+    #[test]
+    fn test_batching_tracer_sub_scalar_array_ir() {
+        type ArrayIrContext = EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>;
+        let input = ArrayIrValue::Array(Array::matrix(2, 2, vec![1f32, 2.0, 3.0, 4.0]).unwrap());
+        let result = batch(
+            |row: BatchingTracer<ArrayIrContext, ArrayIrBatchingPolicy>| Ok(2f32 - row),
+            input,
+            BatchAxis::new(0),
+            BatchAxis::new(0),
+            BatchAxisSpecification::default(),
+        );
+        assert_eq!(result, Ok(ArrayIrValue::Array(Array::matrix(2, 2, vec![1f32, 0.0, -1.0, -2.0]).unwrap())));
+    }
+
+    #[test]
+    fn test_tracer_sub_scalar() {
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |input| Ok(input - 3.0f64),
+            ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = constant [value=3.0]
+                    %2:f32[] = sub %0 %1
+                in (%2)"
+            },
+        );
+
+        // Invalid scalar operands must reach the trace boundary even when the literal cannot be constructed.
+        let result = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |input| Ok(input - 1i32),
+            ArrayType::scalar(DataType::Token),
+        );
+        assert!(matches!(result, Err(ProgramError::Type(_))));
+
+        let result = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::trace(
+            |input| Ok(1i32 - &input),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        );
+        assert!(matches!(result, Err(ProgramError::Type(_))));
+    }
+
+    #[test]
     fn test_array_sub_low_precision() {
         // Low-precision arithmetic computes through decoded values and re-encodes the nearest representable result.
         let left = Array::from_elements::<f8e4m3fn>(
@@ -4508,6 +4570,16 @@ mod tests {
     }
 
     #[test]
+    fn test_array_mul_borrowed() {
+        let left = Array::vector(vec![2i32, 3]).unwrap();
+        let right = Array::scalar(4i32).unwrap();
+        let expected = Array::vector(vec![8i32, 12]).unwrap();
+        assert_eq!(&left * &right, expected);
+        assert_eq!(left.clone() * &right, expected);
+        assert_eq!(&left * right, expected);
+    }
+
+    #[test]
     fn test_array_mul_scalar_preserves_large_integer() {
         let coefficient = (1u64 << 53) + 1;
         let input = Array::vector(vec![1u64, 2]).unwrap();
@@ -4872,8 +4944,8 @@ mod tests {
                     lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
                     let %4:f64[] = div %0 %1
                         %5:f64[] = div %2 %1
-                        %6:f64[] = mul %1 %1
-                        %7:f64[] = div %0 %6
+                        %6:f64[] = div %0 %1
+                        %7:f64[] = div %6 %1
                         %8:f64[] = neg %7
                         %9:f64[] = mul %8 %3
                         %10:f64[] = add %5 %9
@@ -4909,8 +4981,8 @@ mod tests {
                     lambda %0:{numerator_type}, %1:{denominator_type}, %2:{numerator_type}, %3:{denominator_type} .
                     let %4:{numerator_type} = div %0 %1
                         %5:{numerator_type} = div %2 %1
-                        %6:{denominator_type} = mul %1 %1
-                        %7:{numerator_type} = div %0 %6
+                        %6:{numerator_type} = div %0 %1
+                        %7:{numerator_type} = div %6 %1
                         %8:{numerator_type} = neg %7
                         %9:{numerator_type} = mul %8 %3
                         %10:{numerator_type} = add %5 %9
@@ -4948,6 +5020,25 @@ mod tests {
         match outputs[0].tangent() {
             MaybeZero::Value(tangent) => assert_eq!(tangent, &Array::scalar(1.0).unwrap()),
             MaybeZero::Zero(_) => panic!("expected a live division tangent"),
+        }
+    }
+
+    #[test]
+    fn test_div_differentiation_extreme_denominators() {
+        // The quotient is one, so the derivative with respect to the denominator is its negative reciprocal.
+        // Both the derivative and the quotient fit, but the squared denominator would be zero or infinite.
+        for exponent in [-90, 90] {
+            let numerator = Array::scalar(2f32.powi(exponent)).unwrap();
+            let denominator = numerator.clone();
+            let expected = Array::scalar(-2f32.powi(-exponent)).unwrap();
+            let inputs = (numerator, denominator);
+            let (_, tangent) = differentiate_at(inputs.clone())
+                .jvp((Array::scalar(0f32).unwrap(), Array::scalar(1f32).unwrap()), |(x, y)| x.div(&y))
+                .unwrap();
+            assert_eq!(tangent, expected);
+
+            let (_, gradient) = differentiate_at(inputs).gradient(|(x, y)| x.div(&y)).unwrap();
+            assert_eq!(gradient, expected);
         }
     }
 

@@ -10,11 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added borrowed operands and numeric right-hand scalars for `+`, `-`, `*`, `/`, and `%` on arrays and tracers.
-  Added `Reduce::sum(axes)` for sums with inferred output sharding.
+- Added borrowed operands and numeric scalars on either side of `+`, `-`, `*`, `/`, and `%` on arrays and tracers.
+- Added `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all` to `Reduce` for reductions with inferred
+  output sharding.
 - Added `CompilationCacheDomain` hooks for encoding fresh `LocalCompilation`s, verifying disk entries before
   deserialization, and restricting artifact exchange independently of local caching. Exchange leaders share the
   serialized program without its local disk envelope.
+
+### Changed
+
+- Renamed the elementwise capabilities `Max::max` and `Min::min` to `Maximum::maximum` and `Minimum::minimum`.
+  The corresponding dimension capabilities are now `DimensionMaximum::dimension_maximum` and
+  `DimensionMinimum::dimension_minimum`. Traced and serialized programs keep the original operation names.
 
 ## [0.0.3] - 2026-12-14
 

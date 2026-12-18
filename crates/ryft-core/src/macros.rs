@@ -340,8 +340,10 @@ macro_rules! check_builders {
 /// ```rust,ignore
 /// define_dimension_arithmetic_operation!(
 ///     /// Dimension-minimum operation.
-///     DimensionMinOperation, DIMENSION_MIN_OPERATION_NAME,
-///     DimensionMin, dimension_min,
+///     DimensionMinOperation,
+///     DIMENSION_MIN_OPERATION_NAME,
+///     DimensionMinimum,
+///     dimension_minimum,
 ///     output_name = |left: &DimensionType, right: &DimensionType| {
 ///         format!("min({}, {})", left.variable(), right.variable())
 ///     },
@@ -675,9 +677,9 @@ macro_rules! define_dimension_arithmetic_operation {
 /// ```rust,ignore
 /// define_arithmetic_dimension_capability!(
 ///     /// Returns the maximum of two first-class runtime dimensions.
-///     DimensionMax,
+///     DimensionMaximum,
 ///     /// Returns the maximum of `self` and `other`.
-///     dimension_max(other),
+///     dimension_maximum(other),
 ///     DimensionMaxOperation,
 /// );
 /// ```
@@ -685,9 +687,9 @@ macro_rules! define_dimension_arithmetic_operation {
 /// # Parameters
 ///
 ///   - `$(#[$capability_documentation])*`: Documentation attributes attached to the generated capability trait.
-///   - `$capability`: Identifier of the generated value-level capability trait (e.g., `DimensionMax`).
+///   - `$capability`: Identifier of the generated value-level capability trait (e.g., `DimensionMaximum`).
 ///   - `$(#[$method_documentation])*`: Documentation attributes attached to the generated capability method.
-///   - `$method`: Identifier of the generated binary capability method (e.g., `dimension_max`).
+///   - `$method`: Identifier of the generated binary capability method (e.g., `dimension_maximum`).
 ///   - `$argument`: Name of the capability method's non-receiver argument (e.g., `other`).
 ///   - `$operation`: Dimension-arithmetic operation constructed and bound by the generated implementation (e.g.,
 ///     `DimensionMaxOperation`).
@@ -1305,7 +1307,7 @@ macro_rules! define_elementwise_operation {
 ///     marker.
 ///   - `dimension = $dimension_capability::$dimension_method`: Optional dimension capability function
 ///     of a `@binary` capability that also has a first-class dimension operation (e.g., `dimension = Mul::mul`
-///     or `dimension = DimensionMin::dimension_min`). Array IR values then implement the capability by member kind
+///     or `dimension = DimensionMinimum::dimension_minimum`). Array IR values implement the capability by member kind
 ///     instead of through their array members alone. Two first-class dimensions use this function of their dimension
 ///     members, and every other pair of inputs uses the capability of its array members. An array IR value therefore
 ///     implements the capability only when it projects onto both [`ArrayType`](crate::ArrayType) and
@@ -4016,21 +4018,121 @@ macro_rules! impl_tracer_operator {
         }
     };
 
-    // This branch layers panicking binary operator sugar over one fallible value capability for every tracer family.
+    // Arithmetic also supplies borrowed and scalar operands, using the same families and error handling.
     (@binary $trait:path, $method:ident, $capability:path, $capability_method:ident $(,)?) => {
-        impl<__T: $crate::Type, __V> $trait for $crate::ProjectedValue<__T, __V>
+        $crate::impl_tracer_operator!(@families [$trait, $method, $capability, $capability_method]);
+    };
+
+    (@families $args:tt) => {
+        $crate::impl_tracer_operator!(@impl $args panic [__T: $crate::Type, __V] $crate::ProjectedValue<__T, __V>);
+        $crate::impl_tracer_operator!(@impl $args stage [__C: $crate::StagingContext] $crate::Tracer<__C>);
+        $crate::impl_tracer_operator!(@impl $args panic [__C: $crate::Context] $crate::PartialTracer<__C>);
+        $crate::impl_tracer_operator!(@impl $args panic
+            [__C: $crate::Context, __P: $crate::BatchingPolicy<__C>] $crate::BatchingTracer<__C, __P>);
+        $crate::impl_tracer_operator!(@impl $args panic
+            [__C: $crate::Context, __P: $crate::DifferentiationPolicy<__C>] $crate::DifferentiationTracer<__C, __P>);
+        $crate::impl_tracer_operator!(@impl $args panic
+            [__A: $crate::Value<Type = $crate::ArrayType>] $crate::ArrayIrValue<__A>);
+    };
+
+    // Owned and borrowed inputs need no conversion. Each backend supplies its own scalar conversion.
+    (@arithmetic $mode:ident [$($generics:tt)*] $value:ty) => {
+        impl<$($generics)*> ArithmeticOperand<$value> for $value {
+            type Operand = Self;
+
+            #[inline]
+            fn into_operand(self, _: &$value) -> Result<Self, $crate::ProgramError> {
+                Ok(self)
+            }
+        }
+
+        impl<$($generics)*> ArithmeticOperand<$value> for &$value {
+            type Operand = Self;
+
+            #[inline]
+            fn into_operand(self, _: &$value) -> Result<Self, $crate::ProgramError> {
+                Ok(self)
+            }
+        }
+
+        $crate::impl_tracer_operator!(@arithmetic_binary Add, add, $mode [$($generics)*] $value);
+        $crate::impl_tracer_operator!(@arithmetic_binary Sub, sub, $mode [$($generics)*] $value);
+        $crate::impl_tracer_operator!(@arithmetic_binary Mul, mul, $mode [$($generics)*] $value);
+        $crate::impl_tracer_operator!(@arithmetic_binary Div, div, $mode [$($generics)*] $value);
+        $crate::impl_tracer_operator!(@arithmetic_binary Rem, rem, $mode [$($generics)*] $value);
+    };
+
+    (@arithmetic_binary $op:ident, $method:ident, $mode:ident [$($generics:tt)*] $value:ty) => {
+        impl<R: ArithmeticOperand<$value>, $($generics)*> std::ops::$op<R> for &$value
         where
-            $crate::ProjectedValue<__T, __V>: $crate::Value<Type = __T> + $capability,
+            $value: $crate::$op,
+        {
+            type Output = $value;
+
+            #[inline]
+            fn $method(self, right: R) -> Self::Output {
+                let result = right.into_operand(self)
+                    .and_then(|right| $crate::$op::$method(self, std::borrow::Borrow::borrow(&right)));
+                $crate::impl_tracer_operator!(@result $mode self, result)
+            }
+        }
+
+        impl<R: ArithmeticOperand<$value>, $($generics)*> std::ops::$op<R> for $value
+        where
+            Self: $crate::$op,
         {
             type Output = Self;
 
             #[inline]
-            fn $method(self, right: Self) -> Self {
-                <Self as $capability>::$capability_method(&self, &right).unwrap_or_else(|error| panic!("{error}"))
+            fn $method(self, right: R) -> Self {
+                std::ops::$op::$method(&self, right)
             }
         }
 
-        impl<__C: $crate::StagingContext> $trait for $crate::Tracer<__C>
+        $crate::dispatch_on_array_element_type!(@numeric @each impl_tracer_operator!(
+            @scalar [$op, $method, $mode [$($generics)*] $value]
+        ));
+    };
+
+    // Rust's orphan rules require a concrete scalar type before the first local type in an operator implementation.
+    (@scalar [$op:ident, $method:ident, $mode:ident [$($generics:tt)*] $value:ty], $scalar:ty) => {
+        impl<$($generics)*> std::ops::$op<&$value> for $scalar
+        where
+            $value: $crate::$op,
+            Self: ArithmeticOperand<$value>,
+        {
+            type Output = $value;
+
+            #[inline]
+            fn $method(self, right: &$value) -> Self::Output {
+                let result = self.into_operand(right)
+                    .and_then(|left| $crate::$op::$method(std::borrow::Borrow::borrow(&left), right));
+                $crate::impl_tracer_operator!(@result $mode right, result)
+            }
+        }
+
+        impl<$($generics)*> std::ops::$op<$value> for $scalar
+        where
+            $value: $crate::$op,
+            Self: ArithmeticOperand<$value>,
+        {
+            type Output = $value;
+
+            #[inline]
+            fn $method(self, right: $value) -> Self::Output {
+                <Self as std::ops::$op<&$value>>::$method(self, &right)
+            }
+        }
+    };
+
+    (@impl [arithmetic] $mode:ident $generics:tt $value:ty) => {
+        $crate::impl_tracer_operator!(@arithmetic $mode $generics $value);
+    };
+
+    (@impl [$trait:path, $method:ident, $capability:path, $capability_method:ident]
+        $mode:ident [$($generics:tt)*] $value:ty
+    ) => {
+        impl<$($generics)*> $trait for $value
         where
             Self: $capability,
         {
@@ -4038,63 +4140,26 @@ macro_rules! impl_tracer_operator {
 
             #[inline]
             fn $method(self, right: Self) -> Self {
-                let left_type = $crate::Typed::r#type(&self);
-                match <Self as $capability>::$capability_method(&self, &right) {
-                    Ok(output) => output,
-                    Err(error) => {
-                        $crate::StagingContext::error(self.context(), error);
-                        $crate::Tracer::new(self.context().clone(), $crate::TracerState::Poison, left_type.into_owned())
-                    }
-                }
+                let result = <Self as $capability>::$capability_method(&self, &right);
+                $crate::impl_tracer_operator!(@result $mode &self, result)
             }
         }
+    };
 
-        impl<__C: $crate::Context> $trait for $crate::PartialTracer<__C>
-        where
-            Self: $capability,
-        {
-            type Output = Self;
+    (@result panic $left:expr, $result:expr) => {
+        $result.unwrap_or_else(|error| panic!("{error}"))
+    };
 
-            #[inline]
-            fn $method(self, right: Self) -> Self {
-                <Self as $capability>::$capability_method(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-            }
-        }
-
-        impl<__C: $crate::Context, __P: $crate::BatchingPolicy<__C>> $trait for $crate::BatchingTracer<__C, __P>
-        where
-            Self: $capability,
-        {
-            type Output = Self;
-
-            #[inline]
-            fn $method(self, right: Self) -> Self {
-                <Self as $capability>::$capability_method(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-            }
-        }
-
-        impl<__C: $crate::Context, __P: $crate::DifferentiationPolicy<__C>> $trait
-            for $crate::DifferentiationTracer<__C, __P>
-        where
-            Self: $capability,
-        {
-            type Output = Self;
-
-            #[inline]
-            fn $method(self, right: Self) -> Self {
-                <Self as $capability>::$capability_method(&self, &right).unwrap_or_else(|error| panic!("{error}"))
-            }
-        }
-
-        impl<__A: $crate::Value<Type = $crate::arrays::ArrayType>> $trait for $crate::arrays::ArrayIrValue<__A>
-        where
-            Self: $capability,
-        {
-            type Output = Self;
-
-            #[inline]
-            fn $method(self, right: Self) -> Self {
-                <Self as $capability>::$capability_method(&self, &right).unwrap_or_else(|error| panic!("{error}"))
+    (@result stage $left:expr, $result:expr) => {
+        match $result {
+            Ok(output) => output,
+            Err(error) => {
+                $crate::StagingContext::error($left.context(), error);
+                $crate::Tracer::new(
+                    $left.context().clone(),
+                    $crate::TracerState::Poison,
+                    $crate::Typed::r#type($left).into_owned(),
+                )
             }
         }
     };

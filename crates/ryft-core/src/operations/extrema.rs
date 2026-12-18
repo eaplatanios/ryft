@@ -1,10 +1,10 @@
 //! Operations that select elementwise minima and maxima and clamp values into intervals. Each operation is defined by
-//! an [`Operation`] type (e.g., [`MinOperation`]) together with a value capability trait (e.g., [`Min`]) whose
+//! an [`Operation`] type (e.g., [`MinOperation`]) together with a value capability trait (e.g., [`Minimum`]) whose
 //! functions apply it to eager [`Array`]s and traced values alike, so the same code executes immediately or records
 //! into a program depending on the value it runs on:
 //!
-//!   - [`Min`] and [`Max`] select the smaller and the larger of two values (i.e., `(a, b) ↦ min(a, b)` and
-//!     `(a, b) ↦ max(a, b)`).
+//!   - [`Minimum`] and [`Maximum`] select the smaller and the larger of two values (i.e., `(a, b) ↦ min(a, b)`
+//!     and `(a, b) ↦ max(a, b)`).
 //!   - [`Clamp`] restricts a value to the interval delimited by a lower and an upper bound (i.e.,
 //!     `(lower, x, upper) ↦ min(max(x, lower), upper)`), so crossed bounds (i.e., `lower > upper`) produce `upper`.
 //!
@@ -62,8 +62,8 @@ use crate::operations::complex::{Imaginary, Real};
 use crate::operations::constants::one_like::OneLike;
 use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::control_flow::select::Select;
-use crate::operations::dimensions::dimension_max::DimensionMax;
-use crate::operations::dimensions::dimension_min::DimensionMin;
+use crate::operations::dimensions::dimension_max::DimensionMaximum;
+use crate::operations::dimensions::dimension_min::DimensionMinimum;
 use crate::operations::logical::And;
 use crate::operations::manipulation::conversions::ConvertElementType;
 use crate::operations::{Capability, ElementwiseOperation};
@@ -91,8 +91,8 @@ define_elementwise_operation!(
     /// lexicographic ordering, so imaginary NaNs do not affect comparisons between unequal real components.
     MinOperation,
     MIN_OPERATION_NAME,
-    Min,
-    min,
+    Minimum,
+    minimum,
     check_data_types = [@boolean_or_numeric],
     check_array_types = [@same_unreduced_axes, @min_unreduced, @same_reduced_axes],
 );
@@ -118,31 +118,31 @@ define_elementwise_capability!(
     @binary
     /// Represents the ability to select elementwise minima. Concrete arrays compute immediately while context-carrying
     /// values apply [`MinOperation`] through their context.
-    Min,
+    Minimum,
     /// Returns the elementwise minimum of this value and `right`, promoting and broadcasting the inputs. Returns an
     /// error if the input types or metadata are unsupported.
-    min(right),
+    minimum(right),
     MinOperation,
-    dimension = DimensionMin::dimension_min,
+    dimension = DimensionMinimum::dimension_minimum,
 );
 
 impl_array_elementwise_operation!(
     @binary
-    Min,
-    min,
+    Minimum,
+    minimum,
     operation = "min",
     inputs = @boolean_or_numeric,
     checks = [@same_unreduced_axes, @min_unreduced, @same_reduced_axes],
     |left, right| Ok(ArrayElement::min(&left, &right)),
 );
 
-/// Implements [`Min`] for one host primitive type.
-macro_rules! impl_min_for_primitive {
+/// Implements [`Minimum`] for one host primitive type.
+macro_rules! impl_minimum_for_primitive {
     // Boolean primitives compute their minimum as a conjunction.
     (@boolean $type:ty) => {
-        impl Min for $type {
+        impl Minimum for $type {
             #[inline]
-            fn min(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn minimum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(*self && *right)
             }
         }
@@ -150,9 +150,9 @@ macro_rules! impl_min_for_primitive {
 
     // Integer primitives use ordinary total-order comparison, which cannot fail.
     (@integer $type:ty) => {
-        impl Min for $type {
+        impl Minimum for $type {
             #[inline]
-            fn min(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn minimum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(::std::cmp::Ord::min(*self, *right))
             }
         }
@@ -161,9 +161,9 @@ macro_rules! impl_min_for_primitive {
     // Floating-point primitives mirror the reference backends: NaN inputs propagate, and signed zeros order through
     // the IEEE 754 total order (so that `-0.0` sorts below `+0.0`).
     (@float $type:ty) => {
-        impl Min for $type {
+        impl Minimum for $type {
             #[inline]
-            fn min(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn minimum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(if self.is_nan() {
                     *self
                 } else if right.is_nan() {
@@ -178,21 +178,21 @@ macro_rules! impl_min_for_primitive {
     };
 }
 
-impl_min_for_primitive!(@boolean bool);
-impl_min_for_primitive!(@integer i8);
-impl_min_for_primitive!(@integer i16);
-impl_min_for_primitive!(@integer i32);
-impl_min_for_primitive!(@integer i64);
-impl_min_for_primitive!(@integer i128);
-impl_min_for_primitive!(@integer isize);
-impl_min_for_primitive!(@integer u8);
-impl_min_for_primitive!(@integer u16);
-impl_min_for_primitive!(@integer u32);
-impl_min_for_primitive!(@integer u64);
-impl_min_for_primitive!(@integer u128);
-impl_min_for_primitive!(@integer usize);
-impl_min_for_primitive!(@float f32);
-impl_min_for_primitive!(@float f64);
+impl_minimum_for_primitive!(@boolean bool);
+impl_minimum_for_primitive!(@integer i8);
+impl_minimum_for_primitive!(@integer i16);
+impl_minimum_for_primitive!(@integer i32);
+impl_minimum_for_primitive!(@integer i64);
+impl_minimum_for_primitive!(@integer i128);
+impl_minimum_for_primitive!(@integer isize);
+impl_minimum_for_primitive!(@integer u8);
+impl_minimum_for_primitive!(@integer u16);
+impl_minimum_for_primitive!(@integer u32);
+impl_minimum_for_primitive!(@integer u64);
+impl_minimum_for_primitive!(@integer u128);
+impl_minimum_for_primitive!(@integer usize);
+impl_minimum_for_primitive!(@float f32);
+impl_minimum_for_primitive!(@float f64);
 
 /// Canonical operation name for [`MaxOperation`].
 pub const MAX_OPERATION_NAME: &str = "max";
@@ -212,8 +212,8 @@ define_elementwise_operation!(
     /// lexicographic ordering, so imaginary NaNs do not affect comparisons between unequal real components.
     MaxOperation,
     MAX_OPERATION_NAME,
-    Max,
-    max,
+    Maximum,
+    maximum,
     check_data_types = [@boolean_or_numeric],
     check_array_types = [@same_unreduced_axes, @max_unreduced, @same_reduced_axes],
 );
@@ -239,31 +239,31 @@ define_elementwise_capability!(
     @binary
     /// Represents the ability to select elementwise maxima. Concrete arrays compute immediately while context-carrying
     /// values apply [`MaxOperation`] through their context.
-    Max,
+    Maximum,
     /// Returns the elementwise maximum of this value and `right`, promoting and broadcasting the inputs. Returns an
     /// error if the input types or metadata are unsupported.
-    max(right),
+    maximum(right),
     MaxOperation,
-    dimension = DimensionMax::dimension_max,
+    dimension = DimensionMaximum::dimension_maximum,
 );
 
 impl_array_elementwise_operation!(
     @binary
-    Max,
-    max,
+    Maximum,
+    maximum,
     operation = "max",
     inputs = @boolean_or_numeric,
     checks = [@same_unreduced_axes, @max_unreduced, @same_reduced_axes],
     |left, right| Ok(ArrayElement::max(&left, &right)),
 );
 
-/// Implements [`Max`] for one host primitive type.
-macro_rules! impl_max_for_primitive {
+/// Implements [`Maximum`] for one host primitive type.
+macro_rules! impl_maximum_for_primitive {
     // Boolean primitives compute their maximum as a disjunction.
     (@boolean $type:ty) => {
-        impl Max for $type {
+        impl Maximum for $type {
             #[inline]
-            fn max(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn maximum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(*self || *right)
             }
         }
@@ -271,9 +271,9 @@ macro_rules! impl_max_for_primitive {
 
     // Integer primitives use ordinary total-order comparison, which cannot fail.
     (@integer $type:ty) => {
-        impl Max for $type {
+        impl Maximum for $type {
             #[inline]
-            fn max(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn maximum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(::std::cmp::Ord::max(*self, *right))
             }
         }
@@ -282,9 +282,9 @@ macro_rules! impl_max_for_primitive {
     // Floating-point primitives mirror the reference backends: NaN inputs propagate, and signed zeros order through
     // the IEEE 754 total order (so that `-0.0` sorts below `+0.0`).
     (@float $type:ty) => {
-        impl Max for $type {
+        impl Maximum for $type {
             #[inline]
-            fn max(&self, right: &Self) -> Result<Self, ProgramError> {
+            fn maximum(&self, right: &Self) -> Result<Self, ProgramError> {
                 Ok(if self.is_nan() {
                     *self
                 } else if right.is_nan() {
@@ -299,21 +299,21 @@ macro_rules! impl_max_for_primitive {
     };
 }
 
-impl_max_for_primitive!(@boolean bool);
-impl_max_for_primitive!(@integer i8);
-impl_max_for_primitive!(@integer i16);
-impl_max_for_primitive!(@integer i32);
-impl_max_for_primitive!(@integer i64);
-impl_max_for_primitive!(@integer i128);
-impl_max_for_primitive!(@integer isize);
-impl_max_for_primitive!(@integer u8);
-impl_max_for_primitive!(@integer u16);
-impl_max_for_primitive!(@integer u32);
-impl_max_for_primitive!(@integer u64);
-impl_max_for_primitive!(@integer u128);
-impl_max_for_primitive!(@integer usize);
-impl_max_for_primitive!(@float f32);
-impl_max_for_primitive!(@float f64);
+impl_maximum_for_primitive!(@boolean bool);
+impl_maximum_for_primitive!(@integer i8);
+impl_maximum_for_primitive!(@integer i16);
+impl_maximum_for_primitive!(@integer i32);
+impl_maximum_for_primitive!(@integer i64);
+impl_maximum_for_primitive!(@integer i128);
+impl_maximum_for_primitive!(@integer isize);
+impl_maximum_for_primitive!(@integer u8);
+impl_maximum_for_primitive!(@integer u16);
+impl_maximum_for_primitive!(@integer u32);
+impl_maximum_for_primitive!(@integer u64);
+impl_maximum_for_primitive!(@integer u128);
+impl_maximum_for_primitive!(@integer usize);
+impl_maximum_for_primitive!(@float f32);
+impl_maximum_for_primitive!(@float f64);
 
 /// Canonical operation name for [`ClampOperation`].
 pub const CLAMP_OPERATION_NAME: &str = "clamp";
@@ -604,18 +604,18 @@ impl Clamp for Array {
         // Promote all three inputs before either selection to avoid rounding through an intermediate element type.
         let data_type = output_types[0].data_type();
         self.convert_element_type(data_type)?
-            .max(&lower.convert_element_type(data_type)?)?
-            .min(&upper.convert_element_type(data_type)?)
+            .maximum(&lower.convert_element_type(data_type)?)?
+            .minimum(&upper.convert_element_type(data_type)?)
     }
 }
 
-/// Implements [`Clamp`] for one host primitive type as the StableHLO composition of its [`Max`] and [`Min`].
+/// Implements [`Clamp`] for one host primitive type as the StableHLO composition of its [`Maximum`] and [`Minimum`].
 macro_rules! impl_clamp_for_primitive {
     ($type:ty) => {
         impl Clamp for $type {
             #[inline]
             fn clamp(&self, lower: &Self, upper: &Self) -> Result<Self, ProgramError> {
-                Min::min(&Max::max(self, lower)?, upper)
+                Minimum::minimum(&Maximum::maximum(self, lower)?, upper)
             }
         }
     };
@@ -637,15 +637,18 @@ impl_clamp_for_primitive!(usize);
 impl_clamp_for_primitive!(f32);
 impl_clamp_for_primitive!(f64);
 
-/// Group of the elementwise extrema capabilities [`Min`], [`Max`], and [`Clamp`]. It is implemented automatically
+/// Groups the elementwise extrema capabilities [`Minimum`], [`Maximum`], and [`Clamp`]. It is implemented automatically
 /// for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor and is passed to every member,
 /// so that homogeneous array values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`], while host scalars (e.g., `f32`) implement it in their own universes.
-pub trait ExtremaOperations<T = <Self as Capability>::Universe>: Capability + Min<T> + Max<T> + Clamp<T> {}
+pub trait ExtremaOperations<T = <Self as Capability>::Universe>:
+    Capability + Minimum<T> + Maximum<T> + Clamp<T>
+{
+}
 
-impl<T, V: Min<T> + Max<T> + Clamp<T>> ExtremaOperations<T> for V {}
+impl<T, V: Minimum<T> + Maximum<T> + Clamp<T>> ExtremaOperations<T> for V {}
 
 /// Returns the weight with which `candidate` receives the tangent of an extremum of `candidate` and `other`, following
 /// JAX's balanced comparison: `1` where `candidate` wins under `direction` (i.e., [`ComparisonDirection::LessThan`]
@@ -936,7 +939,7 @@ mod tests {
         // Tied inputs split the tangent evenly, which the finite-difference oracle cannot check at the kink.
         assert_eq!(
             differentiate_at((Array::scalar(2.0).unwrap(), Array::scalar(2.0).unwrap()))
-                .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.min(&right)),
+                .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.minimum(&right)),
             Ok((Array::scalar(2.0).unwrap(), Array::scalar(4.0).unwrap())),
         );
     }
@@ -945,7 +948,7 @@ mod tests {
     fn test_min_differentiation_nan() {
         // A NaN input makes every comparison false, so neither input receives any tangent.
         let (primal, tangent) = differentiate_at((Array::scalar(f64::NAN).unwrap(), Array::scalar(1.0).unwrap()))
-            .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.min(&right))
+            .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.minimum(&right))
             .unwrap();
         assert!(primal.elements::<f64>().unwrap()[0].is_nan());
         assert_eq!(tangent, Array::scalar(0.0).unwrap());
@@ -964,7 +967,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(1.0f64, 1.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
             ))
-            .jvp(tangents.clone(), |(left, right)| left.min(&right)),
+            .jvp(tangents.clone(), |(left, right)| left.minimum(&right)),
             Ok((Array::scalar(ComplexNumber::new(1.0f64, 1.0)).unwrap(), tangents.0.clone())),
         );
 
@@ -974,7 +977,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
             ))
-            .jvp(tangents.clone(), |(left, right)| left.min(&right)),
+            .jvp(tangents.clone(), |(left, right)| left.minimum(&right)),
             Ok((
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(4.0f64, 5.0)).unwrap(),
@@ -987,7 +990,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(f64::NAN, 1.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(2.0f64, -1.0)).unwrap(),
             ))
-            .jvp(tangents, |(left, right)| left.min(&right)),
+            .jvp(tangents, |(left, right)| left.minimum(&right)),
             Ok((
                 Array::scalar(ComplexNumber::new(2.0f64, -1.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(0.0f64, 0.0)).unwrap(),
@@ -1007,7 +1010,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(3.0f64, 4.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(5.0f64, 6.0)).unwrap(),
             ),
-            |(left, right)| left.min(&right),
+            |(left, right)| left.minimum(&right),
         )
         .unwrap();
         let primal = primal.elements::<ComplexNumber<f64>>().unwrap()[0];
@@ -1046,102 +1049,108 @@ mod tests {
     }
 
     #[test]
-    fn test_array_min() {
+    fn test_array_minimum() {
         // Integer, floating-point, and half-precision inputs retain their element types.
-        assert_eq!(Array::scalar(2i32).unwrap().min(&Array::scalar(5i32).unwrap()), Ok(Array::scalar(2i32).unwrap()));
         assert_eq!(
-            Array::scalar(-2i64).unwrap().min(&Array::scalar(-5i64).unwrap()),
+            Array::scalar(2i32).unwrap().minimum(&Array::scalar(5i32).unwrap()),
+            Ok(Array::scalar(2i32).unwrap())
+        );
+        assert_eq!(
+            Array::scalar(-2i64).unwrap().minimum(&Array::scalar(-5i64).unwrap()),
             Ok(Array::scalar(-5i64).unwrap()),
         );
-        assert_eq!(Array::scalar(3u32).unwrap().min(&Array::scalar(7u32).unwrap()), Ok(Array::scalar(3u32).unwrap()));
         assert_eq!(
-            Array::scalar(2.5f32).unwrap().min(&Array::scalar(1.5f32).unwrap()),
+            Array::scalar(3u32).unwrap().minimum(&Array::scalar(7u32).unwrap()),
+            Ok(Array::scalar(3u32).unwrap())
+        );
+        assert_eq!(
+            Array::scalar(2.5f32).unwrap().minimum(&Array::scalar(1.5f32).unwrap()),
             Ok(Array::scalar(1.5f32).unwrap()),
         );
         assert_eq!(
-            Array::scalar(bf16::from_f32(2.0)).unwrap().min(&Array::scalar(bf16::from_f32(3.0)).unwrap()),
+            Array::scalar(bf16::from_f32(2.0)).unwrap().minimum(&Array::scalar(bf16::from_f32(3.0)).unwrap()),
             Ok(Array::scalar(bf16::from_f32(2.0)).unwrap()),
         );
         assert_eq!(
-            Array::scalar(f16::from_f32(2.0)).unwrap().min(&Array::scalar(f16::from_f32(3.0)).unwrap()),
+            Array::scalar(f16::from_f32(2.0)).unwrap().minimum(&Array::scalar(f16::from_f32(3.0)).unwrap()),
             Ok(Array::scalar(f16::from_f32(2.0)).unwrap()),
         );
 
         // Mixed-precision inputs promote before comparing, and vectors compare elementwise.
         assert_eq!(
-            Array::scalar(2.5f32).unwrap().min(&Array::scalar(3.5f64).unwrap()),
+            Array::scalar(2.5f32).unwrap().minimum(&Array::scalar(3.5f64).unwrap()),
             Ok(Array::scalar(2.5f64).unwrap()),
         );
         assert_eq!(
-            Array::vector(vec![0.7, -1.0]).unwrap().min(&Array::vector(vec![0.3, 2.0]).unwrap()),
+            Array::vector(vec![0.7, -1.0]).unwrap().minimum(&Array::vector(vec![0.3, 2.0]).unwrap()),
             Ok(Array::vector(vec![0.3, -1.0]).unwrap()),
         );
 
         // NaNs propagate from either input.
-        let output = Array::scalar(f64::NAN).unwrap().min(&Array::scalar(1.0f64).unwrap()).unwrap();
+        let output = Array::scalar(f64::NAN).unwrap().minimum(&Array::scalar(1.0f64).unwrap()).unwrap();
         assert!(output.elements::<f64>().unwrap()[0].is_nan());
-        let output = Array::scalar(1.0f64).unwrap().min(&Array::scalar(f64::NAN).unwrap()).unwrap();
+        let output = Array::scalar(1.0f64).unwrap().minimum(&Array::scalar(f64::NAN).unwrap()).unwrap();
         assert!(output.elements::<f64>().unwrap()[0].is_nan());
     }
 
     #[test]
-    fn test_array_min_boolean() {
+    fn test_array_minimum_boolean() {
         // Boolean minima are conjunctions.
         assert_eq!(
             Array::vector(vec![false, false, true, true])
                 .unwrap()
-                .min(&Array::vector(vec![false, true, false, true]).unwrap()),
+                .minimum(&Array::vector(vec![false, true, false, true]).unwrap()),
             Ok(Array::vector(vec![false, false, false, true]).unwrap()),
         );
     }
 
     #[test]
-    fn test_array_min_complex() {
+    fn test_array_minimum_complex() {
         // The real component takes precedence, and mixed real and complex inputs promote before selection.
         let left = Array::scalar(ComplexNumber::new(1.0f32, 100.0)).unwrap();
         let right = Array::scalar(ComplexNumber::new(2.0f32, -100.0)).unwrap();
-        assert_eq!(left.min(&right), Ok(Array::scalar(ComplexNumber::new(1.0f32, 100.0)).unwrap()));
+        assert_eq!(left.minimum(&right), Ok(Array::scalar(ComplexNumber::new(1.0f32, 100.0)).unwrap()));
         assert_eq!(
-            left.min(&Array::scalar(2.0f32).unwrap()),
+            left.minimum(&Array::scalar(2.0f32).unwrap()),
             Ok(Array::scalar(ComplexNumber::new(1.0f32, 100.0)).unwrap()),
         );
 
         // Equal real components compare imaginary components, with scalar broadcasting across a vector.
         let values = Array::vector(vec![ComplexNumber::new(1.0f64, 1.0), ComplexNumber::new(1.0, 3.0)]).unwrap();
         assert_eq!(
-            values.min(&Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap()),
+            values.minimum(&Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap()),
             Ok(Array::vector(vec![ComplexNumber::new(1.0f64, 1.0), ComplexNumber::new(1.0, 2.0)]).unwrap()),
         );
 
         // Unordered deciding comparisons select the right input, so a NaN in the left input does not propagate,
         // and signed-zero ties select the right input as well.
         let unordered = Array::scalar(ComplexNumber::new(f32::NAN, 1.0)).unwrap();
-        assert_eq!(unordered.min(&right), Ok(right.clone()));
-        let output = right.min(&unordered).unwrap();
+        assert_eq!(unordered.minimum(&right), Ok(right.clone()));
+        let output = right.minimum(&unordered).unwrap();
         assert!(output.elements::<ComplexNumber<f32>>().unwrap()[0].re.is_nan());
         let zero = Array::scalar(ComplexNumber::new(1.0f32, -0.0)).unwrap();
-        let output = zero.min(&Array::scalar(ComplexNumber::new(1.0f32, 0.0)).unwrap()).unwrap();
+        let output = zero.minimum(&Array::scalar(ComplexNumber::new(1.0f32, 0.0)).unwrap()).unwrap();
         assert_eq!(output.elements::<ComplexNumber<f32>>().unwrap()[0].im.to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
-    fn test_array_min_encodings() {
+    fn test_array_minimum_encodings() {
         // Minima retain the selected input's NaN payload and IEEE signed-zero encoding.
         let nan = f32::from_bits(0x7fc0_1234);
-        let output = Array::scalar(nan).unwrap().min(&Array::scalar(1.0f32).unwrap()).unwrap();
+        let output = Array::scalar(nan).unwrap().minimum(&Array::scalar(1.0f32).unwrap()).unwrap();
         assert_eq!(output.elements::<f32>().unwrap()[0].to_bits(), nan.to_bits());
-        let output = Array::scalar(-0.0f32).unwrap().min(&Array::scalar(0.0f32).unwrap()).unwrap();
+        let output = Array::scalar(-0.0f32).unwrap().minimum(&Array::scalar(0.0f32).unwrap()).unwrap();
         assert_eq!(output.elements::<f32>().unwrap()[0].to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]
-    fn test_min_primitives() {
-        assert_eq!(Min::min(&3usize, &4), Ok(3));
-        assert_eq!(Min::min(&true, &false), Ok(false));
-        assert!(Min::min(&1.0f64, &f64::NAN).unwrap().is_nan());
-        assert!(Min::min(&1.0f32, &f32::NAN).unwrap().is_nan());
-        assert_eq!(Min::min(&0.0f32, &-0.0).unwrap().to_bits(), (-0.0f32).to_bits());
-        assert_eq!(Min::min(&0.0f64, &-0.0).unwrap().to_bits(), (-0.0f64).to_bits());
+    fn test_minimum_primitives() {
+        assert_eq!(Minimum::minimum(&3usize, &4), Ok(3));
+        assert_eq!(Minimum::minimum(&true, &false), Ok(false));
+        assert!(Minimum::minimum(&1.0f64, &f64::NAN).unwrap().is_nan());
+        assert!(Minimum::minimum(&1.0f32, &f32::NAN).unwrap().is_nan());
+        assert_eq!(Minimum::minimum(&0.0f32, &-0.0).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(Minimum::minimum(&0.0f64, &-0.0).unwrap().to_bits(), (-0.0f64).to_bits());
     }
 
     #[test]
@@ -1304,7 +1313,7 @@ mod tests {
         // Tied inputs split the tangent evenly, which the finite-difference oracle cannot check at the kink.
         assert_eq!(
             differentiate_at((Array::scalar(2.0).unwrap(), Array::scalar(2.0).unwrap()))
-                .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.max(&right)),
+                .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.maximum(&right)),
             Ok((Array::scalar(2.0).unwrap(), Array::scalar(4.0).unwrap())),
         );
     }
@@ -1313,7 +1322,7 @@ mod tests {
     fn test_max_differentiation_nan() {
         // A NaN input makes every comparison false, so neither input receives any tangent.
         let (primal, tangent) = differentiate_at((Array::scalar(1.0).unwrap(), Array::scalar(f64::NAN).unwrap()))
-            .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.max(&right))
+            .jvp((Array::scalar(3.0).unwrap(), Array::scalar(5.0).unwrap()), |(left, right)| left.maximum(&right))
             .unwrap();
         assert!(primal.elements::<f64>().unwrap()[0].is_nan());
         assert_eq!(tangent, Array::scalar(0.0).unwrap());
@@ -1332,7 +1341,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(1.0f64, 1.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
             ))
-            .jvp(tangents.clone(), |(left, right)| left.max(&right)),
+            .jvp(tangents.clone(), |(left, right)| left.maximum(&right)),
             Ok((Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(), tangents.1.clone())),
         );
 
@@ -1342,7 +1351,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
             ))
-            .jvp(tangents, |(left, right)| left.max(&right)),
+            .jvp(tangents, |(left, right)| left.maximum(&right)),
             Ok((
                 Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(4.0f64, 5.0)).unwrap(),
@@ -1362,7 +1371,7 @@ mod tests {
                 Array::scalar(ComplexNumber::new(3.0f64, 4.0)).unwrap(),
                 Array::scalar(ComplexNumber::new(5.0f64, 6.0)).unwrap(),
             ),
-            |(left, right)| left.max(&right),
+            |(left, right)| left.maximum(&right),
         )
         .unwrap();
         let primal = primal.elements::<ComplexNumber<f64>>().unwrap()[0];
@@ -1381,102 +1390,108 @@ mod tests {
     }
 
     #[test]
-    fn test_array_max() {
+    fn test_array_maximum() {
         // Integer, floating-point, and half-precision inputs retain their element types.
-        assert_eq!(Array::scalar(2i32).unwrap().max(&Array::scalar(5i32).unwrap()), Ok(Array::scalar(5i32).unwrap()));
         assert_eq!(
-            Array::scalar(-2i64).unwrap().max(&Array::scalar(-5i64).unwrap()),
+            Array::scalar(2i32).unwrap().maximum(&Array::scalar(5i32).unwrap()),
+            Ok(Array::scalar(5i32).unwrap())
+        );
+        assert_eq!(
+            Array::scalar(-2i64).unwrap().maximum(&Array::scalar(-5i64).unwrap()),
             Ok(Array::scalar(-2i64).unwrap()),
         );
-        assert_eq!(Array::scalar(3u32).unwrap().max(&Array::scalar(7u32).unwrap()), Ok(Array::scalar(7u32).unwrap()));
         assert_eq!(
-            Array::scalar(2.5f32).unwrap().max(&Array::scalar(1.5f32).unwrap()),
+            Array::scalar(3u32).unwrap().maximum(&Array::scalar(7u32).unwrap()),
+            Ok(Array::scalar(7u32).unwrap())
+        );
+        assert_eq!(
+            Array::scalar(2.5f32).unwrap().maximum(&Array::scalar(1.5f32).unwrap()),
             Ok(Array::scalar(2.5f32).unwrap()),
         );
         assert_eq!(
-            Array::scalar(bf16::from_f32(2.0)).unwrap().max(&Array::scalar(bf16::from_f32(3.0)).unwrap()),
+            Array::scalar(bf16::from_f32(2.0)).unwrap().maximum(&Array::scalar(bf16::from_f32(3.0)).unwrap()),
             Ok(Array::scalar(bf16::from_f32(3.0)).unwrap()),
         );
         assert_eq!(
-            Array::scalar(f16::from_f32(2.0)).unwrap().max(&Array::scalar(f16::from_f32(3.0)).unwrap()),
+            Array::scalar(f16::from_f32(2.0)).unwrap().maximum(&Array::scalar(f16::from_f32(3.0)).unwrap()),
             Ok(Array::scalar(f16::from_f32(3.0)).unwrap()),
         );
 
         // Mixed-precision inputs promote before comparing, and vectors compare elementwise.
         assert_eq!(
-            Array::scalar(2.5f32).unwrap().max(&Array::scalar(3.5f64).unwrap()),
+            Array::scalar(2.5f32).unwrap().maximum(&Array::scalar(3.5f64).unwrap()),
             Ok(Array::scalar(3.5f64).unwrap()),
         );
         assert_eq!(
-            Array::vector(vec![0.7, -1.0]).unwrap().max(&Array::vector(vec![0.3, 2.0]).unwrap()),
+            Array::vector(vec![0.7, -1.0]).unwrap().maximum(&Array::vector(vec![0.3, 2.0]).unwrap()),
             Ok(Array::vector(vec![0.7, 2.0]).unwrap()),
         );
 
         // NaNs propagate from either input.
-        let output = Array::scalar(f64::NAN).unwrap().max(&Array::scalar(1.0f64).unwrap()).unwrap();
+        let output = Array::scalar(f64::NAN).unwrap().maximum(&Array::scalar(1.0f64).unwrap()).unwrap();
         assert!(output.elements::<f64>().unwrap()[0].is_nan());
-        let output = Array::scalar(1.0f64).unwrap().max(&Array::scalar(f64::NAN).unwrap()).unwrap();
+        let output = Array::scalar(1.0f64).unwrap().maximum(&Array::scalar(f64::NAN).unwrap()).unwrap();
         assert!(output.elements::<f64>().unwrap()[0].is_nan());
     }
 
     #[test]
-    fn test_array_max_boolean() {
+    fn test_array_maximum_boolean() {
         // Boolean maxima are disjunctions.
         assert_eq!(
             Array::vector(vec![false, false, true, true])
                 .unwrap()
-                .max(&Array::vector(vec![false, true, false, true]).unwrap()),
+                .maximum(&Array::vector(vec![false, true, false, true]).unwrap()),
             Ok(Array::vector(vec![false, true, true, true]).unwrap()),
         );
     }
 
     #[test]
-    fn test_array_max_complex() {
+    fn test_array_maximum_complex() {
         // The real component takes precedence, and mixed real and complex inputs promote before selection.
         let left = Array::scalar(ComplexNumber::new(1.0f32, 100.0)).unwrap();
         let right = Array::scalar(ComplexNumber::new(2.0f32, -100.0)).unwrap();
-        assert_eq!(left.max(&right), Ok(Array::scalar(ComplexNumber::new(2.0f32, -100.0)).unwrap()));
+        assert_eq!(left.maximum(&right), Ok(Array::scalar(ComplexNumber::new(2.0f32, -100.0)).unwrap()));
         assert_eq!(
-            left.max(&Array::scalar(2.0f32).unwrap()),
+            left.maximum(&Array::scalar(2.0f32).unwrap()),
             Ok(Array::scalar(ComplexNumber::new(2.0f32, 0.0)).unwrap()),
         );
 
         // Equal real components compare imaginary components, with scalar broadcasting across a vector.
         let values = Array::vector(vec![ComplexNumber::new(1.0f64, 1.0), ComplexNumber::new(1.0, 3.0)]).unwrap();
         assert_eq!(
-            values.max(&Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap()),
+            values.maximum(&Array::scalar(ComplexNumber::new(1.0f64, 2.0)).unwrap()),
             Ok(Array::vector(vec![ComplexNumber::new(1.0f64, 2.0), ComplexNumber::new(1.0, 3.0)]).unwrap()),
         );
 
         // Unordered deciding comparisons select the right input, so a NaN in the left input does not propagate,
         // and signed-zero ties select the right input as well.
         let unordered = Array::scalar(ComplexNumber::new(f32::NAN, 1.0)).unwrap();
-        assert_eq!(unordered.max(&right), Ok(right.clone()));
-        let output = right.max(&unordered).unwrap();
+        assert_eq!(unordered.maximum(&right), Ok(right.clone()));
+        let output = right.maximum(&unordered).unwrap();
         assert!(output.elements::<ComplexNumber<f32>>().unwrap()[0].re.is_nan());
         let zero = Array::scalar(ComplexNumber::new(1.0f32, -0.0)).unwrap();
-        let output = zero.max(&Array::scalar(ComplexNumber::new(1.0f32, 0.0)).unwrap()).unwrap();
+        let output = zero.maximum(&Array::scalar(ComplexNumber::new(1.0f32, 0.0)).unwrap()).unwrap();
         assert_eq!(output.elements::<ComplexNumber<f32>>().unwrap()[0].im.to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
-    fn test_array_max_encodings() {
+    fn test_array_maximum_encodings() {
         // Maxima retain the selected input's NaN payload and IEEE signed-zero encoding.
         let nan = f32::from_bits(0x7fc0_1234);
-        let output = Array::scalar(nan).unwrap().max(&Array::scalar(1.0f32).unwrap()).unwrap();
+        let output = Array::scalar(nan).unwrap().maximum(&Array::scalar(1.0f32).unwrap()).unwrap();
         assert_eq!(output.elements::<f32>().unwrap()[0].to_bits(), nan.to_bits());
-        let output = Array::scalar(-0.0f32).unwrap().max(&Array::scalar(0.0f32).unwrap()).unwrap();
+        let output = Array::scalar(-0.0f32).unwrap().maximum(&Array::scalar(0.0f32).unwrap()).unwrap();
         assert_eq!(output.elements::<f32>().unwrap()[0].to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
-    fn test_max_primitives() {
-        assert_eq!(Max::max(&3usize, &4), Ok(4));
-        assert_eq!(Max::max(&true, &false), Ok(true));
-        assert!(Max::max(&1.0f64, &f64::NAN).unwrap().is_nan());
-        assert!(Max::max(&1.0f32, &f32::NAN).unwrap().is_nan());
-        assert_eq!(Max::max(&0.0f32, &-0.0).unwrap().to_bits(), 0.0f32.to_bits());
-        assert_eq!(Max::max(&0.0f64, &-0.0).unwrap().to_bits(), 0.0f64.to_bits());
+    fn test_maximum_primitives() {
+        assert_eq!(Maximum::maximum(&3usize, &4), Ok(4));
+        assert_eq!(Maximum::maximum(&true, &false), Ok(true));
+        assert!(Maximum::maximum(&1.0f64, &f64::NAN).unwrap().is_nan());
+        assert!(Maximum::maximum(&1.0f32, &f32::NAN).unwrap().is_nan());
+        assert_eq!(Maximum::maximum(&0.0f32, &-0.0).unwrap().to_bits(), 0.0f32.to_bits());
+        assert_eq!(Maximum::maximum(&0.0f64, &-0.0).unwrap().to_bits(), 0.0f64.to_bits());
     }
 
     #[test]

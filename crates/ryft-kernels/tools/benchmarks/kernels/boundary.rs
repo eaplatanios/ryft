@@ -16,9 +16,9 @@ use ryft::kernels::{
 use ryft::xla::{Array as XlaArray, CompilationOptions, KernelRegion, Session};
 use ryft::{
     Array, ArrayIrType, ArrayType, Broadcast, BroadcastLike, Compare, CompilationTracer, ConvertElementType, DataType,
-    Div, Dot, DotDimensionNumbers, Exp, FillLike, Gather, GatherMode, IotaLike, Max, Mul, OneLike, ParameterProjection,
-    ProgramError, Reduce, ReductionKind, Reshape, Select, Sub, Tolerance, Transpose, Typed, ValueProjection, ZeroLike,
-    bf16, kernel,
+    Div, Dot, DotDimensionNumbers, Exp, FillLike, Gather, GatherMode, IotaLike, Maximum, Mul, OneLike,
+    ParameterProjection, ProgramError, Reduce, ReductionKind, Reshape, Select, Sub, Tolerance, Transpose, Typed,
+    ValueProjection, ZeroLike, bf16, kernel,
 };
 
 use super::attention::fused_paged_decode;
@@ -131,7 +131,7 @@ where
         + ConvertElementType
         + Dot
         + Div
-        + Max,
+        + Maximum,
 {
     let [queries, keys, values, table, lengths] = inputs else { unreachable!() };
     let indices = table.reshape([2, 2])?;
@@ -157,7 +157,7 @@ where
         DataType::F32,
     )?;
     product
-        .div(&sum.max(&sum.one_like()?)?)?
+        .div(&sum.maximum(&sum.one_like()?)?)?
         .convert_element_type(DataType::BF16)?
         .reshape([2, 32, 128])
 }

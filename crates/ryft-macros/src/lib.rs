@@ -577,24 +577,24 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `erf`, `exp`, `exp_m1`, `floor`, `ln_1p`, `log`,
 /// `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math functions are `atan2`,
-/// `complex`, `log_add_exp`, `max`, `min`, `pow`, and `saturating_sub`. The default `round()` resolves ties to even.
+/// `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, and `saturating_sub`. `round()` resolves ties to even.
 /// `round_with_method(RoundingMethod::AwayFromZero)` resolves them away from zero. Its argument is a Rust path to a
 /// rounding method (e.g., an imported variant or `ryft_core::RoundingMethod::ToNearestEven`). `real.complex(imaginary)`
 /// requires identical array types with `f32` or `f64` elements and produces `c64` or `c128` elements, respectively.
 /// Conjugation negates the imaginary component of a complex array.
 ///
-/// The reductions are `reduce_sum` (also written `sum`), `reduce_product`, `reduce_mean`, `reduce_log_sum_exp`,
-/// `reduce_max`, `reduce_min`, `reduce_any`, and `reduce_all`. Append `_keep_dims` to any of these names to retain each
-/// reduced dimension at extent 1. Reduction axes, transpose permutations, broadcast axes, reverse axes, and the axis
-/// lists of `dot` take explicit arrays of non-negative integer literals or `usize` const parameters. For example, a
-/// kernel with `const AXIS: usize` can call `values.sum([AXIS])` or `values.transpose([AXIS, 0])`. The axis of
-/// `concatenate` and `iota_nd` can use shape metadata. `argmax` accepts one signed integer literal (e.g., `-1` for the
-/// last axis) or a `usize` const parameter, removes that axis, and returns `i32` indices. The axis must be non-empty.
-/// Ties select the first maximum, and any NaN selects the first NaN.
+/// The reductions are `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all`. The longer
+/// `reduce_*` forms (e.g., `reduce_product`) also work. Append `_keep_dims` to keep each reduced dimension at extent 1.
+/// Reduction axes, transpose permutations, broadcast axes, reverse axes, and the axis lists of `dot` take explicit
+/// arrays of non-negative integer literals or `usize` const parameters. For example, a kernel with `const AXIS: usize`
+/// can call `values.sum([AXIS])` or `values.transpose([AXIS, 0])`. The axis of `concatenate` and `iota_nd` can use
+/// shape metadata. `argmax` accepts one signed integer literal (e.g., `-1` for the last axis) or a `usize` const
+/// parameter, removes that axis, and returns `i32` indices. The axis must be non-empty. Ties select the first maximum,
+/// and any NaN selects the first NaN.
 ///
 /// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and non-negative integer literals
-/// supports `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Casting a dimension first produces a signed
-/// 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
+/// supports `+`, `-`, `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a
+/// signed 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
 ///
 /// # Bounded While Loops
 ///
@@ -904,7 +904,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - As an input of an arithmetic operator, a comparison, a binary math function, or `clamp`, or as one of the two
 ///     value inputs of `select`, when another of these inputs is not a literal (e.g., `2.0` in `value * 2.0` and `0.0`
-///     in `value.max(0.0)`). An integer literal next to a numeric array and a floating-point literal next to a
+///     in `value.maximum(0.0)`). An integer literal next to a numeric array and a floating-point literal next to a
 ///     floating-point or complex array take the element type and memory placement of that array. Every other
 ///     combination leaves the literal with its default type, so a floating-point literal combined with an integer
 ///     array requires a cast.

@@ -9,13 +9,13 @@ use crate::programs::{Operation, OperationFoldOutput, ProgramError, Typed, Value
 pub const DIMENSION_MAX_OPERATION_NAME: &str = "dimension_max";
 
 define_dimension_arithmetic_operation!(
-    /// Dimension-maximum operation used by [`DimensionMax`].
+    /// Dimension-maximum operation used by [`DimensionMaximum`].
     ///
-    /// Refer to [`DimensionMax`] for semantic details and an example.
+    /// Refer to [`DimensionMaximum`] for semantic details and an example.
     DimensionMaxOperation,
     DIMENSION_MAX_OPERATION_NAME,
-    DimensionMax,
-    dimension_max,
+    DimensionMaximum,
+    dimension_maximum,
     output_name = |left: &DimensionType, right: &DimensionType| {
         format!("max({}, {})", left.dimension(), right.dimension())
     },
@@ -42,9 +42,9 @@ define_dimension_arithmetic_operation!(
         /// # Example
         ///
         /// ```rust
-        /// # use ryft_core::{DimensionMax, DimensionValue, ProgramError};
+        /// # use ryft_core::{DimensionMaximum, DimensionValue, ProgramError};
         /// # fn main() -> Result<(), ProgramError> {
-        /// let output = DimensionValue::constant(7)?.dimension_max(&DimensionValue::constant(3)?)?;
+        /// let output = DimensionValue::constant(7)?.dimension_maximum(&DimensionValue::constant(3)?)?;
         /// assert_eq!(output.extent(), 7);
         /// # Ok(())
         /// # }
@@ -62,8 +62,8 @@ impl<A: Value<Type = ArrayType>> From<DimensionMaxOperation> for ArrayIrOperatio
     }
 }
 
-impl DimensionMax for DimensionValue {
-    fn dimension_max(&self, right: &Self) -> Result<Self, ProgramError> {
+impl DimensionMaximum for DimensionValue {
+    fn dimension_maximum(&self, right: &Self) -> Result<Self, ProgramError> {
         let operation = DimensionMaxOperation::new(self.r#type().as_ref(), right.r#type().as_ref())?;
         let inputs = &[self.r#type().into_owned(), right.r#type().into_owned()];
         let output_type = operation.infer_output_types(inputs, &[])?.remove(0);
@@ -84,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dimension_max() {
+    fn test_dimension_maximum() {
         let left = DimensionType::new("left", DimensionBounds::new(2, Some(9)).unwrap());
         let right = DimensionType::new("right", DimensionBounds::new(1, Some(5)).unwrap());
         let operation = DimensionMaxOperation::new(&left, &right).unwrap();
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(
             DimensionValue::constant(7)
                 .unwrap()
-                .dimension_max(&DimensionValue::constant(3).unwrap())
+                .dimension_maximum(&DimensionValue::constant(3).unwrap())
                 .unwrap()
                 .extent(),
             7,
@@ -112,10 +112,14 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_max_identity() {
+    fn test_dimension_maximum_identity() {
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
             |(value, _zero, one)| {
-                Ok(vec![value.dimension_max(&value)?, value.dimension_max(&one)?, one.dimension_max(&value)?])
+                Ok(vec![
+                    value.dimension_maximum(&value)?,
+                    value.dimension_maximum(&one)?,
+                    one.dimension_maximum(&value)?,
+                ])
             },
             (
                 DimensionType::new("value", DimensionBounds::new(2, Some(9)).unwrap()),
@@ -133,9 +137,9 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_max_identity_bounds() {
+    fn test_dimension_maximum_identity_bounds() {
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
-            |(left, right)| left.dimension_max(&right),
+            |(left, right)| left.dimension_maximum(&right),
             (
                 DimensionType::new("left", DimensionBounds::new(1, Some(9)).unwrap()),
                 DimensionType::new("right", DimensionBounds::new(1, Some(9)).unwrap()),
@@ -152,7 +156,7 @@ mod tests {
 
         // Inclusive ordering also proves the boundary case with unbounded positive dimensions.
         let (_, program) = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::trace(
-            |(positive, one)| Ok((positive.dimension_max(&one)?, one.dimension_max(&positive)?)),
+            |(positive, one)| Ok((positive.dimension_maximum(&one)?, one.dimension_maximum(&positive)?)),
             (
                 DimensionType::new("positive", DimensionBounds::new(1, None).unwrap()),
                 DimensionValue::constant(1).unwrap().r#type().into_owned(),
@@ -171,7 +175,7 @@ mod tests {
             let context = TracingContext::<DimensionValue, DimensionOperation<DimensionValue>>::new();
             let invalid =
                 context.input(DimensionType::new("invalid", DimensionBounds::new(invalid_extent, None).unwrap()));
-            let error = invalid.dimension_max(&invalid).unwrap_err();
+            let error = invalid.dimension_maximum(&invalid).unwrap_err();
             assert_eq!(
                 error.downcast_custom::<DimensionError>(),
                 Some(&DimensionError::ExtentExceedsBackendWidth {

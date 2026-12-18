@@ -85,7 +85,7 @@ pub(crate) fn fused_paged_decode<const UNROLL: usize, Query: ArrayElement, Value
             merge_split(merged_maximum, merged_normalizer, merged_weighted, maximum, normalizer, weighted);
     }
 
-    output.store(((merged_weighted / merged_normalizer.max(1.0)) as Query).reshape([1, 4, 128]));
+    output.store(((merged_weighted / merged_normalizer.maximum(1.0)) as Query).reshape([1, 4, 128]));
 }
 
 /// Applies the mask before either reduction. All kernels stage these operations directly in their page loops.
@@ -107,7 +107,7 @@ pub(super) fn attend_page<Value: ArrayElement>(
     let valid_values = select(live.broadcast([key.shape()[0], 128], [0]), value, 0.0);
 
     // When the maximum rises, both old sums must use the new scale. Only the value product takes rounded weights.
-    let next = maximum.max(scores.reduce_max([1]).reshape([4, 1]));
+    let next = maximum.maximum(scores.reduce_max([1]).reshape([4, 1]));
     let scale = (maximum - next).exp();
     let weights = (scores - next).exp();
     let partial = weighted * scale + (weights as Value).dot::<f32>(valid_values);
@@ -126,7 +126,7 @@ fn merge_split(
     normalizer: &Array,
     weighted: &Array,
 ) -> (Array, Array, Array) {
-    let next = merged_maximum.max(maximum);
+    let next = merged_maximum.maximum(maximum);
     let previous_scale = (merged_maximum - next).exp();
     let split_scale = (maximum - next).exp();
     let numerator = merged_weighted * previous_scale + weighted * split_scale;
