@@ -5,7 +5,7 @@ computation to a device without relearning the model. Start with a working examp
 important steps, show where the implementation makes a choice, and give the reader a useful next experiment.
 
 [READMEs](#2-readmes) · [XOR tutorial](#3-training-a-network-on-xor) · [Guides](#4-guide-map) ·
-[Extending Ryft](#5-architecture-and-extension-points) · [Example checks](#6-executable-examples) ·
+[Extending Ryft](#5-architecture-and-extensibility) · [Example checks](#6-executable-examples) ·
 [Site](#7-the-guide-site) · [API reference](#8-api-reference-and-packaging) ·
 [Delivery](#9-delivery-and-verification)
 
@@ -24,7 +24,7 @@ that commit. Use docs.rs for released crates.
 | How do I move work to a device? | Sessions and Platforms, Buffers and Data Transfers, Just-In-Time Compilation | Identify the selected platform, run a compiled step twice and recognize a host synchronization. |
 | How do I write a kernel? | The Kernel Language, then Using Kernels in Programs | Verify a boundary case on the host and distinguish compiler support from device execution. |
 | How do I train and resume? | Parameter Structures, Optimizers, Checkpointing, A Complete Training Loop | Save model and optimizer state, resume and compare the next update with an uninterrupted run. |
-| How do I extend Ryft? | Architecture and Extension Points | Choose the smallest public interface for a new behavior and find an existing implementation and test. |
+| How do I extend Ryft? | Architecture and Extensibility | Choose the smallest public interface for a new behavior and find an existing implementation and test. |
 
 The first visit should fit within an hour for a Rust user familiar with NumPy, PyTorch or JAX. Measure time to
 the first correct result separately from toolchain installation and artifact download. Check comprehension by
@@ -403,19 +403,20 @@ moves the whole step into a compiled function and keeps logging outside it.
 End with **Further Examples**. Link to the [MLP program](crates/ryft/examples/models/mlp.rs) for a generic training
 function, plain arrays and array IR values. It uses its own 300-step gradient descent loop. Link to
 [the optimizer crate](crates/ryft-optimizers/README.md) to change the update rule and to Architecture and
-Extension Points for the interfaces behind the example.
+Extensibility for the interfaces behind the example.
 
 ## 4. Guide map
 
-Organize the sidebar by task and depth. The map is a writing plan. Only finished chapters enter `SUMMARY.md`.
-The [delivery stages](#9-delivery-and-verification) put 17 chapters in the first publication, eight more in the
-launch set, 19 in the core set and 21 in the advanced set. Keep prerequisites local until a linked chapter ships.
+Organize the sidebar by task and depth. The map is a writing plan. `SUMMARY.md` lists every chapter, and one that is not
+written yet is a placeholder page. Only finished chapters are published.
+The [delivery stages](#9-delivery-and-verification) put 18 chapters in the first publication, eight more in the
+launch set, 18 in the core set and 21 in the advanced set. Keep prerequisites local until a linked chapter ships.
 
-- **Both** means a shared calculation with checked built-in and XLA examples. Show identical code once. Scope
-  backend-specific sections explicitly, including compilation in Quickstart. **Built-in** and **XLA** identify
-  the demonstrated path, without making claims about other paths.
+- **Both** means a shared calculation with checked reference and XLA examples. Show identical code once. Scope
+  backend-specific sections explicitly, including compilation in Quickstart. **Reference** and **XLA** identify
+  the demonstrated path, without making claims about other paths. Reference is the backend of the built-in arrays.
 - **Compilers** compares eligible device implementations against a host result. **Specific** covers a single
-  compiler. **Reference** uses whichever evidence explains the concept. These labels describe examples. Use
+  compiler. **Varies** uses whichever evidence explains the concept. These labels describe examples. Use
   [Platform Support](#platform-support) to answer compatibility questions.
 
 ### Writing a chapter
@@ -441,20 +442,20 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Introduction (entry page) | Compare direct and compiled calls to the same Rust function. Choose a next step from Installation, Quickstart and the training tutorial. | Both | 2a |
-| Installation | Start an empty project, select dependencies and features, check toolchain and native prerequisites, and diagnose a missing archive, plugin or runtime library. | Reference | 2a |
+| Introduction (entry page) | Compare eager and compiled calls to the same Rust function. Choose a next step from Installation, Quickstart and the training tutorial. | Both | 2a |
+| Installation | Start an empty project, select dependencies and features, check toolchain and native prerequisites, and diagnose a missing archive, plugin or runtime library. | Varies | 2a |
 | Quickstart | Create arrays, handle errors, differentiate and batch a function, split explicit random state for weights and inspect results. Compile one XLA call and reuse it. | Both | 2a |
-| Ryft for JAX Users | Map pytrees, `grad`, `vmap`, `jit`, `checkpoint`, custom derivatives, `shard_map`, export, Optax, Orbax and Pallas to tasks. Show explicit contexts, Rust types, errors and a working scalar broadcast. Flag partial equivalents. | Reference | 2a |
+| Ryft for JAX Users | Map pytrees, `grad`, `vmap`, `jit`, `checkpoint`, custom derivatives, `shard_map`, export, Optax, Orbax and Pallas to tasks. Show explicit contexts, Rust types, errors and a working scalar broadcast. Flag partial equivalents. | Varies | 2a |
 
 ### Core Concepts
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Parameter Structures | Derive `Parameterized`, inspect leaf paths, map and filter parameters and use `Parameterwise` arithmetic. Locate the four gradient arrays in the [XOR model](#3-training-a-network-on-xor). | Built-in | 2a |
+| Parameter Structures | Derive `Parameterized`, inspect leaf paths, map and filter parameters and use `Parameterwise` arithmetic. Locate the four gradient arrays in the [XOR model](#3-training-a-network-on-xor). | Reference | 2a |
 | Backends and Contexts | Compare eager and traced execution. Infer the context from inputs, then use `in_context` when inference is insufficient, including an example with no inputs. | Both | 2a |
 | Writing Backend-Independent Code | Move the forward pass behind `A: ArrayOperations`. Explain why a generic transform needs more bounds using `TrainingDomain` in `models/mlp.rs`. | Both | 2b |
-| Errors and Operators | Compare an invalid fallible call with the operator form. Explain ownership, clones, panics, a poisoned tracer and where the error surfaces. | Built-in | 2a |
-| Transforms and Programs | Use `trace`, read the program, call `interpret` and compare with eager results. Compose a second transform and find the new inputs. | Built-in | 2b |
+| Errors and Operators | Compare an invalid fallible call with the operator form. Explain ownership, clones, panics, a poisoned tracer and where the error surfaces. | Reference | 2a |
+| Transforms and Programs | Use `trace`, read the program, call `interpret` and compare with eager results. Compose a second transform and find the new inputs. | Reference | 2b |
 | Arrays and Array IR Values | Repeat a computation with `ArrayIrValue` and `ryft::xla::Value`. Show when dimensions and references must travel with arrays. | Both | 3 |
 
 ### Arrays, Buffers, and Data Transfers
@@ -474,14 +475,14 @@ where they prevent a concrete misunderstanding.
 | Random Numbers | Split random state, sample twice, reproduce a result and build a dropout mask. Show accidental reuse. | Both | 3 |
 | Dot Products and Einsum | Contract named dimensions with `dot` and `einsum`, check a small attention result and vary precision. | Both | 4 |
 | Low Precision Arithmetic | Measure error after narrowing, `reduce_precision` and block scaling. Name supported data types, accuracy modes and target restrictions. | Both | 4 |
-| Adding a New Operation | Define an operation with `#[derive(Operation)]`, check types and shapes and implement interpretation and rejection cases. | Built-in | 4 |
-| Customizing Operation Transforms | Add forward mode, transposition, batching and partial evaluation rules. Verify transformed results, including symbolic zeros, against a decomposition. | Built-in | 4 |
+| Adding a New Operation | Define an operation with `#[derive(Operation)]`, check types and shapes and implement interpretation and rejection cases. | Reference | 4 |
+| Customizing Operation Transforms | Add forward mode, transposition, batching and partial evaluation rules. Verify transformed results, including symbolic zeros, against a decomposition. | Reference | 4 |
 
 ### Differentiation
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Introduction to Differentiation | Compare `gradient`, `value_and_gradient` and a finite difference. Introduce captures, auxiliary output, `jvp`, `vjp`, `linearize` and `stop_gradient` with one function. | Both | 2a |
+| Differentiation | Compare `gradient`, `value_and_gradient` and a finite difference. Introduce captures, auxiliary output, `jvp`, `vjp`, `linearize` and `stop_gradient` with one function. | Both | 2a |
 | Jacobians and Hessians | Compute the same Jacobian in both modes with `jacobian_forward` and `jacobian_reverse`. Choose by dimensions and read `hessian` blocks by parameter path. | Both | 2b |
 | Nested Differentiation and Other Transforms | Check a higher derivative and per-example gradients. Show which function can still be transformed across an XLA compilation boundary. | Both | 3 |
 | Custom Derivatives | Stabilize a derivative with `composite(f).with_jvp(...)`. Compare `with_vjp`, residuals and symbolic zeros. Show the forward mode error with a VJP-only rule. | Both | 3 |
@@ -492,7 +493,7 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Introduction to Batching | Set input and output `BatchAxis` values, replicate weights, name an axis and check per-example gradients against a loop. | Both | 2a |
+| Batching | Set input and output `BatchAxis` values, replicate weights, name an axis and check per-example gradients against a loop. | Both | 2a |
 | Batching Rules and Limits | Batch control flow, change a policy and explain a rejected axis or effect. | Both | 4 |
 
 ### Compilation
@@ -534,7 +535,7 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| The Kernel Language | Trace `square_samples` through the grid, block mappings, padding, masked store, verification and host interpreter. Break one mapping and explain the diagnostic. | Built-in | 3 |
+| The Kernel Language | Trace `square_samples` through the grid, block mappings, padding, masked store, verification and host interpreter. Break one mapping and explain the diagnostic. | Reference | 2a |
 | Using Kernels in Programs | Use a verified definition in a traced and batched program. Compare qualified compilers. Cover explicit staging, no-input kernels, derivative rules and pure fallbacks. | Compilers | 4 |
 | CUDA | Compile with cuTile and inspect its options and toolchain. Separately load and execute a precompiled CUDA artifact and check its result. | Specific | 4 |
 | Triton | Check Triton target admission and supported operations, select an option and distinguish lowering from compilation and execution. | Specific | 4 |
@@ -556,23 +557,23 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Architecture and Extension Points | Follow one computation through the crate layers. Use the extension map to choose a public interface and find its implementation and checks. | Reference | 2a |
+| Architecture and Extensibility | Follow one computation through the crate layers. Use the extension map to choose a public interface and find its implementation and checks. | Varies | 2a |
 | Custom Calls and Native Code | Register and call a native handler. Explain trusted code, the ABI, memory ownership, completion and error propagation. | XLA | 4 |
 | Lowering Rules and Runtime Extensions | Override an operation and a named composite, then show when a runtime provider is needed. Test scope, failure and fallback behavior. | XLA | 4 |
-| Writing a Backend | Implement a minimal value, context and one operation family. Run a downstream example and reject an unsupported operation. | Built-in | 4 |
+| Writing a Backend | Implement a minimal value, context and one operation family. Run a downstream example and reject an unsupported operation. | Reference | 4 |
 
 ### Reference
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Platform Support | Show the evidence for each platform, execution mode, compiler and feature combination. Include hardware requirements, limitations and how to reproduce checks. | Reference | 2a |
-| Glossary | Give each Ryft term a short definition, an example and a link to the guide or contract that introduces it. | Reference | 2a |
-| Sharp Edges | Reproduce and correct common mistakes with moves, contexts, shape specialization, synchronization, random state, effects and donation. | Reference | 3 |
-| Crates | Find a crate by task. Inspect dependencies, feature gates, README and API links. Distinguish public libraries and contributor tools. | Reference | 2b |
-| Low-Level Bindings | Follow `mlir/stable_hlo_matmul.rs` from an MLIR context through StableHLO and PJRT to checked host values. Show which resources must outlive each call. | Reference | 4 |
-| API Reference | Choose the API for the displayed commit or a released package. Expose coverage, feature profile and the complete downloadable reference. | Reference | 2b |
+| Platform Support | Show the evidence for each platform, execution mode, compiler and feature combination. Include hardware requirements, limitations and how to reproduce checks. | Varies | 2a |
+| Glossary | Give each Ryft term a short definition, an example and a link to the guide or contract that introduces it. | Varies | 2a |
+| Sharp Edges | Reproduce and correct common mistakes with moves, contexts, shape specialization, synchronization, random state, effects and donation. | Varies | 3 |
+| Crates | Find a crate by task. Inspect dependencies, feature gates, README and API links. Distinguish public libraries and contributor tools. | Varies | 2b |
+| Low-Level Bindings | Follow `mlir/stable_hlo_matmul.rs` from an MLIR context through StableHLO and PJRT to checked host values. Show which resources must outlive each call. | Varies | 4 |
+| API Reference | Choose the API for the displayed commit or a released package. Expose coverage, feature profile and the complete downloadable reference. | Varies | 2b |
 
-## 5. Architecture and extension points
+## 5. Architecture and extensibility
 
 Explain the architecture through the examples. In the training program, changing `Adam` leaves the layers and
 the differentiation call intact. Changing the array representation leaves the forward pass intact. In the
@@ -649,7 +650,7 @@ docs/
 │   ├── cases.toml
 │   ├── xor/
 │   │   ├── model.rs
-│   │   ├── built_in.rs
+│   │   ├── reference.rs
 │   │   ├── xla.rs
 │   │   └── output.txt
 │   └── <example>/
@@ -676,7 +677,7 @@ ending normalization and a final newline. Offer an explicit local synchronizatio
 ### Assemble, render and test
 
 1. **Assemble once.** Keep the XOR imports, types, functions and fixed input in `model.rs`. Combine it with
-   `built_in.rs` or `xla.rs`, each with one `main` and any extra imports. Group imports at the top. Both use
+   `reference.rs` or `xla.rs`, each with one `main` and any extra imports. Group imports at the top. Both use
    `ryft-optimizers` and disable the defaults of `ryft`. Only the second adds `features = ["xla"]`. Format the program
    with the workspace settings. Supply imports, feature gates, safety comments and fallible entry points.
 2. **Include the source.** Use [mdBook includes](https://rust-lang.github.io/mdBook/format/mdbook.html)
@@ -748,7 +749,8 @@ wordmarks, colors and typography, with a restrained theme that works in both lig
 
 ### Backend choices
 
-Use **Built-in arrays** as the initial choice and **XLA** as the second, with a shared `backend` key. Keep
+Use **Reference** (the built-in arrays) as the initial choice and **XLA** as the second, with a shared `backend`
+key. Give each choice a short note on hover and focus that says what the backend is and what to expect from it. Keep
 the problem statement, model and expected result visible above or alongside the choices. Switch the dependency
 entries, setup, readback and complete copy or download together. Keep a single presentation on pages that
 teach only one path. In particular, built-in tracing and interpretation do not require an XLA session.
@@ -931,9 +933,9 @@ when regeneration clears it.
 |---|---|---|
 | 0. Prove the workflow | Build a private prototype of the Introduction, Training a Network on XOR, The Kernel Language and Sessions and Platforms. Use the real XOR and signal programs, a nested API link, math, a diagram and both backend choices. | A clean checkout produces a usable preview under `/ryft/`. A deliberately broken example, feature, fragment and copy target each fail the intended check. Measure time, memory, disk, site size and the cost of a cold native build. |
 | 1. Establish the contracts | Land the example tool, documentation-mode fix, API profiles, crate overviews, package checks and CI without deployment. Correct misleading READMEs, native setup and contributor instructions. | Host and CPU consumers pass, both API artifacts build, the package inventory agrees with Cargo, every remaining example has an explicit check and only the documented generated warnings remain. |
-| 2a. First publication | Deliver the first 17 chapters, including the standalone XOR tutorial. Finish the root README and the lessons for core, kernels, XLA and optimizers. Publish the selected API, full download and contributor workflow. | A new reader can install, train XOR, explain an update, batch a calculation, compile and reuse a function and identify the actual device. All public navigation works. Enable Pages deployment. |
-| 2b. Complete the launch set | Add the eight remaining launch chapters and finish the README work for every package. Link module overviews to live guides. | The 25 chapters cover the first checkpoint round trip and the route from tracing to execution. Every README passes the teaching and consumer checks. |
-| 3. Core guides | Add 19 chapters on practical transforms, placement, compilation, references, debugging, training and related topics. | A reader can run the compiled loop, interrupt it, restore the saved state and reproduce the next update. The host kernel, cache and multi-device lessons have reproducible checks. |
+| 2a. First publication | Deliver the first 18 chapters, including the standalone XOR tutorial. Finish the root README and the lessons for core, kernels, XLA and optimizers. Publish the selected API, full download and contributor workflow. | A new reader can install, train XOR, explain an update, batch a calculation, compile and reuse a function and identify the actual device. All public navigation works. Enable Pages deployment. |
+| 2b. Complete the launch set | Add the eight remaining launch chapters and finish the README work for every package. Link module overviews to live guides. | The 26 chapters cover the first checkpoint round trip and the route from tracing to execution. Every README passes the teaching and consumer checks. |
+| 3. Core guides | Add 18 chapters on practical transforms, placement, compilation, references, debugging, training and related topics. | A reader can run the compiled loop, interrupt it, restore the saved state and reproduce the next update. The host kernel, cache and multi-device lessons have reproducible checks. |
 | 4. Advanced guides | Add 21 chapters, including the extension implementations, low-level bindings, distributed execution and qualified compiler paths. | Each published claim links to a public contract and evidence for the demonstrated target. Keep any unverified recipe out of the live navigation until its checks pass. |
 | 5. Releases | Run on each supported release line as soon as packages are ready, independently of the writing schedule. Verify the registry, version selector, downloads, docs.rs and rollback. | An empty project can follow the released installation page using registry packages and reach the matching version of each API. |
 

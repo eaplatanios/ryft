@@ -1,0 +1,209 @@
+# Training a Network on XOR
+
+Given two numbers, each either −1 or 1, predict 1 when their signs differ and −1 when they match. There are
+only four possible inputs, so you can check the entire result by eye, including the order of the predictions.
+
+This tutorial trains a two-layer network on that problem with Adam. It assumes you have run the
+[Introduction](../index.md) and know what a gradient is. You will see how the model's structure determines the
+structure of its gradients, follow one weight through its first update, and run the same loop on built-in arrays
+and with XLA.
+
+## The Problem
+
+Draw the four inputs on a square. The two examples with target 1 sit on one diagonal and the two with target −1 sit
+on the other:
+
+```text
+                 x₂
+                 │
+   target  1     │     target −1
+     (−1, 1)     │     (1, 1)
+                 │
+  ───────────────┼─────────────── x₁
+                 │
+     (−1, −1)    │     (1, −1)
+   target −1     │     target  1
+```
+
+A straight line cannot put both positive examples on one side and both negative examples on the other. A linear model
+predicts the sign of $w_1 x_1 + w_2 x_2 + b$, where $w_1$ and $w_2$ are its weights and $b$ is its bias. The two
+positive examples require
+
+$$ -w_1 + w_2 + b > 0 \qquad\text{and}\qquad w_1 - w_2 + b > 0 , $$
+
+and adding the two inequalities gives $b > 0$. The two negative examples require
+
+$$ -w_1 - w_2 + b < 0 \qquad\text{and}\qquad w_1 + w_2 + b < 0 , $$
+
+and adding those gives $b < 0$. No choice of weights satisfies both. The hidden layer in the model below gives it a
+non-linear way to combine its inputs.
+
+## Example
+
+The model, the loss and the training loop are the same on both backends. Pick the backend you want to run. Each
+choice has its own dependency entries and a complete program for `src/main.rs`. Start with the reference version
+if you have not built Ryft with XLA before.
+
+<div class="tabs" data-tabs-key="backend">
+
+### Reference
+
+The dependencies are `ryft` and `ryft-optimizers`. Setting `default-features = false` on `ryft` runs the example
+without XLA.
+
+```toml
+{{#include ../../generated/xor-reference.toml}}
+```
+
+```rust
+{{#include ../../examples/xor/model.rs:imports}}
+
+{{#include ../../examples/xor/model.rs:model}}
+
+{{#include ../../examples/xor/reference.rs:main}}
+```
+
+### XLA
+
+Add `features = ["xla"]` to the `ryft` dependency and keep the same optimizer dependency. The first build downloads
+a native library of about 160 MB unless a copy is already cached.
+
+```toml
+{{#include ../../generated/xor-xla.toml}}
+```
+
+The program adds one import and replaces `main`. `Linear`, `Mlp`, `loss` and `xor_problem` are unchanged.
+[What Changes with XLA](#what-changes-with-xla) explains the three places where `main` differs.
+
+```rust
+{{#include ../../examples/xor/xla.rs:imports}}
+{{#include ../../examples/xor/model.rs:imports}}
+
+{{#include ../../examples/xor/model.rs:model}}
+
+{{#include ../../examples/xor/xla.rs:main}}
+```
+
+</div>
+
+### What You Should See
+
+`cargo run` prints the same lines on both backends.
+
+```text
+{{#include ../../examples/xor/output.txt}}
+```
+
+Treat this as representative output. The program itself requires all four predictions to be within `0.01` of their
+targets. The loss shown at step 0 is the loss of the initial model, even though the line is printed after the first
+update. The predictions use the model after 200 updates. A displayed loss of `0.0000` can still be positive.
+
+`#[derive(Parameterized)]` lets Ryft visit all four arrays inside the two layers.
+[`value_and_gradient`](../api/ryft/struct.DifferentiationBuilder.html#method.value_and_gradient) returns both a
+scalar loss and an `Mlp` that holds the gradient for each of those arrays. Changing the forward function changes
+what Ryft differentiates. Adam uses these gradients together with the model and its running state.
+
+## How a Training Step Works
+
+### From Two Inputs to One Prediction
+
+This excerpt from the program is the forward pass of both layers:
+
+```rust
+{{#include ../../examples/xor/model.rs:forward}}
+```
+
+Each row of `inputs` is a different example. A bias has one entry per output feature and broadcasts across the four
+rows. With the initial weights, the first hidden value for the input `[-1, -1]` is
+$\tanh(-0.5 + 0.3 + 0) = \tanh(-0.2) \approx -0.197$. Changing the number of rows changes the batch size and leaves
+the layer parameters alone.
+
+| Expression | What happens | Result shape |
+|---|---|---|
+| `inputs` | Stack the four pairs of signs. | `[4, 2]` |
+| `hidden.forward`, then `tanh` | Multiply by `[2, 4]` weights, add `[4]` bias and apply the non-linearity. | `[4, 4]` |
+| `output.forward` | Multiply by `[4, 1]` weights and add `[1]` bias. | `[4, 1]` |
+| `loss` | Subtract `[4, 1]` targets, square each error and average over both axes. | `[]` |
+
+### From a Loss to the Next Model
+
+[`differentiate_at`](../api/ryft/fn.differentiate_at.html) selects the model as the value to differentiate with
+respect to. `with_captures` passes the inputs and targets to the calculation without asking for their gradients.
+These values can change across calls, and taking a capture does not make a value a compile-time constant.
+The clones let the program keep values that a consuming call or an arithmetic operator takes by value.
+
+```text
+model, inputs, targets  ──►  loss and gradients  ──►  loss for logging
+                                   │ gradients
+                                   ▼
+model, Adam state       ──►  optimizer.update   ──►  next Adam state
+                                   │ updates
+                                   ▼
+model                   ──►  apply_updates      ──►  next model
+```
+
+`optimizer.update` returns two values, the updates and the next state, and it changes neither the model nor the old
+state. `apply_updates` is the call that produces the next model. Carry both outputs of the step into the next
+iteration.
+
+### The First Adam Update
+
+Follow the weight `hidden.weights[0][0]`, which starts at 0.5. Adam keeps two running averages per parameter element,
+one of the gradient $g$ and one of its square. With decay rates $\beta_1$ and $\beta_2$, both averages start at zero,
+so after one step they are $m_1 = (1 - \beta_1)\,g$ and $v_1 = (1 - \beta_2)\,g^2$. Adam corrects that startup bias
+before using them.
+
+$$ \hat m_1 = \frac{m_1}{1 - \beta_1} = g \qquad\qquad \hat v_1 = \frac{v_1}{1 - \beta_2} = g^2 $$
+
+With learning rate $\alpha$ and a small constant $\epsilon$ for numerical stability, the first update is
+
+$$
+\Delta\theta = -\alpha\,\frac{\hat m_1}{\sqrt{\hat v_1} + \epsilon} = -\alpha\,\frac{g}{\lvert g \rvert + \epsilon} .
+$$
+
+On the first step every parameter with a nonzero gradient therefore moves by almost exactly the learning rate, in the
+direction opposite to its gradient. Here $\alpha = 0.05$ and Adam's default is $\epsilon = 10^{-8}$. To check the
+number, keep everything above `main` and replace `main` with this excerpt.
+
+```rust
+{{#include ../../examples/xor/first_update.rs:main}}
+```
+
+```text
+{{#include ../../examples/xor/first_update_output.txt}}
+```
+
+The gradient is 0.2016, the update is −0.05 and the weight moves from 0.5 to 0.45. The gradient of the output bias is
+exactly zero for this initial model, so that one parameter does not move on the first step.
+
+### Keep the State
+
+Initialize Adam once and carry its state. To see why, move `optimizer.initialize(&model)?` inside the loop so that
+every iteration starts from a fresh state. Each update is then a first update, and every parameter keeps moving by
+the full learning rate. The loss stalls near 0.0194, the predictions end at `[-0.929, 0.954, 0.739, -0.954]` and the
+final assertion fails.
+
+## What Changes with XLA
+
+The [XLA program](#xla) differs from the reference one in three places.
+
+- `Session::new()?` creates a session on the best available platform, and `session.place` transfers the whole
+  parameter structure and both data arrays to a device in one call. [Sessions and
+  Platforms](../xla/sessions-and-platforms.md) shows how to see which platform that was.
+- Adam initializes from the placed model, so its state lives on the same device.
+- The two calls to `copy_to_host` bring a loss and the predictions back so that Rust can print them. Reading a value
+  on the host waits for the device to finish computing it, so printing on every step would make the host wait on
+  every step.
+
+This program runs eagerly, which means that each XLA operation runs as the loop reaches it. Compiling the whole step
+into one function is the subject of a later guide.
+
+## Further Examples
+
+- The [MLP program](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/models/mlp.rs) writes one
+  generic training function and runs it on plain arrays and on array IR values. It uses its own 300-step gradient
+  descent loop.
+- The [optimizer crate](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) shows how to
+  change the update rule.
+- The API reference for [`Adam`](../api/ryft_optimizers/optimizers/adam/struct.Adam.html) and the
+  [`Parameterized`](../api/ryft/derive.Parameterized.html) derive defines the contracts this tutorial relies on.
