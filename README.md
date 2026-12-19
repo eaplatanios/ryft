@@ -18,71 +18,8 @@ CPU, GPU, TPU, etc. without needing a Python runtime.** Trait bounds tell the Ru
 function needs. Derive [`Parameterized`][macros-parameters] on a layer with `weight` and `bias` fields, and you can read
 its gradients as `gradients.weight` and `gradients.bias`.
 
-[Overview](#what-you-can-do-with-ryft) · [Example](#example) · [Feature Flags](#feature-flags) ·
+[Example](#example) · [Overview](#what-you-can-do-with-ryft) · [Feature Flags](#feature-flags) ·
 [Extending Ryft](#extending-ryft) · [Further Examples](#further-examples) · [Why "Ryft"?](#why-ryft)
-
-## What You Can Do with Ryft?
-
-Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA, optimizers, and checkpointing by default. You can also depend directly on
-the crates below.
-
-### Transform a Function
-
-Write a loss function for one training example. Differentiate it, then apply the gradient function to a batch to get one
-gradient per example. You can [run these transformations on CPU arrays][core-example] without XLA or trace the
-computation into a reusable program.
-
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-core`][ryft-core] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-macros`][ryft-macros]
-
-### Train and Run Models
-
-Load pretrained weights, tokenize a prompt, and generate text. To train a model, use an optimizer such as
-[Adam][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
-can resume training from a checkpoint.
-
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-models`][ryft-models] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-checkpoints`][ryft-checkpoints]
-
-### Compile for CPUs, GPUs and Other Accelerators
-
-Compile a training step with [XLA](https://openxla.org/xla). Batches with the same shapes and element types on the same
-device can [reuse the executable][xla-example]. You can also use Ryft's Rust bindings to [build a StableHLO
-program][stablehlo-matmul] in MLIR and run it through a PJRT device plugin.
-
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla`][ryft-xla] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mlir`][ryft-mlir] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-pjrt`][ryft-pjrt] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla-sys`][ryft-xla-sys]
-
-### Write Custom GPU Kernels
-
-Write a [kernel in Rust][kernel-example] with `#[kernel]` and check its results on the CPU. Compile supported kernels
-for NVIDIA GPUs with cuTile or the experimental Mosaic GPU compiler. Triton targets both NVIDIA and AMD GPUs. You can
-also launch existing kernels on your own CUDA or HIP stream.
-
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-kernels`][ryft-kernels] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-cuda`][ryft-cuda] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mosaic`][ryft-mosaic] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-triton`][ryft-triton] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-rocm`][ryft-rocm]
 
 ## Example
 
@@ -155,6 +92,79 @@ as a separate signal. The second stacks the scalar results into a vector. Becaus
 call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
 element type on the same device can [reuse the compiled code][xla-example].
 
+## What You Can Do with Ryft?
+
+Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
+transformations, and macros. It enables XLA, optimizers, and checkpointing by default. You can also depend directly on
+the published crates below.
+
+### Transform a Function
+
+Write a loss function for one training example. Differentiate it, then apply the gradient function to a batch to get one
+gradient per example. You can [run these transformations on CPU arrays][core-example] without XLA or trace the
+computation into a reusable program.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-core`][ryft-core] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-macros`][ryft-macros]
+
+### Train and Run Models
+
+Load pretrained weights, tokenize a prompt, and generate text. To train a model, use an optimizer such as
+[AdamW][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
+can resume training from a checkpoint.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-models`][ryft-models] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-checkpoints`][ryft-checkpoints]
+
+### Compile for CPUs, GPUs and Other Accelerators
+
+Compile a training step with [XLA](https://openxla.org/xla). Batches with the same shapes and element types on the same
+device can [reuse the executable][xla-example]. You can also use Ryft's Rust bindings to [build a StableHLO
+program][stablehlo-matmul] in MLIR and run it through a PJRT device plugin.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla`][ryft-xla] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mlir`][ryft-mlir] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-pjrt`][ryft-pjrt] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-xla-sys`][ryft-xla-sys]
+
+### Write Custom GPU Kernels
+
+Write a [kernel in Rust][kernel-example] with `#[kernel]` and check its results on the CPU. Compile supported kernels
+for NVIDIA GPUs with cuTile or the experimental Mosaic GPU compiler. Triton targets both NVIDIA and AMD GPUs. You can
+also launch existing kernels on your own CUDA or HIP stream.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-kernels`][ryft-kernels] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-cuda`][ryft-cuda] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-mosaic`][ryft-mosaic] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-triton`][ryft-triton] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-rocm`][ryft-rocm]
+
+### Tools in the Repository
+
+Two unpublished crates run only from a checkout of the [Ryft repository](https://github.com/eaplatanios/ryft). Use them
+to run a training step, measure how long a decoder takes to produce its next token, benchmark compilation and dispatch,
+or test compiled GPU kernels against the host interpreter.
+
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-experiments.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-experiments`][experiments] ·
+[`ryft-experimental`][experimental]
+
 ## Feature Flags
 
 The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports the core
@@ -204,11 +214,13 @@ rules][xla-accelerators].
 
 - The [multilayer perceptron][mlp] learns XOR by differentiating a loss with respect to the model parameters. Its
   `parity` mode compares the losses and predictions for arrays and array IR values on each backend.
+- The [batched tracing example][core-batched-tracing] traces `energy` inside `batch` and prints the program that the
+  batching rule records.
 - The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
 - The [Inkling 2 import example][inkling-2-import] checks the text decoder of an Inkling 2 Mini or Small release
   against its pinned file sizes and digests. Download the release first and pass the directory that contains its
   configuration files, index and shards.
-- The [optimizer example][optimizer-example] uses Adam to minimize a quadratic with a known solution.
+- The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
 - The [optimizer composition example][optimizer-composition] averages two batches of gradients, clips their global norm
   and decays only the weight. It needs only host arrays.
 - The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
@@ -236,9 +248,11 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 
 [checkpoint-recovery]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/recovery.rs
 [checkpoint-timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
+[core-batched-tracing]: https://docs.rs/crate/ryft/latest/source/examples/core/batched_tracing.rs
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
+[experimental]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [inkling-2-import]: https://docs.rs/crate/ryft/latest/source/examples/models/inkling_2_import.rs

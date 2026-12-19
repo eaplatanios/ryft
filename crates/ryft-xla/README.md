@@ -218,8 +218,8 @@ Calling a [portable kernel][kernel-example] with XLA tracers stages its native c
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
 The ordinary forward pass still runs the kernel.
 
-Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and [native
-libraries][xla-sys-example]. It runs on the host without a GPU and prints the differentiated program.
+Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
+[native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
 
 The [example][example] defines a scalar kernel called `square`. This excerpt supplies a Jacobian-vector product (JVP)
 rule that returns both the value `x²` and the directional derivative `2 × x × dx`.
@@ -251,7 +251,8 @@ let function = composite(|x: ArrayTracer| square(&x))
 ```
 
 Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
-outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication.
+outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication. The example
+batches this composite over three samples and prints the program.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
@@ -353,7 +354,7 @@ execution separately from transfers and readback.
 Run `cargo run -p ryft --example kernels_selection` from the workspace. The [CPU example][selection-example] uses
 `binder.contract(...)` to give three ways of doubling a vector the same `KernelContract`. Both kernels produce
 `[-6, 0, 4]` for `[-3, 0, 2]` in the host interpreter. Why does the tuner choose ordinary XLA addition? The report shows
-that the session lacks a compiler binding for either kernel. Both subsequent submissions reuse the executable for the
+that the session lacks a compiler binding for either kernel. Every subsequent submission reuses the executable for the
 addition.
 
 For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary computation and
@@ -393,9 +394,9 @@ execution error ends the search without retrying a write. A numerical mismatch e
 
 ### Uploading Inputs for a Prepared Kernel
 
-For fresh host arrays, pass `PreparedKernel::submit_host` to `selected.submit`. These snippets use the catalog,
-contract, input and expected output from the [CPU example][selection-example]. Each request asks for generation 1 and
-one active work item.
+For fresh host arrays, pass `PreparedKernel::submit_host` to `selected.submit`. These lines come from the `main` of
+the [CPU example][selection-example], which defines the catalog, contract, input and expected output. Each request asks
+for generation 1 and one active work item.
 
 ```rust
 let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
@@ -403,9 +404,9 @@ let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?
 assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
 ```
 
-XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
-starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the first
-error in input order.
+Ryft queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
+starts only after every upload succeeds. If an upload fails, Ryft waits for all submitted transfers and reports the
+first error in input order.
 
 If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
 directly to its program. Cloning these handles reuses the buffers without another host transfer.

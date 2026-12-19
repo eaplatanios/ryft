@@ -1,7 +1,7 @@
 //! A [`CheckpointPath`] tells Ryft where to find a checkpoint and which [`FileSystem`] to use. Paths you derive with
 //! [`CheckpointPath::join`] share the original path's file system and [`CheckpointOperationContext`].
 //!
-//! Functions that accept `impl Into<CheckpointPath>` use the shared [`LocalFileSystem`] when you pass a borrowed
+//! Functions that accept `impl Into<CheckpointPath>` use the shared [`struct@LocalFileSystem`] when you pass a borrowed
 //! [`Path`], a [`PathBuf`] or a string slice. For S3, Google Cloud Storage or Azure Blob Storage, enable `object-store`
 //! on `ryft-checkpoints` and wrap a store from the [`object_store`](https://docs.rs/object_store) crate in an
 //! `ObjectStoreFileSystem`. Pass that file system in an [`Arc`] to [`CheckpointPath::new`].
@@ -61,7 +61,7 @@ pub mod local;
 #[cfg(feature = "object-store")]
 pub mod objects;
 
-pub use local::LocalFileSystem;
+pub use local::{LocalFileSynchronization, LocalFileSystem};
 
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
@@ -232,7 +232,9 @@ pub trait FileSystem: Debug + Send + Sync {
     fn remove(&self, path: &Path) -> Result<(), CheckpointError>;
 
     /// Moves a file or a directory tree from `from` to a new path `to`. The destination must be absent. If
-    /// [`Self::supports_atomic_renames`] returns `false`, readers may see a partial move.
+    /// [`Self::supports_atomic_renames`] returns `false`, readers may see a partial move. Even an atomic rename can
+    /// return an error after the move if [directory synchronization](LocalFileSynchronization::FilesAndDirectories)
+    /// fails.
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError>;
 
     /// Reads the whole file at `path`.
@@ -293,8 +295,8 @@ pub trait FileSystem: Debug + Send + Sync {
 
     /// Atomically publishes a small metadata file if its current bytes equal `expected`. Pass [`None`] to require
     /// that the file does not exist. Competing writers must all use this function to publish a new generation.
-    /// [`LocalFileSystem`] reserves sibling names ending in `.ryft-lock` and `.ryft-pending`. Each writer locks
-    /// the same empty, writable file and can reclaim an interrupted staging file. Leave the lock file in place
+    /// [`struct@LocalFileSystem`] reserves sibling names ending in `.ryft-lock` and `.ryft-pending`. Each writer
+    /// locks the same empty, writable file and can reclaim an interrupted staging file. Leave the lock file in place
     /// for the lifetime of the record, including between updates.
     ///
     /// # Errors
@@ -412,8 +414,9 @@ impl Seek for FileReader {
 /// before publishing the checkpoint. Even after [`Write::flush`], the object store writer keeps the final part buffered
 /// until you finish the upload. Dropping an unfinished writer can leave a partial local file or discard an upload.
 pub trait FileWriter: Send + Write {
-    /// Consumes the writer and completes its writes. Local writers flush and synchronize the file. Object store writers
-    /// publish the buffered object or complete the multipart upload.
+    /// Consumes the writer and completes its writes. Local writers flush the file and apply the configured
+    /// [synchronization policy](LocalFileSynchronization). Object store writers publish the buffered object
+    /// or complete the multipart upload.
     ///
     /// # Errors
     ///
@@ -452,7 +455,7 @@ impl CheckpointPath {
         Self { filesystem, path: path.into(), context: CheckpointOperationContext::detached() }
     }
 
-    /// Pairs `path` with the same [`LocalFileSystem`] that local path conversions use.
+    /// Pairs `path` with the same [`struct@LocalFileSystem`] that local path conversions use.
     #[inline]
     pub fn local<P: Into<PathBuf>>(path: P) -> Self {
         Self::new(LOCAL_FILE_SYSTEM.clone(), path)
@@ -1424,7 +1427,10 @@ mod tests {
         assert_ne!(path, CheckpointPath::new(filesystem, "root/2"));
         assert_eq!(CheckpointPath::from(&path), path);
         assert_eq!(path.to_string(), "root/1");
-        assert_eq!(format!("{path:?}"), r#"CheckpointPath { filesystem: LocalFileSystem, path: "root/1" }"#);
+        assert_eq!(
+            format!("{path:?}"),
+            r#"CheckpointPath { filesystem: LocalFileSystem { synchronization: Files }, path: "root/1" }"#,
+        );
     }
 
     #[test]

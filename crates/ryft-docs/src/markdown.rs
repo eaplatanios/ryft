@@ -4,10 +4,12 @@
 //! chapter list of `SUMMARY.md`, mdBook include directives and the placeholder of an unwritten chapter. Setext headings
 //! and indented code blocks are not recognized, because neither the guide nor the READMEs use them for code.
 
+use std::collections::BTreeSet;
+
 use crate::Error;
 
 /// The whole body of a chapter that is planned and not written yet. `SUMMARY.md` lists such a chapter so that the
-/// sidebar shows the planned structure.
+/// sidebar of a preview shows the planned structure. A publication build leaves it out.
 pub(crate) const PLACEHOLDER: &str = "TODO(eaplatanios): Write this.";
 
 /// The most spaces that may indent a fence or a heading. CommonMark reads a line indented by four or more spaces as
@@ -240,6 +242,62 @@ pub(crate) fn summary_chapters(summary: &str) -> Vec<String> {
         }
     }
     chapters
+}
+
+/// Returns `summary` without the lines of the chapters in `left_out`, which are paths as [`summary_chapters`] returns
+/// them, and without each part title that no text follows any longer. Runs of blank lines become one blank line.
+///
+/// The first line of text is the title of the summary when it is a heading, and it always stays.
+///
+/// # Errors
+///
+/// Fails when a chapter that stays is nested under a chapter that is left out, because mdBook would then attach it to
+/// another parent or reject the summary.
+pub(crate) fn publication_summary(summary: &str, left_out: &BTreeSet<&str>) -> Result<String, Error> {
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let mut kept = Vec::new();
+    let mut removed_parent: Option<(usize, String)> = None;
+    for line in summary.lines() {
+        let chapter = summary_chapters(line).into_iter().next();
+        let is_left_out = chapter.as_deref().is_some_and(|chapter| left_out.contains(chapter));
+        if !line.trim().is_empty()
+            && let Some((parent_indentation, parent)) = &removed_parent
+        {
+            if indentation(line) <= *parent_indentation {
+                removed_parent = None;
+            } else if let Some(chapter) = chapter.as_deref().filter(|_| !is_left_out) {
+                return Err(Error::check(format!(
+                    "`SUMMARY.md` nests `{chapter}`, which is published, under `{parent}`, which is left out",
+                )));
+            }
+        }
+        if is_left_out {
+            if removed_parent.is_none() {
+                removed_parent = chapter.map(|chapter| (indentation(line), chapter));
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+
+    // mdBook would read the first part title as the title of the summary if that title were gone.
+    let is_title = |line: &str| line.starts_with("# ");
+    let summary_title = kept.iter().position(|line| !line.trim().is_empty());
+    let mut lines: Vec<&str> = Vec::new();
+    for (index, line) in kept.iter().enumerate() {
+        let mut part = kept[index + 1..].iter().take_while(|line| !is_title(line));
+        if is_title(line) && Some(index) != summary_title && part.all(|line| line.trim().is_empty()) {
+            continue;
+        }
+        if line.trim().is_empty() && lines.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    Ok(lines.join("\n") + "\n")
 }
 
 /// Returns the number of columns of a line as the book shows it, counting each character as one column.
@@ -563,6 +621,80 @@ let format = format!(\"{{}}\");
     fn test_summary_chapters() {
         let summary = "# Summary\n\n[Introduction](index.md)\n\n- [XOR](training/xor.md)\n- [Part](a.md#part)\n";
         assert_eq!(summary_chapters(summary), ["index.md", "training/xor.md"]);
+    }
+
+    #[test]
+    fn test_publication_summary() {
+        let summary = "\
+# Summary
+
+[Introduction](index.md)
+
+# Getting Started
+
+- [Installation](getting-started/installation.md)
+- [Quickstart](getting-started/quickstart.md)
+
+# Arrays
+
+- [Creating Arrays](arrays/creating-arrays.md)
+  - [From Buffers](arrays/from-buffers.md)
+
+# Reference
+
+- [API Reference](reference/api-reference.md)
+";
+        assert_eq!(publication_summary(summary, &BTreeSet::new()).unwrap(), summary);
+
+        // A part that loses every chapter loses its title, in the middle and at the end. A nested chapter goes with its
+        // parent when both are left out.
+        let left_out = BTreeSet::from([
+            "getting-started/quickstart.md",
+            "arrays/creating-arrays.md",
+            "arrays/from-buffers.md",
+            "reference/api-reference.md",
+        ]);
+        assert_eq!(
+            publication_summary(summary, &left_out).unwrap(),
+            "# Summary\n\n[Introduction](index.md)\n\n# Getting Started\n\n\
+             - [Installation](getting-started/installation.md)\n",
+        );
+
+        // A nested chapter alone is left out without its parent.
+        assert_eq!(
+            publication_summary(summary, &BTreeSet::from(["arrays/from-buffers.md", "reference/api-reference.md"]))
+                .unwrap(),
+            "# Summary\n\n[Introduction](index.md)\n\n# Getting Started\n\n\
+             - [Installation](getting-started/installation.md)\n- [Quickstart](getting-started/quickstart.md)\n\n\
+             # Arrays\n\n- [Creating Arrays](arrays/creating-arrays.md)\n",
+        );
+    }
+
+    #[test]
+    fn test_publication_summary_title() {
+        // The title of the summary stays although no chapter follows it before the first part.
+        let summary = "# Summary\n\n# First\n\n- [One](one.md)\n\n# Second\n\n- [Two](two.md)\n";
+        assert_eq!(
+            publication_summary(summary, &BTreeSet::from(["one.md"])).unwrap(),
+            "# Summary\n\n# Second\n\n- [Two](two.md)\n",
+        );
+        assert_eq!(publication_summary(summary, &BTreeSet::from(["one.md", "two.md"])).unwrap(), "# Summary\n");
+    }
+
+    #[test]
+    fn test_publication_summary_published_child() {
+        let summary = "- [Parent](parent.md)\n\n  - [Child](parent/child.md)\n- [Other](other.md)\n";
+        assert!(matches!(
+            publication_summary(summary, &BTreeSet::from(["parent.md"])),
+            Err(Error::Check { message }) if message == "`SUMMARY.md` nests `parent/child.md`, which is published, \
+                under `parent.md`, which is left out",
+        ));
+
+        // A chapter at the level of a chapter that is left out is not nested under it.
+        assert_eq!(
+            publication_summary(summary, &BTreeSet::from(["parent.md", "parent/child.md"])).unwrap(),
+            "- [Other](other.md)\n",
+        );
     }
 
     #[test]

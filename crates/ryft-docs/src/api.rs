@@ -1,17 +1,23 @@
-//! The `check api` command, which builds and checks the API reference.
+//! The `check api` command, which builds and checks the API reference, and the API reference of a built site.
 //!
 //! `check api` reads the reviewed feature profile in `docs/api.toml` and compares it with the public library set that
 //! `cargo metadata` reports. It then builds each rustdoc artifact with one Cargo invocation in its own target
 //! directory, so that rustdoc writes coherent navigation, search and implementor indexes. It checks the warnings, the
 //! crate directories, the search index, the links that rustdoc could not place and representative feature-gated pages
-//! of each artifact, measures its size and writes a manifest beside it. Finally, it packages the publishable crates and
-//! compares the files that each archive must carry with their sources.
+//! of each artifact, measures its size and writes a manifest beside it. It packages a complete artifact that passed
+//! as the archive that the site offers as a download. Finally, it packages the publishable crates and compares the
+//! files that each archive must carry with their sources.
+//!
+//! `build --api` calls [`add_reference`], which puts the Pages artifact under `api/` of the site with an entry page.
+//! It takes the artifact that `check api` left in the work directory when that artifact was checked and built from the
+//! same sources, and builds it otherwise, so that the site carries exactly the pages that were checked.
 //!
 //! `main` calls [`rustdoc_wrapper`] first, because `check api` runs this executable as Cargo's rustdoc.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter, Write as _};
+use std::hash::{DefaultHasher, Hasher as _};
 use std::io::{self, Read as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -21,10 +27,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::book::{SITE_DIRECTORY, SITE_PREFIX};
+
+use crate::html::encode;
 use crate::process::{Measurement, directory_bytes, run, tail};
 use crate::{
-    Error, Metadata, MetadataPackage, Options, Repository, files_under, group_digits, remove_tree, write_json,
+    Error, Metadata, MetadataPackage, Options, Repository, copy_tree, files_under, group_digits, remove_tree,
+    write_json,
 };
+
+#[cfg(test)]
+use crate::html::Page;
 
 /// The rustdoc lints that the profile must deny in both artifacts.
 const REQUIRED_DENIED_LINTS: [&str; 3] =
@@ -52,8 +64,30 @@ const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// dependencies were not documented in time breaks thousands of links.
 const NAMED_BROKEN_LINKS: usize = 5;
 
+/// The facade package, which the guide's programs import and the entry page of a reference therefore lists first.
+const FACADE_PACKAGE: &str = "ryft";
+
+/// The Git pathspecs of the guide's own files. No documented crate reads them, so their uncommitted changes leave an
+/// artifact as it is, and a contributor who edits a chapter keeps the Pages artifact that is already built.
+const GUIDE_PATHS: [&str; 5] = ["docs/src", "docs/examples", "docs/theme", "docs/book.toml", "docs/publication.toml"];
+
+/// The file that holds the manifest of an artifact, beside the artifact's target directory and at the root of the
+/// complete reference archive.
+const MANIFEST_FILE: &str = "manifest.json";
+
+/// The command that builds the complete reference in a checkout, as the entry page of the Pages artifact gives it.
+const COMPLETE_REFERENCE_COMMAND: &str =
+    "cargo run --locked -p ryft-docs -- check api --artifact complete --skip-packages";
+
+/// The tag of the documentation prerelease that carries the complete reference archive of each published commit. The
+/// deployment workflow in `.github/workflows/docs.yaml` attaches the archives to this tag, so change both together.
+const REFERENCE_RELEASE_TAG: &str = "documentation";
+
+/// The size that a release asset must stay under. GitHub requires each file of a release to be smaller than 2 GiB.
+const RELEASE_ASSET_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// The two rustdoc artifacts that `check api` builds from the same profile.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Artifact {
     /// The libraries whose profile entry sets `pages = true`, meant to be published at `/ryft/api/` beside the book.
@@ -90,8 +124,8 @@ impl Artifact {
 }
 
 /// Runs `check api`, which compares `docs/api.toml` with the workspace, builds the selected rustdoc artifacts in
-/// isolated directories, checks their warnings, crates, gated pages, search indexes, broken links and sizes, and checks
-/// the package archives.
+/// isolated directories, checks their warnings, crates, gated pages, search indexes, broken links and sizes, packages
+/// the complete artifact as a download and checks the package archives.
 pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Error> {
     /// The `--report` contents of `check api`.
     #[derive(Serialize)]
@@ -105,19 +139,15 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
         /// The bytes of the built book, or `None` when the work directory holds no built site.
         book_bytes: Option<u64>,
 
+        /// The archive of the complete artifact, or `None` when that artifact was not built or did not pass.
+        archive: Option<ReferenceArchive>,
+
         /// What the package check found for each archive.
         packages: Vec<PackageResult>,
     }
 
     let profile = Profile::load(repository)?;
     let metadata = repository.metadata()?;
-    let problems = profile.compare(metadata);
-    if !problems.is_empty() {
-        return Err(Error::check(format!(
-            "`docs/api.toml` does not match the workspace:\n  {}",
-            problems.join("\n  ")
-        )));
-    }
     println!("  ok  `docs/api.toml` lists the {} public libraries and their features", profile.packages.len());
 
     let work_directory = options.work_directory(repository)?;
@@ -139,10 +169,10 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
             &directory,
             &mut measurements,
         ) {
-            Ok((manifest, problems)) => {
-                write_json(&directory.join("manifest.json"), &manifest)?;
-                print_artifact(&manifest, &directory, &problems);
-                failures.extend(problems.into_iter().map(|problem| format!("{} artifact: {problem}", artifact.name())));
+            Ok(manifest) => {
+                print_artifact(&manifest, &directory);
+                let problems = manifest.problems.iter();
+                failures.extend(problems.map(|problem| format!("{} artifact: {problem}", artifact.name())));
                 manifests.push(manifest);
             }
             Err(error) => {
@@ -154,7 +184,7 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     }
 
     // The budget covers what Pages serves, which is the Pages artifact and the book. The book counts only when a built
-    // site is in the work directory, and then without the `api/` subset that `build --api` adds.
+    // site is in the work directory, and then without the copy of the Pages artifact that `build --api` adds.
     let book = work_directory.join(SITE_DIRECTORY).join(SITE_PREFIX);
     let book_bytes = if book.is_dir() { Some(measure_book(&book)?) } else { None };
     if let Some(pages) = manifests.iter().find(|manifest| manifest.artifact == Artifact::Pages) {
@@ -169,6 +199,31 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
                 book_description(book_bytes),
                 group_digits(profile.budget_bytes),
             ),
+        }
+    }
+
+    // Only a complete artifact that passed its checks is offered as a download.
+    let mut archive = None;
+    if let Some(complete) = manifests.iter().find(|manifest| manifest.artifact == Artifact::Complete) {
+        if complete.problems.is_empty() {
+            let directory = work.join(Artifact::Complete.name());
+            match package_reference(repository, options, &profile, complete, &directory, &work.join("archive")) {
+                Ok(packaged) => {
+                    println!(
+                        "  ok  complete reference archive: {} bytes, SHA-256 {}, at {}",
+                        group_digits(packaged.bytes),
+                        packaged.sha256,
+                        packaged.archive.display(),
+                    );
+                    archive = Some(packaged);
+                }
+                Err(error) => {
+                    println!("  FAILED  complete reference archive: {error}");
+                    failures.push(format!("complete reference archive: {error}"));
+                }
+            }
+        } else {
+            println!("  --  the complete artifact did not pass, so it is not packaged as a download");
         }
     }
 
@@ -199,13 +254,78 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
         }
     }
 
-    options.write_report(&ApiReport { commands: measurements, artifacts: manifests, book_bytes, packages })?;
+    options.write_report(&ApiReport { commands: measurements, artifacts: manifests, book_bytes, archive, packages })?;
     if failures.is_empty() {
         Ok(())
     } else {
         let count = if failures.len() == 1 { "1 problem".to_string() } else { format!("{} problems", failures.len()) };
         Err(Error::check(format!("`check api` found {count}:\n  {}", failures.join("\n  "))))
     }
+}
+
+/// Puts the Pages artifact at `destination`, which is `api/` of a built site, with an entry page, and returns the most
+/// bytes that the whole site may hold.
+///
+/// The artifact is the one that `check api` left in the work directory, provided that its manifest records no problem
+/// and the commit, uncommitted changes to the documented sources, toolchain, target, packages and features that the
+/// sources have now. Otherwise this builds and checks the artifact as `check api` does, and fails when it has a
+/// problem, so that a site never carries pages that were not checked. A publication build also offers the complete
+/// reference archive of the same commit on the entry page.
+pub(crate) fn add_reference(
+    repository: &Repository,
+    options: &Options,
+    destination: &Path,
+    measurements: &mut Vec<Measurement>,
+) -> Result<u64, Error> {
+    let profile = Profile::load(repository)?;
+    let metadata = repository.metadata()?;
+    let environment = BuildEnvironment::detect(repository, options)?;
+    let directory = options.work_directory(repository)?.join("api").join(Artifact::Pages.name());
+    let documentation = directory.join("target").join("doc");
+    let packages = profile.packages.iter().filter(|package| Artifact::Pages.includes(package)).collect::<Vec<_>>();
+    let mut reusable = None;
+    let mut reason = "the work directory holds no manifest of an earlier build that this tool can read".to_string();
+    if let Some(manifest) = Manifest::read(&directory)? {
+        match manifest.mismatch(Artifact::Pages, &environment, &packages, &documentation)? {
+            Some(mismatch) => reason = mismatch,
+            None => reusable = Some(manifest),
+        }
+    }
+    let manifest = match reusable {
+        Some(manifest) => {
+            println!("  ok  the Pages artifact that `check api` built documents these sources, so it is reused");
+            manifest
+        }
+        None => {
+            println!("  --  building the Pages artifact, because {reason}");
+            let manifest = build_artifact(
+                repository,
+                options,
+                &profile,
+                metadata,
+                &environment,
+                Artifact::Pages,
+                &directory,
+                measurements,
+            )?;
+            print_artifact(&manifest, &directory);
+            if !manifest.problems.is_empty() {
+                return Err(Error::check(format!(
+                    "the Pages artifact did not pass its checks:\n  {}",
+                    manifest.problems.join("\n  "),
+                )));
+            }
+            manifest
+        }
+    };
+
+    remove_tree(destination)?;
+    copy_tree(&documentation, destination)?;
+    let download = options.publish().then(|| archive_url(&archive_stem(&manifest)));
+    let index = destination.join("index.html");
+    let page = index_page(repository, &profile, metadata, &manifest, download.as_deref());
+    std::fs::write(&index, page).map_err(Error::io(&index))?;
+    Ok(profile.budget_bytes)
 }
 
 /// Runs rustdoc on behalf of Cargo when `check api` names this tool as its rustdoc, and returns the exit code to end
@@ -273,11 +393,20 @@ struct Profile {
 }
 
 impl Profile {
-    /// Reads and validates `docs/api.toml`.
+    /// Reads and validates `docs/api.toml`, and requires that it lists the public libraries of the workspace and only
+    /// features that they have.
     fn load(repository: &Repository) -> Result<Self, Error> {
         let path = repository.docs().join("api.toml");
         let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
-        Self::parse(&text)
+        let profile = Self::parse(&text)?;
+        let problems = profile.compare(repository.metadata()?);
+        if !problems.is_empty() {
+            return Err(Error::check(format!(
+                "`docs/api.toml` does not match the workspace:\n  {}",
+                problems.join("\n  ")
+            )));
+        }
+        Ok(profile)
     }
 
     /// Parses a profile and checks what it can check without the workspace.
@@ -300,6 +429,21 @@ impl Profile {
                 if !features.insert(feature) {
                     problems.push(format!("package `{}` lists feature `{feature}` twice", package.name));
                 }
+            }
+            match (&package.reason, package.pages) {
+                (Some(_), true) => problems.push(format!(
+                    "package `{}` gives a `reason`, which only a package with `pages = false` takes",
+                    package.name,
+                )),
+                (Some(reason), false) if reason.trim().is_empty() => {
+                    problems.push(format!("package `{}` gives an empty `reason`", package.name))
+                }
+                (None, false) => problems.push(format!(
+                    "package `{}` has `pages = false` and gives no `reason`, which the entry page of the API \
+                     reference shows",
+                    package.name,
+                )),
+                _ => {}
             }
             let texts = package.gated_texts.iter().map(|text| &text.page);
             for page in package.gated_pages.iter().chain(texts) {
@@ -405,6 +549,10 @@ struct ProfilePackage {
     /// Whether the Pages artifact documents the package's own target. The complete artifact always does.
     pages: bool,
 
+    /// Why the Pages artifact leaves the package out, as a sentence that the entry page of the API reference shows.
+    /// A package with `pages = false` gives one, and no other package does.
+    reason: Option<String>,
+
     /// The pages of the rustdoc output that exist only with the profile's features.
     #[serde(default)]
     gated_pages: Vec<String>,
@@ -502,13 +650,17 @@ impl ArtifactSelection {
     }
 }
 
-/// The facts about the build that every manifest records.
+/// The facts about the build that every manifest records, and whether the working tree differs from `HEAD`.
 struct BuildEnvironment {
     /// The commit of `HEAD`.
     commit: String,
 
-    /// Whether the working tree differs from `HEAD`.
+    /// Whether the working tree differs from `HEAD` anywhere, which decides how `cargo package` runs.
     dirty: bool,
+
+    /// A fingerprint of the uncommitted changes that an artifact can show, or `None` when the documented sources are
+    /// those of `commit`. Changes to [`GUIDE_PATHS`] do not count.
+    source_changes: Option<String>,
 
     /// The release of the pinned toolchain.
     toolchain: String,
@@ -518,14 +670,10 @@ struct BuildEnvironment {
 }
 
 impl BuildEnvironment {
-    /// Reads the commit, whether the working tree differs from it, and the pinned toolchain and its host target.
+    /// Reads the commit, how the working tree differs from it, and the pinned toolchain and its host target.
     fn detect(repository: &Repository, options: &Options) -> Result<Self, Error> {
-        let mut command = Command::new("git");
-        command.args(["status", "--porcelain"]).current_dir(repository.root());
-        let (code, status, stderr) = run(&mut command, options.timeout(), None)?;
-        if code != 0 {
-            return Err(Error::check(format!("`git status` failed:\n{stderr}")));
-        }
+        let dirty = repository.is_dirty()?;
+        let source_changes = if dirty { source_changes(repository, options)? } else { None };
         let mut command = Command::new("rustc");
         command.arg("-vV").current_dir(repository.root());
         repository.apply_toolchain(&mut command)?;
@@ -543,15 +691,20 @@ impl BuildEnvironment {
         };
         Ok(Self {
             commit: repository.revision()?.to_string(),
-            dirty: !status.trim().is_empty(),
+            dirty,
+            source_changes,
             toolchain: field("release:")?,
             target: field("host:")?,
         })
     }
 }
 
-/// The manifest written beside each artifact, also included in the `--report` file.
-#[derive(Serialize)]
+/// The manifest written beside each artifact, whose documentation is in `target/doc` beside it. The `--report` file
+/// and the complete reference archive include it.
+///
+/// It names no path, so that it reads the same in the work directory and in a downloaded archive.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     /// The artifact that the manifest describes.
     artifact: Artifact,
@@ -559,17 +712,15 @@ struct Manifest {
     /// The commit of `HEAD` when the artifact was built.
     commit: String,
 
-    /// Whether the working tree differed from `HEAD`.
-    dirty: bool,
+    /// A fingerprint of the uncommitted changes to the documented sources when the artifact was built, or `None` when
+    /// the artifact documents exactly `commit`.
+    source_changes: Option<String>,
 
     /// The release of the pinned toolchain.
     toolchain: String,
 
     /// The host target of the pinned toolchain.
     target: String,
-
-    /// The absolute path of the artifact's `target/doc` directory.
-    documentation: PathBuf,
 
     /// The documented packages.
     packages: Vec<ManifestPackage>,
@@ -582,10 +733,71 @@ struct Manifest {
 
     /// The distinct warnings that the build reported.
     warnings: Vec<Warning>,
+
+    /// The problems that the checks found. Only an artifact without problems is put into a site or an archive.
+    problems: Vec<String>,
+}
+
+impl Manifest {
+    /// Reads the manifest of the artifact in `directory`. Returns `None` when the directory holds no manifest, or one
+    /// that an earlier version of this tool wrote in another form.
+    fn read(directory: &Path) -> Result<Option<Self>, Error> {
+        let path = directory.join(MANIFEST_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(serde_json::from_str(&text).ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(&path)(error)),
+        }
+    }
+
+    /// Returns why the artifact that this manifest describes cannot stand for a new build of `artifact`, or `None`
+    /// when it can.
+    ///
+    /// It can when its checks found no problem, when it records the commit, uncommitted source changes, toolchain and
+    /// target of `environment` and the profile features of `packages`, which are the packages that `artifact`
+    /// documents now, and when `documentation` still holds the bytes that were measured.
+    fn mismatch(
+        &self,
+        artifact: Artifact,
+        environment: &BuildEnvironment,
+        packages: &[&ProfilePackage],
+        documentation: &Path,
+    ) -> Result<Option<String>, Error> {
+        let recorded = self.packages.iter().map(|package| (&package.name, &package.profile_features));
+        let reason = if self.artifact != artifact {
+            Some(format!("the manifest in its directory describes the {} artifact", self.artifact.name()))
+        } else if !self.problems.is_empty() {
+            Some("the checks of the earlier build found problems".to_string())
+        } else if self.commit != environment.commit {
+            Some(format!("the earlier build documents commit {} and `HEAD` is {}", self.commit, environment.commit))
+        } else if self.source_changes != environment.source_changes {
+            Some("the uncommitted changes to the documented sources differ from those of the earlier build".to_string())
+        } else if (&self.toolchain, &self.target) != (&environment.toolchain, &environment.target) {
+            Some(format!(
+                "the earlier build used Rust {} for {} and the pinned toolchain is Rust {} for {}",
+                self.toolchain, self.target, environment.toolchain, environment.target,
+            ))
+        } else if !recorded.eq(packages.iter().map(|package| (&package.name, &package.features))) {
+            Some("the packages and features of the earlier build differ from `docs/api.toml`".to_string())
+        } else if !documentation.is_dir() {
+            Some("the documentation of the earlier build is gone".to_string())
+        } else {
+            let (bytes, _) = directory_bytes(documentation)?;
+            (bytes != self.bytes).then(|| {
+                format!(
+                    "the documentation of the earlier build holds {} bytes and its manifest records {}",
+                    group_digits(bytes),
+                    group_digits(self.bytes),
+                )
+            })
+        };
+        Ok(reason)
+    }
 }
 
 /// A documented package with the features of its profile and the features that Cargo resolved for it.
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestPackage {
     /// The package name.
     name: String,
@@ -595,6 +807,22 @@ struct ManifestPackage {
 
     /// The features that Cargo enabled for the package's library.
     resolved_features: Vec<String>,
+}
+
+/// The archive that offers the complete artifact as a download, with the checksum file beside it.
+#[derive(Debug, Serialize)]
+struct ReferenceArchive {
+    /// The path of the archive.
+    archive: PathBuf,
+
+    /// The path of the checksum file, in the form that `sha256sum --check` and `shasum --check` read.
+    checksum: PathBuf,
+
+    /// The size of the archive.
+    bytes: u64,
+
+    /// The SHA-256 digest of the archive, in lowercase hexadecimal digits.
+    sha256: String,
 }
 
 /// What the package check found for one archive.
@@ -814,6 +1042,63 @@ fn excluded_features(metadata: &Metadata, name: &str, features: &[String]) -> BT
         .collect()
 }
 
+/// Returns a fingerprint of the uncommitted changes outside [`GUIDE_PATHS`], or `None` when there are none.
+///
+/// The fingerprint covers the status of every changed path, the difference of every tracked file from `HEAD` and the
+/// contents of every file that Git neither tracks nor ignores. Two builds of one commit with the same fingerprint read
+/// the same sources.
+fn source_changes(repository: &Repository, options: &Options) -> Result<Option<String>, Error> {
+    let pathspecs = std::iter::once(".".to_string())
+        .chain(GUIDE_PATHS.iter().map(|path| format!(":(exclude){path}")))
+        .collect::<Vec<_>>();
+    let mut command = Command::new("git");
+    command
+        .args(["status", "--porcelain", "--untracked-files=all", "-z", "--"])
+        .args(&pathspecs)
+        .current_dir(repository.root());
+    let (code, status, stderr) = run(&mut command, options.timeout(), None)?;
+    if code != 0 {
+        return Err(Error::check(format!("`git status` failed:\n{stderr}")));
+    }
+    if status.is_empty() {
+        return Ok(None);
+    }
+    let mut command = Command::new("git");
+    command.args(["diff", "HEAD", "--binary", "--"]).args(&pathspecs).current_dir(repository.root());
+    let (code, difference, stderr) = run(&mut command, options.timeout(), None)?;
+    if code != 0 {
+        return Err(Error::check(format!("`git diff` failed:\n{stderr}")));
+    }
+    let mut parts = vec![status.clone().into_bytes(), difference.into_bytes()];
+    for path in untracked_paths(&status) {
+        // Git lists a nested repository as one untracked directory, whose files this fingerprint does not follow.
+        let path = repository.root().join(path);
+        if path.is_file() {
+            parts.push(std::fs::read(&path).map_err(Error::io(&path))?);
+        }
+    }
+    Ok(Some(fingerprint(&parts)))
+}
+
+/// Returns the untracked paths that the output of `git status --porcelain -z` lists, relative to the repository root.
+fn untracked_paths(status: &str) -> Vec<&str> {
+    status.split('\0').filter_map(|entry| entry.strip_prefix("?? ")).collect()
+}
+
+/// Returns a fingerprint of `parts` as 16 hexadecimal digits. Each part counts with its length, so that moving bytes
+/// from one part to the next changes the result.
+///
+/// The fingerprint tells apart the few states of one working tree. It is not a cryptographic digest, and another
+/// release of Rust may compute another value, after which an artifact is built once more.
+fn fingerprint(parts: &[Vec<u8>]) -> String {
+    let mut hasher = DefaultHasher::new();
+    for part in parts {
+        hasher.write_usize(part.len());
+        hasher.write(part);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
 /// Maps the crate of each package of `metadata` in `names` to the crates of the other packages in `names` that it
 /// depends on, directly or through other workspace packages.
 ///
@@ -845,8 +1130,8 @@ fn documented_dependencies(metadata: &Metadata, names: &[&str]) -> BTreeMap<Stri
     order
 }
 
-/// Builds one artifact and checks it. Returns its manifest and the problems found. An error means that no artifact
-/// could be built or measured.
+/// Builds one artifact in `directory`, checks it and writes its manifest there. Returns the manifest, which lists the
+/// problems found. An error means that no artifact could be built or measured.
 #[allow(clippy::too_many_arguments)]
 fn build_artifact(
     repository: &Repository,
@@ -857,12 +1142,18 @@ fn build_artifact(
     artifact: Artifact,
     directory: &Path,
     measurements: &mut Vec<Measurement>,
-) -> Result<(Manifest, Vec<String>), Error> {
+) -> Result<Manifest, Error> {
     // Cargo's build cache stays, so that a rerun does not compile the dependencies again. The documentation output is
     // always removed, so that nothing from an earlier build or another profile survives in the artifact. The rustdoc
-    // wrapper relies on this removal, because a directory left from an earlier build would end its wait too early.
+    // wrapper relies on this removal, because a directory left from an earlier build would end its wait too early. The
+    // manifest goes first, so that a manifest only ever describes the documentation beside it.
     let target = directory.join("target");
     let documentation = target.join("doc");
+    let manifest_path = directory.join(MANIFEST_FILE);
+    match std::fs::remove_file(&manifest_path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(Error::io(&manifest_path)(error)),
+        _ => {}
+    }
     remove_tree(&documentation)?;
     std::fs::create_dir_all(&target).map_err(Error::io(&target))?;
 
@@ -920,10 +1211,9 @@ fn build_artifact(
     let manifest = Manifest {
         artifact,
         commit: environment.commit.clone(),
-        dirty: environment.dirty,
+        source_changes: environment.source_changes.clone(),
         toolchain: environment.toolchain.clone(),
         target: environment.target.clone(),
-        documentation,
         packages: packages
             .iter()
             .map(|package| ManifestPackage {
@@ -935,24 +1225,26 @@ fn build_artifact(
         crates: crates.into_iter().collect(),
         bytes,
         warnings: diagnostics.distinct_warnings().into_iter().collect(),
+        problems,
     };
-    Ok((manifest, problems))
+    write_json(&manifest_path, &manifest)?;
+    Ok(manifest)
 }
 
-/// Prints what one artifact contains and the problems that its checks found.
-fn print_artifact(manifest: &Manifest, directory: &Path, problems: &[String]) {
-    let status = if problems.is_empty() { "ok" } else { "FAILED" };
+/// Prints what the artifact in `directory` contains and the problems that its checks found.
+fn print_artifact(manifest: &Manifest, directory: &Path) {
+    let status = if manifest.problems.is_empty() { "ok" } else { "FAILED" };
     println!(
         "  {status}  {} artifact: {} crates, {} bytes, {} distinct warnings, at {}",
         manifest.artifact.name(),
         manifest.crates.len(),
         group_digits(manifest.bytes),
         manifest.warnings.len(),
-        manifest.documentation.display(),
+        directory.join("target").join("doc").display(),
     );
     println!("        crates: {}", manifest.crates.join(", "));
-    println!("        manifest: {}", directory.join("manifest.json").display());
-    for problem in problems {
+    println!("        manifest: {}", directory.join(MANIFEST_FILE).display());
+    for problem in &manifest.problems {
         println!("        {problem}");
     }
 }
@@ -1161,7 +1453,7 @@ fn compare_broken_links(
     problems
 }
 
-/// Returns the bytes of the built book at `book`, without the `api/` subset that `build --api` adds.
+/// Returns the bytes of the built book at `book`, without the copy of the Pages artifact that `build --api` adds.
 fn measure_book(book: &Path) -> Result<u64, Error> {
     let (total, _) = directory_bytes(book)?;
     let api = book.join("api");
@@ -1186,6 +1478,266 @@ fn budget_problem(pages: u64, book: Option<u64>, budget: u64) -> Option<String> 
             group_digits(total - budget),
         )
     })
+}
+
+/// Returns the entry page of the reference that `manifest` describes. Rustdoc writes no such page for several crates.
+///
+/// The page names the commit, lists each documented crate with the features that Cargo enabled for it, and names the
+/// public libraries of `profile` that the artifact leaves out, each with its reason, a link to its source at the
+/// commit and the command that builds the complete reference. With `download`, the URL of the complete reference
+/// archive of the same commit, it offers that archive and the checksum file beside it.
+fn index_page(
+    repository: &Repository,
+    profile: &Profile,
+    metadata: &Metadata,
+    manifest: &Manifest,
+    download: Option<&str>,
+) -> String {
+    let commit = &manifest.commit;
+    let changes = match manifest.source_changes {
+        Some(_) => " The sources had uncommitted changes, so its pages can differ from that commit.",
+        None => "",
+    };
+    let (guide, contents) = match manifest.artifact {
+        Artifact::Pages => ("../index.html", "The crates below have pages on this site."),
+        Artifact::Complete => (Repository::SITE_URL, "This archive documents every public library of Ryft."),
+    };
+
+    // The facade comes first, because it is what the guide's programs import.
+    let mut documented = manifest.packages.iter().collect::<Vec<_>>();
+    documented.sort_by_key(|package| package.name != FACADE_PACKAGE);
+    let mut rows = String::new();
+    for package in documented {
+        let Some(described) = metadata.package(&package.name) else { continue };
+        let library = described.library().unwrap_or_default();
+        let features = match package.resolved_features.as_slice() {
+            [] => "none".to_string(),
+            features => features
+                .iter()
+                .map(|feature| format!("<code>{}</code>", encode(feature)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        writeln!(
+            rows,
+            "<tr><td><a href=\"{library}/index.html\"><code>{library}</code></a></td>\
+             <td><code>{}</code> {}</td><td>{features}</td></tr>",
+            encode(&package.name),
+            encode(described.version()),
+        )
+        .unwrap();
+    }
+
+    let left_out = profile
+        .packages
+        .iter()
+        .filter(|package| !manifest.packages.iter().any(|documented| documented.name == package.name))
+        .collect::<Vec<_>>();
+    let mut coverage = String::new();
+    if !left_out.is_empty() {
+        coverage.push_str(
+            "<h2 id=\"coverage\">Crates Without Pages Here</h2>\n\
+             <p>Every build above includes these public libraries, so the items of the other crates that use them \
+             are complete. Their own pages are left out, and a link to one of their items leads nowhere.</p>\n<ul>\n",
+        );
+        for package in &left_out {
+            let directory = metadata
+                .package(&package.name)
+                .and_then(|described| described.directory().strip_prefix(repository.root()).ok())
+                .map(|directory| directory.display().to_string())
+                .unwrap_or_default();
+            writeln!(
+                coverage,
+                "<li><code>{}</code>: {} Read <a href=\"{}/tree/{commit}/{}\">its source at this commit</a>.</li>",
+                encode(&package.name),
+                encode(package.reason.as_deref().unwrap_or_default().trim()),
+                Repository::URL,
+                encode(&directory),
+            )
+            .unwrap();
+        }
+        write!(
+            coverage,
+            "</ul>\n<p>The complete reference documents all {} public libraries. Build it in a checkout of this \
+             commit with the following command, which prints where it wrote the pages.</p>\n\
+             <pre><code>{COMPLETE_REFERENCE_COMMAND}</code></pre>\n",
+            profile.packages.len(),
+        )
+        .unwrap();
+        if let Some(download) = download {
+            writeln!(
+                coverage,
+                "<p>Or download <a href=\"{download}\">the complete reference of this commit</a> and compare it with \
+                 <a href=\"{download}.sha256\">its SHA-256 checksum</a>.</p>",
+            )
+            .unwrap();
+        }
+    }
+
+    format!(
+        "<!DOCTYPE html>\n\
+         <html lang=\"en\">\n\
+         <head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>Ryft API Reference</title>\n\
+         <style>\n\
+         :root {{ color-scheme: light dark; }}\n\
+         body {{ margin: 0; font-family: system-ui, sans-serif; line-height: 1.5; }}\n\
+         main {{ max-width: 56rem; margin: 0 auto; padding: 2rem 1.5rem 4rem; }}\n\
+         code {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9em; }}\n\
+         pre {{ overflow-x: auto; padding: 0.75rem 1rem; border: 1px solid GrayText; border-radius: 4px; }}\n\
+         table {{ width: 100%; border-collapse: collapse; }}\n\
+         th, td {{ padding: 0.4rem 0.75rem; border-bottom: 1px solid GrayText; text-align: left; }}\n\
+         td {{ vertical-align: top; }}\n\
+         </style>\n\
+         </head>\n\
+         <body>\n\
+         <main>\n\
+         <h1>Ryft API Reference</h1>\n\
+         <p id=\"revision\">This reference documents commit \
+         <a href=\"{url}/commit/{commit}\"><code>{commit}</code></a> of Ryft, built with Rust \
+         {toolchain}.{changes}</p>\n\
+         <p>{contents} Start with <a href=\"{facade}/index.html\"><code>{facade}</code></a>, the facade that the \
+         programs of <a href=\"{guide}\">the Ryft guide</a> import.</p>\n\
+         <h2 id=\"crates\">Crates</h2>\n\
+         <p>Each crate is documented with the features listed beside it, which are the ones that Cargo enabled in \
+         this build. An item behind any other feature does not appear.</p>\n\
+         <table>\n\
+         <thead><tr><th>Crate</th><th>Package</th><th>Enabled Features</th></tr></thead>\n\
+         <tbody>\n{rows}</tbody>\n\
+         </table>\n\
+         {coverage}\
+         </main>\n\
+         </body>\n\
+         </html>\n",
+        url = Repository::URL,
+        toolchain = encode(&manifest.toolchain),
+        facade = FACADE_PACKAGE,
+    )
+}
+
+/// Returns the name, without its extensions, of the archive of the complete artifact that `manifest` describes. The
+/// name carries the commit, and it says so when the documented sources had uncommitted changes.
+fn archive_stem(manifest: &Manifest) -> String {
+    let changes = if manifest.source_changes.is_some() { "-dirty" } else { "" };
+    format!("ryft-api-reference-{}{changes}", manifest.commit)
+}
+
+/// Returns the URL that the deployment workflow publishes the archive named `stem` at.
+fn archive_url(stem: &str) -> String {
+    format!("{}/releases/download/{REFERENCE_RELEASE_TAG}/{stem}.tar.gz", Repository::URL)
+}
+
+/// Packages the complete artifact in `directory`, which `manifest` describes, as a gzip-compressed tar archive in
+/// `archives`, with a checksum file beside it. Anything that `archives` held before is removed.
+///
+/// The archive holds one directory, named like the archive, with the rustdoc output, an entry page and the manifest.
+/// The system `tar` writes it, which keeps this tool free of a compression library for an archive of this size.
+///
+/// # Errors
+///
+/// Fails when the archive does not stay under [`RELEASE_ASSET_LIMIT_BYTES`], because the deployment could not attach
+/// it to a release.
+fn package_reference(
+    repository: &Repository,
+    options: &Options,
+    profile: &Profile,
+    manifest: &Manifest,
+    directory: &Path,
+    archives: &Path,
+) -> Result<ReferenceArchive, Error> {
+    let stem = archive_stem(manifest);
+    let stage = archives.join("stage");
+    let root = stage.join(&stem);
+    remove_tree(archives)?;
+    std::fs::create_dir_all(&root).map_err(Error::io(&root))?;
+
+    // The archive root names every entry of the rustdoc output through a link, which `tar -h` follows, so that
+    // staging does not copy the documentation.
+    let documentation = directory.join("target").join("doc");
+    for entry in std::fs::read_dir(&documentation).map_err(Error::io(&documentation))? {
+        let entry = entry.map_err(Error::io(&documentation))?;
+        link_or_copy(&entry.path(), &root.join(entry.file_name()))?;
+    }
+    let index = root.join("index.html");
+    let page = index_page(repository, profile, repository.metadata()?, manifest, None);
+    std::fs::write(&index, page).map_err(Error::io(&index))?;
+    write_json(&root.join(MANIFEST_FILE), manifest)?;
+
+    let archive = archives.join(format!("{stem}.tar.gz"));
+    let mut command = Command::new("tar");
+    command.arg("-czhf").arg(&archive).arg("-C").arg(&stage).arg(&stem);
+
+    // The `tar` of macOS otherwise adds a file of extended attributes beside each entry.
+    command.env("COPYFILE_DISABLE", "1");
+    let (code, _, stderr) = run(&mut command, options.timeout(), None)?;
+    if code != 0 {
+        return Err(Error::check(format!("`tar` failed with exit code {code}:\n{}", tail(&stderr))));
+    }
+    remove_tree(&stage)?;
+
+    let bytes = std::fs::metadata(&archive).map_err(Error::io(&archive))?.len();
+    validate_asset_size(&archive, bytes)?;
+    let sha256 = sha256(&archive, options)?;
+    let checksum = archives.join(format!("{stem}.tar.gz.sha256"));
+    std::fs::write(&checksum, format!("{sha256}  {stem}.tar.gz\n")).map_err(Error::io(&checksum))?;
+    Ok(ReferenceArchive { archive, checksum, bytes, sha256 })
+}
+
+/// Requires that `archive`, which holds `bytes` bytes, stays under [`RELEASE_ASSET_LIMIT_BYTES`].
+fn validate_asset_size(archive: &Path, bytes: u64) -> Result<(), Error> {
+    if bytes >= RELEASE_ASSET_LIMIT_BYTES {
+        return Err(Error::check(format!(
+            "`{}` holds {} bytes, and a release asset must stay under {} bytes",
+            archive.display(),
+            group_digits(bytes),
+            group_digits(RELEASE_ASSET_LIMIT_BYTES),
+        )));
+    }
+    Ok(())
+}
+
+/// Makes `to` name the file or directory `from`, through a symbolic link where the platform has them and through a copy
+/// elsewhere.
+fn link_or_copy(from: &Path, to: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(from, to).map_err(Error::io(to));
+    #[cfg(not(unix))]
+    return if from.is_dir() {
+        copy_tree(from, to)
+    } else {
+        std::fs::copy(from, to).map(|_| ()).map_err(Error::io(from))
+    };
+}
+
+/// Returns the SHA-256 digest of the file at `path` in lowercase hexadecimal digits.
+///
+/// GNU systems provide `sha256sum` and macOS provides `shasum`, and both print the digest first. A reader verifies a
+/// download with the same programs.
+fn sha256(path: &Path, options: &Options) -> Result<String, Error> {
+    let mut failures = Vec::new();
+    for (program, arguments) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
+        let mut command = Command::new(program);
+        command.args(arguments).arg(path);
+        match run(&mut command, options.timeout(), None) {
+            Ok((0, stdout, _)) => match stdout.split_whitespace().next() {
+                Some(digest) if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                    return Ok(digest.to_ascii_lowercase());
+                }
+                _ => failures.push(format!("`{program}` printed no SHA-256 digest")),
+            },
+            Ok((code, _, stderr)) => {
+                failures.push(format!("`{program}` failed with exit code {code}: {}", stderr.trim()))
+            }
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    Err(Error::check(format!(
+        "could not compute the SHA-256 digest of `{}`:\n  {}",
+        path.display(),
+        failures.join("\n  "),
+    )))
 }
 
 /// Packages the publishable crates together, so that Cargo resolves their unpublished workspace dependencies, and
@@ -1349,9 +1901,12 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::tests::{dependency, metadata, package};
+    use crate::inventory::tests::message;
+    use crate::tests::{dependency, metadata, options, package};
 
     use super::*;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     const PROFILE: &str = r#"
         budget-bytes = 1_000
@@ -1371,6 +1926,7 @@ mod tests {
         [[packages]]
         name = "beta"
         pages = false
+        reason = "Its pages would not fit."
 
         [[known-warnings]]
         package = "beta"
@@ -1422,6 +1978,56 @@ mod tests {
         Diagnostics { warnings: warnings.collect(), ..Diagnostics::default() }
     }
 
+    /// Returns the environment of a build of [`COMMIT`] with the given fingerprint of uncommitted source changes.
+    fn environment(source_changes: Option<&str>) -> BuildEnvironment {
+        BuildEnvironment {
+            commit: COMMIT.to_string(),
+            dirty: source_changes.is_some(),
+            source_changes: source_changes.map(str::to_string),
+            toolchain: "1.90.0".to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+        }
+    }
+
+    /// Returns the manifest of an artifact of [`PROFILE`] that passed its checks in [`environment`] without source
+    /// changes and holds `bytes` bytes.
+    fn manifest(artifact: Artifact, bytes: u64) -> Manifest {
+        let package = |name: &str, profile_features: &[&str], resolved_features: &[&str]| ManifestPackage {
+            name: name.to_string(),
+            profile_features: profile_features.iter().map(|feature| feature.to_string()).collect(),
+            resolved_features: resolved_features.iter().map(|feature| feature.to_string()).collect(),
+        };
+        let mut packages = vec![package("alpha", &["extra"], &["default", "extra"])];
+        let mut crates = vec!["alpha".to_string()];
+        if artifact == Artifact::Complete {
+            packages.push(package("beta", &[], &[]));
+            crates.push("beta".to_string());
+        }
+        Manifest {
+            artifact,
+            commit: COMMIT.to_string(),
+            source_changes: None,
+            toolchain: "1.90.0".to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+            packages,
+            crates,
+            bytes,
+            warnings: vec![warning("unclosed HTML tag `Name`")],
+            problems: Vec::new(),
+        }
+    }
+
+    /// Runs Git in `root` with an identity of its own, so that a commit needs no configuration of the machine.
+    fn git(root: &Path, arguments: &[&str]) {
+        let mut command = Command::new("git");
+        command
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .current_dir(root);
+        let (code, _, stderr) = run(&mut command, Duration::from_secs(60), None).unwrap();
+        assert_eq!((code, stderr.as_str()), (0, ""), "`git {}` failed", arguments.join(" "));
+    }
+
     fn broken_link(artifact: ArtifactSelection, page: &str, href: &str) -> KnownBrokenLink {
         KnownBrokenLink {
             artifact,
@@ -1443,6 +2049,8 @@ mod tests {
         let profile = Profile::parse(PROFILE).unwrap();
         assert_eq!(profile.budget_bytes, 1_000);
         assert_eq!(profile.packages.len(), 2);
+        assert_eq!(profile.packages[0].reason, None);
+        assert_eq!(profile.packages[1].reason.as_deref(), Some("Its pages would not fit."));
         assert_eq!(profile.known_warnings, [warning("unclosed HTML tag `Name`")]);
         assert_eq!(
             profile.known_broken_links,
@@ -1476,6 +2084,24 @@ mod tests {
                 known broken link `beta::Item` in `alpha/index.html` is listed twice\n  \
                 known broken link `beta::Item` in `alpha/index.html` gives no `reason`",
         ));
+
+        // Only a package without pages explains itself, and it must.
+        let reason = "        reason = \"Its pages would not fit.\"\n";
+        assert_eq!(
+            message(
+                Profile::parse(
+                    &PROFILE.replace(reason, "").replace("pages = true", &format!("pages = true\n{reason}"))
+                )
+                .map(|_| ()),
+            ),
+            "`docs/api.toml` is not a valid profile:\n  \
+             package `alpha` gives a `reason`, which only a package with `pages = false` takes\n  \
+             package `beta` has `pages = false` and gives no `reason`, which the entry page of the API reference shows",
+        );
+        assert_eq!(
+            message(Profile::parse(&PROFILE.replace("Its pages would not fit.", " ")).map(|_| ())),
+            "`docs/api.toml` is not a valid profile:\n  package `beta` gives an empty `reason`",
+        );
 
         // The message of an unknown key or value comes from the TOML parser, so only its stable part is compared.
         let unknown = PROFILE.replace("pages = false", "pages = false\nall-features = true");
@@ -1671,6 +2297,147 @@ mod tests {
         assert_eq!(diagnostics.distinct_warnings(), BTreeSet::from([crate_wide]));
         assert_eq!(diagnostics.errors, ["error: internal compiler error: panic"]);
         assert_eq!(diagnostics.features, BTreeMap::from([("beta".to_string(), Vec::new())]));
+    }
+
+    #[test]
+    fn test_manifest_read() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(Manifest::read(directory.path()).unwrap(), None);
+
+        // A manifest reads back as it was written.
+        let written = manifest(Artifact::Pages, 1_234);
+        write_json(&directory.path().join(MANIFEST_FILE), &written).unwrap();
+        assert_eq!(Manifest::read(directory.path()).unwrap(), Some(written));
+
+        // A manifest of another form, as an earlier version of this tool wrote it, describes no reusable artifact.
+        std::fs::write(directory.path().join(MANIFEST_FILE), r#"{"artifact":"pages","commit":"0123","dirty":false}"#)
+            .unwrap();
+        assert_eq!(Manifest::read(directory.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn test_manifest_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let documentation = directory.path().join("doc");
+        std::fs::create_dir_all(documentation.join("alpha")).unwrap();
+        std::fs::write(documentation.join("alpha").join("index.html"), "alpha").unwrap();
+        let profile = Profile::parse(PROFILE).unwrap();
+        let packages = profile.packages.iter().filter(|package| Artifact::Pages.includes(package)).collect::<Vec<_>>();
+        let mismatch = |manifest: &Manifest, environment: &BuildEnvironment, packages: &[&ProfilePackage]| {
+            manifest.mismatch(Artifact::Pages, environment, packages, &documentation).unwrap()
+        };
+        let built = manifest(Artifact::Pages, 5);
+        assert_eq!(mismatch(&built, &environment(None), &packages), None);
+
+        // Each fact that the manifest records must still hold.
+        assert_eq!(
+            mismatch(&manifest(Artifact::Complete, 5), &environment(None), &packages),
+            Some("the manifest in its directory describes the complete artifact".to_string()),
+        );
+        let failed = Manifest { problems: vec!["a broken link".to_string()], ..manifest(Artifact::Pages, 5) };
+        assert_eq!(
+            mismatch(&failed, &environment(None), &packages),
+            Some("the checks of the earlier build found problems".to_string()),
+        );
+        let later = BuildEnvironment { commit: "f".repeat(40), ..environment(None) };
+        assert_eq!(
+            mismatch(&built, &later, &packages),
+            Some(format!("the earlier build documents commit {COMMIT} and `HEAD` is {}", "f".repeat(40))),
+        );
+        let changed = Some("the uncommitted changes to the documented sources differ from those of the earlier build");
+        assert_eq!(mismatch(&built, &environment(Some("00000000000000aa")), &packages).as_deref(), changed);
+        let edited = Manifest { source_changes: Some("00000000000000aa".to_string()), ..manifest(Artifact::Pages, 5) };
+        assert_eq!(mismatch(&edited, &environment(Some("00000000000000aa")), &packages), None);
+        assert_eq!(mismatch(&edited, &environment(Some("00000000000000bb")), &packages).as_deref(), changed);
+        assert_eq!(mismatch(&edited, &environment(None), &packages).as_deref(), changed);
+        let upgraded = BuildEnvironment { toolchain: "1.91.0".to_string(), ..environment(None) };
+        assert_eq!(
+            mismatch(&built, &upgraded, &packages),
+            Some(
+                "the earlier build used Rust 1.90.0 for aarch64-apple-darwin and the pinned toolchain is Rust 1.91.0 \
+                 for aarch64-apple-darwin"
+                    .to_string(),
+            ),
+        );
+
+        // A profile that documents another package, or the same package with other features.
+        let profile_changed = Some("the packages and features of the earlier build differ from `docs/api.toml`");
+        let every_package = profile.packages.iter().collect::<Vec<_>>();
+        assert_eq!(mismatch(&built, &environment(None), &every_package).as_deref(), profile_changed);
+        let other = Profile::parse(&PROFILE.replace("features = [\"extra\"]", "features = [\"other\"]")).unwrap();
+        assert_eq!(mismatch(&built, &environment(None), &[&other.packages[0]]).as_deref(), profile_changed);
+
+        // Documentation that changed after it was measured, and documentation that is gone.
+        assert_eq!(
+            mismatch(&manifest(Artifact::Pages, 1_234), &environment(None), &packages),
+            Some("the documentation of the earlier build holds 5 bytes and its manifest records 1,234".to_string()),
+        );
+        std::fs::remove_dir_all(&documentation).unwrap();
+        assert_eq!(
+            mismatch(&built, &environment(None), &packages),
+            Some("the documentation of the earlier build is gone".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_source_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let repository = Repository::new(root.to_path_buf());
+        let options = options(&["check", "api"]);
+        std::fs::create_dir_all(root.join("crates/alpha/src")).unwrap();
+        std::fs::create_dir_all(root.join("docs/src")).unwrap();
+        std::fs::write(root.join("crates/alpha/src/lib.rs"), "//! Alpha.\n").unwrap();
+        std::fs::write(root.join("docs/src/index.md"), "# Guide\n").unwrap();
+        std::fs::write(root.join("docs/api.toml"), "budget-bytes = 1\n").unwrap();
+        git(root, &["init", "--quiet"]);
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "--quiet", "--message", "Initial"]);
+        assert_eq!(source_changes(&repository, &options).unwrap(), None);
+
+        // Changes to the guide's own files leave every documented source as the commit has it.
+        std::fs::write(root.join("docs/src/index.md"), "# Guide\n\nMore.\n").unwrap();
+        std::fs::write(root.join("docs/src/new.md"), "# New\n").unwrap();
+        std::fs::write(root.join("docs/publication.toml"), "").unwrap();
+        assert_eq!(source_changes(&repository, &options).unwrap(), None);
+
+        // A changed source, another change to it and a file that Git does not track each give another fingerprint.
+        // The profile is not one of the guide's own files, because it decides what an artifact documents.
+        std::fs::write(root.join("crates/alpha/src/lib.rs"), "//! Alpha, changed.\n").unwrap();
+        let changed = source_changes(&repository, &options).unwrap().unwrap();
+        assert_eq!(changed.len(), 16);
+        assert_eq!(source_changes(&repository, &options).unwrap().as_ref(), Some(&changed));
+        std::fs::write(root.join("crates/alpha/src/lib.rs"), "//! Alpha, changed again.\n").unwrap();
+        let changed_again = source_changes(&repository, &options).unwrap().unwrap();
+        assert_ne!(changed_again, changed);
+        std::fs::write(root.join("crates/alpha/src/new.rs"), "//! New.\n").unwrap();
+        let untracked = source_changes(&repository, &options).unwrap().unwrap();
+        assert_ne!(untracked, changed_again);
+        std::fs::write(root.join("crates/alpha/src/new.rs"), "//! New, changed.\n").unwrap();
+        assert_ne!(source_changes(&repository, &options).unwrap().unwrap(), untracked);
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "--quiet", "--message", "Change"]);
+        assert_eq!(source_changes(&repository, &options).unwrap(), None);
+        std::fs::write(root.join("docs/api.toml"), "budget-bytes = 2\n").unwrap();
+        assert!(source_changes(&repository, &options).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_untracked_paths() {
+        let status = " M crates/alpha/src/lib.rs\0?? crates/alpha/src/new.rs\0?? notes with spaces.txt\0A  staged.rs\0";
+        assert_eq!(untracked_paths(status), ["crates/alpha/src/new.rs", "notes with spaces.txt"]);
+        assert_eq!(untracked_paths(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn test_fingerprint() {
+        let parts = [b"status".to_vec(), b"difference".to_vec()];
+        assert_eq!(fingerprint(&parts), fingerprint(&parts));
+        assert_eq!(fingerprint(&parts).len(), 16);
+
+        // The same bytes split at another place are other parts.
+        assert_ne!(fingerprint(&parts), fingerprint(&[b"statusdiff".to_vec(), b"erence".to_vec()]));
+        assert_ne!(fingerprint(&parts), fingerprint(&[b"status".to_vec(), b"difference".to_vec(), Vec::new()]));
     }
 
     #[test]
@@ -1982,6 +2749,174 @@ mod tests {
                     .to_string(),
             ),
         );
+    }
+
+    #[test]
+    fn test_index_page() {
+        let repository = Repository::new(PathBuf::from("/repository"));
+        let profile = Profile::parse(PROFILE).unwrap();
+        let workspace = metadata(workspace());
+        let download = archive_url(&archive_stem(&manifest(Artifact::Complete, 5)));
+        let pages = index_page(&repository, &profile, &workspace, &manifest(Artifact::Pages, 5), Some(&download));
+        let page = Page::parse(&pages);
+        assert_eq!(page.duplicate_identifiers(), Vec::<String>::new());
+        assert_eq!(
+            page.links(),
+            [
+                "https://github.com/eaplatanios/ryft/commit/0123456789abcdef0123456789abcdef01234567",
+                "ryft/index.html",
+                "../index.html",
+                "alpha/index.html",
+                "https://github.com/eaplatanios/ryft/tree/0123456789abcdef0123456789abcdef01234567/beta",
+                "https://github.com/eaplatanios/ryft/releases/download/documentation/\
+                 ryft-api-reference-0123456789abcdef0123456789abcdef01234567.tar.gz",
+                "https://github.com/eaplatanios/ryft/releases/download/documentation/\
+                 ryft-api-reference-0123456789abcdef0123456789abcdef01234567.tar.gz.sha256",
+            ],
+        );
+        assert!(pages.contains(
+            "<tr><td><a href=\"alpha/index.html\"><code>alpha</code></a></td><td><code>alpha</code> 0.1.0</td>\
+             <td><code>default</code>, <code>extra</code></td></tr>",
+        ));
+        assert!(pages.contains("<li><code>beta</code>: Its pages would not fit. Read <a href="));
+        assert!(pages.contains("The complete reference documents all 2 public libraries."));
+        assert!(pages.contains(&format!("<pre><code>{COMPLETE_REFERENCE_COMMAND}</code></pre>")));
+        assert!(!pages.contains("uncommitted changes"));
+
+        // Without a download, as in a preview, the page offers only the local build.
+        let preview = index_page(&repository, &profile, &workspace, &manifest(Artifact::Pages, 5), None);
+        assert!(preview.contains(COMPLETE_REFERENCE_COMMAND) && !preview.contains("releases/download"));
+
+        // The complete reference leaves no crate out, links to the public guide and says when its sources had changes.
+        let complete =
+            Manifest { source_changes: Some("00000000000000aa".to_string()), ..manifest(Artifact::Complete, 5) };
+        let complete = index_page(&repository, &profile, &workspace, &complete, None);
+        assert!(complete.contains("<td><code>beta</code> 0.1.0</td><td>none</td>"));
+        assert!(complete.contains("href=\"https://eaplatanios.github.io/ryft/\""));
+        assert!(complete.contains("built with Rust 1.90.0. The sources had uncommitted changes, so its pages can"));
+        assert!(!complete.contains("Crates Without Pages Here"));
+    }
+
+    #[test]
+    fn test_index_page_facade_first() {
+        let profile = PROFILE.replace("name = \"beta\"", "name = \"ryft\"").replace(
+            "pages = false\n        reason = \"Its pages would not fit.\"",
+            "features = [\"a<b\"]\n        pages = true",
+        );
+        let profile = Profile::parse(&profile).unwrap();
+        let mut facade = package("ryft", json!({}), json!([]));
+        facade["targets"] = json!([{ "name": "ryft", "kind": ["lib"] }]);
+        let workspace = metadata(vec![package("alpha", json!({}), json!([])), facade]);
+        let mut built = manifest(Artifact::Pages, 5);
+        built.packages.push(ManifestPackage {
+            name: "ryft".to_string(),
+            profile_features: vec!["a<b".to_string()],
+            resolved_features: vec!["a<b".to_string()],
+        });
+        let page = index_page(&Repository::new(PathBuf::from("/repository")), &profile, &workspace, &built, None);
+
+        // The facade is listed first although the manifest lists it last, and text is escaped.
+        let facade = page.find("<td><a href=\"ryft/index.html\">").unwrap();
+        assert!(facade < page.find("<td><a href=\"alpha/index.html\">").unwrap());
+        assert!(page.contains("<td><code>a&lt;b</code></td>"));
+        assert!(!page.contains("Crates Without Pages Here"));
+    }
+
+    #[test]
+    fn test_archive_stem() {
+        assert_eq!(
+            archive_stem(&manifest(Artifact::Complete, 5)),
+            "ryft-api-reference-0123456789abcdef0123456789abcdef01234567",
+        );
+        let changed =
+            Manifest { source_changes: Some("00000000000000aa".to_string()), ..manifest(Artifact::Complete, 5) };
+        assert_eq!(archive_stem(&changed), "ryft-api-reference-0123456789abcdef0123456789abcdef01234567-dirty");
+    }
+
+    #[test]
+    fn test_archive_url() {
+        assert_eq!(
+            archive_url("ryft-api-reference-0123"),
+            "https://github.com/eaplatanios/ryft/releases/download/documentation/ryft-api-reference-0123.tar.gz",
+        );
+    }
+
+    #[test]
+    fn test_package_reference() {
+        let work = tempfile::tempdir().unwrap();
+        let directory = work.path().join("complete");
+        let documentation = directory.join("target").join("doc");
+        std::fs::create_dir_all(documentation.join("alpha")).unwrap();
+        std::fs::write(documentation.join("alpha").join("index.html"), "alpha").unwrap();
+        std::fs::write(documentation.join("crates.js"), "window.ALL_CRATES = [\"alpha\"];").unwrap();
+        let archives = work.path().join("archive");
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::write(archives.join("ryft-api-reference-stale.tar.gz"), "stale").unwrap();
+        let repository = Repository::new(PathBuf::from("/repository"));
+        assert!(repository.metadata.set(metadata(workspace())).is_ok());
+        let profile = Profile::parse(PROFILE).unwrap();
+        let built = manifest(Artifact::Complete, 5);
+        let options = options(&["check", "api"]);
+        let packaged = package_reference(&repository, &options, &profile, &built, &directory, &archives).unwrap();
+
+        // The archive of an earlier commit and the staging directory are gone.
+        let stem = "ryft-api-reference-0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(packaged.archive, archives.join(format!("{stem}.tar.gz")));
+        assert_eq!(packaged.checksum, archives.join(format!("{stem}.tar.gz.sha256")));
+        let mut names =
+            std::fs::read_dir(&archives).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, [format!("{stem}.tar.gz").as_str(), format!("{stem}.tar.gz.sha256").as_str()]);
+        assert_eq!(packaged.bytes, std::fs::metadata(&packaged.archive).unwrap().len());
+        assert_eq!(packaged.sha256, sha256(&packaged.archive, &options).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&packaged.checksum).unwrap(),
+            format!("{}  {stem}.tar.gz\n", packaged.sha256),
+        );
+
+        // The archive holds the files themselves under one directory, with the manifest and an entry page.
+        let files = read_archive(&packaged.archive).unwrap();
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                format!("{stem}/alpha/index.html").as_str(),
+                format!("{stem}/crates.js").as_str(),
+                format!("{stem}/index.html").as_str(),
+                format!("{stem}/manifest.json").as_str(),
+            ],
+        );
+        assert_eq!(files[&format!("{stem}/alpha/index.html")], b"alpha");
+        let recorded: Manifest = serde_json::from_slice(&files[&format!("{stem}/manifest.json")]).unwrap();
+        assert_eq!(recorded, built);
+        let index = String::from_utf8(files[&format!("{stem}/index.html")].clone()).unwrap();
+        assert!(index.contains("This archive documents every public library of Ryft."));
+    }
+
+    #[test]
+    fn test_validate_asset_size() {
+        let archive = Path::new("/work/api/archive/ryft-api-reference-0123.tar.gz");
+        validate_asset_size(archive, 0).unwrap();
+        validate_asset_size(archive, RELEASE_ASSET_LIMIT_BYTES - 1).unwrap();
+        assert_eq!(
+            message(validate_asset_size(archive, RELEASE_ASSET_LIMIT_BYTES)),
+            "`/work/api/archive/ryft-api-reference-0123.tar.gz` holds 2,147,483,648 bytes, and a release asset must \
+             stay under 2,147,483,648 bytes",
+        );
+    }
+
+    #[test]
+    fn test_sha256() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("text");
+        std::fs::write(&path, "abc").unwrap();
+        assert_eq!(
+            sha256(&path, &options(&["check", "api"])).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        );
+        assert!(message(sha256(&directory.path().join("missing"), &options(&["check", "api"]))).starts_with(&format!(
+            "could not compute the SHA-256 digest of `{}`:",
+            directory.path().join("missing").display()
+        )));
     }
 
     #[test]

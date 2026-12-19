@@ -35,12 +35,37 @@ Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimi
 
 ## Training and Replaying Inkling 2
 
-The [trainer](src/inkling_2.rs) runs the reduced decoder on a synthetic batch. Use `--checkpoint-directory`
-to save training state and `--resume` to continue from the latest step. The [replay test](tests/inkling_2_replay.rs)
-compares cached action scores with scores from a packed batch before a learner update.
+The [trainer](src/inkling_2.rs) runs the reduced decoder on a synthetic batch. Use `--checkpoint-directory` to save
+training state and `--resume` to continue from the latest step. The following commands train for four steps on the CPU,
+saving the parameters and optimizer state after every step, and then resume from the latest checkpoint for two more.
 
 ```sh
-cargo run --release -p ryft-experiments --bin inkling_2_training -- --platform cpu
+checkpoints="$(mktemp -d)"
+cargo run --release -p ryft-experiments --bin inkling_2_training -- \
+  --platform cpu --steps 4 --checkpoint-directory "$checkpoints"
+cargo run --release -p ryft-experiments --bin inkling_2_training -- \
+  --platform cpu --steps 2 --checkpoint-directory "$checkpoints" --resume
+```
+
+Each step prints `step <n>: loss = <loss>, <seconds> s` and `saved the checkpoint of step <n>` to standard error. The
+first step compiles the training step, so its duration includes compilation. The JSON report on standard output lists
+the loss of every step in `losses`, the duration of the first step in `first_step_seconds` and the later durations in
+`warm_step_seconds`. Each checkpoint records the loss of its step as the `loss` metric.
+
+The second command prints `resumed from the checkpoint of step 4` and continues with steps 5 and 6. To check the resume,
+compare its losses with steps 5 and 6 of one uninterrupted run with `--steps 6`. The [trainer test](src/inkling_2.rs)
+checks the same property within one process. It saves every second step, restores the latest checkpoint and requires the
+repeated steps to reproduce the original losses exactly. Pass `--help` for the batch shape, learning rate, seed,
+checkpoint format, save interval and retention options.
+
+```sh
+cargo test --locked -p ryft-experiments --lib inkling_2::tests::test_inkling_2_trainer_save
+```
+
+The [replay test](tests/inkling_2_replay.rs) compares cached action scores with scores from a packed batch before a
+learner update.
+
+```sh
 cargo test --locked -p ryft-experiments --test inkling_2_replay
 ```
 

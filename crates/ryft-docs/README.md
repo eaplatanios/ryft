@@ -21,8 +21,9 @@ Ryft crate and no native library, so building it takes a few seconds. It always 
 |---|---|
 | `check host` | Validates the inventory and runs the examples that need no native code. |
 | `check xla-cpu` | Runs the examples that enable `xla` on the CPU. |
-| `check api` | Builds both API reference artifacts from `docs/api.toml` and checks them and the package archives. |
-| `build` | Builds the book and checks what it delivers. |
+| `check api` | Builds both API reference artifacts from `docs/api.toml`, checks them and the package archives, and packages the complete reference as a download. |
+| `check install <group>` | Runs the guide's recipes of `host` or `xla-cpu` with the displayed Git dependency entries. |
+| `build` | Builds the book and checks what it delivers. With `--publish`, builds the site that `main` deploys. |
 | `serve` | Builds the book and previews it under `/ryft/`. |
 | `sync` | Rewrites the static README copies from the assembled programs. |
 | `assemble` | Writes the consumer projects without building them, for local iteration. |
@@ -69,6 +70,12 @@ Pass `--case <id>` to check one case, and repeat it for several. Selecting a cas
 has a 600-second limit, which `--timeout` changes. The tool prints how many cases are pending. Pass `--reject-pending`
 to fail on them, as a release check does.
 
+An `environment-required` case is only type-checked, because the machine that runs the check may lack what the case
+needs. On a machine that provides it, add `--run-environment-required` to `check host` or `check xla-cpu` together with
+`--case <id>` for each case to run. The named `environment-required` cases are then built and run like `run` cases. Such
+a case states no expected output, so the tool prints what the program wrote and fails only if the program does. A
+library case is still type-checked. The option requires `--case`, so that a plain check never runs them.
+
 ## Check the XLA Examples on the CPU
 
 ```sh
@@ -89,13 +96,26 @@ cargo run --locked -p ryft-docs -- build
 This stages a copy of `docs/`, generates the dependency entries pinned to the revision of `HEAD`, builds the book into a
 clean destination and reads the HTML back. It fails if a chapter's complete program, dependency entries or expected
 output differ from the case that was tested, if a Rust block matches no checked program, if a page that offers both
-backends lacks its tab group, or if a local link, a fragment or a repository `blob`, `tree` or `edit` link does not
-resolve. mdBook itself renders a missing region as an empty block and still succeeds, so run this check and not
+backends lacks its tab group, or if a local link, a fragment, an image or a repository `blob`, `tree` or `edit` link
+does not resolve. mdBook itself renders a missing region as an empty block and still succeeds, so run this check and not
 `mdbook build` alone. Any mdBook warning other than the known mdbook-katex version notice fails the build.
 
-Add `--api` to build rustdoc for the host-only crates under `api/`, which lets the check resolve the API links. That
-step takes under a minute from a cold target directory and adds about 600 MB to the site. Without it the API links are
-listed as unverified.
+The build also checks the rendered site as a whole. No page may give one `id` to two elements, because a link reaches
+only the first of them. The `404.html` page must carry a `base` of `/ryft/`, since Pages serves it at any depth. The
+search index must list every chapter of the book. The staged entry page ends with a line that names the commit of
+`HEAD` and says so when the working tree differed from it, and `revision.json` at the root of the site states the same
+for programs. The build fails if the rendered entry page does not link to that commit.
+
+Add `--api` to put the Pages API reference under `api/`, which lets the check resolve the guide's API links against the
+pages that are published. The build takes the Pages artifact that `check api` left in the same work directory when its
+manifest records no problem and the commit, toolchain, target, packages and features that the sources have now, and
+when the uncommitted changes outside the guide's own files are the ones it was built with. Otherwise it builds and
+checks the artifact as `check api` does, says why, and fails if the artifact has a problem. A change to a chapter, an
+example or the theme therefore keeps the artifact, and a change to a crate or to `docs/api.toml` rebuilds it, which
+takes about a minute. The build writes `api/index.html`, the entry page of the reference, which lists each crate with
+its enabled features, names the commit, and explains with the `reason` of `docs/api.toml` why a package has no pages.
+The whole site must then stay within `budget-bytes` of `docs/api.toml`. The reference adds about 800 MB to the site.
+Without `--api` the API links are listed as unverified.
 
 `--report <path>` writes the timings, peak memory and site size of `build`, `check host` or `check xla-cpu` as JSON.
 
@@ -137,8 +157,18 @@ from upstream comments in the generated `ryft-xla-sys` bindings, which are corre
 hand. A link whose target is an item path, which rustdoc writes when it cannot locate the documentation of the item's
 crate, fails the check unless `known-broken-links` lists it by `artifact`, `page` and `href` with a `reason`. A listed
 link that no longer appears in its artifacts fails as well. A `manifest.json` beside each target directory records the
-commit, whether the working tree differed from it, the toolchain, the target, the profile and resolved features of each
-package, the crates, the size and the warnings.
+commit, a fingerprint of the uncommitted changes to the documented sources if there were any, the toolchain, the
+target, the profile and resolved features of each package, the crates, the size, the warnings and the problems that
+the checks found. `build --api` reads it to decide whether the artifact still documents the sources.
+
+A complete artifact that passed is packaged for download under `api/archive` in the work directory. The archive is a
+gzip-compressed tar file that the system `tar` writes, named `ryft-api-reference-<commit>.tar.gz`, or
+`ryft-api-reference-<commit>-dirty.tar.gz` when the documented sources had uncommitted changes. It unpacks into one
+directory of the same name, which holds the rustdoc output, an `index.html` like the entry page of the site, and the
+`manifest.json`. Beside it, `<archive>.sha256` holds the SHA-256 digest and the file name in the form that
+`sha256sum --check` and `shasum -a 256 -c` read. The tool computes the digest with whichever of the two programs the
+system has. The check fails if the archive does not stay under 2 GiB, the most that GitHub accepts for one release
+asset. The archive of a recent commit holds about 145 MB.
 
 The size of an artifact is the sum of its file sizes. The Pages artifact and the book together must stay within the
 budget of the profile, which leaves room under the 1 GB limit of GitHub Pages. The book is measured when a site that
@@ -153,6 +183,54 @@ root `README.md`, and `LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE` files that eq
 Pass `--artifact pages` or `--artifact complete` to build one artifact, and `--skip-packages` to skip the package check.
 `--report <path>` writes the timings, peak memory, manifests, book size and package results as JSON.
 
+## Build the Site to Publish
+
+```sh
+cargo run --locked -p ryft-docs -- check api
+cargo run --locked -p ryft-docs -- build --publish
+```
+
+`build --publish` produces the site that the workflow deploys from `main`. It implies `--api`, so running `check api`
+first in the same work directory makes it publish exactly the pages that were checked. It differs from an ordinary
+build in three ways.
+
+- It leaves out every chapter that is still a placeholder and every chapter that `docs/publication.toml` withholds, by
+  removing their lines from the staged copy of `SUMMARY.md`. A part that loses all of its chapters loses its title. The
+  tracked `SUMMARY.md` is never changed. The pages, the sidebar and the search index of the site then hold only
+  published chapters, and the build checks that.
+- It fails when a published page links to a chapter that is left out, and names every such link with the reason that
+  its target is left out. Write the target, remove the link, or withhold the linking chapter as well. It also fails when
+  a published chapter is nested under one that is left out.
+- It fails when the working tree differs from `HEAD`, including a file that Git neither tracks nor ignores, because the
+  site names the commit that it documents. Pass `--allow-dirty` to preview the publication build of uncommitted work.
+  The entry page then says that the tree had uncommitted changes. The workflow never passes it.
+
+The entry page of the reference in a publication build also links to the complete reference archive of the same commit
+and to its checksum, at the address where the workflow attaches them to the `documentation` prerelease. That link
+works once the workflow has published the commit.
+
+`docs/publication.toml` holds one `[[withheld]]` record per chapter that is written and must not be published yet, with
+the `chapter` as `SUMMARY.md` lists it and a `reason`. Every build validates the file, so a record that names a missing
+chapter, a placeholder or the entry page, or that gives no reason, fails at once.
+
+## Check the Install Path
+
+```sh
+cargo run --locked -p ryft-docs -- check install host
+cargo run --locked -p ryft-docs -- check install xla-cpu
+```
+
+`check host` and `check xla-cpu` point each consumer project at this checkout by path. `check install <group>` writes
+the same projects with exactly the dependency entries that the guide displays, which name the public repository at the
+commit of `HEAD`, and adds nothing that would override them. It covers every `run` case of the group that a published
+chapter shows with its dependency entries. For each case it resolves a lockfile, runs `cargo run --locked` and compares
+the output with the expected text, in the directory `install` and the target directory `target/install-<group>` of the
+work directory. A pass means that a reader who pastes a recipe today gets the result that the chapter shows.
+
+Cargo fetches the commit from GitHub, so the commit must be pushed, and the `xla-cpu` group also downloads the native
+archive. The working tree must match `HEAD` unless `--allow-dirty` is given, because the programs come from the working
+tree and the crates from the commit. The workflow runs both groups on `main` before it deploys.
+
 ## Preview the Site
 
 ```sh
@@ -160,8 +238,9 @@ cargo run --locked -p ryft-docs -- serve --api
 ```
 
 This runs `build` and then serves the site at `http://127.0.0.1:3000/ryft/`, the same prefix as the deployed site,
-including its 404 page. `--port` changes the port and `--no-build` serves the last build again. Plain
-`mdbook serve docs` does not work, because the dependency entries are generated and it serves from `/`.
+including its 404 page. `--port` changes the port and `--no-build` serves the last build again. Add
+`--publish --allow-dirty` to preview the site as `main` would publish your working tree. Plain `mdbook serve docs` does
+not work, because the dependency entries are generated and it serves from `/`.
 
 ## Add or Change an Example
 
@@ -174,7 +253,10 @@ including its 404 page. `--port` changes the port and `--no-build` serves the la
 3. In the chapter, show the dependency entries with `{{#include ../../generated/<case id>.toml}}` and the program with
    one `{{#include}}` per region, in the order the case lists them, separated by blank lines. Adjacent `imports` regions
    take no blank line between them. A chapter may use only `{{#include path}}` and `{{#include path:region}}`. A line
-   range or any other mdBook directive fails the check.
+   range or any other mdBook directive fails the check. To show a part of a program in a section, mark a region inside
+   the function and include it on a line of its own. The staged book renders such a region from the first column,
+   without the leading spaces that all of its lines share, and keeps the indentation inside it. A region that already
+   starts at the first column is left to mdBook unchanged.
 4. Run `check host` or `check xla-cpu` for the case, then `build`.
 
 Every region must be used by a case or a chapter, and every Rust block in a chapter must come from a checked program.
@@ -242,14 +324,18 @@ Every case must be shown by a chapter, by a README through `markdown` or `copies
 | `check-only` | | The exact program type-checked in the advertised configuration. |
 | `expected-failure` | `expected-error`, `passes-with` | The program failed with `expected-error`. |
 | `environment-required` | `environment`, optionally `type-check` | Type checking passed, unless `type-check = false`. |
-| `excerpt` | `of` | The text occurs as whole lines in the assembled program of the case `of`. |
+| `excerpt` | `of` | The text occurs as consecutive lines in the assembled program of the case `of`. |
 | `pending` | `reason` | Nothing yet. The case is counted, and `--reject-pending` fails on it. |
 
 An `expected-failure` case passes when every compiler error, or the program's error output if it compiled, contains
 `expected-error`, and `passes-with` must name a valid neighboring `run` or `check-only` case. The case fails its check
 when an unrelated error, such as a missing import, appears beside the expected one. An `environment-required` case is
-reported as untested with the `environment` it needs, never as passed. An `excerpt` or `pending` case needs no
-`dependencies` or `group`. None of the extra keys that hold text may be empty.
+reported as untested with the `environment` it needs, never as passed. An `excerpt` starts at the first column of its
+block even when its lines sit inside a function of the program, so the check lets it leave out the leading spaces that
+all of its lines share there. It may also open with the `use` statements that its lines need. The program keeps its
+imports at the top of the file and may group them differently, so the check requires only that the program imports
+each of those paths. An `excerpt` or `pending` case needs no `dependencies` or `group`. None of the extra keys
+that hold text may be empty.
 
 The inventory takes three other tables. A `[[readmes]]` entry such as `path = "crates/ryft-kernels/README.md"` requires
 that exactly one case claims each fenced `rust` block of that README, through `markdown` or `copies`. A `[[doctests]]`
@@ -260,10 +346,15 @@ case with `example = "<target>"` for every `[[example]]` target of `ryft`, as `c
 
 ## Write Planned Chapters
 
-`docs/src/SUMMARY.md` lists every planned chapter, so the sidebar shows the whole structure. A chapter that is not
-written yet holds its title and the line `TODO(eaplatanios): Write this.` and nothing else. Replace that line when you
-write the chapter. The `build` command reports how many placeholders remain. Pass `--reject-placeholders` when building
-a site to publish, and remove the unwritten chapters from `SUMMARY.md` for that build.
+`docs/src/SUMMARY.md` lists every planned chapter, so the sidebar of a preview shows the whole structure. A chapter that
+is not written yet holds its title and the line `TODO(eaplatanios): Write this.` and nothing else. Replace that line
+when you write the chapter. The `build` command reports how many placeholders remain.
+
+A placeholder is never published. `build --publish` leaves it out of the site, as
+[Build the Site to Publish](#build-the-site-to-publish) describes, so `SUMMARY.md` needs no edit before a deployment. A
+link from a written chapter to a placeholder passes an ordinary build and fails the publication build, which names the
+link. Pass `--reject-placeholders` to any build to fail while a placeholder remains, for a book that must be complete,
+such as the book of a release.
 
 ## Offer Both Backends
 

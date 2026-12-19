@@ -7,9 +7,11 @@ use std::any::Any;
 use std::collections::TryReserveError;
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::Arc;
+
+use thiserror::Error;
 
 use ryft_core::{ParameterError, ProgramError};
-use thiserror::Error;
 
 use crate::CodecError;
 
@@ -20,7 +22,10 @@ use crate::CodecError;
 /// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize).
 /// Use [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check whether
 /// readers can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
-#[derive(Clone, Debug, PartialEq, Error)]
+///
+/// Extensions can preserve a typed cause with [`Self::custom`]. Two [`Self::Custom`] errors compare equal only when
+/// they share the same payload, as they do after cloning.
+#[derive(Clone, Debug, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
     Io { path: String, message: String },
@@ -97,9 +102,27 @@ pub enum CheckpointError {
 
     #[error(transparent)]
     Program(#[from] ProgramError),
+
+    #[error("{0}")]
+    Custom(#[source] Arc<dyn std::error::Error + Send + Sync>),
 }
 
 impl CheckpointError {
+    /// Wraps an extension error in [`Self::Custom`], preserving its type and message. Use [`Self::downcast_custom`]
+    /// to inspect the original error in the process that produced it.
+    #[inline]
+    pub fn custom(error: impl 'static + std::error::Error + Send + Sync) -> Self {
+        Self::Custom(Arc::new(error))
+    }
+
+    /// Returns the original error if this is a [`Self::Custom`] error with a payload of type `T`.
+    /// Returns [`None`] for other payload types and other variants.
+    #[inline]
+    pub fn downcast_custom<T: 'static + std::error::Error>(&self) -> Option<&T> {
+        let Self::Custom(error) = self else { return None };
+        error.as_ref().downcast_ref::<T>()
+    }
+
     /// Converts an I/O error using the affected file's path for diagnostics.
     pub(crate) fn from_io_error(path: &Path, error: std::io::Error) -> Self {
         Self::from_stream_error(path.display(), error)
@@ -132,6 +155,102 @@ impl CheckpointError {
     }
 }
 
+impl PartialEq for CheckpointError {
+    fn eq(&self, other: &Self) -> bool {
+        match self {
+            Self::Io { path, message } => {
+                matches!(
+                    other,
+                    Self::Io { path: other_path, message: other_message }
+                        if path == other_path && message == other_message,
+                )
+            }
+            Self::Allocation { path, bytes, source } => {
+                matches!(
+                    other,
+                    Self::Allocation { path: other_path, bytes: other_bytes, source: other_source }
+                        if path == other_path && bytes == other_bytes && source == other_source,
+                )
+            }
+            Self::Conflict { path: left } => matches!(other, Self::Conflict { path: right } if left == right),
+            Self::Unsupported { path, message } => {
+                matches!(
+                    other,
+                    Self::Unsupported { path: other_path, message: other_message }
+                        if path == other_path && message == other_message,
+                )
+            }
+            Self::Recovery { source, recovery } => {
+                matches!(
+                    other,
+                    Self::Recovery { source: other_source, recovery: other_recovery }
+                        if source == other_source && recovery == other_recovery,
+                )
+            }
+            Self::InvalidHeader { message: left } => {
+                matches!(other, Self::InvalidHeader { message: right } if left == right)
+            }
+            Self::InvalidArray { name, message } => {
+                matches!(
+                    other,
+                    Self::InvalidArray { name: other_name, message: other_message }
+                        if name == other_name && message == other_message,
+                )
+            }
+            Self::UnknownArray { name: left } => matches!(other, Self::UnknownArray { name: right } if left == right),
+            Self::ManifestMismatch { message: left } => {
+                matches!(other, Self::ManifestMismatch { message: right } if left == right)
+            }
+            Self::InvalidManifest { message: left } => {
+                matches!(other, Self::InvalidManifest { message: right } if left == right)
+            }
+            Self::Import { message: left } => matches!(other, Self::Import { message: right } if left == right),
+            Self::InvalidFile { path, message } => {
+                matches!(
+                    other,
+                    Self::InvalidFile { path: other_path, message: other_message }
+                        if path == other_path && message == other_message,
+                )
+            }
+            Self::InvalidArgument { message: left } => {
+                matches!(other, Self::InvalidArgument { message: right } if left == right)
+            }
+            Self::ExistingCheckpoint { path: left } => {
+                matches!(other, Self::ExistingCheckpoint { path: right } if left == right)
+            }
+            Self::UnfinalizedCheckpoint { path: left } => {
+                matches!(other, Self::UnfinalizedCheckpoint { path: right } if left == right)
+            }
+            Self::MissingCheckpoint { message: left } => {
+                matches!(other, Self::MissingCheckpoint { message: right } if left == right)
+            }
+            Self::WorkerPanicked { message: left } => {
+                matches!(other, Self::WorkerPanicked { message: right } if left == right)
+            }
+            Self::Canceled => matches!(other, Self::Canceled),
+            Self::Timeout { message: left } => matches!(other, Self::Timeout { message: right } if left == right),
+            Self::Barrier { key, message } => {
+                matches!(
+                    other,
+                    Self::Barrier { key: other_key, message: other_message }
+                        if key == other_key && message == other_message,
+                )
+            }
+            Self::ParameterConversion { path, message } => {
+                matches!(
+                    other,
+                    Self::ParameterConversion { path: other_path, message: other_message }
+                        if path == other_path && message == other_message,
+                )
+            }
+            Self::Codec(left) => matches!(other, Self::Codec(right) if left == right),
+            Self::Parameter(left) => matches!(other, Self::Parameter(right) if left == right),
+            Self::Program(left) => matches!(other, Self::Program(right) if left == right),
+            Self::Custom(left) => matches!(other, Self::Custom(right) if Arc::ptr_eq(left, right)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
@@ -140,6 +259,31 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn test_checkpoint_error_custom() {
+        /// An application error without `Clone` or `PartialEq`.
+        #[derive(Debug, Error)]
+        #[error("invalid cursor at batch `{0}`")]
+        struct InvalidCursor(u64);
+
+        let error = CheckpointError::custom(InvalidCursor(42));
+        assert_eq!(error.to_string(), "invalid cursor at batch `42`");
+        assert_eq!(error.source().unwrap().to_string(), "invalid cursor at batch `42`");
+        assert_eq!(error.downcast_custom::<InvalidCursor>().unwrap().0, 42);
+        assert_eq!(error, error.clone());
+        assert_ne!(error, CheckpointError::custom(InvalidCursor(42)));
+    }
+
+    #[test]
+    fn test_checkpoint_error_downcast_custom() {
+        let error = CheckpointError::custom(io::Error::from(io::ErrorKind::InvalidData));
+        let recovered = CheckpointError::from_stream_error("weights", io::Error::other(error.clone()));
+        assert_eq!(recovered, error);
+        assert_eq!(recovered.downcast_custom::<io::Error>().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert!(recovered.downcast_custom::<ParameterError>().is_none());
+        assert!(CheckpointError::Canceled.downcast_custom::<io::Error>().is_none());
+    }
 
     #[test]
     fn test_checkpoint_error_from_io_error() {
@@ -184,5 +328,22 @@ mod tests {
         let error = source.clone().with_recovery(Err(recovery.clone()));
         assert_eq!(error.source().unwrap().to_string(), source.to_string());
         assert_eq!(error, CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery) });
+    }
+
+    #[test]
+    fn test_checkpoint_error_eq() {
+        let error = CheckpointError::Io { path: "state".to_string(), message: "read failed".to_string() };
+        assert_eq!(error, CheckpointError::Io { path: "state".to_string(), message: "read failed".to_string() });
+        assert_ne!(error, CheckpointError::Io { path: "loader".to_string(), message: "read failed".to_string() });
+        assert_ne!(error, CheckpointError::Io { path: "state".to_string(), message: "write failed".to_string() });
+        assert_ne!(
+            error,
+            CheckpointError::InvalidFile { path: "state".to_string(), message: "read failed".to_string() }
+        );
+
+        let cause = CheckpointError::custom(io::Error::other("cursor unavailable"));
+        let failure = cause.clone().with_recovery(Err(error));
+        assert_eq!(failure, failure.clone());
+        assert_ne!(failure, cause.with_recovery(Err(CheckpointError::Canceled)));
     }
 }

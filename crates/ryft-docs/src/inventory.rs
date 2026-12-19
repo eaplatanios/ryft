@@ -38,7 +38,7 @@ pub(crate) enum Group {
 
 impl Group {
     /// Returns the group that `name` spells, if any.
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             "host" => Some(Self::Host),
             "xla-cpu" => Some(Self::XlaCpu),
@@ -639,6 +639,14 @@ impl Inventory {
         Ok(tables.join("\n\n") + "\n")
     }
 
+    /// Renders the dependency entries that the guide shows for `case`, which pin every Ryft crate to the full commit
+    /// `revision` of the public repository. A reader pastes exactly this text, and `check install` builds with it.
+    pub(crate) fn displayed_dependency_entries(&self, case: &Case, revision: &str) -> Result<String, Error> {
+        self.dependency_entries(case, |_| {
+            Ok(vec![format!("git = \"{}\"", Repository::URL), format!("rev = \"{revision}\"")])
+        })
+    }
+
     /// Checks every include directive of every chapter against the sources, before mdBook runs.
     ///
     /// mdBook logs a missing file and renders a missing region as an empty block, and its build still succeeds. This
@@ -879,11 +887,114 @@ impl Inventory {
     }
 }
 
-/// Returns whether `program` contains `lines` as consecutive whole lines. An empty `lines` shows nothing of a program,
-/// so it is contained in none.
+/// Returns whether `program` contains `lines`. A fragment that a page takes from inside a function starts at the first
+/// column, so `lines` may leave out the leading spaces that all of its lines share in `program`. A blank line matches a
+/// blank line. A fragment may also open with the `use` statements that its other lines need. A complete program keeps
+/// its imports at the top of the file and may group them differently, so each path that those statements import must
+/// be imported somewhere in `program`, and the lines after them must occur as consecutive lines. An empty `lines` shows
+/// nothing of a program, so it is contained in none.
 pub(crate) fn contains_lines(program: &str, lines: &[&str]) -> bool {
-    let program = program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
-    !lines.is_empty() && lines.len() <= program.len() && program.windows(lines.len()).any(|window| window == lines)
+    let shown = program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
+    if contains_consecutive_lines(&shown, lines) {
+        return true;
+    }
+
+    // The opening statements end at the first line that neither continues a `use` statement nor is blank.
+    let mut imported = Vec::new();
+    let mut statement = String::new();
+    let mut rest = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if statement.is_empty() && !line.is_empty() && !line.starts_with("use ") {
+            break;
+        }
+        statement.push_str(line);
+        if line.ends_with(';') {
+            imported.extend(imported_paths(&statement));
+            statement.clear();
+        }
+        rest = index + 1;
+    }
+    if imported.is_empty() || !statement.is_empty() {
+        return false;
+    }
+    let available =
+        import_statements(&shown).iter().flat_map(|statement| imported_paths(statement)).collect::<Vec<_>>();
+    imported.iter().all(|path| available.contains(path))
+        && (rest == lines.len() || contains_consecutive_lines(&shown, &lines[rest..]))
+}
+
+/// Returns whether `program` contains `lines` as consecutive whole lines, after removing the leading spaces that all
+/// of `lines` leave out.
+fn contains_consecutive_lines(program: &[&str], lines: &[&str]) -> bool {
+    !lines.is_empty()
+        && lines.len() <= program.len()
+        && program.windows(lines.len()).any(|window| {
+            // The first line that is not blank fixes the indentation that every other line must have left out as well.
+            let shown = window.iter().zip(lines).find(|(_, line)| !line.is_empty());
+            let Some(indentation) = shown.and_then(|(shown, line)| shown.strip_suffix(line)) else {
+                return false;
+            };
+            indentation.bytes().all(|byte| byte == b' ')
+                && window.iter().zip(lines).all(|(shown, line)| match line.is_empty() {
+                    true => shown.trim().is_empty(),
+                    false => shown.strip_prefix(indentation) == Some(line),
+                })
+        })
+}
+
+/// Returns the `use` statements of `program`, each joined into one line. A statement starts on a line that begins with
+/// `use` or `pub use` after its indentation and ends on the first line that ends with a semicolon.
+fn import_statements(program: &[&str]) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut statement = String::new();
+    for line in program {
+        let line = line.trim();
+        if statement.is_empty() && !line.starts_with("use ") && !line.starts_with("pub use ") {
+            continue;
+        }
+        statement.push_str(line);
+        if line.ends_with(';') {
+            statements.push(std::mem::take(&mut statement));
+        }
+    }
+    statements
+}
+
+/// Returns every path that the `use` statement `statement` imports, with nested groups expanded. For example,
+/// `use a::{b, c::{self, d as e}};` imports `a::b`, `a::c` and `a::c::d as e`.
+fn imported_paths(statement: &str) -> Vec<String> {
+    fn expand(prefix: &str, tree: &str, paths: &mut Vec<String>) {
+        let tree = tree.trim();
+        match tree.split_once('{') {
+            Some((head, group)) => {
+                // The items of a group are separated by the commas that sit outside every nested group.
+                let group = group.strip_suffix('}').unwrap_or(group);
+                let prefix = format!("{prefix}{}", head.trim());
+                let mut depth = 0usize;
+                let mut start = 0;
+                for (index, character) in group.char_indices().chain(std::iter::once((group.len(), ','))) {
+                    match character {
+                        '{' => depth += 1,
+                        '}' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            expand(&prefix, &group[start..index], paths);
+                            start = index + 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None if tree.is_empty() => {}
+            None if tree == "self" => paths.push(prefix.trim_end_matches("::").to_string()),
+            None => paths.push(format!("{prefix}{}", tree.split_whitespace().collect::<Vec<_>>().join(" "))),
+        }
+    }
+
+    let statement = statement.trim().trim_end_matches(';');
+    let tree = statement.strip_prefix("pub ").unwrap_or(statement).trim_start();
+    let mut paths = Vec::new();
+    expand("", tree.strip_prefix("use ").unwrap_or(tree), &mut paths);
+    paths
 }
 
 /// Returns the chapter paths listed in `SUMMARY.md`, relative to `docs/src`.
@@ -896,6 +1007,52 @@ pub(crate) fn chapters(repository: &Repository) -> Result<Vec<String>, Error> {
         }
     }
     Ok(listed)
+}
+
+/// Returns the text of chapter `chapter` as the book is staged, where `text` is the chapter as tracked.
+///
+/// mdBook includes the lines of a region as the source has them, so a region taken from inside a function would render
+/// with the indentation of that function. Each line that holds only an include of such a region is therefore replaced
+/// by the region without the leading spaces that its lines share, as [`dedent`] removes them. Every other line stays as
+/// it is, including the include of a region that starts at the first column, of a whole file and of generated
+/// dependency entries, all of which mdBook resolves.
+pub(crate) fn dedent_includes(repository: &Repository, chapter: &str, text: &str) -> Result<String, Error> {
+    let location = format!("docs/src/{chapter}");
+    let chapter_path = repository.sources().join(chapter);
+    let examples = repository.examples();
+    let mut staged = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let directive = line.trim_end_matches(['\n', '\r']);
+        if let Some(body) = directive.strip_prefix("{{#include ").and_then(|rest| rest.strip_suffix("}}"))
+            && let Some((path, name)) = body.trim().split_once(':')
+            && path.ends_with(".rs")
+            && !name.is_empty()
+            && name.chars().all(is_region_character)
+            && let Ok(relative) = normalize(&chapter_path.parent().unwrap().join(path)).strip_prefix(&examples)
+        {
+            let included = region(repository, &format!("{}:{name}", slash_path(relative)), &location)?;
+            let dedented = dedent(&included);
+            if dedented != included {
+                staged.push_str(&dedented);
+                staged.push_str(&line[directive.len()..]);
+                continue;
+            }
+        }
+        staged.push_str(line);
+    }
+    Ok(staged)
+}
+
+/// Returns `text` without the leading spaces that all of its lines share. A line that holds only whitespace does not
+/// count toward what the lines share, and it becomes empty.
+pub(crate) fn dedent(text: &str) -> String {
+    let indentation = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let shared = text.split('\n').filter(|line| !line.trim().is_empty()).map(indentation).min().unwrap_or(0);
+    if shared == 0 {
+        return text.to_string();
+    }
+    let lines = text.split('\n').map(|line| if line.trim().is_empty() { "" } else { &line[shared..] });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Returns the required features of the `[[example]]` target `target` of `ryft` that `metadata` lists.
@@ -2209,11 +2366,48 @@ shown-in = [\"chapter.md\"]
 
     #[test]
     fn test_contains_lines() {
-        let program = "fn a() {\n    one();\n    two();\n}\n";
-        assert!(contains_lines(program, &["    one();", "    two();"]));
+        let program = "fn a() {\n    one();\n\n    if two() {\n        three();\n    }\n}\n";
+        assert!(contains_lines(program, &["    one();", "", "    if two() {"]));
         assert!(!contains_lines(program, &[]));
-        assert!(!contains_lines(program, &["one();"]));
-        assert!(!contains_lines(program, &["    two();", "    one();"]));
+        assert!(!contains_lines(program, &[""]));
+        assert!(!contains_lines(program, &["two();"]));
+        assert!(!contains_lines(program, &["    if two() {", "    one();"]));
+
+        // A fragment may leave out the indentation that all of its lines share.
+        assert!(contains_lines(program, &["one();", "", "if two() {", "    three();", "}"]));
+        assert!(contains_lines(program, &["three();"]));
+
+        // Lines that leave out different amounts, or that are indented further than the program, do not match.
+        assert!(!contains_lines(program, &["if two() {", "three();"]));
+        assert!(!contains_lines(program, &["        one();"]));
+
+        // A fragment may open with the imports that its lines need, however the program groups them.
+        let program = "use a::{b, c::{self, d as e}};\nuse f::g;\n\nfn h() {\n    one();\n    two();\n}\n";
+        assert!(contains_lines(program, &["use a::b;", "use f::g;", "", "one();", "two();"]));
+        assert!(contains_lines(program, &["use a::c;", "", "use a::c::d as e;", "", "two();"]));
+        assert!(contains_lines(program, &["use a::{", "    b,", "    c,", "};", "one();"]));
+        assert!(contains_lines(program, &["use f::g;"]));
+        assert!(contains_lines(program, &["use f::g;", "", "fn h() {"]));
+
+        // An import that the program lacks, lines that the program lacks and an unfinished statement do not match.
+        assert!(!contains_lines(program, &["use a::d;", "", "one();"]));
+        assert!(!contains_lines(program, &["use a::c::d;", "", "one();"]));
+        assert!(!contains_lines(program, &["use a::b;", "", "three();"]));
+        assert!(!contains_lines(program, &["use a::{", "    b,"]));
+        assert!(!contains_lines(program, &["one();", "use a::b;"]));
+    }
+
+    #[test]
+    fn test_imported_paths() {
+        assert_eq!(imported_paths("use a::b;"), ["a::b"]);
+        assert_eq!(
+            imported_paths("pub use a::{b, c::{self, d  as  e}, f::*,};"),
+            ["a::b", "a::c", "a::c::d as e", "a::f::*"]
+        );
+        assert_eq!(
+            import_statements(&["use a::{", "    b,", "};", "", "fn c() {", "    use d::e;", "}"]),
+            ["use a::{b,};", "use d::e;"]
+        );
     }
 
     #[test]
@@ -2227,6 +2421,93 @@ shown-in = [\"chapter.md\"]
 
         std::fs::remove_file(repository.sources().join("training/xor.md")).unwrap();
         assert_eq!(message(chapters(&repository)), "`SUMMARY.md` lists `training/xor.md`, which does not exist");
+    }
+
+    #[test]
+    fn test_dedent_includes() {
+        let source = "\
+// ANCHOR: imports
+use ryft::Array;
+// ANCHOR_END: imports
+
+// ANCHOR: main
+fn main() {
+    // ANCHOR: arrays
+    let x = Array::scalar(1.0f32);
+
+    if x.rank() == 0 {
+        println!(\"{x}\");
+    }
+    // ANCHOR_END: arrays
+}
+// ANCHOR_END: main
+";
+        let chapter = "\
+# Chapter
+
+```toml
+{{#include ../../generated/example.toml}}
+```
+
+```rust
+{{#include ../../examples/example/main.rs:imports}}
+
+{{#include ../../examples/example/main.rs:main}}
+```
+
+The arrays, as `{{#include ../../examples/example/main.rs:arrays}}` would include them:
+
+```rust
+{{#include ../../examples/example/main.rs:arrays}}
+```
+
+```text
+{{#include ../../examples/example/output.txt}}
+```
+";
+        let (_directory, repository) =
+            repository(&[("docs/examples/example/main.rs", source), ("docs/examples/example/output.txt", "    1\n")]);
+
+        // Only the include of the region inside `main` is replaced. It loses the four spaces that its lines share,
+        // keeps the indentation of the nested block and keeps its blank line empty. The regions at the first column,
+        // the whole files and a directive within a sentence stay for mdBook, byte for byte.
+        let arrays = "let x = Array::scalar(1.0f32);\n\nif x.rank() == 0 {\n    println!(\"{x}\");\n}";
+        assert_eq!(
+            dedent_includes(&repository, "part/chapter.md", chapter).unwrap(),
+            chapter
+                .replace("```rust\n{{#include ../../examples/example/main.rs:arrays}}", &format!("```rust\n{arrays}")),
+        );
+
+        // The line ending of the directive follows the region, and a region that does not exist is reported.
+        assert_eq!(
+            dedent_includes(&repository, "part/chapter.md", "{{#include ../../examples/example/main.rs:arrays}}\r\n")
+                .unwrap(),
+            format!("{arrays}\r\n"),
+        );
+        assert_eq!(
+            message(dedent_includes(
+                &repository,
+                "part/chapter.md",
+                "{{#include ../../examples/example/main.rs:absent}}"
+            )),
+            "docs/src/part/chapter.md: `example/main.rs` has no region `absent` (it has arrays, imports, main)",
+        );
+    }
+
+    #[test]
+    fn test_dedent() {
+        assert_eq!(
+            dedent("    let x = 1;\n\n    if x > 0 {\n        run();\n    }"),
+            "let x = 1;\n\nif x > 0 {\n    run();\n}"
+        );
+
+        // A line of fewer spaces than the others share does not count, and it becomes empty.
+        assert_eq!(dedent("        a\n  \n    b"), "    a\n\nb");
+
+        // Text that starts at the first column, text without lines and blank text stay as they are.
+        assert_eq!(dedent("fn main() {\n    run();\n}"), "fn main() {\n    run();\n}");
+        assert_eq!(dedent(""), "");
+        assert_eq!(dedent("  \n"), "  \n");
     }
 
     #[test]

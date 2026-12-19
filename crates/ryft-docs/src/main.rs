@@ -75,6 +75,9 @@ pub(crate) struct Repository {
     /// The cached result of [`Repository::revision`].
     revision: OnceLock<String>,
 
+    /// The cached result of [`Repository::is_dirty`].
+    dirty: OnceLock<bool>,
+
     /// The cached toolchain channel that `rust-toolchain.toml` names, which [`Repository::apply_toolchain`] sets.
     toolchain: OnceLock<String>,
 }
@@ -83,9 +86,19 @@ impl Repository {
     /// The URL of the repository that the guide documents. Displayed dependency entries and repository links use it.
     pub(crate) const URL: &str = "https://github.com/eaplatanios/ryft";
 
+    /// The public URL of the deployed guide, which ends at the site prefix. A reference that is read away from the
+    /// site, such as the downloaded one, links back to it.
+    pub(crate) const SITE_URL: &str = "https://eaplatanios.github.io/ryft/";
+
     /// Creates a [`Repository`] rooted at `root`.
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root, metadata: OnceLock::new(), revision: OnceLock::new(), toolchain: OnceLock::new() }
+        Self {
+            root,
+            metadata: OnceLock::new(),
+            revision: OnceLock::new(),
+            dirty: OnceLock::new(),
+            toolchain: OnceLock::new(),
+        }
     }
 
     /// Returns the repository root.
@@ -136,6 +149,21 @@ impl Repository {
             return Err(Error::check(format!("`git rev-parse HEAD` failed:\n{stderr}")));
         }
         Ok(self.revision.get_or_init(|| stdout.trim().to_string()))
+    }
+
+    /// Returns whether the working tree differs from `HEAD`. A file that Git neither tracks nor ignores counts as a
+    /// difference, because a build reads it like any other file. Git runs once, and later calls reuse the answer.
+    pub(crate) fn is_dirty(&self) -> Result<bool, Error> {
+        if let Some(dirty) = self.dirty.get() {
+            return Ok(*dirty);
+        }
+        let mut command = Command::new("git");
+        command.args(["status", "--porcelain"]).current_dir(&self.root);
+        let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+        if code != 0 {
+            return Err(Error::check(format!("`git status` failed:\n{stderr}")));
+        }
+        Ok(*self.dirty.get_or_init(|| !stdout.trim().is_empty()))
     }
 
     /// Pins `command`, a Cargo or rustfmt command that builds or formats examples, to the toolchain that
@@ -385,11 +413,20 @@ pub(crate) struct Options {
     /// The time allowed for each Cargo command.
     timeout: Duration,
 
-    /// Whether `build` also builds the host-only rustdoc subset.
+    /// Whether `build` also adds the Pages API reference to the site.
     api: bool,
+
+    /// Whether `build` builds the site that `main` publishes.
+    publish: bool,
+
+    /// Whether `build --publish` and `check install` accept a working tree that differs from `HEAD`.
+    allow_dirty: bool,
 
     /// Whether a placeholder chapter fails the build.
     reject_placeholders: bool,
+
+    /// Whether `check host` and `check xla-cpu` run the selected `environment-required` cases.
+    run_environment_required: bool,
 
     /// Whether a pending case fails the check.
     reject_pending: bool,
@@ -416,23 +453,29 @@ impl Options {
 usage: ryft-docs <command> [options]
 
 commands:
-  check host          check the examples that need no native code
-  check xla-cpu       check the examples that enable `xla` on the CPU
-  check api           build and check both API reference artifacts and the package archives
-  build               build the book and check what it delivers
-  serve               build the book and preview it under /ryft/
-  sync                rewrite the static README copies from the assembled programs
-  assemble            write the consumer projects without building them
-  tools               print the install command of the pinned mdBook tools and check their versions
+  check host             check the examples that need no native code
+  check xla-cpu          check the examples that enable `xla` on the CPU
+  check api              build and check both API reference artifacts and the package archives
+  check install <group>  run the guide's recipes of `host` or `xla-cpu` from the public repository at `HEAD`
+  build                  build the book and check what it delivers
+  serve                  build the book and preview it under /ryft/
+  sync                   rewrite the static README copies from the assembled programs
+  assemble               write the consumer projects without building them
+  tools                  print the install command of the pinned mdBook tools and check their versions
 
 options (a command ignores the options that it does not read):
   --case <id>             check only this case (repeatable)
   --work-dir <path>       directory outside the repository for staged sources, builds and the site
   --tools <path>          Cargo install root that holds the pinned mdBook tools
   --timeout <seconds>     seconds allowed for each Cargo command (default 600)
-  --api                   also build the host-only rustdoc subset under api/
-  --reject-placeholders   fail if a chapter is still a placeholder, for publishing
+  --api                   also add the Pages API reference under api/, from `check api` or a build of its own
+  --publish               build the site that `main` publishes, with `--api` and without unpublished chapters
+  --allow-dirty           let `--publish` and `check install` accept a working tree that differs from `HEAD`
+  --reject-placeholders   fail if a chapter is still a placeholder, for a book that must be complete
   --reject-pending        fail if a case is still pending
+  --run-environment-required
+                          build and run the `environment-required` cases named with `--case`, on a machine that
+                          provides what they need
   --port <port>           port of the preview server (default 3000)
   --no-build              serve the existing site without rebuilding
   --report <path>         write timings and sizes to this JSON file
@@ -465,7 +508,10 @@ environment:
                 .unwrap_or_else(|| repository.docs().join("target").join("tools")),
             timeout: COMMAND_TIMEOUT,
             api: false,
+            publish: false,
+            allow_dirty: false,
             reject_placeholders: false,
+            run_environment_required: false,
             reject_pending: false,
             port: 3000,
             no_build: false,
@@ -486,7 +532,15 @@ environment:
             };
             let flag = matches!(
                 name.as_str(),
-                "--api" | "--reject-placeholders" | "--reject-pending" | "--no-build" | "--skip-packages" | "--help",
+                "--api"
+                    | "--publish"
+                    | "--allow-dirty"
+                    | "--reject-placeholders"
+                    | "--reject-pending"
+                    | "--run-environment-required"
+                    | "--no-build"
+                    | "--skip-packages"
+                    | "--help",
             );
             if flag && inline.is_some() {
                 return Err(Error::Usage { message: format!("`{name}` takes no value") });
@@ -503,7 +557,10 @@ environment:
                     options.timeout = Duration::from_secs(seconds);
                 }
                 "--api" => options.api = true,
+                "--publish" => options.publish = true,
+                "--allow-dirty" => options.allow_dirty = true,
                 "--reject-placeholders" => options.reject_placeholders = true,
+                "--run-environment-required" => options.run_environment_required = true,
                 "--reject-pending" => options.reject_pending = true,
                 "--port" => {
                     let port = value()?;
@@ -530,6 +587,13 @@ environment:
             ["check", "host"] => Subcommand::Check(CheckTarget::Group(Group::Host)),
             ["check", "xla-cpu"] => Subcommand::Check(CheckTarget::Group(Group::XlaCpu)),
             ["check", "api"] => Subcommand::Check(CheckTarget::Api),
+            ["check", "install", group] => match Group::from_name(group) {
+                Some(group) => Subcommand::Check(CheckTarget::Install(group)),
+                None => {
+                    let message = format!("`check install` needs the group `host` or `xla-cpu`, not `{group}`");
+                    return Err(Error::Usage { message });
+                }
+            },
             ["build"] => Subcommand::Build,
             ["serve"] => Subcommand::Serve,
             ["sync"] => Subcommand::Sync,
@@ -538,6 +602,10 @@ environment:
             [] => return Err(Error::Usage { message: "missing command".to_string() }),
             other => return Err(Error::Usage { message: format!("unknown command `{}`", other.join(" ")) }),
         };
+        if options.run_environment_required && options.cases.is_empty() {
+            let message = "`--run-environment-required` runs only the cases that `--case` names".to_string();
+            return Err(Error::Usage { message });
+        }
         Ok(Some(options))
     }
 
@@ -556,9 +624,25 @@ environment:
         self.timeout
     }
 
-    /// Returns whether `build` also builds the host-only rustdoc subset.
+    /// Returns whether `build` also adds the Pages API reference to the site, which `--publish` implies.
     pub(crate) fn api(&self) -> bool {
-        self.api
+        self.api || self.publish
+    }
+
+    /// Returns whether `build` builds the site that `main` publishes.
+    pub(crate) fn publish(&self) -> bool {
+        self.publish
+    }
+
+    /// Returns whether `build --publish` and `check install` accept a working tree that differs from `HEAD`.
+    pub(crate) fn allow_dirty(&self) -> bool {
+        self.allow_dirty
+    }
+
+    /// Returns whether `check host` and `check xla-cpu` build and run the `environment-required` cases named with
+    /// `--case`, on a machine that provides what they need.
+    pub(crate) fn run_environment_required(&self) -> bool {
+        self.run_environment_required
     }
 
     /// Returns whether a placeholder chapter fails the build.
@@ -775,6 +859,7 @@ enum Subcommand {
 enum CheckTarget {
     Group(Group),
     Api,
+    Install(Group),
 }
 
 /// Runs the rustdoc wrapper when `check api` started this process as Cargo's rustdoc, and otherwise runs the command
@@ -804,6 +889,7 @@ fn main() -> ExitCode {
     let result = match options.command {
         Subcommand::Check(CheckTarget::Group(group)) => consumers::check_group(&repository, &options, group),
         Subcommand::Check(CheckTarget::Api) => api::check(&repository, &options),
+        Subcommand::Check(CheckTarget::Install(group)) => consumers::check_install(&repository, &options, group),
         Subcommand::Build => book::build(&repository, &options).map(|_| ()),
         Subcommand::Serve => serve::serve(&repository, &options),
         Subcommand::Sync => consumers::sync(&repository),
@@ -868,9 +954,21 @@ pub(crate) mod tests {
         Metadata::parse(&json!({ "packages": packages }).to_string()).unwrap()
     }
 
+    /// Records `revision` as the commit of `HEAD` and `dirty` as the state of the working tree, so that a test of a
+    /// repository that Git does not manage never runs Git.
+    fn pin(repository: &Repository, revision: &str, dirty: bool) {
+        assert!(repository.revision.set(revision.to_string()).is_ok());
+        assert!(repository.dirty.set(dirty).is_ok());
+    }
+
     fn parse(arguments: &[&str]) -> Result<Option<Options>, Error> {
         let checkout = Repository::new(PathBuf::from("/checkout"));
         Options::parse(&checkout, arguments.iter().map(|argument| argument.to_string()))
+    }
+
+    /// Returns the options that the valid command line `arguments` spells.
+    pub(crate) fn options(arguments: &[&str]) -> Options {
+        parse(arguments).unwrap().unwrap()
     }
 
     #[test]
@@ -879,6 +977,25 @@ pub(crate) mod tests {
         let checkout = Repository::new(PathBuf::from("/checkout"));
         assert!(checkout.metadata.set(metadata(vec![package("ryft", json!({}), json!([]))])).is_ok());
         assert_eq!(checkout.metadata().unwrap().package("ryft").unwrap().directory(), Path::new("/repository/ryft"));
+    }
+
+    #[test]
+    fn test_repository_revision() {
+        // The revision and the tree state are cached, so later calls do not run Git, which would fail here.
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        pin(&checkout, "0123456789abcdef0123456789abcdef01234567", true);
+        assert_eq!(checkout.revision().unwrap(), "0123456789abcdef0123456789abcdef01234567");
+    }
+
+    #[test]
+    fn test_repository_is_dirty() {
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        pin(&checkout, "0123456789abcdef0123456789abcdef01234567", true);
+        assert!(checkout.is_dirty().unwrap());
+
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        pin(&checkout, "0123456789abcdef0123456789abcdef01234567", false);
+        assert!(!checkout.is_dirty().unwrap());
     }
 
     #[test]
@@ -1042,11 +1159,31 @@ pub(crate) mod tests {
         assert_eq!(options.artifact(), Some(Artifact::Pages));
         assert!(options.skip_packages());
 
+        let options = parse(&["check", "install", "host"]).unwrap().unwrap();
+        assert_eq!(options.command, Subcommand::Check(CheckTarget::Install(Group::Host)));
+        assert!(!options.allow_dirty());
+
+        let options = parse(&["check", "install", "xla-cpu", "--allow-dirty"]).unwrap().unwrap();
+        assert_eq!(options.command, Subcommand::Check(CheckTarget::Install(Group::XlaCpu)));
+        assert!(options.allow_dirty());
+
         let options = parse(&["build", "--api", "--reject-placeholders", "--tools=/tools"]).unwrap().unwrap();
         assert_eq!(options.command, Subcommand::Build);
         assert!(options.api());
+        assert!(!options.publish());
         assert!(options.reject_placeholders());
         assert_eq!(options.tools(), Path::new("/tools"));
+
+        let options = parse(&["check", "xla-cpu", "--case", "triton-run", "--run-environment-required"]);
+        let options = options.unwrap().unwrap();
+        assert!(options.run_environment_required());
+        assert_eq!(options.cases(), ["triton-run"]);
+
+        // A publication build always carries the API reference.
+        let options = parse(&["build", "--publish"]).unwrap().unwrap();
+        assert!(options.publish());
+        assert!(options.api());
+        assert!(!options.allow_dirty());
 
         let options = parse(&["serve", "--no-build", "--port", "3190"]).unwrap().unwrap();
         assert_eq!(options.command, Subcommand::Serve);
@@ -1072,6 +1209,15 @@ pub(crate) mod tests {
             Err(Error::Usage { message }) if message == "unknown command `check`",
         ));
         assert!(matches!(
+            parse(&["check", "install"]),
+            Err(Error::Usage { message }) if message == "unknown command `check install`",
+        ));
+        assert!(matches!(
+            parse(&["check", "install", "api"]),
+            Err(Error::Usage { message })
+                if message == "`check install` needs the group `host` or `xla-cpu`, not `api`",
+        ));
+        assert!(matches!(
             parse(&["build", "--bogus"]),
             Err(Error::Usage { message }) if message == "unknown option `--bogus`",
         ));
@@ -1094,6 +1240,15 @@ pub(crate) mod tests {
         assert!(matches!(
             parse(&["check", "api", "--skip-packages=false"]),
             Err(Error::Usage { message }) if message == "`--skip-packages` takes no value",
+        ));
+        assert!(matches!(
+            parse(&["check", "xla-cpu", "--run-environment-required"]),
+            Err(Error::Usage { message })
+                if message == "`--run-environment-required` runs only the cases that `--case` names",
+        ));
+        assert!(matches!(
+            parse(&["build", "--publish=yes"]),
+            Err(Error::Usage { message }) if message == "`--publish` takes no value",
         ));
         assert!(matches!(
             parse(&["build", "--help=no"]),

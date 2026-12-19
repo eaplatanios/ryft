@@ -1,8 +1,13 @@
-//! Running cases as downstream consumers, and the `check host`, `check xla-cpu`, `assemble` and `sync` commands.
+//! Running cases as downstream consumers, and the `check host`, `check xla-cpu`, `check install`, `assemble` and
+//! `sync` commands.
 //!
 //! Each built case becomes a fresh binary project with an empty `[workspace]` and only the advertised dependencies,
 //! pointed at this checkout by path. Cargo unifies features within one build, so only such a project shows that the
 //! advertised entries suffice.
+//!
+//! `check install` writes the same projects with the dependency entries that the guide displays, which name the public
+//! repository at the commit of `HEAD`. It therefore follows the path of a reader who pastes a recipe, including the
+//! download of the sources and of the native archive that the path dependencies of the other checks never exercise.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,6 +15,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
+use crate::book::Publication;
 use crate::inventory::{
     Case, Check, EXAMPLE_PACKAGE, Group, Inventory, WORKSPACE_CODE_WIDTH, example_required_features,
 };
@@ -24,8 +30,21 @@ const NATIVE_PACKAGES: [&str; 4] = ["ryft-xla-sys", "ryft-xla", "ryft-mlir", "ry
 const SUMMARY_DIAGNOSTICS: [&str; 3] =
     ["error: could not compile", "error: aborting due to", "error: process didn't exit successfully"];
 
+/// Where the Ryft packages of a consumer project come from.
+#[derive(Copy, Clone)]
+enum Source<'o> {
+    /// This checkout, through the directory that the workspace metadata gives for each package.
+    Checkout(&'o Metadata),
+
+    /// The public repository at the given full commit, as the dependency entries that the guide displays name it.
+    Revision(&'o str),
+}
+
 /// Runs `check host` or `check xla-cpu`, which validates the inventory, builds, runs and compares every selected case
 /// of `group` and runs the group's doctests.
+///
+/// With `--run-environment-required`, the selected `environment-required` cases are built and run like `run` cases,
+/// for a machine that provides what they need. Such a case states no expected output, so its output is printed.
 pub(crate) fn check_group(repository: &Repository, options: &Options, group: Group) -> Result<(), Error> {
     /// The `--report` contents of `check host` and `check xla-cpu`.
     #[derive(Serialize)]
@@ -47,6 +66,9 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
             | Check::CheckOnly
             | Check::ExpectedFailure { .. }
             | Check::EnvironmentRequired { type_check: true, .. } => {
+                validate_case(repository, options, &inventory, case, &work, &mut measurements)?;
+            }
+            Check::EnvironmentRequired { .. } if options.run_environment_required() => {
                 validate_case(repository, options, &inventory, case, &work, &mut measurements)?;
             }
             Check::EnvironmentRequired { environment, type_check: false } => {
@@ -84,13 +106,89 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
     options.write_report(&GroupReport { group: group.name(), commands: measurements })
 }
 
+/// Runs `check install`, which builds and runs the `run` cases of `group` that a published chapter shows, from projects
+/// with exactly the dependency entries that the chapter displays, and compares their output.
+///
+/// The entries name the commit of `HEAD` in the public repository, so that commit must be pushed, and Cargo downloads
+/// it. The working tree must match the commit unless `--allow-dirty` is given, because the programs come from the
+/// working tree and the crates from the commit.
+pub(crate) fn check_install(repository: &Repository, options: &Options, group: Group) -> Result<(), Error> {
+    /// The `--report` contents of `check install`.
+    #[derive(Serialize)]
+    struct InstallReport<'o> {
+        group: &'o str,
+        commit: &'o str,
+        cases: Vec<&'o str>,
+        commands: Vec<Measurement>,
+    }
+
+    let revision = repository.revision()?;
+    if repository.is_dirty()? && !options.allow_dirty() {
+        return Err(Error::check(format!(
+            "the working tree differs from commit {revision}, which the displayed dependency entries name, so the \
+             programs could differ from the crates that they are built with. Commit or remove the changes that `git \
+             status` lists, or pass `--allow-dirty`",
+        )));
+    }
+    let inventory = Inventory::load(repository)?;
+    let publication = Publication::load(repository, true)?;
+    let work = options.work_directory(repository)?;
+    let target = work.join("target").join(format!("install-{}", group.name()));
+    let mut measurements = Vec::new();
+    let mut cases = Vec::new();
+    for case in inventory.select(options.cases())? {
+        let published = case.shown_in().iter().any(|chapter| publication.published().contains(chapter));
+        let is_recipe = matches!(case.check(), Check::Run) && case.dependencies().is_some() && published;
+        if case.group() != Some(group) || !is_recipe {
+            continue;
+        }
+        let identifier = case.identifier();
+        let project = materialize(&inventory, case, Source::Revision(revision), &work.join("install"))?;
+        let mut cargo = |arguments: &[&str], label: &str| -> Result<(i32, String, String), Error> {
+            let mut command = Command::new("cargo");
+            command.args(arguments).current_dir(&project).env("CARGO_TARGET_DIR", &target);
+            repository.apply_toolchain(&mut command)?;
+            run(&mut command, options.timeout(), Some((&mut measurements, &format!("{identifier}: {label}"))))
+        };
+        let (code, _, stderr) = cargo(&["generate-lockfile"], "resolve")?;
+        if code != 0 {
+            return Err(Error::check(format!(
+                "case `{identifier}`: Cargo could not resolve the displayed dependency entries. Commit {revision} must \
+                 be pushed to {}:\n{}",
+                Repository::URL,
+                tail(&stderr),
+            )));
+        }
+        let (code, stdout, stderr) = cargo(&["run", "--locked", "--quiet"], "run")?;
+        if code != 0 {
+            return Err(Error::check(format!(
+                "case `{identifier}`: `cargo run --locked --quiet` failed with exit code {code} in `{}`:\n{}",
+                project.display(),
+                tail(&stderr),
+            )));
+        }
+        validate_output(repository, case, &stdout)?;
+        println!("  ok  {identifier} (run with the displayed dependency entries)");
+        cases.push(identifier);
+    }
+    if cases.is_empty() {
+        return Err(Error::check(format!(
+            "no selected `run` case of group `{}` is shown in a published chapter, so nothing was installed",
+            group.name(),
+        )));
+    }
+    println!("  ok  {} recipes of group `{}` install from commit {revision}", cases.len(), group.name());
+    options.write_report(&InstallReport { group: group.name(), commit: revision, cases, commands: measurements })
+}
+
 /// Writes the consumer project of every selected case that has a dependency set, without building it.
 pub(crate) fn assemble(repository: &Repository, options: &Options) -> Result<(), Error> {
     let inventory = Inventory::load(repository)?;
     let work = options.work_directory(repository)?;
     for case in inventory.select(options.cases())? {
         if case.dependencies().is_some() {
-            let project = materialize(&inventory, repository.metadata()?, case, &work)?;
+            let source = Source::Checkout(repository.metadata()?);
+            let project = materialize(&inventory, case, source, &work.join("consumers"))?;
             println!("  ok  {} -> {}", case.identifier(), project.display());
         }
     }
@@ -148,19 +246,27 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
     Ok(())
 }
 
-/// Writes a fresh project for `case` under `work` and returns its directory. The dependency entry of each workspace
-/// package points at the directory that `metadata` gives for it.
+/// Writes a fresh project for `case` under `projects` and returns its directory. The dependency entry of each Ryft
+/// package says that it comes from `source`. With [`Source::Revision`], the entries are exactly the text that the guide
+/// displays, with no path that would override them.
 ///
 /// A library has no caller in its own project, so its manifest allows the `dead_code` lint. rustc attaches the note
 /// that names the lint to the first such warning of a compilation only, so the manifest is the one place to allow it.
-fn materialize(inventory: &Inventory, metadata: &Metadata, case: &Case, work: &Path) -> Result<PathBuf, Error> {
-    let project = work.join("consumers").join(case.identifier());
+fn materialize(inventory: &Inventory, case: &Case, source: Source, projects: &Path) -> Result<PathBuf, Error> {
+    let project = projects.join(case.identifier());
     remove_tree(&project)?;
     std::fs::create_dir_all(project.join("src")).map_err(Error::io(&project))?;
-    let dependencies = inventory.dependency_entries(case, |package| match metadata.package(package) {
-        Some(package) => Ok(vec![format!("path = \"{}\"", package.directory().display())]),
-        None => Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.identifier()))),
-    })?;
+    let dependencies = match source {
+        Source::Checkout(metadata) => {
+            inventory.dependency_entries(case, |package| match metadata.package(package) {
+                Some(package) => Ok(vec![format!("path = \"{}\"", package.directory().display())]),
+                None => {
+                    Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.identifier())))
+                }
+            })?
+        }
+        Source::Revision(revision) => inventory.displayed_dependency_entries(case, revision)?,
+    };
     let mut manifest = format!(
         "[package]\nname = \"{}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
          # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n[workspace]\n\n\
@@ -267,7 +373,8 @@ fn validate_case(
         }
         (repository.root().to_path_buf(), workspace_target(work, group))
     } else {
-        let project = materialize(inventory, repository.metadata()?, case, work)?;
+        let source = Source::Checkout(repository.metadata()?);
+        let project = materialize(inventory, case, source, &work.join("consumers"))?;
         validate_format(repository, case, &project)?;
 
         // Cases in one group share compiled dependencies. The two groups have different native inputs.
@@ -310,7 +417,15 @@ fn validate_case(
         }
     }
 
-    let action = if matches!(case.check(), Check::Run | Check::ExpectedFailure { .. }) { "run" } else { "check" };
+    // A library has nothing to run, so `--run-environment-required` still only type-checks it.
+    let runs_in_environment = options.run_environment_required()
+        && matches!(case.check(), Check::EnvironmentRequired { .. })
+        && !case.library();
+    let action = if matches!(case.check(), Check::Run | Check::ExpectedFailure { .. }) || runs_in_environment {
+        "run"
+    } else {
+        "check"
+    };
     let mut arguments = [&[action], selection.as_slice()].concat();
     if let Some(example) = example {
         arguments.extend(["--example", example]);
@@ -343,7 +458,13 @@ fn validate_case(
     }
     validate_output(repository, case, &stdout)?;
     let target_text = example.map(|example| format!(" example {example}")).unwrap_or_default();
-    if let Check::EnvironmentRequired { environment, .. } = case.check() {
+    if runs_in_environment {
+        println!("  ok  {identifier} (run{target_text} on this machine, which must provide what the case needs)");
+        println!("        output:");
+        for line in stdout.lines() {
+            println!("        {line}");
+        }
+    } else if let Check::EnvironmentRequired { environment, .. } = case.check() {
         println!("  --  {identifier} untested: needs {environment} (type-checked{target_text})");
     } else {
         println!("  ok  {identifier} ({action}{target_text})");
@@ -519,8 +640,8 @@ expected-output = \"output.txt\"
         let [program, library, _] = inventory.cases() else { panic!("expected three cases") };
         let workspace = metadata(vec![package("ryft", json!({}), json!([]))]);
         let work = tempdir().unwrap();
-        let project = materialize(&inventory, &workspace, program, work.path()).unwrap();
-        assert_eq!(project, work.path().join("consumers").join("program"));
+        let project = materialize(&inventory, program, Source::Checkout(&workspace), work.path()).unwrap();
+        assert_eq!(project, work.path().join("program"));
         assert_eq!(
             std::fs::read_to_string(project.join("Cargo.toml")).unwrap(),
             "[package]\nname = \"program\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
@@ -531,7 +652,7 @@ expected-output = \"output.txt\"
         assert_eq!(std::fs::read_to_string(project.join("src").join("main.rs")).unwrap(), "fn main() {}\n");
 
         // A library has no caller in its own project, so its manifest allows dead code.
-        let project = materialize(&inventory, &workspace, library, work.path()).unwrap();
+        let project = materialize(&inventory, library, Source::Checkout(&workspace), work.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(project.join("Cargo.toml")).unwrap(),
             "[package]\nname = \"library\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
@@ -545,9 +666,39 @@ expected-output = \"output.txt\"
 
         // A dependency that is not a workspace package fails.
         assert!(matches!(
-            materialize(&inventory, &metadata(Vec::new()), program, work.path()),
+            materialize(&inventory, program, Source::Checkout(&metadata(Vec::new())), work.path()),
             Err(Error::Check { message }) if message == "case `program`: `ryft` is not a workspace package",
         ));
+    }
+
+    #[test]
+    fn test_materialize_revision() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let program = &inventory.cases()[0];
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let work = tempdir().unwrap();
+        let project = materialize(&inventory, program, Source::Revision(revision), work.path()).unwrap();
+        assert_eq!(project, work.path().join("program"));
+
+        // The manifest carries the displayed entries verbatim, and no path or patch that would override them.
+        let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        let displayed = inventory.displayed_dependency_entries(program, revision).unwrap();
+        assert_eq!(
+            displayed,
+            "[dependencies.ryft]\ngit = \"https://github.com/eaplatanios/ryft\"\n\
+             rev = \"0123456789abcdef0123456789abcdef01234567\"\ndefault-features = false\n",
+        );
+        assert_eq!(
+            manifest,
+            format!(
+                "[package]\nname = \"program\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n\
+                 [workspace]\n\n{displayed}",
+            ),
+        );
+        assert!(!manifest.contains("path =") && !manifest.contains("[patch"));
+        assert_eq!(std::fs::read_to_string(project.join("src").join("main.rs")).unwrap(), "fn main() {}\n");
     }
 
     #[test]

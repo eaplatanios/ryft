@@ -30,7 +30,8 @@ memory. First package the kernel so the launcher knows where to find the entry p
 many threads to start.
 
 Run `cargo add ryft --no-default-features --features cuda` in a Rust project to use the launcher through `ryft::cuda`.
-You can run this example without a GPU, the CUDA toolkit, PJRT or XLA. It prints `Kernel: add_one`.
+You can run this example without a GPU, the CUDA toolkit, PJRT or XLA. It prints the entry point and the arguments that
+a launch must supply, in order.
 
 ```rust
 use ryft::cuda::{
@@ -71,9 +72,18 @@ fn main() -> Result<(), Error> {
     )?;
 
     println!("Kernel: {}", artifact.symbol());
+    for (index, parameter) in artifact.abi().parameters().iter().enumerate() {
+        println!("Argument {index}: {parameter}");
+    }
 
     Ok(())
 }
+```
+
+```text
+Kernel: add_one
+Argument 0: device_pointer
+Argument 1: u32
 ```
 
 The first parameter of `add_one` holds an address. The second holds the number to increment. `CudaKernelAbi` records

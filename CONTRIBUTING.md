@@ -77,7 +77,47 @@ cargo run --locked -p ryft-docs -- build          # build the guide
 cargo run --locked -p ryft-docs -- serve          # preview the guide locally
 ```
 
-See [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md) for the details.
+See [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md) for the details of each command, for how to add an
+example and a chapter, and for the options named below.
+
+### Writing and Previewing
+
+A chapter that is planned and not written yet holds only its title and a placeholder line, and
+[`docs/src/SUMMARY.md`](docs/src/SUMMARY.md) already lists it. Write a chapter by replacing that line. `serve` shows
+every chapter, placeholders included, at `http://127.0.0.1:3000/ryft/`. Add `--api` to include the API reference, and
+`--publish --allow-dirty` to see the site as `main` would publish your working tree, which leaves out the placeholders
+and the chapters that [`docs/publication.toml`](docs/publication.toml) withholds.
+
+### What a Pull Request Gets
+
+The workflow [`docs.yaml`](.github/workflows/docs.yaml) runs the four commands above on GitHub-hosted runners with
+read-only permissions. It builds the site with `build --publish`, so a link from your chapter to a chapter that is not
+published yet fails there and is named in the log. The run offers the artifact `guide-preview` for seven days. It holds
+the guide without the pages of the API reference. Unpack it, run `python3 -m http.server` in the unpacked directory
+and open `http://localhost:8000/ryft/`.
+
+### What `main` Publishes
+
+Nothing, until the owner turns deployment on. Once it is on, a push to `main` whose checks all pass also runs the
+recipes of the guide from the public repository (`check install`), attaches the complete API reference of the commit
+to the `documentation` prerelease, deploys the checked site to <https://eaplatanios.github.io/ryft/> and then reads
+the public site back. The site names the commit that it documents on its entry page. A run whose commit is no longer
+the head of `main` when its deploy job starts fails there instead of replacing a newer site.
+
+To turn deployment on, the owner does two things in the repository settings.
+
+1. Under "Pages", set the source of "Build and deployment" to "GitHub Actions". GitHub then creates the `github-pages`
+   environment. Check that it accepts deployments from `main`.
+2. Under "Secrets and variables", "Actions", "Variables", add the repository variable `DOCS_DEPLOY` with the value
+   `true`. Any other value, or deleting the variable, turns deployment off again.
+
+### Rolling Back
+
+A failed check or build ends the run before the deploy job, so the last good site stays live. To return to an earlier
+site, open the last good run of "Check and Publish Documentation" on `main` and run its "Deploy the Site" job again. It
+publishes the site that the run built, although `main` has moved on, and it warns about that. This works for 30 days
+after the run, which is how long the run keeps its site. The complete API reference of every published commit stays
+attached to the `documentation` prerelease.
 
 ## Conventions
 

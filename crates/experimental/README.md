@@ -44,8 +44,9 @@ and compares the embedded module and hash byte for byte. With `RYFT_PJRT_RUN_MOS
 invalid configurations and repeat compilation under Compute Sanitizer. Set `MOSAIC_GPU_DUMP_PTX=1` and point
 `MOSAIC_GPU_DUMP_TO` at an empty directory to check the generated entry and device target.
 
-The `pallas_gpu_seam_probes.yaml` workflow runs both probes on Linux x86_64 NVIDIA runners. The DGX Spark provides
-manual aarch64 CUDA 13 execution qualification.
+The `pallas_gpu_seam_probes.yaml` workflow runs both probes on Linux x86_64 NVIDIA runners. CI has no aarch64 GPU
+runner. The DGX Spark provides manual aarch64 CUDA 13 execution qualification. Neither substitutes for the other
+platform builds. The remaining platform matrix is deferred during kernel development.
 
 The workflow builds the CUDA plugin from source and uses it for both probes and an ordinary PJRT compilation control.
 CUDA memcheck retains full leak logs. [The comparison script](tools/compare_sanitizer_leaks.py) requires identical cuDNN
@@ -101,6 +102,13 @@ RYFT_PJRT_RUN_TRITON_KERNELS=1 timeout 600 cargo test -p ryft-experimental --lib
 Replace the Triton switch with `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` and then `RYFT_PJRT_RUN_CUTILE_KERNELS=1` for two
 more runs. Check the logs for actual launches and numerical comparisons. Without its device switch a test can return
 successfully before launching a kernel.
+
+Cargo reports such a test as passed whether or not it reached a device. Without its switch, the test returns before it
+creates a client. With the switch, it fails if the build has no CUDA feature or the plugin fails to load, and most tests
+also fail if no CUDA client ran the case (e.g., `RYFT_PJRT_RUN_TRITON_KERNELS enabled without a CUDA 13 device`). The
+[shared runner](src/kernels/execution.rs) prints `adapter <name>, CUDA 13, compute capability <major>.<minor>` to
+standard error before each comparison, with `Triton`, `CuTile` or `Mosaic` as the name. Run with `--nocapture` and look
+for that line for every adapter you enabled. A run without it qualifies nothing on the device.
 
 To cover the original 18 definitions, enable all three adapters and set `RYFT_KERNEL_MATRIX=1`. Count lowering
 separately from execution of reloaded programs. Each matrix row must reproduce the interpreter's complete results twice

@@ -1,6 +1,9 @@
 //! Builds the StableHLO `dot_general` operation for a `2 × 3` matrix and a `3 × 2` matrix with [`ryft::mlir`], then
-//! uses [`ryft::pjrt`] to compile the module, run it on the CPU and check the four entries of the result. This shows
-//! how a matrix product expressed with [`Dot::dot`](ryft::Dot::dot) maps to StableHLO.
+//! uses [`ryft::pjrt`] to compile the module, run it on the CPU and check the four entries of the result on the host.
+//! A call to [`Dot::dot`](ryft::Dot::dot) with matrix multiplication dimensions reaches the same operation through
+//! `ryft-xla`, which also manages the native resources that this program handles itself. The MLIR context must
+//! outlive every object built from it until the module is serialized, and the PJRT client must outlive its
+//! executable and buffers.
 //!
 //! ```sh
 //! cargo run -p ryft --example mlir_stable_hlo_matmul

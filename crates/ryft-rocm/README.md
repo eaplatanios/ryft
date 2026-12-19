@@ -16,16 +16,51 @@
 and device buffers, [launch the kernel directly](#launching-a-kernel) with the image and launch dimensions from your
 compiler. For a Ryft `#[kernel]`, [configure an XLA session](#xla-integration) and let the Triton compiler binding
 supply the launcher. In both cases the embedding runtime owns the primary contexts, streams, buffers and completion
-fences.
+fences. Without HIP, you can still [check launch dimensions](#checking-launch-dimensions) on any host.
 
 Native execution requires **HIP 7.13 or 7.17 on 64-bit Linux**. The launcher checks the runtime version before using
 versioned properties or loading a module. Host tests exercise the driver contract with injected functions. Execution on
 AMD hardware remains unqualified.
 
-## Launching a Kernel
+## Checking Launch Dimensions
 
 Run `cargo add ryft --no-default-features --features rocm` to use the launcher through [`ryft`][ryft] without PJRT or
-XLA. For the standalone crate, run `cargo add ryft-rocm` and replace `ryft::rocm` with `ryft_rocm` in the import below.
+XLA. For the standalone crate, run `cargo add ryft-rocm` and replace `ryft::rocm` with `ryft_rocm` in the imports below.
+This example runs on any host, without HIP or an AMD GPU.
+
+Every launch states how many thread blocks to start along each of three axes, how many threads each block holds and how
+much dynamic shared memory each block receives. The [vector addition fixture][vector] needs one block of 256 threads and
+no dynamic shared memory. The program accepts those dimensions and then requests a grid with no blocks along its first
+axis.
+
+```rust
+use ryft::rocm::{Error, RocmKernelLaunchDimensions};
+
+fn main() -> Result<(), Error> {
+    let dimensions = RocmKernelLaunchDimensions::new([1; 3], [256, 1, 1], 0)?;
+    println!("Grid: {:?}, block: {:?}", dimensions.grid(), dimensions.block());
+
+    let empty = RocmKernelLaunchDimensions::new([0, 1, 1], [256, 1, 1], 0);
+    assert!(matches!(empty, Err(Error::InvalidArgument { .. })));
+    println!("Empty grid: {}", empty.unwrap_err());
+
+    Ok(())
+}
+```
+
+```text
+Grid: [1, 1, 1], block: [256, 1, 1]
+Empty grid: invalid rocm grid or thread-block dimensions
+```
+
+`RocmKernelLaunchDimensions::new` returns `Error::InvalidArgument` for a zero extent on any grid or block axis, for more
+than 1,024 threads per block and for a grid whose thread count along one axis exceeds HIP's 32-bit limit. Change the
+block to `[256, 8, 1]` and the constructor rejects it as well, since the block would hold 2,048 threads. These checks
+need no runtime. `RocmKernelArtifact::new` and `RocmKernelArtifact::with_launch_dimensions` also compare the dimensions
+with the grid limits and workgroup size recorded in the image. Passing these checks establishes nothing about execution
+on AMD hardware.
+
+## Launching a Kernel
 
 The following function borrows a stream and three allocations from your HIP runtime to add two vectors on `gfx942`. Pass
 the complete bytes of the [packaged vector addition fixture][vector] as `image`. The compiler chose one block of 256

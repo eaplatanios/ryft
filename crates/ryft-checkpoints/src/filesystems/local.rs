@@ -1,6 +1,6 @@
-//! [`LocalFileSystem`] saves checkpoints through the standard library's [`fs`] module. A local save normally writes
-//! into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can fill
-//! disjoint regions of the same file through [`FileSystem::shared_writer`].
+//! [`struct@LocalFileSystem`] saves checkpoints through the standard library's [`fs`] module. A local save normally
+//! writes into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can
+//! fill disjoint regions of the same file through [`FileSystem::shared_writer`].
 //!
 //! To edit a published checkpoint, [`FileSystem::compare_and_swap`] opens a writable sibling with the suffix
 //! `.ryft-lock` and holds an exclusive file lock across comparison and atomic replacement. Readers can open the old
@@ -17,9 +17,9 @@
 //! With a finite [write budget](crate::MemoryLimits), local writers skip their usual buffering. This leaves the entire
 //! budget available for assembling and transferring array data.
 //!
-//! [`FileSystem::write`] and [`FileWriter::finish`] synchronize each file before returning success. This puts file
-//! synchronization before publication. Ryft does not synchronize the containing directory, so a power failure can still
-//! lose the rename.
+//! By default, [`FileSystem::write`], [`FileWriter::finish`] and [`FileSystem::compare_and_swap`] synchronize each file
+//! before publication. A power failure can still lose the rename. Use [`LocalFileSystem::with_synchronization`] to
+//! synchronize directory entries as well or to skip synchronization for disposable checkpoints.
 //!
 //! On Apple platforms Ryft uses `fsync` to hand data to the drive without waiting for the drive to empty its cache.
 //! This costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but a power failure
@@ -28,7 +28,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::{Path, absolute};
+use std::path::{Path, PathBuf, absolute};
 
 #[cfg(target_vendor = "apple")]
 use std::os::fd::AsRawFd;
@@ -41,10 +41,81 @@ use crate::memory::Budget;
 use crate::statistics::StatisticsReservation;
 use crate::{CheckpointError, CheckpointOperationContext};
 
-/// A [`FileSystem`] with real directories, atomic renames and shared writes. See the [synchronization guarantees](self)
-/// for what can survive a power failure.
+/// Controls which changes [`struct@LocalFileSystem`] asks the operating system to persist. All modes flush buffered
+/// writes and use the same locking and atomic publication protocols. See the [platform limits](self) on power loss.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct LocalFileSystem;
+pub enum LocalFileSynchronization {
+    /// Leave persistence to the operating system. A crash can lose file contents as well as directory entries.
+    None,
+
+    /// Synchronize each completed file. A crash can still lose a directory entry, including a publication rename.
+    #[default]
+    Files,
+
+    /// Also synchronize the parent directories of created, replaced, renamed and removed entries. A failure to
+    /// synchronize a directory can surface after the change has become visible. On non-Unix platforms, mutations
+    /// return [`CheckpointError::Unsupported`] before changing any files.
+    FilesAndDirectories,
+}
+
+/// A [`FileSystem`] with real directories, atomic renames and shared writes. Use [`Self::with_synchronization`] to
+/// choose which changes to persist before returning success.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LocalFileSystem {
+    /// Changes to synchronize before reporting a successful operation.
+    synchronization: LocalFileSynchronization,
+}
+
+/// The [`struct@LocalFileSystem`] used for ordinary paths. It synchronizes [files](LocalFileSynchronization::Files).
+#[allow(non_upper_case_globals)]
+pub const LocalFileSystem: LocalFileSystem = LocalFileSystem { synchronization: LocalFileSynchronization::Files };
+
+impl LocalFileSystem {
+    /// Returns a file system that uses `synchronization` for all subsequent writes and directory changes.
+    #[inline]
+    pub fn with_synchronization(mut self, synchronization: LocalFileSynchronization) -> Self {
+        self.synchronization = synchronization;
+        self
+    }
+
+    /// Returns the synchronization policy for writes and directory changes.
+    #[inline]
+    pub fn synchronization(&self) -> LocalFileSynchronization {
+        self.synchronization
+    }
+
+    /// Rejects an unsupported policy before opening a file for writing or changing a directory entry.
+    fn validate_mutation(&self, path: &Path) -> Result<(), CheckpointError> {
+        if cfg!(not(unix)) && self.synchronization == LocalFileSynchronization::FilesAndDirectories {
+            return Err(CheckpointError::Unsupported {
+                path: path.display().to_string(),
+                message: "directory synchronization requires Unix".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Synchronizes the completed file before it can be published.
+    fn synchronize_file(&self, file: &File) -> std::io::Result<()> {
+        match self.synchronization {
+            LocalFileSynchronization::None => Ok(()),
+            LocalFileSynchronization::Files | LocalFileSynchronization::FilesAndDirectories => synchronize(file),
+        }
+    }
+
+    /// Persists the directory entry for `path`, including when the caller supplied a bare file name.
+    fn synchronize_parent(&self, path: &Path) -> Result<(), CheckpointError> {
+        if self.synchronization == LocalFileSynchronization::FilesAndDirectories
+            && let Some(parent) = path.parent()
+        {
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            File::open(parent)
+                .and_then(|directory| synchronize(&directory))
+                .map_err(|error| CheckpointError::from_io_error(parent, error))?;
+        }
+        Ok(())
+    }
+}
 
 impl FileSystem for LocalFileSystem {
     #[inline]
@@ -138,16 +209,39 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
-        fs::create_dir_all(path).map_err(|error| CheckpointError::from_io_error(path, error))
+        self.validate_mutation(path)?;
+
+        // Each new directory needs its own entry persisted in the directory above it.
+        let mut missing = 0;
+        if self.synchronization == LocalFileSynchronization::FilesAndDirectories {
+            for directory in path.ancestors() {
+                if directory.as_os_str().is_empty() || self.exists(directory)? {
+                    break;
+                }
+                missing += 1;
+            }
+        }
+
+        fs::create_dir_all(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+
+        for directory in path.ancestors().take(missing) {
+            self.synchronize_parent(directory)?;
+        }
+
+        Ok(())
     }
 
     fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
+        self.validate_mutation(path)?;
         let path = path.components().as_path();
         let result = if self.is_directory(path)? { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-        result.map_err(|error| CheckpointError::from_io_error(path, error))
+        result.map_err(|error| CheckpointError::from_io_error(path, error))?;
+        self.synchronize_parent(path)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
+        self.validate_mutation(from)?;
+
         // A local rename can replace the destination. Check links separately because `exists` returns false for
         // a dangling link. Callers still need to exclude concurrent creation between the checks and the rename.
         if self.exists(to)? || self.is_symlink(to)? {
@@ -160,7 +254,15 @@ impl FileSystem for LocalFileSystem {
         fs::rename(from, to).map_err(|error| CheckpointError::Io {
             path: from.display().to_string(),
             message: format!("cannot rename to `{}`: {}", to.display(), error),
-        })
+        })?;
+
+        self.synchronize_parent(to)?;
+
+        if from.parent() != to.parent() {
+            self.synchronize_parent(from)?;
+        }
+
+        Ok(())
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
@@ -215,9 +317,11 @@ impl FileSystem for LocalFileSystem {
 
     fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
         context.validate_not_canceled()?;
+        self.validate_mutation(path)?;
         let mut file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
-        synchronize(&file).map_err(|error| CheckpointError::from_io_error(path, error))
+        self.synchronize_file(&file).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        self.synchronize_parent(path)
     }
 
     fn compare_and_swap(
@@ -233,6 +337,8 @@ impl FileSystem for LocalFileSystem {
                 message: format!("`{}` is reserved for local conditional writes", path.display()),
             });
         }
+
+        self.validate_mutation(path)?;
 
         // Keep the handle open through comparison, replacement and any cleanup on failure.
         let _lock = lock_record(path)?;
@@ -263,7 +369,7 @@ impl FileSystem for LocalFileSystem {
                 File::create_new(&staged)
             })
             .map_err(|error| CheckpointError::from_io_error(&staged, error))?;
-        let written = file.write_all(replacement).and_then(|()| synchronize(&file));
+        let written = file.write_all(replacement).and_then(|()| self.synchronize_file(&file));
 
         // Close the staged file before renaming it or removing it after a failed write.
         drop(file);
@@ -273,7 +379,7 @@ impl FileSystem for LocalFileSystem {
             return Err(CheckpointError::from_io_error(path, error).with_recovery(cleanup));
         }
 
-        Ok(())
+        self.synchronize_parent(path)
     }
 
     fn writer(
@@ -282,8 +388,9 @@ impl FileSystem for LocalFileSystem {
         context: &CheckpointOperationContext,
     ) -> Result<Box<dyn FileWriter>, CheckpointError> {
         context.validate_not_canceled()?;
+        self.validate_mutation(path)?;
         let file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
-        Ok(Box::new(LocalFileWriter::new(path, file, context)))
+        Ok(Box::new(LocalFileWriter::new(*self, path, file, context)))
     }
 
     fn shared_writer(
@@ -292,20 +399,24 @@ impl FileSystem for LocalFileSystem {
         context: &CheckpointOperationContext,
     ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
         context.validate_not_canceled()?;
+        self.validate_mutation(path)?;
         let file = File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
             .map_err(|error| CheckpointError::from_io_error(path, error))?;
-        Ok(Box::new(LocalFileWriter::new(path, file, context)))
+        Ok(Box::new(LocalFileWriter::new(*self, path, file, context)))
     }
 }
 
-/// Buffers local writes. [`FileWriter::finish`] flushes the buffer before synchronizing the underlying file.
+/// Buffers local writes. [`FileWriter::finish`] flushes the buffer before applying the synchronization policy.
 struct LocalFileWriter {
-    /// Path to include in errors that surface only when finishing the file.
-    path: String,
+    /// File system that opened the writer.
+    filesystem: LocalFileSystem,
+
+    /// Path to use for directory synchronization and error messages.
+    path: PathBuf,
 
     /// Each writer has a separate buffer and file cursor, including writers that share a file.
     writer: BufWriter<File>,
@@ -316,7 +427,7 @@ struct LocalFileWriter {
 
 impl LocalFileWriter {
     /// Leaves the caller's entire write budget available when a limit applies.
-    fn new(path: &Path, file: File, context: &CheckpointOperationContext) -> Self {
+    fn new(filesystem: LocalFileSystem, path: &Path, file: File, context: &CheckpointOperationContext) -> Self {
         let writer = if Budget::Write.capacity(context) == usize::MAX {
             BufWriter::new(file)
         } else {
@@ -326,7 +437,7 @@ impl LocalFileWriter {
         // Keep the buffer in the memory statistics until the writer releases it, even between writes.
         let reservation = context.recorder().reserve(writer.capacity());
 
-        Self { path: path.display().to_string(), writer, _reservation: reservation }
+        Self { filesystem, path: path.to_path_buf(), writer, _reservation: reservation }
     }
 }
 
@@ -350,8 +461,9 @@ impl FileWriter for LocalFileWriter {
     fn finish(mut self: Box<Self>) -> Result<(), CheckpointError> {
         self.writer
             .flush()
-            .and_then(|()| synchronize(self.writer.get_ref()))
-            .map_err(|error| CheckpointError::Io { path: self.path.clone(), message: error.to_string() })
+            .and_then(|()| self.filesystem.synchronize_file(self.writer.get_ref()))
+            .map_err(|error| CheckpointError::from_io_error(&self.path, error))?;
+        self.filesystem.synchronize_parent(&self.path)
     }
 }
 
@@ -417,8 +529,7 @@ fn lock_error(sibling: &Path, error: Error) -> CheckpointError {
     }
 }
 
-/// Synchronizes file contents and metadata with [`File::sync_all`]. The [containing directory](self) can still lose a
-/// rename on power failure.
+/// Synchronizes the contents and metadata of a file or directory with [`File::sync_all`].
 #[cfg(not(target_vendor = "apple"))]
 fn synchronize(file: &File) -> std::io::Result<()> {
     file.sync_all()
@@ -446,9 +557,11 @@ fn synchronize(file: &File) -> std::io::Result<()> {
 mod tests {
     use std::fs::TryLockError;
     use std::process::{self, Command};
-    use std::sync::Barrier;
+    use std::sync::{Arc, Barrier};
     use std::{env, thread};
 
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     #[cfg(windows)]
@@ -464,6 +577,69 @@ mod tests {
     use crate::{Cancellation, MemoryLimits};
 
     use super::*;
+
+    #[test]
+    fn test_local_file_system_with_synchronization() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::None);
+        assert_eq!(filesystem.synchronization(), LocalFileSynchronization::None);
+
+        // Changing the policy must not hide overlap between two paths on the same disk.
+        let child = CheckpointPath::new(Arc::new(filesystem), directory.path().join("child"));
+        assert_eq!(root.is_ancestor_of(&child), Ok(true));
+        assert_eq!(child.is_ancestor_of(&root), Ok(false));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn test_local_file_system_with_synchronization_unsupported() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+        let root = CheckpointPath::new(Arc::new(filesystem), directory.path());
+        let file = root.join("file");
+        fs::write(file.path(), b"original").unwrap();
+        let error = CheckpointError::Unsupported {
+            path: file.to_string(),
+            message: "directory synchronization requires Unix".to_string(),
+        };
+        assert_eq!(file.write(b"replacement"), Err(error.clone()));
+        assert_eq!(file.writer().err(), Some(error.clone()));
+        assert_eq!(file.shared_writer().err(), Some(error.clone()));
+        assert_eq!(file.compare_and_swap(Some(b"original"), b"replacement"), Err(error.clone()));
+        assert_eq!(file.rename(&root.join("new")), Err(error.clone()));
+        assert_eq!(file.remove(), Err(error));
+        assert_eq!(
+            root.join("new").create_directory(),
+            Err(CheckpointError::Unsupported {
+                path: root.join("new").to_string(),
+                message: "directory synchronization requires Unix".to_string(),
+            }),
+        );
+        assert_eq!(root.list(), Ok(vec!["file".to_string()]));
+        assert_eq!(file.read(), Ok(b"original".to_vec()));
+    }
+
+    #[test]
+    fn test_local_file_system_synchronization() {
+        assert_eq!(LocalFileSystem::default(), LocalFileSystem);
+        assert_eq!(LocalFileSystem.synchronization(), LocalFileSynchronization::Files);
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+        assert_eq!(filesystem.synchronization(), LocalFileSynchronization::FilesAndDirectories);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_synchronize_file() {
+        // A pipe accepts writes but rejects synchronization, making skipped requests observable.
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let file = File::from(OwnedFd::from(writer));
+        let disposable = LocalFileSystem.with_synchronization(LocalFileSynchronization::None);
+        let strict = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+        disposable.synchronize_file(&file).unwrap();
+        assert_eq!(LocalFileSystem.synchronize_file(&file).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(strict.synchronize_file(&file).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn test_local_file_system_supports_atomic_renames() {
@@ -570,6 +746,26 @@ mod tests {
     fn test_local_file_system_rename() {
         let directory = tempfile::tempdir().unwrap();
         check_file_system_rename(&CheckpointPath::from(directory.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_rename_with_directory_synchronization() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+        let root = CheckpointPath::new(Arc::new(filesystem), directory.path());
+        let staged = root.join("tmp/staged");
+        let published = root.join("steps/1");
+        assert_eq!(staged.create_directory(), Ok(()));
+        assert_eq!(staged.create_directory(), Ok(()));
+        assert_eq!(staged.join("data").write(b"saved"), Ok(()));
+        assert_eq!(root.join("steps").create_directory(), Ok(()));
+        assert_eq!(staged.rename(&published), Ok(()));
+        assert_eq!(staged.exists(), Ok(false));
+        assert_eq!(published.join("data").read(), Ok(b"saved".to_vec()));
+        assert_eq!(published.join("data").remove(), Ok(()));
+        assert_eq!(published.remove(), Ok(()));
+        assert_eq!(published.exists(), Ok(false));
     }
 
     #[test]
@@ -727,6 +923,21 @@ mod tests {
         assert_eq!(record.read(), Ok(current));
         assert_eq!(sibling.list(), Ok(vec!["data".to_string()]));
         assert_eq!(sibling.join("data").read(), Ok(b"untouched".to_vec()));
+    }
+
+    #[test]
+    fn test_local_file_system_compare_and_swap_synchronization() {
+        for synchronization in [
+            LocalFileSynchronization::None,
+            #[cfg(unix)]
+            LocalFileSynchronization::FilesAndDirectories,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let filesystem = LocalFileSystem.with_synchronization(synchronization);
+            let root = CheckpointPath::new(Arc::new(filesystem), directory.path());
+            check_file_system_compare_and_swap(&root.join("record"));
+            assert_eq!(root.list(), Ok(vec!["record".to_string(), "record.ryft-lock".to_string()]));
+        }
     }
 
     #[test]
@@ -915,6 +1126,44 @@ mod tests {
     }
 
     #[test]
+    fn test_local_file_system_writer_without_synchronization() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::None);
+        let path = CheckpointPath::new(Arc::new(filesystem), directory.path().join("file"));
+        let mut writer = path.writer().unwrap();
+        writer.write_all(b"abc").unwrap();
+        assert_eq!(writer.finish(), Ok(()));
+        let mut shared = path.shared_writer().unwrap();
+        shared.seek(SeekFrom::Start(1)).unwrap();
+        shared.write_all(b"z").unwrap();
+        assert_eq!(shared.finish(), Ok(()));
+        assert_eq!(path.read(), Ok(b"azc".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_writer_directory_synchronization_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+        let root = CheckpointPath::new(Arc::new(filesystem), directory.path());
+        let parent = root.join("before");
+        parent.create_directory().unwrap();
+        let mut writer = parent.join("one").writer().unwrap();
+        let mut shared = parent.join("two").shared_writer().unwrap();
+        writer.write_all(b"one").unwrap();
+        shared.write_all(b"two").unwrap();
+
+        // The open files can still be flushed, but the original directory can no longer be synchronized.
+        let moved = root.join("after");
+        parent.rename(&moved).unwrap();
+        let error = CheckpointError::from_io_error(parent.path(), File::open(parent.path()).unwrap_err());
+        assert_eq!(writer.finish(), Err(error.clone()));
+        assert_eq!(shared.finish(), Err(error));
+        assert_eq!(moved.join("one").read(), Ok(b"one".to_vec()));
+        assert_eq!(moved.join("two").read(), Ok(b"two".to_vec()));
+    }
+
+    #[test]
     fn test_local_file_system_shared_writer() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(directory.path().join("shared"));
@@ -951,6 +1200,7 @@ mod tests {
         let root = CheckpointPath::local(directory.path());
         let record = root.join("record");
         let other = root.join("other");
+
         // Keep a handle to the original lock across both publication and replacement.
         let lock = lock_record(record.path()).unwrap();
         lock.unlock().unwrap();

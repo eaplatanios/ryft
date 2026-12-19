@@ -13,8 +13,8 @@
 ---
 
 `ryft-triton` compiles a verified [Ryft kernel][ryft-kernels] to NVIDIA PTX or an AMD HSA code object (HSACO). You can
-[run the kernel on a GPU](#compiling-a-kernel) through [`ryft-xla`][ryft-xla]. You can also [compile it without a
-GPU](#compiling-without-a-gpu) and [load it later](#persistence-and-deployment) on a compatible machine.
+[compile the kernel without a GPU](#compiling-without-a-gpu) and [load it later](#persistence-and-deployment) on a
+compatible machine. You can also [run it on a GPU](#compiling-a-kernel) through [`ryft-xla`][ryft-xla].
 
 Ryft builds Triton IR (TTIR) with [`ryft-mlir`][ryft-mlir] and calls the [native Triton compiler][xla-sys-triton]
 through the `ryft-xla-sys` C API. Compilation requires neither Python nor JAX Pallas. The `xla` feature adds the
@@ -49,14 +49,61 @@ GPU archives retain CPU PJRT support. A CPU archive reports that native Triton c
 versions once. With a CUDA archive, it can run `ptxas --version` during this step. Subsequent configuration queries
 reuse the captured versions.
 
-### Compiling a Kernel
+### Compiling Without a GPU
 
-On Linux with a [supported NVIDIA GPU](#supported-contract), run `cargo add ryft --features triton,cuda-13` in your Rust
-project. Put the example in `src/main.rs` and run `cargo run`. To [compile without a GPU](#compiling-without-a-gpu), use
-the same dependency with the complete program in that section.
+On Linux, run `cargo add ryft --features triton,cuda-13` in your Rust project. Put the example in `src/main.rs` and run
+`cargo run`. The CUDA 13 archive contains the native Triton compiler, so the program needs no GPU.
 
 The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining 21
-positions with zeros, and the masked store writes only the 235 valid results.
+positions with zeros, and the masked store writes only the 235 valid results. The program specifies compute capability
+`12.1` directly, so it can compile the kernel using only the type and shape of `samples`, without opening a device or
+allocating the sample vector.
+
+```rust,no_run
+use ryft::kernels::KernelSchedule;
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::{Array, ArrayType, DataType, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([256]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = ArrayType::new_static(DataType::F32, [1003]);
+    let definition = square::definition(&samples)?;
+    let verified = definition.verify()?;
+    let compiler = Compiler::new();
+    let target = Target::Cuda { major: 12, minor: 1 };
+    let options = Options::default();
+    let schedule = KernelSchedule::default();
+    let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
+    assert_eq!(compiled.parameter_types().len(), 2);
+    Ok(())
+}
+```
+
+The assertion checks for two buffers because the compiler records the buffer types of both the `samples` input
+and the `squares` output in launch order. The compiled kernel owns the artifact. Inspect the generated code with
+`compiled.artifact()`. The sample values can change on every launch. This example checks compilation only and never
+runs `square` on a device.
+
+Defining and verifying the kernel needs no native compiler. Before you choose a target, `verify` checks that every tile
+respects the array boundaries and that the four programs write all 1,003 outputs without overlapping. `verified.compile`
+is the only call in the program that needs a compiler-enabled archive. It lowers the kernel to TTIR in Rust and then
+calls the native Triton compiler. With a CPU archive, or without the `cuda` feature for a CUDA target, it returns an
+error that wraps `Error::Unavailable` instead of an artifact.
+
+### Compiling a Kernel
+
+On Linux with a [supported NVIDIA GPU](#supported-contract), use the same dependency and replace `src/main.rs` with the
+program below. It keeps the `square` kernel and runs it through an XLA session on the first CUDA device.
 
 ```rust,no_run
 use ryft::cuda::xla::DeviceExtension;
@@ -124,48 +171,6 @@ Handwritten native calls, custom lowering rules and executables restored from by
 `RuntimeExtensions`. Only install one if you control every submitted kernel and its buffer ABI. Keep external resources
 alive until device work finishes, even after an error. Coordinate all users of shared contexts to exclude graph capture
 during launch and cleanup, including session teardown.
-
-### Compiling Without a GPU
-
-Replace `src/main.rs` with the program below. It keeps the `square` kernel from the [CUDA example](#compiling-a-kernel)
-and replaces the imports and `main`. This version still needs a CUDA archive. It specifies compute capability `12.1`
-directly, so it can compile the kernel using only the type and shape of `samples`, without opening a device or
-allocating the sample vector.
-
-```rust,no_run
-use ryft::kernels::KernelSchedule;
-use ryft::triton::kernels::{Compiler, Options, Target};
-use ryft::{ArrayType, DataType, kernel};
-
-#[kernel]
-fn square(
-    #[input(data_type = F32, rank = 1)] samples: &Array,
-    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
-) {
-    let [i] = squares.tile_index();
-    let tiles = samples.tiles([256]).pad(0.0);
-    let tile = tiles.load([i]);
-    squares.store(tile * tile);
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let samples = ArrayType::new_static(DataType::F32, [1003]);
-    let definition = square::definition(&samples)?;
-    let verified = definition.verify()?;
-    let compiler = Compiler::new();
-    let target = Target::Cuda { major: 12, minor: 1 };
-    let options = Options::default();
-    let schedule = KernelSchedule::default();
-    let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
-    assert_eq!(compiled.parameter_types().len(), 2);
-    Ok(())
-}
-```
-
-The assertion checks for two buffers because the compiler records the buffer types of both the `samples` input
-and the `squares` output in launch order. The compiled kernel owns the artifact. Inspect the generated code with
-`compiled.artifact()`. The sample values can change on every launch. This example checks compilation only and never
-runs `square` on a device.
 
 ## Supported Contract
 

@@ -1,4 +1,4 @@
-//! Reading the pages that mdBook renders.
+//! Reading the pages that mdBook renders, and escaping the text of the pages that this tool writes.
 //!
 //! The checks need the code blocks, element identifiers, links and tab groups of a page, which a small tokenizer
 //! recovers. It reads start and end tags with their attributes, text, comments and declarations, decodes character
@@ -26,11 +26,13 @@ impl CodeBlock {
     }
 }
 
-/// The code blocks, element identifiers, links, base, tab groups and hidden lines of one rendered page.
+/// The code blocks, element identifiers, repeated identifiers, links, base, tab groups and hidden lines of one rendered
+/// page.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Page {
     blocks: Vec<CodeBlock>,
     identifiers: HashSet<String>,
+    duplicate_identifiers: Vec<String>,
     links: Vec<String>,
     base: Option<String>,
     tab_keys: HashSet<String>,
@@ -100,6 +102,12 @@ impl Page {
         &self.identifiers
     }
 
+    /// Returns the `id` values that an earlier element of the page already carries, in page order and each once. A
+    /// fragment reaches only the first element with an identifier, so a repeated one hides a link target.
+    pub(crate) fn duplicate_identifiers(&self) -> &[String] {
+        &self.duplicate_identifiers
+    }
+
     /// Returns the `href` and `src` values of `a`, `img`, `link` and `script` elements in page order.
     pub(crate) fn links(&self) -> &[String] {
         &self.links
@@ -130,8 +138,11 @@ impl Page {
     ) {
         let attribute = |key: &str| attributes.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
         let classes = attribute("class").unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        if let Some(identifier) = attribute("id").filter(|identifier| !identifier.is_empty()) {
-            self.identifiers.insert(identifier.to_string());
+        if let Some(identifier) = attribute("id").filter(|identifier| !identifier.is_empty())
+            && !self.identifiers.insert(identifier.to_string())
+            && !self.duplicate_identifiers.iter().any(|duplicate| duplicate == identifier)
+        {
+            self.duplicate_identifiers.push(identifier.to_string());
         }
         if name == "a"
             && let Some(anchor) = attribute("name").filter(|anchor| !anchor.is_empty())
@@ -228,6 +239,22 @@ fn parse_start_tag(text: &str) -> (String, Vec<(String, String)>, usize) {
     }
 }
 
+/// Escapes `text` for element content and for a quoted attribute value.
+pub(crate) fn encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => encoded.push_str("&amp;"),
+            '<' => encoded.push_str("&lt;"),
+            '>' => encoded.push_str("&gt;"),
+            '"' => encoded.push_str("&quot;"),
+            '\'' => encoded.push_str("&#39;"),
+            character => encoded.push(character),
+        }
+    }
+    encoded
+}
+
 /// Decodes the character references of `text`. Unknown named references stay as they are.
 fn decode(text: &str) -> String {
     let mut decoded = String::with_capacity(text.len());
@@ -318,6 +345,7 @@ mod tests {
         assert!(page.has_hidden_lines());
         assert_eq!(page.base(), Some("/ryft/"));
         assert_eq!(page.identifiers(), &HashSet::from(["example".to_string(), "legacy".to_string()]));
+        assert_eq!(page.duplicate_identifiers(), Vec::<String>::new());
         assert_eq!(page.tab_keys(), &HashSet::from(["backend".to_string()]));
         assert_eq!(page.links(), ["theme/guide.css", "theme/guide.js", "#example", "images/logo.svg"]);
     }
@@ -330,6 +358,17 @@ mod tests {
         );
         assert!(!page.has_hidden_lines());
         assert_eq!(page.blocks()[0].text(), "fn a() {}");
+    }
+
+    #[test]
+    fn test_page_parse_duplicate_identifiers() {
+        // An anchor may carry its identifier as `id` and as `name`. An identifier that three elements carry is
+        // reported once, and an empty one never.
+        let page = Page::parse(
+            "<h2 id=\"setup\">Setup</h2><a id=\"legacy\" name=\"legacy\"></a><h2 id=\"setup\">Setup</h2>\
+             <p id=\"\"></p><p id=\"\"></p><h3 id=\"notes\">Notes</h3><div id=\"notes\"></div><h2 id=\"setup\"></h2>",
+        );
+        assert_eq!(page.duplicate_identifiers(), ["setup", "notes"]);
     }
 
     #[test]
@@ -353,6 +392,12 @@ mod tests {
             parse_start_tag("img src=\"logo.svg"),
             ("img".to_string(), vec![("src".to_string(), "logo.svg".to_string())], 17),
         );
+    }
+
+    #[test]
+    fn test_encode() {
+        assert_eq!(encode("a <b> & \"c\" 'd'"), "a &lt;b&gt; &amp; &quot;c&quot; &#39;d&#39;");
+        assert_eq!(decode(&encode("Vec<&'static str>")), "Vec<&'static str>");
     }
 
     #[test]
