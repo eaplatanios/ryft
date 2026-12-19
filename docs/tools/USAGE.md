@@ -33,7 +33,7 @@ python3 docs/tools/check.py host
 ```
 
 This validates `docs/examples/cases.toml`, every region marker and every include fragment in the chapters. It then
-assembles each built-in case into a fresh Cargo project with an empty `[workspace]` and only the advertised
+assembles each reference case into a fresh Cargo project with an empty `[workspace]` and only the advertised
 dependencies, pointed at this checkout by path. For each case it checks the formatting, confirms with `cargo tree`
 that the native XLA stack is absent, runs the program and compares its output with the expected text. A pass means
 a reader who copies the program and the dependency entries gets the result the chapter shows. It needs no GPU and

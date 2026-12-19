@@ -39,7 +39,7 @@ REPOSITORY = "https://github.com/eaplatanios/ryft"
 KNOWN_WARNINGS = ("This mdbook-katex was built against mdbook v0.5.3, but we are being called from mdbook v0.5.4",)
 SITE_PREFIX = "ryft"
 
-# A built-in consumer must never pull in the native XLA stack. Cargo unifies features within one build, so a
+# A reference consumer must never pull in the native XLA stack. Cargo unifies features within one build, so a
 # workspace build cannot show this.
 NATIVE_PACKAGES = ("ryft-xla-sys", "ryft-xla", "ryft-mlir", "ryft-pjrt")
 
@@ -50,7 +50,7 @@ CODE_WIDTH = 80
 COLUMN_WIDTH = 86
 
 # The shared `backend` key. Every page that offers both backends has one heading with each of these anchors.
-BACKEND_ANCHORS = {"built-in": "reference", "xla": "xla"}
+BACKEND_ANCHORS = {"reference": "reference", "xla": "xla"}
 
 # The whole body of a chapter that is planned and not written yet. `SUMMARY.md` lists such a chapter so that the
 # sidebar shows the planned structure.
@@ -417,7 +417,7 @@ def check_consumer(case, dependency_sets, work, timeout, measurements):
         resolved = {line.split()[0] for line in tree.splitlines() if line.strip()}
         if native := sorted(resolved.intersection(NATIVE_PACKAGES)):
             fail(
-                f"case `{identifier}`: a built-in example must not depend on {', '.join(native)}. "
+                f"case `{identifier}`: a reference example must not depend on {', '.join(native)}. "
                 f"Check the features of dependency set `{case['dependencies']}`."
             )
 
@@ -683,7 +683,7 @@ def check_delivered_text(site, cases, dependency_sets):
                 require_block(page, chapter, case, "expected output", output, "text", repeatable=True)
         # A page that offers both backends uses the same two anchors as every other such page, inside a tab group
         # with the shared `backend` key. Links rely on the anchors, and `theme/guide.js` on the group.
-        if {"built-in", "xla"} <= backends:
+        if {"reference", "xla"} <= backends:
             for anchor in BACKEND_ANCHORS.values():
                 if anchor not in page.identifiers:
                     fail(f"{chapter}: a page that offers both backends needs a heading with the anchor `#{anchor}`")
