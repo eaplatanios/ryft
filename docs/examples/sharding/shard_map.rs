@@ -2,8 +2,8 @@
 use ryft::xla::{self, Error, PlacementOptions, Session};
 use ryft::{
     Array, Div, MeshAxis, MeshAxisType, ParallelReduce, Placement, Reduce,
-    ReductionKind, ShardMapError, ShardMapOptions, Sharding, ShardingDimension,
-    Typed, shard_map,
+    ReductionKind, Reshape, ShardMapError, ShardMapOptions, Sharding,
+    ShardingDimension, Typed, shard_map,
 };
 // ANCHOR_END: imports
 
@@ -57,6 +57,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!((value - expected).abs() < 1e-6);
     }
     assert_eq!(total.copy_to_host()?.elements::<f32>()?, [36.0]);
+
+    // Keep the four local sums. Reshape each scalar into a vector of one
+    // element so that the output sharding can concatenate them along `x`.
+    let sums = shard_map(
+        |local| local.reduce(&[0], ReductionKind::Sum)?.reshape([1usize]),
+        samples.clone(),
+        logical_mesh.clone(),
+        split.clone(),
+        split.clone(),
+        ShardMapOptions::new(),
+    )?;
+    let sums = sums.copy_to_host()?.elements::<f32>()?;
+    assert_eq!(sums, [3.0, 7.0, 11.0, 15.0]);
 
     // Omit the collective. The local sum may vary along `x`, so its type
     // cannot guarantee that every device returns the same value.

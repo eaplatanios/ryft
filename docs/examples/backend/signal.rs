@@ -102,11 +102,13 @@ struct SignalContext {
 }
 
 impl SignalContext {
+    /// Stores one sample per entry of a rank-1 array.
     fn signal(&self, samples: Vec<f32>) -> Signal {
         let r#type = ArrayType::new_static(DataType::F32, [samples.len()]);
         Signal { r#type, samples, context: self.clone() }
     }
 
+    /// Counts successful calls to `bind` across clones of this context.
     fn bound_operations(&self) -> usize {
         self.bound.get()
     }
@@ -245,10 +247,16 @@ fn main() -> Result<(), ProgramError> {
     assert_eq!(count, Some(unchanged.samples.len()));
     assert_eq!(unchanged.samples, samples.samples);
 
-    // Ask for a reduction that the backend does not implement.
+    // Ask for broadcasting and a maximum. These are valid for the input
+    // types, but both fail on this backend and leave the count unchanged.
+    assert!(matches!(
+        samples.mul(&output),
+        Err(ProgramError::UnsupportedOperation { .. })
+    ));
     let error = samples.max(&[0]).unwrap_err();
     println!("max: {error}");
     assert!(matches!(error, ProgramError::UnsupportedOperation { .. }));
+    assert_eq!(context.bound_operations(), 3);
 
     Ok(())
 }

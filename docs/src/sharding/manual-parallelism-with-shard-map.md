@@ -81,11 +81,13 @@ fail with
 [`ShardMapError::OutputVaryingAlongUntiledManualAxis`](../api/ryft/enum.ShardMapError.html#variant.OutputVaryingAlongUntiledManualAxis).
 The diagnostic names body output #0 and the active manual axis `x`, which its output sharding does not tile.
 
-There are two remedies, depending on what the output means. If it is one value for the whole mesh, reduce it with a
-collective, as the first call does. If each device's value is a piece of a larger array, declare an output sharding
-that splits a dimension over `x`, so that the pieces are concatenated rather than collapsed. The opposite mistake,
-returning an invariant value through an output sharding that splits over `x`, is rejected with
-`ShardMapError::OutputNotVaryingAlongTiledManualAxis`, whose message suggests `parallel_vary`.
+Choose the output sharding according to the result you want. For one total, use a collective and replicate its result,
+as the first call does. To keep all four sums, follow the second call. A scalar has no dimension to split, so each
+device reshapes its sum from `f32[]` to `f32[1]`. The output sharding `split` then joins these four pieces in mesh order
+into the vector `[3, 7, 11, 15]`, which the program checks on the host.
+
+Ryft also rejects the opposite mistake of returning an invariant value through an output sharding that splits over `x`.
+The error is `ShardMapError::OutputNotVaryingAlongTiledManualAxis`, whose message suggests `parallel_vary`.
 
 If you can guarantee equal copies for every allowed input but the output type cannot establish that,
 [`with_check_output_replication(false)`](../api/ryft/struct.ShardMapOptions.html#method.with_check_output_replication)

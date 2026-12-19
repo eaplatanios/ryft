@@ -1,10 +1,12 @@
 # Batching
 
-A training step usually needs one gradient for the whole batch, the gradient of the mean loss. Sometimes you need one
-gradient per example instead, to clip each one, to weight it, or to see which examples pull a weight in which direction.
-This chapter computes the four per-example gradients of the [XOR model](../training/xor.md) with one call to
-[`batch`](../api/ryft/fn.batch.html), and their mean with a named batch axis. It then checks both against a loop over
-the examples.
+A training step usually needs one gradient for the whole batch, the gradient of the mean loss. You may also want to clip
+or weight each example's gradient separately. Which examples would increase a particular weight, and which would
+decrease it?
+
+This chapter computes the four gradients of the [XOR model](../training/xor.md) with one call to
+[`batch`](../api/ryft/fn.batch.html) and averages them over a named batch axis. It checks each gradient against a loop
+over the examples and checks their mean against the gradient of the full batch.
 
 It assumes you have read [Training a Network on XOR](../training/xor.md), whose `Linear`, `Mlp`, `loss` and
 `xor_problem` the program reuses unchanged. The [Quickstart](../getting-started/quickstart.md) introduces `batch` with a
@@ -63,18 +65,18 @@ differences.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends.
+Run `cargo run` on either backend. Look for the extra axis in `per example` and compare the signs of the four gradients.
+Which way will the first weight move under gradient descent on the full batch?
 
 ```text
 {{#include ../../examples/batching/reference_output.txt}}
 ```
 
-The first three lines are the types of `hidden.weights` and of its two gradients. The per-example gradients of that
-array have a leading axis of four, one `[2, 4]` gradient per example. The last two lines follow one weight,
-`hidden.weights[0][0]`. The four examples disagree about it. Two of the gradients are negative, so a gradient descent
-step on either of those examples alone would increase the weight, and the other two would decrease it. Their mean,
-0.2016, is the full-batch gradient from the [first Adam update](../training/xor.md#the-first-adam-update) of the XOR
-tutorial.
+The first three lines are the types of `hidden.weights` and its two gradients. A leading axis of extent 4 indexes one
+`[2, 4]` gradient per example. The last two lines follow the first weight, `hidden.weights[0][0]`. Two gradients are
+negative, so a step on either of those examples alone would increase the weight. The other two would decrease it. The
+mean is positive, so the full batch would decrease the weight. The value 0.2016 matches the gradient in the [first Adam
+update](../training/xor.md#the-first-adam-update) of the XOR tutorial.
 
 ## How Batching Works
 

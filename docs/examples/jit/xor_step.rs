@@ -6,7 +6,7 @@ use ryft::xla::{
 // ANCHOR_END: imports
 
 // ANCHOR: model
-/// A linear layer whose parameter structure can serve as a dispatch key.
+/// A linear layer whose parameter structure is part of the dispatch key.
 #[derive(Clone, PartialEq, Eq, Hash, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,
@@ -110,8 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let optimizer = Adam::new(0.05);
     let mut state = optimizer.initialize(&model)?;
 
-    // Compile the whole step for one device. Donating the model and the
-    // state lets XLA reuse their buffers for the next model and state.
+    // Create a dispatcher for the whole step on one device. Donating the
+    // model and state lets XLA reuse their buffers for the next step.
     let mesh = session.mesh([])?;
     let options = CompilationOptions::new(mesh.clone()).with_donation_flags((
         vec![true; model.parameter_count()],
@@ -126,14 +126,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     for index in 0..200 {
-        // Run the compiled step. It takes the model and the state by value
-        // and returns the next ones.
+        // Run one step. The first call traces it and asks the session for
+        // an executable. Later calls reuse the same specialization.
         let arguments = (model, state, inputs.clone(), targets.clone());
         let (next_model, next_state, loss) = step.execute((), arguments)?;
         model = next_model;
         state = next_state;
 
-        // Log outside the compiled function, which only returns the loss.
+        // Copy only the loss to the host every 50 steps. The next step
+        // uses the updated model and Adam state on the device.
         if index % 50 == 0 {
             println!(
                 "step {:>3}: loss = {:.4}",

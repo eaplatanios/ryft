@@ -59,6 +59,8 @@ fn report<P: Clone + ResidualPolicy<ArrayType>>(
 
     // A recomputed value can round differently from a saved one on some
     // devices, so the gradients are compared with a tolerance of 1e-6.
+    assert_eq!(x.len(), expected.0.len());
+    assert_eq!(w.len(), expected.1.len());
     let actual = x.iter().chain(&w);
     let expected = expected.0.iter().chain(&expected.1);
     assert!(actual.zip(expected).all(|(a, b)| (a - b).abs() <= 1e-6));
@@ -107,8 +109,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     report(&session, save_sines, &expected)?;
 
     // ANCHOR: offload
-    // Offload the value tagged `hidden` to pinned host memory instead of
-    // keeping it with the other saved values.
+    // Request pinned host memory for the saved value tagged `hidden`.
+    // The residual list shows the request even on a CPU.
     let host = Memory::Host { pinned: true };
     let names = Vec::<String>::new();
     report(

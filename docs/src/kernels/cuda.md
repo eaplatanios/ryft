@@ -162,19 +162,21 @@ a trustworthy producer, because a digest detects corruption but authenticates no
 
 [`CuTileBinding`](../api/ryft_cuda/kernels/cutile/execution/struct.CuTileBinding.html) loads the cubin with the CUDA
 driver and launches it on device buffers that it borrows from XLA. Ryft cannot inspect the native code, so
-`CuTileBinding::new` is `unsafe`, and the `SAFETY` comment in the program states why each obligation holds:
+`CuTileBinding::new` is `unsafe`. Check each assumption in the program's `SAFETY` comment before adapting the example.
 
 - The image implements the verified kernel, including its argument order and alignment. You compiled the cubin from this
   definition with the preceding program. `from_manifest` checked it against the same definition.
 - Every access stays in bounds and every output element is written. The verifier proved both for this definition.
 - The CUDA PJRT client uses the device's primary context, and nothing resets that context or captures its streams while
   the binding exists. This program runs nothing else on the device.
-- No code deletes, donates or changes the input buffer while it is bound. The program gives the input to the binding and
-  never touches it again.
+- The program moves the input into the binding. No other code deletes, donates or mutates the buffer or changes its
+  external reference count while the binding holds it.
 
 `new` checks what it can before loading the cubin. It requires a dense, unsharded input on one CUDA device and compares
 the cubin's architecture with the device's compute capability. `submit` launches the kernel on a private stream and
-`r#await` waits for it. `shutdown` releases the binding and reports cleanup errors that dropping it would hide.
+`r#await` waits for it. The output retains its own storage, so you can release the binding before copying the squares
+to the host. Calling `shutdown` returns cleanup errors directly. If you let the binding drop, the destructor records
+any failures for [`Error::take_cleanup_errors`](../api/ryft_cuda/errors/enum.Error.html#method.take_cleanup_errors).
 
 `CuTileBinding` runs one standalone kernel between XLA programs. To use a cuTile kernel inside a traced program, bind
 the compiler to the compilation with `KernelCompilerBinding` and `CuTileCustomCallAdapter`, as

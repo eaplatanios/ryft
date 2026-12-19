@@ -114,7 +114,7 @@ The rest of this chapter uses **Reference**. If you started with XLA, replace th
 with the ones below. The `coordinates` function here reads a `Point<Array>` directly on the host.
 
 <details>
-<summary>Complete Reference program for two Adam updates</summary>
+<summary>Complete Reference Program for Two Adam Updates</summary>
 
 ```toml
 {{#include ../../generated/optimizers-point-two-updates.toml}}
@@ -179,8 +179,9 @@ the gradient at different points, and the moments could diverge. The
 
 ## Changing the Update Rule
 
-For each experiment, start with the [two-update program](#what-the-second-step-remembers). Replace all the imports and
-`main` with the two excerpts in that section. Keep `Point`, `loss` and `impl Point<Array>` between them.
+Each experiment starts at the same point, $(0, 1)$, and uses the same squared distance for the loss. Expand the program
+you want to try, copy its dependencies and complete `src/main.rs`, then use `cargo run`. If you already ran the
+[two-update program](#what-the-second-step-remembers), you can keep its dependencies and replace just `src/main.rs`.
 
 ### Chain Transformations
 
@@ -190,17 +191,30 @@ divides the first by the square root of the second plus $\epsilon$, and
 [`ScaleBySchedule`](../api/ryft_optimizers/transformations/scaling/struct.ScaleBySchedule.html), which multiplies by the
 negative learning rate. Every stage implements the same `Optimizer` trait, and
 [`Chain`](../api/ryft_optimizers/combinators/chain/struct.Chain.html) passes the updates of one stage to the next as its
-gradients. This excerpt limits the length of the gradient to 1 with
+gradients. This program limits the length of the gradient to 1 with
 [`ClipByGlobalNorm`](../api/ryft_optimizers/transformations/clipping/struct.ClipByGlobalNorm.html) before a plain
 gradient descent step with [`Sgd`](../api/ryft_optimizers/optimizers/sgd/struct.Sgd.html).
 
-```rust
-{{#include ../../examples/optimizers/chaining.rs:imports}}
+<details>
+<summary>Complete Reference Program for Clipping Before Gradient Descent</summary>
+
+```toml
+{{#include ../../generated/optimizers-point-chain.toml}}
 ```
 
 ```rust
+{{#include ../../examples/optimizers/chaining.rs:imports}}
+
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
 {{#include ../../examples/optimizers/chaining.rs:main}}
 ```
+
+</details>
+
+Which stage of the chain contributes the only state leaf? Look for its index in the path on the second line.
 
 ```text
 {{#include ../../examples/optimizers/chaining_output.txt}}
@@ -223,13 +237,26 @@ Suppose you want to train `x` and keep `y` where it is. The obvious tool,
 mask selects by path. It does not freeze the others. Their incoming updates pass through unchanged, and at the start of
 a step those are the raw gradients.
 
-```rust
-{{#include ../../examples/optimizers/masking.rs:imports}}
+<details>
+<summary>Complete Reference Program for Masking and Freezing</summary>
+
+```toml
+{{#include ../../generated/optimizers-point-mask.toml}}
 ```
 
 ```rust
+{{#include ../../examples/optimizers/masking.rs:imports}}
+
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
 {{#include ../../examples/optimizers/masking.rs:main}}
 ```
+
+</details>
+
+Compare the second coordinate of the two updates. Which one would leave `y` at 1?
 
 ```text
 {{#include ../../examples/optimizers/masking_output.txt}}
@@ -251,16 +278,29 @@ should add to the updates of some leaves only, such as weight decay on the weigh
 
 When a batch is too large to process at once, you can split it into equal parts and average their gradients before
 updating. [`MultiSteps`](../api/ryft_optimizers/wrappers/accumulation/struct.MultiSteps.html) does this around another
-optimizer. In this excerpt, the two parts of the batch pull the point toward $(2, 2)$ and $(4, 4)$. At $(0, 1)$ their
+optimizer. In this program, the two parts of the batch pull the point toward $(2, 2)$ and $(4, 4)$. At $(0, 1)$ their
 gradients are $(-4, -2)$ and $(-8, -6)$, and their average is the gradient $(-6, -4)$ of the original problem.
+
+<details>
+<summary>Complete Reference Program for Gradient Accumulation</summary>
+
+```toml
+{{#include ../../generated/optimizers-point-accumulation.toml}}
+```
 
 ```rust
 {{#include ../../examples/optimizers/accumulation.rs:imports}}
-```
 
-```rust
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
 {{#include ../../examples/optimizers/accumulation.rs:main}}
 ```
+
+</details>
+
+Follow the first gradient into the accumulator. When do Adam's first moments change?
 
 ```text
 {{#include ../../examples/optimizers/accumulation_output.txt}}

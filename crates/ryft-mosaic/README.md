@@ -96,13 +96,13 @@ To compute `a × b + c × d`, use [`tmem_matmul_sum`][authoring] to keep the fir
 the second. The helper pairs inputs by position, so pass `[&a, &c]` on the left and `[&b, &d]` on the right. A fixed,
 non-empty sequence of products shares one `F32` accumulator.
 
-In the staging example, keep the imports of `ArrayType`, `DataType` and `KernelSchedule`. Replace the other imports
-and both kernel definitions with the following snippet. In `main`, replace `product::definition(&left, &right)` with
-`sum_products::definition(&left, &right, &left, &right)`.
+With the same `mosaic` feature as in the staging example, compile both products into one kernel. Each pair has the same
+input types as before. Predict how many buffers the caller will supply and check the answer with `buffer_types`.
 
 ```rust
-use ryft::kernel;
+use ryft::kernels::KernelSchedule;
 use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Options, Target, tmem_matmul_sum};
+use ryft::{ArrayType, DataType, kernel};
 
 #[kernel(extension = GpuOperation)]
 fn sum_products(
@@ -114,7 +114,26 @@ fn sum_products(
 ) {
     output.store(tmem_matmul_sum([&a, &c], [&b, &d]));
 }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Stage four inputs. Reusing the types of the first pair places no restriction on the values of the second.
+    let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+    let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+    let definition = sum_products::definition(&left, &right, &left, &right)?;
+    let kernel = definition.verify()?;
+
+    // Compile for one block of four warps and check the order of the input and output buffers.
+    let target = Target::new(10, 0)?.with_threads_per_block(128)?;
+    let compiled = kernel.compile(&Compiler, &target, &Options::default(), &KernelSchedule::default())?;
+    let output = ArrayType::new_static(DataType::F32, [128, 32]);
+    assert_eq!(compiled.buffer_types(), &[left.clone(), right.clone(), left, right, output]);
+
+    Ok(())
+}
 ```
+
+Four input matrices and one output matrix cross the call boundary. The accumulator lives in tensor memory inside the
+kernel, so the caller supplies no extra buffer for the first product.
 
 The helper loads each subsequent pair after the previous product commits and before it waits for that product. On a
 single block of four warps, the compiler can issue asynchronous copies for complete `F16` or `BF16` windows of read-only

@@ -31,8 +31,8 @@ The program removes its temporary directory at the end. On Unix, Ryft creates a 
 {{#include ../../examples/compilation_cache/processes.rs:main}}
 ```
 
-Run `cargo run` and compare the two `session cache` lines. The first process compiles once and the second reports a
-persistent hit.
+Run `cargo run` and compare the `session cache` lines. With a shared signing key, the second process reuses the first
+process's executable. Otherwise both processes report `persistent hits = 0, compilations = 1`.
 
 ```text
 {{#include ../../examples/compilation_cache/processes_output.txt}}
@@ -106,11 +106,13 @@ all of them:
 - the PJRT platform name and version and the kinds of the devices,
 - the `ryft-xla` package version, the OpenXLA and JAX revisions and the canonical form of `XLA_FLAGS`.
 
-When the session restores an entry, it checks the recorded metadata against its own target and the requested program
-before it loads the native executable. An entry from another target, compiler, mesh or device assignment is treated as
-a miss, and the session compiles the program as if there were no entry. The same happens to an entry that fails its
-checksum or its authentication. Such failures never fail the compilation itself, and `persistent_errors` counts the
-read and write failures.
+On CPU, CUDA and ROCm, a change in device IDs alone can still give a persistent hit. The device kinds must match at each
+position in the mesh. When the session loads the executable, PJRT binds it to the devices of the new request. On other
+platforms, the device IDs must also match.
+
+Before loading an executable, the session checks the recorded metadata against its own target and the requested program.
+A mismatch, a failed checksum or a failed authentication counts as a miss. The session compiles the program as if there
+were no entry. The `persistent_errors` statistic counts read and write failures.
 
 ## Invalidation
 

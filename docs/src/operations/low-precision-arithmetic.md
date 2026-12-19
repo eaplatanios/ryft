@@ -103,11 +103,14 @@ its scale before narrowing it and multiplies by the scale to recover it.
 [`BlockQuantizedValue`](../api/ryft/struct.BlockQuantizedValue.html) with the narrow elements and the scales, and
 [`block_dequantize`](../api/ryft/trait.BlockDequantize.html) multiplies them back together at the data type you name.
 
-The data type of the scales selects the recipe. With `F8E4M3FN` scales, the scale of a block is its largest magnitude
-divided by the largest element, which is 6 for `F4E2M1FN`. This is the recipe of `NVFP4`. With `F8E8M0FNU` scales, which
-hold only powers of two, the scale is the power of two that puts the largest magnitude in the top binade of the element
-type, which is the recipe of the Open Compute Project microscaling formats such as `MXFP8`. The program uses `F8E4M3FN`
-scales, and this page has not run the `F8E8M0FNU` recipe.
+With `F8E4M3FN` scales, the `NVFP4` recipe divides the largest magnitude in a block by the largest finite element of the
+narrow type, here 6. Ryft clamps the scale to $[2^{-9}, 448]$ and rounds it to `F8E4M3FN` before dividing the elements
+by it. Even a block of zeros gets a positive scale, $2^{-9}$, so the division is defined. Ryft also clamps the quotients
+to the finite range of the narrow type before rounding them.
+
+With `F8E8M0FNU` scales the standard recipe uses a power of two to bring the largest magnitude into the highest exponent
+range of the narrow type. It clamps the scale to $[2^{-126}, 2^{127}]$. This is the Open Compute Project microscaling
+recipe used by formats such as `MXFP8`. The program uses `F8E4M3FN` scales throughout.
 
 | Block | Largest magnitude | Scale | Elements | Dequantized |
 |---|---|---|---|---|
@@ -120,10 +123,13 @@ $1.42$, $2.84$, $4.27$ and $5.69$ then round to elements, and the largest relati
 back as 0.28125, an error of $0.0625$. Every quotient in the block is at least 1, where a 1-bit mantissa bounds the
 relative error by $2^{-2}$, and the program asserts that bound.
 
-The element type can be `F4E2M1FN`, `F8E4M3FN` or `F8E5M2`, and the input must be `F32` or `F64` with a last extent that
-the block size, at least 2, divides. Quantization rounds to piecewise constant values, so its gradients are zero. To
-train through block-scaled products, use [`block_scaled_dot`](../api/ryft/fn.block_scaled_dot.html), whose rules define
-their own gradients. [`ScaledDot`](../api/ryft/trait.ScaledDot.html) contracts quantized values directly.
+For `block_quantize`, choose `F4E2M1FN`, `F8E4M3FN` or `F8E5M2` elements. The input must have data type `F32` or `F64`
+and the last extent must be a positive multiple of the block size, which must be at least 2. Avoid NaN inputs because
+the results are unspecified.
+
+Quantization rounds to piecewise constant values, so its gradients are zero. To train through block-scaled products, use
+[`block_scaled_dot`](../api/ryft/fn.block_scaled_dot.html), whose rules define their own gradients.
+[`ScaledDot`](../api/ryft/trait.ScaledDot.html) contracts quantized values directly.
 
 ### Counting the Bytes
 

@@ -115,17 +115,22 @@ does, use
 supply representative inputs. Give the generator an identity that changes with the data distribution and random seed so
 you can reuse measurements for the same workload.
 
-`execute_async` can return while the device is still working. A clock read at that point tells you how long submission
-took. To measure the whole call, read the clock after `block_until_ready`, as the program does with the loaded kernel.
+To time the loaded kernel, first wait for the input transfer with `input.block_until_ready()`. Start the clock just
+before `execute_async`. Its return tells you how long submission took, but the device may still be working. Read the
+same clock again after `execution.block_until_ready()` to include the wait for completion. Copy the output back to the
+host only after this second reading.
+
 The tuner also measures wall time from submission through completion. It ranks the candidates by their upper median,
-breaking ties in candidate order. With five timed calls, sort their durations and compare the third value for each
+breaking ties in candidate order. With five timed calls, sort the durations and compare the third value for each
 schedule.
 
 An earlier version of this program ran on a DGX Spark with one NVIDIA GB10, CUDA 13.4 runtime libraries and `tileiras`
-13.3. It measured medians of 455.202µs for the default schedule and 448.642µs for two persistent workers, chose the
-latter and printed `submitted after 1.256469ms, completed after 2.025992ms` for the single call. A difference of about
-1.5% on five samples in one run is too small to establish a general advantage. Repeat the comparison on your own device
-and workload.
+13.3. The tuner measured medians of 455.202µs for the default schedule and 448.642µs for two persistent workers, so it
+chose the latter. A difference of about 1.5% on five samples in one run is too small to establish a general advantage.
+Repeat the comparison on your own device and workload.
+
+The single call after loading printed `submitted after 1.256469ms, completed after 2.025992ms`. That earlier version
+started the clock before checking that the input was ready, so the interval may include part of the transfer.
 
 [`KernelTuner::for_session`](../api/ryft_xla/kernels/tuning/struct.KernelTuner.html#method.for_session) creates a
 tuner that stores results in the session's disk cache when the session has one.
@@ -149,11 +154,14 @@ with the live target, default cuTile options and winning schedule. It saves the 
 `square_samples.config` alongside the XLA bundle in `square_samples.kernel`. The key records the compiler settings and
 the digests of the tools and Ryft's lowering, leaving out machine paths.
 
-To try the receiving side, start a new process with `cargo run -- --load-trusted` in the same project directory. You can
-also take the built executable and both trusted files to a machine with a compatible GPU and the same CUDA runtime and
-PJRT plugin. Run the executable with `--load-trusted` in the directory containing both files. This path skips tuning,
-compilation and the final test that deliberately changes the compiler options. Expect
-`squares = [4.0, 1.0, 9.0, 16.0, 25.0]`.
+To try the receiving side, start a new process with `cargo run -- --load-trusted` in the same project directory. Expect
+`squares = [4.0, 1.0, 9.0, 16.0, 25.0]`. This path skips tuning, kernel compilation and the final test that deliberately
+changes the compiler options.
+
+On another machine, use a compatible GPU and the same CUDA runtime and PJRT plugin. The executable looks for the plugin
+at the path that the build script recorded, which can differ across machines. Copy the project sources, lockfile and
+both trusted files to a directory you control. Run `cargo run -- --load-trusted` there to build the Rust program with
+the same Ryft revision and features and the local plugin path. Loading the saved kernel requires no CUDA toolkit.
 
 The receiving process takes the schedule from the bundle's compiler report and the target from its own GPU. The cuTile
 constructor

@@ -43,23 +43,27 @@ before profiling starts and an aggregation at the 90th percentile of the measure
 `Error::Compilation` when the profile count is zero or larger than the number of attempts. The `with_` functions of the
 policy change the warmup executions, the percentile, the profile version and the agreement timeout of several processes.
 
-A policy applies in one of three places:
+You can set a default for a session or choose a policy for one function.
 
 | Where | What follows the policy |
 |---|---|
-| [`SessionBuilder::profile_guided_optimization`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.profile_guided_optimization) | Every executable specialization of the `jit` and `jit_statefully` functions of the session. |
-| [`CompilationOptions::with_profile_guided_optimization`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_profile_guided_optimization) | The one function compiled with these options, in every session. |
-| [`CompiledFunction::profile_guided`](../api/ryft_xla/compilation/functions/struct.CompiledFunction.html#method.profile_guided) | The executable function that it returns for a function that is already compiled. |
+| [`SessionBuilder::profile_guided_optimization`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.profile_guided_optimization) | The executable specializations of `jit` and `jit_statefully` in this session unless the function has its own policy. |
+| [`CompilationOptions::with_profile_guided_optimization`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_profile_guided_optimization) | The function compiled with these options. Its policy takes precedence over the session default. |
+| [`CompiledFunction::profile_guided`](../api/ryft_xla/compilation/functions/struct.CompiledFunction.html#method.profile_guided) | The executable handle it returns for an already compiled function. The original function must have neither a policy nor a profile. |
 
-A function called inside a trace or a transform becomes part of the enclosing program and does not follow the policy of
-its session, and neither do operations that a session applies eagerly.
+`compile` and `compile_statefully` do not inherit the session default. To profile a function compiled ahead of time, set
+the policy in its compilation options or call `profile_guided` afterward. If you supply a profile with
+`with_feedback_directed_profile`, XLA compiles with that profile right away and Ryft skips automatic profiling, even
+when the function or session has a policy.
+
+A function called inside a trace or a transform becomes part of the enclosing program, so it does not collect a separate
+profile. The session policy does not apply to eager operations.
 
 ### Target Limits
 
-Collecting a profile needs a CUDA or ROCm PJRT platform with the PJRT profiler extension. On any other platform, Ryft
-refuses the policy instead of ignoring it. Building the CPU session in the example fails with `Error::Compilation`,
-whose message names the platform that it found. `CompiledFunction::profile_guided` and compiling a function whose
-options carry a policy fail the same way.
+Collecting a profile requires CUDA or ROCm and the PJRT profiler extension. Building the CPU session with a policy in
+the example fails with `Error::Compilation`, whose message names the platform. On the CPU, calling
+`CompiledFunction::profile_guided` or compiling a function with a policy and no supplied profile fails the same way.
 
 The example's `new_session` supplies the policy only when you explicitly select CUDA or ROCm. It leaves profiling off
 for `Platform::Auto`, even if that choice would select a GPU. The program ends by checking that the CPU session built
@@ -103,7 +107,8 @@ which executable will run next.
 
 The dispatcher waits for the warmup and profiled calls to complete. After the switch, `compiled.execute((), input)?` can
 return a pending array. The example's `output.copy_to_host()?` waits for the energy before checking it. To measure the
-time to a ready result without copying it, call `output.block_until_ready()?` before stopping the clock.
+time to a ready result without copying it, call `output.block_until_ready()?` just after `compiled.execute` and stop the
+clock before `copy_to_host`.
 
 The array dispatcher that `jit` returns exposes `execute`. An `ExecutableFunction` also exposes
 [`execute_async`](../api/ryft_xla/compilation/functions/struct.ExecutableFunction.html#method.execute_async), which runs

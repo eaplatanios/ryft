@@ -70,8 +70,8 @@ from those runs.
 
 On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, the XLA program predicted token 368 in every
 `F32` run and token 406 in `BF16`. Its logits also changed between runs in the third decimal, for example 2.739 and
-2.732 for the predicted token. The lines before the logits were the same as above. The cause has not been determined, so
-the program compares the prediction only on the CPU.
+2.732 for the predicted token. The cause has not been determined, so the program compares the prediction only on the
+CPU.
 
 ## How the Reduced Decoder Works
 
@@ -130,9 +130,12 @@ scores follow token 99. On the CPU, token 274 has the largest score, 2.935.
 ### Comparing Two Runs
 
 Try changing `DataType::F32` to `DataType::BF16` in both CPU programs. This restores the default compute type for the
-projections and the residual stream. In our runs the reference backend predicted token 21 with a logit of 2.613 and XLA
-CPU predicted token 160 with a logit of 2.539. Both failed the check for token 274. The cause of the disagreement is
-unknown. Restore `DataType::F32` to repeat the checked example.
+projections and the residual stream. Look at the two types just before the prediction. The 48 states now have type
+`bf16[1, 4, 128]`, while the logits stay `f32[1, 4, 500]`.
+
+In our runs the reference backend predicted token 21 with a logit of 2.613 and XLA CPU predicted token 160 with a logit
+of 2.539. Both failed the check for token 274. The cause of the disagreement is unknown. Restore `DataType::F32` to
+repeat the checked example.
 
 To locate a disagreement, compare `diagnostics.states()` in visit order. Each entry holds the running state of shape
 `[1, 4, 128]` after that visit. At the first visit where the states differ appreciably, compare the same entry of
@@ -157,7 +160,7 @@ The released weights are a separate, opt-in run. Nothing in this chapter's progr
 the guide downloads them. The Mini release lives in the Hugging Face repository
 [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini). Its weights are a single
 Safetensors file of 19,526,019,168 bytes, and its tokenizer file has 26,178,678 bytes.
-[`inkling_2_mini_manifest`](../api/ryft_models/inkling/importer/fn.inkling_2_mini_manifest.html) pins every file of
+[`inkling_2_mini_manifest`](../api/ryft_models/inkling/importer/fn.inkling_2_mini_manifest.html) pins nine files from
 revision `ed40e7da625f594fc9c4990f5f66be24873c22d7` by size and SHA-256 digest.
 
 [`Inkling2Importer`](../api/ryft_models/inkling/importer/struct.Inkling2Importer.html) reads the 694 decoder arrays and

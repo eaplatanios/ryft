@@ -1,9 +1,9 @@
 # Writing a Backend
 
-A _backend_ is the implementation that carries out array operations. Ryft includes the reference backend of the
-built-in `Array` and the XLA backend, and you can add your own in a separate crate without changing Ryft. This
-chapter writes a minimal one: a signal of `F32` samples in host memory that can multiply its samples and sum them.
-That is enough to run the `energy` function from the [Introduction](../index.md) unchanged.
+A _backend_ carries out array operations. Ryft includes the reference backend of the built-in `Array` and the XLA
+backend, and you can add your own in a separate crate. This chapter builds one for signals of `F32` samples in host
+memory. Multiplying the samples and summing them is enough to run the `energy` function from the
+[Introduction](../index.md) unchanged.
 
 It assumes you have read [Architecture and Extensibility](architecture-and-extensibility.md), which explains where a
 backend sits among the crates. By the end, the same generic function will run on `Array` and on the new backend, a
@@ -12,7 +12,7 @@ backend does not provide, once when the program runs and once when it compiles.
 
 ## Example
 
-The program needs only `ryft`, without XLA:
+The program needs only `ryft` with its default features disabled.
 
 ```toml
 {{#include ../../generated/backend-signal.toml}}
@@ -43,7 +43,7 @@ Both backends compute an energy of 13 for the samples $(-2, 0, 3)$. `energy` ask
 multiplication and a sum. The next sum preserves the three samples. The backend then refuses to compute a maximum, and
 the program checks the kind of error.
 
-A backend consists of three parts, and the program defines one in each region:
+The three parts of the backend answer different questions.
 
 | Part | In the program | What it decides |
 |---|---|---|
@@ -57,13 +57,14 @@ A backend consists of three parts, and the program defines one in each region:
 
 `Signal` holds its samples, their type and the context it belongs to. The type is an
 [`ArrayType`](../api/ryft/struct.ArrayType.html), `f32[3]` for three samples, and the scalar energy has type `f32[]`.
-Reusing `ArrayType` lets the backend reuse Ryft's operations together with their type rules. Ryft defines the
-operation contract of `MulOperation` only for its own types, and Rust's orphan rule does not let another crate add it
-for a type of its own. A backend with a different kind of type would have to define every operation itself.
+Reusing `ArrayType` lets the backend reuse Ryft's operations together with their type rules. If you introduce a new
+type, Rust's orphan rule prevents you from implementing Ryft's `Operation` trait directly for
+`MulOperation<YourType>`, since Ryft owns both the trait and `MulOperation`. You can define a local operation for the
+new type.
 
 Among other traits, [`Value`](../api/ryft/trait.Value.html) requires `Typed`, `Display` for diagnostics, and
-`Parameter`, which marks `Signal` as something a parameterized structure can hold. The two choices that make `Signal`
-a backend are in its `Value` implementation:
+`Parameter`, which marks `Signal` as something a parameterized structure can hold. Two associated types in the
+`Value` implementation tell Ryft how to use a signal.
 
 - `Dispatch = ValueDomainDispatch` says that `Signal` does not implement capabilities such as `Mul` and `Reduce`
   itself. Ryft implements them for it, and each one binds an operation in the value's context. The built-in `Array`
@@ -76,22 +77,22 @@ An _operation family_ is an enum with one variant per operation that the backend
 makes the enum behave like whichever operation it holds, so `SignalOperation` reports the name and the type rules of
 `MulOperation` or `ReduceOperation`. The derive also generates a `From` conversion for each variant.
 
-The variants decide which capabilities `Signal` gets. Ryft implements `Mul` for a value whose context accepts
-`MulOperation`, and `Reduce` for one whose context accepts `ReduceOperation`. That is why `energy`, whose bounds are
-`Mul + Reduce`, compiles for `Signal`.
+The variants let `SignalContext` accept the operations that the `Mul` and `Reduce` capabilities bind. Multiplication
+has another requirement. Before binding `MulOperation`, `Mul` checks whether its inputs vary over the same manual axes
+of a device mesh. Inside [`shard_map`](../sharding/manual-parallelism-with-shard-map.md) it can request a
+`ParallelVaryOperation` to align them. For an input without a mesh it can first request a `BroadcastOperation` to give
+that input a replicated sharding.
 
-The two `OperationProvider` implementations answer a request that every binary capability makes. Before it binds
-`MulOperation`, `Mul` checks whether its inputs vary over the manual axes of a device mesh, which matters inside
-[`shard_map`](../sharding/manual-parallelism-with-shard-map.md), and would request a `ParallelVaryOperation` or a
-`BroadcastOperation` to align them. A signal never varies over a mesh axis, so the backend never receives either
-request, but it must state how it would answer. The `NamedAxes` implementation at the end of the context region says
-the same thing from the context's side: no mesh or batch axis is bound inside it.
+The `NamedAxes` implementation binds no mesh or batch axes, and `Signal` never varies over a mesh axis. The two
+`OperationProvider` implementations satisfy the trait bounds that `Mul` requires even though neither request arises in
+`energy`. Each returns an explicit error if called. With these implementations in place, `Signal` meets the
+`Mul + Reduce` bounds of `energy`.
 
 ### The Context
 
 A _context_ decides what applying an operation means. `SignalContext` implements
 [`Domain`](../api/ryft/trait.Domain.html), which names the value, constant and operation types of the backend, and
-[`Context`](../api/ryft/trait.Context.html), which adds the behavior:
+[`Context`](../api/ryft/trait.Context.html), which adds the behavior. The example uses four parts of that contract.
 
 - `bind` applies one operation to its inputs. It is the only place where the backend computes anything.
 - `lift` turns a constant stored in a program into a value. A signal is its own constant, so `lift` returns it.
@@ -116,14 +117,16 @@ Calling `samples.sum(&[])` would return the input without reaching the backend. 
 `ReduceOperation` directly to `context.bind`. The count reaches 3. The assertions compare the output type with the input
 type, the inferred element count with the stored length and the samples with the original values.
 
-`ReduceOperation` also describes products, means, maxima and other reductions. The family accepts `ReduceOperation`, so
-`samples.max(&[0])` compiles. The match in `bind` implements only the sum, so the call fails when it runs with the
-`ProgramError::UnsupportedOperation` that the last arm returns.
+The last two checks show the difference between a valid operation and one the backend implements. Multiplying the
+signal by its scalar energy would broadcast the scalar over the three samples. Ryft can infer the output type, but
+`bind` only multiplies inputs with identical types. Likewise, `samples.max(&[0])` compiles because the family accepts
+`ReduceOperation`, but `bind` implements only sums. Both calls return `ProgramError::UnsupportedOperation` and the count
+stays at 3.
 
 ## Replaying a Program
 
 The derived operation family also lets Ryft record a function as a program over signals. Keep everything above
-`main` and replace `main` with this excerpt:
+`main` and replace `main` with this excerpt.
 
 ```rust
 {{#include ../../examples/backend/replay.rs:main}}
@@ -135,15 +138,15 @@ Compare the count immediately after tracing with the count after replay on the s
 {{#include ../../examples/backend/replay_output.txt}}
 ```
 
-[`trace`](../api/ryft/fn.trace.html) calls `energy` with symbolic values that record each operation in a _program_
-instead of binding it, so the count stays at 0. The program holds the multiplication and the sum, with the types that
+[`trace`](../api/ryft/fn.trace.html) calls `energy` with symbolic values. The tracing context records each operation
+in a _program_, so the count in `SignalContext` stays at 0. The program holds the multiplication and the sum, with the types that
 their type rules computed. `interpret_in_context` replays that program through `SignalContext`, binding each
 instruction in turn. The count reaches 2, and the energy of $(1, 2, 2)$ is 9, the same as on `Array`.
 
 ## A Missing Capability
 
-The backend has no hyperbolic tangent. Keep everything above `main` again and replace `main` with a function that
-squashes the samples into the range from −1 to 1 before computing the energy:
+The backend has no hyperbolic tangent. Keep everything above `main` again and replace `main` with this excerpt.
+`squashed_energy` moves the samples into the range from −1 to 1 before computing the energy.
 
 ```rust
 {{#include ../../examples/backend/missing.rs:main}}
@@ -157,7 +160,7 @@ The program no longer compiles. The compiler reports one error, `E0277`, which s
 `SignalOperation::Tanh(_)`, use `inputs[0].samples.iter().map(|x| x.tanh()).collect()` as the arm's expression. The
 squashed energy of $(-2, 0, 3)$ is `1.9194832`, which is $\tanh(-2)^2 + \tanh(0)^2 + \tanh(3)^2$.
 
-The two rejections in this chapter differ in when they happen. A capability whose operation the family lacks is
+The rejections in this chapter differ in when they happen. A capability whose operation the family lacks is
 missing at compile time, so a generic function that needs it does not compile for the backend. An operation the
 family accepts but `bind` does not implement for some inputs, such as a maximum, fails when it runs, with an error
 the caller can handle.

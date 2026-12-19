@@ -95,7 +95,8 @@ in its field. The input `x` stays fixed because `with_captures(x)` supplies it s
 | `$.weight` | `8 × 0.25`         | `w = 2`          | `∂y/∂w = x` | `3`                  |
 | `$.bias`   | `2 × 0.5`          | `b = 1`          | `∂y/∂b = 1` | `1`                  |
 
-Change `x` to `4` and the output becomes `9`. The weight gradient becomes `4`, while the bias gradient stays at `1`.
+Set `x` to `Array::scalar(4.0f32)?`. In the assertions, expect `vec![9.0]` for `y` and `vec![4.0]` for the weight
+gradient. The bias gradient stays at `1` because the coefficient of `b` in `wx + b` is always `1`.
 
 ### Nested Parameters
 

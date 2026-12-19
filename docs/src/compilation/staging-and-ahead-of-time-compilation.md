@@ -88,12 +88,14 @@ it can still be called inside other functions and transformed. Its
 
 [`execute_async`](../api/ryft_xla/compilation/functions/struct.ExecutableFunction.html#method.execute_async) submits the
 call and returns an [`Execution`](../api/ryft/struct.Execution.html) while the device may still be computing. It can
-still wait for transfers of bounded dynamic arrays or for the producers of empty inputs whose buffers were removed from
-the executable.
+still wait for transfers of bounded dynamic arrays. If the function reads a `DataType::Zero` input whose buffer Ryft
+omitted from the executable, Ryft waits for its producer before submission. There is no buffer through which PJRT could
+enforce that dependency.
 
-`execution.r#await()` waits for every input producer and every device of the call to finish, and reports any failure
-before returning the outputs. The `r#` prefix is needed because `await` is a Rust keyword. Dropping an `Execution` does
-not cancel the call.
+`execution.r#await()` waits for every device in the call and for the producers of the inputs the executable reads. It
+reports any failure before returning the outputs. To check the work that produced an unused input, call
+`block_until_ready()` on that array directly. The `r#` prefix is needed because `await` is a Rust keyword. Dropping an
+`Execution` does not cancel the call.
 
 `execute` returns the output arrays without such a handle, and their values may still be pending. Use
 `execute_async` when you need to know that the whole call completed (e.g., before reusing storage that the call

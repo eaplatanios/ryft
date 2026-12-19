@@ -5,14 +5,16 @@ use ryft::{Array, ArrayType, Div, Mul, ProgramError, Reduce};
 
 // ANCHOR: loss
 /// Averages squared errors over the valid rows of a single output column.
-/// The mask must contain a one for at least one row. Use finite values
-/// for padding because multiplying a NaN by zero still gives a NaN.
+/// Use a binary mask with at least one valid row. Keep the padding finite
+/// because multiplying a NaN or infinity by zero gives a NaN.
 fn masked_loss<A: Mul + Div + Reduce>(
     errors: A,
     mask: A,
 ) -> Result<A, ProgramError> {
-    let squared = errors.mul(&errors)?;
-    let total = squared.mul(&mask)?.sum(&[0, 1])?;
+    // Zero the padding before squaring so large padding values cannot
+    // overflow in the square.
+    let valid = errors.mul(&mask)?;
+    let total = valid.mul(&valid)?.sum(&[0, 1])?;
     total.div(&mask.sum(&[0, 1])?)
 }
 // ANCHOR_END: loss
@@ -29,8 +31,8 @@ fn main() -> Result<(), Error> {
         options,
     );
 
-    // Use nonzero errors in the padding to see whether they contribute.
-    let errors = vec![1.0f32, 2.0, 0.0, 3.0, 3.0, 3.0, 3.0, 3.0];
+    // Include a padding value whose square would overflow `F32`.
+    let errors = vec![1.0f32, 2.0, 0.0, 3.0, 3.0, 3.0, 3.0, 1e20];
     let errors = Array::matrix(8, 1, errors)?;
     let errors = session.place(errors, PlacementOptions::default())?;
     for (count, expected) in [(3, 5.0f32 / 3.0), (4, 14.0 / 4.0)] {

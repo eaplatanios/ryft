@@ -46,8 +46,8 @@ fn main() -> Result<(), Error> {
     let replacement = device(vec![5.0f32, 6.0, 7.0])?;
     let error = middle.write(&replacement).expect_err("wrong view length");
     println!("write error: {error}");
-    let unchanged = host(&counts.read()?)?;
-    println!("after rejected write: {unchanged}");
+    let unchanged = counts.read()?;
+    println!("after rejected write: {}", host(&unchanged)?);
 
     // Widen the view to include the last count and retry the same write.
     let tail = counts.at(&index![1..4]).view()?;
@@ -66,7 +66,9 @@ fn main() -> Result<(), Error> {
     // stored value and leave this array unchanged.
     println!("zeros: {}", host(&zeros)?);
 
-    // Check that only the successful write changed the last count.
+    // Read the earlier snapshot back from the device after the freeze.
+    // Only the successful write changed the last count.
+    let unchanged = host(&unchanged)?;
     assert_eq!(unchanged, Array::vector(vec![1.0f32, 5.0, 6.0, 0.0])?);
     assert_eq!(last, Array::vector(vec![1.0f32, 5.0, 6.0, 7.0])?);
 

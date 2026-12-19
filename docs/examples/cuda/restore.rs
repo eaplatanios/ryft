@@ -20,8 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cubin = std::fs::read("square_samples.cubin")?;
     let compiled = CompiledKernel::from_manifest(&kernel, &manifest, cubin)?;
 
-    // Create a session on the first CUDA device, which owns the device
-    // buffers, and copy the samples to that device.
+    // Create a CUDA session and copy the samples to its first device.
     let client = Platform::Cuda.client(None)?;
     let devices = client.addressable_devices()?;
     let device = devices.into_iter().next().ok_or("no CUDA device")?;
@@ -30,19 +29,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = session.place(samples, placement)?;
 
     // Bind the image to the resident input and wait for one launch to finish.
-    // SAFETY: The cubin comes from our own compilation of this kernel,
-    // and `from_manifest` checked it against the verified definition, which
-    // writes every output element and stays in bounds. Nothing else in this
-    // process resets the device or captures its streams, and the input is
-    // not changed while it is bound.
+    // SAFETY: We compiled this cubin from the verified kernel with the
+    // expected ABI and alignment. It stays in bounds and writes every
+    // output element. The CUDA PJRT client uses the primary context.
+    // Nothing resets it or captures its streams. We move the sole input
+    // into the binding. No other code deletes, donates or mutates its
+    // buffer or changes its external reference count while bound.
     let mut binding =
         unsafe { CuTileBinding::new(&kernel, compiled, vec![input])? };
     let outputs = binding.submit()?.r#await()?;
 
-    // Copy the result to the host and release the binding before checking
-    // the squares against the interpreter.
-    let squares = outputs[0].copy_to_host()?;
+    // Release the binding as soon as the launch finishes. The output keeps
+    // its storage alive for the comparison with the interpreter.
     binding.shutdown()?;
+    let squares = outputs[0].copy_to_host()?;
     assert_eq!(squares, expected);
     println!("squares: {squares}");
 

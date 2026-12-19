@@ -90,8 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_name("save_sines");
     report(save_sines, &expected)?;
 
-    // Offload the value tagged `hidden` to pinned host memory instead of
-    // keeping it with the other saved values.
+    // Request pinned host memory for the saved value tagged `hidden`.
+    // The reference backend changes its type without moving the data.
     let host = Memory::Host { pinned: true };
     let names = Vec::<String>::new();
     report(

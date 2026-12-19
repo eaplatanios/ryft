@@ -39,7 +39,7 @@ impl StatefulCheckpointable for Loader {
     }
 }
 
-/// Store arrays, a JSON counter and one cursor per process together.
+/// A model, its optimizer, a JSON counter and one cursor per process.
 #[derive(Checkpointable)]
 struct TrainingState<P: Parameter> {
     #[checkpoint(name = "state")]
@@ -68,19 +68,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loader: Loader { cursor: vec![6] },
     };
 
-    // Save all four entries. Keep the array types for the restore request
-    // and supply a fresh loader with an empty cursor.
-    let loader = Loader { cursor: Vec::new() };
-    let model = state.model.parameter_types()?;
-    let optimizer = state.optimizer.parameter_types()?;
+    // Save all four entries to the same checkpoint.
     context.save_checkpointables(
         &path,
         &state.checkpointables(&context),
         &SaveOptions::new(),
     )?;
 
+    // Supply the requested array types and a loader with an empty cursor.
+    let model_types = state.model.parameter_types()?;
+    let optimizer_types = state.optimizer.parameter_types()?;
+    let loader = Loader { cursor: Vec::new() };
     let request = TrainingState::<Array>::checkpoint_loads(
-        &context, model, optimizer, loader,
+        &context,
+        model_types,
+        optimizer_types,
+        loader,
     );
     let restored = context.load_checkpointables(&path, request)?;
     assert_eq!(restored.step, state.step);

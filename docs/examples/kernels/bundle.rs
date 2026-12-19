@@ -136,16 +136,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mesh = runtime.mesh([])?;
     let loaded = runtime.load_kernel(&restored, &binding, &mesh)?;
 
-    // Compare the time to submit the work with the time until the device
-    // finishes it, then check the squares against the interpreter.
+    // Wait for the input transfer before starting the clock.
     let placement = PlacementOptions::to(Device::from_pjrt(&device)?);
     let input = runtime.place(samples, placement)?;
+    input.block_until_ready()?;
+
+    // Compare the time to submit the work with the time until the device
+    // finishes it. Both intervals start just before submission.
     let start = Instant::now();
     let execution = loaded.execute_async(vec![input])?;
     let submitted = start.elapsed();
     let outputs = execution.block_until_ready()?;
     let completed = start.elapsed();
     eprintln!("submitted after {submitted:?}, completed after {completed:?}");
+
+    // Check the result against the interpreter outside the timed interval.
     let squares = outputs[0].copy_to_host()?;
     assert_eq!(squares, expected);
     println!("squares = {squares}");

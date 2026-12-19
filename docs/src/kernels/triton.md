@@ -69,7 +69,8 @@ Add `.with_buffering_depth(2.try_into()?)` to the schedule and run the program a
 `buffering_depth: Rejected { requested: "2", reason: "Triton has no buffering-depth override" }`, and admission for
 `12.1` now fails with "invalid Triton configuration: Triton supports at most eight pipeline stages and no
 buffering-depth override". A report never fails. It records what the compiler would ignore or reject, and admission
-refuses the rejected buffering depth.
+refuses the rejected buffering depth. Remove `.with_buffering_depth(2.try_into()?)` to see the compiler availability
+check again.
 
 ### Targets
 

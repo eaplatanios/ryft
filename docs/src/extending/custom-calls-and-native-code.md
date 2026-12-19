@@ -12,8 +12,8 @@ only.
 
 ## Example
 
-The only dependency is `ryft` with its `xla` feature. The handler is an `unsafe extern "C"` Rust function, so the
-program needs no C compiler and no other crate:
+The only dependency is `ryft` with its `xla` feature. The handler is an `unsafe extern "C"` Rust function, so you can
+write the whole example in `src/main.rs`.
 
 ```toml
 {{#include ../../generated/custom-calls-native-handler.toml}}
@@ -58,11 +58,11 @@ XLA calls a handler with a pointer to a call frame, which describes the inputs, 
 execution stage. The handler returns a null pointer on success and an XLA error otherwise. The
 [XLA FFI documentation](https://openxla.org/xla/custom_call) defines this contract.
 [`FfiHandler::dispatch`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiHandler.html#method.dispatch) handles its
-mechanics. It answers the metadata query that XLA sends when the handler is registered, where `FfiTypeId::UNKNOWN`
-declares that the handler keeps no state. For every other invocation, it calls the closure with a safe
-[`FfiCallFrame`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiCallFrame.html), turns an `FfiError` into an
-error that XLA owns, and turns a panic into `FfiError::Internal` so that it does not unwind into XLA. The closure
-selects the stages it handles. `energy_handler` computes in the execution stage only.
+mechanics. It answers metadata queries, where `FfiTypeId::UNKNOWN` declares that the handler keeps no state. For a
+regular invocation with a valid frame and error API, it calls the closure with a safe
+[`FfiCallFrame`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiCallFrame.html). It turns an `FfiError` into an
+error that XLA owns and catches a panic unwinding out of the closure as `FfiError::Internal`. The closure selects the
+stages it handles. `energy_handler` computes in the execution stage only.
 
 ### Trust and Memory Safety
 
@@ -109,12 +109,17 @@ process runs.
 
 ### Errors from the Handler
 
-A handler error fails the call. `native_energy` returns `FfiError::invalid_argument` for a sample that is not finite,
-and `custom_call` returns an error with the same message, `sample 1 is not finite`. The descriptor checks report a
-call declared with the wrong types in the same way. In a variation that declared an `f64` output,
-`validate_type_and_shape` failed the call with `output buffer differs from its declared element type or shape`. A
-panic in the closure becomes an error that starts with `FFI handler panicked`, according to the source of `dispatch`.
-This guide did not run that case.
+The second signal has a `NaN` at index 1. The handler returns `FfiError::invalid_argument` with the message
+`sample 1 is not finite`. In the CPU run, `custom_call` returned that error directly. The call can also return a
+pending output. In that case, [`block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready)
+waits for execution and reports the failure. The program checks for the same message in either case. The first call
+already waits for its output when it copies the energy to the host.
+
+To try a different error, change the declared output in `CustomCallOperation::new` from `DataType::F32` to
+`DataType::F64`. Now even the first call fails. In our run `validate_type_and_shape` reported
+`output buffer differs from its declared element type or shape`. Restore `DataType::F32` to run the rest of the
+example. An unwinding panic in the closure would produce an error starting with `FFI handler panicked`, according to
+the source of `dispatch`. This guide did not run that case.
 
 ### The Runtime Provider
 
@@ -130,9 +135,10 @@ checks the ABI version and the platform before it registers the handler. A varia
 with ``runtime extension `guide.energy` does not support ABI version 2``. A failed initialization may be retried, so
 registration must be safe to repeat. XLA accepts a second registration of the same handler.
 
-A session without a provider for the requirement fails the call before any native code runs, as the last line of the
-output shows. The returned extension can also check the devices of each execution in `validate` and attach data for
-the handler in `prepare`. `EnergyRuntime` keeps no state and uses both defaults.
+A session without a provider for the requirement rejects the call before it can submit the work to the device. The
+last line of the output shows this failure even though the first session has already registered the handler. The
+returned extension can also check the devices of each execution in `validate` and attach data for the handler in
+`prepare`. `EnergyRuntime` keeps no state and uses both defaults.
 
 ### Following the CUDA Integration
 

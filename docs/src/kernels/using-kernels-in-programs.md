@@ -94,7 +94,8 @@ and change the compiler, target, options and adapter types. Triton uses `ryft::t
 
 ### Batching a Kernel Call
 
-Keep the kernel and `average_power`, and trace the function for a batch of two signals:
+Use the [host dependency entry](#using-kernels-in-programs) again if you tried cuTile. Keep the kernel and
+`average_power`, and trace the function for a batch of two signals.
 
 ```rust
 {{#include ../../examples/kernels/batching.rs:imports}}
@@ -133,7 +134,7 @@ an ordinary call of `square_samples`.
 
 ### Kernels Without Inputs
 
-A kernel can produce its outputs from constants alone. This one writes five equal weights that sum to one:
+A kernel can produce its outputs from constants alone. This one writes five equal weights that sum to one.
 
 ```rust
 {{#include ../../examples/kernels/no_inputs.rs:imports}}
@@ -142,6 +143,9 @@ A kernel can produce its outputs from constants alone. This one writes five equa
 
 {{#include ../../examples/kernels/no_inputs.rs:main}}
 ```
+
+Compare the host result with the error from tracing the same call. The trace below the error shows how an explicit
+context lets Ryft record the call even when the kernel has no inputs.
 
 ```text
 {{#include ../../examples/kernels/no_inputs_output.txt}}
@@ -190,13 +194,16 @@ $x \mapsto x \cdot x$ for the type of `samples`, and
 attaches it to the call. Ordinary execution of the staged call still runs the kernel. Its forward mode derivative,
 printed next, contains no `kernel_call` at all. Both the value `%2` and the tangent `%5` come from the fallback, and
 the tangent is $x \, dx + x \, dx = 2 x \, dx$. That is why this derivative runs on the CPU and prints the squares and
-the tangent $2x = (-4, 2, 6, -8, 10)$ for $dx = 1$. The value matches the interpreter, yet the kernel never ran.
+the tangent $2x = (-4, 2, 6, -8, 10)$ for $dx = 1$.
 
-This is a trap for testing. The derivative program holds no instruction of the kernel body, so no mistake in the body
-can change its two outputs. If the body stored `tile + tile` instead of `tile * tile`, or if a kernel compiler produced
-wrong device code, a test that compares this value and tangent with expected numbers would still pass. A test that
-differentiates a call with a fallback says nothing about the kernel. Check the kernel with an ordinary call, as the
-cuTile program above does, and check the fallback against the kernel on the same inputs.
+Try changing `tile * tile` to `tile + tile` in `square_samples`. The printed value and tangent stay the same because
+the derivative uses only the fallback. The next assertion calls `square_samples(&samples)` separately in the host
+interpreter and fails. For the first sample, the fallback returns 4 while the modified kernel returns $-4$. Restore
+`tile * tile` to reach the explicit rule.
+
+This comparison checks that the fallback agrees with the interpreted kernel on these inputs. To catch a compiler that
+generates incorrect device code, also run the kernel on the GPU. The cuTile program above compares the average power.
+The [standalone CUDA program](cuda.md#loading-and-running-a-precompiled-kernel) compares all five squares.
 
 [`stage_kernel_with_jvp`](../api/ryft_xla/kernels/staging/trait.KernelStagingContext.html#method.stage_kernel_with_jvp)
 attaches a rule instead. [`trace_projected_jvp`](../api/ryft/struct.TracingContext.html#method.trace_projected_jvp)

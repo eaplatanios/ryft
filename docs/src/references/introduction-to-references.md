@@ -102,9 +102,15 @@ the elements it addresses. Here is the storage just after `middle.write` succeed
 ```
 
 Writing `[5, 6]` through `middle` is visible through `counts`, whose next read returns `[1, 5, 6, 0]`. Cloning a handle
-also shares the storage, so the later clone `alias` names the same allocation as `counts`. A view accepts host integers,
-unit-stride slices that go forward, an ellipsis and scalar integer arrays. It rejects new axes, masks, strided or
-reversed slices and out-of-bounds host integers.
+also shares the storage, so the later clone `alias` names the same allocation as `counts`.
+
+A view can select a single element along an axis with a host integer or a scalar integer array. The choice matters at
+the boundary. A host integer outside the array fails when you create the view. An index supplied by a scalar array is
+clamped into bounds when you access the view.
+
+Forward slices with a step of 1 and an ellipsis also work. A host integer requires a static extent on its axis, and a
+slice requires a fully static shape. Views reject new axes, masks, index arrays of rank 1 or higher, and strided or
+reversed slices.
 
 ### Freezing
 
@@ -121,9 +127,9 @@ A write must supply exactly the referent type of the handle it goes through. The
 count is still 0.
 
 To replace three elements, the example derives `tail` with `index![1..4]`. This view accepts the same `f32[3]`
-replacement, so freezing `counts` now returns `[1, 5, 6, 7]`. The program checks that the earlier snapshot `unchanged`
-still holds `[1, 5, 6, 0]` even after the successful write and the freeze. To replace every element, write a complete
-array through `counts`.
+replacement, so freezing `counts` now returns `[1, 5, 6, 7]`. Both programs keep the earlier snapshot `unchanged` and
+check that it still holds `[1, 5, 6, 0]` after the write and the freeze. On XLA, the program copies that snapshot back
+from the device again for the check. To replace every element, write a complete array through `counts`.
 
 ## Further Examples
 

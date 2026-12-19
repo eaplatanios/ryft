@@ -160,10 +160,11 @@ Many operations accept only some data types. `sqrt` is defined for floating-poin
 of `I32` counts fails with ``"`sqrt` does not support input data type `i32`"``. Convert the counts to `F32` first, as
 the program does before it checks the roots $[1, 2, 3]$. The rustdoc of each operation lists the data types it accepts.
 
-The `ArrayOperations` bound covers many operations, but not all of them. `top_k`, the random number functions and the
-control flow functions are separate capabilities. A generic function with only the bound `A: ArrayOperations` that calls
-`samples.top_k(2, 0)` fails to compile with ``no method named `top_k` found``. Add [`TopK`](../api/ryft/trait.TopK.html)
-to the bound, or call the function on a concrete array type.
+The `ArrayOperations` bound covers many operations, but `top_k`, sampling functions such as `random_uniform` and control
+flow have separate capabilities. Try adding `let (largest, indices) = samples.top_k(2, 0)?;` inside `families`. Rust
+reports that it cannot find `top_k` on `&A`. Add [`ryft::TopK`](../api/ryft/trait.TopK.html) to the bound so it reads
+`A: ArrayOperations + ryft::TopK`. For these samples the two largest values are `[3, 0]` at indices `[2, 1]`. To see
+both, include `("largest", largest)` and `("indices", indices)` in the vector that `families` returns.
 
 ## Where Each Family Lives
 

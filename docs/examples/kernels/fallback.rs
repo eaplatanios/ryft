@@ -64,8 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let rule_jvp = with_rule.into_flat_program().jvp()?;
 
-    // Run both derivatives with XLA at x = samples and dx = 1. Only the
-    // derivative without a kernel call runs without a kernel compiler.
+    // Run the fallback derivative with XLA at x = samples and dx = 1.
     let session = Session::new()?;
     let samples = Array::vector(vec![-2.0f32, 1.0, 3.0, -4.0, 5.0])?;
     let direction = Array::vector(vec![1.0f32; 5])?;
@@ -80,11 +79,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     else {
         return Err("expected a value and a tangent".into());
     };
-    println!("value = {}", value.copy_to_host()?);
-    println!("tangent = {}", tangent.copy_to_host()?);
-    assert_eq!(value.copy_to_host()?, square_samples(&samples)?);
+    let value = value.copy_to_host()?;
+    let tangent = tangent.copy_to_host()?;
+    println!("value = {value}");
+    println!("tangent = {tangent}");
+
+    // Compare the value with a separate run of the kernel on the host.
+    // The derivative itself used only the fallback.
+    assert_eq!(value, square_samples(&samples)?);
     let slope = Array::vector(vec![-4.0f32, 2.0, 6.0, -8.0, 10.0])?;
-    assert_eq!(tangent.copy_to_host()?, slope);
+    assert_eq!(tangent, slope);
+
+    // Try the explicit rule on the same inputs. It calls the kernel for
+    // the value, so XLA needs a kernel compiler binding.
     match rule_jvp.interpret_in_context(&session, inputs) {
         Ok(_) => return Err("expected a missing compiler binding".into()),
         Err(error) => println!("{error}"),

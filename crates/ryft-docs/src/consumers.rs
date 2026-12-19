@@ -10,6 +10,7 @@
 //! `assemble` writes projects without building them, and `sync` updates the static copies of programs in READMEs.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -355,7 +356,11 @@ fn materialize(inventory: &Inventory, case: &Case, source: Source, projects: &Pa
     let dependencies = match source {
         Source::Checkout(metadata) => {
             inventory.dependency_entries(case, |package| match metadata.package(package) {
-                Some(package) => Ok(vec![format!("path = \"{}\"", package.directory().display())]),
+                Some(package) => {
+                    // TOML strings need quoting even when a backslash is just a Windows path separator.
+                    let path = toml::Value::String(package.directory().display().to_string());
+                    Ok(vec![format!("path = {path}")])
+                }
                 None => {
                     Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.identifier())))
                 }
@@ -532,15 +537,23 @@ fn validate_case(
     let (code, stdout, stderr) = cargo(&arguments, command)?;
     if let Check::ExpectedFailure { expected_error, passes_with } = case.check() {
         validate_expected_failure(identifier, code, &stderr, expected_error)?;
-        println!("  ok  {identifier} (fails as expected with `{expected_error}`, passes with `{passes_with}`)");
+        println!("  ok  {identifier} (fails as expected with `{expected_error}`, companion case `{passes_with}`)");
         return Ok(());
     }
+
+    // A program can report measurements on standard error, or print progress before a failure.
+    let environment_run = action == Action::Run && matches!(case.check(), Check::EnvironmentRequired { .. });
+    if environment_run {
+        write_environment_output(identifier, &stdout, &stderr, io::stdout().lock(), io::stderr().lock())
+            .map_err(|error| Error::check(format!("case `{identifier}`: could not print the output: {error}")))?;
+    }
     if code != 0 {
-        return Err(Error::check(format!(
-            "case `{identifier}`: `cargo {}` failed with exit code {code}:\n{}",
-            arguments.join(" "),
-            tail(&stderr),
-        )));
+        let mut message = format!("case `{identifier}`: `cargo {}` failed with exit code {code}", arguments.join(" "));
+        if !environment_run {
+            message.push_str(":\n");
+            message.push_str(tail(&stderr));
+        }
+        return Err(Error::check(message));
     }
 
     // Compiler diagnostics fail a consumer program only. An example target builds under the workspace lints, which this
@@ -556,16 +569,33 @@ fn validate_case(
     }
     validate_output(repository, case, &stdout)?;
     let target_text = example.map(|example| format!(" example {example}")).unwrap_or_default();
-    if action == Action::Run && matches!(case.check(), Check::EnvironmentRequired { .. }) {
+    if environment_run {
         println!("  ok  {identifier} (run{target_text} on this machine, which must provide what the case needs)");
-        println!("        output:");
-        for line in stdout.lines() {
-            println!("        {line}");
-        }
     } else if let Check::EnvironmentRequired { environment, .. } = case.check() {
         println!("  --  {identifier} untested: needs {environment} (type-checked{target_text})");
     } else {
         println!("  ok  {identifier} ({command}{target_text})");
+    }
+    Ok(())
+}
+
+/// Prints each captured stream on its original channel. Label the blocks separately because the captures do not
+/// preserve the order of writes across the two pipes.
+fn write_environment_output(
+    identifier: &str,
+    stdout: &str,
+    stderr: &str,
+    mut output: impl Write,
+    mut errors: impl Write,
+) -> io::Result<()> {
+    let streams: [(&str, &str, &mut dyn Write); 2] = [("stdout", stdout, &mut output), ("stderr", stderr, &mut errors)];
+    for (name, text, writer) in streams {
+        if !text.is_empty() {
+            writeln!(writer, "  --  {identifier} {name}:")?;
+            for line in text.lines() {
+                writeln!(writer, "        {line}")?;
+            }
+        }
     }
     Ok(())
 }
@@ -894,6 +924,25 @@ manual = true
     }
 
     #[test]
+    fn test_materialize_checkout_paths() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let program = &inventory.cases()[0];
+        let work = tempdir().unwrap();
+
+        // Parse the generated TOML to check that both Windows separators and quotes survive verbatim.
+        for directory in [r"C:\Users\O'Brien\ryft\crates\ryft", r#"/work/"guide"/crates/ryft"#] {
+            let mut record = package("ryft", json!({}), json!([]));
+            record["manifest_path"] = json!(Path::new(directory).join("Cargo.toml"));
+            let workspace = metadata(vec![record]);
+            let project = materialize(&inventory, program, Source::Checkout(&workspace), work.path()).unwrap();
+            let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+            let manifest = toml::from_str::<toml::Table>(&manifest).unwrap();
+            assert_eq!(manifest["dependencies"]["ryft"]["path"].as_str(), Some(directory));
+        }
+    }
+
+    #[test]
     fn test_materialize_revision() {
         let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
@@ -940,6 +989,22 @@ manual = true
 
     // `validate_format` and `validate_case` run `rustfmt` and `cargo` with the repository toolchain, so `check host`
     // covers them instead of a unit test.
+
+    #[test]
+    fn test_write_environment_output() {
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        write_environment_output("bundle", "squares\n", "median\nbest", &mut output, &mut errors).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "  --  bundle stdout:\n        squares\n");
+        assert_eq!(String::from_utf8(errors).unwrap(), "  --  bundle stderr:\n        median\n        best\n");
+
+        // A program can report timings without printing a result on standard output.
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        write_environment_output("timing", "", "elapsed\n", &mut output, &mut errors).unwrap();
+        assert!(output.is_empty());
+        assert_eq!(String::from_utf8(errors).unwrap(), "  --  timing stderr:\n        elapsed\n");
+    }
 
     #[test]
     fn test_validate_output() {

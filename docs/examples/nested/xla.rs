@@ -74,15 +74,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     let mean = mean.copy_to_host()?;
-    let elements = mean.elements::<f32>()?;
-    println!("mean: {} = {elements:.4?}", mean.r#type());
+    let expected = mean.elements::<f32>()?;
+    println!("mean: {} = {expected:.4?}", mean.r#type());
 
-    // The gradient of the mean is the mean of the per signal gradients.
-    let per_signal = per_signal.reduce(&[0], ReductionKind::Mean)?;
-    for (left, right) in
-        per_signal.elements::<f32>()?.iter().zip(mean.elements::<f32>()?)
-    {
-        assert!((left - right).abs() < 1e-6);
+    // Check that averaging the two gradients gives the gradient of the mean.
+    let average = per_signal.reduce(&[0], ReductionKind::Mean)?;
+    let actual = average.elements::<f32>()?;
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert!((actual - expected).abs() < 1e-6);
     }
 
     Ok(())

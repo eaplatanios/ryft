@@ -71,7 +71,7 @@ copy is already cached.
 ```
 
 The program places its inputs on a device and copies each result to the host before reading it. `ArrayTracer` names the
-context of XLA arrays instead of the context of reference arrays. The functions and the composites are unchanged.
+tracer type that the composite and its rules receive for XLA arrays. The functions and the composites are unchanged.
 
 ```rust
 {{#include ../../examples/custom_derivatives/xla.rs:imports}}
@@ -213,8 +213,11 @@ $3\,\sigma(0.5) \approx 1.8674$. The rule still computes the primal. Making the 
 $\operatorname{softplus}(0.5) \approx 0.9741$ with respect to the scale and leaves the derivative with respect to $x$
 unchanged. The program checks both.
 
-Each pattern of structural zeros gets a separate trace of the rule, which explains the two `rule traced` lines.
-Returning `MaybeZero::Zero` when neither term contributes keeps that information available to later transforms.
+Ryft traces the rule separately for the two patterns of structural zeros above, which explains the two `rule traced`
+lines. If both input tangents are structural zeros, Ryft can skip this rule entirely, compute the primal and keep the
+output tangent as a structural zero. Returning `MaybeZero::Zero` when neither term contributes preserves that
+information if the rule does run.
+
 [`with_symbolic_zero_vjp`](../api/ryft/struct.Composite.html#method.with_symbolic_zero_vjp) lets a backward rule receive
 the weights on unused outputs as structural zeros.
 

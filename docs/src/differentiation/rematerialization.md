@@ -62,7 +62,8 @@ copy is already cached.
 ```
 
 The program places the inputs on a device before each gradient and copies the gradients to the host to compare them.
-`ArrayTracer` names the context of XLA arrays. The layer, the policies and the lists of saved values are unchanged.
+`ArrayTracer` names the tracer type that the layer receives when Ryft traces it for XLA arrays. The layer, the policies
+and the lists of saved values are unchanged.
 
 ```rust
 {{#include ../../examples/rematerialization/xla.rs:imports}}

@@ -85,11 +85,13 @@ seed a nonzero cotangent for the final contents.
 ### Carrying a Reference Through `scan`
 
 [`scan`](../api/ryft/fn.scan.html) calls its body with the iteration index, the carry and one slice of each stacked
-input, and it stacks the second output of the body into an output array. Here the carry is the reference `total` and the
-stacked input is `values`. The body adds the current element into the reference and returns the reference itself as the
-next carry. A body must return each reference carry as the same reference that it received. Return a new reference
-instead, such as `sum.reference_new()?`, and the scan fails with "`scan` body does not return carry 0 as the reference
-it entered with, so the loop state has no fixed point".
+input. It stacks the second output of the body into an output array. Here the carry is the reference `total` and the
+stacked input is `values`. The body adds the current element to `total` and returns the same reference as the next
+carry.
+
+Why return the same handle? Try replacing `Ok((total, sum))` with `Ok((sum.reference_new()?, sum))`. The stored number
+is the same, but the new reference names a different allocation. The scan rejects the change because it can no longer
+identify carry 0 with the reference that entered the loop.
 
 The running sums `[1, 3, 6]` are the stacked output. The example discards the handle that `scan` returns as its final
 carry. It can still read the final total through `total` because that handle names the same allocation. If you tried
@@ -132,8 +134,16 @@ Interpreting the discharged program with an initial total of 10 returns the sums
 
 [`discharge_references`](../api/ryft/struct.Program.html#method.discharge_references) works on a program whose inputs
 and outputs are flat lists, which is why the program calls `into_flat_program` first. Its argument counts the leading
-inputs that came from captures, and this program has none. A reference that a program allocates for itself disappears in
-the discharge, and only references that the caller passes in become inputs and outputs.
+inputs that came from captures, and this program has none.
+
+A local allocation needs no state at the program boundary. Each external reference supplies an input with its initial
+contents. Only a reference that the program can mutate needs a hidden output for the caller to write back. A read-only
+reference has [`output_index`](../api/ryft/struct.ExternalReferenceBinding.html#method.output_index) equal to `None`.
+
+Try making `total` read-only in the discharge example. Remove `total.add_update(&value)?;` and the `ReferenceAddUpdate`
+import. Change the scan body parameters to `|_, total, _|` and replace the last assertion with
+`assert_eq!(outputs.len(), 1);`. Every iteration now reads 10. Look for `output_index: None` in the binding and a single
+output, `[10.0, 10.0, 10.0]`. Restore the original program to see the final state return as a second output.
 
 ### Compiling a Function That Updates a Reference
 

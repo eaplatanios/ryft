@@ -193,7 +193,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let samples = plain.place(samples, PlacementOptions::default())?;
     let failure = match CustomCall::custom_call(&call, [&samples]) {
         Err(error) => error.to_string(),
-        Ok(_) => return Err("the session ran a call without its runtime".into()),
+        Ok(_) => {
+            return Err("the session ran a call without its runtime".into());
+        }
     };
     assert!(failure.contains("no provider is configured"), "{failure}");
     assert!(failure.contains(ENERGY_RUNTIME), "{failure}");

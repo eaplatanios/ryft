@@ -190,15 +190,16 @@ elements, but a model with a million parameters would need $10^{12}$. When only 
 `jvp`, `linearize` or `vjp` from [Differentiation](differentiation.md), which compute products with the Jacobian without
 storing it.
 
-Integer leaves have no derivatives. Create the signals from integers, for example with `vec![-2i32, 0, 3, 1, 2, 2]`, and
-`jacobian_forward` fails with
+Try changing the samples to integers. In either complete [example](#example), replace the vector passed to
+`Array::matrix` for `signals` with `vec![-2i32, 0, 3, 1, 2, 2]`. The first call to `jacobian_forward` fails because an
+integer input has no tangent directions.
 
-```text
-forward Jacobian input parameter at $ has non-differentiable type i32[2, 3]
-```
+The `?` propagates the error to `main`, so `cargo run` shows the [`NonDifferentiableParameter`][non-differentiable]
+variant and its fields. Look for `JacobianForward`, the input path `$` and the type `i32[2, 3]`. The path is the root
+because the entire input is one array. Restore the original `F32` vector to compute the Jacobian. In a function with
+several inputs, you can pass integer data that should remain fixed as a capture.
 
-The message names the path of the leaf, here the root, and its type. Convert the leaf to a floating point type, or pass
-a value that should not be differentiated as a capture.
+[non-differentiable]: ../api/ryft/enum.DifferentiationError.html#variant.NonDifferentiableParameter
 
 ## Further Examples
 

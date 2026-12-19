@@ -76,8 +76,8 @@ reuse the buffers of its inputs for its outputs, donate the inputs with
 A donation is skipped when the array has another handle.
 
 To see a clone at work, add `let copy = samples.clone();` before the comment above `drop(samples)`. The last line then
-still reports one live array and 1024 bytes. Use `copy.copy_to_host()?.elements::<f32>()?` after that line to check that
-the clone still holds the original samples.
+still reports one live array and 1024 bytes. After the last call to `print_live_arrays`, add
+`assert_eq!(copy.copy_to_host()?, host);` to check that the clone still holds the original samples.
 
 ## Configuring a GPU Allocator
 

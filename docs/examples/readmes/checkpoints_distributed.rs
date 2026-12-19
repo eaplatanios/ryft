@@ -22,7 +22,7 @@ fn save_and_restore(
     training: TrainingState<xla::Array>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Save the model by itself. The barrier coordinates all writers.
-    let state = &training.model;
+    let model = &training.model;
     let path = directory.join("model");
     let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
     let processes = MultiprocessingOptions::new(
@@ -38,7 +38,7 @@ fn save_and_restore(
     );
     let context = Context::new(handler).with_multiprocessing_options(processes);
     let mut response =
-        context.save_async(&path, state.clone(), SaveOptions::new())?;
+        context.save_async(&path, model.clone(), SaveOptions::new())?;
 
     // Prepare the next batch here. Wait before the next step so the worker
     // releases its share of the device buffers.
@@ -46,8 +46,8 @@ fn save_and_restore(
 
     // Share reads of the model among the processes that hold replicas.
     let restored =
-        context.load_and_broadcast(&path, state.parameter_types()?)?;
-    assert_eq!(restored.weight.shape(), state.weight.shape());
+        context.load_and_broadcast(&path, model.parameter_types()?)?;
+    assert_eq!(restored.weight.shape(), model.weight.shape());
 
     // Save the full training state to a separate checkpoint. Each loader
     // writes its cursor under the name for its own process.
@@ -57,11 +57,16 @@ fn save_and_restore(
         &training.checkpointables(&context),
         &SaveOptions::new(),
     )?;
-    let model = training.model.parameter_types()?;
-    let optimizer = training.optimizer.parameter_types()?;
+
+    // Restore device arrays and each process's cursor in one request.
+    let model_types = training.model.parameter_types()?;
+    let optimizer_types = training.optimizer.parameter_types()?;
     let loader = Loader { cursor: Vec::new() };
     let request = TrainingState::<xla::Array>::checkpoint_loads(
-        &context, model, optimizer, loader,
+        &context,
+        model_types,
+        optimizer_types,
+        loader,
     );
     let restored =
         context.load_checkpointables_and_broadcast(&path, request)?;
@@ -69,14 +74,14 @@ fn save_and_restore(
     assert_eq!(restored.loader.cursor, training.loader.cursor);
 
     // Read only the weights and the step from this same checkpoint.
-    let model = training.model.parameter_types()?;
+    let model_types = training.model.parameter_types()?;
     let requests = (
-        ("state", context.handler(), model),
+        ("state", context.handler(), model_types),
         ("step", JsonHandler::default(), ()),
     );
     let (weights, step) =
         context.load_checkpointables_and_broadcast(&path, requests)?;
-    assert_eq!(step, training.step);
+    assert_eq!(step.as_u64(), Some(training.step));
     assert_eq!(weights.weight.shape(), training.model.weight.shape());
 
     Ok(())

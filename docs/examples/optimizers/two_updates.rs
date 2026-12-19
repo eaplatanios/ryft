@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Check the point using the two normalized gradients at (0.1, 1.1).
-    // Changing the second rate scales both updates by the same factor.
+    // Changing the rate scales both coordinates of the second update.
     let coordinates = point.coordinates()?;
     println!("point = {coordinates:.5?}");
     let rate = second_rate as f32;

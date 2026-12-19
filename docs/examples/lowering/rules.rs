@@ -64,6 +64,7 @@ impl LoweringRule for AbsAsMaximum {
         &self,
         context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Check the input before appending anything to the block.
         let data_type = match &context.input_types()[0] {
             Type::Array(input_type) => input_type.data_type(),
             _ => DataType::Token,
@@ -77,6 +78,7 @@ impl LoweringRule for AbsAsMaximum {
             }));
         }
 
+        // Feed the result of the negation to the maximum in the same block.
         let input = context.input_values()[0];
         let location = context.location();
         let negated = stable_hlo::negate(input, location)?;
@@ -97,11 +99,13 @@ impl LoweringRule for EnergyAsDot {
         &self,
         context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Use the output type promised by the composite.
         let samples = context.input_values()[0];
         let (mlir_context, location) =
             (context.mlir_context(), context.location());
         let output_type = <&ArrayType>::try_from(&context.output_types()[0])?;
         let output_type = output_type.lower(mlir_context, location)?;
+        // Contract axis 0 of the samples with itself to get a scalar.
         let dimensions =
             mlir_context.stable_hlo_dot_dimensions(&[], &[], &[0], &[0])?;
         let dot = stable_hlo::dot_general(
@@ -178,6 +182,9 @@ fn main() -> Result<(), Error> {
         let magnitudes = lower_and_run(session, samples.clone(), |x| x.abs())?;
         let magnitudes = magnitudes.elements::<f32>()?;
         println!("  abs = {magnitudes:?}");
+        assert_eq!(magnitudes, [2.0, 0.0, 3.0]);
+
+        // Hold the types fixed and change only the composite key and body.
         let energy =
             lower_and_run(session, samples.clone(), |x| named_energy.call(x))?;
         let energy = energy.elements::<f32>()?;
@@ -207,7 +214,11 @@ fn main() -> Result<(), Error> {
     println!("custom rules, integer input:");
     let counts = Array::vector(vec![-2i32, 0, 3])?;
     match lower_and_run(&custom, counts, |x| x.abs()) {
-        Err(error) => println!("  error: {error}"),
+        Err(Error::Lowering(error)) => {
+            assert!(matches!(error, LoweringError::UnsupportedOperation { .. }));
+            println!("  error: {error}");
+        }
+        Err(error) => return Err(error),
         Ok(_) => panic!("the rule accepted an integer input"),
     }
 

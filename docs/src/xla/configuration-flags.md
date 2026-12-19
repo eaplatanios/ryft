@@ -119,10 +119,11 @@ function wins where both name the same option. A complete
 To change a compiler option while the process runs, use an override on a session or function. To change `XLA_FLAGS`,
 start a new process. By the time `Session::new` returns, XLA has already read its flags.
 
-Ryft reads the environment again when it builds a compilation key. It sorts the flags and filters out settings such as
-`--xla_dump_to` that leave generated code unchanged. Changing a flag such as `--xla_cpu_enable_fast_math` after XLA
-initializes can therefore cause a cache miss even while XLA continues to use its initial settings. A hit in a `jit`
-dispatcher or in the eager dispatch cache skips compilation key construction altogether.
+Ryft reads `XLA_FLAGS` when it lowers a program for the target. It sorts the flags and filters out settings such as
+`--xla_dump_to` that leave generated code unchanged. Both the in-memory and persistent compilation keys use the flags
+recorded at that point. Changing a flag such as `--xla_cpu_enable_fast_math` after XLA initializes can therefore cause a
+cache miss even while XLA continues to use its initial settings. A hit in a `jit` dispatcher or in the eager dispatch
+cache skips lowering and compilation key construction altogether.
 
 [`Session::clear_cache`](../api/ryft_xla/sessions/struct.Session.html#method.clear_cache) clears the session's eager
 dispatch cache and in-memory compilation cache. A dispatcher that you keep can still reuse its own specializations.

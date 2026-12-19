@@ -18,14 +18,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let moments = Array::matrix(2, 2, vec![0f32; 4])?;
     Context::default().save(&path, &(table, moments), &SaveOptions::new())?;
 
-    // Create a session and choose a mesh of one device. Replicate both
-    // dimensions of the destination table on that mesh.
+    // Create a session and replicate the table on a mesh of one device.
     let session = Session::new()?;
     let mesh = session.mesh([])?;
     let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 2);
 
-    // Restore only the first entry of the pair. Give the new row the same
-    // zero value in both columns.
+    // Restore the first array of the pair and fill the new row with zeros.
     let options = ParameterizedOptions::new()
         .with_prefix("$.0")
         .with_partial_load(true)
@@ -41,10 +39,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let expected = vec![1f32, 2.0, 3.0, 4.0, 0.0, 0.0];
     assert_eq!(embeddings.copy_to_host()?.elements::<f32>()?, expected);
 
-    // Create a checkpointer to save the table by step. The table is now the
-    // root, so reset the options that selected an entry of a pair.
+    // Reset the load options because the table now occupies the root.
     let handler =
         context.handler().clone().with_options(ParameterizedOptions::new());
+
+    // Create a checkpointer to save the resized table by step.
     let mut checkpointer = Checkpointer::new(
         directory.path().join("resized"),
         Context::new(handler),

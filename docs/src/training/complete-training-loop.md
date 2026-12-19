@@ -99,11 +99,10 @@ Every mini-batch here has shape `[8, 2]` for the inputs and `[8, 1]` for the tar
 examples would give the dispatcher new input types. You can pad it to eight rows, but the ordinary mean in `loss` would
 then divide by eight. Even a row of zero inputs can produce a nonzero prediction because the model has biases.
 
-Pass an `F32` mask of shape `[8, 1]` with a 1 for each valid row and a 0 for each padding row. Multiply the squared
-errors by the mask and reduce both this product and the mask over axes `[0, 1]` with `ReductionKind::Sum`. Divide the
-first sum by the second. For three valid errors `[1, 2, 0]` and five padding rows, the result is
-$(1^2 + 2^2 + 0^2) / 3 = 5/3$, regardless of the finite squared errors in the padding. Skip a mini-batch with no valid
-rows before calling the step. When accumulating gradients, [weight each part by its valid
+Pass an `F32` mask of shape `[8, 1]` with a 1 for each valid row and a 0 for each padding row. Multiply the errors by
+this mask before squaring them. Sum the squares over axes `[0, 1]` and divide by the sum of the mask over the same axes.
+For three valid errors `[1, 2, 0]` and five padding rows, the result is $(1^2 + 2^2 + 0^2) / 3 = 5/3$. Skip a mini-batch
+with no valid rows before calling the step. When accumulating gradients, [weight each part by its valid
 count](optimizers.md#accumulate-gradients-across-batches).
 
 What happens if the fourth error is 3 and you change just its mask entry to 1? The sum grows to 14 and the count to
@@ -113,7 +112,8 @@ four. The dispatcher can reuse its executable because the two columns still have
 <summary>Show the Complete Program for a Padded Mini-Batch</summary>
 
 Run this smaller example in its own project. It starts with the errors you would get from subtracting the targets from
-the predictions. The last five rows have nonzero errors so that counting a padding row changes the answer.
+the predictions. The last row holds `1e20`, a finite `F32` value whose square would overflow. Multiplying the error by
+zero first avoids that overflow. Keep errors in the padding finite, since a zero mask cannot remove a NaN or infinity.
 
 ```toml
 {{#include ../../generated/training-loop-masked-loss.toml}}
@@ -135,9 +135,13 @@ the predictions. The last five rows have nonzero errors so that counting a paddi
 
 </details>
 
+To use this loss in the training loop, append the mask to `StepInputs`, give it a donation flag of `false` and capture
+it alongside the inputs and targets when differentiating. The training state occupies flat input indices 0 through 13,
+so the inputs, targets and mask have indices 14, 15 and 16.
+
 For many different batch sizes, [Dynamic Shapes and Padding](../compilation/dynamic-shapes-and-padding.md) shows how to
-group several sizes in one bucket with [`with_input_extent_bucketing`][bucketing]. Group the batch axes of the inputs,
-targets and mask together. Use the same masked sum and valid count here because [XLA rejects a mean over a dynamic
+group several sizes in one bucket with [`with_input_extent_bucketing`][bucketing]. Group the batch axes `(14, 0)`,
+`(15, 0)` and `(16, 0)` together. Keep the masked sum and valid count because [XLA rejects a mean over a dynamic
 dimension](../compilation/dynamic-shapes-and-padding.md#limits).
 
 ### Saving the State
@@ -205,14 +209,16 @@ last call can miss the time the device spends finishing the work.
 {{#include ../../examples/training_loop/xla.rs:timing}}
 ```
 
-[`Session::synchronize`](../api/ryft_xla/sessions/struct.Session.html#method.synchronize) blocks until all work that the
-session has submitted is complete. The first wait excludes work from earlier updates. The second includes the device
-work of all 99 timed updates. In this program the save after update 200 has already waited for the last step, because it
-reads the arrays. A loop that ends without reading anything depends on `synchronize`. To wait for particular arrays
-instead of the whole session, use
-[`Array::block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready). The measured time also
-includes the loss readings and the two saves in that range. For a measurement of the step alone, time a stretch of
-updates that reads nothing.
+[`Session::synchronize`](../api/ryft_xla/sessions/struct.Session.html#method.synchronize) waits for the work already
+registered with the session. The first wait excludes work from earlier updates. The second includes the device work of
+all 99 timed updates. Here the save after update 200 has already waited for the last step because it reads the arrays.
+To wait for a particular array, use
+[`Array::block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready).
+
+This timing includes preparing and placing the mini-batches, reading the losses and writing two checkpoints. To time
+repeated calls to `step` alone, place the batches and warm up the dispatcher with the same input types before the first
+wait. Between the waits, call `step` in a loop and carry each returned training state into the next call. Leave out
+logging and checkpointing. The measured time still includes dispatch and the final wait.
 
 ## A Second Dispatch Miss After Restoring
 

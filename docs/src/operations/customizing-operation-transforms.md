@@ -204,13 +204,15 @@ every batch item. [`BatchableOperation`](../api/ryft/trait.BatchableOperation.ht
 {{#include ../../examples/custom_operations/rules.rs:batching}}
 ```
 
-`hypotenuse` is elementwise, so it computes every batch item at once when its inputs agree on the batch axis. When no
-input has a batch axis, the rule computes the output once and marks it replicated. Otherwise it takes the axis of the
-first batched input, and `match_axis` moves the batch axis of each input to that position and broadcasts a replicated
-input to the batch size, which is why the rule needs the `Broadcast` and `Transpose` capabilities. The program batches
-the rows of $[[3,5],[6,10]]$ against the shared `right` $[4,12]$ and prints 5, 13, $\sqrt{52}\approx7.2111$ and
-$\sqrt{244}\approx15.6205$, the values of the batched composition. `rows.domain()` is the eager context of the reference
-arrays, which batches the composition for that comparison.
+When no input has a batch axis, the rule computes the output once and marks it replicated. Otherwise it chooses the axis
+of the first mapped input.
+[`ArrayBatch::common_batch_size`](../api/ryft/struct.ArrayBatch.html#method.common_batch_size) checks that the mapped
+inputs have the same number of items. This rule requires that number to be known statically.
+
+`match_axis` moves each mapped axis to the chosen position and broadcasts a replicated input to the batch size. These
+two cases explain the `Transpose` and `Broadcast` bounds. Here the rule pairs each row of $[[3,5],[6,10]]$ with the
+shared `right` $[4,12]$. The result contains 5, 13, $\sqrt{52}\approx7.2111$ and $\sqrt{244}\approx15.6205$. The program
+checks those lengths by batching the composition in `rows.domain()`, the eager context of the reference arrays.
 
 ## Further Examples
 

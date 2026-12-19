@@ -2,7 +2,8 @@
 
 A training run should pick up where it stopped, even if a machine fails. To repeat the next update, save the model, the
 optimizer state, the step number and the state of the random number generator. Keep the training configuration too. This
-program recreates the same Adam optimizer with learning rate 0.1 each time.
+example reuses the same optimizer after reopening the run. In a new process, recreate Adam with the original learning
+rate of 0.1 and load its saved averages and counts.
 
 This chapter continues the point from [Optimizers](optimizers.md), which Adam moves toward a target. Here each step
 draws its target at random. You will save the training state after every step, stop after four steps, restart from the
@@ -106,16 +107,34 @@ resume.
 
 [`Context::save`](../api/ryft_checkpoints/contexts/struct.Context.html#method.save) writes a structure to one directory
 and [`Context::load`](../api/ryft_checkpoints/contexts/struct.Context.html#method.load) reads it back. A _checkpointer_
-adds step numbers and retention on top of these two calls. To look inside one checkpoint, replace all imports and `main`
-in the Reference program with these two excerpts. Keep the definitions between the imports and `main`.
+adds step numbers and retention on top of these two calls. To look inside one checkpoint, use the Reference backend and
+save the state after two steps. The program below loads the entire state, then tries to load just the point.
+
+<details>
+<summary>Complete Reference Program for Saving and Loading a Single Checkpoint</summary>
+
+```toml
+{{#include ../../generated/checkpointing-round-trip.toml}}
+```
 
 ```rust
 {{#include ../../examples/checkpointing/round_trip.rs:imports}}
-```
 
-```rust
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
+{{#include ../../examples/checkpointing/model.rs:state}}
+
+{{#include ../../examples/checkpointing/reference.rs:step}}
+
 {{#include ../../examples/checkpointing/round_trip.rs:main}}
 ```
+
+</details>
+
+In the output of `cargo run`, compare the first path, `$.point.x`, with the path in the error near the end. The last
+line shows the point after the program corrects the path.
 
 ```text
 {{#include ../../examples/checkpointing/round_trip_output.txt}}

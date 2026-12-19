@@ -62,9 +62,9 @@ update with `Drop` and two with `Clip`. The final error comes from promising tha
 
 ### Reading with `index!`
 
-`matrix.at(&index![...])` describes a selection without reading anything. The `get` call performs the read and returns a
-new array. `index!` takes one selector per axis, in order, and selects any axis left off the end in full. The three
-reads in the program use the three most common selectors:
+`matrix.at(&index![...])` describes a selection. The `get` call performs the read and returns a new array. An integer or
+a range selects one axis, and `index!` selects any axes left off the end in full. Here is how the three reads in the
+program determine their output shapes.
 
 | Selection | What it selects | Result |
 |---|---|---|
@@ -73,8 +73,9 @@ reads in the program use the three most common selectors:
 | `index![-1, .. by 2]` | The last row, and every second column starting at column 0. | `i32[2]` |
 
 A negative position counts back from the end of the axis, so `-1` is row 2. `by` sets the step of a range, and a
-negative step walks the axis backward. The [`index!`](../api/ryft/macro.index.html) reference lists the remaining
-selectors, which insert axes, expand over the axes you do not name and select by a Boolean mask.
+negative step walks the axis backward. The [`index!`](../api/ryft/macro.index.html) reference also shows how to insert
+axes, expand over unnamed axes and select by a Boolean mask. A mask must be known on the host so Ryft can determine the
+output shape without reading values from a device.
 
 ### Slicing
 
@@ -99,11 +100,14 @@ number of elements, so `reshape([5usize, 3])` fails, because it would change the
 axis, so the four offsets line up with the four columns, and the vector repeats down the three rows. Row 1 becomes
 $[4 + 10, 5 + 20, 6 + 30, 7 + 40] = [14, 25, 36, 47]$.
 
-Because the shapes align from the end, a vector of three elements, one per row, does not broadcast against this matrix.
-On the reference backend, adding `[10, 20, 30]` fails with ``failed to broadcast shape `[3]` to shape `[3, 4]` ``. The
-`+` operator panics on that error. Use [`add`](../api/ryft/trait.Add.html) for a fallible call. Reshape the vector to
-`[3, 1]` first. An axis of extent 1 stretches to any extent, so each row then gets its own value and the first row
-becomes `[10, 11, 12, 13]`.
+What if you want one offset per row? In the Reference program, keep `offsets` for the later concatenation. Just before
+`let shifted`, add `let per_row = Array::vector(vec![10i32, 20, 30])?;`. Replacing the addition with `&matrix +
+&per_row` makes the operator panic because the last extents are 4 and 3. The fallible [`ryft::Add::add(&matrix,
+&per_row)`](../api/ryft/trait.Add.html) returns an error with the message ``failed to broadcast shape `[3]` to shape
+`[3, 4]` ``.
+
+Change the addition to `let shifted = &matrix + &per_row.reshape([3usize, 1])?;`. The first extent now matches the three
+rows and the second stretches from 1 to 4. Each row gets its own offset and the first row becomes `[10, 11, 12, 13]`.
 
 ### Concatenation
 
