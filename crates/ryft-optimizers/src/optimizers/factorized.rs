@@ -24,7 +24,6 @@ use crate::{
 /// Second moments and step count for [`Adafactor`] on parameters of structure `S`. Enabling a learning rate
 /// schedule or momentum adds state for that choice. Keep those settings consistent when restoring a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdafactorState<P: Parameter, S: Parameterized<P>> {
     /// Step count and per-leaf second moments for [`ScaleByFactoredRms`].
     factored_rms: ScaleByFactoredRmsState<P, S>,
@@ -352,7 +351,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adafactor<Learn
 
 /// State of [`Sm3`] for parameters of type `S`. The constant learning rate needs no step count.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct Sm3State<P: Parameter, S: Parameterized<P>> {
     /// Per-axis accumulators and per-element momentum for [`ScaleBySm3`].
     sm3: ScaleBySm3State<P, S>,

@@ -170,7 +170,6 @@ pub enum MuonPreconditioning {
 /// triple or `[n, 3]` for `n` iterations with separate triples. When restoring a checkpoint, the saved values take
 /// precedence over the configured coefficients. Their data type and shape must match the current configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByMuonState<P: Parameter, S: Parameterized<P>> {
     /// Rank-0 `i32` count of completed updates used for bias correction.
     count: P,
@@ -776,7 +775,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByMuon {
 /// Carries the unconditioned momentum of [`ScaleByDimuon`] in the same structure `S` as the parameters. The
 /// direction depends on the previous momentum and the current gradient, so this transformation needs no step count.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByDimuonState<P: Parameter, S: Parameterized<P>> {
     /// Exponential moving averages of the gradients, initialized to zero.
     first_moments: S,

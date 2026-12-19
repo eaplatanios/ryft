@@ -10,7 +10,7 @@ with `jvp`, reverse mode with `vjp`, and captures. You will attach a forward mod
 mode rules and their saved values with `with_vjp`, see the error that a reverse mode rule gives in forward mode, and
 write a rule that skips the work for inputs whose tangents are known to be zero.
 
-## One Function
+## Softplus and Its Derivative
 
 The function is _softplus_, a smooth version of $\max(x, 0)$ that is common as an activation function. Its derivative is
 the logistic function $\sigma$:

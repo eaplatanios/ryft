@@ -9,7 +9,7 @@ rather than exceptions. You write a function over generic array arguments, and a
 record or differentiate its operations, as the [Introduction](../index.md) shows. Where Ryft has only a partial
 equivalent of a JAX tool, the mapping below says so.
 
-## One Program in Both
+## The Same Program in JAX and Ryft
 
 The Quickstart draws weights from a random key, differentiates the squared error of a linear model on one example and
 batches it over four examples. With the data of the Quickstart in `first`, `features` and `targets`, the same steps in

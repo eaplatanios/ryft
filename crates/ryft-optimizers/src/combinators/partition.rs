@@ -22,7 +22,6 @@ use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 /// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The
 /// paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct PartitionState<P: Parameter, S: Parameterized<P>> {
     /// Group states in registration order.
     inner_states: S,

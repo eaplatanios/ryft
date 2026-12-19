@@ -105,7 +105,6 @@ impl<P: OptimizerValue> Optimizer<P> for SetToZero {
 
 /// Records the next step for [`ScaleBySchedule`] or [`ScheduledWeightDecay`](crate::ScheduledWeightDecay).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByScheduleState<P: Parameter> {
     /// Index of the next step as a rank-0 `i32` array.
     count: P,

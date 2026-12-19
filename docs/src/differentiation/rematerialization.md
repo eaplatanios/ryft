@@ -12,7 +12,7 @@ uses the same word. You will list the residuals of one function with `saved_resi
 decide which of them `rematerialize` keeps, save a value by name, write a policy of your own, and offload a saved value
 to host memory.
 
-## One Layer
+## A Layer With a Tagged Value
 
 The function is one layer followed by a reduction. With an input $x$ of four elements and weights $w$ of shape `[4, 3]`,
 it computes

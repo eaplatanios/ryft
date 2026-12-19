@@ -14,7 +14,6 @@ use crate::{
 /// Tracks the variance schedule and the random sequence for [`AddNoise`]. Resume with both fields to draw the next
 /// samples at the correct scale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AddNoiseState<P: Parameter> {
     /// Number of completed updates as a rank-0 `i32` array.
     count: P,

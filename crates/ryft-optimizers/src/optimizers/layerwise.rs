@@ -28,7 +28,6 @@ use crate::{
 /// Adam moments and step counts for [`Lamb`] for parameters of type `S`. Weight decay and the trust ratio need no
 /// state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LambState<P: Parameter, S: Parameterized<P>> {
     /// Moments and bias correction count for [`ScaleByAdam`].
     adam: ScaleByAdamState<P, S>,
@@ -183,7 +182,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lamb<LearningRa
 
 /// Step count and momentum for [`Lars`] for parameters of type `S`. Weight decay and the trust ratio need no state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LarsState<P: Parameter, S: Parameterized<P>> {
     /// Step count for [`ScaleBySchedule`].
     learning_rate: ScaleByScheduleState<P>,

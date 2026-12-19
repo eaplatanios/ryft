@@ -13,7 +13,6 @@ use crate::{
 
 /// Keeps the latest input to [`ScaleByOptimisticGradient`] and records whether a previous gradient is available.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByOptimisticGradientState<P: Parameter, S: Parameterized<P>> {
     /// Rank-0 Boolean flag that is `true` until the first update completes.
     initial_step: P,

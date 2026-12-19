@@ -29,7 +29,6 @@ use crate::{
 /// Step count and moving averages of squared gradients for [`ScaleByRms`]. The averages have the same structure `S`
 /// and leaf shapes as the parameters. The count advances even when bias correction is disabled.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByRmsState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -253,7 +252,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
 /// structure `S` and leaf shapes as the parameters. With bias correction enabled, the state stores the corrected
 /// mean and keeps the centered second moment before correction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByStddevState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -489,7 +487,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
 /// Cumulative sums of squared gradients for [`ScaleByRss`], with the same structure `S` and leaf shapes as the
 /// parameters. Each sum includes its initial accumulator value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByRssState<P: Parameter, S: Parameterized<P>> {
     /// One running sum of squared gradients per element.
     sum_of_squares: S,
@@ -621,7 +618,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
 /// Moving averages of squared gradients and squared updates for [`ScaleByAdadelta`]. Both start at zero and have
 /// the same structure `S` and leaf shapes as the parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByAdadeltaState<P: Parameter, S: Parameterized<P>> {
     /// Moving averages of the squared gradients.
     squared_gradient_averages: S,
@@ -800,7 +796,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
 /// structure `S` as the parameters. Momentum keeps the full shape of each leaf, while each squared norm estimate is
 /// a rank-0 array.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByNovoGradState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,

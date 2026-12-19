@@ -10,7 +10,7 @@ XOR](../training/xor.md), which call `differentiate_at`, `with_captures` and `va
 weight backward with `vjp`, and decide which inputs receive derivatives with captures, `stop_gradient` and auxiliary
 output.
 
-## One Function
+## The Function to Differentiate
 
 The function compares a signal $x$ with a reference signal $r$. It sums the squared differences, which is the energy $E$
 from the Introduction applied to $x - r$, and takes $\ln(1 + E)$ so that the result grows more slowly for large

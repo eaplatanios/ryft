@@ -27,7 +27,6 @@ use crate::{
 /// `f64`, and all other parameters use `f32`. The shared weights use `f64` if any parameter uses `f64` and `f32`
 /// otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByLbfgsState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,

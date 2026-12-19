@@ -17,7 +17,6 @@ use crate::{
 /// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `I`. Paths in `I`
 /// start with `$.inner_state`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct InjectLearningRateState<P: Parameter, I: Parameterized<P>> {
     /// Number of completed updates as a rank-0 `i32` array.
     count: P,

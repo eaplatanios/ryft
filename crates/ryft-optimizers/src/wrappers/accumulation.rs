@@ -45,7 +45,6 @@ pub enum UpdateSkipCriterion {
 /// are empty otherwise. They describe the most recent mini-step, even if it was rejected. Before the first
 /// mini-step they describe zero gradients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct MultiStepsState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
     /// Number of accepted mini-steps in the current window as a rank-0 `i32` array.
     mini_step: P,
@@ -463,7 +462,6 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
 /// contains the update just emitted. The next call starts a fresh sum with the same structure `S` as the
 /// parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ApplyEveryState<P: Parameter, S: Parameterized<P>> {
     /// Number of updates since the last emission as a rank-0 `i32` array.
     count: P,

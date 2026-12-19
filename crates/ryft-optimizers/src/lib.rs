@@ -106,6 +106,9 @@
 //! Updates preserve those types so that the next call to a compiled step can accept the state. Step counts are rank-0
 //! `i32` arrays that saturate at `i32::MAX`.
 
+// Derive macros use `ryft::...` paths by default. Resolve them through `ryft-core` inside this crate.
+extern crate ryft_core as ryft;
+
 pub mod combinators;
 pub mod optimizers;
 pub mod schedules;

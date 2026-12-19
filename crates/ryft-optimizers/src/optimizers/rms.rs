@@ -26,7 +26,6 @@ use crate::{
 /// Enabling momentum adds a trace of previous updates. When restoring state, the centering and momentum settings
 /// must agree with the saved state or [`Optimizer::update`] returns [`OptimizerError::StructureMismatch`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct RmsPropState<P: Parameter, S: Parameterized<P>> {
     /// One [`ScaleByRms`] state for uncentered RMSProp or an empty vector for centered RMSProp.
     rms: Vec<ScaleByRmsState<P, S>>,
@@ -301,7 +300,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for RmsProp<Learnin
 /// [`Adagrad`] stores a running sum of squares per parameter element and a step count for the learning rate
 /// schedule.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdagradState<P: Parameter, S: Parameterized<P>> {
     /// Sums of squared gradients for [`ScaleByRss`].
     rss: ScaleByRssState<P, S>,
@@ -421,7 +419,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adagrad<Learnin
 /// [`NovoGrad`] stores one momentum value per parameter element, one average squared gradient norm per leaf, and
 /// the step counts for normalization and scheduling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct NovoGradState<P: Parameter, S: Parameterized<P>> {
     /// Momentum, squared norm averages, and step count for [`ScaleByNovoGrad`].
     novo_grad: ScaleByNovoGradState<P, S>,
@@ -584,7 +581,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for NovoGrad<Learni
 /// [`Adadelta`] stores moving averages for each parameter element and a step count for the learning rate schedule.
 /// Weight decay needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdadeltaState<P: Parameter, S: Parameterized<P>> {
     /// Averages of squared gradients and squared rescaled updates for [`ScaleByAdadelta`].
     adadelta: ScaleByAdadeltaState<P, S>,

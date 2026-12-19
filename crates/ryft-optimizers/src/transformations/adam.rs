@@ -37,7 +37,6 @@ use crate::{
 /// moment field for its exponentially weighted infinity norms. AdaBelief stores its squared prediction error
 /// averages, including the offset added at each step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByAdamState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -332,7 +331,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
 /// recurrences as in [`ScaleByAdam`]. The maxima track the second moment estimates after any bias correction. All
 /// three have the same structure `S` and leaf shapes as the parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByAmsgradState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -1335,7 +1333,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
 /// gradients have the same structure `S` and leaf shapes as the parameters. Saving the gradients lets the next step
 /// measure how much each one changed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByAdanState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,

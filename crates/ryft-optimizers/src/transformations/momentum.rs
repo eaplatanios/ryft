@@ -18,7 +18,6 @@ use crate::{
 /// Stores one running sum per parameter for [`Trace`]. For example, the accumulator for `$.weights` appears at
 /// `$.trace.weights`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct TraceState<P: Parameter, S: Parameterized<P>> {
     /// Decaying sums with the same nesting and shapes as the parameters.
     trace: S,
@@ -156,7 +155,6 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
 /// Stores the uncorrected moving averages for [`Ema`] and the number of updates used to compute the bias
 /// correction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct EmaState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates as a rank-0 `i32` array.
     count: P,

@@ -34,7 +34,6 @@ use crate::{
 /// [`AdamW`] stores two moments per parameter element and separate step counts for bias correction and scheduling.
 /// Decoupled weight decay needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdamWState<P: Parameter, S: Parameterized<P>> {
     /// Uncorrected moments and step count for [`ScaleByAdam`].
     adam: ScaleByAdamState<P, S>,
@@ -163,7 +162,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for AdamW<LearningR
 /// [`Adam`] stores two moments per parameter element and separate step counts for bias correction and scheduling.
 /// Enabling decoupled weight decay leaves the state unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdamState<P: Parameter, S: Parameterized<P>> {
     /// Uncorrected moments and step count for [`ScaleByAdam`].
     adam: ScaleByAdamState<P, S>,
@@ -315,7 +313,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adam<LearningRa
 /// [`Amsgrad`] keeps two moments and a running maximum per parameter element, along with the step counts for bias
 /// correction and scheduling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AmsgradState<P: Parameter, S: Parameterized<P>> {
     /// Gradient moments, running maxima, and step count for [`ScaleByAmsgrad`].
     amsgrad: ScaleByAmsgradState<P, S>,
@@ -493,7 +490,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Amsgrad<Learnin
 /// [`Adamax`] stores the first moment and infinity norm estimate for each parameter element. The norm occupies the
 /// second moment field of [`ScaleByAdamState`]. Weight decay needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdamaxState<P: Parameter, S: Parameterized<P>> {
     /// First moments, infinity norm estimates, and step count for [`ScaleByAdamax`].
     adamax: ScaleByAdamState<P, S>,
@@ -660,7 +656,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adamax<Learning
 /// [`Radam`] stores both moments from the first step onward, including the initial steps that use only the first
 /// moment. The step count determines when adaptive scaling starts.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct RadamState<P: Parameter, S: Parameterized<P>> {
     /// Gradient moments and step count for [`ScaleByRadam`].
     radam: ScaleByAdamState<P, S>,
@@ -833,7 +828,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Radam<LearningR
 
 /// [`Yogi`] keeps two moments per parameter element and separate step counts for bias correction and scheduling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct YogiState<P: Parameter, S: Parameterized<P>> {
     /// Gradient moments and step count for [`ScaleByYogi`].
     yogi: ScaleByAdamState<P, S>,
@@ -991,7 +985,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Yogi<LearningRa
 /// [`AdaBelief`] keeps the gradient mean and mean squared prediction error for each parameter element. Weight decay
 /// needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdaBeliefState<P: Parameter, S: Parameterized<P>> {
     /// Gradient means, mean squared errors, and step count for [`ScaleByBelief`].
     belief: ScaleByAdamState<P, S>,
@@ -1185,7 +1178,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for AdaBelief<Learn
 /// [`Adan`] stores the previous gradient alongside three moving averages for each parameter element. Weight decay
 /// needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct AdanState<P: Parameter, S: Parameterized<P>> {
     /// Gradient history, moving averages, and step count for [`ScaleByAdan`].
     adan: ScaleByAdanState<P, S>,
@@ -1386,7 +1378,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adan<LearningRa
 /// [`OptimisticAdam`] keeps the previous Adam direction for extrapolation alongside the moments and the step counts
 /// for bias correction and scheduling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct OptimisticAdamState<P: Parameter, S: Parameterized<P>> {
     /// Uncorrected moments and step count for [`ScaleByAdam`].
     adam: ScaleByAdamState<P, S>,

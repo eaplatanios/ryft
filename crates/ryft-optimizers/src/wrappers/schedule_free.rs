@@ -27,7 +27,6 @@ use crate::{
 /// The interpolation coefficient, weight sum and maximum learning rate use `f64` if any parameter uses `f64` and
 /// `f32` otherwise. Restored states retain their stored precision and coefficient.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScheduleFreeState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
     /// Weight `β₁` of the average in the training parameters as a rank-0 array.
     beta1: P,

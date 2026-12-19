@@ -19,7 +19,6 @@ use crate::{
 /// Initialize a new state if you enable or disable the line search. [`Optimizer::update`] returns
 /// [`OptimizerError::StructureMismatch`] if the presence of line search state disagrees with the configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LbfgsState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
     /// Parameter and gradient history used by [`ScaleByLbfgs`].
     lbfgs: ScaleByLbfgsState<P, S>,

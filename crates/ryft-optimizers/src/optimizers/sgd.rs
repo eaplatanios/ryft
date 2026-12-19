@@ -23,7 +23,6 @@ use crate::{
 /// State of [`Sgd`] for parameters of type `S`. The schedule always has a step count. Only optimizers with momentum
 /// keep a trace of past gradients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct SgdState<P: Parameter, S: Parameterized<P>> {
     /// One [`Trace`] state when momentum is enabled, otherwise empty.
     momentum: Vec<TraceState<P, S>>,
@@ -201,7 +200,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Sgd<LearningRat
 /// State of [`NoisySgd`] for parameters of type `S`. To resume the noise sequence, restore the generator state as
 /// well as both step counts.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct NoisySgdState<P: Parameter, S: Parameterized<P>> {
     /// Generator state and step count used by [`AddNoise`].
     noise: AddNoiseState<P>,
@@ -312,7 +310,6 @@ impl<P: OptimizerValue + Random, LearningRate: Schedule> Optimizer<P> for NoisyS
 /// State of [`OptimisticGradientDescent`] for parameters of type `S`. The first step has no previous gradient, so
 /// it needs a separate flag.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct OptimisticGradientDescentState<P: Parameter, S: Parameterized<P>> {
     /// First-step flag and previous gradients for [`ScaleByOptimisticGradient`].
     optimistic: ScaleByOptimisticGradientState<P, S>,
@@ -437,7 +434,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for OptimisticGradi
 /// State of [`PolyakSgd`] for parameters of type `S`. Only the scaling schedule needs a step count. Each update
 /// recomputes the Polyak step size from the objective and gradients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct PolyakSgdState<P: Parameter, S: Parameterized<P>> {
     /// Step count for the [`ScaleBySchedule`] transformation applied before the Polyak calculation.
     scaling: ScaleByScheduleState<P>,

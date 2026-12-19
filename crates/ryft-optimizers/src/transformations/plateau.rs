@@ -20,7 +20,6 @@ use crate::{
 /// All fields are rank-0 arrays. Counters use `i32`. The scale and objective statistics use `f64` when any parameter
 /// uses `f64` and `f32` otherwise. Restored states retain the precision of their stored statistics.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ReduceOnPlateauState<P: Parameter> {
     /// Multiplier applied to all incoming updates, initially `1`.
     scale: P,

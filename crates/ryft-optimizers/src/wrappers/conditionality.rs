@@ -23,7 +23,6 @@ use crate::{
 /// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `I` start with
 /// `$.inner_state`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ApplyIfFiniteState<P: Parameter, I: Parameterized<P>> {
     /// Number of consecutive steps with non-finite gradients as a rank-0 `i32` array.
     not_finite_count: P,
@@ -221,7 +220,6 @@ impl<C: StepCondition> StepCondition for &C {
 /// Tracks the step count for [`Conditional`] alongside its inner optimizer state, whose paths start with
 /// `$.inner_state`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ConditionalState<P: Parameter, I: Parameterized<P>> {
     /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
     step: P,

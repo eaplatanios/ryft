@@ -25,7 +25,6 @@ use crate::{
 /// gradients at the fast parameters and use the slow parameters for evaluation. [`Lookahead::update`] returns a
 /// pair of updates so [`apply_updates`](crate::Optimizable::apply_updates) can update both sets together.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LookaheadParameters<P: Parameter, S: Parameterized<P>> {
     /// Fast parameters, at which gradients are computed.
     fast: S,
@@ -76,7 +75,6 @@ impl<P: Parameter, S: Parameterized<P>> LookaheadParameters<P, S> {
 /// Tracks the fast optimizer state `I` and the number of steps since [`Lookahead`] last synchronized the
 /// parameters. Paths in `I` start with `$.fast_state`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LookaheadState<P: Parameter, I: Parameterized<P>> {
     /// State of the fast optimizer.
     fast_state: I,

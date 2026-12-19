@@ -238,7 +238,6 @@ impl<P: Parameter> Parameterized<P> for SelectedLeaves<P> {
 /// `$.inner_state` identifies the wrapped state. For example, `$.inner_state.trace.weights` holds the trace for
 /// `$.weights`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct MaskedState<P: Parameter, S: Parameterized<P>> {
     /// State of the wrapped optimizer for the selected leaves.
     inner_state: S,

@@ -26,7 +26,6 @@ use crate::{
 /// an `f64` parameter and `f32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
 /// widest statistic type across all parameters. Initialization needs at least one leaf for the counter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ProdigyState<P: Parameter, S: Parameterized<P>> {
     /// Rank-0 `i32` count of completed updates.
     count: P,

@@ -22,7 +22,6 @@ use crate::{
 /// Keep the momentum setting consistent when restoring state. Switching between sign SGD and Signum changes which
 /// leaves the optimizer expects in the state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct SignSgdState<P: Parameter, S: Parameterized<P>> {
     /// One [`Ema`] state for Signum or an empty vector for sign SGD.
     momentum: Vec<EmaState<P, S>>,
@@ -179,7 +178,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for SignSgd<Learnin
 /// [`Lion`] tracks momentum for each parameter element and a step count for the learning rate schedule. Weight
 /// decay needs no additional state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct LionState<P: Parameter, S: Parameterized<P>> {
     /// Momentum and step count for [`ScaleByLion`].
     lion: ScaleByLionState<P, S>,
@@ -360,7 +358,6 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lion<LearningRa
 
 /// The step sizes and pending signed steps that [`Rprop`] keeps for each parameter element.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct RpropState<P: Parameter, S: Parameterized<P>> {
     /// Per-element state of [`ScaleByRprop`].
     rprop: ScaleByRpropState<P, S>,

@@ -77,7 +77,6 @@ pub enum LionMode {
 /// Step count and momentum for [`ScaleByLion`]. The momentum has the same structure `S` and leaf shapes as the
 /// parameters. It starts at zero and uses the decay rate `β₂` regardless of the mode used for the update.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByLionState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -275,7 +274,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
 /// Step sizes and pending signed steps for [`ScaleByRprop`]. Both have the same structure `S` and leaf shapes as
 /// the parameters. The state stores `f64` values for `f64` parameters and `f32` values otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByRpropState<P: Parameter, S: Parameterized<P>> {
     /// Current step size for each parameter element.
     step_sizes: S,

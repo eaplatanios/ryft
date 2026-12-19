@@ -16,7 +16,6 @@ use crate::{
 /// Records which leaves [`ZeroNans`] changed on the most recent step. Each parameter leaf has one rank-0 Boolean
 /// flag, regardless of its shape.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ZeroNansState<P: Parameter, S: Parameterized<P>> {
     /// Flags with the same nesting as the parameters, initially all `false`.
     found_nan: S,

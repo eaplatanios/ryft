@@ -324,7 +324,6 @@ where
 /// Diagnostics for the last [`ScaleByBacktrackingLineSearch`]. Compare [`Self::decrease_error`] with the configured
 /// absolute tolerance to check whether the step met the decrease condition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct BacktrackingLineSearchInfo<P: Parameter> {
     /// Number of active trials as a rank-0 `i32` array.
     line_search_step_count: P,
@@ -352,7 +351,6 @@ impl<P: Parameter> BacktrackingLineSearchInfo<P> {
 /// Result of [`ScaleByBacktrackingLineSearch`] and starting point for its next guess. All statistics are rank-0 arrays.
 /// The trial count uses `i32`. The other statistics use `f64` if any parameter uses `f64` and `f32` otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByBacktrackingLineSearchState<P: Parameter> {
     /// Step size returned by the last search, initially `1`.
     learning_rate: P,
@@ -702,7 +700,6 @@ pub enum InitialGuessStrategy {
 /// Diagnostics for [`ScaleByZoomLineSearch`]. The errors describe the selected point, which can precede the last trial.
 /// Both errors must be within [`ScaleByZoomLineSearch::tolerance`] for the conditions to hold.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ZoomLineSearchInfo<P: Parameter> {
     /// Number of active trials as a rank-0 `i32` array.
     line_search_step_count: P,
@@ -742,7 +739,6 @@ impl<P: Parameter> ZoomLineSearchInfo<P> {
 /// The stored gradients have the same structure `S` as the parameters. Each gradient uses `f64` for an `f64`
 /// parameter and `f32` otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByZoomLineSearchState<P: Parameter, S: Parameterized<P>> {
     /// Step size applied to the incoming direction, initially `1`.
     learning_rate: P,
@@ -1376,7 +1372,6 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLineSe
 
 /// Parameters and direction remain fixed throughout a line search.
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub(crate) struct SearchLine<P: Parameter> {
     /// Paths in parameter order, including fixed leaves once the search expands to the full model.
     paths: Vec<ParameterPath>,
@@ -1445,7 +1440,6 @@ impl<P: OptimizerValue> SearchLine<P> {
 
 /// Loop state shared by eager and staged backtracking.
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub(crate) struct BacktrackingTrial<P: Parameter> {
     /// Trial points lie on this line.
     line: SearchLine<P>,
@@ -1465,7 +1459,6 @@ pub(crate) struct BacktrackingTrial<P: Parameter> {
 
 /// The bracket and previous trial determine the next step. The result tracks the best point independently.
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub(crate) struct ZoomTrial<P: Parameter> {
     /// Trial points lie on this line.
     line: SearchLine<P>,
@@ -1507,7 +1500,6 @@ pub(crate) struct ZoomTrial<P: Parameter> {
 /// Scalar data for interpolating the next step of [`ScaleByZoomLineSearch`]. The low endpoint provides the reference
 /// value and slope. Its step size can exceed that of the high endpoint.
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub(crate) struct ZoomInterval<P: Parameter> {
     /// Step size at the low end of the interval.
     low: P,

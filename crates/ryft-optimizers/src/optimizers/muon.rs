@@ -30,7 +30,6 @@ use crate::{
 /// Both groups keep their statistics in [`SelectedLeaves`] keyed by the original paths in `S`. For example, the
 /// momentum of `$.weights` has the path `$.muon[0].first_moments.weights`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct MuonState<P: Parameter, S: Parameterized<P>> {
     /// Momentum, step count and coefficients for the matrices handled by [`ScaleByMuon`].
     muon: Vec<ScaleByMuonState<P, SelectedLeaves<P>>>,
@@ -423,7 +422,6 @@ impl<P: OptimizerValue, LearningRate: Schedule, AdamSchedule: Schedule> Optimize
 /// Carries the [`ScaleByDimuon`] momentum for the leaves of `S` and the learning rate step count between [`Dimuon`]
 /// updates. Global gradient clipping needs no state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct DimuonState<P: Parameter, S: Parameterized<P>> {
     /// Momentum for each matrix handled by [`ScaleByDimuon`].
     dimuon: ScaleByDimuonState<P, S>,

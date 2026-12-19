@@ -32,7 +32,6 @@ use crate::{
 /// the full second moments. Unused entries contain a vector with a single zero so the paths stay the same in all
 /// three structures.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleByFactoredRmsState<P: Parameter, S: Parameterized<P>> {
     /// Number of completed updates, stored as a rank-0 `i32` array.
     count: P,
@@ -412,7 +411,6 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
 /// stores its accumulators in a vector whose length is the sum of its extents. The momentum keeps the full shape of
 /// the leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
-#[ryft(crate = "ryft_core")]
 pub struct ScaleBySm3State<P: Parameter, S: Parameterized<P>> {
     /// One vector per leaf, containing the accumulators in axis order.
     accumulators: S,
