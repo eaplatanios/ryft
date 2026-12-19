@@ -19,7 +19,10 @@ fn main() -> Result<(), ProgramError> {
     // The elements must be read with the Rust type of their data type.
     assert_eq!(counts.r#type().static_dimensions(), Some(vec![2, 3]));
     assert_eq!(counts.elements::<i32>()?, vec![1, 2, 3, 4, 5, 6]);
-    assert!(counts.elements::<f32>().is_err());
+    match counts.elements::<f32>() {
+        Err(error) => println!("{error}"),
+        Ok(_) => panic!("`i32` elements should not be read as `f32`"),
+    }
 
     // Add the vector to each row of the matrix. The counts are promoted to
     // `F32`, the data type of the samples.

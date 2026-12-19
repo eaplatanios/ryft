@@ -41,10 +41,9 @@ use crate::{
     MultiprocessingOptions, ParameterHandler, ParameterMetadata, ParameterizedMetadata, ProcessBarrier,
 };
 
-mod broadcast;
-mod shards;
+pub(crate) mod broadcast;
 
-pub(crate) use broadcast::CollectiveRestore;
+mod shards;
 
 /// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
 ///

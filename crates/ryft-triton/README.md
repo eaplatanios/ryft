@@ -62,7 +62,7 @@ allocating the sample vector.
 ```rust,no_run
 use ryft::kernels::KernelSchedule;
 use ryft::triton::kernels::{Compiler, Options, Target};
-use ryft::{Array, ArrayType, DataType, kernel};
+use ryft::{ArrayType, DataType, kernel};
 
 #[kernel]
 fn square(
@@ -97,8 +97,8 @@ runs `square` on a device.
 Defining and verifying the kernel needs no native compiler. Before you choose a target, `verify` checks that every tile
 respects the array boundaries and that the four programs write all 1,003 outputs without overlapping. `verified.compile`
 is the only call in the program that needs a compiler-enabled archive. It lowers the kernel to TTIR in Rust and then
-calls the native Triton compiler. With a CPU archive, or without the `cuda` feature for a CUDA target, it returns an
-error that wraps `Error::Unavailable` instead of an artifact.
+calls the native Triton compiler. With a CPU archive, or without the `cuda` feature for a CUDA target, it returns
+`Error::Unavailable` instead of an artifact.
 
 ### Compiling a Kernel
 

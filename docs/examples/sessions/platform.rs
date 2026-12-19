@@ -27,8 +27,10 @@ fn main() -> Result<(), Error> {
 
     // Place it again through a handle with a default device. The handle
     // shares the session's resources and places uploads on that device.
-    let second = session.addressable_devices()?[1];
-    let handle = session.with_default_device(second)?;
+    // This takes the second device, or the only one on a machine with one.
+    let devices = session.addressable_devices()?;
+    let device = devices.get(1).copied().unwrap_or(devices[0]);
+    let handle = session.with_default_device(device)?;
     let placed = handle.place(samples, PlacementOptions::default())?;
     println!("with a default device = {:?}", placed.mesh().devices());
 

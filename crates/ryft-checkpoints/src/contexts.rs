@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[cfg(feature = "xla")]
-use crate::xla::CollectiveRestore;
+use crate::xla::broadcast::CollectiveRestore;
 
 /// Coordinates checkpoint publication and deletion. The default handler `H` determines
 /// which operations you can use on `state`. For example, [`Self::state_metadata`]

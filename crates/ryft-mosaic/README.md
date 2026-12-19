@@ -20,7 +20,7 @@ threads, simulates communication between threads and blocks, and emits MLIR byte
 the [Mosaic GPU runtime][xla-sys-mosaic] to compile that bytecode to device code and launch the kernel. TPU execution
 is unavailable.
 
-Without a GPU, you can [stage and compile a matrix product](#staging-gpu-operations)
+Mosaic GPU support is experimental. Without a GPU, you can [stage and compile a matrix product](#staging-gpu-operations)
 or [reuse tensor memory](#reusing-tensor-memory) to sum several products. With a GPU,
 [run a portable kernel](#running-a-kernel-on-cuda) and compare the results with the reference interpreter.
 The [compilation guide](#compiling-for-mosaic-gpu) explains how the compiler schedules work, synchronizes

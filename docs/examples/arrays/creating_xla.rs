@@ -29,7 +29,10 @@ fn main() -> Result<(), Error> {
     assert_eq!(counts.r#type().static_dimensions(), Some(vec![2, 3]));
     let elements = counts.copy_to_host()?.elements::<i32>()?;
     assert_eq!(elements, vec![1, 2, 3, 4, 5, 6]);
-    assert!(counts.copy_to_host()?.elements::<f32>().is_err());
+    match counts.copy_to_host()?.elements::<f32>() {
+        Err(error) => println!("{error}"),
+        Ok(_) => panic!("`i32` elements should not be read as `f32`"),
+    }
 
     // Add the vector to each row of the matrix. The counts are promoted
     // to `F32`, the data type of the samples.

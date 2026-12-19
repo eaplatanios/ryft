@@ -465,8 +465,8 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 #### Axes and Grids
 
 - In a kernel body, `values.max([1])` reduces each row of a matrix to its largest entry. Use `values.max_keep_dims([1])`
-  to retain the column axis at size one. To compare corresponding entries of two arrays, use `values.maximum(other)` or
-  `values.minimum(other)`.
+  to retain the column axis at size one. To compare corresponding entries of two arrays, use `values.maximum(other)`
+  or `values.minimum(other)`.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product. The [attribute reference][kernel]
   lists the operations and their argument forms.

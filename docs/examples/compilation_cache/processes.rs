@@ -28,9 +28,7 @@ fn run(session: &Session) -> Result<(), Error> {
         let statistics = compiled.statistics();
         println!(
             "  {} dispatcher: misses = {}, hits = {}",
-            dispatcher,
-            statistics.dispatch_misses,
-            statistics.dispatch_hits,
+            dispatcher, statistics.dispatch_misses, statistics.dispatch_hits,
         );
     }
 
