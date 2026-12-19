@@ -89,9 +89,11 @@ concept where the reader encounters it and explain what they should observe. Lea
 uncommented. Verify examples with their stated dependencies and features. Report any environment you could not check.
 
 The book under `docs/` shows 86 columns of code. Format the programs in `docs/examples` to 80 columns and wrap their
-comments by hand, so that no block scrolls sideways. Keep diagrams and dependency entries within 86 columns. Offer
-backend choices as a tab group. [`docs/tools/USAGE.md`](../docs/tools/USAGE.md) gives the commands, and its checks
-enforce both limits.
+comments by hand, so that no block scrolls sideways. Keep diagrams and dependency entries within 86 columns. In these
+programs, open each step with a short comment that starts with what the step does (e.g., "Create a session, which
+..."), separate steps with a blank line and leave one before the final `Ok(())`. Explain every Ryft object where a
+program first creates it. Split a chain that rustfmt would break awkwardly into two statements. Offer backend choices
+as a tab group. [`docs/tools/USAGE.md`](../docs/tools/USAGE.md) gives the commands, and its checks enforce both limits.
 
 ## Rustdoc
 

@@ -20,8 +20,8 @@ trait from [`ryft-core`][ryft-core] for structures of arrays.
 - [Save one checkpoint](#example) or [save by step](#saving-by-step).
 - [Run in the background](#saving-and-loading-in-the-background), [group named values](#saving-and-loading-named-values)
   or [save in stages and edit a checkpoint](#saving-in-stages-and-editing-a-checkpoint).
-- [Choose a storage backend](#choosing-storage-and-placement), [configure Zarr](#choosing-a-zarr-layout)
-  and [measure and limit memory use](#limiting-and-measuring-transfers).
+- [Choose storage](#choosing-storage-and-placement), [write indexed safetensors](#writing-indexed-safetensors),
+  [configure Zarr](#choosing-a-zarr-layout) and [limit memory use](#limiting-and-measuring-transfers).
 - [Save sharded arrays](#saving-sharded-arrays), [restore on a different mesh](#restoring-sharded-arrays)
   or [resize arrays](#changing-shapes-and-placement).
 - [Handle preemption](#preemption-and-restart) or [recover between durable saves](#recovering-between-durable-saves).
@@ -383,8 +383,8 @@ on file systems that treat them as equivalent.
 
 Ryft records completed contributions in a manifest. Before publication, the primary checks the file names and sizes of
 each whole entry. This catches missing or truncated files. A change that preserves the file size can go undetected. For
-parameter subtrees, the primary checks the saved arrays and streams the parts into one safetensors file or writes the
-final Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization
+parameter subtrees, the primary checks the saved arrays and streams the parts into the selected safetensors files
+or Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization
 hook after publication.
 
 Choose a fresh attempt identifier for each session. All writers must use the same identifier and perform the same
@@ -447,7 +447,7 @@ and from host arrays with an `ArrayFormat` that stores those arrays. Pass the re
 With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system. The
 `ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
 
-- `safetensors` writes one file per structure. Without this feature, choose a format explicitly with
+- `safetensors` supports one file per structure or indexed shards. Without this feature, choose a format explicitly with
   `ParameterizedHandler::new`. You can still use `JsonHandler`, `StatefulHandler` and `Context::without_handler()` with
   all optional features disabled.
 - `xla` adds [`ryft-pjrt`][ryft-pjrt] and [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh.
@@ -490,6 +490,37 @@ Ryft reads the requested ranges directly. Leave the allowance at zero for sparse
 When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
 batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into` also
 accepts iterators that borrow data local to the calling thread.
+
+## Writing Indexed Safetensors
+
+Use `IndexedSafetensorsFormat` to split a structure across files or let several processes upload final objects in
+parallel. The default `SafetensorsFormat` still writes a single `parameters.safetensors` file.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{Context, HostArrayHandler, IndexedSafetensorsFormat, ParameterizedHandler};
+
+let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1 << 30);
+let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
+```
+
+The example targets 1 GiB per file. The default is 5,000,000,000 bytes. Only array bytes count toward the target.
+Each writer packs its arrays in order and starts a new file when the next array would exceed the target. A single
+oversized array gets its own file. The target controls file size independently of transfer and memory limits.
+
+For a save with two files, the `state` directory contains `model-00001-of-00002.safetensors`,
+`model-00002-of-00002.safetensors` and `model.safetensors.index.json` alongside Ryft's `_METADATA`. The index maps
+each parameter name to its file in `weight_map` and records the combined payload size in `metadata.total_size`.
+The names are the same Ryft parameter paths used in a single-file save. Load with an `IndexedSafetensorsFormat`
+handler, or open the index directly with `IndexedSafetensorsCheckpoint`. Readers can use a different size target.
+
+For [distributed XLA saves](#saving-sharded-arrays), replace `HostArrayHandler` with the XLA handler. A writer
+streams a complete array directly when its tiles already cover the array in row-major order. Several local row
+slices can qualify. Column slices that require interleaving and arrays split across writers use temporary tiles.
+Participants take turns assembling these arrays in bounded reads. Each participant writes its own final files,
+and the primary writes the index once every participant reports success. The usual checkpoint publication step
+still determines when readers can load the checkpoint.
 
 ## Choosing a Zarr Layout
 
@@ -696,8 +727,9 @@ object per row to align every boundary. An explicit [Zarr layout](#choosing-a-za
 
 Each compressed chunk or indexed storage shard needs one writer, even on a shared mount. When a tile covers whole
 objects in write order, its owner can write them directly. Otherwise the processes stage just that array and divide its
-objects among them. For safetensors on object stores, the processes stage all arrays and the primary streams the single
-output file. Allow space for one extra copy of staged arrays until the primary removes the tiles.
+objects among them. With single-file safetensors on object stores, the processes stage all arrays and the primary
+streams the output file. [Indexed safetensors](#writing-indexed-safetensors) let several writers upload final files
+directly. Allow space for one extra copy of staged arrays until the primary removes the tiles.
 
 On a single process, Ryft copies one whole array at a time when every array fits the transfer size, downloads have no
 shared limit and pinned staging is off. Otherwise, the same tile streaming rules apply as for a distributed save. A

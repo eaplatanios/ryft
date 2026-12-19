@@ -240,10 +240,10 @@ mod tests {
         ParameterizedHandler,
     };
 
-    #[cfg(feature = "safetensors")]
-    use crate::SafetensorsFormat;
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
+    #[cfg(feature = "safetensors")]
+    use crate::{IndexedSafetensorsFormat, SafetensorsFormat};
 
     use super::*;
 
@@ -389,6 +389,7 @@ mod tests {
     fn test_parameter_parts_assemble_safetensors() {
         // The source array spans three reads, with the first boundary inside a float.
         compare_assembly(Arc::new(SafetensorsFormat), 3);
+        compare_assembly(Arc::new(IndexedSafetensorsFormat::new().with_shard_byte_size(4)), 3);
     }
 
     #[cfg(feature = "zarr")]

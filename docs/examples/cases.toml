@@ -1,0 +1,116 @@
+# One record per executable variant. `docs/tools/check.py` assembles each case from its ordered source regions,
+# compares the result with what the built book delivers, and runs it as a downstream consumer with exactly the
+# dependency entries below.
+#
+#   - `sources`: regions under `docs/examples`, written as `path:region`, concatenated in order with a blank line
+#     between them. Adjacent regions named `imports` are joined without one, so that they form one import group.
+#   - `dependencies`: the name of a dependency set. The guide displays the same entries with a pinned revision.
+#   - `group`: `host` for built-in arrays, which must not pull in the native XLA stack, or `xla-cpu`.
+#   - `check`: `run` executes the program and its assertions. `check-only` only type-checks it.
+#   - `expected-output`: text the program must print exactly, also shown in the chapter.
+#   - `shown-in`: chapters under `docs/src` that must show the complete program and its dependency entries.
+#   - `excerpted-in`: chapters that show only the last source region as an excerpt, along with the expected output.
+
+[dependency-sets.built-in]
+ryft = { default-features = false }
+
+[dependency-sets.xla]
+ryft = { default-features = false, features = ["xla"] }
+
+[dependency-sets.built-in-training]
+ryft = { default-features = false }
+ryft-optimizers = {}
+
+[dependency-sets.xla-training]
+ryft = { default-features = false, features = ["xla"] }
+ryft-optimizers = {}
+
+[[cases]]
+id = "xor-built-in"
+backend = "built-in"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/built_in.rs:main"]
+dependencies = "built-in-training"
+group = "host"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "xor-xla"
+backend = "xla"
+sources = ["xor/xla.rs:imports", "xor/model.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
+dependencies = "xla-training"
+group = "xla-cpu"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "square-samples"
+backend = "built-in"
+sources = ["kernels/square_samples.rs:imports", "kernels/square_samples.rs:kernel", "kernels/square_samples.rs:main"]
+dependencies = "built-in"
+group = "host"
+check = "run"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "square-samples-definition"
+backend = "built-in"
+sources = ["kernels/definition.rs:imports", "kernels/square_samples.rs:kernel", "kernels/definition.rs:main"]
+dependencies = "built-in"
+group = "host"
+check = "run"
+expected-output = "kernels/definition_output.txt"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "square-samples-in-bounds"
+backend = "built-in"
+sources = ["kernels/square_samples.rs:imports", "kernels/in_bounds.rs:kernel", "kernels/in_bounds.rs:main"]
+dependencies = "built-in"
+group = "host"
+check = "run"
+expected-output = "kernels/in_bounds_output.txt"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "xor-first-update"
+backend = "built-in"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/first_update.rs:main"]
+dependencies = "built-in-training"
+group = "host"
+check = "run"
+expected-output = "xor/first_update_output.txt"
+shown-in = []
+excerpted-in = ["training/xor.md"]
+
+[[cases]]
+id = "energy-direct"
+backend = "built-in"
+sources = ["introduction/direct.rs:imports", "introduction/energy.rs:energy", "introduction/direct.rs:main"]
+dependencies = "built-in"
+group = "host"
+check = "run"
+expected-output = "introduction/direct_output.txt"
+shown-in = ["index.md"]
+
+[[cases]]
+id = "energy-compiled"
+backend = "xla"
+sources = ["introduction/compiled.rs:imports", "introduction/energy.rs:energy", "introduction/compiled.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "introduction/compiled_output.txt"
+shown-in = ["index.md"]
+
+[[cases]]
+id = "session-platform"
+backend = "xla"
+sources = ["sessions/platform.rs:imports", "sessions/platform.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sessions/platform_output.txt"
+shown-in = ["xla/sessions-and-platforms.md"]

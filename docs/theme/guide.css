@@ -1,0 +1,182 @@
+/* Styles for the Ryft guide on top of mdBook's themes. Colors come from the theme variables, so every theme works. */
+
+/* Display math scrolls inside its own box on a narrow screen. Without this rule the page clips the end of an
+   equation that is wider than the column. */
+.katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-block: 0.25em;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Tabs
+
+   `guide.js` adds the tab list and the panels. Until it runs, and in print, the alternatives are ordinary sections
+   under their headings.
+   ------------------------------------------------------------------------------------------------------------------ */
+
+.tab-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25em;
+    margin-block: 1.5em 0;
+    border-bottom: 1px solid var(--table-border-color);
+    /* A link to a tab scrolls here, below the menu bar that stays at the top of the window. */
+    scroll-margin-top: calc(var(--menu-bar-height) + 0.75em);
+}
+
+.tab-list [role="tab"] {
+    appearance: none;
+    margin: 0 0 -1px;
+    padding: 0.5em 1em;
+    border: 0;
+    border-bottom: 3px solid transparent;
+    background: none;
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+}
+
+.tab-list [role="tab"]:hover {
+    background: var(--theme-hover);
+}
+
+.tab-list [role="tab"][aria-selected="true"] {
+    border-bottom-color: var(--links);
+    color: var(--links);
+}
+
+.tab-list [role="tab"]:focus-visible,
+.tab-panel:focus-visible {
+    outline: 2px solid var(--links);
+    outline-offset: 2px;
+}
+
+/* The note of a tab. It stays in the page while closed, because the tab names it as its description. */
+.tab-note {
+    position: absolute;
+    z-index: 10;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: min(34em, 100%);
+    padding: 0.6em 0.8em;
+    border: 1px solid var(--table-border-color);
+    border-radius: 4px;
+    background: var(--bg);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 20%);
+    color: var(--fg);
+    font-size: 0.9em;
+    line-height: 1.45;
+    visibility: hidden;
+}
+
+.tab-note.tab-note-open {
+    visibility: visible;
+}
+
+/* The tab carries the name of the panel, so the heading would repeat it. It keeps a position at the top of the
+   group, because links point at it. */
+.tabs-enhanced {
+    position: relative;
+}
+
+.tabs-enhanced .tab-heading {
+    position: absolute;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+@media print {
+    .tab-list,
+    .tab-note {
+        display: none;
+    }
+
+    .tabs-enhanced .tab-panel[hidden] {
+        display: block !important;
+    }
+
+    .tabs-enhanced .tab-heading {
+        position: static;
+        width: auto;
+        height: auto;
+        margin-block: 1.5em 0.5em;
+        overflow: visible;
+        clip-path: none;
+        white-space: normal;
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Code colors
+
+   `guide.js` marks type names in Rust code. The light themes give types the color of numbers and attributes, so they
+   get their own here. The Tomorrow Night stylesheet behind Coal and Navy has no rule for types or attributes at all.
+   ------------------------------------------------------------------------------------------------------------------ */
+
+.light .hljs-type,
+.rust .hljs-type {
+    color: #00687a;
+}
+
+.coal .hljs-type,
+.navy .hljs-type {
+    color: #f0c674;
+}
+
+.coal .hljs-meta,
+.navy .hljs-meta {
+    color: #de935f;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Logo
+   ------------------------------------------------------------------------------------------------------------------ */
+
+.sidebar-logo {
+    display: block;
+    padding-block: 14px 10px;
+    text-align: center;
+}
+
+.sidebar-logo img {
+    vertical-align: middle;
+}
+
+/* A chapter outside the numbered parts, such as the Introduction, sits at the level of the part titles in the
+   sidebar. mdBook styles it as a chapter inside a part, so it takes the weight and the spacing of a part title
+   here. Such a chapter is the one whose link has no number. */
+#mdbook-sidebar ol.chapter > li.chapter-item:has(> .chapter-link-wrapper > a):not(:has(> * > a > strong)) {
+    margin-block: 5px;
+}
+
+#mdbook-sidebar ol.chapter > li.chapter-item > .chapter-link-wrapper > a:not(:has(> strong)) {
+    font-weight: bold;
+    line-height: 2.2em;
+}
+
+/* The list of a page's headings under its chapter. mdBook puts the space below each entry, so a heading sits tight
+   against its first subheading, and the chapter title against its first heading, while neighbors at one depth
+   stand apart. Here every row carries its own space, so the rhythm is the same at every depth. A title that wraps
+   stays tighter than the gap between two rows. */
+#mdbook-sidebar .on-this-page {
+    margin-block: 0.25em 0.5em;
+}
+
+#mdbook-sidebar .on-this-page li.header-item {
+    margin-block: 0;
+}
+
+#mdbook-sidebar .on-this-page .chapter-link-wrapper > a {
+    padding-block: 0.25em;
+}
+
+.guide-logo {
+    margin-block: 0.5em 0;
+    text-align: center;
+}

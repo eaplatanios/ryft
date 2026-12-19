@@ -1,7 +1,8 @@
 //! Choose how to store the named arrays of a checkpointable.
 //!
-//! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr`
-//! to use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
+//! The default `safetensors` feature provides `SafetensorsFormat` for one file and `IndexedSafetensorsFormat` for
+//! whole arrays grouped into numbered files. Enable `zarr` to use `ZarrFormat`, which splits arrays into chunks
+//! in a Zarr v3 group with one array per parameter.
 //!
 //! Pass a [`ParameterHandler`](crate::ParameterHandler) and an [`ArrayFormat`] to
 //! [`ParameterizedHandler::new`](crate::ParameterizedHandler::new). The resulting handler uses the format for both
@@ -11,12 +12,14 @@
 //! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns an [`ArrayCheckpoint`] that lists the arrays and
 //! reads their contents on demand.
 //!
-//! A distributed save can avoid collecting entire arrays on one process. Each process asks
-//! [`ArrayFormat::shard_writer`] for a writer and fills the ranges it owns. If the format cannot accept these writes,
-//! the processes stage their tiles in temporary files. [`ArrayFormat::write_from_checkpoint`] can then read the tiles
-//! as one checkpoint and stream them into the chosen format.
+//! A distributed save can avoid collecting entire arrays on one process. A [`WholeArrayWriter`] lets each process
+//! stream complete arrays into its own files. Other formats can return a [`ShardWriter`] so processes can fill
+//! the ranges they own. If the format cannot accept these writes, the processes stage their tiles in temporary files.
+//! [`ArrayFormat::write_from_checkpoint`] can then read the tiles as one checkpoint and stream them into the chosen
+//! format.
 
 use std::borrow::Cow;
+use std::io::Write;
 
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
@@ -98,6 +101,13 @@ pub trait ArrayFormat: Send + Sync {
         self.name().to_string()
     }
 
+    /// Returns a writer for formats that group complete arrays into sequential files. When present, distributed
+    /// saves use this writer instead of [`Self::shard_writer`] so a process can stream its own arrays directly.
+    #[inline]
+    fn whole_array_writer(&self) -> Option<&dyn WholeArrayWriter> {
+        None
+    }
+
     /// Opens a writer for this process's share of a new checkpoint. All processes receive the same dense `arrays` in
     /// the same order. Only the primary writes headers and metadata. Wait for every process to open its writer before
     /// calling [`ShardWriter::write_at`].
@@ -107,7 +117,7 @@ pub trait ArrayFormat: Send + Sync {
     /// distinct shard. Edge shards can be smaller. The callback returns [`None`] if there is no such split.
     ///
     /// All processes must agree on whether to use a writer. The default returns `Ok(None)` without writing anything.
-    /// In that case the caller stages all tiles before calling [`Self::write_from_checkpoint`].
+    /// Without either kind of writer the caller stages all tiles before calling [`Self::write_from_checkpoint`].
     ///
     /// # Errors
     ///
@@ -163,6 +173,29 @@ pub trait ArrayFormat: Send + Sync {
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
+}
+
+/// Writes complete arrays to files owned by individual participants in a shared save.
+pub trait WholeArrayWriter {
+    /// Groups arrays by their assigned writer. Each entry in `owners` is the zero-based
+    /// [participant index](MultiprocessingOptions::participant_index) for the corresponding specification. Every
+    /// participant supplies the same format settings, specifications and assignments and calls this function, even
+    /// writers without arrays. An independent writer owns every array at position zero.
+    ///
+    /// Call `stream` once per local array with its specification index and destination. The callback supplies dense
+    /// little-endian bytes in order. Finish all files before publishing any shared index.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from streaming, storage and coordination. A failed write may leave unpublished files.
+    fn write_assigned(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        owners: &[usize],
+        multiprocessing: &MultiprocessingOptions,
+        stream: &mut dyn FnMut(usize, &mut dyn Write) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError>;
 }
 
 /// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].

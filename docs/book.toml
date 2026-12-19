@@ -1,0 +1,34 @@
+[book]
+title = "Ryft"
+description = "Guides for Ryft, a Rust framework for tracing, automatic differentiation and just-in-time compilation."
+language = "en"
+src = "src"
+
+[rust]
+edition = "2024"
+
+[build]
+create-missing = false
+
+# Math is rendered to HTML and MathML while the book builds, so pages need no script to show it. `no-css` keeps the
+# preprocessor from linking a stylesheet on a CDN. The stylesheet and fonts are served from `theme/katex`.
+[preprocessor.katex]
+after = ["links"]
+output = "htmlAndMathml"
+throw-on-error = true
+no-css = true
+
+[output.html]
+site-url = "/ryft/"
+git-repository-url = "https://github.com/eaplatanios/ryft"
+edit-url-template = "https://github.com/eaplatanios/ryft/edit/main/docs/{path}"
+additional-css = ["theme/katex/katex.min.css", "theme/guide.css"]
+
+# `guide.js` turns backend sections into tabs, completes the Rust highlighting and adds the sidebar logo. Pages
+# are complete without it. The favicon and the logos are copied from `assets/logos` when the book is staged.
+additional-js = ["theme/guide.js"]
+
+# The playground cannot resolve Ryft's dependencies, so examples are copied and never run in the browser.
+[output.html.playground]
+runnable = false
+copyable = true

@@ -14,12 +14,12 @@ use ryft_xla::{Array, ArrayShard};
 
 use crate::arrays::{array_byte_count, convert_byte_order_in_place};
 use crate::filesystems::{SHARDS_DIRECTORY_NAME, read_buffer};
-use crate::formats::{validate_chunk, write_chunks};
+use crate::formats::{read_array_range, validate_chunk, write_chunks};
 use crate::memory::{Budget, Reservation};
 use crate::xla::XlaArrayHandler;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath,
-    CheckpointableSaver, Checkpointables, Checkpointer, MultiprocessingOptions, ParameterMetadata,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
+    CheckpointPath, CheckpointableSaver, Checkpointables, Checkpointer, MultiprocessingOptions, ParameterMetadata,
     ParameterizedHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, ShardWriter,
 };
 
@@ -187,7 +187,7 @@ fn plan(
     // own a device without holding an addressable buffer on it, for example after importing a sparse set of shards.
     let mut digest = Sha256::new();
     let threshold = handler.replica_split_threshold();
-    digest.update(to_vec(&(format.distributed_write_key(), threshold)).unwrap());
+    digest.update(to_vec(&(format.distributed_write_key(), threshold, format.whole_array_writer().is_some())).unwrap());
     let plan = ShardPlan::new(context, parameters, chunk_byte_size, multiprocessing, &mut digest);
     let plan = multiprocessing.agree(&format!("prepared:{staging}"), plan, recorder)?;
     let layout = digest.finalize();
@@ -222,20 +222,41 @@ fn write(
     let chunk_byte_size = handler.chunk_byte_size();
     let staging = directory.join(SHARDS_DIRECTORY_NAME);
     let files = TileFiles { checkpoint, directory: &staging };
-    let opened = format.shard_writer(
-        directory,
-        &checkpoint.arrays,
-        &|index| checkpoint.shard_shape(index),
-        multiprocessing.is_primary(),
-    );
+    let whole = format.whole_array_writer();
 
-    let writer = multiprocessing.agree(&format!("opened:{staging}"), opened, recorder)?;
+    // Whole-array writers use the agreed assignments directly. Only range writers need a storage layout vote.
+    let writer = if whole.is_some() {
+        None
+    } else {
+        let opened = format.shard_writer(
+            directory,
+            &checkpoint.arrays,
+            &|index| checkpoint.shard_shape(index),
+            multiprocessing.is_primary(),
+        );
+        multiprocessing.agree(&format!("opened:{staging}"), opened, recorder)?
+    };
 
     // Even with identical format options, different storage capabilities can change the writer's chunk grid.
     let mut digest = Sha256::new();
     digest.update([u8::from(writer.is_some())]);
     let mut staged = Vec::new();
-    for index in 0..checkpoint.arrays.len() {
+    let mut owners = Vec::new();
+    for (index, array) in checkpoint.arrays.iter().enumerate() {
+        if whole.is_some() {
+            let tiles = &checkpoint.tiles[array.name()].1;
+            if let Some(owner) = direct_owner(array, tiles) {
+                owners.push(owner);
+                continue;
+            }
+
+            // Empty arrays need only a header. Spread assembly of split arrays across participants.
+            owners.push(staged.len() % multiprocessing.participant_count());
+            if tiles.is_empty() {
+                continue;
+            }
+        }
+
         if let Some(writer) = &writer {
             let Some(shape) = writer.chunk_shape(index) else { continue };
             digest.update((index as u64).to_le_bytes());
@@ -251,7 +272,7 @@ fn write(
         staged.push(index);
     }
 
-    if multiprocessing.is_shared() {
+    if whole.is_none() && multiprocessing.is_shared() {
         let digest = digest.finalize();
         let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, recorder)?;
         if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
@@ -275,9 +296,38 @@ fn write(
         chunk_byte_size.min(Budget::Write.capacity(context) / 2)
     };
 
-    let written = match writer {
-        Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &files),
-        None => format.write_from_checkpoint(directory, &files, chunk_byte_size, multiprocessing),
+    let written = if let Some(whole) = whole {
+        let specifications = checkpoint.arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        whole.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
+            let array = &checkpoint.arrays[index];
+
+            let mut write = |bytes: &[u8]| {
+                writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(directory, error))
+            };
+
+            if staged.binary_search(&index).is_ok() {
+                return read_array_range(context, &files, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
+                    write(bytes)
+                });
+            }
+
+            for tile in &checkpoint.tiles[array.name()].1 {
+                let source = tile.local.as_ref().ok_or_else(|| CheckpointError::InvalidArgument {
+                    message: format!("this writer does not own array `{}`", array.name()),
+                })?;
+                source.read(context, handler, array, tile.source.clone(), chunk_byte_size, |_, bytes| {
+                    validate_chunk(array.data_type(), bytes)?;
+                    write(bytes)
+                })?;
+            }
+
+            Ok(())
+        })
+    } else {
+        match writer {
+            Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &files),
+            None => format.write_from_checkpoint(directory, &files, chunk_byte_size, multiprocessing),
+        }
     };
 
     multiprocessing.agree(&format!("written:{staging}"), written, recorder)?;
@@ -286,6 +336,23 @@ fn write(
     }
 
     Ok(())
+}
+
+/// Identifies a single writer whose tiles already supply the array in dense row-major order.
+fn direct_owner(array: &ArrayDescriptor, tiles: &[Tile]) -> Option<usize> {
+    let owner = tiles.first()?.owner;
+    let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+    let mut offset = 0;
+    for tile in tiles {
+        if tile.owner != owner
+            || tile.block_bytes != tile.source.len()
+            || tile.global_offset(array.shape(), width, 0) != offset
+        {
+            return None;
+        }
+        offset += tile.source.len();
+    }
+    Some(owner)
 }
 
 /// Global slices in mesh order, before the participants select the replicas that supply each one.
@@ -455,7 +522,7 @@ impl<'o> ShardPlan<'o> {
                     let file = format!("{index}-{}-{owner}", parts.len());
                     let local = replica.local.filter(|_| owner == participant).cloned().map(TileSource::Device);
                     let block_bytes = replica.block_bytes.min(source.len());
-                    parts.push(Tile { file, local, slice, source, block_bytes });
+                    parts.push(Tile { file, owner, local, slice, source, block_bytes });
                     start = end;
                 }
             }
@@ -725,6 +792,9 @@ struct Tile {
     /// Temporary path for this tile's dense row-major, little-endian bytes. Direct writes leave it unused.
     file: String,
 
+    /// Position of the assigned writer among the participants.
+    owner: usize,
+
     /// Local data on the owning process, or [`None`] on every other process.
     local: Option<TileSource>,
 
@@ -948,6 +1018,8 @@ mod tests {
         ParameterizedOptions, ProcessBarrier, PublicationMode,
     };
 
+    #[cfg(feature = "safetensors")]
+    use crate::IndexedSafetensorsFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::SafetensorsFormat;
     #[cfg(feature = "zarr")]
@@ -1382,6 +1454,121 @@ mod tests {
         });
     }
 
+    #[cfg(all(feature = "safetensors", feature = "object-store"))]
+    #[test]
+    fn test_save_indexed_safetensors_object_store() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let values = [vec![1u8; 4], vec![2; 4], (0..10).collect(), (10..20).collect()];
+        let state = values
+            .iter()
+            .map(|bytes| {
+                let vector = ArrayType::new_static(DataType::U8, [bytes.len()]);
+                Array::from_host_buffer(&session, vector, mesh.clone(), None, bytes).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let root = test_object_store_root();
+        let format = IndexedSafetensorsFormat::new();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |index, path: &CheckpointPath, threshold| {
+            let handler = XlaArrayHandler::new(&session, mesh.clone()).with_replica_split_threshold(threshold);
+            let (send, reports) = sync_channel(1);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(format)))
+                .with_multiprocessing_options(participants(index, &barrier))
+                .with_memory_limits(MemoryLimits::new().with_read_bytes(2).with_write_bytes(32).with_transfer_bytes(3))
+                .with_statistics_reporter(move |report| {
+                    send.send((report.temporary_bytes_written(), report.bytes_written(), report.peak_reserved_bytes()))
+                        .unwrap();
+                });
+            context.save(path, &state, &SaveOptions::new()).unwrap();
+            reports.try_recv().unwrap()
+        };
+
+        for (threshold, temporary) in [(None, 0), (Some(8), 10)] {
+            let path = root.join(format!("staged-{temporary}"));
+            let (first, second) = thread::scope(|scope| {
+                let primary = scope.spawn(|| run(1, &path, threshold));
+                let second = run(3, &path, threshold);
+                (primary.join().unwrap(), second)
+            });
+            // Each process writes a final object. Only the two ten-byte arrays need staging when split.
+            assert_eq!((first.0, second.0), (temporary, temporary));
+            assert!(first.2 <= 32 && second.2 <= 32);
+            let entry = path.join("state");
+            let peer = entry.join("model-00002-of-00002.safetensors");
+            assert_eq!(second.1, peer.size().unwrap() + temporary);
+            assert_eq!(entry.join(SHARDS_DIRECTORY_NAME).exists(), Ok(false));
+            let restored = format.open(&entry).unwrap();
+            for (index, bytes) in values.iter().enumerate() {
+                assert_eq!(restored.read(&format!("$[{index}]")), Ok(HostArray::vector(bytes.clone()).unwrap()));
+            }
+        }
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_save_indexed_safetensors_local_tiles() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let matrix = ArrayType::new_static(DataType::U8, [4, 4]);
+        let bytes = (0u8..16).collect::<Vec<_>>();
+        let root = tempfile::tempdir().unwrap();
+        let format = IndexedSafetensorsFormat::new();
+        for (axis, temporary) in [(0, 0), (1, 16)] {
+            let mut dimensions = vec![ShardingDimension::replicated(); 2];
+            dimensions[axis] = ShardingDimension::sharded(["x"]);
+            let sharding = Sharding::new(mesh.logical_mesh().clone(), dimensions).unwrap();
+            let array =
+                Array::from_host_buffer(&session, matrix.clone(), mesh.clone(), Some(sharding), &bytes).unwrap();
+            let handler = XlaArrayHandler::new(&session, mesh.clone());
+            let (send, reports) = sync_channel(4);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(format)))
+                .with_publication_mode(PublicationMode::CommitFile)
+                .with_memory_limits(MemoryLimits::new().with_read_bytes(3).with_write_bytes(32).with_transfer_bytes(2))
+                .with_statistics_reporter(move |report| send.send(report.temporary_bytes_written()).unwrap());
+            let mut writer =
+                Checkpointer::new(root.path().join(format!("axis-{axis}")), context, CheckpointerOptions::new())
+                    .unwrap();
+            assert_eq!(writer.save_staged_async(1, &array, SaveOptions::new(), |_, _| 1), Ok(true));
+            assert_eq!(writer.wait(), Ok(()));
+            // Rows concatenate directly. Column shards must be interleaved before streaming the final file.
+            assert_eq!(reports.try_recv(), Ok(temporary));
+            let restored = writer.load(None, matrix.clone()).unwrap();
+            assert_eq!(restored.copy_to_host(), Ok(HostArray::matrix(4, 4, bytes.clone()).unwrap()));
+        }
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_save_indexed_safetensors_disagreement() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh.clone());
+        let array = Array::from_host_buffer(&session, ArrayType::scalar(DataType::U8), mesh, None, [1]).unwrap();
+        let parameters = [(ParameterMetadata::new(ParameterPath::root(), DataType::U8, []), &array)];
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let run = |index| {
+            let format = IndexedSafetensorsFormat::new().with_shard_byte_size(index as u64);
+            save(&directory, &format, &parameters, &handler, &participants(index, &barrier))
+        };
+        let error = CheckpointError::InvalidArgument {
+            message: format!("processes disagree on the shards or storage layout for `{directory}`"),
+        };
+        thread::scope(|scope| {
+            let primary = scope.spawn(|| run(1));
+            assert_eq!(run(3), Err(error.clone()));
+            assert_eq!(primary.join().unwrap(), Err(error));
+        });
+        assert_eq!(directory.list().unwrap(), Vec::<String>::new());
+    }
+
     #[cfg(feature = "zarr")]
     #[test]
     fn test_save_sharded_zarr() {
@@ -1460,6 +1647,7 @@ mod tests {
                 .iter()
                 .map(|slice| Tile {
                     file: "tile".to_string(),
+                    owner: 0,
                     local: None,
                     slice: slice.to_vec(),
                     source: 0..slice[0].len() * slice[1].len() * 2,
@@ -1485,6 +1673,7 @@ mod tests {
     fn test_sharded_checkpoint_aligned() {
         let tiles = vec![Tile {
             file: "tile".to_string(),
+            owner: 0,
             local: None,
             slice: vec![0..4, 0..4],
             source: 0..16,
@@ -1505,6 +1694,7 @@ mod tests {
         let array = ArrayDescriptor::new("weights", DataType::U16, [2, 3, 4], 0..48);
         let tile = Tile {
             file: "tile".to_string(),
+            owner: 0,
             local: None,
             slice: vec![0..2, 1..3, 1..3],
             source: 0..16,

@@ -172,10 +172,11 @@
 //! logical mesh. Choose a new sharding when the axes change. Its platform features (e.g., `cuda-13` and `mps`) are
 //! available under the same names and enable `xla`.
 //!
-//! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
-//! the `zarr` feature, `ZarrFormat` stores a group of Zarr v3 arrays. Choose a chunk shape for each parameter to match
-//! the slices you read. Group several chunks in one indexed storage shard to reduce the number of files. The `zstd`
-//! feature enables `ZarrFormat::with_zstd` for independently compressed chunks.
+//! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure.
+//! `IndexedSafetensorsFormat` groups arrays by writer and file size. With the `zarr` feature, `ZarrFormat` stores
+//! a group of Zarr v3 arrays. Choose a chunk shape for each parameter to match the slices you read. Group several
+//! chunks in one indexed storage shard to reduce the number of files. The `zstd` feature enables
+//! `ZarrFormat::with_zstd` for independently compressed chunks.
 //!
 //! If several processes save one model together, give each process its role through
 //! [`MultiprocessingOptions`] and use a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Select the
@@ -251,7 +252,7 @@ pub use filesystems::{
     CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSystem,
     SeekableFileWriter, StorageLocation,
 };
-pub use formats::{ArrayFormat, ShardWriter};
+pub use formats::{ArrayFormat, ShardWriter, WholeArrayWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
     JsonHandler, ParameterHandler, ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
@@ -280,7 +281,8 @@ pub use synchronization::{AsyncResponse, Cancellation};
 
 #[cfg(feature = "safetensors")]
 pub use safetensors::{
-    IndexedSafetensorsCheckpoint, SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors,
+    IndexedSafetensorsCheckpoint, IndexedSafetensorsFormat, SafetensorsCheckpoint, SafetensorsFormat,
+    stream_safetensors, write_safetensors,
 };
 
 #[cfg(feature = "object-store")]
