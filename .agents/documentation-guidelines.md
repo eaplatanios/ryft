@@ -88,6 +88,11 @@ Keep runnable examples easy to copy. Distinguish complete programs from excerpts
 concept where the reader encounters it and explain what they should observe. Leave self-explanatory Rust statements
 uncommented. Verify examples with their stated dependencies and features. Report any environment you could not check.
 
+The book under `docs/` shows 86 columns of code. Format the programs in `docs/examples` to 80 columns and wrap their
+comments by hand, so that no block scrolls sideways. Keep diagrams and dependency entries within 86 columns. Offer
+backend choices as a tab group. [`docs/tools/USAGE.md`](../docs/tools/USAGE.md) gives the commands, and its checks
+enforce both limits.
+
 ## Rustdoc
 
 ### Modules and Functions

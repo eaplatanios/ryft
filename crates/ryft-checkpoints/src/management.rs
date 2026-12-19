@@ -1514,10 +1514,16 @@ impl<H> Checkpointer<H> {
         S: 'static + Send,
     {
         let context = self.shared_context();
-        self.start_save(step, options, None, prepare, move |state, path, options| {
-            let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
-            context.save_entries(path, &entries, options)
-        })
+        self.start_save(
+            step,
+            options,
+            None,
+            |_| prepare(),
+            move |state, path, options| {
+                let entries = Checkpointables::new().with(STATE_CHECKPOINTABLE_NAME, context.handler(), &state);
+                context.save_entries(path, &entries, options)
+            },
+        )
     }
 
     /// Moves the named values and their handlers to one worker. The same decisions, provisional history and reader
@@ -1539,7 +1545,7 @@ impl<H> Checkpointer<H> {
             step,
             options,
             None,
-            || Ok(checkpointables),
+            |_| Ok(checkpointables),
             move |checkpointables, path, options| context.save_entries(path, &checkpointables.borrow(), options),
         )
     }
@@ -1951,7 +1957,7 @@ impl<H> Checkpointer<H> {
         step: u64,
         options: SaveOptions,
         selected: Option<CheckpointPath>,
-        prepare: impl FnOnce() -> Result<T, CheckpointError>,
+        prepare: impl FnOnce(&CheckpointPath) -> Result<T, CheckpointError>,
         save: impl 'static + Send + FnOnce(T, CheckpointPath, &SaveOptions) -> Result<(), CheckpointError>,
     ) -> Result<bool, CheckpointError> {
         let context = self.context.clone();
@@ -1962,7 +1968,7 @@ impl<H> Checkpointer<H> {
                 return Ok(false);
             };
 
-            let state = prepare();
+            let state = prepare(&path.clone().with_context(operation_context));
             let provisional = StepMetadata::new(step, path.clone(), timestamp_nanoseconds())
                 .with_custom_metadata(options.custom_metadata().clone())
                 .with_metrics(options.metrics().cloned());
@@ -3920,7 +3926,7 @@ mod tests {
                         1,
                         SaveOptions::new(),
                         None,
-                        || Ok(()),
+                        |_| Ok(()),
                         |(), _, _| Err(CheckpointError::Canceled),
                     );
                     assert_eq!(failed, Ok(true));

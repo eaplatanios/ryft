@@ -49,8 +49,8 @@ mod shards;
 /// When you pass a clone of the training state to a background save, the worker shares the arrays' device buffers.
 /// Ryft skips [buffer donation](ryft_xla::CompilationOptions::with_donation_flags) for arrays whose buffers are still
 /// shared. The next step may need fresh buffers for its outputs, increasing peak device memory usage. To release the
-/// shared buffers before that step, [stage selected arrays](Self::stage_for_save) before submitting the save, wait for
-/// the save to finish or save synchronously.
+/// shared buffers before that step, use [`Checkpointer::save_staged_async`](crate::Checkpointer::save_staged_async)
+/// or [stage a standalone snapshot](Self::stage_for_save). You can also wait for the save or save synchronously.
 ///
 /// # Restoring Arrays
 ///
@@ -258,8 +258,9 @@ impl XlaArrayHandler {
     /// Copies high-priority parameters to host memory before an asynchronous save. Pass a clone of the training state,
     /// then move the returned structure into [`Context::save_async`](crate::Context::save_async). The caller waits for
     /// each selected copy. Replacing that parameter drops the clone of its device buffers immediately, so the next
-    /// training step can donate them if no other aliases remain. For a managed save, stage inside the closure of
-    /// [`Checkpointer::save_async_with`](crate::Checkpointer::save_async_with) to avoid copies on skipped steps.
+    /// training step can donate them if no other aliases remain. For a managed save, use
+    /// [`Checkpointer::save_staged_async`](crate::Checkpointer::save_staged_async) to copy only
+    /// assigned tiles on accepted steps and keep the host buffers charged to the write budget.
     ///
     /// Larger scores go first. Ties follow parameter order and a zero score skips staging. Each parameter keeps its
     /// sharding. Its local shards, including replicas, must fit in one [chunk](Self::chunk_byte_size) and in the

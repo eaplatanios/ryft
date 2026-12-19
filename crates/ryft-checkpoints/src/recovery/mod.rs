@@ -498,7 +498,7 @@ impl<H> MultiTierCheckpointer<H> {
                     step,
                     options.clone(),
                     selected,
-                    || Ok(snapshot),
+                    |_| Ok(snapshot),
                     move |snapshot, path, options| snapshot.promote(&context, path, options),
                 )?;
 
@@ -742,7 +742,7 @@ impl<H> MultiTierCheckpointer<H> {
             step,
             options,
             selected,
-            || Ok(values),
+            |_| Ok(values),
             move |values, path, options| {
                 if local {
                     let staged = settings.stage(&context, step, &borrow(&values), options, path.context(), &cleaned)?;

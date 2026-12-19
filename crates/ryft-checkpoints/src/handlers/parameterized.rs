@@ -404,14 +404,13 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
         &self.options
     }
 
-    /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
-    pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
+    /// Resolves names and static shapes and checks that peers can enter the handler's collectives together.
+    pub(crate) fn prepare_save<'o, T: Parameterized<H::Parameter>>(
         &self,
         directory: &CheckpointPath,
-        checkpointable: &T,
+        checkpointable: &'o T,
         multiprocessing: &MultiprocessingOptions,
-        format: &dyn ArrayFormat,
-    ) -> Result<(), CheckpointError> {
+    ) -> Result<(Vec<(ParameterMetadata, &'o H::Parameter)>, Vec<ArraySpecification>), CheckpointError> {
         let prepared = (|| {
             // Resolve all names and types before converting any parameter so the format can write its header first.
             let named_parameters = checkpointable.named_parameters();
@@ -449,7 +448,7 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
 
         // Peers must agree before entering a handler that can perform its own collective operations.
         let context = directory.context();
-        let (parameters, specifications) = if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
+        if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
             let recorder = context.recorder();
             let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared, recorder)?;
 
@@ -461,11 +460,23 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
                     message: format!("writers use different parameter handlers for `{directory}`"),
                 });
             }
-            prepared
-        } else {
-            prepared?
-        };
 
+            Ok(prepared)
+        } else {
+            prepared
+        }
+    }
+
+    /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
+    pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
+        &self,
+        directory: &CheckpointPath,
+        checkpointable: &T,
+        multiprocessing: &MultiprocessingOptions,
+        format: &dyn ArrayFormat,
+    ) -> Result<(), CheckpointError> {
+        let context = directory.context();
+        let (parameters, specifications) = self.prepare_save(directory, checkpointable, multiprocessing)?;
         let written = self.parameter_handler.save_shards(directory, format, &parameters, multiprocessing)?;
         if !multiprocessing.is_primary() {
             return Ok(());

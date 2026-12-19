@@ -214,41 +214,36 @@ can request buffer donation so XLA can reuse input buffers for its outputs. Ryft
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
 memory usage.
 
-To release selected device buffers before submitting a save, stage a clone with the context's `XlaArrayHandler`. This
-excerpt assumes a context like the one in [Changing Shapes and Placement](#changing-shapes-and-placement), an XLA
-training state, a fresh `destination` path and an application function `will_donate` that selects parameters for the
-next update.
+For a managed XLA save, borrow the training state and give higher scores to parameters you want to donate first.
+The following example uses the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement)
+and a function `will_donate` that selects parameters for the next update:
 
 ```rust
 use ryft::checkpoints::SaveOptions;
 
-let arrays = context.handler().parameter_handler();
-let snapshot = arrays.stage_for_save(state.clone(), context.memory_limits(), |path, _| {
-    if will_donate(path) { 1 } else { 0 }
+let started = checkpointer.save_staged_async(step, &state, SaveOptions::new(), |path, _| {
+    usize::from(will_donate(path))
 })?;
-let mut response = context.save_async(&destination, snapshot, SaveOptions::new())?;
 
-// Start the next update here. Check that the save succeeded before using the checkpoint.
-response.result(None)?;
+// Start the next update here. Collect any background error before using the checkpoint.
+if started {
+    checkpointer.wait()?;
+}
 ```
 
-For a managed save, pass a closure to `checkpointer.save_async_with` so that skipped steps avoid cloning and staging.
-The closure runs on the calling thread after the destination check. For example, with the same XLA context as above,
-offer the current training step as follows:
+Every writer offers the same step with `save_staged_async`. A skipped step does no staging. For an accepted step, the
+callers agree on tile ownership before downloading data. Each caller copies only its assigned pieces, even when several
+devices hold the same values. Ties follow parameter order. A zero score leaves that parameter's downloads to the worker.
 
-```rust
-let arrays = context.handler().parameter_handler();
-let started = checkpointer.save_async_with(step, SaveOptions::new(), || {
-    arrays.stage_for_save(state.clone(), context.memory_limits(), |path, _| usize::from(will_donate(path)))
-})?;
-```
+Retained host tiles share up to half of a finite write budget across saves. The rest stays available for downloads,
+encoding and storage. For example, with a 64 MiB write limit, up to 32 MiB can stay staged while the worker writes.
+The transfer limit applies to each download and can be smaller than a tile. Allow enough working space for the format,
+including complete arrays if the format assembles them in memory. With an unlimited write budget, all selected tiles
+can stay in host memory. The worker shares device buffers for parameters whose local tiles could not be staged.
 
-Staging blocks the caller while it copies the selected parameters to host memory. Higher scores go first and zero skips
-the parameter. Each parameter's local shards must fit the handler's transfer size. Together, the staged copies must fit
-the configured write and transfer limits. Each copy releases its reservation when the snapshot takes ownership. Allow
-memory for the retained snapshot in addition to the worker's temporary buffers. Parameters that do not fit or have no
-supported host placement keep sharing their device buffers. Staging happens before distributed assignment, so it can
-copy replicas that the save would otherwise skip.
+For a standalone `context.save_async`, `XlaArrayHandler::stage_for_save` creates a caller-owned snapshot that preserves
+the local replicas and sharding. Each selected parameter must fit in one transfer and have a supported host placement.
+Budget separately for that snapshot because the helper releases its reservations when it returns.
 
 `XlaArrayHandler::with_pinned_staging(true)` requests pinned host memory. During a streamed save, Ryft reuses one
 download buffer per tile and falls back to ordinary host memory if the device cannot register it for direct access. Even
