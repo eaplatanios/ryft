@@ -1,0 +1,10 @@
+length  bound    exact   padded  bucketed
+     3      4   4.3333   4.3333    4.3333
+     4      4   2.2500   2.2500    2.2500
+     5      8   1.6000   1.6000    1.6000
+     6      8   4.3333   4.3333    4.3333
+     7      8  10.0000  10.0000   10.0000
+     8      8   4.0000   4.0000    4.0000
+exact     misses = 6, hits = 0
+padded    misses = 2, hits = 4
+bucketed  misses = 2, hits = 4

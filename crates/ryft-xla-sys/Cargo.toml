@@ -50,24 +50,30 @@ default = []
 triton = []
 
 # Includes support for the [PJRT](https://openxla.org/xla/pjrt) [CUDA 12](https://docs.nvidia.com/cuda/) plugin that
-# enables using CUDA-supported accelerators. Note that if an appropriate `pjrt-plugin` archive is not found at the
-# location specified by the `PJRT_PLUGIN_CUDA_12_LIB` environment variable, then an attempt will be made to build it
-# from source using Bazel. However, this is not supported when using `cargo vendor` because it requires having access
-# to the internet during the build process.
+# enables using CUDA-supported accelerators. When the `PJRT_PLUGIN_CUDA_12_LIB` environment variable is set, the build
+# uses the plugin archive, directory or library that it names and does not fall back to anything else, even if that path
+# does not exist. Otherwise, the build uses the extracted plugin in the local cache, then a precompiled archive that it
+# downloads and verifies, and finally builds the plugin from source on Linux using Bazel when no precompiled archive
+# exists for the target or the download fails. Building from source is not supported when using `cargo vendor` because
+# it requires having access to the internet during the build process.
 cuda-12 = []
 
 # Includes support for the [PJRT](https://openxla.org/xla/pjrt) [CUDA 13](https://docs.nvidia.com/cuda/) plugin that
-# enables using CUDA-supported accelerators. Note that if an appropriate `pjrt-plugin` archive is not found at the
-# location specified by the `PJRT_PLUGIN_CUDA_13_LIB` environment variable, then an attempt will be made to build it
-# from source using Bazel. However, this is not supported when using `cargo vendor` because it requires having access
-# to the internet during the build process.
+# enables using CUDA-supported accelerators. When the `PJRT_PLUGIN_CUDA_13_LIB` environment variable is set, the build
+# uses the plugin archive, directory or library that it names and does not fall back to anything else, even if that path
+# does not exist. Otherwise, the build uses the extracted plugin in the local cache, then a precompiled archive that it
+# downloads and verifies, and finally builds the plugin from source on Linux using Bazel when no precompiled archive
+# exists for the target or the download fails. Building from source is not supported when using `cargo vendor` because
+# it requires having access to the internet during the build process.
 cuda-13 = []
 
 # Includes support for the [PJRT](https://openxla.org/xla/pjrt) [ROCm 10](https://rocm.docs.amd.com/) plugin that
-# enables using ROCm-supported accelerators. Note that if an appropriate `pjrt-plugin` archive is not found at the
-# location specified by the `PJRT_PLUGIN_ROCM_10_LIB` environment variable, then an attempt will be made to build it
-# from source using Bazel. However, this is not supported when using `cargo vendor` because it requires having access
-# to the internet during the build process.
+# enables using ROCm-supported accelerators. When the `PJRT_PLUGIN_ROCM_10_LIB` environment variable is set, the build
+# uses the plugin archive, directory or library that it names and does not fall back to anything else, even if that path
+# does not exist. Otherwise, the build uses the extracted plugin in the local cache, then a precompiled archive that it
+# downloads and verifies, and finally builds the plugin from source on Linux using Bazel when no precompiled archive
+# exists for the target or the download fails. Building from source is not supported when using `cargo vendor` because
+# it requires having access to the internet during the build process.
 rocm-10 = []
 
 # Includes support for the [PJRT](https://openxla.org/xla/pjrt) [TPU](https://cloud.google.com/tpu) plugin that enables

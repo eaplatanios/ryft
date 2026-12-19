@@ -61,7 +61,7 @@ use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::control_flow::select::Select;
 use crate::operations::differentiation::stop_gradient::StopGradient;
 use crate::operations::exponential::Logistic;
-use crate::operations::extrema::Max;
+use crate::operations::extrema::Maximum;
 use crate::operations::{Accuracy, Capability};
 use crate::programs::{MaybeZero, ProgramError, Type, Typed, Value};
 
@@ -308,7 +308,7 @@ impl_differentiable_operation! {
             + Div
             + Abs
             + Atan2
-            + Max
+            + Maximum
             + Compare
             + Select
             + StopGradient
@@ -348,7 +348,7 @@ impl_differentiable_operation! {
                 // The scale cancels algebraically, so stopping its gradient preserves higher derivatives without
                 // differentiating the nonsmooth maximum. Keep the original zero/infinity/NaN behavior by using
                 // a unit scale when normalization would itself be undefined.
-                let scale = x_primal.abs()?.max(&y_primal.abs()?)?.stop_gradient()?;
+                let scale = x_primal.abs()?.maximum(&y_primal.abs()?)?.stop_gradient()?;
                 let zero = scale.zero_like()?;
                 let one = scale.one_like()?;
                 let finite = scale.sub(&scale)?.compare(&zero, ComparisonDirection::Equal)?;

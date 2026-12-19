@@ -454,6 +454,7 @@ impl Client<'_> {
             }
         }
 
+        let extension = self.api().cross_host_transfers_extension()?;
         let ranks = dimensions.iter().map(|dimensions| dimensions.as_ptr()).collect::<Vec<_>>();
         let mut dimensions = dimensions.iter().map(|dimensions| dimensions.len()).collect::<Vec<_>>();
         let mut element_types = element_types.iter().map(|r#type| unsafe { r#type.to_c_api() }).collect::<Vec<_>>();
@@ -465,7 +466,6 @@ impl Client<'_> {
             notifier: Some(notifier_callback::<F>),
         };
 
-        let extension = self.api().cross_host_transfers_extension()?;
         invoke_pjrt_api_error_fn!(
             @extension ffi::PJRT_CrossHostTransfers_Extension => extension,
             PJRT_Transfers_PJRT_Client_MakeCrossHostReceiveBuffers,
@@ -1026,7 +1026,23 @@ mod tests {
                     ));
                 }
                 _ => {
-                    assert!(matches!(client.cross_host_transfers_extension(), Err(Error::Unimplemented { .. })));
+                    let device = client.addressable_devices().unwrap().remove(0);
+                    let state = std::sync::Arc::new(());
+                    let captured = state.clone();
+                    assert!(matches!(
+                        client.make_cross_host_receive_buffers(
+                            &[BufferType::U8],
+                            &[&[1]],
+                            &device,
+                            move |_, _, _| {
+                                // A dispatched callback would release the capture on completion.
+                                drop(captured);
+                            },
+                            false,
+                        ),
+                        Err(Error::Unimplemented { .. }),
+                    ));
+                    assert_eq!(std::sync::Arc::strong_count(&state), 1);
                 }
             }
         });

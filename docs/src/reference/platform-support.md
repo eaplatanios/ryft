@@ -1,0 +1,155 @@
+# Platform Support
+
+This page records which combinations of operating system, processor, XLA platform and kernel compiler have run Ryft
+programs, and what each run showed. Every cell has one of four outcomes:
+
+- **passed**: a program ran on that combination, completed and passed its assertions, and its output or the platform's
+  own log shows that it ran on the stated platform and devices.
+- **failed**: such a run did not complete or did not pass its assertions.
+- **untested**: no run is recorded. The combination may work, but nothing here shows that it does.
+- **unsupported**: Ryft refuses the combination by design, and the cell names the diagnostic or the limitation.
+
+A skipped test, a test count of zero or a fallback to another code path does not count as a pass. That matters for
+XLA, because `Session::new()` uses the CPU without an error when an accelerator plugin fails to load. A Cargo feature,
+a published native archive or a job in the repository's CI is not evidence either, so this page lists them separately
+from the runs. Each **passed** cell names its evidence, which [Evidence](#evidence) describes.
+
+## Checking Your Own Machine
+
+To find out where your own program runs, read the platform and the devices of its session, as
+[Sessions and Platforms](../xla/sessions-and-platforms.md) shows, and request an accelerator explicitly with
+`Session::builder().platform(...)`, so that a plugin that fails to load becomes an error. Before the first run on an
+accelerator, make the three checks of [Accelerator Plugins](../getting-started/installation.md#accelerator-plugins)
+in Installation. On the DGX Spark below, `Session::new()` chose the CPU while the CUDA 13.4 runtime libraries were
+missing from the loader's search path. The explicit request failed with a plugin loading error that named
+`libnvrtc-builtins.so.13.4`, and `ldd` listed the same file. The system's CUDA 13.0 toolkit alone did not satisfy the
+plugin.
+
+## XLA Platforms
+
+The first row is the Reference backend, the built-in `Array`, which needs no native code. The other rows use the XLA
+backend. "Published native files" names what the build script of `ryft-xla-sys` downloads for that row, and the
+[native library README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#precompiled-artifacts-and-supported-platforms)
+lists their runtime requirements. Kernel launches have their own table in [Kernel Compilers](#kernel-compilers).
+
+| Target | Platform | `ryft` features | Published native files | Build | Eager | Compiled | Sharding | Prints and assertions | Profiling |
+|---|---|---|---|---|---|---|---|---|---|
+| macOS `aarch64`, Linux `aarch64` | Reference | `default-features = false` | None needed | **passed** (M1, S1) | **passed** (M1, S1) | **unsupported** (A1) | **unsupported** (A1) | **untested** | **unsupported** (A1) |
+| macOS `aarch64` | CPU | `xla` | CPU archive | **passed** (M2) | **passed** (M2) | **passed** (M2) | **passed** (M3), across processes **unsupported** (M4) | **passed** (M5) | **unsupported** (M6) |
+| Linux `aarch64` | CPU | `xla` | CPU archive | **passed** (S1) | **passed** (S1) | **passed** (S1) | **untested** | **untested** | **unsupported** (M6) |
+| Linux `x86_64` | CPU | `xla` | CPU archive | **untested** (C1) | **untested** (C1) | **untested** (C1) | **untested** (C1) | **untested** (C1) | **unsupported** (M6) |
+| Windows `x86_64` | CPU | `xla` | CPU archive | **untested** (C2) | **untested** | **untested** | **untested** | **untested** | **unsupported** (M6) |
+| macOS `x86_64`, Windows `aarch64` | CPU | `xla` | None, so the build script tries a Bazel source build | **untested** | **untested** | **untested** | **untested** | **untested** | **unsupported** (M6) |
+| Linux `aarch64` | CUDA, NVIDIA GB10 | `cuda-13` | CPU archive and CUDA 13 plugin | **passed** (S2) | **passed** (S2) | **passed** (S2) | **untested** (S2) | **untested** | **passed** (S7) |
+| Linux `aarch64` | CUDA | `cuda-12` | CPU archive and CUDA 12 plugin | **untested** | **untested** | **untested** | **untested** | **untested** | **untested** |
+| Linux `x86_64` | CUDA | `cuda-12` or `cuda-13` | CPU archive and the matching plugin | **untested** | **untested** | **untested** | **untested** | **untested** | **untested** |
+| Linux `x86_64` | ROCm | `rocm-10` | CPU archive and ROCm 10 plugin | **untested** | **untested** | **untested** | **untested** | **untested** | **untested** |
+| Linux `aarch64` | ROCm | `rocm-10` | None, so the build script tries a Bazel source build | **untested** | **untested** | **untested** | **untested** | **untested** | **untested** |
+| Linux `x86_64` | TPU | `tpu` | CPU archive and Google's `libtpu` wheel | **untested** | **untested** | **untested** | **untested** | **untested** (A3) | **unsupported** (M6) |
+| Linux `x86_64` | Neuron | `neuron` | CPU archive and Amazon's `libneuronxla` wheel | **untested** | **untested** | **untested** | **untested** | **untested** (A3) | **unsupported** (M6) |
+| macOS `aarch64` | Metal | `metal` | CPU archive and Apple's `jax-metal` wheel | **untested** | **untested** | **untested** | **untested** | **unsupported** (A2) | **unsupported** (M6) |
+| macOS `aarch64` | MPS | `mps` | CPU archive and the `jax-mps` wheel | **untested** | **untested** | **untested** | **unsupported** (A4) | **unsupported** (A2) | **unsupported** (M6) |
+
+"Eager" means XLA operations dispatched one at a time from ordinary Rust code, as in [Eager
+Execution](../xla/eager-execution.md). "Compiled" means a function compiled with `jit` and called again. "Sharding"
+means arrays placed across several devices of one process, as in [Meshes and Sharded
+Arrays](../sharding/meshes-and-sharded-arrays.md). "Prints and assertions" are the host callbacks of
+[Debugging](../xla/debugging.md). "Profiling" is the collection of runtime profiles in [Profile-Guided
+Optimization](../xla/profile-guided-optimization.md).
+
+No run on ROCm, TPU, Neuron, Metal, MPS, Windows or Linux `x86_64` is available for this page. The DGX Spark has one
+GPU, so nothing that needs two GPUs ran: sharding across GPUs, the two GPU collectives of `ryft-cuda` and the GPU
+version of [Multiple Processes](../sharding/multiple-processes.md). The program of [Buffers and Data
+Transfers](../arrays/buffers-and-data-transfers.md) copies an array to a second device. Its first run on the GB10
+failed with `index out of bounds: the len is 1 but the index is 1`. The program now uses the first device when there
+is no second one, and its second run passed, with every array on device 0 (S8).
+
+The expected outputs in the guide come from CPU runs. Results on other platforms can differ even when a check passes.
+For example, on the GB10 the gradients in [Rematerialization](../differentiation/rematerialization.md) differed from the
+eager gradient in the last place in one run and matched the CPU output in five later runs (S8).
+
+## Kernel Compilers
+
+A kernel runs on a device only after a kernel compiler admits it for a target, lowers it and compiles it, and a launch
+path runs the result. The host interpreter of [The Kernel Language](../kernels/kernel-language.md) needs none of that
+and is the result each device run is compared with. A target is a CUDA compute capability or an AMD processor.
+
+| Compiler | Target | Admission and lowering on the host | Native compilation | Launch on the device |
+|---|---|---|---|---|
+| Host interpreter | macOS `aarch64`, Linux `aarch64` | Not needed | Not needed | **passed** on the host (M1, S1) |
+| Any compiler | The XLA CPU platform | **unsupported** (M7) | **unsupported** (M7) | **unsupported** (M7) |
+| cuTile | CUDA `12.1` (`sm_121`) | **passed** (M7) | **passed** (S4) | **passed** on the GB10 (S4) |
+| cuTile | Other admitted CUDA targets, from `8.0` through `12.0` | **untested** | **untested** | **untested** |
+| cuTile | CUDA `7.5` | **unsupported** (M7) | **unsupported** | **unsupported** |
+| Triton | CUDA `12.1` | **passed** (M7) | **passed** with the Linux CUDA 13 archive (S5), **unsupported** with the CPU archive (M7, S5) | **passed** on the GB10 (S5) |
+| Triton | CUDA `8.0` and `10.0` | **untested** | **untested** | **untested** |
+| Triton | Other CUDA targets, such as `9.0` | **unsupported** (M7) | **unsupported** | **unsupported** |
+| Triton | AMD `gfx90a` and `gfx942` | **untested** | **untested** | **untested** |
+| Mosaic GPU (experimental) | CUDA `12.1` | **passed** (M7) | **passed** at launch (S6) | **passed** on the GB10 (S6) |
+| Mosaic GPU (experimental) | CUDA `10.0` | **passed** (M7) | **untested** | **untested** |
+| Mosaic GPU (experimental) | Tensor memory kernels on CUDA `12.1` | **unsupported** (M7) | **unsupported** | **unsupported** |
+| Mosaic GPU (experimental) | CUDA `8.0` | **unsupported** (M7) | **unsupported** | **unsupported** |
+| Mosaic TPU | TPU | **unsupported** (A5) | **unsupported** (A5) | **unsupported** (A5) |
+| Precompiled HSACO through `ryft-rocm` | AMD GPUs | Not needed | Not needed | **untested** |
+
+Mosaic GPU is experimental regardless of these results, because its upstream interface can still change, as
+[Mosaic GPU](../kernels/mosaic-gpu.md) explains. It compiles the kernel inside the CUDA PJRT plugin when the program
+first runs, so its native compilation and launch share one piece of evidence. A device cell passes only if the device
+result matched the interpreter and the program that XLA ran contained the kernel. A derivative that a pure fallback
+computes, as in [Using Kernels in Programs](../kernels/using-kernels-in-programs.md), does not count.
+
+## Evidence
+
+The Mac runs used commit `b56865788`. The DGX Spark runs used four commits, `34340a913` for the first runs, then
+`2daf8f07d` and `b56865788`, and `702f45c11` for the last runs, including the second run of `session-platform` in S2.
+Every run had uncommitted changes in the working tree, and all of them took place on 2026-12-19 (UTC). Both machines
+used Rust 1.100.1 and the XLA revision `81e0dbf11b26` that `ryft-xla-sys` pins. A change to the implementation, a native
+archive, a plugin, a driver or a compiler invalidates the affected cells.
+
+The Mac is an Apple M5 Max with macOS 27.2. It linked `ryft-xla-sys-macos-arm64-cpu.tar.gz` with the SHA-256 digest
+`4a0c8bfc…9316c` that the build script records. Its runs used the guide's own checker from a checkout, for example:
+
+```sh
+cargo run --locked -p ryft-docs -- check xla-cpu --case energy-compiled
+```
+
+The DGX Spark runs Ubuntu on `aarch64` with one NVIDIA GB10 of compute capability 12.1 and driver 580.173.02. It
+linked `ryft-xla-sys-linux-arm64-cpu.tar.gz`, for CUDA also `pjrt-plugin-linux-arm64-cuda-13.tar.gz` and for Triton
+`ryft-xla-sys-linux-arm64-cuda-13.tar.gz`, each with the digest that the build script records. The CUDA plugin loaded
+with the CUDA 13.4 runtime, cuDNN 9.29 and NCCL 2.32.7 from NVIDIA's Python packages on `LD_LIBRARY_PATH`, and XLA
+reported `NVIDIA GB10, Compute Capability 12.1a` with runtime 13.4.0. cuTile used `tileiras` 13.3.36 through
+`RYFT_CUTILE_TILEIRAS`. Device cases ran with the checker's `--run-environment-required` option. A CPU case ran on
+CUDA as a copy of the checked program with the `ryft` features changed to `cuda-13` and `xla`.
+
+| Label | Runs | What the output shows |
+|---|---|---|
+| M1 | Mac, `check host`: `energy-eager`, `square-samples` | The eager energy, gradient and interpreted kernel match their expected output. |
+| M2 | Mac, `check xla-cpu`: `session-platform`, `eager-dispatch`, `energy-compiled` | `platform = cpu` with four CPU devices. Eager and compiled calls compute the same energy, `[256.0]`, and the compiled function misses once and hits 99 times. |
+| M3 | Mac, `check xla-cpu`: `sharding-meshes` | A 4x2 array placed, resharded and constrained across the four CPU devices, with the shard of each device and the column sums `[12.0, 16.0]`. |
+| M4 | Mac, `check xla-cpu`: `processes-collective` | Two processes join one job and place their shards. Compiling the collective fails in both with `device … is not visible to the compilation target`, because the CPU plugin compiles only for the devices of its own process. |
+| M5 | Mac, `check xla-cpu`: `debugging-effects` | Prints in eager and compiled calls, and the failed assertion `the energy must stay below 100`. |
+| M6 | Mac, `check xla-cpu`: `profiling-targets` | ``profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu` ``. Ryft refuses a profiling policy on every platform except CUDA and ROCm. |
+| M7 | Mac, `check xla-cpu`: `kernels-programs`, `cuda-cutile-report`, `triton-admission`, `mosaic-gpu-targets` | On the CPU platform, `kernel call has no explicitly enabled XLA compiler binding`. cuTile admits `sm_121` and rejects `7.5`. Triton applies its options for `12.1`, rejects `9.0` as unqualified and reports that the linked archive has no Triton compiler. Mosaic GPU verifies the module, admits `10.0`, rejects `8.0` and rejects tensor memory on `12.1`. |
+| S1 | Spark, `check host` and `check xla-cpu`: `energy-eager`, `square-samples`, `energy-compiled`, `session-platform` | All four pass. `session-platform` prints `platform = cpu` and four CPU devices. |
+| S2 | Spark with `cuda-13`: `energy-compiled`, `session-platform` | XLA's log shows its CUDA service on the GB10, and `energy-compiled` prints its expected output. `session-platform` prints `platform = cuda`, one GB10 device and its default placement. Its first run failed with `index out of bounds: the len is 1 but the index is 1`, because the program assumed a second device. The program now falls back to the first device, and its second run passed. |
+| S3 | Spark with `cuda-13`, without the CUDA 13.4 libraries | The fallback and the plugin loading error described in [Checking Your Own Machine](#checking-your-own-machine). |
+| S4 | Spark: `cuda-cutile-compilation`, `cuda-cutile-compile`, `cuda-cutile-restore`, `example-kernels-cutile`, `kernels-programs-cutile`, `kernels-bundle` | `tileiras` compiles for `sm_121`, also with no GPU visible. A restored cubin, the `kernels_cutile` example and the cuTile program of [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) produce the interpreter's results on the GB10, and the optimized programs of the last two contain one `ryft.kernel.cuda` custom call. The bundle program tunes, saves and loads a kernel. |
+| S5 | Spark: `triton-compiling-without-a-gpu`, `triton-compiling-a-kernel`, `triton-run` | Compilation with the CUDA 13 archive, also with no GPU visible. On the GB10, all 1,003 values of the README program and the guide's five squares match the interpreter, and the root of the optimized program is a `ryft.kernel.cuda` custom call compiled for `sm_12.1a`. With the CPU archive, compilation fails with `linked native archive does not include the requested Triton compiler target`. |
+| S6 | Spark: `mosaic-running-a-kernel-on-cuda`, `mosaic-gpu-run` | All 1,003 values and the guide's five squares match the interpreter. The root of the optimized program is a `mosaic_gpu_v2` custom call. |
+| S7 | Spark: `profiling-cuda`, `memory-cuda` | Both request `Platform::Cuda` explicitly, so they cannot fall back to the CPU. The first session collects two profiles and switches to the optimized executable, and a second session restores it without profiling again. The memory program reports 67,108,864 bytes in use after placing its array and 0 after dropping it. |
+| S8 | Spark with `cuda-13`: `dot-products-xla`, `low-precision-xla`, `rematerialization-xla`, `arrays-transfers` | The first two print their expected output. `arrays-transfers` tried to copy to a nonexistent device 1. After correction, it placed all arrays on device 0 and printed `bytes by device = {0: 40}`. The gradients in `rematerialization-xla` initially differed by one unit in the last place. Five subsequent runs matched the CPU output. |
+
+The cells without a run rest on the following sources:
+
+| Label | Source |
+|---|---|
+| A1 | The Reference backend computes on the host. It traces and interprets programs but has no compiler, devices or profiler. |
+| A2 | The Metal and MPS plugins lack the foreign function interface that host callbacks need. See [Debugging](../xla/debugging.md#the-boundary-of-host-interaction). |
+| A3 | Ryft admits ordered prints on CPU, CUDA and ROCm. On other platforms such a program fails with `RuntimeError::UnsupportedPlatform` unless the session admits the platform explicitly. |
+| A4 | The MPS plugin has one device and no Shardy dialect, so Ryft compiles without sharding information and rejects `shard_map`, as [`Platform::Mps`](../api/ryft_xla/sessions/platforms/enum.Platform.html#variant.Mps) states. |
+| A5 | The Mosaic TPU dialect bindings in `ryft-xla-sys` provide no compiler path, as [Mosaic GPU](../kernels/mosaic-gpu.md) explains. |
+| C1 | The CI workflow [`docs.yaml`](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/docs.yaml) runs every `host` and `xla-cpu` case on `ubuntu-latest` for each pull request and each push to `main`. This page has no recorded result of it. |
+| C2 | When it is dispatched by hand, [`build_ryft_xla_sys.yaml`](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/build_ryft_xla_sys.yaml) runs the `ryft-pjrt` library tests against the published Windows archive. This page has no recorded result of it. |
+
+The native build workflow also builds every published archive and plugin and runs Rust tests against them. Its GPU
+jobs test the Triton compiler in each GPU archive and leave execution on GPU hardware untested.

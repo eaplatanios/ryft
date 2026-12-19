@@ -99,7 +99,7 @@ use paste::paste;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-use crate::programs::ProgramError;
+use crate::programs::{ProgramError, Typed};
 
 /// Represents [`Parameter`]-related errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
@@ -602,7 +602,7 @@ pub trait ParameterizedFamily<P: Parameter>: Sized {
 /// Concretely, the derived implementations:
 ///
 ///   - Preserve the container shape and non-parameter data.
-///   - Treat every field or nested field that references the parameter type as part of the types parameters.
+///   - Traverse fields that reference the leaf type `P` or a type parameter explicitly bounded by `Parameterized<P>`.
 ///   - Recursively delegate traversal to nested [`Parameterized`] field types.
 ///   - Preserve the variant information when traversing and rebuilding enums.
 ///
@@ -624,7 +624,11 @@ pub trait ParameterizedFamily<P: Parameter>: Sized {
 ///
 /// Furthermore, it makes the following assumptions:
 ///
-///   - All fields that reference or depend on the parameter type are treated as parameter fields.
+///   - A bound such as `S: Parameterized<P>` can appear on the type parameter or in a `where` clause. For example,
+///     if `State<P, S>` stores a count of type `P` and moments of type `S`, replacing `P` with `T` produces
+///     `State<T, S::To<T>>`. Without the bound, a field of type `S` is metadata.
+///   - A non-owning marker of type `PhantomData<fn() -> P>` or `PhantomData<fn() -> S>` is rebuilt at the new type
+///     without adding a path. A `PhantomData<P>` field retains its own path and has no leaves.
 ///   - Non-parameter fields are carried through unchanged and may induce additional trait bounds in the generated
 ///     implementations (e.g., a [`Clone`] bound is required for implementing [`Self::parameter_structure`]).
 ///   - Generic parameters and their attributes are otherwise carried through as they are.
@@ -875,6 +879,25 @@ pub trait Parameterized<P: Parameter>: Sized {
     /// assert_eq!(paths(Parameterized::<f32>::paths(&())), vec!["$"]);
     /// ```
     fn paths(&self) -> Vec<ParameterPath>;
+
+    /// Returns the same structure with each parameter replaced by its [type](Typed::Type). This borrows the
+    /// parameters, so it also works for values that cannot be cloned. For arrays, the types retain the layout,
+    /// sharding and memory space of each parameter.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ParameterError`] from [`Self::from_parameters`] if the structure cannot be reconstructed.
+    #[inline]
+    fn parameter_types(&self) -> Result<Self::To<P::Type>, ParameterError>
+    where
+        P: Typed,
+        Self::Family: ParameterizedFamily<P::Type>,
+    {
+        Self::To::<P::Type>::from_parameters(
+            self.parameter_structure(),
+            self.parameters().map(|parameter| parameter.r#type().into_owned()),
+        )
+    }
 
     /// Validates that this [`Parameterized`] value has the parameter structure whose parameter paths are
     /// `expected_paths`. Two values that are paired parameter by parameter in flat order (e.g., inputs and their
@@ -2891,6 +2914,8 @@ mod tests {
 
     use ryft_macros::Parameterized;
 
+    use crate::arrays::{Array, ArrayType, DataType, Layout, Memory, StridedLayout};
+
     use super::*;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3431,6 +3456,18 @@ mod tests {
                 root().key("right").tuple_index(1).index(0),
             ],
         );
+    }
+
+    #[test]
+    fn test_parameterized_parameter_types() {
+        let vector = ArrayType::new_static(DataType::F32, [2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![-4])))
+            .with_memory(Memory::Host { pinned: true });
+        let state = (vec![Array::from_elements(vector.clone(), &[1f32, 2.0]).unwrap()], Array::scalar(7u8).unwrap());
+
+        assert_eq!(state.parameter_types(), Ok((vec![vector], ArrayType::scalar(DataType::U8))));
+        assert_eq!(state.0[0].elements::<f32>().unwrap(), vec![1.0, 2.0]);
+        assert_eq!(Vec::<Array>::new().parameter_types(), Ok(Vec::<ArrayType>::new()));
     }
 
     #[test]

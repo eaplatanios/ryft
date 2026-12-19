@@ -29,14 +29,14 @@
 //!     batched widens every array state element, and the bound loop masks its updates per item.
 //!   - **Differentiation:** An eager loop runs its duals directly and resumes with the staged rule from the current
 //!     duals once its predicate stops concretizing to one scalar Boolean. A bounded staged loop stores loop-varying
-//!     residuals in `[bound, ...]` stacks and state-independent residuals once in loop carries, and stages one masked
-//!     tangent `scan`, whose transposition gives reverse mode, after rewriting a batched predicate into a
-//!     scalar-predicate masked form over the same state. An unbounded staged loop stages one fused doubled-state loop,
-//!     which supports forward mode only, because staged linear `while` loops do not support transposition.
+//!     residuals in `[bound, ...]` stacks, reuses unchanged inputs, and stores state-independent residuals once in
+//!     loop carries. It stages one masked tangent `scan`, whose transposition gives reverse mode, after rewriting a
+//!     batched predicate into a scalar-predicate masked form. An unbounded staged loop uses one fused doubled-state
+//!     loop, which supports forward mode only, because staged linear `while` loops do not support transposition.
 //!
 //! The XLA backend lowers a while loop to [StableHLO `while`](https://openxla.org/stablehlo/spec#while).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, DataType, MAX_DIMENSION_EXTENT,
-    ShardableType, Sharding,
+    Shape, ShardableType, Sharding,
 };
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy,
@@ -2464,10 +2464,9 @@ where
     ///   - A bounded loop with a scalar predicate stages the reverse-capable hybrid of an augmented primal `while`
     ///     that stores every loop-varying residual and a validity mask in `[bound, ...]` stacks and every
     ///     state-independent residual once in a carry, and one masked tangent `scan` of length `bound` (refer to
-    ///     [`Self::bind_bounded`]). The residuals and the mask are plain primal input edges. They leave the augmented
-    ///     primal `while` as ordinary outputs and re-enter the tangent scan as ordinary stacked inputs or invariant
-    ///     carries, so the enclosing partial evaluation split discovers the residual input edges structurally, as it
-    ///     does for the scan and condition rules.
+    ///     [`Self::bind_bounded`]). The tangent scan takes unchanged residual inputs directly and receives the stored
+    ///     residuals and mask from the augmented primal `while`. The enclosing partial evaluation split discovers
+    ///     these input edges structurally, as it does for the scan and condition rules.
     fn bind<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         self,
         condition: &Program<C::Constant, C::Operation, Vec<C::Constant>, Vec<C::Constant>>,
@@ -2557,6 +2556,13 @@ where
                     check_count!("output", candidates, state_count, ProgramError);
                     let mut next_state = Vec::with_capacity(state_count);
                     for ((candidate, carried), state_type) in candidates.iter().zip(&state).zip(state_types.iter()) {
+                        // Selecting between identical atoms would hide an unchanged input from the bounded rule and
+                        // make it store the same residual on every iteration.
+                        if candidate == carried {
+                            next_state.push(carried.clone());
+                            continue;
+                        }
+
                         // A first-class dimension carry is loop-invariant under a batched predicate (the contract
                         // documented on `WhileType`), so masking it is the identity and the body's candidate result is
                         // threaded on directly. This matches eager interpretation, whose `select` returns equal
@@ -2565,25 +2571,29 @@ where
                             next_state.push(candidate.clone());
                             continue;
                         };
-                        // The Boolean mask carries no tangent, so it first takes the manual variation of the state
-                        // element that it selects through staged transitions. It then broadcasts to the state element's
-                        // shape with its own sharding extended over the trailing axes, so that the selection is per
-                        // predicate item. A state element already shaped like the mask reuses it directly.
+
+                        // Match the manual variation of the state before selecting. The predicate indexes the leading
+                        // axes, so append singleton axes and let `select` broadcast over each item. This keeps the
+                        // saved mask independent of the item shape, even when the trailing extents are dynamic.
                         let array_mask = ValueProjection::<ArrayType>::into_projected(mask.clone())?;
                         let varied_mask = vary_while_index_or_mask(array_mask, state_array_type)?;
-                        let varied_mask_type = varied_mask.r#type().as_array_type()?.clone();
-                        let element_mask_sharding = varied_mask_type
-                            .sharding()
-                            .map(|sharding| sharding.with_broadcasted_dimensions(state_array_type.rank(), &mask_axes))
-                            .transpose()
-                            .map_err(|error| TypeError::invalid(error.to_string()))?;
-                        let element_mask_type = ArrayType::new(DataType::Boolean, state_array_type.shape().clone())
-                            .with_sharding(element_mask_sharding)
-                            .map_err(|error| TypeError::invalid(error.to_string()))?;
-                        let element_mask = if element_mask_type == varied_mask_type {
+                        let element_mask = if mask_axes.len() == state_array_type.rank() {
                             varied_mask
                         } else {
-                            varied_mask.broadcast(element_mask_type, &mask_axes)?
+                            let mask_type = varied_mask.r#type().into_owned();
+                            let mut dimensions = mask_type.shape().dimensions().to_vec();
+                            dimensions.resize(state_array_type.rank(), 1.into());
+                            let sharding = mask_type
+                                .sharding()
+                                .map(|sharding| {
+                                    sharding.with_broadcasted_dimensions(state_array_type.rank(), &mask_axes)
+                                })
+                                .transpose()
+                                .map_err(|error| TypeError::invalid(error.to_string()))?;
+                            let mask_type = ArrayType::new(DataType::Boolean, Shape::new(dimensions))
+                                .with_sharding(sharding)
+                                .map_err(|error| TypeError::invalid(error.to_string()))?;
+                            varied_mask.broadcast(mask_type, &mask_axes)?
                         };
                         let candidate = ValueProjection::<ArrayType>::into_projected(candidate.clone())?;
                         let carried = ValueProjection::<ArrayType>::into_projected(carried.clone())?;
@@ -2619,12 +2629,12 @@ where
     ///
     /// For a bound `B`, the rule linearizes the body through its instruction-scoped driver, giving a primal body
     /// `[state] -> [next_state, residuals...]` and a tangent body `[state_tangent, residuals...] ->
-    /// [next_state_tangent]` together with the residual count. A dimension residual that is exactly a forwarded
-    /// dimension-state input is threaded directly into the tangent scan instead of being stored. A _state-independent_
-    /// array residual, whose computation reads no body input and runs no effects or deferred work, has the same value
-    /// on every iteration, so it is stored once, in one residual carry that every body application overwrites. It is
-    /// not hoisted out of the loop, because a `while` loop never guarantees an iteration and even pure work may fail
-    /// when no iteration runs. Every other residual is stored per iteration in a `[B, ...]` stack. The rule then:
+    /// [next_state_tangent]` together with the residual count. An unchanged dimension or array input of the same type
+    /// passes directly to the tangent scan. This includes dynamically shaped arrays when the scan accepts them as
+    /// carries. A _state-independent_ array residual reads no body input and runs no effects or deferred work. It has
+    /// the same value on every iteration, so one residual carry holds its last value. It stays inside the loop because
+    /// a `while` loop never guarantees an iteration and even pure work may fail. Every other residual is stored per
+    /// iteration in a `[B, ...]` stack. The rule then:
     ///
     ///   1. Builds the augmented primal `while` over the state `[original_state..., counter (i64 scalar),
     ///      residual_carries (one zero-initialized carry per state-independent residual), residual_stacks (one
@@ -2633,7 +2643,7 @@ where
     ///      writes can never clamp, and stages it over the input primals followed by the staged counter, carry, and
     ///      stack zeros. Its outputs split into the original state outputs (the primal outputs), the dropped counter,
     ///      the residual carries, the stacked residual outputs, and the mask stack.
-    ///   2. Stages a length-`B` tangent [`ScanOperation`] over the forwarded dimension residuals and residual carries
+    ///   2. Stages a length-`B` tangent [`ScanOperation`] over the forwarded residuals and residual carries
     ///      as invariant carries, the live tangent carries, the residual storage stacks, and one Boolean validity
     ///      stack. Each iteration reads one scalar validity item and conditionally evaluates the pushforward or
     ///      forwards the carried tangent unchanged. Dimension residuals that vary across iterations cross the scan
@@ -2643,10 +2653,10 @@ where
     ///   3. Pairs each primal output tracer with its tangent output tracer into a [`DifferentiationDual`].
     ///
     /// Reverse mode is total with no while-specific transpose code. The staged tangent scan reads its residual and
-    /// validity stacks as known stacked inputs and its forwarded dimension residuals and residual carries as known
-    /// carries that its body passes through unchanged, so the ordinary scan transposition flips the scan direction and
-    /// transposes the body. The per-iteration `condition` operation that guards each tangent step forwards cotangents
-    /// through inactive iterations without evaluating their placeholder residuals.
+    /// validity stacks as known stacked inputs and its forwarded residuals and residual carries as known carries that
+    /// its body passes through unchanged, so the ordinary scan transposition flips the scan direction and transposes
+    /// the body. The per-iteration `condition` operation that guards each tangent step forwards cotangents through
+    /// inactive iterations without evaluating their placeholder residuals.
     fn bind_bounded<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         &self,
         condition: &Program<C::Constant, C::Operation, Vec<C::Constant>, Vec<C::Constant>>,
@@ -2670,25 +2680,30 @@ where
         let live_tangent_slots = linearization.tangent_output_positions(activity.output_tangent_liveness())?;
         let (primal_program, tangent_program, residual_count, _) = linearization.into_parts();
         let tangent_program = Arc::unwrap_or_clone(tangent_program).with_outputs(&live_tangent_slots)?;
-        let residual_types = primal_program.output_types().into_owned().split_off(state_count);
-        check_count!("output", residual_types, residual_count, ProgramError);
 
-        // A dimension residual that is exactly a forwarded dimension-state input is invariant across the loop. Thread
-        // it directly as known tangent-scan state instead of storing one scalar copy per iteration. This preserves its
-        // boundary identity for dynamic tangent-array carries and limits scalar gateway storage to varying dimensions.
-        let primal_input_ids = primal_program.input_ids().to_vec();
-        let primal_output_ids = primal_program.output_ids().to_vec();
-        let mut invariant_residual_sources = (0..residual_count)
-            .map(|residual_index| {
-                if C::Operation::residual_from_storage(&residual_types[residual_index])?.is_none() {
-                    return Ok(None);
+        let primal_output_types = primal_program.output_types();
+        check_count!("input", primal_program.input_ids(), state_count, ProgramError);
+        check_count!("output", primal_output_types, state_count + residual_count, ProgramError);
+        let residual_types = &primal_output_types[state_count..];
+
+        // An input returned at the same state position keeps its initial value throughout the loop. Index these
+        // inputs by atom so that a residual can reuse the original primal even when other carries have the same
+        // type. A forwarded dimension also keeps its identity at the tangent scan boundary.
+        let primal_output_ids = primal_program.output_ids();
+        let mut invariant_residual_sources = {
+            let mut forwarded_inputs = HashMap::new();
+
+            for (index, &input) in primal_program.input_ids().iter().enumerate() {
+                if primal_output_ids[index] == input {
+                    forwarded_inputs.insert(input, index);
                 }
-                let residual = primal_output_ids[state_count + residual_index];
-                Ok((0..state_count).find(|&state_index| {
-                    primal_input_ids[state_index] == residual && primal_output_ids[state_index] == residual
-                }))
-            })
-            .collect::<Result<Vec<Option<usize>>, TypeError>>()?;
+            }
+
+            primal_output_ids[state_count..]
+                .iter()
+                .map(|id| forwarded_inputs.get(id).copied())
+                .collect::<Vec<_>>()
+        };
 
         // A dimension type names one identity, so every dimension residual of one type has the same runtime extent.
         // Only the first residual of each dimension type is threaded or stored; every later one reuses its value in the
@@ -2696,15 +2711,26 @@ where
         // dimension-state input forwards that input for the first one instead, so that it still needs no storage.
         let mut duplicate_residual_sources = vec![None; residual_count];
         for residual_index in 0..residual_count {
-            if C::Operation::residual_from_storage(&residual_types[residual_index])?.is_none() {
+            let residual_type = &residual_types[residual_index];
+            if C::Operation::residual_from_storage(residual_type)?.is_none() {
+                // The array itself carries its runtime extents. Require an exact type match so the scan sees the
+                // same dimension identities and sharding as the linearized body, even for a refined loop input.
+                if let Some(index) = invariant_residual_sources[residual_index]
+                    && inputs[index].primal().r#type().as_ref() != residual_type
+                {
+                    invariant_residual_sources[residual_index] = None;
+                }
                 continue;
             }
-            let Some(first) = (0..residual_index).find(|&other| {
-                duplicate_residual_sources[other].is_none() && residual_types[other] == residual_types[residual_index]
-            }) else {
+
+            let Some(first) = (0..residual_index)
+                .find(|&other| duplicate_residual_sources[other].is_none() && &residual_types[other] == residual_type)
+            else {
                 continue;
             };
+
             duplicate_residual_sources[residual_index] = Some(first);
+
             if let Some(state_index) = invariant_residual_sources[residual_index].take() {
                 invariant_residual_sources[first].get_or_insert(state_index);
             }
@@ -2747,26 +2773,6 @@ where
         let carried_residual_count = carried_residual_indices.len();
         let stored_residual_indices =
             carried_residual_indices.iter().chain(&stacked_residual_indices).copied().collect::<Vec<_>>();
-        let stored_residual_types =
-            stored_residual_indices.iter().map(|&index| residual_types[index].clone()).collect::<Vec<_>>();
-        let stored_primal_program = if stored_residual_indices.iter().copied().eq(0..residual_count) {
-            primal_program
-        } else {
-            let input_types = primal_program.input_types().into_owned();
-            let mut builder = ProgramBuilder::new();
-            let inputs = input_types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-            let outputs = builder.splice_program(&primal_program, inputs.as_slice())?;
-            let selected_outputs = outputs[..state_count]
-                .iter()
-                .copied()
-                .chain(stored_residual_indices.iter().map(|&index| outputs[state_count + index]))
-                .collect::<Vec<_>>();
-            Arc::new(builder.build(
-                selected_outputs,
-                vec![Placeholder; inputs.len()],
-                vec![Placeholder; state_count + stored_residual_indices.len()],
-            )?)
-        };
 
         // Run the primal loop over its original state plus a counter, one carry per state-independent residual,
         // one stack per other stored residual, and a validity mask.
@@ -2776,9 +2782,6 @@ where
         let mask_stack_type: C::Type =
             boolean_scalar_type.as_array_type()?.with_inserted_dimension(0, bound.into())?.into();
         let (extended_condition, augmented_body, carry_types, stack_types) = {
-            let primal_body = stored_primal_program.as_ref();
-            let residual_types = stored_residual_types.as_slice();
-
             // Build the augmented condition and body programs of the bounded staged while loop. The body replays
             // the original body through its tracing context before adding the augmented-state operations, while the
             // condition structurally relocates the original condition into a builder with the extended input boundary.
@@ -2786,20 +2789,22 @@ where
             // The augmented loop state is `[original_state..., counter (i64 scalar), residual_carries...,
             // residual_stacks..., mask_stack]`:
             //
-            //   - The body runs the residual-extended primal body (which outputs `[next_state..., carried_residuals...,
-            //     stacked_residuals...]`) on the original state slots, then _stores_ instead of returning each
-            //     residual. Carried residual `k` overwrites carry `k`, which therefore holds the value of the last
-            //     body application. Stacked residual `k` is broadcast to `[1, ...]` and written into stack `k` at stack
-            //     slot `counter` via `dynamic_update_slice`. The body also writes a scalar Boolean `one` (i.e., `true`)
-            //     into the Boolean `[bound]` mask stack at stack slot `counter` and advances the counter by an `i64`
-            //     `one`. Because the enclosing while keeps `iteration_bound = bound`, the counter is always strictly
-            //     below `bound` whenever the body runs, so the writes can never clamp.
+            //   - The body runs the residual-extended primal body on the original state slots. It selects the stored
+            //     outputs in carry and stack order, skipping forwarded and duplicate residuals. Carried residual `k`
+            //     overwrites carry `k`, which therefore holds the value of the last body application. Stacked residual
+            //     `k` is broadcast to `[1, ...]` and written into stack `k` at stack slot `counter` via
+            //     `dynamic_update_slice`. The body also writes a scalar Boolean `one` (i.e., `true`) into the Boolean
+            //     `[bound]` mask stack at stack slot `counter` and advances the counter by an `i64` `one`. Because the
+            //     enclosing while keeps `iteration_bound = bound`, the counter is always strictly below `bound`
+            //     whenever the body runs, so the writes can never clamp.
             //   - The condition is the original loop condition extended with ignored extra-state inputs.
             //
             // Returns the extended condition, the augmented body, the residual carry types, and the `[bound, ...]`
             // residual stack types.
-            let storage_types =
-                residual_types.iter().map(C::Operation::residual_storage_type).collect::<Result<Vec<_>, _>>()?;
+            let storage_types = stored_residual_indices
+                .iter()
+                .map(|&index| C::Operation::residual_storage_type(&residual_types[index]))
+                .collect::<Result<Vec<_>, _>>()?;
             let predicate_axes =
                 predicate_type.sharding().map(Sharding::varying_manual_axes).cloned().unwrap_or_default();
             for storage_type in &storage_types {
@@ -2839,7 +2844,7 @@ where
                 })
                 .collect::<Result<Vec<C::Type>, _>>()?;
 
-            let body_input_types = primal_body
+            let body_input_types = primal_program
                 .input_types()
                 .into_owned()
                 .into_iter()
@@ -2852,8 +2857,7 @@ where
                 |inputs| {
                     let context = inputs[0].context().clone();
                     let array_context = ProjectedContext::<_, ArrayType>::new(context.clone());
-                    let original_input_count = primal_body.input_ids().len();
-                    let mut extra_inputs = inputs[original_input_count..].iter();
+                    let mut extra_inputs = inputs[state_count..].iter();
                     let counter_input = extra_inputs.next().cloned().ok_or_else(|| {
                         ProgramError::MalformedProgram(format!(
                             "bounded `{WHILE_OPERATION_NAME}` body adapter is missing the counter input",
@@ -2873,7 +2877,7 @@ where
                     let counter_input = ValueProjection::<ArrayType>::into_projected(counter_input)?;
                     let mask_input = ValueProjection::<ArrayType>::into_projected(mask_input)?;
                     let mut body_outputs =
-                        primal_body.interpret_in_context(&context, inputs[..original_input_count].to_vec())?;
+                        primal_program.interpret_in_context(&context, inputs[..state_count].to_vec())?;
                     let residual_outputs = body_outputs.split_off(state_count);
                     check_count!("output", residual_outputs, residual_types.len(), ProgramError);
 
@@ -2899,9 +2903,10 @@ where
                     let mut next_carries = Vec::with_capacity(carry_types.len());
                     let mut next_stacks = Vec::with_capacity(stack_types.len());
                     let mut stack_inputs = stack_inputs.iter();
-                    for (residual_index, ((residual_output, residual_type), storage_type)) in
-                        residual_outputs.iter().zip(residual_types).zip(storage_types.iter()).enumerate()
+                    for (slot, (&index, storage_type)) in stored_residual_indices.iter().zip(&storage_types).enumerate()
                     {
+                        let residual_output = &residual_outputs[index];
+                        let residual_type = &residual_types[index];
                         let storage_output = if let Some(operation) = C::Operation::residual_to_storage(residual_type)?
                         {
                             let mut outputs =
@@ -2911,7 +2916,7 @@ where
                         } else {
                             residual_output.clone()
                         };
-                        if residual_index < carry_types.len() {
+                        if slot < carry_types.len() {
                             next_carries.push(storage_output);
                             continue;
                         }
@@ -3033,8 +3038,7 @@ where
             .filter_map(|(index, source)| source.is_some().then_some(index))
             .collect::<Vec<_>>();
 
-        // The invariant carries of the tangent scan are the forwarded dimension residuals followed by the residual
-        // carries of the state-independent residuals, which its body passes through unchanged.
+        // The tangent scan passes the forwarded inputs and the state-independent residuals through unchanged.
         let invariant_carry_count = forwarded_residual_indices.len() + carried_residual_count;
         let tangent_input_types = tangent_program.input_types();
         let iteration_input_types = forwarded_residual_indices
@@ -3160,15 +3164,14 @@ where
             .1
         };
 
-        // The tangent scan consumes forwarded dimension residuals, residual carries, live tangent carries, residual
-        // stacks, and one scalar validity stack. When the loop runs no iteration, each residual carry holds its zero
+        // The tangent scan consumes forwarded residuals, residual carries, live tangent carries, residual stacks,
+        // and one scalar validity stack. When the loop runs no iteration, each residual carry holds its zero
         // placeholder, which the guarded tangent steps never read, because every validity item is false.
-        let tangent_inputs = context.dual_primal_to_tangent(inputs)?;
         let mut tangent_scan_inputs = invariant_residual_sources
             .iter()
             .flatten()
-            .map(|&state_index| tangent_inputs[state_index].primal().clone())
-            .collect::<Vec<_>>();
+            .map(|&state_index| context.primal_to_tangent(inputs[state_index].primal().clone()))
+            .collect::<Result<Vec<_>, _>>()?;
         tangent_scan_inputs.extend(
             residual_carries
                 .into_iter()
@@ -3478,8 +3481,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayElement, ArrayOperation, ArrayReference, Dimension, DimensionBounds, DimensionError, DimensionType,
-        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
-        ShardingDimension, StridedLayout,
+        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+        StridedLayout,
     };
     use crate::axes::{MeshContext, NamedAxes, NamedAxis};
     use crate::batching::{Batch, batch};
@@ -3526,7 +3529,7 @@ mod tests {
         AttachedRegions, EffectClasses, InstructionId, NoIdentity, Provenance, ProvenanceScope, ReferenceAnalysisError,
         ReferenceRoot, ReferenceSource, ReferenceType, RegionDataFlowRegionBoundary, RegionDriver, ValueDirectDispatch,
     };
-    use crate::tracing::{DomainTracingContext, Tracer, TracingContext};
+    use crate::tracing::{DomainTracingContext, Tracer, TracingContext, trace};
 
     use super::*;
 
@@ -11784,6 +11787,104 @@ mod tests {
     }
 
     #[test]
+    fn test_while_differentiation_forwards_invariant_array_residuals() {
+        // The three items in `while (x < scale) { x *= scale }` run three, one and zero iterations. The product
+        // rule needs both inputs, but only `x` changes. The masked body must preserve the identity of `scale`.
+        let x = Array::vector(vec![0.375, 1.5, 5.0]).unwrap();
+        let scale = Array::vector(vec![2.0, 3.0, 4.0]).unwrap();
+        let (_, program) = trace(
+            |inputs| {
+                let (x, _) = r#while(
+                    |(x, scale)| x.less_than(&scale),
+                    |(x, scale)| Ok((x * scale.clone(), scale)),
+                    inputs,
+                    WhileOptions::new().with_iteration_bound(4)?,
+                )?;
+                Ok(x)
+            },
+            (x.clone(), scale.clone()),
+        )
+        .unwrap();
+        let linearization = program.to_flat_program().linearize().unwrap();
+        assert_eq!(
+            linearization.primal().to_string(),
+            indoc! {"
+                lambda %0:f64[3], %1:f64[3] .
+                let %2:i64[] = zero [type=i64[]]
+                    %3:f64[4, 3] = zero [type=f64[4, 3]]
+                    %4:bool[4, 3] = zero [type=bool[4, 3]]
+                    %5:bool[4] = zero [type=bool[4]]
+                    %6:f64[3], %7:f64[3], %8:i64[], %9:f64[4, 3], %10:bool[4, 3], %11:bool[4] = while [iteration_bound=4] %0 %1 %2 %3 %4 %5 [
+                        condition={
+                            lambda %0:f64[3], %1:f64[3], %2:i64[], %3:f64[4, 3], %4:bool[4, 3], %5:bool[4] .
+                            let %6:bool[3] = compare [direction=LessThan] %0 %1
+                                %7:bool[] = reduce [kind=any, axes=[0]] %6
+                            in (%7)
+                        },
+                        body={
+                            lambda %0:f64[3], %1:f64[3], %2:i64[], %3:f64[4, 3], %4:bool[4, 3], %5:bool[4] .
+                            let %6:bool[3] = compare [direction=LessThan] %0 %1
+                                %7:f64[3] = mul %0 %1
+                                %8:f64[3] = select %6 %7 %0
+                                %9:i64[] = zero [type=i64[]]
+                                %10:f64[1, 3] = broadcast [output_type=f64[1, 3], output_axes=[1]] %0
+                                %11:f64[4, 3] = dynamic_update_slice %3 %10 %2 %9
+                                %12:bool[1, 3] = broadcast [output_type=bool[1, 3], output_axes=[1]] %6
+                                %13:bool[4, 3] = dynamic_update_slice %4 %12 %2 %9
+                                %14:bool[] = one [type=bool[]]
+                                %15:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %14
+                                %16:bool[4] = dynamic_update_slice %5 %15 %2
+                                %17:i64[] = one [type=i64[]]
+                                %18:i64[] = add %2 %17
+                            in (%8, %1, %18, %11, %13, %16)
+                        },
+                    ]
+                in (%6, %1, %11, %9, %10)"},
+        );
+        let mut outputs = linearization.primal().interpret(vec![x, scale]).unwrap();
+        let residuals = outputs.split_off(1);
+        assert_eq!(outputs, vec![Array::vector(vec![3.0, 4.5, 5.0]).unwrap()]);
+
+        let pullback = linearization.pullback().unwrap();
+        assert_eq!(
+            pullback.program().to_string(),
+            indoc! {"
+                lambda %0:f64[3], %1:f64[3], %2:bool[4], %3:f64[4, 3], %4:bool[4, 3] .
+                let %5:f64[3] = zero [type=f64[3]]
+                    %6:f64[3], %7:f64[3], %8:f64[3] = scan [carry_count=3, iteration_count=4, reverse=true] %1 %0 %5 %2 %3 %4 [
+                        body={
+                            lambda %0:i64[], %1:f64[3], %2:f64[3], %3:f64[3], %4:bool[], %5:f64[3], %6:bool[3] .
+                            let %7:f64[3], %8:f64[3] = condition %4 %2 %3 %1 %5 %6 [
+                                true={
+                                    lambda %0:f64[3], %1:f64[3], %2:f64[3], %3:f64[3], %4:bool[3] .
+                                    let %5:f64[3] = zero [type=f64[3]]
+                                        %6:f64[3] = select %4 %0 %5
+                                        %7:f64[3] = select %4 %5 %0
+                                        %8:f64[3] = mul %3 %6
+                                        %9:f64[3] = add %1 %8
+                                        %10:f64[3] = mul %2 %6
+                                        %11:f64[3] = add %7 %10
+                                    in (%11, %9)
+                                },
+                                false={
+                                    lambda %0:f64[3], %1:f64[3], %2:f64[3], %3:f64[3], %4:bool[3] .
+                                    in (%0, %1)
+                                },
+                            ]
+                            in (%1, %7, %8)
+                        },
+                    ]
+                in (%7, %8)"},
+        );
+        let mut pullback_inputs = vec![Array::vector(vec![1.0; 3]).unwrap()];
+        pullback_inputs.extend(residuals);
+        assert_eq!(
+            pullback.program().interpret(pullback_inputs).unwrap(),
+            vec![Array::vector(vec![8.0, 3.0, 1.0]).unwrap(), Array::vector(vec![4.5, 1.5, 0.0]).unwrap()],
+        );
+    }
+
+    #[test]
     fn test_while_differentiation_carries_state_independent_residuals_once() {
         // Batching `while (x < 8, iteration_bound = 5) { x = 2 * x }` over three items stages a body whose tangent
         // reads the scale `broadcast 2.0`. That residual reads no loop state, so the bounded rule stores it once, in
@@ -11941,8 +12042,8 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:i64[], %2:f64[3], %3:f64[3], %4:bool[3] .
                             let %5:f64[] = div %0 %0
-                                %6:f64[] = mul %0 %0
-                                %7:f64[] = div %0 %6
+                                %6:f64[] = div %0 %0
+                                %7:f64[] = div %6 %0
                                 %8:f64[] = neg %7
                                 %9:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
                                 %10:f64[3] = dynamic_update_slice %2 %9 %1
@@ -12322,6 +12423,107 @@ mod tests {
             step = 1e-4,
             tolerance = 1e-6,
         );
+    }
+
+    #[test]
+    fn test_while_differentiation_forwards_dynamic_array_residuals() {
+        // Each active row adds `x²` to `y` twice. Only `x` is needed in the pullback. Its entry value supplies the
+        // runtime width, so the primal stacks just the validity bits and a single mask bit per row and iteration.
+        let n = DimensionVariable::new("n", DimensionBounds::new(0, Some(9)).unwrap());
+        let matrix_type = ArrayIrType::Array(ArrayType::new(DataType::F64, Shape::new(vec![2.into(), n.into()])));
+        let mask_type = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2]));
+        let (_, program) = TestIrTracingContext::trace(
+            |state| {
+                r#while(
+                    |(mask, _, _)| Ok(mask),
+                    |(mask, x, y)| Ok((mask, x.clone(), y + x.clone() * x)),
+                    state,
+                    WhileOptions::new().with_iteration_bound(2)?,
+                )
+            },
+            (mask_type, matrix_type.clone(), matrix_type),
+        )
+        .unwrap();
+        let linearization = program.to_flat_program().linearize().unwrap();
+        assert_eq!(
+            linearization.primal().to_string(),
+            indoc! {"
+                lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n] .
+                let %3:i64[] = zero [type=i64[]]
+                    %4:bool[2, 2, 1] = zero [type=bool[2, 2, 1]]
+                    %5:bool[2] = zero [type=bool[2]]
+                    %6:bool[2], %7:f64[2, n], %8:f64[2, n], %9:i64[], %10:bool[2, 2, 1], %11:bool[2] = while \
+                [iteration_bound=2] %0 %1 %2 %3 %4 %5 [
+                        condition={
+                            lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n], %3:i64[], %4:bool[2, 2, 1], %5:bool[2] .
+                            let %6:bool[] = reduce [kind=any, axes=[0]] %0
+                            in (%6)
+                        },
+                        body={
+                            lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n], %3:i64[], %4:bool[2, 2, 1], %5:bool[2] .
+                            let %6:f64[2, n] = mul %1 %1
+                                %7:f64[2, n] = add %2 %6
+                                %8:bool[2, 1] = broadcast [output_type=bool[2, 1], output_axes=[0]] %0
+                                %9:f64[2, n] = select %8 %7 %2
+                                %10:i64[] = zero [type=i64[]]
+                                %11:bool[1, 2, 1] = broadcast [output_type=bool[1, 2, 1], output_axes=[1, 2]] %8
+                                %12:bool[2, 2, 1] = dynamic_update_slice %4 %11 %3 %10 %10
+                                %13:bool[] = one [type=bool[]]
+                                %14:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %13
+                                %15:bool[2] = dynamic_update_slice %5 %14 %3
+                                %16:i64[] = one [type=i64[]]
+                                %17:i64[] = add %3 %16
+                            in (%0, %1, %9, %17, %12, %15)
+                        },
+                    ]
+                in (%6, %7, %8, %1, %11, %10)"},
+        );
+        let pullback = linearization.pullback().unwrap();
+        assert_eq!(
+            pullback.program().to_string(),
+            indoc! {"
+                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2], %4:bool[2, 2, 1] .
+                let %5:f64[2, n], %6:f64[2, n], %7:f64[2, n] = scan [carry_count=3, iteration_count=2, reverse=true] \
+                %2 %0 %1 %3 %4 [
+                    body={
+                        lambda %0:i64[], %1:f64[2, n], %2:f64[2, n], %3:f64[2, n], %4:bool[], %5:bool[2, 1] .
+                        let %6:f64[2, n], %7:f64[2, n] = condition %4 %2 %3 %1 %5 [
+                            true={
+                                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2, 1] .
+                                let %4:f64[2, n] = zero_like %1
+                                    %5:f64[2, n] = select %3 %1 %4
+                                    %6:f64[2, n] = select %3 %4 %1
+                                    %7:f64[2, n] = add %6 %5
+                                    %8:f64[2, n] = mul %2 %5
+                                    %9:f64[2, n] = add %0 %8
+                                    %10:f64[2, n] = mul %2 %5
+                                    %11:f64[2, n] = add %9 %10
+                                in (%11, %7)
+                            },
+                            false={
+                                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2, 1] .
+                                in (%0, %1)
+                            },
+                        ]
+                        in (%1, %6, %7)
+                    },
+                ]
+                in (%6, %7)"},
+        );
+
+        // The first row maps `(x, y)` to `(x, y + 2x²)`. Its input cotangents are `(1 + 4x · 7, 7)` for output
+        // cotangents `(1, 7)`. The inactive row passes both cotangents through unchanged.
+        for width in [0, 1, 3, 8] {
+            let matrix =
+                |a: f64, b: f64| array(Array::matrix(2, width, [vec![a; width], vec![b; width]].concat()).unwrap());
+            let mask = array(Array::vector(vec![true, false]).unwrap());
+            let mut outputs =
+                linearization.primal().interpret(vec![mask.clone(), matrix(3.0, 2.0), matrix(4.0, 5.0)]).unwrap();
+            let mut inputs = vec![matrix(1.0, 1.0), matrix(7.0, 7.0)];
+            inputs.extend(outputs.split_off(3));
+            assert_eq!(outputs, vec![mask, matrix(3.0, 2.0), matrix(22.0, 5.0)]);
+            assert_eq!(pullback.program().interpret(inputs), Ok(vec![matrix(85.0, 1.0), matrix(7.0, 7.0)]));
+        }
     }
 
     #[test]
@@ -13181,9 +13383,9 @@ mod tests {
         let varying_stack = "f32[3, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
         let invariant_predicate = "bool[2][sharding={mesh<['x'=2:manual]>, [{}]}]";
         let varying_predicate = "bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]";
-        let varying_mask = "bool[2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}]";
-        let varying_mask_slice = "bool[1, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
-        let varying_mask_stack = "bool[3, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
+        let varying_mask = "bool[2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}]";
+        let varying_mask_slice = "bool[1, 2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
+        let varying_mask_stack = "bool[3, 2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
         let invariant_index = "i64[][sharding={mesh<['x'=2:manual]>, []}]";
         let varying_index = "i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]";
         assert_eq!(

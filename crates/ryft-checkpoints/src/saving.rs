@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::filesystems::PENDING_SUFFIX;
+use crate::filesystems::local::is_reserved_sibling;
 use crate::generations::GENERATIONS;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
@@ -128,14 +128,38 @@ impl SaveOptions {
     }
 }
 
-/// A collection of values to publish together. Each entry borrows a value and its [`CheckpointableSaver`].
+/// A state whose fields can be saved together as named [`Checkpointables`] using a [`Context`] with handler `H`.
+/// Derive [`Checkpointable`](derive@crate::Checkpointable) on a struct to generate this implementation and a
+/// `checkpoint_loads` function that reconstructs it. See the
+/// [mixed checkpoint example](crate#deriving-a-mixed-checkpoint).
+pub trait Checkpointable<H> {
+    /// Borrows the state for a synchronous save. The entries own their handlers, so the caller can pass them back
+    /// to the same [`Checkpointer`](crate::Checkpointer) that provided `context`.
+    fn checkpointables<'o>(&'o self, context: &Context<H>) -> Checkpointables<'o>
+    where
+        H: 'o;
+
+    /// Moves the state and a clone of `context` into a group for a background save. The worker borrows the fields
+    /// through [`Self::checkpointables`], preserving their order and the lifetime of the entire state.
+    #[inline]
+    fn into_checkpointables(self, context: &Context<H>) -> OwnedCheckpointables
+    where
+        Self: 'static + Sized + Send,
+        H: 'static + Clone + Send,
+    {
+        OwnedCheckpointables { entries: vec![Box::new((context.clone(), self))] }
+    }
+}
+
+/// A collection of borrowed values to publish together. Each entry borrows its [`CheckpointableSaver`] with
+/// [`Self::with`] or takes ownership of the handler with [`Self::with_handler`].
 /// Handlers can differ between entries, so the same checkpoint can hold both model parameters and JSON.
 ///
 /// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
 /// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`],
-/// [`COMMIT_SUCCESS_FILE_NAME`], `_ryft_generations` and names ending in `.ryft-pending` are invalid. Reserved names
-/// ignore ASCII case. Names must also be unique after lowercasing, so `Config` and `config` cannot collide when moving
-/// a checkpoint between file systems.
+/// [`COMMIT_SUCCESS_FILE_NAME`], `_ryft_generations` and names ending in `.ryft-lock` or `.ryft-pending` are invalid.
+/// Reserved names ignore ASCII case. Names must also be unique after lowercasing, so `Config` and `config` cannot
+/// collide when moving a checkpoint between file systems.
 #[derive(Default)]
 pub struct Checkpointables<'o> {
     /// Names paired with their values and savers in the order in which handlers run.
@@ -153,9 +177,21 @@ impl<'o> Checkpointables<'o> {
     /// wait until [`Context::save_checkpointables`] runs.
     #[inline]
     pub fn with<N: Into<String>, H: CheckpointableSaver<T>, T: ?Sized>(
-        mut self,
+        self,
         name: N,
         handler: &'o H,
+        checkpointable: &'o T,
+    ) -> Self {
+        self.with_handler(name, handler, checkpointable)
+    }
+
+    /// Adds a borrowed value like [`Self::with`], moving `handler` into the collection. This lets a function construct
+    /// a handler locally and return the collection to the caller for saving.
+    #[inline]
+    pub fn with_handler<N: Into<String>, H: 'o + CheckpointableSaver<T>, T: ?Sized>(
+        mut self,
+        name: N,
+        handler: H,
         checkpointable: &'o T,
     ) -> Self {
         self.entries.push((name.into(), Box::new(HandledCheckpointable { handler, checkpointable })));
@@ -228,6 +264,13 @@ impl OwnedCheckpointables {
     /// Borrows each entry on the worker so both forms use the same validation and publication path.
     pub(crate) fn borrow(&self) -> Checkpointables<'_> {
         self.entries.iter().fold(Checkpointables::new(), |entries, entry| entry.add_to(entries))
+    }
+}
+
+impl Debug for OwnedCheckpointables {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.borrow().fmt(formatter)
     }
 }
 
@@ -620,6 +663,14 @@ impl<H: CheckpointableSaver<T>, T> OwnedEntry for (String, H, T) {
     }
 }
 
+impl<H, T: Checkpointable<H>> OwnedEntry for (Context<H>, T) {
+    fn add_to<'o>(&'o self, mut entries: Checkpointables<'o>) -> Checkpointables<'o> {
+        let (context, state) = self;
+        entries.entries.extend(state.checkpointables(context).entries);
+        entries
+    }
+}
+
 /// Erases the concrete types of a borrowed value and its saver so that [`Checkpointables`] can mix different kinds
 /// of entries.
 trait BoundCheckpointable {
@@ -636,8 +687,8 @@ trait BoundCheckpointable {
 
 /// Pairs a value of type `T` with a compatible saver of type `H` before [`BoundCheckpointable`] erases both types.
 struct HandledCheckpointable<'o, H, T: ?Sized> {
-    /// Handler borrowed through the finalization hook.
-    handler: &'o H,
+    /// Owned or borrowed handler retained through the finalization hook.
+    handler: H,
 
     /// Value passed to the handler during the write.
     checkpointable: &'o T,
@@ -708,7 +759,7 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if name.to_ascii_lowercase().ends_with(PENDING_SUFFIX)
+    if is_reserved_sibling(name)
         || [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE_NAME, GENERATIONS]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -804,6 +855,34 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpointable_into_checkpointables() {
+        #[derive(crate::Checkpointable)]
+        #[checkpoint(crate = "crate")]
+        struct Counters {
+            #[checkpoint(json)]
+            step: u64,
+
+            #[checkpoint(json)]
+            epoch: u64,
+        }
+
+        // A worker can borrow the entire group repeatedly, even after the caller drops its context.
+        let entries = Counters { step: 10, epoch: 2 }.into_checkpointables(&Context::without_handler()).with(
+            "config",
+            JsonHandler::default(),
+            json!({"width": 8}),
+        );
+        assert_eq!(entries.borrow().names().collect::<Vec<_>>(), ["step", "epoch", "config"]);
+        let root = tempfile::tempdir().unwrap();
+        let context = Context::without_handler();
+        let path = root.path().join("1");
+        context.save_checkpointables(&path, &entries.borrow(), &SaveOptions::new()).unwrap();
+        assert_eq!(load_json(&path), Ok(json!({"width": 8})));
+        let counters = context.load_checkpointables(&path, Counters::checkpoint_loads(&context)).unwrap();
+        assert_eq!((counters.step, counters.epoch), (10, 2));
+    }
+
+    #[test]
     fn test_checkpointables_with() {
         let handler = JsonHandler::default();
         let (first, second) = (json!(1), json!(2));
@@ -844,6 +923,20 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpointables_with_handler() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1");
+        let config = json!({"step": 5});
+        let entries = {
+            let handler = JsonHandler::default();
+            Checkpointables::new().with_handler("config", handler, &config)
+        };
+
+        assert_eq!(Context::without_handler().save_checkpointables(&path, &entries, &SaveOptions::new()), Ok(()));
+        assert_eq!(load_json(&path).as_ref(), Ok(&config));
+    }
+
+    #[test]
     fn test_checkpointables_debug() {
         let handler = JsonHandler::default();
         let entries = Checkpointables::new().with("state", &handler, &1).with("state", &handler, &2);
@@ -860,6 +953,13 @@ mod tests {
         let json = JsonHandler::default();
         let entries = OwnedCheckpointables::new().with("second", json.clone(), json!(2)).with("first", json, json!(1));
         assert_eq!(entries.borrow().names().collect::<Vec<_>>(), ["second", "first"]);
+    }
+
+    #[test]
+    fn test_owned_checkpointables_debug() {
+        let handler = JsonHandler::default();
+        let entries = OwnedCheckpointables::new().with("state", handler.clone(), 1).with("state", handler, 2);
+        assert_eq!(format!("{entries:?}"), r#"{"state": "JsonHandler", "state": "JsonHandler"}"#);
     }
 
     #[test]
@@ -1395,6 +1495,23 @@ mod tests {
     }
 
     #[test]
+    fn test_context_save_checkpointables_failed_directory_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = RecordingFileSystem::default().with_failing_write("1");
+        let path = CheckpointPath::new(Arc::new(filesystem), root.path().join("1"));
+        let context = test_context().with_publication_mode(PublicationMode::AtomicRename);
+        let value = Array::scalar(7u8).unwrap();
+
+        // An error synchronizing the parent after a successful rename must leave the published data intact.
+        assert_eq!(
+            context.save(&path, &value, &SaveOptions::new()),
+            Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() })
+        );
+        assert_eq!(path.is_checkpoint_finalized(), Ok(true));
+        assert_eq!(context.load(&path, ArrayType::scalar(DataType::U8)), Ok(value));
+    }
+
+    #[test]
     fn test_context_save_checkpointables_failed_commit() {
         let root = tempfile::tempdir().unwrap();
         let filesystem = RecordingFileSystem::default()
@@ -1569,12 +1686,16 @@ mod tests {
     #[test]
     fn test_validate_checkpointable_name() {
         assert_eq!(validate_checkpointable_name("weights.pending"), Ok(()));
-        let name = "_checkpoint_metadata.RYFT-PENDING";
-        assert_eq!(
-            validate_checkpointable_name(name),
-            Err(CheckpointError::InvalidArgument {
-                message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
-            }),
-        );
+        assert_eq!(validate_checkpointable_name("weights.lock"), Ok(()));
+        for name in ["_checkpoint_metadata.RYFT-PENDING", "state.ryft-lock", "_checkpoint_metadata.Ryft-Lock"] {
+            assert_eq!(
+                validate_checkpointable_name(name),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "`{name}` is a reserved file name of checkpoints and cannot name a checkpointable",
+                    ),
+                }),
+            );
+        }
     }
 }

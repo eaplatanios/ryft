@@ -1,0 +1,6 @@
+warmup executions = 1
+profiles = 2
+attempts = 4
+percentile = 90
+invalid compilation options: profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`
+policy of the CPU session = None

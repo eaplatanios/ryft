@@ -4,8 +4,8 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use crate::{
-    Api, Buffer, BufferSpecification, BufferType, Client, Device, Error, Event, HostBufferData, Layout, Memory,
-    NamedValue, invoke_pjrt_api_error_fn, slice_from_c_api,
+    Api, Buffer, BufferSpecification, BufferType, Client, Device, Error, Event, Layout, Memory, NamedValue,
+    invoke_pjrt_api_error_fn, slice_from_c_api,
 };
 
 /// Manager for transferring data from the host (i.e., the CPU) to a PJRT [`Device`]. This manager is essentially
@@ -223,7 +223,7 @@ impl<'c> HostToDeviceTransferManager<'c> {
     ///   - `data`: Data to transfer. Note that the data will be copied "as-is" (i.e., without performing any layout
     ///     transformations). This means that the data must already have the expected memory layout. PJRT may keep
     ///     reading `data` after this function returns and until the returned [`Event`] is ready, and so this function
-    ///     keeps a clone of the provided [`Arc`] alive until then.
+    ///     keeps the provided [`Arc`] alive until then.
     ///   - `offset`: Offset in the storage representation of the target [`Buffer`] on which to transfer the provided
     ///     data. This enables transferring different chunks of a [`Buffer`] potentially from different buffers in the
     ///     host memory. `offset` plus the length of `data` must not exceed
@@ -247,7 +247,8 @@ impl<'c> HostToDeviceTransferManager<'c> {
     ) -> Result<Event<()>, Error> {
         use ffi::PJRT_AsyncHostToDeviceTransferManager_TransferData_Args;
         let (buffer, c_index) = self.incomplete_buffer(index)?;
-        let transfer_size = data.as_ref().as_ref().len();
+        let bytes = data.as_ref().as_ref();
+        let transfer_size = bytes.len();
         let buffer_size = self.buffer_on_device_size_in_bytes(index)?;
         if offset.checked_add(transfer_size).is_none_or(|end| end > buffer_size) {
             return Err(Error::invalid_argument(format!(
@@ -255,14 +256,14 @@ impl<'c> HostToDeviceTransferManager<'c> {
                 this PJRT host-to-device transfer manager",
             )));
         }
-        let data = HostBufferData::from_host_buffer_arc(&data);
+
         let handle = invoke_pjrt_api_error_fn!(
             self.api(),
             PJRT_AsyncHostToDeviceTransferManager_TransferData,
             {
                 transfer_manager = self.to_c_api(),
                 buffer_index = c_index,
-                data = data.ptr,
+                data = bytes.as_ptr().cast(),
                 offset = offset as i64,
                 transfer_size = transfer_size as i64,
                 is_last_transfer = is_last_transfer,
@@ -275,23 +276,7 @@ impl<'c> HostToDeviceTransferManager<'c> {
             HostToDeviceTransferProgress::PartiallyTransferred
         });
 
-        // After a successful enqueue, PJRT may keep reading the host allocation until the transfer completes, so every
-        // failure path below must leak the keep-alive `drop_fn` closure instead of dropping it. Dropping the closure
-        // without invoking it would release our clone of `data` while the transfer may still be reading it. The
-        // `ManuallyDrop` wrapper suppresses that release whenever the closure is dropped without being invoked.
-        let drop_fn = data.drop_fn.map(ManuallyDrop::new);
-        let event = unsafe { Event::from_c_api(handle, self.api(), ()) }?;
-
-        // Register a callback to decrease the reference count of `data` once the transfer is completed.
-        if let Some(drop_fn) = drop_fn {
-            event.on_ready(move |_| {
-                // We ignore the error because there is nothing we can do with it here,
-                // and if something goes wrong, it should be reflected in `Buffer::ready`.
-                ManuallyDrop::into_inner(drop_fn)();
-            })?;
-        }
-
-        Ok(event)
+        unsafe { self.transfer_event(handle, data) }
     }
 
     /// Transfers the provided host buffer (interpreted as an XLA literal) to the `index`-th [`Buffer`] managed
@@ -332,8 +317,7 @@ impl<'c> HostToDeviceTransferManager<'c> {
     ///     the provided literal.
     ///   - `data`: Host buffer containing the literal bytes to transfer. Refer to the memory layout contract above
     ///     for information on the memory layout of this buffer. PJRT may keep reading `data` after this function
-    ///     returns and until the returned [`Event`] is ready, and so this function keeps a clone of the provided
-    ///     [`Arc`] alive until then.
+    ///     returns, so this function keeps the provided [`Arc`] alive until the returned [`Event`] is ready.
     ///   - `specification`: [`BufferSpecification`] describing how the provided `data` should be interpreted
     ///     as an XLA literal.
     pub fn transfer_literal<B: AsRef<[u8]> + Send + Sync + 'static, D: AsRef<[u64]>>(
@@ -350,42 +334,32 @@ impl<'c> HostToDeviceTransferManager<'c> {
                 cannot also receive a literal transfer",
             )));
         }
-        self.validate_literal(index, buffer, data.as_ref().as_ref().len(), &specification)?;
-        let dimensions = specification.dimensions.as_ref().iter().map(|&d| d as i64).collect::<Vec<_>>();
-        let data = HostBufferData::from_host_buffer_arc(&data);
+
+        let bytes = data.as_ref().as_ref();
+
+        self.validate_literal(index, buffer, bytes.len(), &specification)?;
+
+        // The macro builds the arguments before invoking PJRT. Keep the descriptor and its backing layout alive
+        // through both statements.
+        let mut layout = unsafe { specification.layout.to_c_api() };
         let handle = invoke_pjrt_api_error_fn!(
             self.api(),
             PJRT_AsyncHostToDeviceTransferManager_TransferLiteral,
             {
                 transfer_manager = self.to_c_api(),
                 buffer_index = c_index,
-                data = data.ptr,
-                shape_dims = dimensions.as_ptr(),
-                shape_num_dims = dimensions.len(),
+                data = bytes.as_ptr().cast(),
+                shape_dims = buffer.dimensions.as_ptr().cast(),
+                shape_num_dims = buffer.dimensions.len(),
                 shape_element_type = specification.element_type.to_c_api(),
-                shape_layout = &specification.layout.to_c_api() as *const _ as *mut _,
+                shape_layout = &mut layout as *mut _,
             },
             { done_with_h2d_transfer },
         )?;
+
         buffer.progress.set(HostToDeviceTransferProgress::Completed);
 
-        // After a successful enqueue, PJRT may keep reading the host allocation until the transfer completes, so every
-        // failure path below must leak the keep-alive `drop_fn` closure instead of dropping it. Dropping the closure
-        // without invoking it would release our clone of `data` while the transfer may still be reading it. The
-        // `ManuallyDrop` wrapper suppresses that release whenever the closure is dropped without being invoked.
-        let drop_fn = data.drop_fn.map(ManuallyDrop::new);
-        let event = unsafe { Event::from_c_api(handle, self.api(), ()) }?;
-
-        // Register a callback to decrease the reference count of `data` once the transfer is completed.
-        if let Some(drop_fn) = drop_fn {
-            event.on_ready(move |_| {
-                // We ignore the error because there is nothing we can do with it here,
-                // and if something goes wrong, it should be reflected in `Buffer::ready`.
-                ManuallyDrop::into_inner(drop_fn)();
-            })?;
-        }
-
-        Ok(event)
+        unsafe { self.transfer_event(handle, data) }
     }
 
     /// Sets the `index`-th [`Buffer`] managed by this [`HostToDeviceTransferManager`] to an "error" buffer that
@@ -480,6 +454,23 @@ impl<'c> HostToDeviceTransferManager<'c> {
         )?;
         buffer.retrieved.set(true);
         unsafe { Buffer::from_c_api(handle, self.api(), self.client) }
+    }
+
+    /// Retains the host bytes until PJRT signals completion of the submitted transfer.
+    unsafe fn transfer_event<B: Send + Sync + 'static>(
+        &self,
+        handle: *mut crate::events::ffi::PJRT_Event,
+        data: Arc<B>,
+    ) -> Result<Event<()>, Error> {
+        // If the plugin omits the event or callback registration fails, PJRT may still read the bytes.
+        // Only the completion callback can safely release them.
+        let data = ManuallyDrop::new(data);
+        let event = unsafe { Event::from_c_api(handle, self.api(), ()) }?;
+        event.on_ready(move |_| {
+            // PJRT has finished reading the host allocation.
+            drop(ManuallyDrop::into_inner(data));
+        })?;
+        Ok(event)
     }
 
     /// Returns the `index`-th [`HostToDeviceTransferBuffer`] of this [`HostToDeviceTransferManager`], along with that
@@ -711,7 +702,7 @@ impl<'s> Client<'s> {
 /// entire buffer. Different PJRT implementations can customize how the memory is allocated and deallocated.
 pub struct Chunk {
     /// PJRT C API representation of this [`Chunk`].
-    handle: *mut ffi::PJRT_Chunk,
+    handle: ffi::PJRT_Chunk,
 }
 
 impl Chunk {
@@ -721,22 +712,21 @@ impl Chunk {
         if handle.is_null() {
             Err(Error::invalid_argument("the provided PJRT chunk handle is a null pointer"))
         } else {
-            Ok(Self { handle })
+            // The send callback owns the data and its deleter, but PJRT can discard the descriptor on return.
+            Ok(Self { handle: unsafe { handle.read() } })
         }
     }
 
-    /// Returns a pointer to the underlying data (i.e., bytes) contained in this [`Chunk`].
+    /// Returns the bytes contained in this [`Chunk`].
     pub fn data(&self) -> &[u8] {
-        unsafe { slice_from_c_api((*self.handle).data as *const u8, (*self.handle).size) }
+        unsafe { slice_from_c_api(self.handle.data.cast(), self.handle.size) }
     }
 }
 
 impl Drop for Chunk {
     fn drop(&mut self) {
-        unsafe {
-            if let Some(deleter) = (*self.handle).deleter {
-                deleter((*self.handle).data, (*self.handle).deleter_arg);
-            }
+        if let Some(deleter) = self.handle.deleter {
+            unsafe { deleter(self.handle.data, self.handle.deleter_arg) };
         }
     }
 }
@@ -815,15 +805,24 @@ impl CopyToDeviceStream<'_> {
     /// multiple of this stream's [`CopyToDeviceStream::granule_byte_count`].
     pub fn add_chunk(&self, chunk: Chunk) -> Result<Event<()>, Error> {
         use ffi::PJRT_CopyToDeviceStream_AddChunk_Args;
-        let result = invoke_pjrt_api_error_fn!(
+
+        // PJRT takes ownership of the data and its deleter on dispatch. The macro evaluates the arguments
+        // only after it finds the function, so a missing function still drops the chunk here.
+        let mut submitted;
+        let handle = invoke_pjrt_api_error_fn!(
             self.api(),
             PJRT_CopyToDeviceStream_AddChunk,
-            { stream = self.handle, chunk = chunk.handle },
+            {
+                stream = self.handle,
+                chunk = {
+                    submitted = ManuallyDrop::new(chunk);
+                    &mut submitted.handle as *mut _
+                },
+            },
             { transfer_complete },
-        )
-        .and_then(|handle| unsafe { Event::from_c_api(handle, self.api(), ()) });
-        std::mem::forget(chunk);
-        result
+        )?;
+
+        unsafe { Event::from_c_api(handle, self.api(), ()) }
     }
 }
 
@@ -2021,6 +2020,9 @@ mod tests {
         // Create a `Chunk` with a nested scope so that we can verify that its `deleter` was called on `drop`.
         {
             let chunk = unsafe { Chunk::from_c_api(&mut ffi_chunk as *mut _) }.unwrap();
+
+            // PJRT can reuse the callback descriptor while the recipient still owns the data.
+            assert_eq!(std::mem::take(&mut ffi_chunk.size), bytes.len());
             assert_eq!(chunk.data(), bytes.as_slice());
             assert_eq!(deleted_counter.load(Ordering::SeqCst), 0);
         }
@@ -2062,5 +2064,31 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "the provided PJRT chunk handle is a null pointer",
         ));
+    }
+
+    #[test]
+    fn test_copy_to_device_stream_add_chunk_missing_function() {
+        let mut native_api = unsafe { std::ptr::read(test_cpu_plugin().api().to_c_api()) };
+        native_api.PJRT_CopyToDeviceStream_AddChunk = None;
+        let api = unsafe { Api::from_c_api(&native_api) }.unwrap();
+
+        // The missing function never sees the stand-in stream, which has no native resource to destroy.
+        let stream = std::mem::ManuallyDrop::new(unsafe {
+            CopyToDeviceStream::from_c_api(std::ptr::dangling_mut(), api).unwrap()
+        });
+        let deleted = AtomicUsize::new(0);
+        let chunk = Chunk {
+            handle: ffi::PJRT_Chunk {
+                data: std::ptr::null_mut(),
+                size: 0,
+                deleter: Some(chunk_deleter),
+                deleter_arg: (&deleted as *const AtomicUsize).cast_mut().cast(),
+            },
+        };
+        assert!(matches!(
+            stream.add_chunk(chunk),
+            Err(Error::MissingFunction { function_name: "PJRT_CopyToDeviceStream_AddChunk", .. }),
+        ));
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
     }
 }

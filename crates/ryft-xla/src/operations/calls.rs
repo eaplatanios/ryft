@@ -2197,7 +2197,7 @@ mod tests {
         CustomRuleRegistration, Differentiate, DifferentiationTracer, Dimension as CoreDimension, DimensionBounds,
         DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, DomainTracingContext,
         DotDimensionNumbers, DotOperation, DotsSavable, EagerInterpretationDriver, EmptyRegionDriver, Fill,
-        GatherDimensionNumbers, ImportingContext, IotaOperation, Layout, Max, Memory, MeshAxis, MeshAxisType,
+        GatherDimensionNumbers, ImportingContext, IotaOperation, Layout, Maximum, Memory, MeshAxis, MeshAxisType,
         MulOperation, NamedComposite, NothingSavable, PartialEvaluationContext, PartialEvaluationValue, PartialTracer,
         Place, Placeholder, Placement, Print, PrintOperation, ProgramBuilder as CoreProgramBuilder, Reduce,
         ReductionKind, ReferenceNewOperation, ReferenceReadOperation, RegionDriver, RematerializeOperation,
@@ -6335,7 +6335,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let maximum = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
-            |_, _, (left, right)| Ok(left.max(&right)?),
+            |_, _, (left, right)| Ok(left.maximum(&right)?),
             Vec::new(),
             (vector_type.clone(), vector_type.clone()),
             CompilationOptions::new(mesh.clone()),
@@ -6419,7 +6419,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let maximum = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
-            |_, _, (left, right)| Ok(left.max(&right)?),
+            |_, _, (left, right)| Ok(left.maximum(&right)?),
             Vec::new(),
             (vector_type.clone(), vector_type.clone()),
             CompilationOptions::new(mesh.clone()),
@@ -6478,7 +6478,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let maximum = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
-            |_, _, (left, right)| Ok(left.max(&right)?),
+            |_, _, (left, right)| Ok(left.maximum(&right)?),
             Vec::new(),
             (vector_type.clone(), vector_type.clone()),
             CompilationOptions::new(mesh.clone()),

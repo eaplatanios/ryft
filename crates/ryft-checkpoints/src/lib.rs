@@ -115,12 +115,54 @@
 //! with `context.load(&path, &mut loader)`. See the [data loader example](handlers::stateful) and the
 //! [`CheckpointableHandler`] contract in [`handlers`].
 //!
+//! ## Deriving a Mixed Checkpoint
+//!
+//! Derive [`Checkpointable`](derive@Checkpointable) to give each field a named entry. The default handler saves the
+//! weights below. [`JsonHandler`] saves the step and reads it back as a `u64`. Supply one restore input for each
+//! non-JSON field in declaration order. The generated request returns the complete struct.
+//!
+//! ```rust
+//! # #[cfg(feature = "safetensors")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use ryft_checkpoints::{Checkpointable, Context, SaveOptions};
+//! use ryft_core::{Array, ArrayType, DataType};
+//!
+//! #[derive(Checkpointable)]
+//! #[checkpoint(crate = "ryft_checkpoints")]
+//! struct TrainingState {
+//!     weights: Array,
+//!
+//!     #[checkpoint(json)]
+//!     step: u64,
+//! }
+//!
+//! # let directory = tempfile::tempdir()?;
+//! # let path = directory.path().join("step");
+//! let context = Context::default();
+//! let state = TrainingState { weights: Array::scalar(2f32)?, step: 7 };
+//! context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new())?;
+//!
+//! let request = TrainingState::checkpoint_loads(&context, ArrayType::scalar(DataType::F32));
+//! let restored = context.load_checkpointables(&path, request)?;
+//! assert_eq!(restored.weights, state.weights);
+//! assert_eq!(restored.step, 7);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "safetensors"))]
+//! # fn main() {}
+//! ```
+//!
+//! With the `ryft` facade, import `ryft::Checkpointable` and omit the `crate` attribute. For a background save, pass
+//! `state.into_checkpointables(&context)` to [`Context::save_checkpointables_async`]. A background load takes the
+//! same request as a synchronous load, provided that the inputs, handlers and restored state are `Send` and `'static`.
+//!
 //! # When a Save Becomes Visible
 //!
 //! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
-//! [`PathBuf`](std::path::PathBuf) or string selects [`LocalFileSystem`]. It synchronizes each file before publication.
-//! On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is
-//! complete (i.e., [`PublicationMode::AtomicRename`]).
+//! [`PathBuf`](std::path::PathBuf) or string selects [`struct@LocalFileSystem`]. By default, it synchronizes each file
+//! before publication. Use [`LocalFileSystem::with_synchronization`] to choose a different policy. On file systems with
+//! atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is complete
+//! (i.e., [`PublicationMode::AtomicRename`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
@@ -172,10 +214,11 @@
 //! logical mesh. Choose a new sharding when the axes change. Its platform features (e.g., `cuda-13` and `mps`) are
 //! available under the same names and enable `xla`.
 //!
-//! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure. With
-//! the `zarr` feature, `ZarrFormat` stores a group of Zarr v3 arrays. Choose a chunk shape for each parameter to match
-//! the slices you read. Group several chunks in one indexed storage shard to reduce the number of files. The `zstd`
-//! feature enables `ZarrFormat::with_zstd` for independently compressed chunks.
+//! Both parameter handlers can use the same storage formats. `SafetensorsFormat` writes one file per structure.
+//! `IndexedSafetensorsFormat` groups arrays by writer and file size. With the `zarr` feature, `ZarrFormat` stores
+//! a group of Zarr v3 arrays. Choose a chunk shape for each parameter to match the slices you read. Group several
+//! chunks in one indexed storage shard to reduce the number of files. The `zstd` feature enables
+//! `ZarrFormat::with_zstd` for independently compressed chunks.
 //!
 //! If several processes save one model together, give each process its role through
 //! [`MultiprocessingOptions`] and use a shared [`ProcessBarrier`] such as `XlaProcessBarrier`. Select the
@@ -243,15 +286,17 @@ mod generations;
 mod parts;
 mod resizing;
 
+pub use ryft_macros::Checkpointable;
+
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{CheckpointOperationContext, Context};
-pub use errors::CheckpointError;
+pub use errors::{CheckpointError, CustomCheckpointError};
 pub use filesystems::{
-    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSystem,
-    SeekableFileWriter, StorageLocation,
+    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSynchronization,
+    LocalFileSystem, SeekableFileWriter, StorageLocation,
 };
-pub use formats::{ArrayFormat, ShardWriter};
+pub use formats::{ArrayFormat, ShardWriter, WholeArrayWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
     JsonHandler, ParameterHandler, ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
@@ -273,14 +318,15 @@ pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata,
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
 pub use recovery::{MultiTierCheckpointer, SaveOutcome, SnapshotOptions};
-pub use saving::{Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
+pub use saving::{Checkpointable, Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use sessions::CheckpointSession;
 pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};
 pub use synchronization::{AsyncResponse, Cancellation};
 
 #[cfg(feature = "safetensors")]
 pub use safetensors::{
-    IndexedSafetensorsCheckpoint, SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors,
+    IndexedSafetensorsCheckpoint, IndexedSafetensorsFormat, SafetensorsCheckpoint, SafetensorsFormat,
+    stream_safetensors, write_safetensors,
 };
 
 #[cfg(feature = "object-store")]
@@ -302,6 +348,8 @@ mod tests {
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
 
+    use crate::filesystems::read_buffer;
+
     use super::*;
 
     /// Records reads and simulates failures after writes and during deletion. It inherits the default rejection of
@@ -321,6 +369,9 @@ mod tests {
         /// Path suffix of a write that fails after creating a file or directory.
         failing_write: Option<&'static str>,
 
+        /// Path suffix whose range reads request an impossible buffer size.
+        failed_allocation: Option<&'static str>,
+
         /// Path suffix whose range reads simulate corruption without changing the size on disk.
         corrupt_read: Option<&'static str>,
 
@@ -335,18 +386,16 @@ mod tests {
             self
         }
 
+        /// Exercises allocation failure without exhausting host memory.
+        pub(crate) fn with_failed_allocation(mut self, suffix: &'static str) -> Self {
+            self.failed_allocation = Some(suffix);
+            self
+        }
+
         /// Flips the first bit returned from a matching file to exercise replica verification.
         pub(crate) fn with_corrupt_read(mut self, suffix: &'static str) -> Self {
             self.corrupt_read = Some(suffix);
             self
-        }
-
-        /// Reports a disk space error after the file or directory becomes visible.
-        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
-            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
-                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
-            }
-            Ok(())
         }
 
         /// Fails the first removal of a directory ending in `suffix` just after deleting its `state` subdirectory.
@@ -369,6 +418,14 @@ mod tests {
         #[cfg(feature = "zarr")]
         pub(crate) fn take_writes(&self) -> Vec<(PathBuf, ThreadId)> {
             std::mem::take(&mut *self.writes.lock().unwrap())
+        }
+
+        /// Reports a disk space error after the file or directory becomes visible.
+        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
+            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
+                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
+            }
+            Ok(())
         }
     }
 
@@ -418,7 +475,8 @@ mod tests {
         }
 
         fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
-            LocalFileSystem.rename(from, to)
+            LocalFileSystem.rename(from, to)?;
+            self.validate_write(to)
         }
 
         fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
@@ -428,6 +486,9 @@ mod tests {
 
         fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
             self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
+            if self.failed_allocation.is_some_and(|suffix| path.ends_with(suffix)) {
+                return read_buffer(path.display(), usize::MAX);
+            }
             let mut bytes = LocalFileSystem.read_range(path, range)?;
             if self.corrupt_read.is_some_and(|suffix| path.ends_with(suffix))
                 && let Some(first) = bytes.first_mut()

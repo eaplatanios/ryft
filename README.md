@@ -18,15 +18,86 @@ CPU, GPU, TPU, etc. without needing a Python runtime.** Trait bounds tell the Ru
 function needs. Derive [`Parameterized`][macros-parameters] on a layer with `weight` and `bias` fields, and you can read
 its gradients as `gradients.weight` and `gradients.bias`.
 
-[Overview](#what-you-can-do-with-ryft) · [Example](#example) · [Feature Flags](#feature-flags) ·
+[Example](#example) · [Overview](#what-you-can-do-with-ryft) · [Feature Flags](#feature-flags) ·
 [Extending Ryft](#extending-ryft) · [Further Examples](#further-examples) · [Why "Ryft"?](#why-ryft)
+
+## Example
+
+The energy of a sampled signal can be computed as the sum of its squared samples. We will use the same `energy` function
+to see how each sample affects the energy and to process a batch of signals in one compiled call.
+
+Run `cargo add ryft` in a Rust project, put the following in `src/main.rs`, and run `cargo run`. The default `xla`
+feature includes CPU support. The first build may [download native libraries][xla-sys-example].
+
+If the build reports that `rustc_unicode::UNICODE_VERSION` differs from `char::UNICODE_VERSION`, try the Rust toolchain
+Ryft uses. Run `rustup toolchain install 1.100.1` and then `cargo +1.100.1 run` in your project.
+
+```rust
+use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
+use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, batch, differentiate_at, trace};
+
+/// Computes the energy of one signal.
+fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+    samples.mul(&samples)?.sum(&[0])
+}
+
+fn main() -> Result<(), Error> {
+    let first = [-2.0f32, 0.0, 3.0];
+    let second = [1.0f32, 2.0, 2.0];
+    let samples = Array::vector(first.to_vec())?;
+    assert_eq!(energy(samples.clone())?, Array::scalar(13.0f32)?);
+
+    // Trace once, then replay the program on different samples.
+    let (_, program) = trace(energy, samples.clone())?;
+    let next = Array::vector(second.to_vec())?;
+    assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
+
+    // Differentiate with respect to every sample in the first signal.
+    let gradient = differentiate_at(samples).gradient(energy)?;
+    assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
+
+    // Compile a version that computes one energy per row.
+    let session = Session::new()?;
+    let options = CompilationOptions::new(session.mesh([])?);
+    let rows = BatchAxis::new(0);
+    let energies = jit::<_, ArrayType, ArrayType, _>(
+        |(), signals| Ok(batch(energy, signals, rows, rows, None)?),
+        &session,
+        options,
+    );
+
+    let signals = Array::matrix(2, 3, [first, second].concat())?;
+    let input = session.place(signals, PlacementOptions::default())?;
+    let output = energies.execute((), input)?;
+    assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);
+
+    Ok(())
+}
+```
+
+The first signal has energy `4 + 0 + 9 = 13`. Each sample contributes its square to the total, so the derivative with
+respect to that sample is twice its value. The gradient `[-4, 0, 6]` tells us that a small increase in the last sample
+raises the energy more than the same increase in either of the others. Increasing the first sample toward zero lowers
+the energy.
+
+The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. With the built-in `Array`, the product and
+sum run immediately. During [`trace`][core-example], Ryft passes a tracer that records those operations for a given
+shape and element type. The program can replay them on the second signal because both signals have three `F32` samples.
+
+On concrete arrays and tracers, `(&samples * &samples).sum(&[0])?` computes the same energy without consuming `samples`.
+Use `.mean(&[0])?` in place of `.sum(&[0])?` for the mean square.
+
+In the last assertion, `[13, 9]` contains one energy per row. The first `rows` argument to `batch` identifies each row
+as a separate signal. The second stacks the scalar results into a vector. Because `batch` runs inside `jit`, the first
+call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
+element type on the same device can [reuse the compiled code][xla-example].
 
 ## What You Can Do with Ryft
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA and checkpointing by default. You can also depend directly on the crates
-below.
+transformations, and macros. It enables XLA and checkpointing by default. You can also depend directly on the published
+crates below.
 
 ### Transform a Function
 
@@ -79,73 +150,10 @@ also launch existing kernels on your own CUDA or HIP stream.
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-rocm`][ryft-rocm]
 
-## Example
+### Tools in the Repository
 
-The energy of a sampled signal can be computed as the sum of its squared samples. We will use the same `energy` function
-to see how each sample affects the energy and to process a batch of signals in one compiled call.
-
-Run `cargo add ryft` in a Rust project, put the following in `src/main.rs`, and run `cargo run`. The default `xla`
-feature includes CPU support. The first build may [download native libraries][xla-sys-example].
-
-If the build reports that `rustc_unicode::UNICODE_VERSION` differs from `char::UNICODE_VERSION`, try the Rust toolchain
-Ryft uses. Run `rustup toolchain install 1.100.1` and then `cargo +1.100.1 run` in your project.
-
-```rust
-use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
-use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
-
-/// Computes the energy of one signal.
-fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
-}
-
-fn main() -> Result<(), Error> {
-    let first = [-2.0f32, 0.0, 3.0];
-    let second = [1.0f32, 2.0, 2.0];
-    let samples = Array::vector(first.to_vec())?;
-    assert_eq!(energy(samples.clone())?, Array::scalar(13.0f32)?);
-
-    // Trace once, then replay the program on different samples.
-    let (_, program) = trace(energy, samples.clone())?;
-    let next = Array::vector(second.to_vec())?;
-    assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
-
-    // Differentiate with respect to every sample in the first signal.
-    let gradient = differentiate_at(samples).gradient(energy)?;
-    assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
-
-    // Compile a version that computes one energy per row.
-    let session = Session::new()?;
-    let options = CompilationOptions::new(session.mesh([])?);
-    let rows = BatchAxis::new(0);
-    let energies = jit::<_, ArrayType, ArrayType, _>(
-        |(), signals| Ok(batch(energy, signals, rows, rows, None)?),
-        &session,
-        options,
-    );
-
-    let signals = Array::matrix(2, 3, [first, second].concat())?;
-    let input = session.place(signals, PlacementOptions::default())?;
-    let output = energies.execute((), input)?;
-    assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);
-
-    Ok(())
-}
-```
-
-The first signal has energy `4 + 0 + 9 = 13`. Each sample contributes its square to the total, so the derivative with
-respect to that sample is twice its value. The gradient `[-4, 0, 6]` tells us that a small increase in the last sample
-raises the energy more than the same increase in either of the others. Increasing the first sample toward zero lowers
-the energy.
-
-The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. With the built-in `Array`, the product and
-sum run immediately. During [`trace`][core-example], Ryft passes a tracer that records those operations for a given
-shape and element type. The program can replay them on the second signal because both signals have three `F32` samples.
-
-In the last assertion, `[13, 9]` contains one energy per row. The first `rows` argument to `batch` identifies each row
-as a separate signal. The second stacks the scalar results into a vector. Because `batch` runs inside `jit`, the first
-call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
-element type on the same device can [reuse the compiled code][xla-example].
+Use [`ryft-docs`][ryft-docs] to build and preview the [Ryft guide][guide] from a checkout of the repository. It also
+checks the examples in the guide and the crate READMEs.
 
 ## Feature Flags
 
@@ -168,7 +176,8 @@ you only need the built-in arrays and transformations. The [core example][core-e
 - **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic].
 - **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
   With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13 archive
-  to compile for both target families without installing the ROCm PJRT plugin.
+  to compile for both target families without installing the ROCm PJRT plugin. Even without `xla`, `triton` depends on
+  [`ryft-xla-sys`][ryft-xla-sys], so the first build downloads its native archive.
 
 To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For example,
 `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA launcher, XLA and
@@ -191,6 +200,8 @@ rules][xla-accelerators].
 
 - The [multilayer perceptron][mlp] learns XOR by differentiating a loss with respect to the model parameters. Its
   `parity` mode compares the losses and predictions for arrays and array IR values on each backend.
+- The [batched tracing example][core-batched-tracing] traces `energy` inside `batch` and prints the program that the
+  batching rule records.
 - The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
 - The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
   latest two checkpoints and restores the newest one.
@@ -217,9 +228,11 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 
 [checkpoint-recovery]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/recovery.rs
 [checkpoint-timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
+[core-batched-tracing]: https://docs.rs/crate/ryft/latest/source/examples/core/batched_tracing.rs
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
+[guide]: https://github.com/eaplatanios/ryft/blob/main/docs/src/SUMMARY.md
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [jax]: https://docs.jax.dev/en/latest/
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
@@ -238,6 +251,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md
+[ryft-docs]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-docs/README.md
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [ryft-macros]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
 [ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md

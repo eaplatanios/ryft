@@ -1,0 +1,1 @@
+block window `4..6` extends beyond extent 5 on array axis 0

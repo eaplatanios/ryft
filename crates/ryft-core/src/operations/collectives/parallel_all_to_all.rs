@@ -36,7 +36,7 @@ use crate::operations::collectives::{
 use crate::operations::comparisons::Compare;
 use crate::operations::constants::constant::{ConstantOperation, DimensionConstant};
 use crate::operations::differentiation::linear_call::LinearCallOperation;
-use crate::operations::dimensions::dimension_max::DimensionMax;
+use crate::operations::dimensions::dimension_maximum::DimensionMaximum;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
 use crate::operations::manipulation::broadcasting::{DynamicBroadcast, DynamicBroadcastOperation};
 use crate::operations::manipulation::conversions::CastOperation;
@@ -904,7 +904,7 @@ where
         + ValueProjection<DimensionType>,
     <C::Value as ValueProjection<ArrayType>>::Projected: Transpose + Value<Type = ArrayType>,
     <C::Value as ValueProjection<DimensionType>>::Projected:
-        Compare<C::Value> + DimensionMax + Rem + Div + Mul + Value<Type = DimensionType>,
+        Compare<C::Value> + DimensionMaximum + Rem + Div + Mul + Value<Type = DimensionType>,
 {
     #[inline]
     fn batch_in_parent<D: BatchingDriver<C, ArrayIrBatchingPolicy>>(

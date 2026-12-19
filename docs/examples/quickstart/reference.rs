@@ -1,0 +1,93 @@
+// ANCHOR: imports
+use ryft::{
+    Array, ArrayType, BatchAxis, DataType, Mul, ProgramError, Random,
+    RandomAlgorithm, Reduce, Sub, Typed, batch, differentiate_at,
+};
+// ANCHOR_END: imports
+
+// ANCHOR: main
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ANCHOR: arrays
+    // Create arrays from Rust data. The type of an array combines its data
+    // type with its shape, and its elements are stored in row-major order.
+    let features = Array::matrix(4, 3, FEATURES.concat())?;
+    let targets = Array::vector(TARGETS.to_vec())?;
+    println!("features: {}", features.r#type());
+    println!(
+        "targets: {} = {:?}",
+        targets.r#type(),
+        targets.elements::<f32>()?
+    );
+    // ANCHOR_END: arrays
+
+    // ANCHOR: random
+    // Draw the initial weights from an explicit random state. Splitting the
+    // state gives independent keys, and a key always draws the same numbers.
+    let state = Array::from_elements(
+        RandomAlgorithm::ThreeFry.state_type(),
+        &[42u64, 0],
+    )?;
+    let (_, keys) = state.split_rng_key(2)?;
+    let weights_type = ArrayType::new_static(DataType::F32, [3]);
+    let (_, weights) = keys[0].random_normal(&weights_type)?;
+    println!("weights = {:.4?}", weights.elements::<f32>()?);
+    assert_eq!(keys[0].random_normal(&weights_type)?.1, weights);
+    assert_ne!(keys[1].random_normal(&weights_type)?.1, weights);
+    // ANCHOR_END: random
+
+    // ANCHOR: error
+    // Call the function with an example that has two features instead of
+    // three. The product cannot pair the elements, so the call returns a
+    // typed error instead of panicking.
+    let short = (Array::vector(vec![1.0f32, 2.0])?, Array::scalar(1.0f32)?);
+    match squared_error(weights.clone(), short) {
+        Err(ProgramError::Type(error)) => println!("rejected: {error}"),
+        result => panic!("expected a type error but got {result:?}"),
+    }
+    // ANCHOR_END: error
+
+    // ANCHOR: gradient
+    // Differentiate the loss of the first example with respect to the
+    // weights. The example is a capture, so it gets no gradient.
+    let first =
+        (Array::vector(FEATURES[0].to_vec())?, Array::scalar(TARGETS[0])?);
+    let (loss, gradient) = differentiate_at(weights.clone())
+        .with_captures(first)
+        .value_and_gradient(squared_error)?;
+    println!("loss = {:.4?}", loss.elements::<f32>()?);
+    println!("gradient = {:.4?}", gradient.elements::<f32>()?);
+    // ANCHOR_END: gradient
+
+    // Check the gradient against the formula 2 (w · x - y) x.
+    let w = weights.elements::<f32>()?;
+    let x = FEATURES[0];
+    let error = w.iter().zip(x).map(|(w, x)| w * x).sum::<f32>() - TARGETS[0];
+    for (gradient, x) in gradient.elements::<f32>()?.iter().zip(x) {
+        assert!((gradient - 2.0 * error * x).abs() < 1e-5);
+    }
+
+    // ANCHOR: batch
+    // Batch the function over the leading axis of the features and the
+    // targets. The weights are replicated, so every example uses them.
+    let losses = batch(
+        |(weights, example)| squared_error(weights, example),
+        (weights.clone(), (features, targets)),
+        (BatchAxis::replicated(), BatchAxis::new(0)),
+        BatchAxis::new(0),
+        None,
+    )?;
+    let losses = losses.elements::<f32>()?;
+    println!("losses = {losses:.4?}");
+
+    // Compare with a loop that calls the function once per example.
+    for (index, loss) in losses.iter().enumerate() {
+        let features = Array::vector(FEATURES[index].to_vec())?;
+        let example = (features, Array::scalar(TARGETS[index])?);
+        let expected = squared_error(weights.clone(), example)?;
+        assert!((loss - expected.elements::<f32>()?[0]).abs() < 1e-6);
+    }
+    // ANCHOR_END: batch
+
+    Ok(())
+}
+// ANCHOR_END: main

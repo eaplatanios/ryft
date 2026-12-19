@@ -635,7 +635,7 @@ mod tests {
 
     use ryft_core::{
         AddOperation, ArrayOperations, ArrayType, BroadcastOperation, Compare, CompilationTracer, Condition,
-        ConstrainSharding, Device, DeviceMesh, Dimension, Max, MeshAxis, Placeholder, ProgramBuilder, Real, Reduce,
+        ConstrainSharding, Device, DeviceMesh, Dimension, Maximum, MeshAxis, Placeholder, ProgramBuilder, Real, Reduce,
         ScanOptions, Shape, ValueProjection, WhileOptions, scan, r#while,
     };
     use ryft_mlir::{Context as MlirContext, DialectHandle};
@@ -1593,7 +1593,7 @@ mod tests {
             let input_type = ArrayType::new_static(DataType::F32, [8, 4]).with_sharding(sharding).unwrap();
             let traced: TracedProgram<(ArrayType, ArrayType), ArrayType> = trace(
                 |(left, right): (ArrayTracer, ArrayTracer)| match kind {
-                    UnreducedKind::Max => left.max(&right).unwrap(),
+                    UnreducedKind::Max => left.maximum(&right).unwrap(),
                     _ => left.reduce_mean(&[1]).unwrap() - right.reduce_mean(&[1]).unwrap(),
                 },
                 (input_type.clone(), input_type),

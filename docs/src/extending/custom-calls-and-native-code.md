@@ -1,0 +1,178 @@
+# Custom Calls and Native Code
+
+A _custom call_ is a StableHLO operation that passes its inputs to a native function registered with XLA under a name.
+The function is called a _handler_. Use a custom call when a program needs work that XLA cannot compile from StableHLO,
+such as a host library or a kernel you compiled yourself. The handler receives raw pointers and runs inside XLA, so
+neither Ryft nor XLA can check what it does with them. The code that registers it takes on that responsibility.
+
+This chapter writes a handler in Rust, registers it through a runtime provider of a session, calls it, checks the
+result on the host and propagates an error from the handler. It then follows the CUDA integration from registration
+to teardown. It assumes [Sessions and Platforms](../xla/sessions-and-platforms.md) and applies to the XLA backend
+only.
+
+## Example
+
+The only dependency is `ryft` with its `xla` feature. The handler is an `unsafe extern "C"` Rust function, so the
+program needs no C compiler and no other crate:
+
+```toml
+{{#include ../../generated/custom-calls-native-handler.toml}}
+```
+
+```rust
+{{#include ../../examples/custom_calls/native.rs:imports}}
+
+{{#include ../../examples/custom_calls/native.rs:handler}}
+
+{{#include ../../examples/custom_calls/native.rs:provider}}
+
+{{#include ../../examples/custom_calls/native.rs:main}}
+```
+
+On the CPU, `cargo run` prints the following:
+
+```text
+{{#include ../../examples/custom_calls/native_output.txt}}
+```
+
+## How Custom Calls Work
+
+### Declaring the Call
+
+[`CustomCallOperation::new`](../api/ryft/struct.CustomCallOperation.html) names the target, which is the name the
+handler is registered under, and the types of the outputs. XLA allocates the outputs from these types before it calls
+the handler, so they are part of the contract between the program and the handler. `with_attribute` adds constant
+attributes that the handler reads from its call frame. The example needs none.
+[`with_runtime_requirements`](../api/ryft_xla/sessions/runtimes/trait.CustomCallOperationExtension.html) records the
+runtime contract that the call needs, here `guide.energy` version 1.
+
+[`CustomCall::custom_call`](../api/ryft/trait.CustomCall.html) applies the operation. The example calls it eagerly on
+arrays placed in a session. Inside a traced function, the same call becomes an instruction of the program. Ryft
+lowers it to a `stablehlo.custom_call` with API version 4, the typed foreign function interface (FFI) of XLA. The
+built-in reference backend rejects custom calls, because it has no native handlers.
+
+### The Handler ABI
+
+XLA calls a handler with a pointer to a call frame, which describes the inputs, the outputs, the attributes and the
+execution stage. The handler returns a null pointer on success and an XLA error otherwise. The
+[XLA FFI documentation](https://openxla.org/xla/custom_call) defines this contract.
+[`FfiHandler::dispatch`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiHandler.html#method.dispatch) handles its
+mechanics. It answers the metadata query that XLA sends when the handler is registered, where `FfiTypeId::UNKNOWN`
+declares that the handler keeps no state. For every other invocation, it calls the closure with a safe
+[`FfiCallFrame`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiCallFrame.html), turns an `FfiError` into an
+error that XLA owns, and turns a panic into `FfiError::Internal` so that it does not unwind into XLA. The closure
+selects the stages it handles. `energy_handler` computes in the execution stage only.
+
+### Trust and Memory Safety
+
+The `unsafe` blocks of `native_energy` rely on properties that no metadata check can establish, so each `SAFETY`
+comment says where its property comes from. `validate_type_and_shape` compares the buffer descriptors with what the
+handler expects, which catches a call declared with other types. It cannot show that a pointer is valid for the
+declared extents. That guarantee comes from XLA, which allocated the buffers.
+
+| Property | How the example establishes it |
+|---|---|
+| Memory space | The handler is registered for `"cpu"` only, and the provider rejects other platforms, so pointers refer to host memory. |
+| Bounds | XLA allocates each buffer for the type and extents of its descriptor, and the handler checks the descriptor first. |
+| Alignment | The handler rejects pointers that are not aligned for `f32` instead of assuming an alignment. |
+| Aliasing | The call declares no input-output alias, so the output never shares memory with the input. |
+| Lifetime | The slice and the pointers live only for the call. The handler keeps nothing after it returns. |
+| Completion | The CPU handler finishes its work before it returns, so the execution sees the written output. |
+
+A handler that finishes its work later, such as a GPU kernel on a stream, must tell XLA when the work completes and
+keep everything it uses alive until then. [`FfiFuture`](../api/ryft_pjrt/extensions/ffi/futures/struct.FfiFuture.html)
+represents such work. The CUDA integration below launches on the stream of the invocation instead.
+
+Registration is global to the process.
+[`Client::register_ffi_handler`](../api/ryft_pjrt/clients/struct.Client.html#method.register_ffi_handler) adds the
+handler to the registry of the PJRT plugin, and every program in every session of that process that names the target
+reaches it. A temporary variation of the example confirmed this with a custom call that had no runtime requirement,
+in a session without the provider. Before the provider ran, the call failed with the following message:
+
+```text
+No FFI handler registered for guide.energy on a platform Host (canonical host)
+```
+
+The same call succeeded with `[13.0]` after the provider had registered the handler. A runtime requirement therefore
+makes sure that the handler is registered when a program needs it. It does not limit which programs can call the
+handler. Choose target names that no other library uses, and register only handlers you trust with every program the
+process runs.
+
+### Errors from the Handler
+
+A handler error fails the call. `native_energy` returns `FfiError::invalid_argument` for a sample that is not finite,
+and `custom_call` returns an error with the same message, `sample 1 is not finite`. The descriptor checks report a
+call declared with the wrong types in the same way. In a variation that declared an `f64` output,
+`validate_type_and_shape` failed the call with `output buffer differs from its declared element type or shape`. A
+panic in the closure becomes an error that starts with `FFI handler panicked`, according to the source of `dispatch`.
+This guide did not run that case.
+
+### The Runtime Provider
+
+A [`RuntimeProvider`](../api/ryft_xla/sessions/runtimes/trait.RuntimeProvider.html) implements one runtime contract
+for a session. [`RuntimeExtensions`](../api/ryft_xla/sessions/runtimes/struct.RuntimeExtensions.html) collects the
+providers of a session. `RuntimeExtensions::new()` starts with the built-in providers of Ryft, such as the one for
+printing, and `with_provider` adds one more.
+
+The session calls `initialize` once for each requirement, before it first compiles, loads or executes a program that
+needs it, and keeps the returned
+[`RuntimeExtension`](../api/ryft_xla/sessions/runtimes/trait.RuntimeExtension.html) for later calls. `EnergyProvider`
+checks the ABI version and the platform before it registers the handler. A variation that required version 2 failed
+with ``runtime extension `guide.energy` does not support ABI version 2``. A failed initialization may be retried, so
+registration must be safe to repeat. XLA accepts a second registration of the same handler.
+
+A session without a provider for the requirement fails the call before any native code runs, as the last line of the
+output shows. The returned extension can also check the devices of each execution in `validate` and attach data for
+the handler in `prepare`. `EnergyRuntime` keeps no state and uses both defaults.
+
+### Following the CUDA Integration
+
+The CUDA integration in [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/src/xla/mod.rs)
+uses the same pieces for compiled GPU kernels. This guide describes it from its source and did not run it.
+
+```text
+  unsafe runtime_provider()       caller vouches for every kernel image
+            │
+            ▼
+  first program that needs        initialize: reject non-CUDA clients, load the
+  `ryft.kernel.cuda`              driver and a launcher, register the handler
+            │
+            ▼
+  every execution                 validate the devices, retain the launcher,
+                                  lend it to the handler as user data
+            │
+            ▼
+  handler                         check the buffers, launch on the stream of
+                                  the invocation
+            │
+            ▼
+  completion and teardown         release the launcher, unload cached modules
+```
+
+[`ryft_cuda::xla::runtime_provider`](../api/ryft_cuda/xla/fn.runtime_provider.html) is `unsafe` because neither XLA
+nor the CUDA driver can verify that a kernel image matches its declared parameters, stays within its buffers, respects
+aliasing and keeps asynchronous resources alive. Its caller must control every program that any session using the
+provider runs, including restored executables and handwritten custom calls. The Triton and cuTile compiler
+bindings supply this provider for the kernels they compile, so only raw calls and restored executables add it by hand.
+
+In `prepare`, the runtime checks that the execution uses the client it was initialized for. It keeps a reference to
+the launcher with
+[`ExecutionResources::retain`](../api/ryft_xla/sessions/runtimes/struct.ExecutionResources.html#method.retain) until
+the execution completes, and passes a pointer to it to the handler with the `unsafe`
+[`add_ffi_user_data`](../api/ryft_xla/sessions/runtimes/struct.ExecutionResources.html#method.add_ffi_user_data). Its
+safety argument is that the retained reference outlives every use of the pointer. The launcher unloads cached modules
+during cleanup, including when the last session is dropped, and the caller must make sure that no CUDA graph capture
+runs during a launch or that cleanup.
+
+## Further Examples
+
+- The tests of
+  [`ryft-xla/src/sessions/runtimes.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs)
+  write providers whose extensions pass state to a handler through `prepare` and user data.
+- The tests of
+  [`ryft-xla/src/operations/custom_call.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/operations/custom_call.rs)
+  read attributes in a handler.
+- [Lowering Rules and Runtime Extensions](lowering-rules-and-runtime-extensions.md) changes the StableHLO of an
+  operation when no native code is needed.
+- [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) calls compiled kernels, whose bindings supply
+  their runtime providers.

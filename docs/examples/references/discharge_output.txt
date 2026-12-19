@@ -1,0 +1,23 @@
+lambda %0:ref<f32[]>, %1:f32[3] .
+let %2:ref<f32[]>, %3:f32[3] = scan [carry_count=1, iteration_count=3, reverse=false] %0 %1 [
+    body={
+        lambda %0:i64[], %1:ref<f32[]>, %2:f32[] .
+        let () = reference_add_update %1 %2
+            %3:f32[] = reference_read %1
+        in (%1, %3)
+    },
+]
+in (%3)
+lambda %0:f32[], %1:f32[3] .
+let %2:f32[], %3:f32[3] = scan [carry_count=1, iteration_count=3, reverse=false] %0 %1 [
+    body={
+        lambda %0:i64[], %1:f32[], %2:f32[] .
+        let %3:f32[] = add %1 %2
+        in (%3, %3)
+    },
+]
+in (%3, %2)
+public outputs: 1
+ExternalReferenceBinding { source: Input { index: 0 }, output_index: Some(1) }
+[11.0, 13.0, 16.0]
+16.0

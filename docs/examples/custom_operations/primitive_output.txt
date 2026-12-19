@@ -1,0 +1,8 @@
+output type = f32[3]
+error: `hypotenuse` inputs must have the same type but got `f32[3]` and `f32[2]`
+eager = [5.0, 13.0, 1.4142136e20]
+lambda %0:f32[3], %1:f32[3], %2:f32[3] .
+let %3:f32[3] = hypotenuse %0 %1
+    %4:f32[3] = hypotenuse %3 %2
+in (%4)
+interpreted = [13.0, 85.0, 1.4142136e20]

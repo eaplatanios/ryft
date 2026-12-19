@@ -1,0 +1,7 @@
+save only "hidden":
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] tagged `hidden`
+save only "hiden":
+  f32[4, 3] from the input 1
+  f32[4] from the input 0

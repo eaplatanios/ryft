@@ -583,9 +583,8 @@ pub(crate) mod ffi {
         pub len: usize,
     }
 
-    impl<S: AsRef<str>> From<S> for XLA_FFI_ByteSpan {
-        fn from(value: S) -> Self {
-            let value = value.as_ref();
+    impl From<&str> for XLA_FFI_ByteSpan {
+        fn from(value: &str) -> Self {
             Self { ptr: value.as_ptr() as *const std::ffi::c_char, len: value.len() }
         }
     }

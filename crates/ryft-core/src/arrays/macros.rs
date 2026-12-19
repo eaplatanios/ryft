@@ -77,8 +77,9 @@ macro_rules! dispatch_on_array_element_type {
         ) $data_type, |$element| $body)
     };
 
-    (@numeric $data_type:expr, |$element:ident| $body:expr $(,)?) => {
-        $crate::arrays::macros::dispatch_on_array_element_type!(@arms(
+    // Share the numeric types between runtime dispatch and per-type implementations.
+    (@numeric $($dispatch:tt)+) => {
+        $crate::arrays::macros::dispatch_on_array_element_type! { @arms(
             (I1, $crate::arrays::elements::i1),
             (I2, $crate::arrays::elements::i2),
             (I4, $crate::arrays::elements::i4),
@@ -111,7 +112,7 @@ macro_rules! dispatch_on_array_element_type {
             (F64, f64),
             (C64, $crate::arrays::elements::Complex<f32>),
             (C128, $crate::arrays::elements::Complex<f64>),
-        ) $data_type, |$element| $body)
+        ) $($dispatch)+ }
     };
 
     (@ordered $data_type:expr, |$element:ident| $body:expr $(,)?) => {
@@ -287,6 +288,12 @@ macro_rules! dispatch_on_array_element_type {
         ) $data_type, |$element| $body)
     };
 
+    // Invoke the selected macro once per element type, forwarding its arguments as one token tree.
+    (@arms($(($variant:ident, $element_type:ty)),+ $(,)?) @each $callback:ident!(@$arm:ident $args:tt)) => {
+        $($crate::$callback!(@$arm $args, $element_type);)+
+    };
+
+    // Dispatch a runtime data type to the caller's expression.
     (@arms($(($variant:ident, $element_type:ty)),+ $(,)?) $data_type:expr, |$element:ident| $body:expr $(,)?) => {
         match $data_type {
             $(

@@ -1,0 +1,13 @@
+staged program:
+lambda %0:f32[3] .
+let %1:f32[3] = mul %0 %0
+    %2:f32[] = reduce [kind=sum, axes=[0]] %1
+in (%2)
+XLA compilations after staging = 0
+XLA compilations after compiling = 1
+compiled for f32[3] -> f32[]
+energy = [13.0]
+four samples: runtime input type `f32[4]` does not refine declared type `f32[3]`
+energy = [9.0]
+dispatch misses = 1, compilation requests = 1
+XLA compilations after the jit call = 1

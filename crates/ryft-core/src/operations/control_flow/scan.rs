@@ -109,14 +109,14 @@ use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 /// Type-family semantics for [`ScanOperation`].
 ///
 /// These rules are independent of the execution domain, so inference, transforms, and lowering can validate scans
-/// without requiring any runtime value representation or iteration capabilities. The shared [`ArrayMemberType`] and
-/// [`ReferenceMemberType`] projections distinguish arrays from references to arrays. Iteration count types are
+/// without requiring any runtime value representation or iteration capabilities. The shared [`ArrayMemberType`]
+/// and [`ReferenceMemberType`] projections distinguish arrays from references to arrays. Iteration count types are
 /// inspected through their canonical [`ArrayIrType`] representation, so homogeneous array families need no first-class
 /// dimension projection. Conversion into that representation must preserve the member kind and metadata exposed by the
 /// projections. The scan contract is stated once over those views, and each family only restricts it: [`ArrayType`]
-/// stacks per-iteration arrays along a static leading axis and requires a static iteration count and fully static
-/// bodies, while [`ArrayIrType`] additionally permits references and first-class dimensions in carry positions and a
-/// dynamic iteration count supplied by a trailing dimension input. Every family requires the body's first input to be
+/// requires a static iteration count and static slice shapes but permits dynamically shaped carries. [`ArrayIrType`]
+/// additionally permits dynamic slices, references and first-class dimensions in carry positions, and a dynamic
+/// iteration count supplied by a trailing dimension input. Every family requires the body's first input to be
 /// a scalar [`I64`](DataType::I64) slice index.
 ///
 /// Trailing array inputs enter as slices. A reference to a statically shaped array stack enters unchanged, and the body
@@ -144,7 +144,8 @@ pub trait ScanType:
     fn iteration_count_type(iteration_count: &Dimension) -> Result<Self, TypeError>;
 
     /// Validates the restrictions that this family places on the members of a declared iteration body beyond the shared
-    /// index and carry contract (e.g., homogeneous array bodies must be fully static).
+    /// index and carry contract. Without a carry count, [`ArrayType`] checks every member as a stacked slice. Use
+    /// [`Self::validate_scan_body_type_signature`] to validate a complete body with carries.
     ///
     /// # Parameters
     ///
@@ -174,51 +175,8 @@ pub trait ScanType:
         carry_count: usize,
         iteration_count: &Dimension,
     ) -> Result<(), TypeError> {
-        // Validate the declared iteration count before inspecting or specializing the body signature.
-        if let Some(iteration_count) = iteration_count.value()
-            && iteration_count > MAX_DIMENSION_EXTENT
-        {
-            return Err(TypeError::invalid(format!(
-                "`{SCAN_OPERATION_NAME}` iteration count {iteration_count} exceeds \
-                 the maximum supported extent {MAX_DIMENSION_EXTENT}",
-            )));
-        }
-
-        if iteration_count.variable().is_some() {
-            Self::iteration_count_type(iteration_count)?;
-        }
-
-        if body_input_types.first() != Some(&Self::from(ArrayType::scalar(DataType::I64))) {
-            return Err(TypeError::invalid(format!(
-                "`{SCAN_OPERATION_NAME}` body input 0 must be a scalar `i64` slice index",
-            )));
-        }
-
-        // The signature is validated independently of the stacked-axis placements, which output inference applies.
-        let scan = ScanOperation::<Self>::new(carry_count, iteration_count.clone());
-        scan.declared_input_types(body_input_types)?;
-        scan.declared_output_types(body_output_types)?;
-        let body_input_types = &body_input_types[1..];
-
-        // Every iteration after the first enters the body with its carry outputs, so they must join with the carry
-        // inputs into the carry inputs themselves. They may then differ from them only in placement that the carry
-        // inputs do not track (e.g., a sharded carry output for a carry input without a sharding), which every body
-        // entry admits. A carry input that tracks such placement is not the join of a carry output that differs from
-        // it, and is rejected with the mismatch of the two signatures. The `Scan` capability traces its body at the
-        // joined carries instead.
-        let carry_types = common_control_flow_signature(
-            format_args!("`{SCAN_OPERATION_NAME}` body carry"),
-            &body_input_types[..carry_count],
-            &body_output_types[..carry_count],
-        )?;
-        if carry_types != body_input_types[..carry_count] {
-            check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
-                &body_input_types[..carry_count],
-                &body_output_types[..carry_count],
-            ]);
-        }
-
-        Self::validate_scan_body_members(body_input_types, body_output_types)
+        validate_scan_body_signature(body_input_types, body_output_types, carry_count, iteration_count)?;
+        Self::validate_scan_body_members(&body_input_types[1..], body_output_types)
     }
 
     /// Validates the operation inputs against the declared iteration inputs, including the type and identity of a
@@ -462,23 +420,17 @@ impl ScanType for ArrayType {
     }
 
     fn validate_scan_body_members(body_input_types: &[Self], body_output_types: &[Self]) -> Result<(), TypeError> {
-        // Homogeneous bodies cannot carry dynamic array shapes. Report body positions, including the index input.
-        for (role, index, r#type) in body_input_types
-            .iter()
-            .enumerate()
-            .map(|(index, r#type)| ("input", index + 1, r#type))
-            .chain(body_output_types.iter().enumerate().map(|(index, r#type)| ("output", index, r#type)))
-        {
-            for (axis, dimension) in r#type.shape().dimensions().iter().enumerate() {
-                if dimension.value().is_none() {
-                    return Err(TypeError::invalid(format!(
-                        "`{}` body {} {} must have a fully static type but axis {} of `{}` has size `{}`",
-                        SCAN_OPERATION_NAME, role, index, axis, r#type, dimension,
-                    )));
-                }
-            }
-        }
-        Ok(())
+        validate_scan_slices(body_input_types, body_output_types, 0)
+    }
+
+    fn validate_scan_body_type_signature(
+        body_input_types: &[Self],
+        body_output_types: &[Self],
+        carry_count: usize,
+        iteration_count: &Dimension,
+    ) -> Result<(), TypeError> {
+        validate_scan_body_signature(body_input_types, body_output_types, carry_count, iteration_count)?;
+        validate_scan_slices(&body_input_types[1..], body_output_types, carry_count)
     }
 }
 
@@ -3896,6 +3848,92 @@ impl<C: Context<Type: ScanType + DifferentiableType>> ScanJvp<C> {
     }
 }
 
+/// Checks the index, iteration count and carry contract shared by all [`ScanType`] implementations.
+fn validate_scan_body_signature<T: ScanType>(
+    body_input_types: &[T],
+    body_output_types: &[T],
+    carry_count: usize,
+    iteration_count: &Dimension,
+) -> Result<(), TypeError> {
+    // Validate the declared iteration count before inspecting or specializing the body signature.
+    if let Some(iteration_count) = iteration_count.value()
+        && iteration_count > MAX_DIMENSION_EXTENT
+    {
+        return Err(TypeError::invalid(format!(
+            "`{SCAN_OPERATION_NAME}` iteration count {iteration_count} exceeds \
+             the maximum supported extent {MAX_DIMENSION_EXTENT}",
+        )));
+    }
+
+    if iteration_count.variable().is_some() {
+        T::iteration_count_type(iteration_count)?;
+    }
+
+    if body_input_types.first() != Some(&T::from(ArrayType::scalar(DataType::I64))) {
+        return Err(TypeError::invalid(format!(
+            "`{SCAN_OPERATION_NAME}` body input 0 must be a scalar `i64` slice index",
+        )));
+    }
+
+    // The signature is validated independently of the stacked-axis placements, which output inference applies.
+    let scan = ScanOperation::<T>::new(carry_count, iteration_count.clone());
+    scan.declared_input_types(body_input_types)?;
+    scan.declared_output_types(body_output_types)?;
+    let body_input_types = &body_input_types[1..];
+
+    // Every iteration after the first enters the body with its carry outputs, so they must join with the carry
+    // inputs into the carry inputs themselves. They may then differ from them only in placement that the carry
+    // inputs do not track (e.g., a sharded carry output for a carry input without a sharding), which every body
+    // entry admits. A carry input that tracks such placement is not the join of a carry output that differs from
+    // it, and is rejected with the mismatch of the two signatures. The `Scan` capability traces its body at the
+    // joined carries instead.
+    let carry_types = common_control_flow_signature(
+        format_args!("`{SCAN_OPERATION_NAME}` body carry"),
+        &body_input_types[..carry_count],
+        &body_output_types[..carry_count],
+    )?;
+    if carry_types != body_input_types[..carry_count] {
+        check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
+            &body_input_types[..carry_count],
+            &body_output_types[..carry_count],
+        ]);
+    }
+
+    Ok(())
+}
+
+/// Homogeneous scans slice and allocate stacks with static shapes. Carries pass between iterations directly and
+/// retain their runtime extents. Report positions in the full body signature, including the intrinsic index input.
+fn validate_scan_slices(
+    body_input_types: &[ArrayType],
+    body_output_types: &[ArrayType],
+    carry_count: usize,
+) -> Result<(), TypeError> {
+    for (role, index, r#type) in body_input_types
+        .iter()
+        .enumerate()
+        .skip(carry_count)
+        .map(|(index, r#type)| ("input", index + 1, r#type))
+        .chain(
+            body_output_types
+                .iter()
+                .enumerate()
+                .skip(carry_count)
+                .map(|(index, r#type)| ("output", index, r#type)),
+        )
+    {
+        for (axis, dimension) in r#type.shape().dimensions().iter().enumerate() {
+            if dimension.value().is_none() {
+                return Err(TypeError::invalid(format!(
+                    "`{}` body {} {} must have a fully static type but axis {} of `{}` has size `{}`",
+                    SCAN_OPERATION_NAME, role, index, axis, r#type, dimension,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates the runtime dimension's identity or singleton refinement independently of stacked axis equality.
 fn validate_scan_iteration_count_type<T: ScanType>(
     iteration_count: &Dimension,
@@ -5886,8 +5924,7 @@ mod tests {
 
     #[test]
     fn test_scan_type_validate_scan_body_members() {
-        // Homogeneous array bodies must be fully static, and their errors report body positions (i.e., counting the
-        // index input), while array IR bodies admit dynamic shapes.
+        // Homogeneous slices must be static. Positions include the index input. Array IR slices admit dynamic shapes.
         let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
         let static_type = ArrayType::new_static(DataType::F32, [2]);
         let dynamic_type =
@@ -6697,7 +6734,7 @@ mod tests {
         );
 
         // The body signature must cover the carries on both of its boundaries, keep the carry types invariant, and use
-        // fully static types.
+        // fully static slices for the stacked inputs and outputs.
         assert_eq!(
             TestScanOperation::new(3, 3)
                 .infer_output_types(&[scalar_type.clone(), stacked_type.clone()], interfaces.as_slice()),
@@ -6729,6 +6766,8 @@ mod tests {
                 "`{SCAN_OPERATION_NAME}` body carry type signature mismatch: expected [f64[]] but got [bool[]]",
             ))),
         );
+
+        // The initial carry supplies its runtime extent. Only the stacked inputs and outputs need static slices.
         let dynamic_type = ArrayType::new(
             DataType::F64,
             Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::unbounded()))]),
@@ -6740,10 +6779,19 @@ mod tests {
         );
         assert_eq!(
             operation.infer_output_types(std::slice::from_ref(&dynamic_type), &[dynamic_body]),
+            Ok(vec![dynamic_type.clone()]),
+        );
+        let body = RegionInterface::new(
+            vec![ArrayType::scalar(DataType::I64), dynamic_type.clone(), dynamic_type.clone()],
+            vec![dynamic_type.clone()],
+            EffectClasses::NONE,
+        );
+        assert_eq!(
+            operation.infer_output_types(&[dynamic_type, stacked_type.clone()], &[body]),
             Err(TypeError::invalid(format!(
-                "`{SCAN_OPERATION_NAME}` body input 1 must have a fully static type but axis 0 of `f64[dynamic]` has \
+                "`{SCAN_OPERATION_NAME}` body input 2 must have a fully static type but axis 0 of `f64[dynamic]` has \
                  size `dynamic`",
-            ),)),
+            ))),
         );
 
         // The body index must be a scalar `i64`, and a homogeneous array scan requires a static iteration count.
@@ -11059,6 +11107,23 @@ mod tests {
                 &[initial.clone(), values.clone()],
             ),
             Ok(expected),
+        );
+
+        // The carry takes its width from the initial vector. The scalar slices scale every element of that vector.
+        let width = DimensionVariable::new("width", DimensionBounds::unbounded());
+        let mut builder = ProgramBuilder::<Array, TestOperation>::new();
+        builder.add_input(ArrayType::scalar(DataType::I64));
+        let carry = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![width.into()])));
+        let scale = builder.add_input(ArrayType::scalar(DataType::F64));
+        let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, scale], None).unwrap()[0];
+        let body: TestProgram = builder.build(vec![product], vec![Placeholder; 3], vec![Placeholder]).unwrap();
+        assert_eq!(
+            context.bind(
+                TestOperation::Scan(TestScanOperation::new(1, 3)),
+                vec![body],
+                &[Array::vector(vec![1.0, 2.0]).unwrap(), values.clone()],
+            ),
+            Ok(vec![Array::vector(vec![24.0, 48.0]).unwrap()]),
         );
 
         // A stacked input whose scan axis is sharded over a `Manual` mesh axis is sliced like an unsharded one, because

@@ -1,0 +1,234 @@
+# The reviewed feature profile of the API reference. `cargo run --locked -p ryft-docs -- check api` reads this file,
+# compares it with the public library set that `cargo metadata` reports and builds two rustdoc artifacts from it.
+#
+# - The Pages artifact documents the packages with `pages = true`. `build --api` puts it at `/ryft/api/` beside the
+#   book, with an entry page that lists these packages.
+# - The complete artifact documents every package listed here. `check api` packages it as the archive that the entry
+#   page offers as a download.
+#
+# Each artifact is built by one `DOCS_RS=1 cargo doc --locked --lib --no-deps` invocation with an explicit `-p` per
+# package and package-qualified features, so that rustdoc writes one coherent search and implementor index. Never
+# replace this profile with `--all-features`.
+
+# The most bytes that Pages may serve, which is the Pages artifact plus the built book, summed over file sizes. GitHub
+# Pages allows 1 GB, and this budget leaves room for assets, redirects and downloads. Exceeding it fails the check.
+# Never delete a crate or trim an index to fit.
+budget-bytes = 900_000_000
+
+# The rustdoc lints that both builds deny, passed through `RUSTDOCFLAGS`. The tool requires the three below.
+denied-lints = [
+  "rustdoc::broken_intra_doc_links",
+  "rustdoc::private_intra_doc_links",
+  "rustdoc::redundant_explicit_links",
+]
+
+# One entry per public library, which is each publishable package with a library or procedural macro target. The check
+# fails when this list and the workspace disagree.
+#
+# - `name`: the package name.
+# - `features`: features added to the package's defaults. Each must exist in the package, and none may enable
+#   `generate-bindings` or `bindgen`, directly or through a workspace dependency.
+# - `pages`: whether the Pages artifact documents the package's own target. The profile features of a package with
+#   `pages = false` apply only to the complete artifact. Features that other packages enable on it still apply.
+# - `reason`: one sentence that tells a reader of the entry page why the package has no pages there. A package with
+#   `pages = false` gives it, and no other package does.
+# - `gated-pages`: pages under the rustdoc output directory that exist only with the profile's features. The check fails
+#   when one is missing, which shows that a feature did not reach the build.
+# - `gated-texts`: pairs of `page` and `text` for gated items that have no page of their own. The page must contain the
+#   text.
+#
+# TODO(eaplatanios): Add the plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`)
+#  as step 3 of "Documentation mode and native code" in section 8 of `plan-documentation.md` lists them, once a real
+#  plugin build has been checked on a supported runner.
+
+# The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
+# `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
+[[packages]]
+name = "ryft"
+features = ["cutile"]
+pages = true
+gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
+
+[[packages]]
+name = "ryft-checkpoints"
+features = ["xla", "object-store", "zarr"]
+pages = true
+gated-pages = [
+  "ryft_checkpoints/xla/index.html",
+  "ryft_checkpoints/zarr/index.html",
+  "ryft_checkpoints/filesystems/objects/index.html",
+]
+
+[[packages]]
+name = "ryft-core"
+pages = true
+
+[[packages]]
+name = "ryft-cuda"
+features = ["xla", "cutile"]
+pages = true
+gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
+
+[[packages]]
+name = "ryft-kernels"
+pages = true
+
+[[packages]]
+name = "ryft-macros"
+pages = true
+
+# The standalone MLIR target is the largest part of the complete artifact and would not fit the Pages budget. Its
+# features still reach the facade and the XLA crates, so only its own pages are left out.
+[[packages]]
+name = "ryft-mlir"
+pages = false
+reason = """
+  Its pages are the largest part of the complete reference, and with them the site would exceed the size that GitHub \
+  Pages serves."""
+
+[[packages]]
+name = "ryft-mosaic"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_mosaic/xla/index.html"]
+
+[[packages]]
+name = "ryft-pjrt"
+pages = true
+
+[[packages]]
+name = "ryft-rocm"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_rocm/xla/index.html"]
+
+[[packages]]
+name = "ryft-triton"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_triton/xla/index.html"]
+
+[[packages]]
+name = "ryft-xla"
+pages = true
+
+# `triton` changes only the native archive that a real build selects, so it gates no page.
+[[packages]]
+name = "ryft-xla-sys"
+features = ["triton"]
+pages = true
+
+# Warnings that both builds may report, each identified by package, file, lint and message, without the line number. The
+# check fails on any other warning and on a listed warning that no longer appears.
+#
+# The warnings below come from upstream C API comments in the generated bindings, which must not be edited by hand.
+
+[[known-warnings]]
+package = "ryft-xla-sys"
+file = "crates/ryft-xla-sys/src/bindings.rs"
+lint = "rustdoc::invalid_html_tags"
+message = "unclosed HTML tag `Name`"
+
+[[known-warnings]]
+package = "ryft-xla-sys"
+file = "crates/ryft-xla-sys/src/bindings.rs"
+lint = "rustdoc::invalid_html_tags"
+message = "unclosed HTML tag `ValueRange`"
+
+# Links that rustdoc writes with an item path as their target, because it cannot locate the documentation of the item's
+# crate. No browser can follow them. Each is identified by `artifact` (i.e., `pages`, `complete` or `both`), the `page`
+# relative to the rustdoc output directory and the exact `href`, and `reason` says why it cannot be fixed yet. The check
+# fails on any other such link and on a listed link that no longer appears in each artifact that its record names.
+#
+# The links below to `ryft_mlir::Context` appear only in the Pages artifact, which leaves out the standalone `ryft-mlir`
+# target.
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/sharding/meshes/struct.LogicalMesh.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/sharding/shardings/struct.Sharding.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/sharding/struct.LogicalMesh.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/sharding/struct.Sharding.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/struct.LogicalMesh.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/arrays/struct.Sharding.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/struct.LogicalMesh.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft/struct.Sharding.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft_xla/lowering/sharding/trait.LogicalMeshExtension.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""
+
+[[known-broken-links]]
+artifact = "pages"
+page = "ryft_xla/lowering/sharding/trait.ShardingExtension.html"
+href = "ryft_mlir::Context"
+reason = """
+  The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
+  `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
+  stops linking to it."""

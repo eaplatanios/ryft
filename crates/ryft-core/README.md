@@ -30,11 +30,11 @@ This sets `default-features = false` on the only dependency, [`ryft`][ryft]. The
 skips building XLA.
 
 ```rust
-use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
+use ryft::{Array, BatchAxis, Mul, ProgramError, Reduce, batch, differentiate_at, trace};
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+    samples.mul(&samples)?.sum(&[0])
 }
 
 fn main() -> Result<(), ProgramError> {
@@ -180,7 +180,9 @@ translates axis 0 of the sum to axis 1 of the matrix. The second `BatchAxis::new
 ### Tracing a Batched Function
 
 To see the two contexts at work, insert these lines before the final assertion in `main`. The outer `trace` records the
-operations that the inner `batch` produces.
+operations that the inner `batch` produces. The [batched tracing example][batched-tracing] is the complete program with
+these lines, and `cargo run -p ryft --no-default-features --example core_batched_tracing` runs it from the Ryft
+repository.
 
 ```rust
 let (_, batched) = trace(
@@ -220,6 +222,7 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [array]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/arrays.rs
 [array-batching]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/batching.rs
 [arrays]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/mod.rs
+[batched-tracing]: https://docs.rs/crate/ryft/latest/source/examples/core/batched_tracing.rs
 [batching]: https://docs.rs/crate/ryft-core/latest/source/src/batching.rs
 [compilation]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/mod.rs
 [compilation-domains]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/domains.rs

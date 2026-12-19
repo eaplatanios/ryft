@@ -1,0 +1,2799 @@
+# One record per executable variant. `ryft-docs` assembles each case, compares it with what the built book and the
+# README copies show, and runs it as a downstream consumer with exactly the dependency entries below. See "Describe a
+# Case" in `crates/ryft-docs/README.md` for the keys.
+#
+# A case of a README block is named `<package>-<heading>`, where `<package>` is the crate without its `ryft-` prefix
+# (`root` for the repository README) and `<heading>` is the slug of the heading above the block. Several blocks under
+# one heading take `-1`, `-2` and so on. A case of an example target is named `example-<target>`, with `-` in place of
+# `_`, and a guide case is named after its example.
+
+# Every `[[example]]` target of `ryft` needs a case with `example = "<target>"`.
+require-example-targets = true
+
+[dependency-sets.reference]
+ryft = { default-features = false }
+
+[dependency-sets.xla]
+ryft = { default-features = false, features = ["xla"] }
+
+[dependency-sets.ryft-defaults]
+ryft = {}
+
+[dependency-sets.reference-checkpoints]
+ryft = { default-features = false, features = ["checkpoints"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.reference-cuda]
+ryft = { default-features = false, features = ["cuda"] }
+
+[dependency-sets.reference-rocm]
+ryft = { default-features = false, features = ["rocm"] }
+
+[dependency-sets.reference-mosaic]
+ryft = { default-features = false, features = ["mosaic"] }
+
+[dependency-sets.mosaic]
+ryft = { features = ["mosaic"] }
+
+[dependency-sets.mosaic-cuda-13]
+ryft = { features = ["mosaic", "cuda-13"] }
+
+[dependency-sets.cutile]
+ryft = { features = ["cutile"] }
+
+[dependency-sets.triton-cuda-13]
+ryft = { features = ["triton", "cuda-13"] }
+
+[dependency-sets.triton-rocm-10]
+ryft = { features = ["triton", "rocm-10"] }
+
+[dependency-sets.xla-checkpoints]
+ryft = { default-features = false, features = ["xla", "checkpoints"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.cutile-cuda-13]
+ryft = { features = ["cutile", "cuda-13"] }
+
+[dependency-sets.triton-cuda]
+ryft = { features = ["triton", "cuda"] }
+
+[dependency-sets.xla-cuda-13]
+ryft = { default-features = false, features = ["cuda-13"] }
+
+# The guide cases follow, grouped by the part of `docs/src/SUMMARY.md` that shows them.
+
+# Guide cases for Getting Started.
+
+[[cases]]
+id = "energy-eager"
+owner = "guide"
+backend = "reference"
+sources = ["introduction/eager.rs:imports", "introduction/energy.rs:energy", "introduction/eager.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "introduction/eager_output.txt"
+shown-in = ["index.md"]
+
+[[cases]]
+id = "energy-compiled"
+owner = "guide"
+backend = "xla"
+sources = ["introduction/compiled.rs:imports", "introduction/energy.rs:energy", "introduction/compiled.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "introduction/compiled_output.txt"
+shown-in = ["index.md"]
+
+[[cases]]
+id = "quickstart-reference"
+owner = "guide"
+backend = "reference"
+sources = ["quickstart/reference.rs:imports", "quickstart/model.rs:model", "quickstart/reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "quickstart/reference_output.txt"
+shown-in = ["getting-started/quickstart.md"]
+
+[[cases]]
+id = "quickstart-xla"
+owner = "guide"
+backend = "xla"
+sources = ["quickstart/xla.rs:imports", "quickstart/model.rs:model", "quickstart/xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "quickstart/xla_output.txt"
+shown-in = ["getting-started/quickstart.md"]
+
+[[cases]]
+id = "installation-reference"
+owner = "guide"
+backend = "reference"
+sources = ["installation/reference.rs:imports", "installation/reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "installation/reference_output.txt"
+shown-in = ["getting-started/installation.md"]
+
+[[cases]]
+id = "installation-xla"
+owner = "guide"
+backend = "xla"
+sources = ["installation/xla.rs:imports", "installation/xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "installation/xla_output.txt"
+shown-in = ["getting-started/installation.md"]
+
+[[cases]]
+id = "jax-scalars"
+owner = "guide"
+backend = "reference"
+sources = ["jax/scalars.rs:imports", "jax/scalars.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "jax/scalars_output.txt"
+excerpted-in = ["getting-started/ryft-for-jax-users.md", "reference/sharp-edges.md"]
+
+# Guide cases for Core Concepts.
+
+[[cases]]
+id = "parameters-xor-paths"
+owner = "guide"
+backend = "reference"
+sources = ["parameters/paths.rs:imports", "xor/model.rs:model", "parameters/paths.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "parameters/paths_output.txt"
+shown-in = ["concepts/parameter-structures.md"]
+
+[[cases]]
+id = "parameters-xor-update"
+owner = "guide"
+backend = "reference"
+sources = ["parameters/update.rs:imports", "xor/model.rs:model", "parameters/update.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "parameters/update_output.txt"
+excerpted-in = ["concepts/parameter-structures.md"]
+
+[[cases]]
+id = "contexts-reference"
+owner = "guide"
+backend = "reference"
+sources = ["contexts/reference.rs:imports", "introduction/energy.rs:energy", "contexts/reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "contexts/output.txt"
+shown-in = ["concepts/backends-and-contexts.md"]
+
+[[cases]]
+id = "contexts-xla"
+owner = "guide"
+backend = "xla"
+sources = ["contexts/xla.rs:imports", "introduction/energy.rs:energy", "contexts/xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "contexts/output.txt"
+shown-in = ["concepts/backends-and-contexts.md"]
+
+[[cases]]
+id = "errors-fallible-forms"
+owner = "guide"
+backend = "reference"
+sources = ["errors/fallible.rs:imports", "errors/fallible.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "errors/fallible_output.txt"
+shown-in = ["concepts/errors-and-operators.md"]
+
+[[cases]]
+id = "errors-operator-panic"
+owner = "guide"
+backend = "reference"
+sources = ["errors/operator.rs:imports", "errors/operator.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "expected-failure"
+expected-error = "failed to broadcast shape"
+passes-with = "errors-fallible-forms"
+shown-in = ["concepts/errors-and-operators.md"]
+
+[[cases]]
+id = "programs-trace-and-interpret"
+owner = "guide"
+backend = "reference"
+sources = ["programs/trace.rs:imports", "introduction/energy.rs:energy", "programs/trace.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "programs/trace_output.txt"
+shown-in = ["concepts/transforms-and-programs.md"]
+
+[[cases]]
+id = "programs-trace-jvp"
+owner = "guide"
+backend = "reference"
+sources = ["programs/jvp.rs:imports", "introduction/energy.rs:energy", "programs/jvp.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "programs/jvp_output.txt"
+excerpted-in = ["concepts/transforms-and-programs.md"]
+
+[[cases]]
+id = "backend-independent-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "backend_independent/reference.rs:imports",
+  "xor/model.rs:model",
+  "backend_independent/step.rs:step",
+  "backend_independent/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "backend_independent/output.txt"
+shown-in = ["concepts/writing-backend-independent-code.md"]
+
+[[cases]]
+id = "backend-independent-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "backend_independent/xla.rs:imports",
+  "xor/model.rs:model",
+  "backend_independent/step.rs:step",
+  "backend_independent/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "backend_independent/output.txt"
+shown-in = ["concepts/writing-backend-independent-code.md"]
+
+[[cases]]
+id = "backend-independent-unbounded"
+owner = "guide"
+backend = "reference"
+sources = [
+  "backend_independent/unbounded.rs:imports",
+  "xor/model.rs:model",
+  "backend_independent/unbounded.rs:main",
+  "backend_independent/unbounded.rs:step",
+]
+dependencies = "reference"
+group = "host"
+check = "expected-failure"
+expected-error = "the trait bound"
+passes-with = "backend-independent-reference"
+excerpted-in = ["concepts/writing-backend-independent-code.md"]
+
+[[cases]]
+id = "ir-values-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "ir_values/reference.rs:imports",
+  "introduction/energy.rs:energy",
+  "ir_values/power.rs:power",
+  "ir_values/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "ir_values/output.txt"
+shown-in = ["concepts/arrays-and-array-ir-values.md"]
+
+[[cases]]
+id = "ir-values-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "ir_values/xla.rs:imports",
+  "introduction/energy.rs:energy",
+  "ir_values/power.rs:power",
+  "ir_values/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "ir_values/output.txt"
+shown-in = ["concepts/arrays-and-array-ir-values.md"]
+
+# Guide cases for Arrays, Buffers, and Data Transfers.
+
+[[cases]]
+id = "arrays-creating-reference"
+owner = "guide"
+backend = "reference"
+sources = ["arrays/creating_reference.rs:imports", "arrays/creating_reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "arrays/creating_output.txt"
+shown-in = ["arrays/creating-arrays.md"]
+
+[[cases]]
+id = "arrays-creating-xla"
+owner = "guide"
+backend = "xla"
+sources = ["arrays/creating_xla.rs:imports", "arrays/creating_xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "arrays/creating_xla_output.txt"
+shown-in = ["arrays/creating-arrays.md"]
+
+[[cases]]
+id = "arrays-indexing-reference"
+owner = "guide"
+backend = "reference"
+sources = ["arrays/indexing_reference.rs:imports", "arrays/indexing_reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "arrays/indexing_output.txt"
+shown-in = ["arrays/indexing-and-manipulation.md"]
+
+[[cases]]
+id = "arrays-indexing-xla"
+owner = "guide"
+backend = "xla"
+sources = ["arrays/indexing_xla.rs:imports", "arrays/indexing_xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "arrays/indexing_output.txt"
+shown-in = ["arrays/indexing-and-manipulation.md"]
+
+[[cases]]
+id = "arrays-transfers"
+owner = "guide"
+backend = "xla"
+sources = ["arrays/transfers.rs:imports", "arrays/transfers.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "arrays/transfers_output.txt"
+shown-in = ["arrays/buffers-and-data-transfers.md"]
+
+# Guide cases for Operations.
+
+[[cases]]
+id = "operations-families-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "operations/reference.rs:imports",
+  "operations/families.rs:imports",
+  "operations/families.rs:families",
+  "operations/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "operations/reference_output.txt"
+shown-in = ["operations/built-in-operations.md"]
+
+[[cases]]
+id = "operations-families-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "operations/xla.rs:imports",
+  "operations/families.rs:imports",
+  "operations/families.rs:families",
+  "operations/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "operations/xla_output.txt"
+shown-in = ["operations/built-in-operations.md"]
+
+[[cases]]
+id = "operations-hypotenuse-composition"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_operations/composition.rs:imports",
+  "custom_operations/composition.rs:composed",
+  "custom_operations/composition.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "custom_operations/composition_output.txt"
+shown-in = ["operations/adding-a-new-operation.md"]
+
+[[cases]]
+id = "operations-hypotenuse-primitive"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_operations/hypotenuse.rs:imports",
+  "custom_operations/primitive.rs:imports",
+  "custom_operations/hypotenuse.rs:operation",
+  "custom_operations/primitive.rs:family",
+  "custom_operations/primitive.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "custom_operations/primitive_output.txt"
+shown-in = ["operations/adding-a-new-operation.md"]
+
+[[cases]]
+id = "operations-hypotenuse-missing-rule"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_operations/missing_rule.rs:imports",
+  "custom_operations/rules.rs:imports",
+  "custom_operations/hypotenuse.rs:imports",
+  "custom_operations/hypotenuse.rs:operation",
+  "custom_operations/rules.rs:family",
+  "custom_operations/missing_rule.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "expected-failure"
+expected-error = "the trait bound `HypotenuseOperation: "
+passes-with = "operations-hypotenuse-rules"
+excerpted-in = ["operations/adding-a-new-operation.md"]
+
+[[cases]]
+id = "dot-products-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "dot_products/reference.rs:imports",
+  "dot_products/attention.rs:imports",
+  "dot_products/attention.rs:attention",
+  "dot_products/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "dot_products/output.txt"
+shown-in = ["operations/dot-products-and-einsum.md"]
+
+[[cases]]
+id = "dot-products-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "dot_products/xla.rs:imports",
+  "dot_products/attention.rs:imports",
+  "dot_products/attention.rs:attention",
+  "dot_products/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "dot_products/output.txt"
+shown-in = ["operations/dot-products-and-einsum.md"]
+
+[[cases]]
+id = "dot-products-precision-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "dot_products/precision_reference.rs:imports",
+  "dot_products/precision_reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "dot_products/precision_reference_output.txt"
+shown-in = ["operations/dot-products-and-einsum.md"]
+
+[[cases]]
+id = "dot-products-precision-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "dot_products/precision_xla.rs:imports",
+  "dot_products/precision_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "dot_products/precision_xla_output.txt"
+shown-in = ["operations/dot-products-and-einsum.md"]
+
+[[cases]]
+id = "low-precision-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "low_precision/reference.rs:imports",
+  "low_precision/error.rs:imports",
+  "low_precision/error.rs:error",
+  "low_precision/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "low_precision/output.txt"
+shown-in = ["operations/low-precision-arithmetic.md"]
+
+[[cases]]
+id = "low-precision-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "low_precision/xla.rs:imports",
+  "low_precision/error.rs:imports",
+  "low_precision/error.rs:error",
+  "low_precision/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "low_precision/output.txt"
+shown-in = ["operations/low-precision-arithmetic.md"]
+
+[[cases]]
+id = "control-flow-branches-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "control_flow/branches_reference.rs:imports",
+  "control_flow/branches.rs:functions",
+  "control_flow/branches_reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "control_flow/branches_output.txt"
+shown-in = ["operations/control-flow.md"]
+
+[[cases]]
+id = "control-flow-branches-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "control_flow/branches_xla.rs:imports",
+  "control_flow/branches.rs:functions",
+  "control_flow/branches_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "control_flow/branches_output.txt"
+shown-in = ["operations/control-flow.md"]
+
+[[cases]]
+id = "control-flow-loops-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "control_flow/loops_reference.rs:imports",
+  "control_flow/loops.rs:newton",
+  "control_flow/loops.rs:compound",
+  "control_flow/loops_reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "control_flow/loops_output.txt"
+shown-in = ["operations/control-flow.md"]
+
+[[cases]]
+id = "control-flow-loops-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "control_flow/loops_xla.rs:imports",
+  "control_flow/loops.rs:newton",
+  "control_flow/loops.rs:compound",
+  "control_flow/loops_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "control_flow/loops_output.txt"
+shown-in = ["operations/control-flow.md"]
+
+[[cases]]
+id = "operations-hypotenuse-rules"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_operations/rules.rs:imports",
+  "custom_operations/hypotenuse.rs:imports",
+  "custom_operations/transforms.rs:imports",
+  "custom_operations/hypotenuse.rs:operation",
+  "custom_operations/composition.rs:composed",
+  "custom_operations/rules.rs:family",
+  "custom_operations/rules.rs:jvp",
+  "custom_operations/rules.rs:transpose",
+  "custom_operations/rules.rs:partial_evaluation",
+  "custom_operations/rules.rs:batching",
+  "custom_operations/transforms.rs:close",
+  "custom_operations/transforms.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "custom_operations/transforms_output.txt"
+excerpted-in = ["operations/customizing-operation-transforms.md"]
+
+[[cases]]
+id = "random-reference"
+owner = "guide"
+backend = "reference"
+sources = ["random/reference.rs:imports", "random/reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "random/output.txt"
+shown-in = ["operations/random-numbers.md"]
+
+[[cases]]
+id = "random-xla"
+owner = "guide"
+backend = "xla"
+sources = ["random/xla.rs:imports", "random/xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "random/output.txt"
+shown-in = ["operations/random-numbers.md"]
+
+# Guide cases for Differentiation.
+
+[[cases]]
+id = "differentiation-gradient-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "differentiation/reference.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "differentiation/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "differentiation/output.txt"
+shown-in = ["differentiation/differentiation.md"]
+
+[[cases]]
+id = "differentiation-gradient-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "differentiation/xla.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "differentiation/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "differentiation/output.txt"
+shown-in = ["differentiation/differentiation.md"]
+
+[[cases]]
+id = "differentiation-products"
+owner = "guide"
+backend = "reference"
+sources = [
+  "differentiation/reference.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "differentiation/products.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "differentiation/products_output.txt"
+excerpted-in = ["differentiation/differentiation.md"]
+
+[[cases]]
+id = "differentiation-captures"
+owner = "guide"
+backend = "reference"
+sources = [
+  "differentiation/captures.rs:imports",
+  "differentiation/reference.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "differentiation/captures.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "differentiation/captures_output.txt"
+excerpted-in = ["differentiation/differentiation.md"]
+
+[[cases]]
+id = "jacobians-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "jacobians/reference.rs:imports",
+  "jacobians/functions.rs:energies",
+  "jacobians/functions.rs:linear",
+  "jacobians/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "jacobians/output.txt"
+shown-in = ["differentiation/jacobians-and-hessians.md"]
+
+[[cases]]
+id = "jacobians-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "jacobians/xla.rs:imports",
+  "jacobians/functions.rs:energies",
+  "jacobians/functions.rs:linear",
+  "jacobians/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "jacobians/output.txt"
+shown-in = ["differentiation/jacobians-and-hessians.md"]
+
+[[cases]]
+id = "jacobians-directions"
+owner = "guide"
+backend = "reference"
+sources = [
+  "jacobians/directions.rs:imports",
+  "jacobians/functions.rs:energies",
+  "jacobians/directions.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "jacobians/directions_output.txt"
+excerpted-in = ["differentiation/jacobians-and-hessians.md"]
+
+[[cases]]
+id = "nested-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "nested/reference.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "nested/log_energy.rs:log_energy",
+  "nested/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "nested/output.txt"
+shown-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+
+[[cases]]
+id = "nested-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "nested/xla.rs:imports",
+  "introduction/energy.rs:energy",
+  "differentiation/distance.rs:distance",
+  "nested/log_energy.rs:log_energy",
+  "nested/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "nested/output.txt"
+shown-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+
+[[cases]]
+id = "nested-compiled"
+owner = "guide"
+backend = "xla"
+sources = [
+  "nested/compiled.rs:imports",
+  "nested/log_energy.rs:log_energy",
+  "nested/compiled.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "nested/compiled_output.txt"
+shown-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+
+[[cases]]
+id = "nested-through-call"
+owner = "guide"
+backend = "xla"
+sources = [
+  "nested/through_call.rs:imports",
+  "nested/log_energy.rs:log_energy",
+  "nested/through_call.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "expected-failure"
+expected-error = "type mismatch resolving"
+passes-with = "nested-compiled"
+excerpted-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+
+[[cases]]
+id = "custom-derivatives-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_derivatives/reference.rs:imports",
+  "custom_derivatives/softplus.rs:softplus",
+  "custom_derivatives/softplus.rs:softplus_jvp",
+  "custom_derivatives/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "custom_derivatives/output.txt"
+shown-in = ["differentiation/custom-derivatives.md"]
+
+[[cases]]
+id = "custom-derivatives-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "custom_derivatives/xla.rs:imports",
+  "custom_derivatives/softplus.rs:softplus",
+  "custom_derivatives/softplus.rs:softplus_jvp",
+  "custom_derivatives/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "custom_derivatives/output.txt"
+shown-in = ["differentiation/custom-derivatives.md"]
+
+[[cases]]
+id = "custom-derivatives-symbolic-zeros"
+owner = "guide"
+backend = "reference"
+sources = [
+  "custom_derivatives/symbolic_zeros.rs:imports",
+  "custom_derivatives/softplus.rs:softplus",
+  "custom_derivatives/symbolic_zeros.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "custom_derivatives/symbolic_zeros_output.txt"
+excerpted-in = ["differentiation/custom-derivatives.md"]
+
+[[cases]]
+id = "rematerialization-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "rematerialization/reference.rs:imports",
+  "rematerialization/layer.rs:layer",
+  "rematerialization/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "rematerialization/output.txt"
+shown-in = ["differentiation/rematerialization.md"]
+
+[[cases]]
+id = "rematerialization-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "rematerialization/xla.rs:imports",
+  "rematerialization/layer.rs:layer",
+  "rematerialization/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "rematerialization/output.txt"
+shown-in = ["differentiation/rematerialization.md"]
+
+[[cases]]
+id = "sharding-gradients"
+owner = "guide"
+backend = "xla"
+sources = [
+  "sharding/gradients.rs:imports",
+  "sharding/gradients.rs:loss",
+  "sharding/meshes.rs:print_shards",
+  "sharding/gradients.rs:compile_gradient",
+  "sharding/gradients.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sharding/gradients_output.txt"
+shown-in = ["differentiation/differentiation-and-sharding.md"]
+
+[[cases]]
+id = "sharding-shard-map-gradients"
+owner = "guide"
+backend = "xla"
+sources = [
+  "sharding/shard_map_gradients.rs:imports",
+  "sharding/gradients.rs:loss",
+  "sharding/shard_map_gradients.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sharding/shard_map_gradients_output.txt"
+shown-in = ["differentiation/differentiation-and-sharding.md"]
+
+# Guide cases for Batching.
+
+[[cases]]
+id = "batching-per-example-gradients"
+owner = "guide"
+backend = "reference"
+sources = [
+    "batching/reference.rs:imports",
+    "xor/model.rs:model",
+    "batching/reference.rs:assert_close",
+    "batching/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "batching/reference_output.txt"
+shown-in = ["batching/batching.md"]
+
+[[cases]]
+id = "batching-per-example-gradients-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+    "batching/xla.rs:imports",
+    "batching/reference.rs:imports",
+    "xor/model.rs:model",
+    "batching/reference.rs:assert_close",
+    "batching/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "batching/reference_output.txt"
+shown-in = ["batching/batching.md"]
+
+[[cases]]
+id = "batching-control-flow"
+owner = "guide"
+backend = "reference"
+sources = [
+    "batching/control_flow.rs:imports",
+    "batching/control_flow.rs:expected",
+    "batching/control_flow.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "batching/control_flow_output.txt"
+shown-in = ["batching/batching-rules-and-limits.md"]
+
+[[cases]]
+id = "batching-control-flow-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+    "batching/control_flow_xla.rs:imports",
+    "batching/control_flow.rs:imports",
+    "batching/control_flow.rs:expected",
+    "batching/control_flow_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "batching/control_flow_output.txt"
+shown-in = ["batching/batching-rules-and-limits.md"]
+
+[[cases]]
+id = "batching-output-axes-policy"
+owner = "guide"
+backend = "reference"
+sources = ["batching/policy.rs:imports", "batching/policy.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "batching/policy_output.txt"
+shown-in = ["batching/batching-rules-and-limits.md"]
+
+# Guide cases for Compilation.
+
+[[cases]]
+id = "jit-specializations"
+owner = "guide"
+backend = "xla"
+sources = ["jit/specializations.rs:imports", "jit/specializations.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "jit/specializations_output.txt"
+shown-in = ["compilation/just-in-time-compilation.md"]
+
+[[cases]]
+id = "jit-xor-step"
+owner = "guide"
+backend = "xla"
+sources = [
+  "jit/xor_step.rs:imports",
+  "xor/model.rs:imports",
+  "jit/xor_step.rs:model",
+  "xor/model.rs:forward",
+  "jit/xor_step.rs:functions",
+  "jit/xor_step.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "jit/xor_step_output.txt"
+shown-in = ["compilation/just-in-time-compilation.md"]
+
+[[cases]]
+id = "jit-xor-step-unhashable"
+owner = "guide"
+backend = "xla"
+sources = [
+  "jit/xor_step.rs:imports",
+  "xor/model.rs:imports",
+  "xor/model.rs:forward",
+  "jit/xor_step.rs:functions",
+  "jit/xor_step.rs:main",
+  "jit/unhashable.rs:model",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "expected-failure"
+expected-error = "Mlp<Placeholder>"
+passes-with = "jit-xor-step"
+excerpted-in = ["compilation/just-in-time-compilation.md"]
+
+[[cases]]
+id = "staging-lifecycle"
+owner = "guide"
+backend = "xla"
+sources = ["staging/lifecycle.rs:imports", "introduction/energy.rs:energy", "staging/lifecycle.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "staging/lifecycle_output.txt"
+shown-in = ["compilation/staging-and-ahead-of-time-compilation.md"]
+
+[[cases]]
+id = "dynamic-shapes-padding"
+owner = "guide"
+backend = "xla"
+sources = [
+  "dynamic_shapes/padding.rs:imports",
+  "dynamic_shapes/padding.rs:power",
+  "dynamic_shapes/padding.rs:masked_power",
+  "dynamic_shapes/padding.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "dynamic_shapes/padding_output.txt"
+shown-in = ["compilation/dynamic-shapes-and-padding.md"]
+
+[[cases]]
+id = "dynamic-shapes-bounded"
+owner = "guide"
+backend = "xla"
+sources = [
+  "dynamic_shapes/bounded.rs:imports",
+  "introduction/energy.rs:energy",
+  "dynamic_shapes/bounded.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "dynamic_shapes/bounded_output.txt"
+shown-in = ["compilation/dynamic-shapes-and-padding.md"]
+
+[[cases]]
+id = "compilation-cache-processes"
+owner = "guide"
+backend = "xla"
+sources = [
+  "compilation_cache/processes.rs:imports",
+  "introduction/energy.rs:energy",
+  "compilation_cache/processes.rs:run",
+  "compilation_cache/processes.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "compilation_cache/processes_output.txt"
+shown-in = ["compilation/compilation-cache.md"]
+
+[[cases]]
+id = "export-round-trip"
+owner = "guide"
+backend = "xla"
+sources = [
+  "export/round_trip.rs:imports",
+  "introduction/energy.rs:energy",
+  "export/round_trip.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "export/round_trip_output.txt"
+shown-in = ["compilation/exporting-functions.md"]
+
+# Guide cases for References.
+
+[[cases]]
+id = "references-basics-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "references/basics_reference.rs:imports",
+  "references/basics_reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "references/basics_output.txt"
+shown-in = ["references/introduction-to-references.md"]
+
+[[cases]]
+id = "references-basics-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "references/basics_xla.rs:imports",
+  "references/basics_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "references/basics_output.txt"
+shown-in = ["references/introduction-to-references.md"]
+
+[[cases]]
+id = "references-transforms-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "references/transforms_reference.rs:imports",
+  "references/transforms_reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "references/transforms_output.txt"
+shown-in = ["references/transforms-and-references.md"]
+
+[[cases]]
+id = "references-discharge"
+owner = "guide"
+backend = "reference"
+sources = [
+  "references/discharge.rs:imports",
+  "references/discharge.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "references/discharge_output.txt"
+shown-in = ["references/transforms-and-references.md"]
+
+[[cases]]
+id = "references-transforms-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "references/transforms_xla.rs:imports",
+  "references/transforms_xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "references/transforms_output.txt"
+shown-in = ["references/transforms-and-references.md"]
+
+# Guide cases for Sharding and Parallelism.
+
+[[cases]]
+id = "sharding-meshes"
+owner = "guide"
+backend = "xla"
+sources = [
+  "sharding/meshes.rs:imports",
+  "sharding/meshes.rs:print_shards",
+  "sharding/meshes.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sharding/meshes_output.txt"
+shown-in = ["sharding/meshes-and-sharded-arrays.md"]
+
+[[cases]]
+id = "processes-collective"
+owner = "guide"
+backend = "xla"
+sources = [
+  "processes/collective.rs:imports",
+  "processes/collective.rs:connect",
+  "processes/collective.rs:process",
+  "processes/collective.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "processes/collective_output.txt"
+shown-in = ["sharding/multiple-processes.md"]
+
+[[cases]]
+id = "sharding-shard-map"
+owner = "guide"
+backend = "xla"
+sources = [
+  "sharding/shard_map.rs:imports",
+  "sharding/meshes.rs:print_shards",
+  "sharding/shard_map.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sharding/shard_map_output.txt"
+shown-in = ["sharding/manual-parallelism-with-shard-map.md"]
+
+[[cases]]
+id = "processes-cuda"
+owner = "guide"
+backend = "xla"
+sources = [
+  "processes/cuda.rs:imports",
+  "processes/collective.rs:connect",
+  "processes/collective.rs:main",
+  "processes/cuda.rs:process",
+]
+dependencies = "xla-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with two NVIDIA GPUs and the CUDA 13 PJRT plugin, running two processes"
+type-check = false
+excerpted-in = ["sharding/multiple-processes.md"]
+
+# Guide cases for Training.
+
+[[cases]]
+id = "xor-reference"
+owner = "guide"
+backend = "reference"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/reference.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "xor-xla"
+owner = "guide"
+backend = "xla"
+sources = ["xor/xla.rs:imports", "xor/model.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "xor-first-update"
+owner = "guide"
+backend = "reference"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/first_update.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "xor/first_update_output.txt"
+excerpted-in = ["training/xor.md"]
+
+[[cases]]
+id = "checkpointing-resume-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "checkpointing/reference.rs:imports",
+  "checkpointing/model.rs:point",
+  "checkpointing/model.rs:coordinates",
+  "checkpointing/model.rs:state",
+  "checkpointing/reference.rs:step",
+  "checkpointing/reference.rs:main",
+]
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+expected-output = "checkpointing/output.txt"
+shown-in = ["training/checkpointing.md"]
+
+[[cases]]
+id = "checkpointing-resume-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "checkpointing/xla.rs:imports",
+  "checkpointing/model.rs:point",
+  "checkpointing/model.rs:xla-coordinates",
+  "checkpointing/model.rs:state",
+  "checkpointing/xla.rs:step",
+  "checkpointing/xla.rs:main",
+]
+dependencies = "xla-checkpoints"
+group = "xla-cpu"
+check = "run"
+expected-output = "checkpointing/output.txt"
+shown-in = ["training/checkpointing.md"]
+
+[[cases]]
+id = "checkpointing-round-trip"
+owner = "guide"
+backend = "reference"
+sources = [
+  "checkpointing/round_trip.rs:imports",
+  "checkpointing/model.rs:point",
+  "checkpointing/model.rs:coordinates",
+  "checkpointing/model.rs:state",
+  "checkpointing/reference.rs:step",
+  "checkpointing/round_trip.rs:main",
+]
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+expected-output = "checkpointing/round_trip_output.txt"
+excerpted-in = ["training/checkpointing.md"]
+
+# Guide cases for Kernels.
+
+[[cases]]
+id = "square-samples"
+owner = "guide"
+backend = "reference"
+sources = ["kernels/square_samples.rs:imports", "kernels/square_samples.rs:kernel", "kernels/square_samples.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "square-samples-definition"
+owner = "guide"
+backend = "reference"
+sources = ["kernels/definition.rs:imports", "kernels/square_samples.rs:kernel", "kernels/definition.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "kernels/definition_output.txt"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "square-samples-in-bounds"
+owner = "guide"
+backend = "reference"
+sources = ["kernels/square_samples.rs:imports", "kernels/in_bounds.rs:kernel", "kernels/in_bounds.rs:main"]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "kernels/in_bounds_output.txt"
+shown-in = ["kernels/kernel-language.md"]
+
+[[cases]]
+id = "kernels-programs"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/programs.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/programs.rs:average_power",
+  "kernels/programs.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "kernels/programs_output.txt"
+shown-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
+id = "kernels-fallback"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/fallback.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/fallback.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "kernels/fallback_output.txt"
+shown-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
+id = "kernels-batching"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/batching.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/programs.rs:average_power",
+  "kernels/batching.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "kernels/batching_output.txt"
+shown-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
+id = "kernels-no-inputs"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/no_inputs.rs:imports",
+  "kernels/no_inputs.rs:kernel",
+  "kernels/no_inputs.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "kernels/no_inputs_output.txt"
+shown-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
+id = "kernels-programs-cutile"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/cutile.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/programs.rs:average_power",
+  "kernels/cutile.rs:main",
+]
+dependencies = "cutile-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = """\
+  Linux with an NVIDIA GPU that cuTile supports, the CUDA 13 PJRT plugin, and `tileiras` from CUDA 13.3 or newer with \
+  its matching `ptxas` and `libnvvm` at `RYFT_CUTILE_TILEIRAS`"""
+type-check = false
+shown-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
+id = "kernels-schedules"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/schedules.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/schedules.rs:main",
+]
+dependencies = "cutile"
+group = "xla-cpu"
+check = "run"
+expected-output = "kernels/schedules_output.txt"
+shown-in = ["kernels/tuning-and-ahead-of-time-bundles.md"]
+
+[[cases]]
+id = "kernels-bundle"
+owner = "guide"
+backend = "xla"
+sources = [
+  "kernels/bundle.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "kernels/bundle.rs:main",
+]
+dependencies = "cutile-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = """\
+  Linux with an NVIDIA GPU that cuTile supports, the CUDA 13 PJRT plugin, and `tileiras` from CUDA 13.3 or newer with \
+  its matching `ptxas` and `libnvvm` at `RYFT_CUTILE_TILEIRAS`. The program writes `square_samples.kernel` in the \
+  working directory."""
+type-check = false
+shown-in = ["kernels/tuning-and-ahead-of-time-bundles.md"]
+
+[[cases]]
+id = "cuda-cutile-report"
+owner = "guide"
+backend = "xla"
+sources = ["cuda/report.rs:imports", "kernels/square_samples.rs:kernel", "cuda/report.rs:main"]
+dependencies = "cutile"
+group = "xla-cpu"
+check = "run"
+expected-output = "cuda/report_output.txt"
+shown-in = ["kernels/cuda.md"]
+
+[[cases]]
+id = "cuda-cutile-compile"
+owner = "guide"
+backend = "xla"
+sources = ["cuda/compile.rs:imports", "kernels/square_samples.rs:kernel", "cuda/compile.rs:main"]
+dependencies = "cutile"
+group = "xla-cpu"
+check = "environment-required"
+environment = """\
+  Linux or 64-bit Windows with `tileiras` from CUDA 13.3 or newer, its matching `ptxas` and `libnvvm`, and \
+  `RYFT_CUTILE_TILEIRAS` set to the path of `tileiras`. No GPU is needed."""
+shown-in = ["kernels/cuda.md"]
+
+[[cases]]
+id = "cuda-cutile-restore"
+owner = "guide"
+backend = "xla"
+sources = ["cuda/restore.rs:imports", "kernels/square_samples.rs:kernel", "cuda/restore.rs:main"]
+dependencies = "cutile-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = """\
+  Linux with a GPU of compute capability 12.1, the CUDA 13 PJRT plugin, and the `square_samples.json` and \
+  `square_samples.cubin` files written by `cuda-cutile-compile` in the working directory"""
+type-check = false
+shown-in = ["kernels/cuda.md"]
+
+[[cases]]
+id = "mosaic-gpu-targets"
+owner = "guide"
+backend = "xla"
+sources = [
+  "mosaic/targets.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "mosaic/targets.rs:product",
+  "mosaic/targets.rs:main",
+]
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "run"
+expected-output = "mosaic/targets_output.txt"
+shown-in = ["kernels/mosaic-gpu.md"]
+
+[[cases]]
+id = "mosaic-gpu-run"
+owner = "guide"
+backend = "xla"
+sources = ["mosaic/run.rs:imports", "kernels/square_samples.rs:kernel", "mosaic/run.rs:main"]
+dependencies = "mosaic-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with a Hopper or Blackwell GPU and the CUDA 13 PJRT plugin"
+type-check = false
+shown-in = ["kernels/mosaic-gpu.md"]
+
+[[cases]]
+id = "triton-admission"
+owner = "guide"
+backend = "xla"
+sources = [
+  "triton/admission.rs:imports",
+  "kernels/square_samples.rs:kernel",
+  "triton/admission.rs:kernel",
+  "triton/admission.rs:main",
+]
+dependencies = "triton-cuda"
+group = "xla-cpu"
+check = "run"
+expected-output = "triton/admission_output.txt"
+shown-in = ["kernels/triton.md"]
+
+[[cases]]
+id = "triton-run"
+owner = "guide"
+backend = "xla"
+sources = ["triton/run.rs:imports", "kernels/square_samples.rs:kernel", "triton/run.rs:main"]
+dependencies = "triton-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = """\
+  Linux with a GPU of compute capability 8.0, 10.0 or 12.1, the CUDA 13 native archive with the Triton compiler and \
+  the CUDA 13 PJRT plugin"""
+type-check = false
+shown-in = ["kernels/triton.md"]
+
+# Guide cases for XLA Backend.
+
+[[cases]]
+id = "session-platform"
+owner = "guide"
+backend = "xla"
+sources = ["sessions/platform.rs:imports", "sessions/platform.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sessions/platform_output.txt"
+shown-in = ["xla/sessions-and-platforms.md"]
+
+[[cases]]
+id = "eager-dispatch"
+owner = "guide"
+backend = "xla"
+sources = ["eager/dispatch.rs:imports", "introduction/energy.rs:energy", "eager/dispatch.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "eager/dispatch_output.txt"
+shown-in = ["xla/eager-execution.md"]
+
+[[cases]]
+id = "flags-dumps"
+owner = "guide"
+backend = "xla"
+sources = ["flags/dumps.rs:imports", "introduction/energy.rs:energy", "flags/dumps.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "flags/dumps_output.txt"
+shown-in = ["xla/configuration-flags.md"]
+
+[[cases]]
+id = "debugging-effects"
+owner = "guide"
+backend = "xla"
+sources = ["debugging/effects.rs:imports", "debugging/effects.rs:checked_energy", "debugging/effects.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "debugging/effects_output.txt"
+shown-in = ["xla/debugging.md"]
+
+[[cases]]
+id = "debugging-programs"
+owner = "guide"
+backend = "xla"
+sources = ["debugging/programs.rs:imports", "debugging/effects.rs:checked_energy", "debugging/programs.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "debugging/programs_output.txt"
+excerpted-in = ["xla/debugging.md"]
+
+[[cases]]
+id = "profiling-targets"
+owner = "guide"
+backend = "xla"
+sources = ["profiling/targets.rs:imports", "profiling/targets.rs:main"]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "profiling/targets_output.txt"
+shown-in = ["xla/profile-guided-optimization.md"]
+
+[[cases]]
+id = "profiling-cuda"
+owner = "guide"
+backend = "xla"
+sources = [
+  "profiling/cuda.rs:imports",
+  "introduction/energy.rs:energy",
+  "profiling/cuda.rs:main",
+]
+dependencies = "xla-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with an NVIDIA GPU and the CUDA 13 PJRT plugin with its profiler extension"
+type-check = false
+shown-in = ["xla/profile-guided-optimization.md"]
+
+[[cases]]
+id = "memory-readback"
+owner = "guide"
+backend = "xla"
+sources = [
+  "memory/readback.rs:imports",
+  "memory/readback.rs:print_live_arrays",
+  "memory/readback.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "memory/readback_output.txt"
+shown-in = ["xla/gpu-memory.md"]
+
+[[cases]]
+id = "memory-cuda"
+owner = "guide"
+backend = "xla"
+sources = ["memory/cuda.rs:imports", "memory/cuda.rs:main"]
+dependencies = "xla-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with an NVIDIA GPU and the CUDA 13 PJRT plugin"
+type-check = false
+shown-in = ["xla/gpu-memory.md"]
+
+# Guide cases for Extending Ryft.
+
+[[cases]]
+id = "backend-signal"
+owner = "guide"
+backend = "reference"
+sources = [
+  "backend/signal.rs:imports",
+  "introduction/energy.rs:energy",
+  "backend/signal.rs:value",
+  "backend/signal.rs:operations",
+  "backend/signal.rs:context",
+  "backend/signal.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "backend/signal_output.txt"
+shown-in = ["extending/writing-a-backend.md"]
+
+[[cases]]
+id = "backend-missing-capability"
+owner = "guide"
+backend = "reference"
+sources = [
+  "backend/signal.rs:imports",
+  "introduction/energy.rs:energy",
+  "backend/signal.rs:value",
+  "backend/signal.rs:operations",
+  "backend/signal.rs:context",
+  "backend/missing.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "expected-failure"
+expected-error = "the trait bound `SignalOperation: From<TanhOperation<ArrayType>>` is not satisfied"
+passes-with = "backend-signal"
+excerpted-in = ["extending/writing-a-backend.md"]
+
+[[cases]]
+id = "backend-replay"
+owner = "guide"
+backend = "reference"
+sources = [
+  "backend/signal.rs:imports",
+  "introduction/energy.rs:energy",
+  "backend/signal.rs:value",
+  "backend/signal.rs:operations",
+  "backend/signal.rs:context",
+  "backend/replay.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "backend/replay_output.txt"
+excerpted-in = ["extending/writing-a-backend.md"]
+
+[[cases]]
+id = "lowering-rules"
+owner = "guide"
+backend = "xla"
+sources = [
+  "lowering/rules.rs:imports",
+  "introduction/energy.rs:energy",
+  "lowering/rules.rs:lower_and_run",
+  "lowering/rules.rs:abs_rule",
+  "lowering/rules.rs:energy_rule",
+  "lowering/rules.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "lowering/rules_output.txt"
+shown-in = ["extending/lowering-rules-and-runtime-extensions.md"]
+
+[[cases]]
+id = "custom-calls-native-handler"
+owner = "guide"
+backend = "xla"
+sources = [
+  "custom_calls/native.rs:imports",
+  "custom_calls/native.rs:handler",
+  "custom_calls/native.rs:provider",
+  "custom_calls/native.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "custom_calls/native_output.txt"
+shown-in = ["extending/custom-calls-and-native-code.md"]
+
+# Guide cases for Reference.
+
+[[cases]]
+id = "low-level-bindings-stable-hlo-matmul"
+owner = "guide"
+backend = "xla"
+sources = [
+  "low_level_bindings/stable_hlo_matmul.rs:imports",
+  "low_level_bindings/stable_hlo_matmul.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "low_level_bindings/stable_hlo_matmul_output.txt"
+shown-in = ["reference/low-level-bindings.md"]
+
+[[cases]]
+id = "sharp-edges-misspelled-name"
+owner = "guide"
+backend = "reference"
+sources = [
+  "sharp_edges/misspelled_name.rs:imports",
+  "rematerialization/layer.rs:layer",
+  "sharp_edges/misspelled_name.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "sharp_edges/misspelled_name_output.txt"
+excerpted-in = ["reference/sharp-edges.md"]
+
+[[cases]]
+id = "sharp-edges-dispatcher-in-loop"
+owner = "guide"
+backend = "xla"
+sources = [
+  "sharp_edges/dispatcher_in_loop.rs:imports",
+  "introduction/energy.rs:energy",
+  "sharp_edges/dispatcher_in_loop.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "sharp_edges/dispatcher_in_loop_output.txt"
+excerpted-in = ["reference/sharp-edges.md"]
+
+# The cases of the package READMEs and of the example targets follow.
+
+[[cases]]
+id = "root-example"
+owner = "ryft"
+markdown = { path = "README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "core-example"
+owner = "ryft-core"
+markdown = { path = "crates/ryft-core/README.md", heading = "Example", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "core-tracing-a-batched-function"
+owner = "ryft-core"
+markdown = { path = "crates/ryft-core/README.md", heading = "Tracing a Batched Function", index = 1 }
+check = "excerpt"
+of = "example-core-batched-tracing"
+
+[[cases]]
+id = "macros-checkpoints"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Checkpoints", index = 1 }
+check = "pending"
+reason = """\
+  A derived structure that uses `Model<P>` from the application. The owner added this section while the README work \
+  was under way, and no checked program derives `Checkpointable` yet."""
+
+[[cases]]
+id = "macros-parameters"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Parameters", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-operation-families"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Operation Families", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-capabilities"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Capabilities", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-kernels"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Kernels", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-packing-inputs-for-one-transfer"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Packing Inputs for One Transfer", index = 1 }
+check = "excerpt"
+of = "example-kernels-packed-inputs"
+
+[[cases]]
+id = "macros-calling-a-rust-helper"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Calling a Rust Helper", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = """\
+  The README puts each kernel parameter attribute on its own line, and rustfmt moves it back beside the parameter."""
+
+[[cases]]
+id = "macros-writing-an-inline-helper"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Writing an Inline Helper", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = """\
+  The README puts each kernel parameter attribute on its own line, and rustfmt moves it back beside the parameter."""
+
+[[cases]]
+id = "macros-using-a-generic-helper-in-a-runtime-loop"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Using a Generic Helper in a Runtime Loop", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = """\
+  The README puts each kernel parameter attribute on its own line, and rustfmt moves it back beside the parameter."""
+
+[[cases]]
+id = "macros-documentation"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Documentation", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "check-only"
+library = true
+
+[[cases]]
+id = "macros-sources"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Sources", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-example"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Example", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-compiling-the-same-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Compiling the Same Kernel", index = 1 }
+check = "excerpt"
+of = "example-kernels-mosaic"
+
+[[cases]]
+id = "kernels-reusing-a-specialization"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing a Specialization", index = 1 }
+check = "excerpt"
+of = "example-kernels-square-samples"
+
+[[cases]]
+id = "kernels-checking-alternative-implementations"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Checking Alternative Implementations", index = 1 }
+check = "excerpt"
+of = "example-kernels-square-samples"
+
+[[cases]]
+id = "kernels-sending-changing-inputs-together"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Sending Changing Inputs Together", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-reusing-host-buffers-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing Host Buffers", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-reusing-host-buffers-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing Host Buffers", index = 2 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-waiting-for-a-short-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Waiting for a Short Kernel", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-overlapping-independent-requests"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Overlapping Independent Requests", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-dispatching-from-host-workers"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Dispatching from Host Workers", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-submitting-requests-together-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Submitting Requests Together", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-submitting-requests-together-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Submitting Requests Together", index = 2 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-publishing-independent-pages"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Publishing Independent Pages", index = 1 }
+check = "excerpt"
+of = "example-kernels-serving"
+
+[[cases]]
+id = "kernels-specializing-a-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Specializing a Kernel", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-specializing-a-grid"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Specializing a Grid", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-gathering-inputs-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Gathering Inputs Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-summing-inputs-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Summing Inputs Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-sharing-an-output-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Sharing an Output Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-choosing-a-schedule"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Choosing a Schedule", index = 1 }
+dependencies = "reference-mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "kernels-customizing-a-call"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Customizing a Call", index = 1 }
+check = "excerpt"
+of = "example-kernels-square-samples"
+
+[[cases]]
+id = "kernels-choosing-a-loop"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Choosing a Loop", index = 1 }
+check = "pending"
+reason = """\
+  An abbreviated form of the bounded page loop of `paged_decode` in `crates/ryft/examples/kernels/paged_decode/\
+  kernels.rs`, whose condition also tests `BOUNDED == 1` and whose body a comment replaces, so no program contains \
+  these lines."""
+
+[[cases]]
+id = "kernels-accumulating-matrix-products"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Accumulating Matrix Products", index = 1 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "kernels-pipelining-a-few-tiles-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Pipelining a Few Tiles", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-pipelining-a-few-tiles-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Pipelining a Few Tiles", index = 2 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "kernels-coordinating-multiple-inputs"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Coordinating Multiple Inputs", index = 1 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "kernels-carrying-state-across-tile-windows-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Carrying State Across Tile Windows", index = 1 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "kernels-carrying-state-across-tile-windows-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Carrying State Across Tile Windows", index = 2 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "xla-example"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "xla-kernel-rules"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Kernel Rules", index = 1 }
+check = "pending"
+reason = """\
+  The README calls it an excerpt of the `kernels_rules` example, but the example's JVP calls `square_jvp(&x, dx)` on \
+  the line of `composite`, which rustfmt does not wrap, and has no blank line before `println!`. The README fragment \
+  inlines `Ok((&x * &x, 2.0f32 * &x * dx))` after a break before `.with_jvp`, which rustfmt would also join at 120 \
+  columns. Closing it needs the owner to choose the README or the example form. Only the example form is what the \
+  example checks on the host."""
+
+[[cases]]
+id = "xla-choosing-a-rule-1"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Choosing a Rule", index = 1 }
+check = "pending"
+reason = """\
+  A fragment that no checked program contains. Adding it to the `kernels_rules` example fails in reverse mode: \
+  `differentiate_in_parent_at(x).gradient(|x| function.call(x))` inside `trace_with_context` returns \
+  `MalformedProgram(\"linearization produced an unknown primal output but primal work depends only on the known \
+  primal inputs\")` when the forward rule calls the kernel, and succeeds when it computes `&x * &x`."""
+
+[[cases]]
+id = "xla-choosing-a-rule-2"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Choosing a Rule", index = 2 }
+check = "excerpt"
+of = "example-kernels-rules"
+
+[[cases]]
+id = "xla-tracing-a-rule-immediately"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Tracing a Rule Immediately", index = 1 }
+check = "excerpt"
+of = "example-kernels-rules"
+
+[[cases]]
+id = "xla-uploading-inputs-for-a-prepared-kernel-1"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Uploading Inputs for a Prepared Kernel", index = 1 }
+check = "excerpt"
+of = "example-kernels-selection"
+
+[[cases]]
+id = "xla-uploading-inputs-for-a-prepared-kernel-2"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Uploading Inputs for a Prepared Kernel", index = 2 }
+check = "excerpt"
+of = "example-kernels-selection"
+
+[[cases]]
+id = "mlir-example"
+owner = "ryft-mlir"
+markdown = { path = "crates/ryft-mlir/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+expected-output-text = '''
+module {
+  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+    %0 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>
+    return %0 : tensor<3xf32>
+  }
+}
+'''
+
+[[cases]]
+id = "pjrt-example"
+owner = "ryft-pjrt"
+markdown = { path = "crates/ryft-pjrt/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "xla-sys-example"
+owner = "ryft-xla-sys"
+markdown = { path = "crates/ryft-xla-sys/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+expected-output-text = "MLIR dialect = stablehlo\nPJRT platform = cpu\n"
+
+[[cases]]
+id = "checkpoints-example"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-saving-by-step"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving by Step", index = 1 }
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-changing-shapes-and-placement"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Changing Shapes and Placement", index = 1 }
+check = "pending"
+reason = """\
+  Statements that need the `xla` feature and use `session`, `mesh`, `sharding` and `path` from the application. No \
+  checked program builds an `XlaArrayHandler` on a session and device mesh."""
+
+[[cases]]
+id = "checkpoints-saving-and-loading-in-the-background"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving and Loading in the Background", index = 1 }
+check = "pending"
+reason = """\
+  Statements that use `checkpointer`, `step`, `state` and `will_donate` from the application and need the XLA handler \
+  on a device. No checked program calls `save_staged_async`."""
+
+[[cases]]
+id = "checkpoints-saving-and-loading-named-values"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving and Loading Named Values", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-named-values"
+
+[[cases]]
+id = "checkpoints-deriving-a-mixed-checkpoint-1"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Deriving a Mixed Checkpoint", index = 1 }
+check = "pending"
+reason = """\
+  A derived structure that uses `Model<P>`, `Optimizer<P>` and `Loader` from the application. The owner added this \
+  section while the README work was under way, and no checked program derives `Checkpointable` yet."""
+
+[[cases]]
+id = "checkpoints-deriving-a-mixed-checkpoint-2"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Deriving a Mixed Checkpoint", index = 2 }
+check = "pending"
+reason = """\
+  Statements that use `state`, `context`, `path` and `loader` from the application and the structure of the block \
+  above. No checked program derives `Checkpointable` yet."""
+
+[[cases]]
+id = "checkpoints-choosing-storage-and-placement"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing Storage and Placement", index = 1 }
+check = "pending"
+reason = """\
+  Statements that configure directory synchronization for a local path. The owner added this block while the README \
+  work was under way, and no checked program calls `LocalFileSystem::with_synchronization` yet."""
+
+[[cases]]
+id = "checkpoints-saving-in-stages-and-editing-a-checkpoint"
+owner = "ryft-checkpoints"
+markdown.path = "crates/ryft-checkpoints/README.md"
+markdown.heading = "Saving in Stages and Editing a Checkpoint"
+markdown.index = 1
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-writing-indexed-safetensors"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Writing Indexed Safetensors", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-configuration"
+
+[[cases]]
+id = "checkpoints-choosing-a-zarr-layout"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing a Zarr Layout", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-configuration"
+
+[[cases]]
+id = "checkpoints-limiting-and-measuring-transfers"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Limiting and Measuring Transfers", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-configuration"
+
+[[cases]]
+id = "checkpoints-sharing-reads-across-processes"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 1 }
+check = "pending"
+reason = """\
+  One statement that uses the shared context of `checkpoints-saving-sharded-arrays` and needs several processes with a \
+  distributed XLA runtime. No checked program loads with `load_and_broadcast`."""
+
+[[cases]]
+id = "checkpoints-sharing-reads-across-processes-2"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 2 }
+check = "pending"
+reason = """\
+  Statements that restore a derived training state on every process. The owner added this block while the README \
+  work was under way, and no checked program calls `load_checkpointables_and_broadcast` yet."""
+
+[[cases]]
+id = "checkpoints-sharing-reads-across-processes-3"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 3 }
+check = "pending"
+reason = """\
+  Statements that restore two named entries on every process. The owner added this block while the README work was \
+  under way, and no checked program calls `load_checkpointables_and_broadcast` yet."""
+
+[[cases]]
+id = "checkpoints-replicating-across-node-local-disks"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Replicating Across Node-Local Disks", index = 1 }
+check = "pending"
+reason = """\
+  Statements that replicate a checkpoint across node-local disks. The owner added this block while the README work \
+  was under way, and no checked program covers it yet."""
+
+[[cases]]
+id = "checkpoints-saving-sharded-arrays"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving Sharded Arrays", index = 1 }
+check = "pending"
+reason = """\
+  Statements that use `runtime`, `session`, `mesh`, `state` and `path` and need several processes with a distributed \
+  XLA runtime and shared storage. No checked program builds an `XlaProcessBarrier`."""
+
+[[cases]]
+id = "checkpoints-preemption-and-restart"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Preemption and Restart", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-configuration"
+
+[[cases]]
+id = "checkpoints-choosing-the-two-schedules"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing the Two Schedules", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-multi-tier"
+
+[[cases]]
+id = "checkpoints-saving-owned-state-in-the-background"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving Owned State in the Background", index = 1 }
+check = "excerpt"
+of = "example-checkpoints-multi-tier"
+
+[[cases]]
+id = "cuda-introduction"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Introduction", index = 1 }
+dependencies = "reference-cuda"
+group = "host"
+check = "run"
+expected-output-text = "Kernel: add_one\nArgument 0: device_pointer\nArgument 1: u32\n"
+rustfmt-exemption = "The README wraps the `ryft::cuda` import narrower than rustfmt at 120 columns."
+
+[[cases]]
+id = "cuda-two-gpu-collectives"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Two-GPU Collectives", index = 1 }
+dependencies = "reference-cuda"
+group = "host"
+check = "environment-required"
+environment = """\
+  64-bit Linux with two GPUs of compute capability 8.0 or newer with peer access, CUDA 13, cuBLAS 13 and NCCL 2.10.3 \
+  or newer"""
+
+[[cases]]
+id = "cuda-cutile-compilation"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "cuTile Compilation", index = 1 }
+dependencies = "cutile"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux or 64-bit Windows with `tileiras` from CUDA 13.3 or newer at `RYFT_CUTILE_TILEIRAS`"
+rustfmt-exemption = """\
+  The README wraps the `kernel.compile` call over several lines, and rustfmt at 120 columns joins it."""
+
+[[cases]]
+id = "mosaic-running-a-kernel-on-cuda"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Running a Kernel on CUDA", index = 1 }
+dependencies = "mosaic-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with a Hopper or Blackwell GPU and the CUDA 13 PJRT plugin"
+type-check = false
+
+[[cases]]
+id = "mosaic-staging-gpu-operations"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Staging GPU Operations", index = 1 }
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "mosaic-reusing-tensor-memory-1"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Reusing Tensor Memory", index = 1 }
+check = "pending"
+reason = """\
+  Imports and a kernel that replace the `ryft::kernel` and `ryft::mosaic` imports, both kernels and the \
+  `definition` call of `mosaic-staging-gpu-operations`. A `markdown` case reads exactly one block, and an `excerpt` \
+  needs a case whose program holds these lines, but no chapter, README block or example target shows that variant, \
+  so it cannot be registered. Closing this needs a `markdown` key that applies a replacement block to another case's \
+  program, or a variant case that is shown only through the excerpts that name it. The variant assembled by hand \
+  passed `check xla-cpu` as a run on 2026-12-18."""
+
+[[cases]]
+id = "mosaic-reusing-tensor-memory-2"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Reusing Tensor Memory", index = 2 }
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "check-only"
+library = true
+
+[[cases]]
+id = "rocm-checking-launch-dimensions"
+owner = "ryft-rocm"
+markdown = { path = "crates/ryft-rocm/README.md", heading = "Checking Launch Dimensions", index = 1 }
+dependencies = "reference-rocm"
+group = "host"
+check = "run"
+expected-output-text = """\
+  Grid: [1, 1, 1], block: [256, 1, 1]\n\
+  Empty grid: invalid rocm grid or thread-block dimensions\n"""
+
+[[cases]]
+id = "rocm-launching-a-kernel"
+owner = "ryft-rocm"
+markdown = { path = "crates/ryft-rocm/README.md", heading = "Launching a Kernel", index = 1 }
+dependencies = "reference-rocm"
+group = "host"
+check = "environment-required"
+environment = "a HIP runtime with a `gfx942` GPU and the packaged vector addition code object"
+library = true
+rustfmt-exemption = "The README wraps the `ryft::rocm` import narrower than rustfmt at 120 columns."
+
+[[cases]]
+id = "rocm-xla-integration"
+owner = "ryft-rocm"
+markdown = { path = "crates/ryft-rocm/README.md", heading = "XLA Integration", index = 1 }
+dependencies = "triton-rocm-10"
+group = "xla-cpu"
+check = "environment-required"
+environment = "x86_64 Linux with the ROCm 10 PJRT plugin and HIP 7.17"
+type-check = false
+library = true
+
+[[cases]]
+id = "triton-compiling-a-kernel"
+owner = "ryft-triton"
+markdown = { path = "crates/ryft-triton/README.md", heading = "Compiling a Kernel", index = 1 }
+dependencies = "triton-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with a supported NVIDIA GPU, the CUDA 13 native archive and the CUDA 13 PJRT plugin"
+type-check = false
+
+[[cases]]
+id = "triton-compiling-without-a-gpu"
+owner = "ryft-triton"
+markdown = { path = "crates/ryft-triton/README.md", heading = "Compiling Without a GPU", index = 1 }
+dependencies = "triton-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with the CUDA 13 native archive"
+type-check = false
+
+[[cases]]
+id = "example-checkpoints-configuration"
+owner = "ryft"
+example = "checkpoints_configuration"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-checkpoints-hugging-face"
+owner = "ryft"
+example = "checkpoints_hugging_face"
+group = "host"
+check = "environment-required"
+environment = """\
+  a downloaded Safetensors file such as GPT-2 `model.safetensors` and a run directory, passed as two arguments"""
+
+[[cases]]
+id = "example-checkpoints-multi-tier"
+owner = "ryft"
+example = "checkpoints_multi_tier"
+group = "host"
+check = "environment-required"
+environment = "writable mounts at `/mnt/node-a` and `/mnt/node-b` and a durable root at `/mnt/durable`"
+
+[[cases]]
+id = "example-checkpoints-named-values"
+owner = "ryft"
+example = "checkpoints_named_values"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-checkpoints-recovery"
+owner = "ryft"
+example = "checkpoints_recovery"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-checkpoints-timing"
+owner = "ryft"
+example = "checkpoints_timing"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-core-batched-tracing"
+owner = "ryft"
+example = "core_batched_tracing"
+group = "host"
+check = "run"
+expected-output-text = """\
+lambda %0:f32[2, 3] .
+let %1:f32[2, 3] = mul %0 %0
+    %2:f32[2] = reduce [kind=sum, axes=[1]] %1
+in (%2)
+"""
+
+[[cases]]
+id = "example-kernels-cutile"
+owner = "ryft"
+example = "kernels_cutile"
+group = "xla-cpu"
+check = "environment-required"
+environment = "an NVIDIA GPU, the CUDA 13 PJRT plugin and `tileiras` from CUDA 13.3 or newer at `RYFT_CUTILE_TILEIRAS`"
+
+[[cases]]
+id = "example-kernels-loops"
+owner = "ryft"
+example = "kernels_loops"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-packed-inputs"
+owner = "ryft"
+example = "kernels_packed_inputs"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-paged-decode"
+owner = "ryft"
+example = "kernels_paged_decode"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-rules"
+owner = "ryft"
+example = "kernels_rules"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-selection"
+owner = "ryft"
+example = "kernels_selection"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-mosaic"
+owner = "ryft"
+example = "kernels_mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-serving"
+owner = "ryft"
+example = "kernels_serving"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-square-samples"
+owner = "ryft"
+example = "kernels_square_samples"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-mlir-stable-hlo-matmul"
+owner = "ryft"
+example = "mlir_stable_hlo_matmul"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-models-mlp"
+owner = "ryft"
+example = "models_mlp"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-models-transformer-benchmark"
+owner = "ryft"
+example = "models_transformer_benchmark"
+group = "xla-cpu"
+check = "check-only"
+
+[[readmes]]
+path = "README.md"
+
+[[readmes]]
+path = "crates/ryft-checkpoints/README.md"
+
+[[readmes]]
+path = "crates/ryft-core/README.md"
+
+[[readmes]]
+path = "crates/ryft-cuda/README.md"
+
+[[readmes]]
+path = "crates/ryft-kernels/README.md"
+
+[[readmes]]
+path = "crates/ryft-macros/README.md"
+
+[[readmes]]
+path = "crates/ryft-mlir/README.md"
+
+[[readmes]]
+path = "crates/ryft-mosaic/README.md"
+
+[[readmes]]
+path = "crates/ryft-pjrt/README.md"
+
+[[readmes]]
+path = "crates/ryft-rocm/README.md"
+
+[[readmes]]
+path = "crates/ryft-triton/README.md"
+
+[[readmes]]
+path = "crates/ryft-xla/README.md"
+
+[[readmes]]
+path = "crates/ryft-xla-sys/README.md"
+
+[[doctests]]
+package = "ryft-core"
+group = "host"
+
+[[doctests]]
+package = "ryft-macros"
+group = "host"
+
+[[doctests]]
+package = "ryft-kernels"
+group = "host"
+
+[[doctests]]
+package = "ryft-checkpoints"
+group = "host"
+
+[[doctests]]
+package = "ryft-cuda"
+group = "host"
+
+[[doctests]]
+package = "ryft-rocm"
+group = "host"
+
+[[doctests]]
+package = "ryft"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-xla"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-mlir"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-pjrt"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-xla-sys"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-triton"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-mosaic"
+group = "xla-cpu"

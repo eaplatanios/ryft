@@ -1,0 +1,187 @@
+# Batching
+
+A training step usually needs one gradient for the whole batch, the gradient of the mean loss. Sometimes you need one
+gradient per example instead, to clip each one, to weight it, or to see which examples pull a weight in which direction.
+This chapter computes the four per-example gradients of the [XOR model](../training/xor.md) with one call to
+[`batch`](../api/ryft/fn.batch.html), and their mean with a named batch axis. It then checks both against a loop over
+the examples.
+
+It assumes you have read [Training a Network on XOR](../training/xor.md), whose `Linear`, `Mlp`, `loss` and
+`xor_problem` the program reuses unchanged. The [Quickstart](../getting-started/quickstart.md) introduces `batch` with a
+single weights array. Here you will choose an axis for every input and output, replicate a model with four parameter
+arrays, and name the batch axis so that the function can reduce across it.
+
+## Example
+
+Pick the backend you want to run. Each choice has its own dependency entries and a complete program for `src/main.rs`.
+The model and the batched function are the same on both backends.
+
+<div class="tabs" data-tabs-key="backend">
+
+### Reference
+
+The only dependency is `ryft`, and `default-features = false` runs the example without XLA.
+
+```toml
+{{#include ../../generated/batching-per-example-gradients.toml}}
+```
+
+```rust
+{{#include ../../examples/batching/reference.rs:imports}}
+
+{{#include ../../examples/xor/model.rs:model}}
+
+{{#include ../../examples/batching/reference.rs:assert_close}}
+
+{{#include ../../examples/batching/reference.rs:main}}
+```
+
+### XLA
+
+Add `features = ["xla"]` to the `ryft` dependency. The first build downloads a native library of about 160 MB unless a
+copy is already cached.
+
+```toml
+{{#include ../../generated/batching-per-example-gradients-xla.toml}}
+```
+
+The program adds one import and replaces `main`. [What Changes with XLA](#what-changes-with-xla) explains the
+differences.
+
+```rust
+{{#include ../../examples/batching/xla.rs:imports}}
+{{#include ../../examples/batching/reference.rs:imports}}
+
+{{#include ../../examples/xor/model.rs:model}}
+
+{{#include ../../examples/batching/reference.rs:assert_close}}
+
+{{#include ../../examples/batching/xla.rs:main}}
+```
+
+</div>
+
+### What You Should See
+
+`cargo run` prints the same lines on both backends.
+
+```text
+{{#include ../../examples/batching/reference_output.txt}}
+```
+
+The first three lines are the types of `hidden.weights` and of its two gradients. The per-example gradients of that
+array have a leading axis of four, one `[2, 4]` gradient per example. The last two lines follow one weight,
+`hidden.weights[0][0]`. The four examples disagree about it. Two of the gradients are negative, so a gradient descent
+step on either of those examples alone would increase the weight, and the other two would decrease it. Their mean,
+0.2016, is the full-batch gradient from the [first update](../training/xor.md#the-first-gradient-descent-update) of the
+XOR tutorial.
+
+## How Batching Works
+
+### Choosing an Axis for Each Input
+
+The second argument of `batch` is the input, `(model, inputs, targets)`. The third gives a _batch axis_ for each of its
+_leaves_, the arrays in that structure. [`BatchAxis::new(0)`](../api/ryft/struct.BatchAxis.html#method.new) marks axis 0
+of `inputs` and `targets` as the axis that indexes the batch items, so batch item $i$ sees row $i$ of each.
+[`BatchAxis::replicated()`](../api/ryft/struct.BatchAxis.html#method.replicated) passes a leaf unchanged to every batch
+item. One `BatchAxis` stands for every leaf below it, so the single replicated axis covers all four parameter arrays of
+the model. Ryft infers the number of batch items, four, from the mapped leaves.
+
+| Leaf | Batch axis | Packed shape | Shape inside the function |
+|---|---|---|---|
+| `model.hidden.weights` | replicated | `[2, 4]` | `[2, 4]` |
+| `model.hidden.bias` | replicated | `[4]` | `[4]` |
+| `model.output.weights` | replicated | `[4, 1]` | `[4, 1]` |
+| `model.output.bias` | replicated | `[1]` | `[1]` |
+| `inputs` | `BatchAxis::new(0)` | `[4, 2]` | `[2]` |
+| `targets` | `BatchAxis::new(0)` | `[4, 1]` | `[1]` |
+
+### Writing the Function for One Example
+
+The closure is written for a single batch item. Its `input` has shape `[2]`, one row of the inputs, and `loss` expects
+a matrix with one row per example, so `expand_dimensions(0)` turns the row into a `[1, 2]` matrix. The rest is the
+gradient call of the XOR tutorial applied to one example.
+
+Ryft calls the closure once, not four times. `batch` is a _transform_, which runs a function so that it computes
+something other than its ordinary result. The arguments of the closure are _tracers_, values that stand in for arrays
+and pass each operation to the batching transform. The transform rewrites every operation so that it acts on all four
+batch items at once, and it keeps track of which leaves are mapped and which are replicated. The differentiation inside
+the closure runs on top of the batching transform, so each operation of the backward pass is batched as well.
+[Transforms and Programs](../concepts/transforms-and-programs.md) shows how transforms stack like this.
+
+### Choosing an Axis for Each Output
+
+The fourth argument of `batch` gives a batch axis for each leaf of the output, `(gradient, mean)`. `BatchAxis::new(0)`
+stacks the per-example gradients along a new leading axis, which turns the `[2, 4]` gradient of `hidden.weights` into
+the `[4, 2, 4]` array that the program prints. A positive axis other than 0 places that new axis elsewhere, and `-1`
+places it last. `BatchAxis::replicated()` asks for one value shared by all batch items, which is what the mean is.
+
+### Naming the Axis
+
+The last argument is a [`BatchAxisSpecification`](../api/ryft/struct.BatchAxisSpecification.html). Passing `None`
+instead leaves the axis anonymous. `BatchAxisSpecification::named("examples")` gives it a name, and operations inside
+the function can then refer to the batch axis by that name.
+[`parallel_reduce`](../api/ryft/trait.ParallelReduce.html#tymethod.parallel_reduce) is one of those operations. It
+combines the values of all batch items, and with `ReductionKind::Mean` every batch item receives the mean of the four
+gradients. `try_map_parameters` applies it to each of the four gradient arrays.
+
+The mean is the full-batch gradient because the XOR loss is the mean of the four per-example losses $\ell_i$, and a
+gradient of a sum is the sum of the gradients:
+
+$$
+\nabla L = \nabla \frac{1}{4} \sum_{i=1}^{4} \ell_i = \frac{1}{4} \sum_{i=1}^{4} \nabla \ell_i ,
+\qquad \frac{-0.7222 + 0.8038 - 0.0907 + 0.8155}{4} = 0.2016 .
+$$
+
+A name that no enclosing `batch` binds is an error. Change `"examples"` to `"example"` in the call to `parallel_reduce`,
+and `batch` returns `Error: Axis(UnboundAxisName { name: "example" })`.
+
+### Checking Against a Loop
+
+The loop computes the gradient of each example separately. `slice_axis(0, example, example + 1, 1)` takes row `example`
+of the inputs and the targets as one-row matrices, so `loss` receives the same shapes as inside the batched function.
+`index_axis(0, example, false)` takes the matching gradient out of each per-example array and removes the batch axis.
+`assert_close` then compares every element of the two gradients and allows a difference of `1e-6`. After the loop, the
+program computes the gradient of the loss over all four examples and compares it with the mean in the same way.
+
+## Replicating the Weights
+
+Only the data should be mapped. Replace the input axes `(BatchAxis::replicated(), BatchAxis::new(0), BatchAxis::new(0))`
+with a single `BatchAxis::new(0)`, which maps every leaf of the input, including the model. `batch` then returns
+
+```text
+Error: MismatchedBatchSizes { expected: 2, actual: 4 }
+```
+
+Axis 0 of `model.hidden.weights` has two entries and axis 0 of `model.hidden.bias` has four, so there is no single
+number of batch items. If the extents happened to agree, `batch` would accept the input and give each batch item a slice
+of every parameter array instead of the whole model. Replicate every leaf that all examples share.
+
+Requesting the wrong output axis fails as well. Replace the output axes with a single `BatchAxis::replicated()`, and
+`batch` returns `Error: MismatchedOutputAxes { expected: BatchAxis(None), actual: BatchAxis(Some(Axis(0))) }`, because
+the per-example gradients differ across batch items and a replicated output would have to discard all but one of them.
+Ryft never reduces a mapped output for you. Reduce it inside the function, as the program does with `parallel_reduce`,
+when one shared value is what you want.
+
+## What Changes with XLA
+
+The [XLA program](#xla) differs from the reference one in three places.
+
+- `Session::new()?` creates a session, which connects the program to the devices that XLA can run on, and
+  `session.place` copies the model, the inputs and the targets to a device in one call.
+- `batch` runs eagerly, so each batched operation runs on the device as the closure reaches it. The batched call itself
+  is unchanged.
+- The device arrays are copied to the host with `copy_to_host` before `assert_close` compares them and before the
+  program prints their elements. Reading a value on the host waits for the device to finish computing it.
+
+## Further Examples
+
+- [Batching Rules and Limits](batching-rules-and-limits.md) batches control flow and explains which axes and effects
+  `batch` rejects.
+- [Nested Differentiation and Other Transforms](../differentiation/nested-differentiation-and-other-transforms.md)
+  checks a higher derivative and shows which transforms still apply across an XLA compilation boundary.
+- [Tracing a Batched Function](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#tracing-a-batched-function)
+  in the `ryft-core` README prints the program of a batched function and shows how the batching rule moves the axis
+  of a sum.
+- The API reference for [`batch`](../api/ryft/fn.batch.html) and [`BatchingError`](../api/ryft/enum.BatchingError.html)
+  defines how input and output axes are broadcast and every error that `batch` can return.

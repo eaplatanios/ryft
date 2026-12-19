@@ -782,7 +782,8 @@ impl Drop for ObjectWriter {
         if self.upload.is_some()
             && let Err(error) = self.filesystem.clone().block_on(self.abort())
         {
-            eprintln!("failed to abort a multipart upload: {error}");
+            // A closed stderr leaves no way to report the failure from this destructor.
+            drop(writeln!(std::io::stderr(), "failed to abort a multipart upload: {error}"));
         }
     }
 }

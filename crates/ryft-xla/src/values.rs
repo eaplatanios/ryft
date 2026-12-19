@@ -25,12 +25,12 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 
 use ryft_core::{
-    Add, And, Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayReference, ArrayType, AssertionValue,
-    CaptureConstant, CaptureReference, Compare, CompareOperation, ComparisonDirection, Concretizable, Context,
-    DataType, DimensionType, DimensionValue, Div, EagerContext, LiteralIdentity, Mul, Neg, Not, Or, Parameter, Placed,
-    Placement, ProgramError, ProjectedContext, ProjectedValue, ReferenceId, ReferenceType, Rem, Sub, Type as CoreType,
+    And, Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayReference, ArrayType, AssertionValue, CaptureConstant,
+    CaptureReference, Compare, CompareOperation, ComparisonDirection, Concretizable, ConstantOperation, Context,
+    DataType, DimensionType, DimensionValue, EagerContext, LiteralIdentity, Neg, Not, Or, Parameter, Placed, Placement,
+    ProgramError, ProjectedContext, ProjectedValue, ReferenceId, ReferenceType, ScalarOperand, Type as CoreType,
     TypeError, TypeIdentityRenaming, Typed, Value as CoreValue, ValueDirectDispatch, ValueDomainDispatch,
-    ValueProjection, WhilePredicate, Xor,
+    ValueProjection, WhilePredicate, Xor, impl_tracer_operator,
 };
 use ryft_macros::Parameter;
 
@@ -453,6 +453,15 @@ impl Concretizable<bool> for Value {
     }
 }
 
+impl ScalarOperand for Value {
+    #[inline]
+    fn scalar_operand(&self, literal: ConstantOperation<CoreArray>) -> Result<Self, ProgramError> {
+        // Use the array's original session. The domain of this value may have a derived mesh for nullary operations.
+        let array = <Self as ValueProjection<ArrayType>>::projected(self)?;
+        array.scalar_operand(literal).map(Self::Array)
+    }
+}
+
 impl WhilePredicate for Value {
     #[inline]
     fn any_true(&self) -> Result<bool, ProgramError> {
@@ -625,51 +634,6 @@ impl std::ops::Neg for Value {
     }
 }
 
-impl std::ops::Add for Value {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, right: Self) -> Self {
-        Add::add(&self, &right).expect("`add` operation failed")
-    }
-}
-
-impl std::ops::Sub for Value {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, right: Self) -> Self {
-        Sub::sub(&self, &right).expect("`sub` operation failed")
-    }
-}
-
-impl std::ops::Mul for Value {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, right: Self) -> Self {
-        Mul::mul(&self, &right).expect("`mul` operation failed")
-    }
-}
-
-impl std::ops::Div for Value {
-    type Output = Self;
-
-    #[inline]
-    fn div(self, right: Self) -> Self {
-        Div::div(&self, &right).expect("`div` operation failed")
-    }
-}
-
-impl std::ops::Rem for Value {
-    type Output = Self;
-
-    #[inline]
-    fn rem(self, right: Self) -> Self {
-        Rem::rem(&self, &right).expect("`rem` operation failed")
-    }
-}
-
 impl std::ops::Not for Value {
     type Output = Self;
 
@@ -705,6 +669,8 @@ impl std::ops::BitXor for Value {
         Xor::xor(&self, &right).expect("`xor` operation failed")
     }
 }
+
+impl_tracer_operator!(@arithmetic panic [] Value);
 
 /// Constant payload stored in the atom table of a staged XLA [`CoreProgram`](ryft_core::Program). Staged XLA programs
 /// keep five kinds of constants apart, and this sum is the staged counterpart of the eager [`ArrayIrValue`] universe.
@@ -1162,12 +1128,12 @@ mod tests {
         CaptureReference, Compare, CompareOperation, ComparisonDirection, Concretizable, Context, ConvertElementType,
         DataType, Device, DeviceMesh, Dimension as CoreDimension, DimensionAddOperation, DimensionBounds,
         DimensionOperation, DimensionSize, DimensionSizeOperation, DimensionToScalar, DimensionToScalarOperation,
-        DimensionType, DimensionValue, DimensionVariable, Gather, GatherMode, LogicalMesh, Max, Memory, MeshAxis,
-        MeshAxisType, Min, OneOperation, OperationProvider, ParallelPermute, Placeholder, Pow, ProgramBuilder, Reduce,
-        ReductionKind, ReferenceAddUpdate, ReferenceError, ReferenceFreeze, ReferenceNew, ReferenceRead, ReferenceSwap,
-        ReferenceType, ReferenceWrite, Rem, SaturatingSub, Shape, Sharding, Sort, SortDirection, SubOperation,
-        TypeError, TypeIdentityRenaming, Typed, ValueProjection, WhileOperation, WhilePredicate, ZeroOperation, batch,
-        differentiate_at,
+        DimensionType, DimensionValue, DimensionVariable, Div, Gather, GatherMode, LogicalMesh, Maximum, Memory,
+        MeshAxis, MeshAxisType, Minimum, Mul, OneOperation, OperationProvider, ParallelPermute, Placeholder, Pow,
+        ProgramBuilder, Reduce, ReductionKind, ReferenceAddUpdate, ReferenceError, ReferenceFreeze, ReferenceNew,
+        ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, Rem, SaturatingSub, Shape, Sharding, Sort,
+        SortDirection, Sub, SubOperation, TypeError, TypeIdentityRenaming, Typed, ValueProjection, WhileOperation,
+        WhilePredicate, ZeroOperation, batch, differentiate_at,
     };
     use ryft_pjrt::Client;
 
@@ -1573,8 +1539,8 @@ mod tests {
         assert_eq!(three.div(&two), Ok(dimension(&session, 1)));
         assert_eq!(three.rem(&two), Ok(dimension(&session, 1)));
         assert_eq!(two.pow(&three), Ok(dimension(&session, 8)));
-        assert_eq!(two.min(&three), Ok(dimension(&session, 2)));
-        assert_eq!(two.max(&three), Ok(dimension(&session, 3)));
+        assert_eq!(two.minimum(&three), Ok(dimension(&session, 2)));
+        assert_eq!(two.maximum(&three), Ok(dimension(&session, 3)));
         assert_eq!(session.cached_program_count(), program_count);
 
         // A dimension paired with an array uses the array members, which rejects the dimension.

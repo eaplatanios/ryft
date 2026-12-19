@@ -17,13 +17,155 @@ tested on the CPU or write a kernel that uses GPU instructions directly. The des
 
 Ryft first checks that the target supports the verified kernel. The compiler distributes array operations across
 threads, simulates communication between threads and blocks, and emits MLIR bytecode. The Linux CUDA PJRT plugin uses
-the [Mosaic GPU runtime][xla-sys-mosaic] to compile that bytecode to device code and launch the kernel. TPU execution is
-unavailable.
+the [Mosaic GPU runtime][xla-sys-mosaic] to compile that bytecode to device code and launch the kernel. TPU execution
+is unavailable.
 
-With a GPU, [run a portable kernel](#running-a-kernel-on-cuda) and compare the results with the reference interpreter.
-Without one, you can [stage a matrix product](#staging-gpu-operations) or [reuse tensor memory](#reusing-tensor-memory)
-to sum several products. The [compilation guide](#compiling-for-mosaic-gpu) explains how the compiler schedules work,
-synchronizes transfers and checks resource limits.
+Mosaic GPU support is experimental. Without a GPU, you can [stage and compile a matrix product](#staging-gpu-operations)
+or [reuse tensor memory](#reusing-tensor-memory) to sum several products. With a GPU,
+[run a portable kernel](#running-a-kernel-on-cuda) and compare the results with the reference interpreter.
+The [compilation guide](#compiling-for-mosaic-gpu) explains how the compiler schedules work, synchronizes
+transfers and checks resource limits.
+
+## Staging GPU Operations
+
+Run `cargo add ryft --features mosaic` to stage this example without a GPU. The `extension = GpuOperation` attribute
+lets the kernel use Mosaic GPU operations. Here, the inline helper `multiply` wraps `tmem_matmul` to multiply two `BF16`
+matrices. Staging, verification and compilation do not require the
+[hardware needed to execute the product](#reusing-tensor-memory).
+
+```rust
+use ryft::kernels::KernelSchedule;
+use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Options, Target, tmem_matmul};
+use ryft::{ArrayType, DataType, kernel};
+
+#[kernel(inline, extension = GpuOperation)]
+fn multiply(left: &Array, right: &Array) -> Array {
+    tmem_matmul(left, right)
+}
+
+#[kernel(extension = GpuOperation)]
+fn product(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(multiply(left.load(), right.load()));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+    let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+    let definition = product::definition(&left, &right)?;
+    let kernel = definition.verify()?;
+    let target = Target::new(10, 0)?.with_threads_per_block(128)?;
+    let compiled = kernel.compile(&Compiler, &target, &Options::default(), &KernelSchedule::default())?;
+    let output = ArrayType::new_static(DataType::F32, [128, 32]);
+    assert_eq!(compiled.buffer_types().last(), Some(&output));
+    Ok(())
+}
+```
+
+`product::definition` needs only the types of the two inputs. The 16 columns of the first matrix match the 16 rows of
+the second, so the product has shape `[128, 32]` and `F32` elements. Try changing the second shape to `[32, 32]`. Ryft
+can detect the mismatch before you supply any matrix values.
+
+The calls in the kernel describe work for the GPU. When the kernel runs, `tmem_matmul` commits the multiplication,
+waits for it, loads the result and releases the accumulator.
+
+`kernel.compile` is the last step that runs on the host. Tensor memory needs compute capability 10.0, 10.1 or 11.0 and
+128 threads per block, so the example selects `Target::new(10, 0)?.with_threads_per_block(128)?`. The compiler checks
+the kernel against that target, lowers it to Mosaic GPU MLIR, verifies the module and serializes it as bytecode.
+`buffer_types` lists the two inputs followed by the output in the order of the native call, so the last entry is the
+`F32` product of shape `[128, 32]`. Use `Compiler::module` to inspect the MLIR before serialization. The CUDA PJRT
+plugin compiles the bytecode to device code only when a program runs on a compatible GPU.
+
+For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
+`F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
+addend. Both helpers can trace inside conditionals and loops. The [GPU target checks][gpu] allow native tensor memory
+operations only in the entry region.
+
+With `extension = GpuOperation` the macro generates a definition only. For XLA, import
+`ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
+`context.call_projected_kernel(&definition, &inputs)` for projected arrays. Build the binding with
+`KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
+separately. The [portable form](#running-a-kernel-on-cuda) also generates a callable.
+
+### Reusing Tensor Memory
+
+To compute `a × b + c × d`, use [`tmem_matmul_sum`][authoring] to keep the first product in tensor memory while adding
+the second. The helper pairs inputs by position, so pass `[&a, &c]` on the left and `[&b, &d]` on the right. A fixed,
+non-empty sequence of products shares one `F32` accumulator.
+
+In the staging example, keep the imports of `ArrayType`, `DataType` and `KernelSchedule`. Replace the other imports
+and both kernel definitions with the following snippet. In `main`, replace `product::definition(&left, &right)` with
+`sum_products::definition(&left, &right, &left, &right)`.
+
+```rust
+use ryft::kernel;
+use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Options, Target, tmem_matmul_sum};
+
+#[kernel(extension = GpuOperation)]
+fn sum_products(
+    #[input(data_type = BF16, rank = 2)] a: &Array,
+    #[input(data_type = BF16, rank = 2)] b: &Array,
+    #[input(data_type = BF16, rank = 2)] c: &Array,
+    #[input(data_type = BF16, rank = 2)] d: &Array,
+    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+) {
+    output.store(tmem_matmul_sum([&a, &c], [&b, &d]));
+}
+```
+
+The helper loads each subsequent pair after the previous product commits and before it waits for that product. On a
+single block of four warps, the compiler can issue asynchronous copies for complete `F16` or `BF16` windows of read-only
+parameters when each row starts on a four-byte boundary. A buffering depth of two keeps both groups in flight until the
+matrix wait. All warps share the copies by default. Request one to three producer warps with
+`KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
+instructions. Check the compiler report before relying on a choice.
+
+A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
+between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
+wait. Changes of shape can require more storage.
+
+For a grid of products, map the row coordinate to the left-hand side input and the column coordinate to the right-hand
+side input. With complete tiles, the compiler can pack a single-use read directly from the input buffer and write the
+final product directly to the output buffer. The physical row length must be a multiple of the tile width. The compiler
+keeps a separate buffer for a clipped output so it can mask the final store.
+
+For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. The following
+standalone helper stages the same sum using four matrices the caller has already loaded.
+
+```rust
+use ryft::kernels::KernelOperation;
+use ryft::mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
+use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
+
+type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
+
+fn sum_products<C>(a: &Matrix<C>, b: &Matrix<C>, c: &Matrix<C>, d: &Matrix<C>) -> Result<Matrix<C>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    with_tmem_accumulator(a, b, |accumulator| accumulator.accumulate(c, d))
+}
+```
+
+The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can stage
+independent work before `accumulate` waits for the previous product, adds the next product and commits it. For example,
+you can transpose a previously loaded matrix between the commit and the wait. On one or two blocks the wait publishes
+the result of that single array operation. You can reuse prefetched inputs in later products. Call `accumulator.wait()?`
+before staging work that needs its own block barrier, including loads that cannot be prefetched. Repeated waits are
+harmless. The helper waits for the final product, loads the result once and releases the allocation. Propagate errors to
+abort the trace. A failed accumulation still invalidates the result if the callback catches the error.
+
+Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use different
+element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128 or 256, `K` is a
+positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires compute capability 10.0,
+10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
+rejects this protocol.
+
+For explicit operations, see the [GPU module][gpu] for allocation order, scale placement and the rules governing
+two-block clusters.
 
 ## Running a Kernel on CUDA
 
@@ -32,8 +174,8 @@ On Linux with a Hopper or Blackwell GPU, run `cargo add ryft --features mosaic,c
 12.9 runtime and 11.0 requires CUDA 13.4. See the [native runtime requirements][xla-sys-mosaic] for the supported
 plugins.
 
-The kernel squares 1,003 samples in tiles of 256. Three full tiles cover 768 samples, leaving 235 for the fourth. The
-load pads the remaining 21 positions with zeros and the masked store writes only the valid results.
+The kernel squares 1,003 samples in tiles of 256. Three full tiles cover 768 samples, leaving 235 for the fourth.
+The load pads the remaining 21 positions with zeros and the masked store writes only the valid results.
 
 ```rust,no_run
 use ryft::cuda::xla::DeviceExtension;
@@ -104,134 +246,6 @@ XLA moves inputs to each receiving device before Mosaic runs and routes peer out
 the first output contains every rank's rows. The remaining outputs are the ones the kernel declares. The kernel sees
 only local device buffers. The runtime never passes it a remote pointer, so the same compiler checks apply as for a
 kernel on one device.
-
-## Staging GPU Operations
-
-Run `cargo add ryft --features mosaic` to stage this example without a GPU. The `extension = GpuOperation` attribute
-lets the kernel use Mosaic GPU operations. Here, the inline helper `multiply` wraps `tmem_matmul` to multiply two `BF16`
-matrices. Staging and verification do not require the [hardware needed to execute the product](#reusing-tensor-memory).
-
-```rust
-use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
-use ryft::{ArrayType, DataType, kernel};
-
-#[kernel(inline, extension = GpuOperation)]
-fn multiply(left: &Array, right: &Array) -> Array {
-    tmem_matmul(left, right)
-}
-
-#[kernel(extension = GpuOperation)]
-fn product(
-    #[input(data_type = BF16, rank = 2)] left: &Array,
-    #[input(data_type = BF16, rank = 2)] right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
-) {
-    output.store(multiply(left.load(), right.load()));
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let left = ArrayType::new_static(DataType::BF16, [128, 16]);
-    let right = ArrayType::new_static(DataType::BF16, [16, 32]);
-    let definition = product::definition(&left, &right)?;
-    definition.verify()?;
-    Ok(())
-}
-```
-
-`product::definition` needs only the types of the two inputs. The 16 columns of the first matrix match the 16 rows of
-the second, so the product has shape `[128, 32]` and `F32` elements. Try changing the second shape to `[32, 32]`. Ryft
-can detect the mismatch before you supply any matrix values.
-
-The calls in the kernel describe work for the GPU. When the kernel runs, `tmem_matmul` commits the multiplication, waits
-for it, loads the result and releases the accumulator. The example stops after verifying the definition.
-
-For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
-`F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
-addend. Both helpers can trace inside conditionals and loops. The [GPU target checks][gpu] allow native tensor memory
-operations only in the entry region.
-
-With `extension = GpuOperation` the macro generates a definition only. For XLA, import
-`ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
-`context.call_projected_kernel(&definition, &inputs)` for projected arrays. Build the binding with
-`KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
-separately. The [portable form](#running-a-kernel-on-cuda) also generates a callable.
-
-### Reusing Tensor Memory
-
-To compute `a × b + c × d`, use [`tmem_matmul_sum`][authoring] to keep the first product in tensor memory while adding
-the second. The helper pairs inputs by position, so pass `[&a, &c]` on the left and `[&b, &d]` on the right. A fixed,
-non-empty sequence of products shares one `F32` accumulator.
-
-In the staging example, keep the imports of `ArrayType` and `DataType`. Replace the other imports and both kernel
-definitions with the following snippet. In `main`, replace `product::definition(&left, &right)` with
-`sum_products::definition(&left, &right, &left, &right)`.
-
-```rust
-use ryft::kernel;
-use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul_sum};
-
-#[kernel(extension = GpuOperation)]
-fn sum_products(
-    #[input(data_type = BF16, rank = 2)] a: &Array,
-    #[input(data_type = BF16, rank = 2)] b: &Array,
-    #[input(data_type = BF16, rank = 2)] c: &Array,
-    #[input(data_type = BF16, rank = 2)] d: &Array,
-    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
-) {
-    output.store(tmem_matmul_sum([&a, &c], [&b, &d]));
-}
-```
-
-The helper loads each subsequent pair after the previous product commits and before it waits for that product. On a
-single block of four warps, the compiler can issue asynchronous copies for complete `F16` or `BF16` windows of read-only
-parameters when each row starts on a four-byte boundary. A buffering depth of two keeps both groups in flight until the
-matrix wait. All warps share the copies by default. Request one to three producer warps with
-`KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
-instructions. Check the compiler report before relying on a choice.
-
-A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
-between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
-wait. Changes of shape can require more storage.
-
-For a grid of products, map the row coordinate to the left-hand side input and the column coordinate to the right-hand
-side input. With complete tiles, the compiler can pack a single-use read directly from the input buffer and write the
-final product directly to the output buffer. The physical row length must be a multiple of the tile width. The compiler
-keeps a separate buffer for a clipped output so it can mask the final store.
-
-For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. The following
-standalone helper stages the same sum using four matrices the caller has already loaded.
-
-```rust
-use ryft::kernels::KernelOperation;
-use ryft::mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
-use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
-
-type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
-
-fn sum_products<C>(a: &Matrix<C>, b: &Matrix<C>, c: &Matrix<C>, d: &Matrix<C>) -> Result<Matrix<C>, ProgramError>
-where
-    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
-{
-    with_tmem_accumulator(a, b, |accumulator| accumulator.accumulate(c, d))
-}
-```
-
-The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can stage
-independent work before `accumulate` waits for the previous product, adds the next product and commits it. For example,
-you can transpose a previously loaded matrix between the commit and the wait. On one or two blocks the wait publishes
-the result of that single array operation. You can reuse prefetched inputs in later products. Call `accumulator.wait()?`
-before staging work that needs its own block barrier, including loads that cannot be prefetched. Repeated waits are
-harmless. The helper waits for the final product, loads the result once and releases the allocation. Propagate errors to
-abort the trace. A failed accumulation still invalidates the result if the callback catches the error.
-
-Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use different
-element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128 or 256, `K` is a
-positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires compute capability 10.0,
-10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
-rejects this protocol.
-
-For explicit operations, see the [GPU module][gpu] for allocation order, scale placement and the rules governing
-two-block clusters.
 
 ## Compiling for Mosaic GPU
 
@@ -304,7 +318,11 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
-adapter without a GPU. To check execution on a supported GPU, run the [CUDA example](#running-a-kernel-on-cuda).
+adapter without a GPU. Lowering, MLIR verification and serialization on the host leave device code generation and
+execution untested, as does enabling the `mosaic` feature.
+
+A compute capability counts as supported only after kernels run on a device of that capability and reproduce the
+interpreter's results. To check execution on your GPU, run the [CUDA example](#running-a-kernel-on-cuda).
 
 ## Further Reading
 

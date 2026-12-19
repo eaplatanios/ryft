@@ -8,8 +8,8 @@
 //!
 //!   - **Arithmetic:** Addition, subtraction, multiplication, division, and remainder use the ordinary
 //!     [`Add`](crate::Add), [`Sub`](crate::Sub), [`SaturatingSub`](crate::SaturatingSub), [`Mul`](crate::Mul),
-//!     [`Div`](crate::Div), and [`Rem`](crate::Rem) capabilities, and [`DimensionPow`], [`DimensionMax`], and
-//!     [`DimensionMin`] have their own capabilities. Every operation infers its result bounds from its input bounds,
+//!     [`Div`](crate::Div), and [`Rem`](crate::Rem) capabilities, and [`DimensionPow`], [`DimensionMaximum`], and
+//!     [`DimensionMinimum`] have their own capabilities. Each operation infers its result bounds from its input bounds,
 //!     folds identities such as adding zero, and reports a checked runtime assertion effect only when the input bounds
 //!     leave an overflow or a division by zero possible.
 //!   - **Bridges Between Arrays and Dimensions:** [`DimensionSize`] reads an axis extent of an array as a dimension,
@@ -95,8 +95,8 @@ use crate::programs::{
 pub mod dimension_add;
 pub mod dimension_div;
 pub mod dimension_from_scalar;
-pub mod dimension_max;
-pub mod dimension_min;
+pub mod dimension_maximum;
+pub mod dimension_minimum;
 pub mod dimension_mul;
 pub mod dimension_pow;
 pub mod dimension_rem;
@@ -109,8 +109,8 @@ pub use dimension_div::{DIMENSION_DIV_OPERATION_NAME, DimensionDivOperation};
 pub use dimension_from_scalar::{
     DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionFromScalar, DimensionFromScalarOperation,
 };
-pub use dimension_max::{DIMENSION_MAX_OPERATION_NAME, DimensionMax, DimensionMaxOperation};
-pub use dimension_min::{DIMENSION_MIN_OPERATION_NAME, DimensionMin, DimensionMinOperation};
+pub use dimension_maximum::{DIMENSION_MAX_OPERATION_NAME, DimensionMaxOperation, DimensionMaximum};
+pub use dimension_minimum::{DIMENSION_MIN_OPERATION_NAME, DimensionMinOperation, DimensionMinimum};
 pub use dimension_mul::{DIMENSION_MUL_OPERATION_NAME, DimensionMulOperation};
 pub use dimension_pow::{DIMENSION_POW_OPERATION_NAME, DimensionPow, DimensionPowOperation};
 pub use dimension_rem::{DIMENSION_REM_OPERATION_NAME, DimensionRemOperation};
@@ -380,7 +380,7 @@ mod tests {
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, DimensionValue, SerializedDimensionVariable,
     };
     use crate::operations::arithmetic::{Add, Div, Mul, Pow, Rem, SaturatingSub, Sub};
-    use crate::operations::extrema::{Max, Min};
+    use crate::operations::extrema::{Maximum, Minimum};
     use crate::programs::ProgramError;
     use crate::tracing::{Tracer, TracingContext};
 
@@ -417,8 +417,8 @@ mod tests {
                     rows.div(&columns)?,
                     rows.rem(&columns)?,
                     rows.pow(&columns)?,
-                    rows.min(&columns)?,
-                    rows.max(&columns)?,
+                    rows.minimum(&columns)?,
+                    rows.maximum(&columns)?,
                 ])
             },
             (
@@ -455,8 +455,8 @@ mod tests {
         assert_eq!(ir_left.div(&ir_right), left.div(&right).map(ArrayIrValue::Dimension));
         assert_eq!(ir_left.rem(&ir_right), left.rem(&right).map(ArrayIrValue::Dimension));
         assert_eq!(ir_left.pow(&ir_right), left.dimension_pow(&right).map(ArrayIrValue::Dimension));
-        assert_eq!(ir_left.min(&ir_right), left.dimension_min(&right).map(ArrayIrValue::Dimension));
-        assert_eq!(ir_left.max(&ir_right), left.dimension_max(&right).map(ArrayIrValue::Dimension));
+        assert_eq!(ir_left.minimum(&ir_right), left.dimension_minimum(&right).map(ArrayIrValue::Dimension));
+        assert_eq!(ir_left.maximum(&ir_right), left.dimension_maximum(&right).map(ArrayIrValue::Dimension));
         assert!(matches!(ir_left.mul(&ir_right), Ok(ArrayIrValue::Dimension(product)) if product.extent() == 21));
 
         // A dimension that is paired with an array is projected onto the array members, which rejects it.

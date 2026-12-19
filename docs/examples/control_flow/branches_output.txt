@@ -1,0 +1,5 @@
+condition at -4.0: value -1.5, gradient 0.5
+condition at 4.0: value 2.0, gradient 0.25
+select: value [-1.5, 2.0], gradient [NaN, 0.25]
+guarded select: gradient [0.5, 0.25]
+batched condition: value [-1.5, 2.0], gradient [0.5, 0.25]

@@ -88,6 +88,14 @@ Keep runnable examples easy to copy. Distinguish complete programs from excerpts
 concept where the reader encounters it and explain what they should observe. Leave self-explanatory Rust statements
 uncommented. Verify examples with their stated dependencies and features. Report any environment you could not check.
 
+The book under `docs/` shows 86 columns of code. Format the programs in `docs/examples` to 80 columns and wrap their
+comments by hand, so that no block scrolls sideways. Keep diagrams and dependency entries within 86 columns. In these
+programs, open each step with a short comment that starts with what the step does (e.g., "Create a session, which
+..."), separate steps with a blank line and leave one before the final `Ok(())`. Explain every Ryft object where a
+program first creates it. Split a chain that rustfmt would break awkwardly into two statements. Offer backend choices
+as a tab group. [`crates/ryft-docs/README.md`](../crates/ryft-docs/README.md) gives the commands, and its checks enforce
+both limits.
+
 ## Rustdoc
 
 ### Modules and Functions
@@ -122,6 +130,8 @@ uncommented. Verify examples with their stated dependencies and features. Report
 
 ### Where the Contract Belongs
 
+- Start a type's documentation with what one instance represents. Choose a name that conveys its role and scope.
+  Explain how callers use the type before describing the order of internal steps.
 - Document every struct, enum, trait, module and function, including private ones, with the exceptions below.
   Document the variants of an enum when their names need explanation. If one needs documentation, document all of
   them. Leave a blank line between documented variants and between documented struct fields, including private fields.

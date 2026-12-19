@@ -5,9 +5,10 @@
 //! parameter a name like `$.layers[2].weight`. [`ParameterizedMetadata`] records the format and each parameter's path,
 //! data type, shape and available placement information alongside the arrays.
 //!
-//! To restore both arrays, pass a pair of [`ArrayType`] values, one for the weights and one for the biases. The handler
-//! checks every name, shape and data type before reading any array data. By default, the paths must be unique and
-//! account for every stored array, and the shapes and data types must match.
+//! To restore both arrays, pass a pair of [`ArrayType`] values. Use [`Parameterized::parameter_types`] on the
+//! current state to preserve each array's layout and sharding. The handler checks every name, shape and data type
+//! before reading any array data. By default, the paths must be unique and account for every stored array, and the
+//! shapes and data types must match.
 //!
 //! To load just the biases, pass their type alone. Set the [prefix](ParameterizedOptions::with_prefix) to `$.1` to
 //! select the biases and enable [partial loading](ParameterizedOptions::with_partial_load) to ignore the weights.
@@ -222,8 +223,8 @@ pub struct ParameterizedOptions {
     /// Whether to convert stored elements to the requested data types.
     convert_data_types: bool,
 
-    /// Scalar for newly added elements. [`None`] requires the stored shape.
-    shape_adjustment: Option<Array>,
+    /// How to fill newly added elements. [`None`] requires the stored shape.
+    shape_adjustment: Option<ShapeAdjustment>,
 
     /// How to translate a requested path into a stored name. [`None`] uses the path as displayed.
     names: Option<NameMapping>,
@@ -262,7 +263,22 @@ impl ParameterizedOptions {
     /// represent. Parameters whose shape stays the same ignore `fill`.
     #[inline]
     pub fn with_shape_adjustment(mut self, fill: Array) -> Self {
-        self.shape_adjustment = Some(fill);
+        self.shape_adjustment = Some(ShapeAdjustment::Scalar(fill));
+        self
+    }
+
+    /// Chooses a scalar for each requested path and target type, replacing any previous shape adjustment. Use this
+    /// when parameters need different fill values or have different data types. Return [`None`] to require an exact
+    /// shape match for that parameter. The [same rules](Self::with_shape_adjustment) apply to each scalar.
+    ///
+    /// The handler calls `fill` once per requested parameter during validation, before reading any parameter data.
+    /// Paths refer to the requested structure even when [`Self::with_names`] maps several paths to one stored array.
+    #[inline]
+    pub fn with_shape_adjustment_fn<F>(mut self, fill: F) -> Self
+    where
+        F: 'static + Send + Sync + Fn(&ParameterPath, &ArrayType) -> Option<Array>,
+    {
+        self.shape_adjustment = Some(ShapeAdjustment::Custom(Arc::new(fill)));
         self
     }
 
@@ -299,10 +315,14 @@ impl ParameterizedOptions {
         self.convert_data_types
     }
 
-    /// Returns the scalar for newly added elements, or [`None`] if every shape must match exactly.
+    /// Returns the fixed scalar set by [`Self::with_shape_adjustment`]. Returns [`None`] for exact shapes or a
+    /// [per-parameter selection](Self::with_shape_adjustment_fn).
     #[inline]
     pub fn shape_adjustment(&self) -> Option<&Array> {
-        self.shape_adjustment.as_ref()
+        match &self.shape_adjustment {
+            Some(ShapeAdjustment::Scalar(fill)) => Some(fill),
+            Some(ShapeAdjustment::Custom(_)) | None => None,
+        }
     }
 
     /// Returns the stored array name for `path` after applying the configured prefix or mapping, if any.
@@ -384,14 +404,13 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
         &self.options
     }
 
-    /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
-    pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
+    /// Resolves names and static shapes and checks that peers can enter the handler's collectives together.
+    pub(crate) fn prepare_save<'o, T: Parameterized<H::Parameter>>(
         &self,
         directory: &CheckpointPath,
-        checkpointable: &T,
+        checkpointable: &'o T,
         multiprocessing: &MultiprocessingOptions,
-        format: &dyn ArrayFormat,
-    ) -> Result<(), CheckpointError> {
+    ) -> Result<(Vec<(ParameterMetadata, &'o H::Parameter)>, Vec<ArraySpecification>), CheckpointError> {
         let prepared = (|| {
             // Resolve all names and types before converting any parameter so the format can write its header first.
             let named_parameters = checkpointable.named_parameters();
@@ -429,7 +448,7 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
 
         // Peers must agree before entering a handler that can perform its own collective operations.
         let context = directory.context();
-        let (parameters, specifications) = if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
+        if multiprocessing.is_shared() && multiprocessing.barrier().is_some() {
             let recorder = context.recorder();
             let prepared = multiprocessing.agree(&format!("parameters:{directory}"), prepared, recorder)?;
 
@@ -441,11 +460,23 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
                     message: format!("writers use different parameter handlers for `{directory}`"),
                 });
             }
-            prepared
-        } else {
-            prepared?
-        };
 
+            Ok(prepared)
+        } else {
+            prepared
+        }
+    }
+
+    /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
+    pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
+        &self,
+        directory: &CheckpointPath,
+        checkpointable: &T,
+        multiprocessing: &MultiprocessingOptions,
+        format: &dyn ArrayFormat,
+    ) -> Result<(), CheckpointError> {
+        let context = directory.context();
+        let (parameters, specifications) = self.prepare_save(directory, checkpointable, multiprocessing)?;
         let written = self.parameter_handler.save_shards(directory, format, &parameters, multiprocessing)?;
         if !multiprocessing.is_primary() {
             return Ok(());
@@ -511,10 +542,14 @@ where
     type Output = S::To<H::Parameter>;
 
     fn load(&self, directory: &CheckpointPath, structure: S) -> Result<Self::Output, CheckpointError> {
+        #[cfg(feature = "xla")]
+        if let Some(broadcast) = directory.context().broadcast() {
+            broadcast.check_request(directory, &format!("arrays {} {}", type_name::<H>(), self.format.name()))?;
+        }
+
         let checkpoint = self.format.open(directory)?;
 
-        // A custom name mapping can have state. Save each result so the second traversal reads the very array whose
-        // descriptor we checked here.
+        // Custom mappings can have state. Keep the names and fills we validate for the second traversal.
         let parameters = structure.named_parameters();
         let count = parameters.size_hint().0;
         let mut names = Vec::with_capacity(count);
@@ -522,15 +557,22 @@ where
 
         for (path, r#type) in parameters {
             let name = self.options.array_name(&path);
+            let fill = match &self.options.shape_adjustment {
+                Some(ShapeAdjustment::Custom(select)) => select(&path, r#type),
+                Some(ShapeAdjustment::Scalar(fill)) => Some(fill.clone()),
+                None => None,
+            };
+
             let descriptor = resolve_array(
                 checkpoint.as_ref(),
                 &name,
                 &path,
                 r#type,
                 self.options.convert_data_types(),
-                self.options.shape_adjustment(),
+                fill.as_ref(),
             )?;
-            if r#type.layout().is_some() || self.options.shape_adjustment().is_some() {
+
+            if r#type.layout().is_some() || fill.is_some() {
                 ArrayAddressing::new(r#type.clone())?;
             }
 
@@ -538,14 +580,14 @@ where
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![path.to_string()] }.into());
             }
 
-            names.push((path, descriptor.name()));
+            names.push((path, descriptor.name(), fill));
         }
 
         // A custom mapping may reuse a stored array for distinct parameters. Check uniqueness on the original paths
         // because the mapped names no longer tell us whether a path occurred twice.
         if self.options.allows_shared_arrays() {
             let mut paths = HashSet::with_capacity(names.len());
-            for (path, _) in &names {
+            for (path, _, _) in &names {
                 if !paths.insert(path) {
                     return Err(ParameterError::DuplicateParameterPaths { paths: vec![path.to_string()] }.into());
                 }
@@ -571,10 +613,15 @@ where
         let mut names = names.into_iter();
         structure.try_map_parameters(|r#type| {
             directory.context().validate_not_canceled()?;
-            let (path, name) = names.next().unwrap();
-            let fill = self.options.shape_adjustment();
-            self.parameter_handler
-                .load_parameter(&path, checkpoint.as_ref(), name, r#type, fill, directory.context())
+            let (path, name, fill) = names.next().unwrap();
+            self.parameter_handler.load_parameter(
+                &path,
+                checkpoint.as_ref(),
+                name,
+                r#type,
+                fill.as_ref(),
+                directory.context(),
+            )
         })
     }
 }
@@ -587,6 +634,28 @@ impl<H: ParameterHandler> CheckpointableInspector for ParameterizedHandler<H> {
     #[inline]
     fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError> {
         ParameterizedMetadata::read(directory)
+    }
+}
+
+/// Selects a fill scalar for a path in the requested structure.
+type FillSelector = dyn Fn(&ParameterPath, &ArrayType) -> Option<Array> + Send + Sync;
+
+/// Supplies the same scalar to all parameters or chooses one for each request.
+#[derive(Clone)]
+enum ShapeAdjustment {
+    /// The fixed scalar used for all shape changes.
+    Scalar(Array),
+
+    /// Chooses a scalar or requires the stored shape for each parameter.
+    Custom(Arc<FillSelector>),
+}
+
+impl Debug for ShapeAdjustment {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scalar(fill) => fill.fmt(formatter),
+            Self::Custom(_) => formatter.write_str("Custom"),
+        }
     }
 }
 
@@ -974,6 +1043,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parameterized_options_with_shape_adjustment_fn() {
+        let fill = Array::scalar(0u8).unwrap();
+        let options = ParameterizedOptions::new()
+            .with_shape_adjustment(fill.clone())
+            .with_shape_adjustment_fn(|_, _| None);
+        assert_eq!(options.shape_adjustment(), None);
+        assert_eq!(
+            format!("{options:?}"),
+            "ParameterizedOptions { partial_load: false, convert_data_types: false, shape_adjustment: Some(Custom), \
+             names: None }",
+        );
+
+        let options = options.with_shape_adjustment(fill.clone());
+        assert_eq!(options.shape_adjustment(), Some(&fill));
+    }
+
+    #[test]
     fn test_parameterized_options_with_names() {
         let options = ParameterizedOptions::new().with_prefix("$.0").with_names(|path| format!("model/{path}"));
         assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "model/$.weight");
@@ -1158,7 +1244,7 @@ mod tests {
         assert_eq!(directory.list(), Ok(Vec::new()));
 
         // Restoring from a single saved key must not silently duplicate its value.
-        let structure = state.clone().map_parameters(|array: Array| array.r#type().into_owned()).unwrap();
+        let structure = state.parameter_types().unwrap();
         state.remove(&Key("a"));
         handler.save(&directory, &state, &MultiprocessingOptions::default()).unwrap();
         assert_eq!(handler.load(&directory, structure.clone()), Err(error.clone()));
@@ -1403,6 +1489,54 @@ mod tests {
             Ok(Array::from_elements(target, &[1f32, 2.0, 4.0, 5.0, 0.5, 0.5]).unwrap()),
         );
         assert_eq!(Budget::Read.limit(&context), 6);
+    }
+
+    #[test]
+    fn test_parameterized_handler_load_shape_adjustment_fn() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        handler
+            .save(&directory, &Array::vector(vec![1f32]).unwrap(), &MultiprocessingOptions::default())
+            .unwrap();
+
+        // Both paths select the same array. Each fill must be selected once using the requested path and type.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let options = ParameterizedOptions::new()
+            .with_names(|_| "$".to_string())
+            .with_data_type_conversion(true)
+            .with_shape_adjustment_fn({
+                let calls = calls.clone();
+                move |path, target| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    match (path.to_string().as_str(), target.data_type()) {
+                        ("$.0", DataType::BF16) => Some(Array::scalar(bf16::from_f32(-1.0)).unwrap()),
+                        ("$.1", DataType::F32) => Some(Array::scalar(2.5f32).unwrap()),
+                        _ => None,
+                    }
+                }
+            });
+        let handler = handler.with_options(options);
+        let first = ArrayType::new_static(DataType::BF16, [2]);
+        let second = ArrayType::new_static(DataType::F32, [2]);
+        assert_eq!(
+            handler.load(&directory, (first, second.clone())),
+            Ok((
+                Array::vector(vec![bf16::from_f32(1.0), bf16::from_f32(-1.0)]).unwrap(),
+                Array::vector(vec![1.0f32, 2.5]).unwrap(),
+            )),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // The root path requires the original shape.
+        assert_eq!(
+            handler.load(&directory, second),
+            Err(CheckpointError::InvalidArray {
+                name: "$".to_string(),
+                message: "parameter `$` must have type `f32[2]` but the stored array has type `f32[1]`".to_string(),
+            }),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[test]

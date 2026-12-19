@@ -201,6 +201,7 @@ impl<'s> Client<'s> {
         dimensions: D,
     ) -> Result<Layout<'_>, Error> {
         use ffi::PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args;
+        let dimensions = dimensions.as_ref();
         let extension = self.layouts_extension()?;
         invoke_pjrt_api_error_fn!(
             @extension ffi::PJRT_Layouts_Extension => extension,
@@ -208,8 +209,8 @@ impl<'s> Client<'s> {
             {
                 client = self.to_c_api(),
                 element_type = element_type.to_c_api(),
-                dims = dimensions.as_ref().as_ptr() as *const i64,
-                num_dims = dimensions.as_ref().len(),
+                dims = dimensions.as_ptr() as *const i64,
+                num_dims = dimensions.len(),
             },
             { layout },
         )
@@ -226,6 +227,7 @@ impl<'o> Topology<'o> {
         dimensions: D,
     ) -> Result<Layout<'_>, Error> {
         use ffi::PJRT_Layouts_PJRT_Topology_GetDefaultLayout_Args;
+        let dimensions = dimensions.as_ref();
         let extension = self.api().layouts_extension()?;
         invoke_pjrt_api_error_fn!(
             @extension ffi::PJRT_Layouts_Extension => extension,
@@ -233,8 +235,8 @@ impl<'o> Topology<'o> {
             {
                 topology_description = self.to_c_api(),
                 element_type = element_type.to_c_api(),
-                dims = dimensions.as_ref().as_ptr() as *const i64,
-                num_dims = dimensions.as_ref().len(),
+                dims = dimensions.as_ptr() as *const i64,
+                num_dims = dimensions.len(),
             },
             { layout },
         )
@@ -298,30 +300,19 @@ pub struct SerializedLayout {
 }
 
 impl SerializedLayout {
-    /// Constructs a [`SerializedLayout`] from the provided rendered [`Layout`].
+    /// Copies the rendered [`Layout`] into a [`SerializedLayout`].
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(rendered_layout: &str) -> Self {
-        Self {
-            handle: std::ptr::null_mut(),
-            deleter: None,
-            data: rendered_layout.as_ptr() as *const std::ffi::c_char,
-            data_size: rendered_layout.len(),
-        }
+        Self::from_bytes(rendered_layout.as_bytes().to_vec())
     }
 
-    /// Returns a pointer to the underlying bytes of this [`SerializedLayout`].
+    /// Returns the underlying bytes of this [`SerializedLayout`].
     pub fn data(&self) -> &[u8] {
         unsafe { slice_from_c_api(self.data as *const _, self.data_size) }
     }
 
     /// Constructs a [`SerializedLayout`] from the provided [`Layout`](crate::protos::Layout) Protobuf.
     pub fn from_proto(layout: crate::protos::Layout) -> Result<Self, Error> {
-        unsafe extern "C" fn delete_boxed_data(handle: *mut ffi::PJRT_Layouts_SerializedLayout) {
-            if !handle.is_null() {
-                unsafe { drop(Box::from_raw(handle as *mut Vec<u8>)) };
-            }
-        }
-
         let minor_to_major = layout.minor_to_major.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
         let mut properties = Vec::new();
 
@@ -389,12 +380,7 @@ impl SerializedLayout {
             format!("{{{minor_to_major}:{}}}", properties.join(""))
         };
 
-        let rendered_layout = Box::new(rendered_layout.into_bytes());
-        let data = rendered_layout.as_ptr() as *const std::ffi::c_char;
-        let data_size = rendered_layout.len();
-        let handle = Box::into_raw(rendered_layout) as *mut ffi::PJRT_Layouts_SerializedLayout;
-
-        Ok(Self { handle, deleter: Some(delete_boxed_data), data, data_size })
+        Ok(Self::from_bytes(rendered_layout.into_bytes()))
     }
 
     /// Returns the Protobuf message that corresponds to this [`SerializedLayout`].
@@ -545,6 +531,22 @@ impl SerializedLayout {
         }
 
         Ok(layout)
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        unsafe extern "C" fn delete_boxed_data(handle: *mut ffi::PJRT_Layouts_SerializedLayout) {
+            if !handle.is_null() {
+                // This handle owns the boxed bytes until the serialized layout is dropped.
+                unsafe { drop(Box::from_raw(handle as *mut Vec<u8>)) };
+            }
+        }
+
+        let rendered_layout = Box::new(bytes);
+        let data = rendered_layout.as_ptr() as *const std::ffi::c_char;
+        let data_size = rendered_layout.len();
+        let handle = Box::into_raw(rendered_layout) as *mut ffi::PJRT_Layouts_SerializedLayout;
+
+        Self { handle, deleter: Some(delete_boxed_data), data, data_size }
     }
 }
 
@@ -841,7 +843,12 @@ mod tests {
 
     #[test]
     fn test_serialized_layout() {
-        let layout = SerializedLayout::from_str("{1,0}").proto().unwrap();
+        let mut rendered = String::from("{1,0}");
+        let serialized = SerializedLayout::from_str(&rendered);
+        rendered.replace_range(1..4, "0,1");
+        assert_eq!(serialized.data(), b"{1,0}");
+
+        let layout = serialized.proto().unwrap();
         assert_eq!(layout.minor_to_major, vec![1, 0]);
         assert!(layout.tiles.is_empty());
         assert_eq!(layout.alignment, None);

@@ -1,0 +1,29 @@
+without rematerialize:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] output of `cos`
+  f32[3] output of `sin`
+nothing_savable:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+everything_savable:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] output of `cos`
+  f32[3] output of `sin`
+dots_savable:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] output of `dot`
+save_only_these_names:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] tagged `hidden`
+save_sines:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3] output of `sin`
+save_and_offload_only_these_names:
+  f32[4, 3] from the input 1
+  f32[4] from the input 0
+  f32[3]@Host[Pinned] tagged `hidden`

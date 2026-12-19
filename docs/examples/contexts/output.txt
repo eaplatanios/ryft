@@ -1,0 +1,8 @@
+eager energy = [13.0]
+lambda %0:f32[3] .
+let %1:f32[3] = mul %0 %0
+    %2:f32[] = reduce [kind=sum, axes=[0]] %1
+in (%2)
+replayed energy = [13.0]
+gradient = [-4.0, 0.0, 6.0]
+zeros = [0.0, 0.0, 0.0]

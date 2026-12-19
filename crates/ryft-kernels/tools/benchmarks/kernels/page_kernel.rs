@@ -72,7 +72,7 @@ pub(super) fn append_and_attend<const ROW: usize>(
 
     keys.index(0, 0).store(next_keys);
     values.index(0, 0).store(next_values);
-    output.index(0, 0).store((weighted / normalizer.max(1.0)) as bf16);
+    output.index(0, 0).store((weighted / normalizer.maximum(1.0)) as bf16);
 }
 
 /// Verifies the row specialization and retains its argument and result checks for subsequent calls.

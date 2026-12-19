@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Added `sources_sha256!(rust, ...)` to hash Rust tokens while ignoring comments and whitespace between tokens.
 - Enhanced the `#[kernel]` macro:
+  - Added the reduction methods `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all` and their
+    `_keep_dims` variants.
   - Added `name::Binder::contract` to check alternative implementations against a versioned reference using the
     specialization's placed signature and `inout` aliases.
   - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
@@ -46,6 +48,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Changed
 
+- Renamed elementwise `max` and `min` in kernel bodies to `maximum` and `minimum`. Static shapes and grid mappings
+  still use `max` and `min`.
 - The operation family of a kernel or inline helper must now implement `ryft_kernels::KernelExtension`. This applies
   both to the family inferred by `#[kernel(inline)]` and to a family selected with `extension = E`.
 

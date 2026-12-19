@@ -69,7 +69,7 @@ pub(super) fn local_product<
 
     #[specialize]
     if RELU == 1 {
-        output.store(total.max(0.0));
+        output.store(total.maximum(0.0));
     } else {
         output.store(total);
     }

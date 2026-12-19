@@ -1,0 +1,4 @@
+(lhs=default, rhs=default): 3.0009766
+(lhs=highest, rhs=highest): 3.0009766
+bf16_bf16_f32: 3
+tf32_tf32_f32: 3.0009766

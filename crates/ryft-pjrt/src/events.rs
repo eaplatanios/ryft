@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
@@ -68,11 +69,13 @@ impl<O> Event<O> {
     where
         O: Send + 'static,
     {
+        // PJRT may still write into the destination if the plugin omits the event or rejects the callback.
+        let output = ManuallyDrop::new(output);
         let event = unsafe { Self::from_c_api_with_output(handle, api, EventOutput::Retained(Arc::clone(&output))) }?;
-        let callback_output = Arc::clone(&output);
-        if event.on_ready(move |_| drop(callback_output)).is_err() {
-            std::mem::forget(output);
-        }
+        let _ = event.on_ready(move |_| {
+            // The copy has finished, so the callback can release its reference to the destination.
+            drop(ManuallyDrop::into_inner(output));
+        });
         Ok(event)
     }
 
@@ -810,6 +813,17 @@ mod tests {
         let (event, promise) = retained_event(client.api(), Arc::clone(&payload));
         promise.set(None).unwrap();
         assert!(Arc::ptr_eq(&event.r#await().unwrap(), &payload));
+    }
+
+    #[test]
+    fn test_retained_event_output_is_leaked_without_an_event() {
+        let client = test_cpu_client();
+        let output = Arc::new(Mutex::new(Some([0u8; 4])));
+        assert!(matches!(
+            unsafe { Event::from_c_api_with_retained_output(std::ptr::null_mut(), client.api(), Arc::clone(&output)) },
+            Err(Error::InvalidArgument { message, .. }) if message == "the provided PJRT event handle is a null pointer",
+        ));
+        assert_eq!(Arc::strong_count(&output), 2);
     }
 
     #[test]

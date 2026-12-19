@@ -45,6 +45,7 @@ ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [features]
@@ -83,8 +84,23 @@ mosaic = ["xla", "dep:ryft-mosaic"]
 triton = ["dep:ryft-triton"]
 
 [[example]]
+name = "checkpoints_configuration"
+path = "examples/checkpoints/configuration.rs"
+required-features = ["zstd"]
+
+[[example]]
 name = "checkpoints_hugging_face"
 path = "examples/checkpoints/hugging_face.rs"
+required-features = ["checkpoints"]
+
+[[example]]
+name = "checkpoints_multi_tier"
+path = "examples/checkpoints/multi_tier.rs"
+required-features = ["checkpoints"]
+
+[[example]]
+name = "checkpoints_named_values"
+path = "examples/checkpoints/named_values.rs"
 required-features = ["checkpoints"]
 
 [[example]]
@@ -98,9 +114,26 @@ path = "examples/checkpoints/timing.rs"
 required-features = ["zarr"]
 
 [[example]]
+name = "core_batched_tracing"
+path = "examples/core/batched_tracing.rs"
+
+[[example]]
 name = "kernels_cutile"
 path = "examples/kernels/cutile.rs"
 required-features = ["cutile"]
+
+[[example]]
+name = "kernels_loops"
+path = "examples/kernels/loops.rs"
+
+[[example]]
+name = "kernels_mosaic"
+path = "examples/kernels/mosaic.rs"
+required-features = ["mosaic"]
+
+[[example]]
+name = "kernels_packed_inputs"
+path = "examples/kernels/packed_inputs.rs"
 
 [[example]]
 name = "kernels_paged_decode"
@@ -115,6 +148,14 @@ required-features = ["xla"]
 name = "kernels_selection"
 path = "examples/kernels/selection.rs"
 required-features = ["xla"]
+
+[[example]]
+name = "kernels_serving"
+path = "examples/kernels/serving.rs"
+
+[[example]]
+name = "kernels_square_samples"
+path = "examples/kernels/square_samples.rs"
 
 [[example]]
 name = "mlir_stable_hlo_matmul"

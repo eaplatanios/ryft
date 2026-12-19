@@ -1,0 +1,21 @@
+host = [0.2, 0.2, 0.2, 0.2, 0.2]
+symbolic zero-input kernel calls require an explicit context and definition binding
+lambda  .
+let %0:f32[5] = kernel_call [
+    grid=[],
+    parameter_0=write-only f32[5] [5] InBounds,
+    mapping_0={
+        lambda  .
+        let %0:dimension<0> = const 0
+        in (%0)
+    },
+] [
+    body={
+        lambda %0:ref<f32[5]> .
+        let %1:f32[] = constant [value=0.2]
+            %2:f32[5] = broadcast [output_type=f32[5], output_axes=[]] %1
+            () = reference_write %0 %2
+        in ()
+    },
+]
+in (%0)

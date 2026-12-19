@@ -1,0 +1,193 @@
+# CUDA
+
+This chapter compiles the `square_samples` kernel from [The Kernel Language](kernel-language.md) for an NVIDIA GPU with
+_cuTile_, Ryft's compiler from a verified kernel to a CUDA binary (a _cubin_). It then loads that cubin on a machine
+without the compiler, runs it and compares the result with the host interpreter. It assumes you have read The Kernel
+Language and know what a verified definition is.
+
+The three programs need different machines. For this guide, the first one ran on an Apple silicon Mac and the other two
+ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1).
+
+| Program                        | What it needs                                           | Checked for this guide |
+|--------------------------------|---------------------------------------------------------|------------------------|
+| Inspect the target and options | Any host that builds the XLA CPU archive                | Ran on a Mac           |
+| Compile to a cubin             | `tileiras` from CUDA 13.3 or newer, no GPU              | Ran on a DGX Spark     |
+| Restore and run                | A GPU of compute capability 12.1 and the CUDA 13 plugin | Ran on a DGX Spark     |
+
+The `cutile` feature of `ryft` enables `cuda` and `xla`. Building with it, restoring a compiled kernel and launching it
+require no CUDA toolkit. Only compiling a new kernel does.
+
+## Example
+
+The first program asks the compiler what it would do with `square_samples` for one GPU architecture. Nothing in it needs
+a GPU or the CUDA toolkit, so it runs anywhere the XLA CPU archive builds.
+
+```toml
+{{#include ../../generated/cuda-cutile-report.toml}}
+```
+
+```rust
+{{#include ../../examples/cuda/report.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/cuda/report.rs:main}}
+```
+
+It prints:
+
+```text
+{{#include ../../examples/cuda/report_output.txt}}
+```
+
+## How cuTile Compilation Works
+
+cuTile compiles in two steps. Ryft first _lowers_ the verified kernel, that is, it translates the kernel body into [Tile
+IR](https://docs.nvidia.com/cuda/tile-ir/13.3/index.html) bytecode with NVIDIA's `cutile-ir` crate. The CUDA toolkit's
+`tileiras` assembler then turns that bytecode into a cubin for one architecture. The first step runs in your process on
+any host. The second starts `tileiras` as a separate process. Python and the cuTile Python package are not involved.
+
+### The Target
+
+[`Target`](../api/ryft_cuda/kernels/cutile/struct.Target.html) names an exact compute capability. `Target::new(12, 1)`
+selects `sm_121`, the GPU of the DGX Spark. The compiler admits Ampere (`8.0`, `8.6`, `8.7`, `8.8`), Ada (`8.9`), Hopper
+(`9.0`) and Blackwell (`10.0`, `10.3`, `11.0`, `12.0`, `12.1`). Any other pair, such as the Turing `7.5` in the last
+line of the output, fails before a kernel is involved.
+
+The target matters again when the cubin runs. An ordinary cubin runs on a device with the same major version and at
+least the recorded minor version, so a cubin for `sm_121` needs a compute capability 12.1 device. The [`ryft-cuda`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#execution-and-ownership) lists the
+rules for PTX, fatbins and architecture-specific targets.
+
+### Options and the Report
+
+[`Options`](../api/ryft_cuda/kernels/cutile/struct.Options.html) holds the code generation settings.
+`with_cluster_size(Some(2))` asks for two cooperating thread blocks per tile block. The other settings keep their
+defaults, which the report also lists: optimization level 3 and no line information.
+
+[`KernelCompiler::report`](../api/ryft_kernels/compilation/trait.KernelCompiler.html#method.report) answers, for one
+verified kernel, target, set of options and schedule, how the compiler would treat each request. It starts no tool. The
+`layout` and `element_type` entries describe the two buffers of `square_samples`, the `f32` input and the `f32` output,
+both dense and row-major. `Applied("2")` means that the compiler will use the requested cluster size.
+
+Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and the
+cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The other
+settings do not change. A report does not admit or compile the kernel. It says how the settings would be handled if
+compilation succeeds. Admission and compilation check the whole body, the target and the toolchain.
+
+### The Toolchain
+
+The second program compiles the kernel and saves the result. It needs `tileiras` from CUDA 13.3 or newer, with the
+`ptxas` beside it and `libnvvm` from the same installation, on Linux or 64-bit Windows. It needs no GPU. Set
+`RYFT_CUTILE_TILEIRAS` to the path of `tileiras` before running it. For this guide it ran on the DGX Spark with
+`tileiras` 13.3 from the `nvidia-cuda-tileiras` wheel.
+
+```toml
+{{#include ../../generated/cuda-cutile-compile.toml}}
+```
+
+```rust
+{{#include ../../examples/cuda/compile.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/cuda/compile.rs:main}}
+```
+
+[`Compiler::from_env`](../api/ryft_cuda/kernels/cutile/compiler/struct.Compiler.html#method.from_env) only chooses a
+path and starts no process. It checks `RYFT_CUTILE_TILEIRAS` first and `CUTILE_TILEIRAS_PATH` second, and the first one
+that is set wins even if the file is missing. Otherwise it searches the active Python and Conda environments, then
+`CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH`, then the default toolkit directory and finally `PATH`. Use
+`Compiler::new` with a path to select an installation yourself.
+
+`kernel.compile` lowers the kernel, then reads the versions that `tileiras` and `ptxas` report and rejects older
+installations, and only then runs the assembler. On the Mac where this guide was written, with no toolkit installed,
+discovery fell back to the default toolkit directory, and the program stopped with `KernelCompilationError::Unavailable`
+and the message `` `/usr/local/cuda/bin/tileiras`: No such file or directory (os error 2) ``. Because lowering comes
+first, that error also tells you that cuTile accepted the kernel for `sm_121`. A kernel that cuTile cannot lower fails
+with an `Unsupported` error that names the instruction instead, whether or not the toolkit is installed.
+
+A successful compilation returns a [`CompiledKernel`](../api/ryft_cuda/kernels/cutile/struct.CompiledKernel.html). Its
+artifact holds the cubin, the `sm_121` target and the launch grid. `arguments()` lists what the launcher must pass, in
+order. Each array contributes its device pointer followed by its shape extents and element strides as signed 32-bit
+integers, which is the calling convention of kernels exported by cuTile Python. On the DGX Spark the program printed
+`architecture: sm_121`, `grid: [3, 1, 1]`, one block for each grid point of `square_samples`, and these arguments:
+`Array(0)`, `Scalar(I32(5))` and `Scalar(I32(1))` for the samples, then the same for the squares with `Array(1)`.
+
+The manifest records the versions of `tileiras` and `ptxas`, the SHA-256 digest of `libnvvm` and a _configuration key_.
+The key identifies the lowering, the digests of the three installed files, the target and the code generation options,
+and leaves out host paths, so two machines with identical installations produce the same key. The [`ryft-cuda`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity) explains how
+the key invalidates saved manifests when the toolkit or Ryft's lowering changes.
+
+## Loading and Running a Precompiled Kernel
+
+The third program runs on a machine with the GPU but without the compiler. It reads the two files that the second
+program wrote, restores the kernel and launches it. It needs Linux, a GPU of compute capability 12.1 and the CUDA 13
+PJRT plugin, which the `cuda-13` feature selects. Both programs use paths relative to the working directory, so run the
+third program in the directory where the second one wrote `square_samples.json` and `square_samples.cubin`, or copy
+the two files there. For this guide it ran by hand on the DGX Spark with the CUDA 13 PJRT plugin and the CUDA 13.4
+runtime libraries, in the directory of the second program. The automated check of this guide runs every program in a
+directory of its own, where the files are missing, so it cannot run this one.
+
+```toml
+{{#include ../../generated/cuda-cutile-restore.toml}}
+```
+
+```rust
+{{#include ../../examples/cuda/restore.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/cuda/restore.rs:main}}
+```
+
+The assertion compares all five squares with `[4, 1, 9, 16, 25]` from the interpreter. It held on the DGX Spark, and the
+program printed `squares: [4.0, 1.0, 9.0, 16.0, 25.0]`.
+
+### Restoring From the Manifest
+
+[`CompiledKernel::from_manifest`](../api/ryft_cuda/kernels/cutile/struct.CompiledKernel.html#method.from_manifest) takes
+the verified kernel, the manifest and the cubin. It lowers the kernel again with the target, options and schedule
+recorded in the manifest and checks that the result matches. It compares the semantic identity of the kernel, the digest
+of the Tile IR, the launch dimensions, the shared memory size, the size and digest of the cubin and the architecture in
+its ELF header. Restoring therefore fails if the kernel, the Ryft lowering or the bytes changed since compilation. It
+runs no tool.
+
+These checks establish that the files belong together and to this kernel. They cannot establish that the cubin came from
+a trustworthy producer, because a digest detects corruption but authenticates no one.
+
+### The Unsafe Boundary
+
+[`CuTileBinding`](../api/ryft_cuda/kernels/cutile/execution/struct.CuTileBinding.html) loads the cubin with the CUDA
+driver and launches it on device buffers that it borrows from XLA. Ryft cannot inspect the native code, so
+`CuTileBinding::new` is `unsafe`, and the `SAFETY` comment in the program states why each obligation holds:
+
+- The image implements the verified kernel, including its argument order and alignment. The program compiled the cubin
+  itself and `from_manifest` matched it against the same definition.
+- Every access stays in bounds and every output element is written. The verifier proved both for this definition.
+- The CUDA PJRT client uses the device's primary context, and nothing resets that context or captures its streams while
+  the binding exists. This program runs nothing else on the device.
+- No code deletes, donates or changes the input buffer while it is bound. The program gives the input to the binding and
+  never touches it again.
+
+`new` checks what it can before loading the cubin. It requires a dense, unsharded input on one CUDA device and compares
+the cubin's architecture with the device's compute capability. `submit` launches the kernel on a private stream and
+`r#await` waits for it. `shutdown` releases the binding and reports cleanup errors that dropping it would hide.
+
+`CuTileBinding` runs one standalone kernel between XLA programs. To use a cuTile kernel inside a traced program, bind
+the compiler to the compilation with `KernelCompilerBinding` and `CuTileCustomCallAdapter`, as
+[Compiling the Call](using-kernels-in-programs.md#compiling-the-call) in Using Kernels in Programs does. To embed an
+artifact from another producer in an XLA program, see the
+[XLA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration) of
+`ryft-cuda`, whose `runtime_provider` carries the same kind of obligation for every program the session runs.
+
+## Further Examples
+
+- The [`ryft-cuda` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) packages a PTX
+  kernel as a `CudaKernelArtifact` on any host and explains the launcher, CUDA graphs and the cuTile portable subset.
+- The [cuTile example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/cutile.rs) runs a
+  kernel in the host interpreter and with cuTile on an NVIDIA GPU and compares the results.
+- [Triton](triton.md) and [Mosaic GPU](mosaic-gpu.md) compile the same kernel with the other two GPU compilers.
+- [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) measures cuTile schedules and saves the
+  compiled kernel as a bundle that a later process loads through XLA.

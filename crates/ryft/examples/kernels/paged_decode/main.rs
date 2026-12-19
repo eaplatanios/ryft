@@ -572,7 +572,7 @@ mod tests {
             let old_weighted = weighted.load();
             let logits = scores.load();
             let valid_values = values.load();
-            let next = old_maximum.max(logits.reduce_max_keep_dims([1]));
+            let next = old_maximum.maximum(logits.max_keep_dims([1]));
             let scale = (old_maximum - next).exp();
             let weights = (logits - next).exp();
             let numerator = old_weighted * scale + (weights as bf16).dot::<f32>(valid_values);

@@ -71,7 +71,7 @@ use crate::operations::arithmetic::{Add, AddOperation, Mul, MulOperation};
 use crate::operations::collectives::parallel_vary::ParallelVaryOperation;
 use crate::operations::constants::zero::{Zero, ZeroOperation};
 use crate::operations::exponential::{LOG_ADD_EXP_OPERATION_NAME, LogAddExp, LogAddExpOperation};
-use crate::operations::extrema::{Max, MaxOperation, Min, MinOperation};
+use crate::operations::extrema::{MaxOperation, Maximum, MinOperation, Minimum};
 use crate::operations::logical::{Or, OrOperation};
 use crate::operations::manipulation::broadcasting::{Broadcast, BroadcastOperation};
 use crate::operations::manipulation::concatenation::{Concatenate, ConcatenateOperation};
@@ -135,14 +135,14 @@ pub enum CumulativeKind {
 
     /// Running maximum. The identity is the element data type's lowest value (i.e., negative infinity for the
     /// floating-point formats that have infinities). Real and complex numeric inputs are supported, with the ordering
-    /// and exceptional-value semantics of the elementwise [`Max`] operation: complex inputs compare their real parts
-    /// first and their imaginary parts second, NaNs propagate, and `-0.0` orders below `+0.0`.
+    /// and exceptional-value semantics of the elementwise [`Maximum`] operation. Complex inputs compare their real
+    /// parts first and their imaginary parts second, NaNs propagate, and `-0.0` orders below `+0.0`.
     Max,
 
     /// Running minimum. The identity is the element data type's highest value (i.e., positive infinity for the
     /// floating-point formats that have infinities). Real and complex numeric inputs are supported, with the ordering
-    /// and exceptional-value semantics of the elementwise [`Min`] operation: complex inputs compare their real parts
-    /// first and their imaginary parts second, NaNs propagate, and `-0.0` orders below `+0.0`.
+    /// and exceptional-value semantics of the elementwise [`Minimum`] operation. Complex inputs compare their real
+    /// parts first and their imaginary parts second, NaNs propagate, and `-0.0` orders below `+0.0`.
     Min,
 }
 
@@ -367,8 +367,8 @@ impl_differentiable_operation! {
                 }
                 CumulativeKind::Product => |left, right| left.mul(right),
                 CumulativeKind::LogSumExp => |left, right| left.log_add_exp(right),
-                CumulativeKind::Max => |left, right| left.max(right),
-                CumulativeKind::Min => |left, right| left.min(right),
+                CumulativeKind::Max => |left, right| left.maximum(right),
+                CumulativeKind::Min => |left, right| left.minimum(right),
             };
 
             // Only non-linear kinds with a live tangent reach this decomposition. Each staged primitive contributes

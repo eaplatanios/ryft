@@ -1,0 +1,23 @@
+after place:
+  type = f32[4, 2][sharding={mesh<['x'=2:explicit, 'y'=2:auto]>, [{'x'}, {}]}]
+  sharding = {mesh<['x'=2:explicit, 'y'=2:auto]>, [{'x'}, {}]}
+  device 0: shape = [2, 2], values = [0.0, 1.0, 2.0, 3.0]
+  device 1: shape = [2, 2], values = [0.0, 1.0, 2.0, 3.0]
+  device 2: shape = [2, 2], values = [4.0, 5.0, 6.0, 7.0]
+  device 3: shape = [2, 2], values = [4.0, 5.0, 6.0, 7.0]
+after reshard:
+  type = f32[4, 2][sharding={mesh<['x'=2:explicit, 'y'=2:auto]>, [{}, {'x'}]}]
+  sharding = {mesh<['x'=2:explicit, 'y'=2:auto]>, [{}, {'x'}]}
+  device 0: shape = [4, 1], values = [0.0, 2.0, 4.0, 6.0]
+  device 1: shape = [4, 1], values = [0.0, 2.0, 4.0, 6.0]
+  device 2: shape = [4, 1], values = [1.0, 3.0, 5.0, 7.0]
+  device 3: shape = [4, 1], values = [1.0, 3.0, 5.0, 7.0]
+after constrain_sharding:
+  type = f32[4, 2][sharding={mesh<['x'=2:explicit, 'y'=2:auto]>, [{}, {'x'}]}]
+  sharding = {mesh<['x'=2:explicit, 'y'=2:auto]>, [{'y'}, {'x'}]}
+  device 0: shape = [2, 1], values = [0.0, 2.0]
+  device 1: shape = [2, 1], values = [4.0, 6.0]
+  device 2: shape = [2, 1], values = [1.0, 3.0]
+  device 3: shape = [2, 1], values = [5.0, 7.0]
+column sums: type = f32[2][sharding={mesh<['x'=2:explicit, 'y'=2:auto]>, [{'x'}]}]
+column sums = [12.0, 16.0]

@@ -1,0 +1,147 @@
+# The Kernel Language
+
+A _kernel_ is a computation written for one block of an array that Ryft applies across the whole array. Ryft checks
+that the kernel writes every output element and that blocks which run in parallel cannot race. You can run the same
+kernel with the reference interpreter on the host or hand it to a kernel compiler for a GPU.
+
+This chapter stays on the host. It squares five signal samples in blocks of two, follows the half-empty last block
+through the definition Ryft builds, and then breaks one mapping to see what the verifier reports. It assumes you can
+read Rust attributes. All three programs use built-in arrays and the same dependency entry, with no XLA and no GPU.
+
+```toml
+{{#include ../../generated/square-samples.toml}}
+```
+
+## Example
+
+To estimate the average power of a signal, you can square each sample and take the mean. This kernel handles the
+first step. It squares the samples in blocks of two, called _tiles_. With five samples, the last tile is only half
+full.
+
+```rust
+{{#include ../../examples/kernels/square_samples.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/kernels/square_samples.rs:main}}
+```
+
+`cargo run` prints nothing. The assertion checks all five squares.
+
+Why does `square_samples(&samples)` take one argument when the definition has two parameters? The `#[kernel]` macro
+reads the annotations and generates the function you call from `main`. The `#[input]` annotation declares `samples`
+as a vector of 32-bit floats. The `#[output]` annotation tells Ryft to allocate `squares` with the same length as
+`samples` and return it after the computation. In the body, the macro interprets `tile_index`, `tiles`, `load` and
+`store` as operations on blocks of those arrays.
+
+## How the Kernel Runs
+
+### One Program per Tile
+
+The _grid_ is the set of positions where Ryft runs the kernel body. Each run is one _program_. The annotation
+`tile = [2]` divides the output into tiles of two elements. For an output of $n$ elements and a tile of $t$
+elements, the grid has $\lceil n / t \rceil$ points, and the program at grid point $i$ owns the output positions
+
+$$ [\,t\,i,\; t\,i + t\,) . $$
+
+With $n = 5$ and $t = 2$ there are $\lceil 5 / 2 \rceil = 3$ grid points. The last one owns positions $[4, 6)$, and
+position 5 does not exist.
+
+```text
+ position       0      1      2      3      4      5
+ samples       -2      1      3     -4      5
+ tile        └─ i = 0 ─┘   └─ i = 1 ─┘   └─ i = 2 ─┘
+ loaded        -2      1      3     -4      5      0  ◄─ `.pad(0.0)`
+ stored         4      1      9     16     25      -  ◄─ `boundary = masked`
+```
+
+| Grid point `i` | Loaded tile | `tile * tile` | Values stored |
+|----------------|-------------|---------------|---------------|
+| 0              | `[-2, 1]`   | `[4, 1]`      | `[4, 1]`      |
+| 1              | `[3, -4]`   | `[9, 16]`     | `[9, 16]`     |
+| 2              | `[5, 0]`    | `[25, 0]`     | `[25]`        |
+
+At grid point 2 only one sample remains. `.pad(0.0)` supplies a zero for the missing sample, so the same multiplication
+works for every tile. When the kernel stores the result, `boundary = masked` skips the write past the end of the array.
+The dash in the diagram marks that skipped write.
+
+With a sixth sample of `-2.0`, the grid would still have three points. The last program would load `[5, -2]` and
+store both `25` and `4`. A seventh sample would require a fourth program.
+
+### The Definition Behind the Call
+
+Calling `square_samples` builds a kernel definition, verifies it and interprets it in one step.
+The macro also generates a module with the same name, and `square_samples::definition` returns the
+[`KernelDefinition`](../api/ryft_kernels/calls/struct.KernelDefinition.html) so that you can do those
+steps one at a time. Keep the kernel and replace the import and `main`.
+
+```rust
+{{#include ../../examples/kernels/definition.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/kernels/definition.rs:main}}
+```
+
+The definition needs only the type of the input, a vector of five `F32` values. Printing its call operation shows
+what Ryft derived from the annotations:
+
+```text
+{{#include ../../examples/kernels/definition_output.txt}}
+```
+
+Read it against the table above.
+
+- `grid=[3:parallel]` is the three grid points. `parallel` says the programs may run in any order or at once.
+- `parameter_0` is `samples`. It is read-only, and every program can see a window of all five elements. `mapping_0`
+  returns the constant 0, so that window starts at position 0 for every grid point. The body then picks its tile out
+  of the window with `tiles.load([i])`.
+- `parameter_1` is `squares`. It is write-only, and each program sees a window of two elements under the `Masked`
+  boundary policy. `mapping_1` multiplies the grid coordinate by 2, which is the window start $t\,i$ from the formula.
+- The `identities` lines number the dimension variables in the printed types, so that a variable shared by two
+  types stays recognizable. You can skip them when reading a mapping.
+
+A _block mapping_ is this function from a grid point to the start of a window. The input mapping gives every program
+the whole array. The output mapping gives every program a different tile.
+
+### Verification and the Host Interpreter
+
+[`verify`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.verify) checks the definition before any
+body runs. It checks that the kernel reads only initialized values, respects array boundaries, writes every output
+element and avoids data races. Here the three programs write positions 0 and 1, positions 2 and 3, and position 4.
+Their writes never overlap, so they can run in parallel, and together they cover all five outputs.
+
+`interpret` then runs the body once per grid point on the host and returns the output arrays. The `3` lets the verifier
+examine all three grid points. A kernel compiler would take the same verified definition and produce device code
+instead. The interpreter is the reference its results are compared against.
+
+## Breaking a Mapping
+
+Change one word in the output annotation, from `boundary = masked` to `boundary = in_bounds`. That policy promises
+that every window lies inside its array. Predict what happens for five samples before you run it.
+
+```rust
+{{#include ../../examples/kernels/square_samples.rs:imports}}
+
+{{#include ../../examples/kernels/in_bounds.rs:kernel}}
+
+{{#include ../../examples/kernels/in_bounds.rs:main}}
+```
+
+```text
+{{#include ../../examples/kernels/in_bounds_output.txt}}
+```
+
+The verifier found that the last grid point's output window is $[4, 6)$, as the formula predicts, which reaches one
+position past an array of extent 5. The call returns this error instead of an array. Six samples fill three whole tiles
+and the same kernel runs.
+
+Two fixes are available, and they mean different things. `boundary = masked` accepts any length and drops writes
+past the end. Keeping `in_bounds` and passing only even lengths states that a partial tile is a caller error.
+
+## Further Examples
+
+- The [kernel README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md) compiles this
+  kernel for a GPU target, reuses one specialization across calls and compares alternative implementations.
+- The [cuTile example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/cutile.rs)
+  runs a kernel on the host and on an NVIDIA GPU and compares the results.

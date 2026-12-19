@@ -33,11 +33,11 @@ The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::
 
 ```rust
 use ryft::xla::{CompilationOptions, Error, PlacementOptions, Platform, Session, jit};
-use ryft::{Array, ArrayType, Mul, ProgramError, Reduce, ReductionKind};
+use ryft::{Array, ArrayType, Mul, ProgramError, Reduce};
 
 /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
 fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
-    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+    samples.mul(&samples)?.sum(&[0])
 }
 
 fn main() -> Result<(), Error> {
@@ -68,6 +68,11 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 ```
+
+The array returned by `session.place` also supports eager arithmetic. For example,
+before passing `input` to `compiled.execute`, you can compute `let residuals = 3.0f32 - &input;` and then
+`let loss = (&residuals * &residuals).mean(&[0])?;`. The scalar follows the input's element type and device placement.
+These expressions also work inside the closure passed to `jit`.
 
 The second and third signals both have energy 9, yet they need different versions of `energy`. Each call to
 `compiled.execute` asks the _dispatcher_ returned by [`jit`][dispatcher] to select a version for the input type, called
@@ -213,8 +218,8 @@ Calling a [portable kernel][kernel-example] with XLA tracers stages its native c
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
 The ordinary forward pass still runs the kernel.
 
-Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and [native
-libraries][xla-sys-example]. It runs on the host without a GPU and prints the differentiated program.
+Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
+[native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
 
 The [example][example] defines a scalar kernel called `square`. This excerpt supplies a Jacobian-vector product (JVP)
 rule that returns both the value `x²` and the directional derivative `2 × x × dx`.
@@ -224,7 +229,7 @@ use ryft::xla::{ArrayTracer, trace_with_context};
 use ryft::{ArrayType, DataType, composite};
 
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_jvp(|x, dx| Ok((x.clone() * x.clone(), (x.clone() + x) * dx)));
+    .with_jvp(|x, dx| Ok((&x * &x, 2.0f32 * &x * dx)));
 let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
 
 println!("{}", program.into_flat_program().jvp()?);
@@ -242,15 +247,16 @@ cotangent by `2 × x`. A VJP alone supports reverse mode only.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok((x.clone() + x) * dy));
+    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok(2.0f32 * x * dy));
 ```
 
 Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
-outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication.
+outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication. The example
+batches this composite over three samples and prints the program.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))
-    .with_batching(|x, axis, _| Ok((x.clone() * x, axis)));
+    .with_batching(|x, axis, _| Ok((&x * &x, axis)));
 ```
 
 Each rule sees the input structure you choose for the composite. A tuple or a derived structure can group inputs,
@@ -274,7 +280,7 @@ let program = trace_with_context(
         let (definition, x, finish) = square::prepare(&x)?;
         let jvp = context.trace_projected_jvp(&x, |x, dx| {
             calls.set(calls.get() + 1);
-            Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
+            Ok((&x * &x, 2.0f32 * &x * dx))
         })?;
         let outputs = context.stage_kernel_with_jvp(&definition, &jvp, &[x.into_value()])?;
         finish(outputs.project_parameters::<ArrayType>()?)
@@ -347,7 +353,7 @@ so a cached measurement for different inputs cannot win. Measure execution separ
 Run `cargo run -p ryft --example kernels_selection` from the workspace. The [CPU example][selection-example] uses
 `binder.contract(...)` to give three ways of doubling a vector the same `KernelContract`. Both kernels produce
 `[-6, 0, 4]` for `[-3, 0, 2]` in the host interpreter. Why does the tuner choose ordinary XLA addition? The report shows
-that the session lacks a compiler binding for either kernel. Both subsequent submissions reuse the executable for the
+that the session lacks a compiler binding for either kernel. Every subsequent submission reuses the executable for the
 addition.
 
 For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary computation and
@@ -387,9 +393,9 @@ execution error ends the search without retrying a write. A numerical mismatch e
 
 ### Uploading Inputs for a Prepared Kernel
 
-For fresh host arrays, pass `PreparedKernel::submit_host` to `selected.submit`. These snippets use the catalog,
-contract, input and expected output from the [CPU example][selection-example]. Each request asks for generation 1 and
-one active work item.
+For fresh host arrays, pass `PreparedKernel::submit_host` to `selected.submit`. These lines come from the `main` of
+the [CPU example][selection-example], which defines the catalog, contract, input and expected output. Each request asks
+for generation 1 and one active work item.
 
 ```rust
 let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
@@ -397,9 +403,9 @@ let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?
 assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
 ```
 
-XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
-starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the first
-error in input order.
+Ryft queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
+starts only after every upload succeeds. If an upload fails, Ryft waits for all submitted transfers and reports the
+first error in input order.
 
 If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
 directly to its program. Cloning these handles reuses the buffers without another host transfer.

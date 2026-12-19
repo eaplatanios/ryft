@@ -40,10 +40,8 @@ use ryft::{Array, kernel};
 
 #[kernel]
 fn square_samples(
-    #[input(data_type = F32, rank = 1)]
-    samples: &Array,
-    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [2], boundary = masked)]
-    squares: &mut Array,
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [2], boundary = masked)] squares: &mut Array,
 ) {
     let [i] = squares.tile_index();
     let tiles = samples.tiles([2]).pad(0.0);
@@ -145,6 +143,7 @@ obligations, explicit ordered state and external I/O also prevent admission.
 The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU,
 enable the `mosaic` feature of `ryft` and insert the following code just before `Ok(())` in `main`. This feature enables
 XLA and includes the [native MLIR libraries][xla-sys-example]. Compilation works on a host without a GPU.
+The [Mosaic example][mosaic-example] shows the complete program.
 
 ```rust
 use ryft::Typed;
@@ -189,7 +188,8 @@ Both compilers return a GPU artifact through `compiled.artifact()`. Replace the 
 
 For repeated calls, the macro generates `square_samples::specialize`. It traces the definition once and returns a binder
 that checks new inputs. Keep both for later calls. This example uses the interpreter. Insert it before `Ok(())` in the
-[first example](#example), independently of the compilation example.
+[first example](#example), independently of the compilation example. The
+[square samples example][square-samples-example] shows the complete program.
 
 ```rust
 use ryft::Typed;
@@ -299,9 +299,11 @@ four read-only inputs named `key`, `value`, `queries` and `lengths`, in that ord
 [`#[kernel(batch(key, value, queries, lengths))]`][macros-lib]. The macro adds packing and submission functions to this
 kernel's binder. The binder for `square_samples` has no batch.
 
-The snippets assume your application supplies four host `ryft::Array` values with those names and runs the code inside a
-function that propagates errors with `?`. Each field needs a static shape, default memory and no explicit layout or
-sharding. Use integer or floating-point elements whose widths are whole numbers of bytes.
+The snippets assume your application supplies four host `ryft::Array` values with those names and runs the code inside
+a function that propagates errors with `?`. Each field needs a static shape, default memory and no explicit layout or
+sharding. Use integer or floating-point elements whose widths are whole numbers of bytes. The
+[serving example][serving-example] defines such a kernel and runs the snippets of this section and the following ones
+on the host.
 
 ```rust
 use ryft::Typed;
@@ -590,10 +592,8 @@ use ryft::{Array, ArrayElement, ProgramError, kernel};
 
 #[kernel(requires = samples.shape()[0] > 0)]
 fn contributions<T: ArrayElement, const WIDTH: usize>(
-    #[input(data_type = T, rank = 1)]
-    samples: &Array,
-    #[output(data_type = T, shape = [samples.shape()[0]], tile = [WIDTH], boundary = masked)]
-    output: &mut Array,
+    #[input(data_type = T, rank = 1)] samples: &Array,
+    #[output(data_type = T, shape = [samples.shape()[0]], tile = [WIDTH], boundary = masked)] output: &mut Array,
 ) {
     let [i] = output.tile_index();
     let tiles = samples.tiles([WIDTH]).pad(0);
@@ -635,10 +635,7 @@ fn double(values: &Array) -> Array {
 }
 
 #[kernel(grid(i = symbolic(count)))]
-fn double_prefix(
-    #[inout(data_type = F32, rank = 1, block = [1], index = [i])]
-    samples: &mut Array,
-) {
+fn double_prefix(#[inout(data_type = F32, rank = 1, block = [1], index = [i])] samples: &mut Array) {
     samples.store(double(samples.load()));
 }
 
@@ -813,8 +810,7 @@ use ryft::{ArrayType, DataType, kernel};
 fn tiled_add<const WIDTH: usize>(
     #[input(data_type = F32, rank = 1)] left: &Array,
     #[input(data_type = F32, rank = 1)] right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)]
-    output: &mut Array,
+    #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)] output: &mut Array,
 ) {
     let [i] = output.tile_index();
     let left_tiles = left.tiles([WIDTH]).pad(0.0);
@@ -997,9 +993,10 @@ each reference must still identify the same allocation.
 ### Accumulating Matrix Products
 
 Start with a range loop when both inputs have a leading tile axis. For example, given `BF16` inputs with shapes
-`[tiles, 8, 16]` and `[tiles, 16, 16]`, each step adds an `F32` matrix of shape `[8, 16]` to the result.
+`[tiles, 8, 16]` and `[tiles, 16, 16]`, each step adds an `F32` matrix of shape `[8, 16]` to the result. The
+[loops example][loops-example] completes this and the following loops into kernels and runs them on the host.
 
-```rust,ignore
+```rust
 let mut total = zeros::<f32>([8, 16]);
 for i in 0..left.shape()[0] {
     let a = left.dynamic_index(0, i).load();
@@ -1235,9 +1232,11 @@ independent calculation after the launch completes.
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [loop]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
+[loops-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/loops.rs
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
 [mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
+[mosaic-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic.rs
 [mosaic-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations
 [operations]: https://docs.rs/crate/ryft-kernels/latest/source/src/operations.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
@@ -1249,6 +1248,8 @@ independent calculation after the launch completes.
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
+[serving-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/serving.rs
+[square-samples-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/square_samples.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
 [triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract
 [validation]: https://docs.rs/crate/ryft-kernels/latest/source/src/validation.rs

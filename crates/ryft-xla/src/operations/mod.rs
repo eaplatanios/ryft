@@ -45,8 +45,8 @@ use ryft_mlir::{
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
 use crate::{
-    ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,
-    MemberLowerableOperation, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector,
+    ArrayTypeExtension, Constant, DimensionExtension, Error, KernelOperation, LowerableOperation, LoweringContext,
+    LoweringError, MemberLowerableOperation, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector,
     lower_index_constant,
 };
 
@@ -1418,7 +1418,7 @@ where
 {
     check_count!("input", input_values, 2, ProgramError);
     check_count!("output", output_types, 1, ProgramError);
-    normalize_elementwise_inputs(
+    let [left, mut right] = normalize_elementwise_inputs(
         "elementwise",
         [input_values[0], input_values[1]],
         input_types,
@@ -1426,7 +1426,28 @@ where
         block,
         mlir_context,
         location,
-    )
+    )?;
+
+    // Equal shapes share their dynamic extents, but XLA can lose that identity across region boundaries. Give both
+    // inputs the same runtime size so XLA need not check for singleton broadcasting or copy the result on every loop
+    // iteration. Actual broadcasts already recover their extents from the inputs above.
+    if left != right && input_types[0].shape() == input_types[1].shape() {
+        for (axis, dimension) in output_types[0].shape().dimensions().iter().enumerate() {
+            if dimension.stable_hlo_dynamic_bound().is_some_and(|bound| i32::try_from(bound).is_ok()) {
+                let size = block.append_operation(stable_hlo::get_dimension_size(left, axis, location)?)?;
+                let aligned = block.append_operation(stable_hlo::set_dimension_size(
+                    right,
+                    size.result(0)?.as_ref(),
+                    right.r#type()?,
+                    axis,
+                    location,
+                )?)?;
+                right = aligned.result(0)?.as_ref();
+            }
+        }
+    }
+
+    Ok([left, right])
 }
 
 /// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
@@ -2108,8 +2129,8 @@ mod tests {
                 UnreducedOperation::Sub => ryft_core::Sub::sub(&inputs[0], &inputs[1]),
                 UnreducedOperation::Mul => ryft_core::Mul::mul(&inputs[0], &inputs[1]),
                 UnreducedOperation::Div => ryft_core::Div::div(&inputs[0], &inputs[1]),
-                UnreducedOperation::Max => inputs[0].max(&inputs[1]),
-                UnreducedOperation::Min => inputs[0].min(&inputs[1]),
+                UnreducedOperation::Max => inputs[0].maximum(&inputs[1]),
+                UnreducedOperation::Min => inputs[0].minimum(&inputs[1]),
                 UnreducedOperation::Clamp => inputs[0].clamp(&inputs[1], &inputs[2]),
                 UnreducedOperation::Abs => inputs[0].abs(),
                 UnreducedOperation::Exp => inputs[0].exp(),
@@ -4409,6 +4430,36 @@ mod tests {
                 location,
             ),
             Err(Error::from(ProgramError::InvalidOutputCount { expected: 1, actual: 2 })),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_binary_elementwise_inputs_shared_dynamic_dimensions() -> Result<(), Error> {
+        // Both inputs have the same logical rows and columns. Promotion and sharing their extents must preserve
+        // the distinct payloads and exclude the padding at the end of each row.
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
+        let mut builder = PlainProgramBuilder::new();
+        let left = builder.add_input(ArrayType::new(DataType::I32, shape.clone()));
+        let right = builder.add_input(ArrayType::new(DataType::F64, shape));
+        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![left, right], None)?[0];
+        let program = unproject_plain_program(builder.build(vec![sum], vec![Placeholder; 2], vec![Placeholder])?);
+        let inputs = [
+            MixedValue::Integers(vec![1, 2, 99, 3, 4, 99], vec![2, 3]),
+            MixedValue::Array(vec![0.5, 1.5, 99.0, 2.5, 3.5, 99.0], vec![2, 3]),
+        ];
+        let client = execution_client();
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[2, 2, 2, 2], None)?,
+            [
+                MixedValue::Array(vec![1.5, 3.5, 5.5, 7.5], vec![2, 2]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(2),
+            ],
+        );
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[0, 1, 0, 1], None)?,
+            [MixedValue::Array(Vec::new(), vec![0, 1]), MixedValue::Dimension(0), MixedValue::Dimension(1)],
         );
         Ok(())
     }

@@ -3,9 +3,41 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
 )]
 
+//! Procedural macros that the [`ryft`][ryft] facade re-exports. They describe the parameters of a model, extend the
+//! operations that Ryft supports, define portable kernels, render diagrams in rustdoc and track changes to compiler
+//! sources. Each macro documents its full contract, and the [README][readme] walks through an example for each one.
+//!
+//!   - [`#[derive(Parameter)]`](derive@Parameter) takes a struct or enum and treats each of its values as one leaf of a
+//!     parameterized structure. Functions that map over leaves then receive the whole value (e.g., a quantized integer
+//!     together with its scale).
+//!   - [`#[derive(Parameterized)]`](derive@Parameterized) takes a struct or enum with one type parameter bounded by
+//!     `Parameter` and implements `Parameterized` for it. Ryft can then visit its leaves with stable paths and rebuild
+//!     it with a different leaf type, which is how transforms return gradients in the same structure as the model.
+//!   - [`#[derive(Checkpointable)]`](derive@Checkpointable) saves and restores the fields of a named struct as
+//!     separate checkpoint entries. Each field can use the context handler, JSON, or a stateful loader.
+//!   - [`#[derive(Operation)]`](derive@Operation) takes an enum whose variants each wrap one operation payload and
+//!     implements `Operation` and the other operation contracts by forwarding every call to the payload of the active
+//!     variant. Use it to group several operations into one operation family.
+//!   - [`#[capability]`](macro@capability) takes a capability trait and checks that it follows the capability
+//!     conventions of Ryft. For each `projection(Family => Member)` argument, it also implements the trait for the
+//!     values of `Family` by projecting them onto their `Member` values.
+//!   - [`#[kernel]`](macro@kernel) takes a Rust function over array references and traces it into an experimental
+//!     kernel definition that can be inspected, verified and compiled. It replaces the function with a module that
+//!     builds the definition and, for most kernels, a callable that runs it. `#[kernel(inline)]` defines a helper that
+//!     several kernels can share.
+//!   - [`#[mermaid]`](macro@mermaid) takes a documented item and renders the Mermaid diagrams in its documentation when
+//!     a browser loads the page. Apply it only to documentation builds, with `#[cfg_attr(doc, mermaid)]`.
+//!   - [`sources_sha256!`](macro@sources_sha256) takes source files and string literals and computes their SHA-256
+//!     digest at compile time. A kernel compiler can include the digest in its configuration key to invalidate cached
+//!     artifacts when its lowering changes.
+//!
+//! [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+//! [readme]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
+
 use proc_macro::TokenStream;
 
 mod capabilities;
+mod checkpoints;
 mod diagrams;
 mod helpers;
 mod kernels;
@@ -67,10 +99,37 @@ pub fn derive_parameter(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameter_impl(input)
 }
 
-/// Generates a [`Parameterized`] implementation for the container this macro is applied on.
+/// Implements `Parameterized<P>` for a struct or enum with one leaf type `P: Parameter`.
+///
+/// To traverse a generic field of type `S`, declare `S: Parameterized<P>` inline or in a `where` clause. Mapping
+/// leaves to `T` then changes `S` to `S::To<T>`. The derive preserves fields independent of these types as metadata.
 #[proc_macro_derive(Parameterized, attributes(ryft))]
 pub fn derive_parameterized(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameterized_impl(input)
+}
+
+/// Generates named checkpoint entries and a typed restore request for a struct with named fields.
+///
+/// Use `state.checkpointables(&context)` to borrow the fields for a synchronous save and
+/// `state.into_checkpointables(&context)` to move them into a background save. Both use the same storage names.
+/// Pass `State::checkpoint_loads(&context, ...)` to `load_checkpointables` or `load_checkpointables_async` to
+/// reconstruct the struct. Supply one argument per non-JSON field in declaration order.
+///
+///   - An unmarked field uses a clone of the default handler. Pass its restore input (e.g., an array type or the
+///     result of `model.parameter_types()?`).
+///   - `#[checkpoint(json)]` writes JSON and deserializes it into the field type without an input.
+///   - `#[checkpoint(stateful)]` restores an initialized object supplied by the caller. Add `per_process` for
+///     a separate copy on each process. Stateful fields load last, in declaration order. A failure cannot undo
+///     effects of a previous loader.
+///   - `#[checkpoint(name = "weights")]` sets a stable storage name. The default is the Rust field name.
+///
+/// Enable the `checkpoints` feature of `ryft`. For a renamed facade, use `#[ryft(crate = "my_ryft")]`. When using
+/// `ryft-checkpoints` directly, set `#[checkpoint(crate = "ryft_checkpoints")]` on the struct.
+#[proc_macro_derive(Checkpointable, attributes(checkpoint, ryft))]
+pub fn derive_checkpointable(input: TokenStream) -> TokenStream {
+    checkpoints::expand(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Generates an [`Operation`] implementation for the enum this macro is applied on, together with the implementations
@@ -577,24 +636,24 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `erf`, `exp`, `exp_m1`, `floor`, `ln_1p`, `log`,
 /// `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math functions are `atan2`,
-/// `complex`, `log_add_exp`, `max`, `min`, `pow`, and `saturating_sub`. The default `round()` resolves ties to even.
+/// `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, and `saturating_sub`. `round()` resolves ties to even.
 /// `round_with_method(RoundingMethod::AwayFromZero)` resolves them away from zero. Its argument is a Rust path to a
 /// rounding method (e.g., an imported variant or `ryft_core::RoundingMethod::ToNearestEven`). `real.complex(imaginary)`
 /// requires identical array types with `f32` or `f64` elements and produces `c64` or `c128` elements, respectively.
 /// Conjugation negates the imaginary component of a complex array.
 ///
-/// The reductions are `reduce_sum` (also written `sum`), `reduce_product`, `reduce_mean`, `reduce_log_sum_exp`,
-/// `reduce_max`, `reduce_min`, `reduce_any`, and `reduce_all`. Append `_keep_dims` to any of these names to retain each
-/// reduced dimension at extent 1. Reduction axes, transpose permutations, broadcast axes, reverse axes, and the axis
-/// lists of `dot` take explicit arrays of non-negative integer literals or `usize` const parameters. For example, a
-/// kernel with `const AXIS: usize` can call `values.sum([AXIS])` or `values.transpose([AXIS, 0])`. The axis of
-/// `concatenate` and `iota_nd` can use shape metadata. `argmax` accepts one signed integer literal (e.g., `-1` for the
-/// last axis) or a `usize` const parameter, removes that axis, and returns `i32` indices. The axis must be non-empty.
-/// Ties select the first maximum, and any NaN selects the first NaN.
+/// The reductions are `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all`. The longer
+/// `reduce_*` forms (e.g., `reduce_product`) also work. Append `_keep_dims` to keep each reduced dimension at extent 1.
+/// Reduction axes, transpose permutations, broadcast axes, reverse axes, and the axis lists of `dot` take explicit
+/// arrays of non-negative integer literals or `usize` const parameters. For example, a kernel with `const AXIS: usize`
+/// can call `values.sum([AXIS])` or `values.transpose([AXIS, 0])`. The axis of `concatenate` and `iota_nd` can use
+/// shape metadata. `argmax` accepts one signed integer literal (e.g., `-1` for the last axis) or a `usize` const
+/// parameter, removes that axis, and returns `i32` indices. The axis must be non-empty. Ties select the first maximum,
+/// and any NaN selects the first NaN.
 ///
 /// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and non-negative integer literals
-/// supports `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Casting a dimension first produces a signed
-/// 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
+/// supports `+`, `-`, `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a
+/// signed 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
 ///
 /// # Bounded While Loops
 ///
@@ -904,7 +963,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - As an input of an arithmetic operator, a comparison, a binary math function, or `clamp`, or as one of the two
 ///     value inputs of `select`, when another of these inputs is not a literal (e.g., `2.0` in `value * 2.0` and `0.0`
-///     in `value.max(0.0)`). An integer literal next to a numeric array and a floating-point literal next to a
+///     in `value.maximum(0.0)`). An integer literal next to a numeric array and a floating-point literal next to a
 ///     floating-point or complex array take the element type and memory placement of that array. Every other
 ///     combination leaves the literal with its default type, so a floating-point literal combined with an integer
 ///     array requires a cast.

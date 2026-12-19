@@ -1,0 +1,11 @@
+platform = cpu
+weights: devices = [Device { id: 0, process_index: 0 }], committed = false
+scale: devices = [Device { id: 0, process_index: 0 }], committed = false
+uploaded: devices = [Device { id: 0, process_index: 0 }], committed = false
+moved: devices = [Device { id: 1, process_index: 0 }], committed = true
+product: devices = [Device { id: 1, process_index: 0 }], committed = true
+after placement: live arrays = 5, bytes by device = {0: 28, 1: 24}
+after drop: live arrays = 2, bytes by device = {0: 16}
+step: compiled 1 time, reused 1 time
+state = [0.125, -0.25, 0.5]
+after two steps: live arrays = 2, bytes by device = {0: 16}

@@ -1,0 +1,4 @@
+energy = [13.0]
+error: sample 1 is not finite
+error: no provider is configured for runtime extension `guide.energy`
+

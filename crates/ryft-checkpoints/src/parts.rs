@@ -232,7 +232,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{Array, DataType, LogicalMesh, Sharding, Typed};
+    use ryft_core::{Array, DataType, LogicalMesh, Sharding};
 
     use crate::formats::tests::TestFormat;
     use crate::{
@@ -240,10 +240,10 @@ mod tests {
         ParameterizedHandler,
     };
 
-    #[cfg(feature = "safetensors")]
-    use crate::SafetensorsFormat;
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
+    #[cfg(feature = "safetensors")]
+    use crate::{IndexedSafetensorsFormat, SafetensorsFormat};
 
     use super::*;
 
@@ -286,7 +286,7 @@ mod tests {
         staged.create_directory().unwrap();
         assert_eq!(parts.assemble(&staged), Ok(()));
         assert_eq!(ParameterizedMetadata::read(&staged), Ok(ParameterizedMetadata::read(&single).unwrap()));
-        let structure = state.clone().map_parameters(|array: Array| array.r#type().into_owned()).unwrap();
+        let structure = state.parameter_types().unwrap();
         assert_eq!(handler.load(&staged, structure), Ok(state));
     }
 
@@ -389,6 +389,7 @@ mod tests {
     fn test_parameter_parts_assemble_safetensors() {
         // The source array spans three reads, with the first boundary inside a float.
         compare_assembly(Arc::new(SafetensorsFormat), 3);
+        compare_assembly(Arc::new(IndexedSafetensorsFormat::new().with_shard_byte_size(4)), 3);
     }
 
     #[cfg(feature = "zarr")]
