@@ -368,6 +368,13 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
         Self { parameter_handler, format, options: ParameterizedOptions::default() }
     }
 
+    /// Replaces the parameter handler for one collective restore, keeping the format and name mapping.
+    #[cfg(feature = "xla")]
+    pub(crate) fn with_parameter_handler(mut self, handler: H) -> Self {
+        self.parameter_handler = handler;
+        self
+    }
+
     /// Changes the storage format for both saving and loading.
     #[inline]
     pub fn with_format(mut self, format: Arc<dyn ArrayFormat>) -> Self {

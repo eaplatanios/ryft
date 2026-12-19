@@ -652,6 +652,35 @@ limit allows only two because each element needs eight bytes of input and four b
 If either the stored or converted shard exceeds the upload size limit, loading requires dense row-major device storage
 and a PJRT plugin that supports partial uploads.
 
+### Sharing Reads Across Processes
+
+When several hosts need the same slices from an object store, use the shared context from
+[Saving Sharded Arrays](#saving-sharded-arrays) and call the following on every participant.
+
+```rust
+let restored = context.load_and_broadcast(&path, state.parameter_types()?)?;
+```
+
+Each process opens the metadata. For each destination slice, the first participant in mesh order reads and converts the
+chunks. For example, if four processes hold two copies of each half of a matrix, two processes read one half each. Local
+replicas share an upload buffer. Different slices may still touch the same compressed storage chunk.
+
+Participants must agree on the checkpoint generation, parameter order, types, fills, mesh and shardings. They use the
+smallest supported chunk size across the group. A process outside the selected subset makes no calls and receives no
+buffers. Use a shared primary even if a different process will read the data.
+
+An XLA all-reduce sums the reader's bytes with zeros on one device per participating host that needs the slice. This
+preserves the exact bits of the converted value. Receivers copy the result back to the host for the usual bounded upload
+to local replicas. Distributed CPU clients lack a common compilation topology, so the barrier exchanges up to 1 MiB per
+round across all participants. For replicated chunks, allow space for two copies on the device path or ten copies for
+CPU exchange buffers and encoding. Ordinary `context.load` avoids these transfers and coordination costs and works well
+when processes read disjoint slices.
+
+For a background restore, use `context.load_and_broadcast_async` and wait for `response.result(None)?` on every
+participant before starting another collective restore. Cancellation takes effect at the next agreement. A barrier
+timeout cannot interrupt an active device collective. If a process crashes during one, restart the distributed job
+with a fresh attempt identifier.
+
 ## Saving Sharded Arrays
 
 To save across processes, use the same path on shared storage and start the save on every participating process. This

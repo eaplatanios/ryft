@@ -348,8 +348,10 @@ impl Array {
     /// This lets a reader combine ranges that are consecutive in storage even when they are strided in the array.
     ///
     /// The reader receives the number of elements in the upload and an iterator of nonempty, increasing ranges of
-    /// global row-major element indices. It must return their native bytes concatenated in order. The iterator
-    /// computes ranges on demand, so the number of rows in an upload does not determine its memory usage.
+    /// global row-major element indices. It must return their native bytes concatenated in order. The iterator computes
+    /// ranges on demand, so the number of rows in an upload does not determine its memory usage. Shards are visited in
+    /// order of their first global element, with all chunks of one shard together. Processes that share several shards
+    /// therefore visit them in the same order even on a permuted mesh.
     ///
     /// # Errors
     ///
@@ -371,7 +373,7 @@ impl Array {
         let client = session.client();
         let devices = client.addressable_devices()?;
         let uploads = HostBufferUploads::new(session, r#type, Some(mesh), sharding, None, devices)?;
-        let HostBufferUploads { r#type, sharding, mesh, layout, device_layout, shards, .. } = uploads;
+        let HostBufferUploads { r#type, sharding, mesh, layout, device_layout, mut shards, .. } = uploads;
         let buffer_type = data_type.executable_buffer_type();
         let chunk_size = max_chunk_bytes / element_size;
         if chunk_size == 0 {
@@ -381,7 +383,13 @@ impl Array {
             .into());
         }
 
-        // Group local replicas by the bytes they need. Visit each group in shard order and transfer each chunk to
+        // Local mesh order can disagree across processes when replicas are interleaved with partitions.
+        shards.sort_by_key(|shard| match &shard.source {
+            HostShardSource::Window { window, .. } => window.start,
+            HostShardSource::AdditiveIdentity { .. } => 0,
+        });
+
+        // Group local replicas by the bytes they need. Visit each group once and transfer each chunk to
         // every replica before releasing it, so no replica needs a second read or a cache of earlier chunks.
         let mut replicas = HashMap::new();
         for shard in &shards {
@@ -3849,6 +3857,41 @@ mod tests {
             result, Err(Error::Array(error))
                 if matches!(error.as_ref(), ArrayError::HostBufferByteCountMismatch { expected: 12, actual: 11 }),
         ));
+    }
+
+    #[test]
+    fn test_array_from_host_chunk_reader_shard_order() {
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session
+            .mesh([
+                MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+                MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            ])
+            .unwrap();
+        let sharding = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        // Devices in mesh order start at elements 0, 2, 4 and 6 when x partitions rows. Swapping the axes
+        // exchanges the middle two devices, but the reader still sees each shard in global element order.
+        let mut reads = Vec::new();
+        let array = Array::from_host_chunk_reader(
+            &session,
+            ArrayType::new_static(DataType::U8, [2, 4]),
+            mesh,
+            Some(sharding),
+            2,
+            |_, ranges| {
+                let range = ranges.next().unwrap();
+                reads.push(range.clone());
+                Ok(range.map(|index| index as u8).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, [0..2, 2..4, 4..6, 6..8]);
+        assert_eq!(array.copy_to_host_bytes().unwrap(), (0u8..8).collect::<Vec<_>>());
     }
 
     #[test]

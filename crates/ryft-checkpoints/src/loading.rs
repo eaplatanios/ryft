@@ -530,7 +530,7 @@ fn inspect_checkpointable<M>(
 
 /// Checks every name and resolves the directory of the published entries once for the entire read. The returned
 /// metadata and directory always describe the same version, even if another writer publishes an edit.
-fn require_checkpointables(
+pub(crate) fn require_checkpointables(
     path: &CheckpointPath,
     names: &[&str],
 ) -> Result<(PersistedCheckpointMetadata, CheckpointPath), CheckpointError> {
