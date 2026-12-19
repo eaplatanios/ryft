@@ -7,7 +7,7 @@ use ryft::{
     Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
 };
 use ryft_optimizers::{
-    Adam, AdamState, Optimizer, UpdateArguments, apply_updates,
+    Adam, AdamState, Optimizable, Optimizer, UpdateArguments,
 };
 // ANCHOR_END: imports
 

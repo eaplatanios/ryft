@@ -3,7 +3,7 @@ use ryft::{
     Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized,
     ProgramError, ReductionKind, differentiate_at,
 };
-use ryft_optimizers::{Adam, Optimizer, UpdateArguments, apply_updates};
+use ryft_optimizers::{Adam, Optimizable, Optimizer, UpdateArguments};
 // ANCHOR_END: imports
 
 // ANCHOR: model

@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let update = updates.hidden.weights.elements::<f32>()?[0];
 
     // Apply the update to the model and read the new value of that weight.
-    let model = apply_updates(model, updates)?;
+    let model = model.apply_updates(updates)?;
     let next = model.hidden.weights.elements::<f32>()?[0];
 
     // Print all three. The first Adam update has the size of the learning

@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &UpdateArguments::new(),
         )?;
 
-        model = apply_updates(model, updates)?;
+        model = model.apply_updates(updates)?;
         state = next_state;
 
         if step % 50 == 0 {

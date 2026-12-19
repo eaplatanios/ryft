@@ -48,13 +48,15 @@ fn main() -> Result<(), Error> {
     describe("uploaded", &uploaded);
     assert_eq!(uploaded.copy_to_host()?, weights.copy_to_host()?);
 
-    // Copy the weights to device 1. Naming a device commits the copy to it.
-    let second = session.addressable_devices()?[1];
-    let moved = session.place(weights.clone(), PlacementOptions::to(second))?;
+    // Copy the weights to device 1, or to the only device on a machine with
+    // one. Naming a device commits the copy to it.
+    let devices = session.addressable_devices()?;
+    let target = devices.get(1).copied().unwrap_or(devices[0]);
+    let moved = session.place(weights.clone(), PlacementOptions::to(target))?;
     describe("moved", &moved);
 
     // Multiply the copy by the scale. The uncommitted scale follows the
-    // committed copy to device 1, where the multiplication runs.
+    // committed copy to its device, where the multiplication runs.
     let product = &moved * &scale;
     describe("product", &product);
     report("after placement")?;

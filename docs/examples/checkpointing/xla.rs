@@ -11,7 +11,7 @@ use ryft::{
     Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
 };
 use ryft_optimizers::{
-    Adam, AdamState, Optimizer, UpdateArguments, apply_updates,
+    Adam, AdamState, Optimizable, Optimizer, UpdateArguments,
 };
 // ANCHOR_END: imports
 
@@ -38,7 +38,7 @@ fn train_step(
         &state.point,
         &UpdateArguments::new(),
     )?;
-    let point = apply_updates(state.point, updates)?;
+    let point = state.point.apply_updates(updates)?;
 
     Ok(TrainingState { point, optimizer: optimizer_state, random })
 }

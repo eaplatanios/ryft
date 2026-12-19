@@ -107,11 +107,12 @@
 //! `i32` arrays that saturate at `i32::MAX`.
 
 pub mod combinators;
-pub mod macros;
 pub mod optimizers;
 pub mod schedules;
 pub mod transformations;
 pub mod wrappers;
+
+mod macros;
 
 pub use combinators::{
     Chain, Freeze, Masked, MaskedState, Partition, PartitionState, SelectedLeaves, SelectiveTransform,

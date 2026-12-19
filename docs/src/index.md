@@ -97,6 +97,10 @@ samples would need a second compilation.
 
 ## Where to Go Next
 
+- [Installation](getting-started/installation.md) sets up a project for either backend and explains what the XLA
+  backend downloads.
+- [Quickstart](getting-started/quickstart.md) creates arrays, draws random weights and handles an error, and then
+  differentiates, batches and compiles one loss function.
 - [Training a Network on XOR](training/xor.md) trains a two-layer network with Adam on built-in arrays, follows one
   weight through its first update, and then moves the same loop to XLA.
 - [The Kernel Language](kernels/kernel-language.md) writes a computation for one block of an array and checks on the
