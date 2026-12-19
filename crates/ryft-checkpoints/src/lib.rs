@@ -115,6 +115,47 @@
 //! with `context.load(&path, &mut loader)`. See the [data loader example](handlers::stateful) and the
 //! [`CheckpointableHandler`] contract in [`handlers`].
 //!
+//! ## Deriving a Mixed Checkpoint
+//!
+//! Derive [`Checkpointable`](derive@Checkpointable) to give each field a named entry. The default handler saves the
+//! weights below. [`JsonHandler`] saves the step and reads it back as a `u64`. Supply one restore input for each
+//! non-JSON field in declaration order. The generated request returns the complete struct.
+//!
+//! ```rust
+//! # #[cfg(feature = "safetensors")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use ryft_checkpoints::{Checkpointable, Context, SaveOptions};
+//! use ryft_core::{Array, ArrayType, DataType};
+//!
+//! #[derive(Checkpointable)]
+//! #[checkpoint(crate = "ryft_checkpoints")]
+//! struct TrainingState {
+//!     weights: Array,
+//!
+//!     #[checkpoint(json)]
+//!     step: u64,
+//! }
+//!
+//! # let directory = tempfile::tempdir()?;
+//! # let path = directory.path().join("step");
+//! let context = Context::default();
+//! let state = TrainingState { weights: Array::scalar(2f32)?, step: 7 };
+//! context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new())?;
+//!
+//! let request = TrainingState::checkpoint_loads(&context, ArrayType::scalar(DataType::F32));
+//! let restored = context.load_checkpointables(&path, request)?;
+//! assert_eq!(restored.weights, state.weights);
+//! assert_eq!(restored.step, 7);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "safetensors"))]
+//! # fn main() {}
+//! ```
+//!
+//! With the `ryft` facade, import `ryft::Checkpointable` and omit the `crate` attribute. For a background save, pass
+//! `state.into_checkpointables(&context)` to [`Context::save_checkpointables_async`]. A background load takes the
+//! same request as a synchronous load, provided that the inputs, handlers and restored state are `Send` and `'static`.
+//!
 //! # When a Save Becomes Visible
 //!
 //! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
@@ -245,6 +286,8 @@ mod generations;
 mod parts;
 mod resizing;
 
+pub use ryft_macros::Checkpointable;
+
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{CheckpointOperationContext, Context};
@@ -275,7 +318,7 @@ pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata,
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{PublicationMode, StepNameFormat};
 pub use recovery::{MultiTierCheckpointer, SaveOutcome, SnapshotOptions};
-pub use saving::{Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
+pub use saving::{Checkpointable, Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use sessions::CheckpointSession;
 pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};
 pub use synchronization::{AsyncResponse, Cancellation};

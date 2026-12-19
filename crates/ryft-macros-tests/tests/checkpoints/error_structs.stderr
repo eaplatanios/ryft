@@ -1,0 +1,23 @@
+error: `Checkpointable` requires a struct with named fields
+ --> tests/checkpoints/error_structs.rs:4:8
+  |
+4 | struct Tuple(u64);
+  |        ^^^^^
+
+error: a checkpoint must have at least one field
+ --> tests/checkpoints/error_structs.rs:7:8
+  |
+7 | struct Empty {}
+  |        ^^^^^
+
+error: `Checkpointable` requires a struct with named fields
+  --> tests/checkpoints/error_structs.rs:10:6
+   |
+10 | enum State {
+   |      ^^^^^
+
+error: expected `crate` on the checkpoint struct
+  --> tests/checkpoints/error_structs.rs:15:14
+   |
+15 | #[checkpoint(json)]
+   |              ^^^^

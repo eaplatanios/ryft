@@ -334,8 +334,10 @@ reported as untested with the `environment` it needs, never as passed. An `excer
 block even when its lines sit inside a function of the program, so the check lets it leave out the leading spaces that
 all of its lines share there. It may also open with the `use` statements that its lines need. The program keeps its
 imports at the top of the file and may group them differently, so the check requires only that the program imports
-each of those paths. An `excerpt` or `pending` case needs no `dependencies` or `group`. None of the extra keys
-that hold text may be empty.
+each of those paths. rustfmt lays a statement out by the width that its indentation leaves, so a statement can wrap
+differently in the program than at the first column of a README. The check therefore also accepts a README fragment
+whose tokens occur in the program in the same order, whatever their layout. An `excerpt` or `pending` case needs no
+`dependencies` or `group`. None of the extra keys that hold text may be empty.
 
 The inventory takes three other tables. A `[[readmes]]` entry such as `path = "crates/ryft-kernels/README.md"` requires
 that exactly one case claims each fenced `rust` block of that README, through `markdown` or `copies`. A `[[doctests]]`

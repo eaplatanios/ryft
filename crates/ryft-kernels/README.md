@@ -308,8 +308,7 @@ on the host.
 ```rust
 use ryft::Typed;
 
-let (definition, binder) =
-    attend::specialize(&key.r#type(), &value.r#type(), &queries.r#type(), &lengths.r#type())?;
+let (definition, binder) = attend::specialize(&key.r#type(), &value.r#type(), &queries.r#type(), &lengths.r#type())?;
 let packet = binder.pack(&key, &value, &queries, &lengths)?;
 ```
 

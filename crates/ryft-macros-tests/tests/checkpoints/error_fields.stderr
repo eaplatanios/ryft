@@ -1,0 +1,31 @@
+error: choose either `json` or `stateful`
+ --> tests/checkpoints/error_fields.rs:5:5
+  |
+5 | /     #[checkpoint(json, stateful)]
+6 | |     cursor: u32,
+  | |_______________^
+
+error: `per_process` requires `stateful`
+  --> tests/checkpoints/error_fields.rs:11:5
+   |
+11 | /     #[checkpoint(per_process)]
+12 | |     cursor: u32,
+   | |_______________^
+
+error: duplicate checkpoint name ignoring case
+  --> tests/checkpoints/error_fields.rs:18:25
+   |
+18 |     #[checkpoint(name = "Step")]
+   |                         ^^^^^^
+
+error: checkpoint names must be single path components
+  --> tests/checkpoints/error_fields.rs:24:25
+   |
+24 |     #[checkpoint(name = "../model")]
+   |                         ^^^^^^^^^^
+
+error: expected `name`, `json`, `stateful` or `per_process`
+  --> tests/checkpoints/error_fields.rs:30:18
+   |
+30 |     #[checkpoint(skip)]
+   |                  ^^^^

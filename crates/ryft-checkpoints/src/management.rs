@@ -1689,7 +1689,7 @@ impl<H> Checkpointer<H> {
         })
     }
 
-    /// Loads a [tuple of requests](CheckpointableLoads) from one step. With `None`, the whole group uses the same
+    /// Loads a [group of requests](CheckpointableLoads) from one step. With `None`, the whole group uses the same
     /// latest checkpoint. Pass `()` to check the selected checkpoint's metadata without loading any entries.
     /// [`Context::load_checkpointables`] checks every name before a handler can modify a borrowed object.
     ///

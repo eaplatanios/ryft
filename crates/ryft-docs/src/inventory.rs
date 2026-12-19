@@ -857,7 +857,7 @@ impl Inventory {
                     }
                     Some(program) => {
                         let excerpt = case.program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
-                        if !contains_lines(&program.program, &excerpt) {
+                        if !contains_excerpt(&program.program, &excerpt) {
                             return Err(Error::check(format!(
                                 "{location}: the excerpt does not occur in the assembled program of `{of}`. It starts \
                                  with `{}`",
@@ -899,7 +899,73 @@ pub(crate) fn contains_lines(program: &str, lines: &[&str]) -> bool {
         return true;
     }
 
-    // The opening statements end at the first line that neither continues a `use` statement nor is blank.
+    let Some((imported, rest)) = leading_imports(lines) else {
+        return false;
+    };
+    !imported.is_empty()
+        && imports_paths(&shown, &imported)
+        && (rest == lines.len() || contains_consecutive_lines(&shown, &lines[rest..]))
+}
+
+/// Returns whether `program` contains the fragment `lines` of a README, which a reader inserts into a function of their
+/// own. Everything that [`contains_lines`] accepts is contained. rustfmt also lays a statement out by the width that
+/// its indentation leaves, so a statement that fits on one line at the first column can wrap inside a function, and a
+/// statement that a README wraps can fit on one line of the program. A fragment is therefore also contained when
+/// `program` has the same tokens in the same order, whatever their layout. Leading `use` statements are still compared
+/// by the paths that they import.
+pub(crate) fn contains_excerpt(program: &str, lines: &[&str]) -> bool {
+    if contains_lines(program, lines) {
+        return true;
+    }
+    let shown = program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
+    let Some((imported, rest)) = leading_imports(lines) else {
+        return false;
+    };
+    let fragment = lines[rest..].join("\n");
+    let fragment = layout_tokens(&fragment);
+    let tokens = layout_tokens(program);
+    !fragment.is_empty()
+        && imports_paths(&shown, &imported)
+        && tokens.windows(fragment.len()).any(|window| window == fragment)
+}
+
+/// Returns the tokens of `text` that do not depend on how rustfmt lays it out. A run of letters, digits and
+/// underscores is one token, a string literal is one token with its spaces, and every other character that is not
+/// white space is a token of its own. A comma right before a closing delimiter is left out, because rustfmt adds one
+/// when it breaks a list over several lines and removes it when the list fits on one line.
+fn layout_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let word = |character: char| character.is_alphanumeric() || character == '_';
+        let length = if word(first) {
+            rest.find(|character| !word(character)).unwrap_or(rest.len())
+        } else if first == '"' {
+            // The literal ends at the first quote that no backslash escapes. An unterminated one runs to the end.
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find(|(_, character)| {
+                let closes = *character == '"' && !escaped;
+                escaped = *character == '\\' && !escaped;
+                closes
+            });
+            end.map_or(rest.len(), |(index, _)| index + 2)
+        } else {
+            first.len_utf8()
+        };
+        let (token, remainder) = rest.split_at(length);
+        if matches!(token, ")" | "]" | "}") && tokens.last() == Some(&",") {
+            tokens.pop();
+        }
+        tokens.push(token);
+        rest = remainder.trim_start();
+    }
+    tokens
+}
+
+/// Returns the paths that the `use` statements at the start of `lines` import, with the index of the first line after
+/// them. Those statements end at the first line that neither continues one nor is blank. Returns `None` when the last
+/// of them is unfinished.
+fn leading_imports(lines: &[&str]) -> Option<(Vec<String>, usize)> {
     let mut imported = Vec::new();
     let mut statement = String::new();
     let mut rest = 0;
@@ -914,13 +980,16 @@ pub(crate) fn contains_lines(program: &str, lines: &[&str]) -> bool {
         }
         rest = index + 1;
     }
-    if imported.is_empty() || !statement.is_empty() {
-        return false;
-    }
-    let available =
-        import_statements(&shown).iter().flat_map(|statement| imported_paths(statement)).collect::<Vec<_>>();
-    imported.iter().all(|path| available.contains(path))
-        && (rest == lines.len() || contains_consecutive_lines(&shown, &lines[rest..]))
+    statement.is_empty().then_some((imported, rest))
+}
+
+/// Returns whether the `use` statements of `program` import every path in `paths`.
+fn imports_paths(program: &[&str], paths: &[String]) -> bool {
+    let available = import_statements(program)
+        .iter()
+        .flat_map(|statement| imported_paths(statement))
+        .collect::<Vec<_>>();
+    paths.iter().all(|path| available.contains(path))
 }
 
 /// Returns whether `program` contains `lines` as consecutive whole lines, after removing the leading spaces that all
@@ -2395,6 +2464,45 @@ shown-in = [\"chapter.md\"]
         assert!(!contains_lines(program, &["use a::b;", "", "three();"]));
         assert!(!contains_lines(program, &["use a::{", "    b,"]));
         assert!(!contains_lines(program, &["one();", "use a::b;"]));
+    }
+
+    #[test]
+    fn test_contains_excerpt() {
+        let program = concat!(
+            "use a::{b, c};\n\nfn d() {\n    let (e, f) =\n        b::g(&h.i(), \"j  k\")?;\n",
+            "    let l = c(|m| Ok(n(m, 1)?), o.p())?;\n}\n",
+        );
+
+        // Everything that occurs as lines is contained.
+        assert!(contains_excerpt(program, &["use a::b;", "", "let (e, f) =", "    b::g(&h.i(), \"j  k\")?;"]));
+
+        // A statement may be laid out differently from the program, in either direction.
+        assert!(contains_excerpt(program, &["let (e, f) = b::g(&h.i(), \"j  k\")?;"]));
+        assert!(contains_excerpt(program, &["let l = c(", "    |m| Ok(n(m, 1)?),", "    o.p(),", ")?;"]));
+        assert!(contains_excerpt(program, &["use a::c;", "", "let l = c(|m| Ok(n(m, 1)?), o.p())?;"]));
+
+        // Other tokens, other spaces in a string literal, a missing import and an empty fragment are not contained.
+        assert!(!contains_excerpt(program, &["let (e, f) = b::g(&h.i(), \"j k\")?;"]));
+        assert!(!contains_excerpt(program, &["let l = c(|m| Ok(n(m, 2)?), o.p())?;"]));
+        assert!(!contains_excerpt(program, &["let l = c(|m| Ok(n(m, 1)?), o.p(),,)?;"]));
+        assert!(!contains_excerpt(program, &["use a::q;", "", "let l = c(|m| Ok(n(m, 1)?), o.p())?;"]));
+        assert!(!contains_excerpt(program, &["use a::{", "    b,"]));
+        assert!(!contains_excerpt(program, &[]));
+        assert!(!contains_excerpt(program, &[""]));
+    }
+
+    #[test]
+    fn test_layout_tokens() {
+        assert_eq!(
+            layout_tokens("  let a_1 = b(\n    c,\n    [d, e,],\n);\n"),
+            ["let", "a_1", "=", "b", "(", "c", ",", "[", "d", ",", "e", "]", ")", ";"]
+        );
+        assert_eq!(
+            layout_tokens(r#"f("a  \" b", 'c') // d"#),
+            ["f", "(", r#""a  \" b""#, ",", "'", "c", "'", ")", "/", "/", "d"]
+        );
+        assert_eq!(layout_tokens("\"open"), ["\"open"]);
+        assert!(layout_tokens(" \n ").is_empty());
     }
 
     #[test]

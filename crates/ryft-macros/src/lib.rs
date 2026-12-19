@@ -13,6 +13,8 @@
 //!   - [`#[derive(Parameterized)]`](derive@Parameterized) takes a struct or enum with one type parameter bounded by
 //!     `Parameter` and implements `Parameterized` for it. Ryft can then visit its leaves with stable paths and rebuild
 //!     it with a different leaf type, which is how transforms return gradients in the same structure as the model.
+//!   - [`#[derive(Checkpointable)]`](derive@Checkpointable) saves and restores the fields of a named struct as
+//!     separate checkpoint entries. Each field can use the context handler, JSON, or a stateful loader.
 //!   - [`#[derive(Operation)]`](derive@Operation) takes an enum whose variants each wrap one operation payload and
 //!     implements `Operation` and the other operation contracts by forwarding every call to the payload of the active
 //!     variant. Use it to group several operations into one operation family.
@@ -35,6 +37,7 @@
 use proc_macro::TokenStream;
 
 mod capabilities;
+mod checkpoints;
 mod diagrams;
 mod helpers;
 mod kernels;
@@ -100,6 +103,30 @@ pub fn derive_parameter(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Parameterized, attributes(ryft))]
 pub fn derive_parameterized(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameterized_impl(input)
+}
+
+/// Generates named checkpoint entries and a typed restore request for a struct with named fields.
+///
+/// Use `state.checkpointables(&context)` to borrow the fields for a synchronous save and
+/// `state.into_checkpointables(&context)` to move them into a background save. Both use the same storage names.
+/// Pass `State::checkpoint_loads(&context, ...)` to `load_checkpointables` or `load_checkpointables_async` to
+/// reconstruct the struct. Supply one argument per non-JSON field in declaration order.
+///
+///   - An unmarked field uses a clone of the default handler. Pass its restore input (e.g., an array type or the
+///     result of `model.parameter_types()?`).
+///   - `#[checkpoint(json)]` writes JSON and deserializes it into the field type without an input.
+///   - `#[checkpoint(stateful)]` restores an initialized object supplied by the caller. Add `per_process` for
+///     a separate copy on each process. Stateful fields load last, in declaration order. A failure cannot undo
+///     effects of a previous loader.
+///   - `#[checkpoint(name = "weights")]` sets a stable storage name. The default is the Rust field name.
+///
+/// Enable the `checkpoints` feature of `ryft`. For a renamed facade, use `#[ryft(crate = "my_ryft")]`. When using
+/// `ryft-checkpoints` directly, set `#[checkpoint(crate = "ryft_checkpoints")]` on the struct.
+#[proc_macro_derive(Checkpointable, attributes(checkpoint, ryft))]
+pub fn derive_checkpointable(input: TokenStream) -> TokenStream {
+    checkpoints::expand(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Generates an [`Operation`] implementation for the enum this macro is applied on, together with the implementations

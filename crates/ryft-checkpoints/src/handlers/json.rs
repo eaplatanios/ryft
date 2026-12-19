@@ -89,7 +89,7 @@ impl CheckpointableLoader<()> for JsonHandler {
     #[inline]
     fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
         let () = input;
-        read_json(&directory.join(&self.filename))
+        self.load(directory, PhantomData)
     }
 }
 
@@ -186,6 +186,20 @@ mod tests {
         assert!(matches!(
             handler.load(&directory, ()),
             Err(CheckpointError::InvalidFile { path: invalid, .. }) if invalid == path.display().to_string(),
+        ));
+    }
+
+    #[test]
+    fn test_json_handler_load_typed() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let handler = JsonHandler::new("counter.json").unwrap();
+        let path = directory.join("counter.json");
+        path.write(u128::MAX.to_string().as_bytes()).unwrap();
+        assert_eq!(handler.load(&directory, PhantomData::<u128>), Ok(u128::MAX));
+        assert!(matches!(
+            handler.load(&directory, PhantomData::<u8>),
+            Err(CheckpointError::InvalidFile { path: invalid, .. }) if invalid == path.to_string(),
         ));
     }
 }

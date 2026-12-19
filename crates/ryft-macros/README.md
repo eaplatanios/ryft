@@ -13,13 +13,14 @@
 ---
 
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
-parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc
-and track changes to compiler sources.
+parameters, save and restore checkpoints, extend the operations Ryft supports, and write portable kernels. Two more
+macros render diagrams in rustdoc and track changes to compiler sources.
 
 | Macro                                     | Input             | What it does                                       |
 |-------------------------------------------|-------------------|----------------------------------------------------|
 | [`#[derive(Parameter)]`](#parameters)     | A struct or enum  | Treats each value as one leaf.                     |
 | [`#[derive(Parameterized)]`](#parameters) | A struct or enum  | Lets Ryft visit and replace its parameters.        |
+| [`#[derive(Checkpointable)]`][derive]     | A named struct    | Saves fields together and restores the struct.     |
 | [`#[derive(Operation)]`](#operations)     | An operation enum | Forwards calls to the active variant's operation.  |
 | [`#[capability]`](#capabilities)          | A trait           | Checks the trait and can delegate to member types. |
 | [`#[kernel]`](#kernels)                   | A Rust function   | Traces a kernel or an inline helper.               |
@@ -109,6 +110,29 @@ the structure with placeholders must implement `Clone`. If you rename the `ryft`
 The [parameter documentation][parameters] covers supported containers and their bounds. For example, a field of type
 `(P, usize)` can mix a parameter with metadata. Inside `Vec<(P, usize)>`, the tuple itself would need to implement
 `Parameterized<P>`. A derived struct with a named field for each part works in that case.
+
+## Checkpoints
+
+Enable `ryft`'s `checkpoints` feature to use `#[derive(Checkpointable)]`. A model that implements `Parameterized` can
+share a checkpoint with a JSON counter. The following excerpt keeps the model under the standard `state` name so a
+separate inference program can load it on its own.
+
+```rust
+use ryft::{Checkpointable, Parameter};
+
+#[derive(Checkpointable)]
+struct TrainingState<P: Parameter> {
+    #[checkpoint(name = "state")]
+    model: Model<P>,
+
+    #[checkpoint(json)]
+    step: u64,
+}
+```
+
+The derivation generates `checkpointables` for borrowed saves, `into_checkpointables` for background saves and
+`checkpoint_loads` for restoring a `TrainingState`. See [deriving a mixed checkpoint][checkpoints] for a complete
+description of the restore inputs, including how to restore a data loader on each process.
 
 ## Operations
 
@@ -623,9 +647,12 @@ or code that depends on source positions.
 - The [kernel example][kernels] uses `#[kernel]` to square five samples in tiles of two and mask the final store.
 - [`KERNEL_ANALYSIS_SHA256`][kernel-analysis] uses `sources_sha256!` to track changes to the shared kernel analyses for
   private scratch, counted loops and block mappings.
-- The [macro reference][index] documents all seven macros and their supported attributes and inputs.
+- The [macro reference][index] documents the macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
+[checkpoints]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md#deriving-a-mixed-checkpoint
+[derive]: #checkpoints
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
 [gather]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#gathering-inputs-across-devices

@@ -302,7 +302,7 @@ assert_eq!(config["width"], 2);
 assert_eq!(restored.1, Array::scalar(0.5f32)?);
 ```
 
-A grouped load accepts up to twelve requests and returns a tuple in request order. To read just the configuration before
+A tuple groups up to twelve requests and returns values in request order. To read just the configuration before
 building the model, call `context.load_checkpointables(&path, (("config", JsonHandler::default(), ()),))?`. Then pass
 the model structure to `context.load` or `context.load_async`. An empty request tuple `()` checks only finalization and
 readability of the checkpoint record. With a `Checkpointer`, supply a step number for saves and `Some(step)` or `None`
@@ -312,6 +312,60 @@ For a shared batch number alone, use `Context::new(JsonHandler::default())`. Sav
 `serde_json::json!({"next_batch": 42})` or another value that implements `serde::Serialize`. Load with
 `context.load(&path, ())?` to get a `serde_json::Value`. To name this entry `loader` instead of `state`, use
 `Context::without_handler()` and supply a JSON handler in `save_checkpointables`.
+
+### Deriving a Mixed Checkpoint
+
+When the same fields travel together at every step, derive `Checkpointable` to declare their names and handlers once.
+For example, suppose you already have a `Model<P>` and an `Optimizer<P>` that implement `Parameterized<P>`, and a
+`Loader` that implements `StatefulCheckpointable`. The following excerpts save them alongside a step number.
+
+```rust
+use ryft::{Checkpointable, Parameter, Parameterized};
+
+#[derive(Checkpointable)]
+struct TrainingState<P: Parameter> {
+    #[checkpoint(name = "state")]
+    model: Model<P>,
+
+    optimizer: Optimizer<P>,
+
+    #[checkpoint(json)]
+    step: u64,
+
+    #[checkpoint(stateful, per_process)]
+    loader: Loader,
+}
+```
+
+Each field uses its Rust name unless you supply `name`. Keeping the model under `state` lets an inference job continue
+to load just the model with `context.load`. The model and optimizer each use the context's default handler. The JSON
+field must support Serde serialization and owned deserialization. Use `#[checkpoint(stateful)]` without `per_process`
+for a shared cursor.
+
+```rust
+let model = state.model.parameter_types()?;
+let optimizer = state.optimizer.parameter_types()?;
+context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new())?;
+
+let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+let restored = context.load_checkpointables(&path, request)?;
+assert_eq!(restored.step, state.step);
+```
+
+Pass non-JSON inputs in declaration order. Supply an initialized `loader` with the dataset and connections to
+keep. The request takes ownership of it and returns it as `restored.loader` with the saved cursor. Ryft validates all
+names against one checkpoint generation and restores stateful fields last. If a loader fails, earlier external effects
+cannot be undone. Use manual requests to restore into a borrowed loader.
+
+For background work, pass `state.into_checkpointables(&context)` to `save_checkpointables_async` and the same kind of
+request to `load_checkpointables_async`. The values and handlers that move to a worker must be `Send` and `'static`.
+With a `Checkpointer`, build the entries and requests with `checkpointer.context()` and supply a step in place of the
+path. The generated functions clone the default handler when they need it. Use `Context::without_handler()` when
+every field has an explicit handler.
+
+If you depend on `ryft-checkpoints` directly, import `ryft_checkpoints::Checkpointable` and place
+`#[checkpoint(crate = "ryft_checkpoints")]` below the derive. For a renamed `ryft` facade, use
+`#[ryft(crate = "my_ryft")]` instead.
 
 ### Inspecting Metadata
 
@@ -449,7 +503,7 @@ For a model, `ParameterizedHandler::new(parameter_handler, format)` pairs a `Par
 and from host arrays with an `ArrayFormat` that stores those arrays. Pass the resulting handler to `Context::new`.
 
 With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system. The
-`ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
+`ryft-checkpoints` crate enables only `safetensors` by default and uses `ryft-core` and `ryft-macros`.
 
 - `safetensors` supports one file per structure or indexed shards. Without this feature, choose a format explicitly with
   `ParameterizedHandler::new`. You can still use `JsonHandler`, `StatefulHandler` and `Context::without_handler()` with

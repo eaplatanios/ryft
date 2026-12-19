@@ -12,8 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = directory.path().join("layer");
     let context = Context::default();
     let layer = (Array::vector(vec![2.0f32, -1.0])?, Array::scalar(0.5f32)?);
-    let entries = OwnedCheckpointables::new().with("state", context.handler().clone(), layer);
-    let entries = entries.with("config", JsonHandler::default(), serde_json::json!({"width": 2}));
+    let entries = OwnedCheckpointables::new().with("state", context.handler().clone(), layer).with(
+        "config",
+        JsonHandler::default(),
+        serde_json::json!({"width": 2}),
+    );
     context.save_checkpointables_async(&path, entries, SaveOptions::new())?.result(None)?;
 
     let structure = (ArrayType::new_static(DataType::F32, [2]), ArrayType::scalar(DataType::F32));
