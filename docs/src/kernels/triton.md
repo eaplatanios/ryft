@@ -1,3 +1,149 @@
 # Triton
 
-TODO(eaplatanios): Write this.
+This chapter asks whether Triton can compile the `square_samples` kernel from [The Kernel Language](kernel-language.md)
+for a given GPU, chooses compiler options and separates the three things a machine may or may not be able to do with the
+kernel: lower it, compile it and execute it. It assumes The Kernel Language, and its GPU program selects the compiler
+with the binding from [Using Kernels in Programs](using-kernels-in-programs.md#compiling-the-call).
+
+`ryft-triton` translates a verified kernel into Triton IR (TTIR) and passes it to the Triton compiler that is linked
+into Ryft's native XLA archive. That compiler produces NVIDIA PTX or an AMD code object (HSACO) in your process, without
+Python, JAX or a GPU. Each phase has its own requirements:
+
+| Phase       | What happens                            | What it needs                                      |
+|-------------|-----------------------------------------|----------------------------------------------------|
+| Lowering    | Ryft builds a TTIR module               | The `triton` feature on any host                   |
+| Compilation | The native Triton compiler emits PTX    | A native archive that contains the compiler        |
+| Execution   | The CUDA launcher runs the PTX          | A supported GPU and the matching PJRT plugin       |
+
+On Linux, enabling `triton` together with `cuda-13`, `cuda-12` or `rocm-10` selects a GPU archive that contains the
+compiler. The ROCm archive compiles only for AMD. Any other combination, including every build on macOS, links the CPU
+archive, which has no Triton compiler. The first program below ran on an Apple silicon Mac and therefore reaches the end
+of lowering and no further. The second program needs a GPU and ran on a DGX Spark.
+
+## Example
+
+The program builds a report for one set of options, admits `square_samples` for two CUDA targets and then admits a
+kernel that Triton cannot compile. The `cuda` feature enables PTX artifacts and the CUDA launcher. Without `cuda-13` it
+selects no GPU archive, so the program runs on any host that builds the XLA CPU archive.
+
+```toml
+{{#include ../../generated/triton-admission.toml}}
+```
+
+```rust
+{{#include ../../examples/triton/admission.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/triton/admission.rs:kernel}}
+
+{{#include ../../examples/triton/admission.rs:main}}
+```
+
+It prints:
+
+```text
+{{#include ../../examples/triton/admission_output.txt}}
+```
+
+## How Admission Works
+
+_Admission_ checks, before anything is compiled, that a compiler can implement a verified kernel for a target with the
+given options and schedule.
+[`KernelCompiler::admit`](../api/ryft_kernels/compilation/trait.KernelCompiler.html#tymethod.admit) answers that
+question without producing an artifact. Compilation performs the same checks again before calling the native compiler.
+
+### Options and the Report
+
+[`Options`](../api/ryft_triton/kernels/struct.Options.html) holds Triton's own settings. `with_warp_count(8)` requests
+eight warps per program instead of the default four, and accepts only one, two, four or eight. The pipeline depth is a
+[`KernelSchedule`](../api/ryft_kernels/compilation/struct.KernelSchedule.html) setting, shared by all compilers. Triton
+accepts one to eight stages and uses two when none is requested.
+
+The report lists how Triton would treat each request. Both requests are `Applied`. The `layout` and `element_type`
+entries describe the `f32` input and output buffers, which Triton passes as one global pointer each.
+
+Add `.with_buffering_depth(2.try_into()?)` to the schedule and run the program again. The report gains the line
+`buffering_depth: Rejected { requested: "2", reason: "Triton has no buffering-depth override" }`, and admission for
+`12.1` now fails with "invalid Triton configuration: Triton supports at most eight pipeline stages and no
+buffering-depth override". A report never fails. It records what the compiler would ignore or reject, and admission
+refuses the rejected buffering depth.
+
+### Targets
+
+[`Target`](../api/ryft_triton/kernels/enum.Target.html) names a CUDA compute capability or an AMD processor. Triton
+admits CUDA `8.0`, `10.0` and `12.1` and AMD `gfx90a` and `gfx942`, the combinations that Ryft's tests have qualified.
+The `9.0` line shows that a real GPU can still be rejected because Ryft has not qualified its target. The [`ryft-triton`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract) records the
+evidence for each target. Only `12.1` has executed kernels, on a DGX Spark. The AMD code objects have been compiled and
+inspected but not run.
+
+### Supported Operations
+
+The last line comes from `square_doubles`, which squares `F64` samples. The kernel is valid, and the host interpreter
+could run it, but Triton admits only static, unsharded, dense row-major device arrays of `F16`, `BF16`, `F32`, `I32` or
+`U32` as parameters. Admission names the contract it cannot implement, so you can tell that the data type is the problem
+and not the target. The README lists the [array
+operations](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#array-operations) and [windows
+and copies](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#windows-and-copies) that Triton
+admits. When an instruction in the body is the problem, the error also gives its location in your source.
+
+### Lowering, Compilation and Execution
+
+Admission runs its checks in a fixed order. It validates the target, checks the parameters, lowers the body to TTIR,
+checks that the `cuda` feature can hold the artifact and finally asks the linked archive whether it contains a Triton
+compiler for the target. The `12.1` line therefore says more than it seems. Triton accepted the target, the parameters
+and every instruction of `square_samples`, and the program got as far as a TTIR module. Only the last check failed,
+because the CPU archive has no Triton compiler.
+
+[`Compiler::new`](../api/ryft_triton/kernels/compiler/struct.Compiler.html#method.new) reads the versions of the linked
+compiler once and opens no GPU. With a CUDA archive it can run `ptxas --version` for that purpose. The same program on
+Linux with `triton` and `cuda-13` would reach the native compiler. The CUDA 13 archive compiles for NVIDIA targets, and
+with the `rocm` feature also for AMD targets, without either GPU. Compiling PTX establishes that the code generator
+accepts the kernel. It does not establish that the kernel runs or computes the right values, which only execution on the
+device shows.
+
+## Running on a GPU
+
+The second program compiles the kernel for the first CUDA device and runs it there. It needs Linux, a GPU of compute
+capability `8.0`, `10.0` or `12.1`, the CUDA 13 archive and the CUDA 13 PJRT plugin, which `triton,cuda-13` selects.
+For this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1), the CUDA 13 PJRT plugin and the
+CUDA 13.4 runtime libraries. It printed `parameter: f32[5]` twice, once for the samples and once for the squares, and
+then `squares: [4.0, 1.0, 9.0, 16.0, 25.0]`.
+
+```toml
+{{#include ../../generated/triton-run.toml}}
+```
+
+```rust
+{{#include ../../examples/triton/run.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/triton/run.rs:main}}
+```
+
+The program compiles twice, once explicitly and once through the session, so that each phase is visible.
+`kernel.compile` returns a [`CompiledKernel`](../api/ryft_triton/kernels/struct.CompiledKernel.html) that owns the PTX
+and the parameter types in launch order. It touches no device. A
+[`KernelCompilerBinding`](../api/ryft_xla/kernels/staging/struct.KernelCompilerBinding.html) then pairs the same
+compiler, target, options and schedule with
+[`TritonCustomCallAdapter`](../api/ryft_triton/xla/struct.TritonCustomCallAdapter.html), which embeds the PTX in an XLA
+custom call. Selecting the binding for the session makes every kernel call on device arrays use Triton. Calling
+`square_samples(&input)` on the placed samples compiles the kernel and launches it on the GPU, and `copy_to_host` waits
+for the result. In the run on the DGX Spark, the result of the program that XLA executed was the Triton kernel's custom
+call, so the squares that the assertion compares with the interpreter came from the GPU.
+
+The program contains no `unsafe` code. For kernels compiled through a binding, Ryft supplies the CUDA launcher and knows
+the buffer ABI that it generated. An executable restored from bytes or a hand-written custom call is different. It
+requires you to install the CUDA runtime provider yourself, an `unsafe` step whose obligations the [`ryft-triton`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#loading-a-compiled-kernel) describes.
+
+## Further Examples
+
+- The [`ryft-triton` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) compiles a
+  kernel for AMD targets without a GPU, saves a compiler configuration and loads a compiled kernel on another machine.
+- [CUDA](cuda.md) compiles the same kernel with cuTile and runs a precompiled cubin.
+- [Mosaic GPU](mosaic-gpu.md) compiles it for Hopper and Blackwell GPUs through the CUDA plugin.
+- [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) compares schedules with cuTile and saves a
+  compiled kernel for later use. Triton schedules are passed to the binding in the same way.

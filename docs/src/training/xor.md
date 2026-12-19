@@ -133,18 +133,18 @@ These values can change across calls, and taking a capture does not make a value
 The clones let the program keep values that a consuming call or an arithmetic operator takes by value.
 
 ```text
-model, inputs, targets  ──►  loss and gradients  ──►  loss for logging
+model, inputs, targets  ──►  loss and gradients   ──►  loss for logging
                                    │ gradients
                                    ▼
-model, Adam state       ──►  optimizer.update   ──►  next Adam state
+model, Adam state       ──►  optimizer.update    ──►  next Adam state
                                    │ updates
                                    ▼
-model                   ──►  apply_updates      ──►  next model
+model                   ──►  model.apply_updates ──►  next model
 ```
 
 `optimizer.update` returns two values, the updates and the next state, and it changes neither the model nor the old
-state. `apply_updates` is the call that produces the next model. Carry both outputs of the step into the next
-iteration.
+state. The `Optimizable` method `model.apply_updates(updates)` returns the next model. Carry both the model and
+the next state into the following iteration.
 
 ### The First Adam Update
 
@@ -196,7 +196,8 @@ The [XLA program](#xla) differs from the reference one in three places.
   every step.
 
 This program runs eagerly, which means that each XLA operation runs as the loop reaches it. Compiling the whole step
-into one function is the subject of a later guide.
+into one function is the subject of [Compiling a Training
+Step](../compilation/just-in-time-compilation.md#compiling-a-training-step).
 
 ## Further Examples
 
