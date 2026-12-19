@@ -180,3 +180,12 @@
     margin-block: 0.5em 0;
     text-align: center;
 }
+
+/* The line that ends the entry page and names the commit that the site documents. The tool adds it when it stages
+   the book. A commit is 40 characters long, so it may break anywhere on a narrow screen. */
+.guide-revision {
+    margin-block: 3em 0;
+    font-size: 0.85em;
+    opacity: 0.8;
+    overflow-wrap: anywhere;
+}

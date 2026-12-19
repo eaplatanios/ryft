@@ -7,7 +7,10 @@
 //! [`Checkpointables`](crate::Checkpointables). The handler writes `config/metadata`. To use `config/settings.json`
 //! instead, pass just `"settings.json"` to [`JsonHandler::new`].
 
+use std::marker::PhantomData;
+
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::metadata::{read_json, write_json};
@@ -16,7 +19,8 @@ use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 /// Stores a [`Serialize`](trait@Serialize) value as pretty-printed JSON. Only the primary process writes the file.
 /// To read the value as [`serde_json::Value`], use the same file name and pass `()` to [`CheckpointableLoader::load`].
-/// To recover a typed configuration, convert that result with [`serde_json::from_value`].
+/// To read a typed configuration directly, pass [`PhantomData::<T>`](PhantomData) for a [`DeserializeOwned`] type
+/// `T`. This preserves the file name and line number when the stored JSON does not match the requested type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsonHandler {
     /// Name of the JSON file in the checkpointable directory.
@@ -85,6 +89,16 @@ impl CheckpointableLoader<()> for JsonHandler {
     #[inline]
     fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
         let () = input;
+        read_json(&directory.join(&self.filename))
+    }
+}
+
+impl<T: DeserializeOwned> CheckpointableLoader<PhantomData<T>> for JsonHandler {
+    type Output = T;
+
+    #[inline]
+    fn load(&self, directory: &CheckpointPath, input: PhantomData<T>) -> Result<T, CheckpointError> {
+        let _ = input;
         read_json(&directory.join(&self.filename))
     }
 }

@@ -94,6 +94,18 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     ) -> Result<(), CheckpointError>;
 }
 
+impl<T: ?Sized, H: ?Sized + CheckpointableSaver<T>> CheckpointableSaver<T> for &H {
+    #[inline]
+    fn save(
+        &self,
+        directory: &CheckpointPath,
+        checkpointable: &T,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        (*self).save(directory, checkpointable, multiprocessing)
+    }
+}
+
 /// Loads a named value from a checkpoint. Each handler determines what `Input` the caller supplies.
 ///
 /// [`ParameterizedHandler`] takes a parameterized structure of array types. [`JsonHandler`] takes `()` because the
@@ -172,5 +184,14 @@ mod tests {
         assert_eq!(handler.name(), "Handler");
         assert_eq!(handler.finalize(&path), Ok(()));
         assert_eq!(path.join("ready").read(), Ok(b"done".to_vec()));
+    }
+
+    #[test]
+    fn test_checkpointable_saver_save_borrowed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(directory.path());
+        let handler: &dyn CheckpointableSaver<str> = &&JsonHandler::default();
+        assert_eq!(handler.save(&path, "value", &MultiprocessingOptions::default()), Ok(()));
+        assert_eq!(path.join(JsonHandler::DEFAULT_FILENAME).read(), Ok(br#""value""#.to_vec()));
     }
 }
