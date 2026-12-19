@@ -215,7 +215,10 @@ fn main() -> Result<(), Error> {
     let counts = Array::vector(vec![-2i32, 0, 3])?;
     match lower_and_run(&custom, counts, |x| x.abs()) {
         Err(Error::Lowering(error)) => {
-            assert!(matches!(error, LoweringError::UnsupportedOperation { .. }));
+            assert!(matches!(
+                error,
+                LoweringError::UnsupportedOperation { .. }
+            ));
             println!("  error: {error}");
         }
         Err(error) => return Err(error),

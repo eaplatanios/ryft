@@ -36,6 +36,9 @@ ryft = { default-features = false, features = ["optimizers"] }
 
 [dependency-sets.reference-checkpoints]
 ryft = { default-features = false, features = ["checkpoints"] }
+
+[dependency-sets.reference-checkpoints-tempfile]
+ryft = { default-features = false, features = ["checkpoints"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.xla-checkpoints]
@@ -1419,7 +1422,7 @@ dependencies = "reference-training"
 group = "host"
 check = "run"
 expected-output = "optimizers/chaining_output.txt"
-excerpted-in = ["training/optimizers.md"]
+shown-in = ["training/optimizers.md"]
 
 [[cases]]
 id = "optimizers-point-mask"
@@ -1435,7 +1438,7 @@ dependencies = "reference-training"
 group = "host"
 check = "run"
 expected-output = "optimizers/masking_output.txt"
-excerpted-in = ["training/optimizers.md"]
+shown-in = ["training/optimizers.md"]
 
 [[cases]]
 id = "optimizers-point-accumulation"
@@ -1451,7 +1454,7 @@ dependencies = "reference-training"
 group = "host"
 check = "run"
 expected-output = "optimizers/accumulation_output.txt"
-excerpted-in = ["training/optimizers.md"]
+shown-in = ["training/optimizers.md"]
 
 [[cases]]
 id = "training-loop-xla"
@@ -1561,7 +1564,7 @@ dependencies = "reference-training-checkpoints"
 group = "host"
 check = "run"
 expected-output = "checkpointing/round_trip_output.txt"
-excerpted-in = ["training/checkpointing.md"]
+shown-in = ["training/checkpointing.md"]
 
 # Guide cases for Kernels.
 
@@ -2488,7 +2491,7 @@ check = "run"
 id = "checkpoints-example"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2496,7 +2499,7 @@ check = "run"
 id = "checkpoints-saving-by-step"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving by Step", index = 1 }
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2533,7 +2536,7 @@ of = "example-checkpoints-named-values"
 id = "checkpoints-mixed-state"
 owner = "ryft-checkpoints"
 sources = ["readmes/checkpoints.rs:imports", "readmes/checkpoints.rs:state", "readmes/checkpoints.rs:main"]
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2566,7 +2569,7 @@ owner = "ryft-checkpoints"
 markdown.path = "crates/ryft-checkpoints/README.md"
 markdown.heading = "Saving in Stages and Editing a Checkpoint"
 markdown.index = 1
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2823,7 +2826,10 @@ owner = "ryft"
 example = "checkpoints_multi_tier"
 group = "host"
 check = "environment-required"
-environment = "writable mounts at `/mnt/node-a` and `/mnt/node-b` and a durable root at `/mnt/durable`"
+manual = true
+environment = """\
+  writable roots at `/mnt/node-a`, `/mnt/node-b` and `/mnt/durable` with a fresh `experiment-7` run directory under \
+  each root because retention can delete older checkpoints"""
 
 [[cases]]
 id = "example-checkpoints-named-values"

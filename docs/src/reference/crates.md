@@ -18,6 +18,7 @@ entries.
 |---|---|---|
 | None | `ryft-core`, `ryft-macros` and `ryft-kernels` | The crate root, `ryft::core`, `ryft::macros` and `ryft::kernels` |
 | `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
+| `ryft-mlir` and `ryft-pjrt` | The individual low-level bindings, each of which brings in `ryft-xla-sys` | `ryft::mlir` and `ryft::pjrt` |
 | `optimizers` (default) | `ryft-optimizers` | `ryft::optimizers` |
 | `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
 | `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression in `ryft-checkpoints` | `ryft::checkpoints` |
@@ -105,8 +106,9 @@ two check this guide and the macros.
 | [`ryft-macros-tests`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-macros-tests) | `crates/ryft-macros-tests` | Tests for Ryft macros | |
 
 `ryft-macros-tests` has no README. It compiles programs that use the derives and attribute macros against `ryft`,
-including programs that must fail to compile. `ryft-docs` depends on no Ryft crate and no native library. It runs the
-programs of this guide as separate Cargo projects with the dependency entries that each chapter shows.
+including programs that must fail to compile. `ryft-docs` depends on no other Ryft crate. It checks the examples as
+downstream Cargo projects, using the local checkout for Ryft dependencies so it can test changes before publication. The
+published dependency entries pin the corresponding Git commit.
 
 ## How the Crates Depend on Each Other
 

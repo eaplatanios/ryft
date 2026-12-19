@@ -27,10 +27,11 @@ introduction called it in three ways, and each one reaches a different set of cr
   [`MulOperation`](../api/ryft/struct.MulOperation.html) through the context, the context applies that operation's
   differentiation rule, and the numbers are still computed by `Array`. Transforms, their contexts and the rules of the
   built-in operations are all part of `ryft-core`.
-- **`jit` from `ryft-xla`.** The first call to the dispatcher's `execute` method traces `energy` with symbolic values
+- **`jit` from `ryft-xla`.** The first call to the dispatcher's `execute` function traces `energy` with symbolic values
   that record each operation. The result is a _program_, the list of operations that `energy` applied, together with
-  their inputs and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir`, then compiles and runs
-  it through PJRT with `ryft-pjrt`. The eager XLA loop in the XOR tutorial also uses compilation. For each device
+  their inputs and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir` and looks for an
+  executable in the session's compilation cache. On a miss, XLA compiles the program. `ryft-pjrt` provides the PJRT
+  bindings for compilation and execution. The eager XLA loop in the XOR tutorial also uses compilation. For each device
   operation that the loop reaches, the session looks for a cached program for that operation alone and prepares one on a
   miss.
 
@@ -116,11 +117,10 @@ guide that walks through it.
 | Compile a kernel | A [`KernelCompiler`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/src/compilation.rs) for a target. Inside XLA programs, a [`KernelCompilerBinding`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/kernels/staging.rs) and a [`KernelCustomCallAdapter`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/kernels/mod.rs) | Reject an unsupported definition and compare an admitted result with the interpreter. See [Using Kernels in Programs](../kernels/using-kernels-in-programs.md). |
 | Supply native execution | A [`RuntimeProvider`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs) when the execution path needs an additional runtime | Follow the [CUDA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/src/xla/mod.rs) from registration through completion and teardown. See [Custom Calls and Native Code](custom-calls-and-native-code.md). |
 
-Prefer the rows near the top. A Rust function over existing capabilities runs on every backend that provides them,
-and a composite changes a derivative without a new operation. A new operation is a separate contract for each path
-it takes: interpretation on the host, each transform and the lowering of each compiled backend. An operation that
-has some of these rules and not others runs on the paths it covers, and [Writing a Backend](writing-a-backend.md)
-shows how a missing one is reported.
+Start with a Rust function over existing capabilities. A capability lets you call an operation, but a backend can still
+reject a particular case, as [Writing a Backend](writing-a-backend.md#checking-a-backend-against-its-type-rules) shows
+for a maximum. To change a derivative, try a composite. A new primitive needs a rule for each path it supports,
+including interpretation on the host, each transform and lowering on each compiled backend.
 
 The guides teach the public contract and give you a program you can build downstream. The API reference for
 [`Context`](../api/ryft/trait.Context.html), [`Value`](../api/ryft/trait.Value.html) and

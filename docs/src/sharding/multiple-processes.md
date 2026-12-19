@@ -94,10 +94,10 @@ PJRT topology, and the launcher reports `process 0 exit status: 1`.
 
 A _collective_ exchanges values between devices, as in [Manual Parallelism with
 `shard_map`](manual-parallelism-with-shard-map.md). Here the devices belong to different processes. In each process,
-[`shard_map`](../api/ryft/fn.shard_map.html) traces the Rust closure once for the type of a local shard. The manual
-axis `x` spans the two devices. If compilation succeeds, each device runs the traced program on its own shard,
-computes its local sum and calls [`parallel_reduce`](../api/ryft/trait.ParallelReduce.html) along `x`. This collective
-adds the local sums, 3 and 7, and gives both devices the total of 10.
+[`shard_map`](../api/ryft/fn.shard_map.html) traces the Rust closure once for the type of a local shard. The manual axis
+`x` spans the two devices. If compilation succeeds, each device runs the traced program on its own shard, computes its
+local sum and calls [`parallel_reduce`](../api/ryft/trait.ParallelReduce.html) along `x`. This collective adds the local
+sums, 3 and 7, and gives both devices the total of 10.
 
 On the CPU plugin, each process must compile the program for both devices, but its client knows only its own device.
 Compilation fails in both processes before anything runs, with the error at the end of the output. The CPU plugin is

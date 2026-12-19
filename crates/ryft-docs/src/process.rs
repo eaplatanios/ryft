@@ -13,6 +13,8 @@ use std::path::Path;
 #[cfg(not(windows))]
 use std::process::Child;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,9 +39,41 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long to wait for the terminated command before a background thread takes over reaping it.
 const REAP_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// The signal that interrupted the CLI. The signal handler only sets this flag. The thread that owns the child can
+/// then stop its group while it still owns the group identifier.
+#[cfg(unix)]
+static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+
 /// The job owns every process that the command starts, including those that outlive the initial process.
 #[cfg(windows)]
 type Child = Box<dyn ChildWrapper>;
+
+/// Defers interruption while the CLI can have a command in a separate process group. The preview server restores
+/// normal signal handling before accepting connections, when it no longer starts any commands.
+#[cfg(unix)]
+pub(crate) fn defer_interrupts(defer: bool) -> Result<(), Error> {
+    extern "C" fn interrupt(signal: libc::c_int) {
+        INTERRUPT.store(signal, Ordering::Relaxed);
+    }
+
+    let handler = if defer { interrupt as *const () as libc::sighandler_t } else { libc::SIG_DFL };
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: The standalone CLI owns these dispositions. The handler has the C signal ABI, runs for the life of
+        // the process and performs only a lock-free atomic store.
+        if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+            let error = io::Error::last_os_error();
+            return Err(Error::check(format!("could not configure signal `{signal}`: {error}")));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the conventional shell status for an interrupted command once the command has been cleaned up.
+#[cfg(unix)]
+pub(crate) fn interrupted_status() -> Option<u8> {
+    let signal = INTERRUPT.load(Ordering::Relaxed);
+    (signal != 0).then_some(128 + signal as u8)
+}
 
 /// The wall time and peak memory of one command, as written to the `--report` file.
 #[derive(Serialize)]
@@ -69,6 +103,11 @@ pub(crate) fn run(
     timeout: Duration,
     measurements: Option<(&mut Vec<Measurement>, &str)>,
 ) -> Result<(i32, String, String), Error> {
+    #[cfg(unix)]
+    if interrupted_status().is_some() {
+        return Err(Error::check("interrupted before starting the next command"));
+    }
+
     let description = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|part| part.to_string_lossy().into_owned())
@@ -178,10 +217,11 @@ fn collect(
     let mut output = [String::new(), String::new()];
     let mut last_sample: Option<Instant> = None;
     loop {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+        #[cfg(unix)]
+        if interrupted_status().is_some() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+
         // Finish every fallible read before reaping the child. After a successful wait, the group identifier could
         // already name another command.
         for (reader, text) in readers.iter_mut().zip(&mut output) {
@@ -189,11 +229,16 @@ fn collect(
                 *text = reader.take().unwrap().join().map_err(|_| io::Error::other("output reader panicked"))??;
             }
         }
-        if readers.iter().all(Option::is_none)
-            && let Some(status) = child.try_wait()?
-        {
+        if readers.iter().all(Option::is_none) && let Some(status) = finish(child)? {
             let [stdout, stderr] = output;
             return Ok((status.code().unwrap_or(-1), stdout, stderr));
+        }
+
+        // Check for completed work first. The last poll or memory sample can consume the remaining time even when
+        // the child and both readers finished in time.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
 
         if let Some(peak) = peak.as_deref_mut()
@@ -205,6 +250,28 @@ fn collect(
         }
         thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
     }
+}
+
+/// Reaps a command once it has exited and both pipes have closed. A background worker can close both pipes and keep
+/// running. On macOS and Linux, observe the exit without reaping the leader so the group is still ours to stop.
+/// On Windows the job wrapper checks all members in `try_wait`.
+fn finish(child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: Zero initializes the PID field if this platform leaves the output untouched for a running child.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: The child has not been reaped and the output points to one writable signal information record.
+        if unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, flags) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: After a successful wait for a child exit, the PID is the reported child or zero for no exit.
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(None);
+        }
+        stop_group(child)?;
+    }
+    child.try_wait()
 }
 
 /// Reads one pipe under the command's deadline. Polling lets the reader stop even if a writer leaves the Unix process
@@ -248,27 +315,28 @@ fn read_all(
     }
 }
 
+/// Stops the command's process group before the leader can be reaped and its identifier reused.
+#[cfg(unix)]
+fn stop_group(child: &Child) -> io::Result<()> {
+    let group = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: The child started its own group with `process_group(0)` and has not been reaped.
+    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 /// Stops the command and its descendants, and bounds the time the caller spends reaping the child.
 fn stop(mut child: Child) -> io::Result<()> {
     #[cfg(unix)]
-    let result = {
-        let group = libc::pid_t::try_from(child.id()).unwrap();
-        // SAFETY: The child started its own group with `process_group(0)` and has not been reaped.
-        if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
-            Ok(())
-        } else {
-            let error = io::Error::last_os_error();
-            // The leader can have exited just as the timeout expired. A group with no live members needs no signal.
-            match error.raw_os_error() {
-                Some(libc::ESRCH) => Ok(()),
-                // Still stop and reap the child if the group signal failed.
-                _ => match child.kill() {
-                    Ok(()) => Err(error),
-                    Err(fallback) => Err(io::Error::other(format!("group signal failed ({error}), child: {fallback}"))),
-                },
-            }
-        }
-    };
+    let result = stop_group(&child).map_err(|error| match child.kill() {
+        Ok(()) => error,
+        Err(fallback) => io::Error::other(format!("group signal failed ({error}), child: {fallback}")),
+    });
     #[cfg(windows)]
     let result = child.start_kill();
     #[cfg(not(any(unix, windows)))]

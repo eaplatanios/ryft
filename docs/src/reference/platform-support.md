@@ -7,7 +7,7 @@ programs, and what each run showed. Each test has one of four outcomes.
   own log shows that it ran on the stated platform and devices.
 - **failed**: such a run did not complete or did not pass its assertions.
 - **untested**: the runs listed on this page do not establish the outcome.
-- **unsupported**: Ryft refuses the combination by design, and the cell names the diagnostic or the limitation.
+- **unsupported**: Ryft lacks this capability or rejects the combination by design.
 
 A skipped test, a test count of zero or a fallback to another code path does not count as a pass. That matters for
 XLA, because `Session::new()` uses the CPU without an error when an accelerator plugin fails to load. A Cargo feature,
@@ -59,11 +59,11 @@ compile the collective for both devices. "Prints and assertions" are the host ca
 Optimization](../xla/profile-guided-optimization.md).
 
 No run on ROCm, TPU, Neuron, Metal, MPS, Windows or Linux `x86_64` is available for this page. The DGX Spark has one
-GPU, so nothing that needs two GPUs ran: sharding across GPUs, the two GPU collectives of `ryft-cuda` and the GPU
-version of [Multiple Processes](../sharding/multiple-processes.md). The program of [Buffers and Data
-Transfers](../arrays/buffers-and-data-transfers.md) copies an array to a second device. Its first run on the GB10
-failed with `index out of bounds: the len is 1 but the index is 1`. The program now uses the first device when there
-is no second one, and its second run passed, with every array on device 0 (S8).
+GPU, so sharding across GPUs, the two-GPU collectives of `ryft-cuda` and the GPU version of [Multiple
+Processes](../sharding/multiple-processes.md) remain untested. The first run of [Buffers and Data
+Transfers](../arrays/buffers-and-data-transfers.md) on the GB10 failed with `index out of bounds: the len is 1 but the
+index is 1`. On its second run, the program selected device 0 when no second device was available. This checked the
+single-device path only (S8).
 
 The guide shows the CPU outputs. On the GB10, three XLA examples gave different numbers (S8). [A Complete Training
 Loop](../training/complete-training-loop.md) passed its assertions with different losses and predictions.
@@ -109,18 +109,21 @@ devices.
 compiles the kernel when the program first runs, so native compilation and launch share one piece of evidence. For an
 XLA launch to count, the optimized program must contain the kernel and the result must match the interpreter. A
 derivative computed by a pure fallback, as in [Using Kernels in Programs](../kernels/using-kernels-in-programs.md),
-leaves the kernel untested.
+executes no kernel. That example checks the kernel separately with the host interpreter.
 
 ## Evidence
 
 The Mac runs used commit `b56865788`. The DGX Spark runs used four commits, `34340a913` for the first runs, then
 `2daf8f07d` and `b56865788`, and `702f45c11` for the last runs, among them the second run of `session-platform` in S2
 and the suites in S9. Every run had uncommitted changes in the working tree, and all of them took place on 2026-12-19
-(UTC). Both machines used Rust 1.100.1 and the XLA revision `81e0dbf11b26` that `ryft-xla-sys` pins. A change to the
-implementation, a native archive, a plugin, a driver or a compiler invalidates the affected cells.
+(UTC). Both machines used Rust 1.100.1 and XLA revision `81e0dbf11b26`. The reported outputs and assertions refer to the
+versions of the programs at the time of those runs. For example, the current bundle program also restores the compiler
+binding from disk, a step the Spark run in S4 did not exercise. Recheck the affected cells after changing Ryft, a native
+archive, a plugin, a driver or a compiler.
 
 The Mac is an Apple M5 Max with macOS 27.2. It linked `ryft-xla-sys-macos-arm64-cpu.tar.gz` with the SHA-256 digest
-`4a0c8bfc…9316c` that the build script records. Its runs used the guide's own checker from a checkout, for example:
+`4a0c8bfc…9316c` that the build script records. To run the compiled energy example from M2, use the guide checker from
+the repository root.
 
 ```sh
 cargo run --locked -p ryft-docs -- check xla-cpu --case energy-compiled
@@ -133,16 +136,24 @@ with the CUDA 13.4 runtime, cuDNN 9.29 and NCCL 2.32.7 from NVIDIA's Python pack
 reported `NVIDIA GB10, Compute Capability 12.1a` with runtime 13.4.0. cuTile used `tileiras` 13.3.36 through
 `RYFT_CUTILE_TILEIRAS`.
 
-The Spark runs used a copy of each CPU program with the `ryft` features changed to `cuda-13` and `xla` to run it on
-CUDA. For device cases, use `--run-environment-required` with `--case` and the case name. Two cases in S4 require manual
-steps. [Loading a precompiled kernel](../kernels/cuda.md#loading-and-running-a-precompiled-kernel) needs the files from
-the preceding compilation. The [Cargo example](../kernels/cuda.md#further-examples) needs a CUDA plugin feature in
-addition to `cutile`.
+For S2 and S8, the Spark runs used copies of CPU programs with the `ryft` features changed to `cuda-13` and `xla`.
+Running the original cases with `check xla-cpu` checks the CPU versions. For cases that already require CUDA, request
+execution explicitly. For example, on Linux with a supported NVIDIA GPU and the CUDA 13 PJRT plugin, run the memory
+example from S7 with this command from the repository root.
+
+```sh
+cargo run --locked -p ryft-docs -- check xla-cpu \
+    --case memory-cuda --run-environment-required
+```
+
+Two cases in S4 require manual steps. [Loading a precompiled
+kernel](../kernels/cuda.md#loading-and-running-a-precompiled-kernel) needs the files from the preceding compilation. The
+[Cargo example](../kernels/cuda.md#further-examples) needs a CUDA plugin feature in addition to `cutile`.
 
 | Label | Runs | What the output shows |
 |---|---|---|
-| M1 | Mac, `check host`: `energy-eager`, `xor-reference`, `square-samples` | The eager energy and gradient, the trained XOR predictions and the interpreted kernel match their expected output. |
-| M2 | Mac, `check xla-cpu`: `session-platform`, `eager-dispatch`, `energy-compiled` | `platform = cpu` with four CPU devices. Eager and compiled calls compute the same energy, `[256.0]`, and the compiled function misses once and hits 99 times. |
+| M1 | Mac, `check host`: `energy-eager`, `xor-reference`, `square-samples` | The eager energy, gradient and trained XOR predictions match their expected output. The interpreted kernel passes its assertion on all five squares. |
+| M2 | Mac, `check xla-cpu`: `session-platform`, `eager-dispatch`, `energy-compiled` | `platform = cpu` with four CPU devices. In `eager-dispatch`, eager and compiled calls compute the same energy, `[256.0]`, and the dispatcher misses once and hits 99 times. In `energy-compiled`, the two energies are `[13.0]` and `[9.0]`. |
 | M3 | Mac, `check xla-cpu`: `sharding-meshes` | A 4x2 array placed, resharded and constrained across the four CPU devices, with the shard of each device and the column sums `[12.0, 16.0]`. |
 | M4 | Mac, `check xla-cpu`: `processes-collective` | Two processes join one job and place their shards. Compiling the collective fails in both with `device … is not visible to the compilation target`, because the CPU plugin compiles only for the devices of its own process. |
 | M5 | Mac, `check xla-cpu`: `debugging-effects` | Prints in eager and compiled calls, and the failed assertion `the energy must stay below 100`. |
@@ -162,7 +173,7 @@ The following sources document limitations and CI coverage for combinations with
 
 | Label | Source |
 |---|---|
-| A1 | The Reference backend computes on the host. It traces and interprets programs but has no compiler, devices or profiler. |
+| A1 | The Reference backend traces and interprets programs on the host. Its [`shard_map` interpreter](../api/ryft/operations/sharding/shard_map/index.html) emulates shards on the host. It has no compiler, placement across physical devices or profiler. |
 | A2 | The Metal and MPS plugins lack the foreign function interface that host callbacks need. See [Debugging](../xla/debugging.md#the-boundary-of-host-interaction). |
 | A3 | Ryft admits ordered prints on CPU, CUDA and ROCm. On other platforms such a program fails with `RuntimeError::UnsupportedPlatform` unless the session admits the platform explicitly. |
 | A4 | The MPS plugin has one device and no Shardy dialect, so Ryft compiles without sharding information and rejects `shard_map`, as [`Platform::Mps`](../api/ryft_xla/sessions/platforms/enum.Platform.html#variant.Mps) states. |

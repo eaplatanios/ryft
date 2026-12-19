@@ -174,9 +174,9 @@ driver and launches it on device buffers that it borrows from XLA. Ryft cannot i
 
 `new` checks what it can before loading the cubin. It requires a dense, unsharded input on one CUDA device and compares
 the cubin's architecture with the device's compute capability. `submit` launches the kernel on a private stream and
-`r#await` waits for it. The output retains its own storage, so you can release the binding before copying the squares
-to the host. Calling `shutdown` returns cleanup errors directly. If you let the binding drop, the destructor records
-any failures for [`Error::take_cleanup_errors`](../api/ryft_cuda/errors/enum.Error.html#method.take_cleanup_errors).
+`r#await` waits for it. The output retains its own storage, so you can release the binding before copying the squares to
+the host. Calling `shutdown` returns cleanup errors directly. If you let the binding drop, the destructor records any
+failures for [`Error::take_cleanup_errors`](../api/ryft_cuda/errors/enum.Error.html#method.take_cleanup_errors).
 
 `CuTileBinding` runs one standalone kernel between XLA programs. To use a cuTile kernel inside a traced program, bind
 the compiler to the compilation with `KernelCompilerBinding` and `CuTileCustomCallAdapter`, as

@@ -181,13 +181,13 @@ runs during a launch or that cleanup.
 
 ## Further Examples
 
-- The tests of
-  [`ryft-xla/src/sessions/runtimes.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs)
-  write providers whose extensions pass state to a handler through `prepare` and user data.
-- The tests of
-  [`ryft-xla/src/operations/custom_call.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/operations/custom_call.rs)
-  read attributes in a handler.
+- The tests of [`ryft-xla/src/sessions/runtimes.rs`][runtime-tests] write providers whose extensions pass state to a
+  handler through `prepare` and user data.
+- The tests of [`ryft-xla/src/operations/custom_call.rs`][call-tests] read attributes in a handler.
 - [Lowering Rules and Runtime Extensions](lowering-rules-and-runtime-extensions.md) changes the StableHLO of an
   operation when no native code is needed.
 - [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) calls compiled kernels, whose bindings supply
   their runtime providers.
+
+[runtime-tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs
+[call-tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/operations/custom_call.rs

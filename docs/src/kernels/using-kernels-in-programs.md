@@ -196,10 +196,10 @@ printed next, contains no `kernel_call` at all. Both the value `%2` and the tang
 the tangent is $x \, dx + x \, dx = 2 x \, dx$. That is why this derivative runs on the CPU and prints the squares and
 the tangent $2x = (-4, 2, 6, -8, 10)$ for $dx = 1$.
 
-Try changing `tile * tile` to `tile + tile` in `square_samples`. The printed value and tangent stay the same because
-the derivative uses only the fallback. The next assertion calls `square_samples(&samples)` separately in the host
-interpreter and fails. For the first sample, the fallback returns 4 while the modified kernel returns $-4$. Restore
-`tile * tile` to reach the explicit rule.
+Try changing `tile * tile` to `tile + tile` in `square_samples`. The printed value and tangent stay the same because the
+derivative uses only the fallback. The next assertion fails because it calls `square_samples(&samples)` in the host
+interpreter. For the first sample, the fallback returns 4 while the modified kernel returns $-4$. Restore `tile * tile`
+to reach the explicit rule.
 
 This comparison checks that the fallback agrees with the interpreted kernel on these inputs. To catch a compiler that
 generates incorrect device code, also run the kernel on the GPU. The cuTile program above compares the average power.

@@ -171,8 +171,11 @@ In the [first example](#example), change the input axis of the first call to `ba
 for `Axis(1)` and the input type, a vector of four `F32` values.
 
 A vector has only axis 0. Change the input axis back to `BatchAxis::new(0)`, or try `BatchAxis::new(-1)` to address the
-last axis. Both give the original step counts. A rank-0 input has no axis to map, so use `BatchAxis::replicated()` to
-share it across the batch.
+last axis. Both give the original step counts.
+
+A rank-0 input has no axis to map. Use `BatchAxis::replicated()` to share a scalar across the batch. If every input is
+replicated, Ryft cannot infer the batch size. Supply the size in the last argument to `batch` or the call fails with
+`BatchingError::EmptyBatch`.
 
 `batch` also rejects inputs whose mapped leaves disagree on the number of batch items, as the
 [Quickstart](../getting-started/quickstart.md) shows, and a replicated output that the function computes as mapped, as

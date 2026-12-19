@@ -118,8 +118,9 @@ Arrays](../arrays/creating-arrays.md).
 **Discharge.** Rewriting every reference of a program as explicit values. See [Transforms and
 References](../references/transforms-and-references.md).
 
-**Dispatcher.** What `jit` returns, a value that compiles a function on demand and keeps the versions it compiled for
-reuse. See [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
+**Dispatcher.** The value that `jit` returns. On `execute` it looks up a specialization for the inputs. On a miss it
+traces and lowers the function, then requests an executable from the session's compilation cache. See [Just-In-Time
+Compilation](../compilation/just-in-time-compilation.md).
 
 **Domain.** The types, values, constants and operations a program can use. For example, `SignalContext` implements
 [`Domain`](../api/ryft/trait.Domain.html) to select `ArrayType`, `Signal` for both values and constants, and
@@ -309,8 +310,8 @@ data type and its shape, as in `f32[4, 3]`. See [Creating Arrays](../arrays/crea
 **Sharding.** How each dimension of an array is split over the axes of a mesh. See [Meshes and Sharded
 Arrays](../sharding/meshes-and-sharded-arrays.md).
 
-**Specialization.** A version of a function that a dispatcher compiled for one specialization key, which combines the
-static input, the structure of the dynamic input and the type and placement of each array. See [Just-In-Time
+**Specialization.** A version of a function for one specialization key. The key combines the static input, the structure
+of the dynamic input and the type and placement of each array. See [Just-In-Time
 Compilation](../compilation/just-in-time-compilation.md).
 
 **Staged function.** A function traced into a program for one input type and not yet compiled. Staging is the step that

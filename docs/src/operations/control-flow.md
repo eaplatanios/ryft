@@ -72,10 +72,13 @@ return the same structure of array types. When the call runs, only the branch th
 Differentiation follows the same branch, so the gradient at $-4$ is the slope of the line and the gradient at $4$ is
 $1 / (2 \sqrt{4})$.
 
-Try making the false branch constant in the Reference program. In `extended_sqrt`, replace `|x| tangent_line(&x)` with
-`|x| ryft::ZeroLike::zero_like(&x)`. The eager gradient currently fails with a `MalformedProgram` error saying that
-linearization produced a known tangent output. Restore `|x| tangent_line(&x)` to run the remaining comparisons. This
-guide has not checked that failure on XLA.
+Try making the false branch constant. In `extended_sqrt`, replace `|x| tangent_line(&x)` with
+`|x| ryft::ZeroLike::zero_like(&x)`. At $-4$ the value and the derivative should now both be zero. On Reference the
+eager gradient currently fails. The `MalformedProgram` error says linearization produced a known tangent output.
+
+On XLA with a CPU, both the scalar and batched gradients work. Change the expected gradient in the **last** assertion,
+for the batched condition, to `vec![0.0, 0.25]`. Leave the guarded `select` assertion unchanged because that function
+still uses the tangent line. Restore `|x| tangent_line(&x)` and the original assertion for the comparisons below.
 
 The branch functions receive tracers, so `extended_sqrt` names two bounds. `V: ArrayOperations + Condition` lets the
 function compare and branch on its input, and the bound on `Tracer<NestedTracingContext<V::Domain>>` lets the branches

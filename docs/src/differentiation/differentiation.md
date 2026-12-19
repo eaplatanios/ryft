@@ -207,9 +207,10 @@ if you want the gradient of their sum.
 
 [non-scalar]: ../api/ryft/enum.DifferentiationError.html#variant.NonScalarGradientOutput
 
-For a function with several outputs, call `vjp` and apply the pullback to an array with the shape of the output, which
-weights each output element, or call `jvp` with a direction. To get every partial derivative of every output, see
-[Jacobians and Hessians](jacobians-and-hessians.md).
+For a vector output, call `vjp` and apply the pullback to a vector with one weight per output element. If the function
+returns several arrays, pass a matching structure of cotangents, one array per output array. To push an input direction
+forward instead, call `jvp`. To get every partial derivative of every output, see [Jacobians and
+Hessians](jacobians-and-hessians.md).
 
 ## Further Examples
 

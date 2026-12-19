@@ -138,9 +138,9 @@ Compare the count immediately after tracing with the count after replay on the s
 {{#include ../../examples/backend/replay_output.txt}}
 ```
 
-[`trace`](../api/ryft/fn.trace.html) calls `energy` with symbolic values. The tracing context records each operation
-in a _program_, so the count in `SignalContext` stays at 0. The program holds the multiplication and the sum, with the types that
-their type rules computed. `interpret_in_context` replays that program through `SignalContext`, binding each
+[`trace`](../api/ryft/fn.trace.html) calls `energy` with symbolic values. The tracing context records each operation in
+a _program_, so the count in `SignalContext` stays at 0. The program holds the multiplication and the sum, with the
+types that their type rules computed. `interpret_in_context` replays that program through `SignalContext`, binding each
 instruction in turn. The count reaches 2, and the energy of $(1, 2, 2)$ is 9, the same as on `Array`.
 
 ## A Missing Capability

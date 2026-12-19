@@ -69,6 +69,9 @@ pub(crate) struct Repository {
     /// The root directory of the checkout.
     root: PathBuf,
 
+    /// How long a Cargo metadata or Git query may run, including output collection.
+    command_timeout: Duration,
+
     /// The cached result of [`Repository::metadata`].
     metadata: OnceLock<Metadata>,
 
@@ -94,6 +97,7 @@ impl Repository {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self {
             root,
+            command_timeout: COMMAND_TIMEOUT,
             metadata: OnceLock::new(),
             revision: OnceLock::new(),
             dirty: OnceLock::new(),
@@ -129,7 +133,7 @@ impl Repository {
         }
         let mut command = Command::new("cargo");
         command.args(["metadata", "--locked", "--no-deps", "--format-version", "1"]).current_dir(&self.root);
-        let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+        let (code, stdout, stderr) = run(&mut command, self.command_timeout, None)?;
         if code != 0 {
             return Err(Error::check(format!("`cargo metadata` failed:\n{stderr}")));
         }
@@ -144,7 +148,7 @@ impl Repository {
         }
         let mut command = Command::new("git");
         command.args(["rev-parse", "HEAD"]).current_dir(&self.root);
-        let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+        let (code, stdout, stderr) = run(&mut command, self.command_timeout, None)?;
         if code != 0 {
             return Err(Error::check(format!("`git rev-parse HEAD` failed:\n{stderr}")));
         }
@@ -159,7 +163,7 @@ impl Repository {
         }
         let mut command = Command::new("git");
         command.args(["status", "--porcelain"]).current_dir(&self.root);
-        let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+        let (code, stdout, stderr) = run(&mut command, self.command_timeout, None)?;
         if code != 0 {
             return Err(Error::check(format!("`git status` failed:\n{stderr}")));
         }
@@ -410,7 +414,7 @@ pub(crate) struct Options {
     /// The Cargo install root that holds the pinned mdBook tools.
     tools: PathBuf,
 
-    /// The time allowed for each Cargo command.
+    /// The time allowed for each external command.
     timeout: Duration,
 
     /// Whether `build` also adds the Pages API reference to the site.
@@ -467,7 +471,7 @@ options (a command ignores the options that it does not read):
   --case <id>             select a case in the requested group (repeatable, skips doctests)
   --work-dir <path>       directory outside the repository for staged sources, builds and the site
   --tools <path>          Cargo install root that holds the pinned mdBook tools
-  --timeout <seconds>     seconds allowed for each Cargo command (default 600)
+  --timeout <seconds>     seconds per external command, including output collection (default 600)
   --api                   also add the Pages API reference under api/, from `check api` or a build of its own
   --publish               build the site that `main` publishes, with `--api` and without unpublished chapters
   --allow-dirty           let `--publish` and `check install` accept a working tree that differs from `HEAD`
@@ -619,7 +623,7 @@ environment:
         &self.tools
     }
 
-    /// Returns the timeout of each Cargo command.
+    /// Returns the timeout of each external command.
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -871,7 +875,7 @@ fn main() -> ExitCode {
 
     // The repository root is two levels above this crate's manifest.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-    let repository = Repository::new(root);
+    let mut repository = Repository::new(root);
     let options = match Options::parse(&repository, std::env::args().skip(1)) {
         Ok(Some(options)) => options,
         Ok(None) => {
@@ -886,6 +890,13 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(unix)]
+    if let Err(error) = process::defer_interrupts(true) {
+        eprintln!("FAILED: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    repository.command_timeout = options.timeout();
     let result = match options.command {
         Subcommand::Check(CheckTarget::Group(group)) => consumers::check_group(&repository, &options, group),
         Subcommand::Check(CheckTarget::Api) => api::check(&repository, &options),
@@ -896,6 +907,13 @@ fn main() -> ExitCode {
         Subcommand::Assemble => consumers::assemble(&repository, &options),
         Subcommand::Tools => book::validate_tools(&options),
     };
+    #[cfg(unix)]
+    if let Some(status) = process::interrupted_status() {
+        if let Err(error) = result {
+            eprintln!("interrupted: {error}");
+        }
+        return ExitCode::from(status);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

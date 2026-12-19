@@ -1598,8 +1598,8 @@ fn index_page(
          <p id=\"revision\">This reference documents commit \
          <a href=\"{url}/commit/{commit}\"><code>{commit}</code></a> of Ryft, built with Rust \
          {toolchain}.{changes}</p>\n\
-         <p>{contents} Start with <a href=\"{facade}/index.html\"><code>{facade}</code></a>, the facade that the \
-         programs of <a href=\"{guide}\">the Ryft guide</a> import.</p>\n\
+         <p>{contents} Start with <a href=\"{facade}/index.html\"><code>{facade}</code></a>, the facade used by most \
+         programs in <a href=\"{guide}\">the Ryft guide</a>.</p>\n\
          <h2 id=\"crates\">Crates</h2>\n\
          <p>Each crate is documented with the features listed beside it, which are the ones that Cargo enabled in \
          this build. An item behind any other feature does not appear.</p>\n\

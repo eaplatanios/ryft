@@ -25,8 +25,8 @@ At $x = 2$ they are $4/5 = 0.8$, $-6/25 = -0.24$ and $8/125 = 0.064$.
 ```
 
 The second function is `distance` from [Differentiation](differentiation.md), which compares a signal with a reference
-signal. This time the reference is the value to differentiate, and it is shared by two signals, $(-2, 0, 3)$ and
-$(1, 2, 2)$. With $d = x - r$ and $E = \sum_i d_i^2$, the gradient with respect to the reference is $-2d / (1 + E)$.
+signal. This time we differentiate with respect to the reference $r = (-1, 0, 1)$. Two signals share this reference,
+$(-2, 0, 3)$ and $(1, 2, 2)$. With $d = x - r$ and $E = \sum_i d_i^2$, the gradient is $-2d / (1 + E)$.
 That is $(1/3, 0, -2/3)$ for the first signal, where $E = 5$, and $(-0.4, -0.4, -0.2)$ for the second, where
 $d = (2, 2, 1)$ and $E = 9$.
 
@@ -84,16 +84,16 @@ eagerly, one operation at a time.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends:
+Run `cargo run` on either backend. Average the first entries of the two gradients, $1/3$ and $-0.4$, and compare the
+result with the first entry on the last line.
 
 ```text
 {{#include ../../examples/nested/output.txt}}
 ```
 
-The three derivatives match $f'(2)$, $f''(2)$ and $f'''(2)$ within $10^{-6}$, which the program asserts. The six
-elements of the per signal gradients are the two rows computed above, one per signal, and the gradient of the mean is
-the average of those two rows. The `-0.0000` is a negative zero, which the negation in $-2d$ produces from a zero
-difference.
+The three derivatives match $f'(2)$, $f''(2)$ and $f'''(2)$ within $10^{-6}$, which the program asserts. The line
+labeled `per signal` contains the two rows computed above. The first entry of their average is $-1/30 \approx -0.0333$.
+The `-0.0000` is a negative zero, which the negation in $-2d$ produces from a zero difference.
 
 ## How Nested Transforms Work
 
@@ -166,10 +166,10 @@ Use [`execute`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDis
 concrete arrays and [`call`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.call)
 to compose with a transform. XLA binds the call in the session's array IR context, whose values can represent dimensions
 and references as well as arrays. An XLA array is a view of one of those values.
-[`differentiate_in_parent_at`](../api/ryft/fn.differentiate_in_parent_at.html) differentiates in that parent context
-while the closure still receives and returns arrays. It offers the same terminal functions as `differentiate_at`,
-without captures or auxiliary output. [`batch_in_parent`](../api/ryft/fn.batch_in_parent.html) is its counterpart for
-batching.
+[`differentiate_in_parent_at`](../api/ryft/fn.differentiate_in_parent_at.html) differentiates in that parent context,
+where Ryft knows how to differentiate the call operation. The closure receives an array view of the tracer, and the
+gradient comes back as an XLA array. The builder offers the same terminal functions as `differentiate_at`, without
+captures or auxiliary output. [`batch_in_parent`](../api/ryft/fn.batch_in_parent.html) is its counterpart for batching.
 
 To reproduce a type error, replace the XLA program's `main` above with this excerpt and remove the unused
 `differentiate_in_parent_at` import.

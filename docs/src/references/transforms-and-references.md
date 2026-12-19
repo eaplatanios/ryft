@@ -90,8 +90,8 @@ stacked input is `values`. The body adds the current element to `total` and retu
 carry.
 
 Why return the same handle? Try replacing `Ok((total, sum))` with `Ok((sum.reference_new()?, sum))`. The stored number
-is the same, but the new reference names a different allocation. The scan rejects the change because it can no longer
-identify carry 0 with the reference that entered the loop.
+is the same, but the new reference names a different allocation. Ryft rejects the change because it can no longer
+identify carry 0 with the reference that entered the loop. Look for "the loop state has no fixed point" in the error.
 
 The running sums `[1, 3, 6]` are the stacked output. The example discards the handle that `scan` returns as its final
 carry. It can still read the final total through `total` because that handle names the same allocation. If you tried

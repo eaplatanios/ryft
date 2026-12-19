@@ -21,7 +21,7 @@ use crate::inventory::{
     Case, Check, EXAMPLE_PACKAGE, Group, Inventory, WORKSPACE_CODE_WIDTH, example_required_features,
 };
 use crate::markdown::columns;
-use crate::process::{COMMAND_TIMEOUT, Measurement, run, tail};
+use crate::process::{Measurement, run, tail};
 use crate::{Error, Metadata, Options, Repository, normalize_line_endings, remove_tree};
 
 /// Packages that a reference consumer must never pull in, because they build or load the native XLA stack.
@@ -401,7 +401,7 @@ fn workspace_target(work: &Path, group: Group) -> PathBuf {
 /// Requires that the program of `case` in `project` is formatted with the workspace rustfmt settings at the width of
 /// its code blocks, and that no line exceeds that width, including lines of comments and string literals. The program
 /// of a case with a `rustfmt-exemption` must fail rustfmt instead, so that the exemption does not outlive the defect.
-fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Result<(), Error> {
+fn validate_format(repository: &Repository, options: &Options, case: &Case, project: &Path) -> Result<(), Error> {
     let width = case.code_width();
     let mut command = Command::new("rustfmt");
     command
@@ -413,7 +413,7 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
     }
     command.arg(project.join("src").join(source_file(case)));
     repository.apply_toolchain(&mut command)?;
-    let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+    let (code, stdout, stderr) = run(&mut command, options.timeout(), None)?;
     if let Some(reason) = case.rustfmt_exemption() {
         if code == 0 {
             return Err(Error::check(format!(
@@ -487,7 +487,7 @@ fn validate_case(
     } else {
         let source = Source::Checkout(repository.metadata()?);
         let project = materialize(inventory, case, source, &work.join("consumers"))?;
-        validate_format(repository, case, &project)?;
+        validate_format(repository, options, case, &project)?;
 
         // Cases in one group share compiled dependencies. The two groups have different native inputs.
         (project, work.join("target").join(group.name()))
