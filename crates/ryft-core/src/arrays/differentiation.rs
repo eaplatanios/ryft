@@ -727,9 +727,13 @@ impl<A: Value<Type = ArrayType>> ArrayOperation<A> {
                     return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
                 };
                 let output_shape = output_type.shape();
+
+                // A `select` mask has no tangent. When both branches already have the result shape, the primal and
+                // tangent selections can broadcast the same compact mask without saving a result-sized residual.
+                let values = if matches!(operation, Self::Select(_)) { &input_types[1..] } else { &input_types };
                 let replicated = if output_type.tangent()?.is_zero_space()
                     || output_shape.dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_)))
-                    || input_types.iter().all(|input_type| input_type.shape() == output_shape)
+                    || values.iter().all(|input_type| input_type.shape() == output_shape)
                 {
                     None
                 } else {

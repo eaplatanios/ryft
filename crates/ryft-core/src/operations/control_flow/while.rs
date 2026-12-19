@@ -46,7 +46,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, DataType, MAX_DIMENSION_EXTENT,
-    ShardableType, Sharding,
+    Shape, ShardableType, Sharding,
 };
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy,
@@ -2571,25 +2571,29 @@ where
                             next_state.push(candidate.clone());
                             continue;
                         };
-                        // The Boolean mask carries no tangent, so it first takes the manual variation of the state
-                        // element that it selects through staged transitions. It then broadcasts to the state element's
-                        // shape with its own sharding extended over the trailing axes, so that the selection is per
-                        // predicate item. A state element already shaped like the mask reuses it directly.
+
+                        // Match the manual variation of the state before selecting. The predicate indexes the leading
+                        // axes, so append singleton axes and let `select` broadcast over each item. This keeps the
+                        // saved mask independent of the item shape, even when the trailing extents are dynamic.
                         let array_mask = ValueProjection::<ArrayType>::into_projected(mask.clone())?;
                         let varied_mask = vary_while_index_or_mask(array_mask, state_array_type)?;
-                        let varied_mask_type = varied_mask.r#type().as_array_type()?.clone();
-                        let element_mask_sharding = varied_mask_type
-                            .sharding()
-                            .map(|sharding| sharding.with_broadcasted_dimensions(state_array_type.rank(), &mask_axes))
-                            .transpose()
-                            .map_err(|error| TypeError::invalid(error.to_string()))?;
-                        let element_mask_type = ArrayType::new(DataType::Boolean, state_array_type.shape().clone())
-                            .with_sharding(element_mask_sharding)
-                            .map_err(|error| TypeError::invalid(error.to_string()))?;
-                        let element_mask = if element_mask_type == varied_mask_type {
+                        let element_mask = if mask_axes.len() == state_array_type.rank() {
                             varied_mask
                         } else {
-                            varied_mask.broadcast(element_mask_type, &mask_axes)?
+                            let mask_type = varied_mask.r#type().into_owned();
+                            let mut dimensions = mask_type.shape().dimensions().to_vec();
+                            dimensions.resize(state_array_type.rank(), 1.into());
+                            let sharding = mask_type
+                                .sharding()
+                                .map(|sharding| {
+                                    sharding.with_broadcasted_dimensions(state_array_type.rank(), &mask_axes)
+                                })
+                                .transpose()
+                                .map_err(|error| TypeError::invalid(error.to_string()))?;
+                            let mask_type = ArrayType::new(DataType::Boolean, Shape::new(dimensions))
+                                .with_sharding(sharding)
+                                .map_err(|error| TypeError::invalid(error.to_string()))?;
+                            varied_mask.broadcast(mask_type, &mask_axes)?
                         };
                         let candidate = ValueProjection::<ArrayType>::into_projected(candidate.clone())?;
                         let carried = ValueProjection::<ArrayType>::into_projected(carried.clone())?;
@@ -2625,12 +2629,12 @@ where
     ///
     /// For a bound `B`, the rule linearizes the body through its instruction-scoped driver, giving a primal body
     /// `[state] -> [next_state, residuals...]` and a tangent body `[state_tangent, residuals...] ->
-    /// [next_state_tangent]` together with the residual count. A residual that is an unchanged dimension input or
-    /// an unchanged static array input of the same type passes directly to the tangent scan. A _state-independent_
-    /// array residual reads no body input and runs no effects or deferred work. It has the same value on every
-    /// iteration, so one residual carry holds its last value. It stays inside the loop because a `while` loop never
-    /// guarantees an iteration and even pure work may fail. Every other residual is stored per iteration in a
-    /// `[B, ...]` stack. The rule then:
+    /// [next_state_tangent]` together with the residual count. An unchanged dimension or array input of the same type
+    /// passes directly to the tangent scan. This includes dynamically shaped arrays when the scan accepts them as
+    /// carries. A _state-independent_ array residual reads no body input and runs no effects or deferred work. It has
+    /// the same value on every iteration, so one residual carry holds its last value. It stays inside the loop because
+    /// a `while` loop never guarantees an iteration and even pure work may fail. Every other residual is stored per
+    /// iteration in a `[B, ...]` stack. The rule then:
     ///
     ///   1. Builds the augmented primal `while` over the state `[original_state..., counter (i64 scalar),
     ///      residual_carries (one zero-initialized carry per state-independent residual), residual_stacks (one
@@ -2709,10 +2713,10 @@ where
         for residual_index in 0..residual_count {
             let residual_type = &residual_types[residual_index];
             if C::Operation::residual_from_storage(residual_type)?.is_none() {
-                // Keep the existing storage checks for dynamic arrays and refined loop inputs.
+                // The array itself carries its runtime extents. Require an exact type match so the scan sees the
+                // same dimension identities and sharding as the linearized body, even for a refined loop input.
                 if let Some(index) = invariant_residual_sources[residual_index]
-                    && (inputs[index].primal().r#type().as_ref() != residual_type
-                        || residual_type.as_array_type()?.static_shape().is_none())
+                    && inputs[index].primal().r#type().as_ref() != residual_type
                 {
                     invariant_residual_sources[residual_index] = None;
                 }
@@ -3477,8 +3481,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayElement, ArrayOperation, ArrayReference, Dimension, DimensionBounds, DimensionError, DimensionType,
-        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
-        ShardingDimension, StridedLayout,
+        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+        StridedLayout,
     };
     use crate::axes::{MeshContext, NamedAxes, NamedAxis};
     use crate::batching::{Batch, batch};
@@ -12419,6 +12423,107 @@ mod tests {
             step = 1e-4,
             tolerance = 1e-6,
         );
+    }
+
+    #[test]
+    fn test_while_differentiation_forwards_dynamic_array_residuals() {
+        // Each active row adds `x²` to `y` twice. Only `x` is needed in the pullback. Its entry value supplies the
+        // runtime width, so the primal stacks just the validity bits and a single mask bit per row and iteration.
+        let n = DimensionVariable::new("n", DimensionBounds::new(0, Some(9)).unwrap());
+        let matrix_type = ArrayIrType::Array(ArrayType::new(DataType::F64, Shape::new(vec![2.into(), n.into()])));
+        let mask_type = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2]));
+        let (_, program) = TestIrTracingContext::trace(
+            |state| {
+                r#while(
+                    |(mask, _, _)| Ok(mask),
+                    |(mask, x, y)| Ok((mask, x.clone(), y + x.clone() * x)),
+                    state,
+                    WhileOptions::new().with_iteration_bound(2)?,
+                )
+            },
+            (mask_type, matrix_type.clone(), matrix_type),
+        )
+        .unwrap();
+        let linearization = program.to_flat_program().linearize().unwrap();
+        assert_eq!(
+            linearization.primal().to_string(),
+            indoc! {"
+                lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n] .
+                let %3:i64[] = zero [type=i64[]]
+                    %4:bool[2, 2, 1] = zero [type=bool[2, 2, 1]]
+                    %5:bool[2] = zero [type=bool[2]]
+                    %6:bool[2], %7:f64[2, n], %8:f64[2, n], %9:i64[], %10:bool[2, 2, 1], %11:bool[2] = while \
+                [iteration_bound=2] %0 %1 %2 %3 %4 %5 [
+                        condition={
+                            lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n], %3:i64[], %4:bool[2, 2, 1], %5:bool[2] .
+                            let %6:bool[] = reduce [kind=any, axes=[0]] %0
+                            in (%6)
+                        },
+                        body={
+                            lambda %0:bool[2], %1:f64[2, n], %2:f64[2, n], %3:i64[], %4:bool[2, 2, 1], %5:bool[2] .
+                            let %6:f64[2, n] = mul %1 %1
+                                %7:f64[2, n] = add %2 %6
+                                %8:bool[2, 1] = broadcast [output_type=bool[2, 1], output_axes=[0]] %0
+                                %9:f64[2, n] = select %8 %7 %2
+                                %10:i64[] = zero [type=i64[]]
+                                %11:bool[1, 2, 1] = broadcast [output_type=bool[1, 2, 1], output_axes=[1, 2]] %8
+                                %12:bool[2, 2, 1] = dynamic_update_slice %4 %11 %3 %10 %10
+                                %13:bool[] = one [type=bool[]]
+                                %14:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %13
+                                %15:bool[2] = dynamic_update_slice %5 %14 %3
+                                %16:i64[] = one [type=i64[]]
+                                %17:i64[] = add %3 %16
+                            in (%0, %1, %9, %17, %12, %15)
+                        },
+                    ]
+                in (%6, %7, %8, %1, %11, %10)"},
+        );
+        let pullback = linearization.pullback().unwrap();
+        assert_eq!(
+            pullback.program().to_string(),
+            indoc! {"
+                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2], %4:bool[2, 2, 1] .
+                let %5:f64[2, n], %6:f64[2, n], %7:f64[2, n] = scan [carry_count=3, iteration_count=2, reverse=true] \
+                %2 %0 %1 %3 %4 [
+                    body={
+                        lambda %0:i64[], %1:f64[2, n], %2:f64[2, n], %3:f64[2, n], %4:bool[], %5:bool[2, 1] .
+                        let %6:f64[2, n], %7:f64[2, n] = condition %4 %2 %3 %1 %5 [
+                            true={
+                                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2, 1] .
+                                let %4:f64[2, n] = zero_like %1
+                                    %5:f64[2, n] = select %3 %1 %4
+                                    %6:f64[2, n] = select %3 %4 %1
+                                    %7:f64[2, n] = add %6 %5
+                                    %8:f64[2, n] = mul %2 %5
+                                    %9:f64[2, n] = add %0 %8
+                                    %10:f64[2, n] = mul %2 %5
+                                    %11:f64[2, n] = add %9 %10
+                                in (%11, %7)
+                            },
+                            false={
+                                lambda %0:f64[2, n], %1:f64[2, n], %2:f64[2, n], %3:bool[2, 1] .
+                                in (%0, %1)
+                            },
+                        ]
+                        in (%1, %6, %7)
+                    },
+                ]
+                in (%6, %7)"},
+        );
+
+        // The first row maps `(x, y)` to `(x, y + 2x²)`. Its input cotangents are `(1 + 4x · 7, 7)` for output
+        // cotangents `(1, 7)`. The inactive row passes both cotangents through unchanged.
+        for width in [0, 1, 3, 8] {
+            let matrix =
+                |a: f64, b: f64| array(Array::matrix(2, width, [vec![a; width], vec![b; width]].concat()).unwrap());
+            let mask = array(Array::vector(vec![true, false]).unwrap());
+            let mut outputs =
+                linearization.primal().interpret(vec![mask.clone(), matrix(3.0, 2.0), matrix(4.0, 5.0)]).unwrap();
+            let mut inputs = vec![matrix(1.0, 1.0), matrix(7.0, 7.0)];
+            inputs.extend(outputs.split_off(3));
+            assert_eq!(outputs, vec![mask, matrix(3.0, 2.0), matrix(22.0, 5.0)]);
+            assert_eq!(pullback.program().interpret(inputs), Ok(vec![matrix(85.0, 1.0), matrix(7.0, 7.0)]));
+        }
     }
 
     #[test]
