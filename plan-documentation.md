@@ -148,7 +148,7 @@ Under **How AdamW Chooses an Update**, start with **The First Step**.
 The gradients have different sizes. Why do the values move by almost the same amount? On the first step the
 bias-corrected averages are the gradient and its square. Dividing the gradient by the square root of the
 second average gives nearly −1 for both values, allowing for the small constant added for numerical stability.
-The optimizer multiplies by the negative learning rate. `apply_updates` adds the result.
+The optimizer multiplies by the negative learning rate. `parameters.apply_updates(updates)` adds the result.
 
 Continue with **What the Second Step Remembers**. Follow the two running averages and step count into the
 next call. Relate the calculation to the [AdamW implementation](crates/ryft-optimizers/src/optimizers/adam.rs).
@@ -232,7 +232,7 @@ use ryft::{
     Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized, ProgramError, ReductionKind,
     differentiate_at,
 };
-use ryft_optimizers::{Adam, Optimizer, UpdateArguments, apply_updates};
+use ryft_optimizers::{Adam, Optimizable, Optimizer, UpdateArguments};
 
 #[derive(Clone, Parameterized)]
 struct Linear<P: Parameter> {
@@ -291,7 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_captures((inputs.clone(), targets.clone()))
             .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
         let (updates, next_state) = optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
-        model = apply_updates(model, updates)?;
+        model = model.apply_updates(updates)?;
         state = next_state;
         if step % 50 == 0 {
             println!("step {step:>3}: loss = {:.4}", loss.elements::<f32>()?[0]);
@@ -343,13 +343,13 @@ a capture does not by itself make a value a compile-time constant. The clones le
 a consuming call or arithmetic operator takes by value. Explain the cost for the specific array representation.
 
 ```text
-model, inputs, targets  ──►  loss and gradients  ──►  loss for logging
+model, inputs, targets  ──►  loss and gradients   ──►  loss for logging
                                    │ gradients
                                    ▼
-model, Adam state       ──►  optimizer.update   ──►  next Adam state
+model, Adam state       ──►  optimizer.update    ──►  next Adam state
                                    │ updates
                                    ▼
-model                   ──►  apply_updates      ──►  next model
+model                   ──►  model.apply_updates ──►  next model
 ```
 
 Initialize Adam once. Carry both outputs of the step into the next iteration. Reinitializing Adam inside the
@@ -379,7 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_captures((inputs.clone(), targets.clone()))
             .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
         let (updates, next_state) = optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
-        model = apply_updates(model, updates)?;
+        model = model.apply_updates(updates)?;
         state = next_state;
         if step % 50 == 0 {
             println!("step {step:>3}: loss = {:.4}", loss.copy_to_host()?.elements::<f32>()?[0]);
@@ -526,7 +526,7 @@ where they prevent a concrete misunderstanding.
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
 | [Training a Network on XOR](#3-training-a-network-on-xor) | Train a two-layer model, follow the first Adam update and check all four predictions. Move the same loop to eager XLA and compare results. | Both | 2a |
-| Optimizers | Walk through `initialize`, `update` and `apply_updates`. Vary a schedule, chain transformations, mask a leaf and check accumulated gradients. | Both | 2a |
+| Optimizers | Walk through `initialize`, `update` and `Optimizable::apply_updates`. Vary a schedule, chain transformations, mask a leaf and check accumulated gradients. | Both | 2a |
 | Checkpointing | Round-trip a small model with `save` and `load`. Use `Checkpointer` to resume training with the saved optimizer state, step and random state. Distinguish retention, formats, object storage and weight import. | Both | 2b |
 | A Complete Training Loop | Compile and reuse a donated step. Place fixed or bucketed mini-batches, bound prefetch, wait for completed work when timing, checkpoint and verify the next update after resume. | XLA | 3 |
 | Models | Run a reduced Inkling 2 model with a fixed seed. Explain layers, parameter paths, tokenization and importer boundaries. Keep release files in a separate opt-in run. | Both | 4 |

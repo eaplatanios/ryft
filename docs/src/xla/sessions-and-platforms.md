@@ -75,8 +75,9 @@ do not correspond to processor cores. Every device is addressable here because t
 A _mesh_ names the devices a computation can use. A new session has no default mesh, so `session.place` with default
 options puts the array on the first addressable device, which is device 0 in the output.
 
-`session.with_default_device(second)?` returns another handle to the same session. It shares the session's client
-and caches, and uploads through it land on the device you named. The last placement line shows device 1.
+`session.with_default_device(device)?` returns another handle to the same session. It shares the session's client
+and caches, and uploads through it land on the device you named. The program names the second addressable device,
+so the last placement line shows device 1. On a machine with a single accelerator it names the only device there is.
 
 ### Asking for a Specific Platform
 
@@ -86,8 +87,10 @@ enable. The same request through `Session::new()` would have fallen back to the 
 
 Select a platform explicitly when a missing accelerator should be an error. Enabling the feature is only the first
 requirement. With the feature enabled, `build()` returns `Error::Pjrt` if the plugin cannot be loaded or initialized
-or its client cannot be created, where automatic selection would have skipped the platform. This guide checked the
-missing feature case on a host without an accelerator. It did not exercise a plugin that fails to load.
+or its client cannot be created, where automatic selection would have skipped the platform. This program checked the
+missing feature case on a host without an accelerator.
+[A Missing Runtime Library](../getting-started/installation.md#a-missing-runtime-library) reports a plugin that failed
+to load on a machine with a GPU.
 
 To try the difference, change `Platform::Cuda` to `Platform::Cpu`. The `match` then takes its `Ok` branch and prints
 `platform = cpu`.

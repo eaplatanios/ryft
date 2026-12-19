@@ -1,3 +1,163 @@
 # Dynamic Shapes and Padding
 
-TODO(eaplatanios): Write this.
+A compiled function is prepared for the shapes of its inputs. As
+[One Version per Specialization](just-in-time-compilation.md#one-version-per-specialization) shows, a `jit` dispatcher
+compiles a new specialization for every input type that it has not seen, and a call that needs one is a miss. Signals,
+sentences and other sequences of variable length turn every new length into a miss, so a program that sees many
+lengths spends its time compiling.
+
+This chapter computes the mean power of signals with six different lengths in three ways. The first compiles one
+version per length. The other two pad each signal to the bound of a _bucket_, a range of lengths that shares one
+version, and mask the padding so that the results do not change. You will compare the results and the number of
+misses, and then declare a bounded dimension that serves every length up to its bound with a single compilation. The
+chapter assumes that you have read [Just-In-Time Compilation](just-in-time-compilation.md) and applies to the XLA
+backend only.
+
+## Example
+
+The only dependency is `ryft` with its `xla` feature:
+
+```toml
+{{#include ../../generated/dynamic-shapes-padding.toml}}
+```
+
+```rust
+{{#include ../../examples/dynamic_shapes/padding.rs:imports}}
+
+{{#include ../../examples/dynamic_shapes/padding.rs:power}}
+
+{{#include ../../examples/dynamic_shapes/padding.rs:masked_power}}
+
+{{#include ../../examples/dynamic_shapes/padding.rs:main}}
+```
+
+`cargo run` prints the mean power of each signal, computed by each dispatcher, and how often each dispatcher missed:
+
+```text
+{{#include ../../examples/dynamic_shapes/padding_output.txt}}
+```
+
+## How Padding Works
+
+### One Version per Extent
+
+The mean power of a signal $x$ with $n$ samples is its energy divided by its length,
+
+$$ P(x) = \frac{1}{n} \sum_{i=1}^{n} x_i^2 . $$
+
+For the first signal, $(-2, 0, 3)$, that is $13 / 3 \approx 4.3333$. The `exact` dispatcher compiles `power` for the
+type of each input, and the type of a vector records its _extent_, the number of elements along its only dimension.
+Six signals with six extents cause six misses and no hits.
+
+### Padding and Masking by Hand
+
+The `padded` dispatcher only ever sees extents 4 and 8. The program rounds each length up to the next power of two
+with `ExtentBucketing::PowerOfTwo.bound(length)`, which is the `bound` column of the output, and appends zeros up to
+that bound. Lengths 3 and 4 share the bound 4, and lengths 5 to 8 share the bound 8, so the dispatcher misses twice and
+hits four times.
+
+Zeros do not change the energy, but they do change the length. The mask $m$ holds a one for every original sample and a
+zero for every padding position, so `masked_power` computes
+
+$$ P(x) = \frac{\sum_i m_i x_i^2}{\sum_i m_i} , $$
+
+which equals the unpadded result. To see why the mask matters, change the `padded` closure to
+`|(), (samples, _mask)| Ok(power(samples)?)` and remove the assertion on `padded_power`. The first signal then reports
+`3.2500`, which is $13 / 4$, and the signal of length 7 reports `8.7500` instead of `10.0000`. Only the signals whose
+length is already a power of two keep their results.
+
+### Bucketing Input Extents
+
+The `bucketed` dispatcher receives the unpadded signal and a mask of ones, and Ryft does the padding. Its
+[`InputExtentBucketing`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html) selects the axes to
+bucket. Each axis is a pair of the index of a flat input and the position of the axis in its shape, so `(0, 0)` is the
+only axis of the samples and `(1, 0)` the only axis of the mask. One call of
+[`with_axes`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.with_axes) groups the axes
+into one dimension. Its axes must have the same extent at every call, and they share one _dimension variable_, a named
+extent that is known only when the program runs. Every axis that the policy does not select keeps its exact extent.
+
+[`ExtentBucketing`](../api/ryft_xla/compilation/options/enum.ExtentBucketing.html) chooses the bound of each bucket.
+`PowerOfTwo` keeps the padding below twice the extent with few versions, `MultipleOf(n)` rounds up to a multiple of
+`n`, and `Boundaries` takes a list of bounds. An extent above every boundary has no bucket, so a call with it fails.
+
+On a miss, the dispatcher stages the selected axes as one dynamic dimension whose bound is the largest extent of the
+bucket, and compiles that version once. On every call, the session pads each input below its bound with zeros and
+passes the runtime extent to the executable as a separate scalar. The function sees a dimension whose extent is the
+runtime extent, so the mask of ones still sums to the length of the signal, and the results match the other two
+columns. Bucketing therefore misses as often as manual padding, but the caller no longer pads anything.
+
+### Where the Padding Happens
+
+An input whose storage at its bound is at most 1 MiB is read back, padded on the host and uploaded again, which
+compiles nothing. A larger input is padded on its device by a small compiled program, one for each input shape that
+the session has not padded before.
+[`SessionBuilder::host_padding_byte_limit`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.host_padding_byte_limit)
+moves that limit. Lower it for inputs whose shapes recur, and raise it for inputs whose shapes rarely do. A signal here
+takes at most 32 bytes at its bound, so the session pads every one of them on the host.
+
+## Declaring a Bounded Dimension
+
+Bucketing creates dimension variables for you. You can also declare one yourself and compile a function once for every
+extent that its bounds admit. The following program compiles the shared `energy` function for vectors whose extent is a
+variable named `length`, then runs it on four signals:
+
+```toml
+{{#include ../../generated/dynamic-shapes-bounded.toml}}
+```
+
+```rust
+{{#include ../../examples/dynamic_shapes/bounded.rs:imports}}
+
+{{#include ../../examples/introduction/energy.rs:energy}}
+
+{{#include ../../examples/dynamic_shapes/bounded.rs:main}}
+```
+
+It prints the following:
+
+```text
+{{#include ../../examples/dynamic_shapes/bounded_output.txt}}
+```
+
+[`DimensionBounds::new(1, Some(9))`](../api/ryft/struct.DimensionBounds.html) admits the extents 1 to 8, because the
+upper bound is exclusive. [`DimensionVariable`](../api/ryft/struct.DimensionVariable.html) names the dimension, and the
+type `f32[length]` uses it in place of a fixed extent. The rendered type shows the name of the variable and not its
+bounds. [`CompiledFunction::compile`](../api/ryft_xla/compilation/functions/struct.CompiledFunction.html#method.compile)
+compiles the function for that type immediately, without waiting for a call, as
+[Compiling Ahead of Time](staging-and-ahead-of-time-compilation.md#compiling-ahead-of-time) describes. The first two
+arguments of its closure describe captured arrays, and this function captures none. The session holds one compiled
+program after all four calls. The signals of lengths 3 and 5 are padded to 8 when they run, as bucketed inputs are,
+and the energy covers only their own samples. The sum needs no mask, because zeros do not change it.
+
+The signal of length 9 is outside the bounds, so `execute` rejects it with the error on the line for length 9.
+Declare a larger bound when longer signals can occur. A larger bound costs more padding, because every shorter signal
+is padded to it on every call.
+
+## Limits
+
+A bucketed or bounded dimension is dynamic inside the compiled function, which limits what the function can compute
+and where it can run:
+
+- **Means over a dynamic dimension.** Pass `power` instead of `masked_power` to the `bucketed` dispatcher. Its first
+  call then fails while Ryft lowers the function, and the program exits with a `Lowering(UnsupportedOperation { .. })`
+  error whose reason is ``"`reduce` mean over dynamically sized axis 0"``. A mean divides by the runtime extent, which
+  the reduction does not receive. Sum over the dimension and divide by the sum of a mask, as `masked_power` does.
+- **Axes bucketed separately.** Replace the single `with_axes` call with one call for `(0, 0)` and another for `(1, 0)`.
+  The first call of the `bucketed` dispatcher then fails while Ryft traces the function, with a type error whose
+  message is ``"`mul` input types are not broadcast-compatible"``. Two separate dimensions can have different extents,
+  so Ryft cannot multiply the samples by the mask.
+  [`InputExtentBucketing::every_axis`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.every_axis)
+  also buckets every axis on its own.
+- **One device, array inputs.** Bucketing accepts only array inputs, on a mesh with a single device. A dynamic shape
+  needs the Shardy partitioner to be disabled, and Ryft does not do that implicitly for several devices.
+- **Extents computed from data.** Bucketing applies to the extents of inputs that the host sees before the call. An
+  extent that the program derives from data inside the function is not bucketed.
+
+## Further Examples
+
+- [`CompilationOptions::with_input_extent_bucketing`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_input_extent_bucketing)
+  states the full contract of bucketing, including which axes it changes and how the extent reaches the executable.
+- [Exporting Functions](exporting-functions.md) exports a function with a bounded dimension and keeps the bound in the
+  exported types.
+- [Compilation Cache](compilation-cache.md) shows how the versions that a dispatcher compiles can be reused by a later
+  process.
