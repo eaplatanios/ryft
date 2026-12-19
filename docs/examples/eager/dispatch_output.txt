@@ -1,0 +1,6 @@
+eager, after 1 call: 2 misses, 0 hits, 2 compilations
+eager, after 100 calls: 2 misses, 198 hits, 2 compilations
+eager, after 512 samples: 4 misses, 198 hits, 4 compilations
+compiled, after 100 calls: 1 miss, 99 hits
+session, at the end: 4 misses, 198 hits, 5 compilations
+energy: eager = [256.0], compiled = [256.0]

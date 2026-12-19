@@ -1,0 +1,4 @@
+compilations = 2, memory hits = 1
+process: optimized modules = 2
+function: optimized modules = 1
+session: optimized modules = 2

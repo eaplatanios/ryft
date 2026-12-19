@@ -1,0 +1,9 @@
+step 1
+  gradient = [-6.0, -4.0], update = [0.10000, 0.10000]
+  first moments = [-0.60, -0.40], second moments = [0.036000, 0.016000]
+  step counts = 1 (Adam), 1 (schedule)
+step 2
+  gradient = [-5.8, -3.8], update = [0.04995, 0.04992]
+  first moments = [-1.12, -0.74], second moments = [0.069604, 0.030424]
+  step counts = 2 (Adam), 2 (schedule)
+point = [0.14995, 1.14992]

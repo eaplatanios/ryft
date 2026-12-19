@@ -1,0 +1,9 @@
+default:
+stages:
+  pipeline_stages: Ignored("2")
+workers:
+  persistent_workers: Applied("2")
+scratch:
+  maximum_scratch_bytes: Rejected { requested: "4096", reason: "cuTile does not expose a validated compiler scratch-memory bound" }
+platform = cpu
+invalid kernel custom call: cuTile requires a CUDA 12.0 or newer PJRT platform

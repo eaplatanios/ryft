@@ -1,0 +1,20 @@
+module {
+  sdy.mesh @mesh = <[]>
+  func.func @main(%arg0: tensor<3xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, %arg1: !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>}) -> (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+    %0 = stablehlo.custom_call @ryft.print(%arg0, %arg1) {api_version = 4 : i32, backend_config = {label = "samples"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<3xf32>, !stablehlo.token) -> !stablehlo.token
+    %1 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>
+    %2 = stablehlo.custom_call @ryft.print(%1, %0) {api_version = 4 : i32, backend_config = {label = "squares"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<3xf32>, !stablehlo.token) -> !stablehlo.token
+    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %3 = stablehlo.reduce(%1 init: %cst) applies stablehlo.add across dimensions = [0] : (tensor<3xf32>, tensor<f32>) -> tensor<f32>
+    %4 = stablehlo.custom_call @ryft.print(%3, %2) {api_version = 4 : i32, backend_config = {label = "energy"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f32>, !stablehlo.token) -> !stablehlo.token
+    %cst_0 = stablehlo.constant dense<1.000000e+02> : tensor<f32>
+    %5 = stablehlo.compare LT, %3, %cst_0, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
+    %6 = stablehlo.after_all  : !stablehlo.token
+    %7 = stablehlo.custom_call @ryft.assert(%5, %3, %6) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "energy", label_count = 1 : i64, message = "the energy must stay below 100"}, has_side_effect = true} : (tensor<i1>, tensor<f32>, !stablehlo.token) -> !stablehlo.token
+    return %3, %4 : tensor<f32>, !stablehlo.token
+  }
+}
+
+optimized format = HloWithConfig
+optimized program calls ryft.print = true
+optimized program calls ryft.assert = true

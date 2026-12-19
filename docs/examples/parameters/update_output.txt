@@ -1,0 +1,3 @@
+before:       1.3196
+every leaf:   1.0025
+output layer: 1.0360

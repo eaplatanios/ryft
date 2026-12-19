@@ -1,0 +1,4 @@
+value = 36.0, gradient = 24.0
+state after differentiation = 6.0
+running sums = [1.0, 3.0, 6.0]
+total after scan = 6.0

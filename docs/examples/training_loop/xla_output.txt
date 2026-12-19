@@ -1,0 +1,12 @@
+update  50: loss = 0.2516
+saved the state after update 50
+update 100: loss = 0.0012
+saved the state after update 100
+restored the state after update 100
+largest difference after update 101: 0
+update 150: loss = 0.0010
+saved the state after update 150
+update 200: loss = 0.0033
+saved the state after update 200
+predictions = [-0.932, 1.077, 0.942, -1.041]
+compiled 2 times, reused 199 times

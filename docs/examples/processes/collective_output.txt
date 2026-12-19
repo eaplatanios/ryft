@@ -1,0 +1,8 @@
+process 0: devices = [Device { id: 0, process_index: 0 }, Device { id: 2048, process_index: 1 }]
+process 0: addressable = [Device { id: 0, process_index: 0 }]
+process 0: samples [0..2] on device 0
+process 0: device 2048@1 is not visible to the compilation target
+process 1: devices = [Device { id: 0, process_index: 0 }, Device { id: 2048, process_index: 1 }]
+process 1: addressable = [Device { id: 2048, process_index: 1 }]
+process 1: samples [2..4] on device 2048@1
+process 1: device 0 is not visible to the compilation target

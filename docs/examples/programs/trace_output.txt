@@ -1,0 +1,7 @@
+output type: f32[]
+lambda %0:f32[3] .
+let %1:f32[3] = mul %0 %0
+    %2:f32[] = reduce [kind=sum, axes=[0]] %1
+in (%2)
+replayed = [9.0]
+error: encountered input type f32[4] which is incompatible with the region's declared type f32[3]

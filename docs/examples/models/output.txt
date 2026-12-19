@@ -1,0 +1,10 @@
+24 layers, 48 layer visits
+layer 6 runs at visits [6, 18, 30]
+694 leaves, 24 of them fixed
+$.layers[6].experts.router <- model.llm.layers.6.mlp.gate.weight
+$.layers[6].experts.router_bias <- model.llm.layers.6.mlp.gate.bias
+$.layers[6].experts.gate_up <- model.llm.layers.6.mlp.experts.w13_weight
+48 states of type f32[1, 4, 128]
+logits: f32[1, 4, 500]
+next token = 274, logit = 2.935
+first logits = [-0.037, 0.475, -1.023, 0.623]

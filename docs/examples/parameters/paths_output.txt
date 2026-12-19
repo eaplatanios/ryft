@@ -1,0 +1,9 @@
+4 leaves
+$.hidden.weights f32[2, 4]
+$.hidden.bias    f32[4]
+$.output.weights f32[4, 1]
+$.output.bias    f32[1]
+$.hidden.weights 0.2511
+$.hidden.bias    0.2705
+$.output.weights 0.5952
+$.output.bias    0.0000

@@ -1,0 +1,7 @@
+device 0: allocator statistics = None
+device 1: allocator statistics = None
+device 2: allocator statistics = None
+device 3: allocator statistics = None
+placed: live arrays = 1, bytes by device = Some({0: 1024})
+read back: live arrays = 1, bytes by device = Some({0: 1024})
+dropped: live arrays = 0, bytes by device = Some({})
