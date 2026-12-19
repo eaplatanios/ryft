@@ -157,8 +157,8 @@ impl MarkdownDocument {
             if line.is_empty() { carriage_return.to_string() } else { format!("{indentation}{line}{carriage_return}") }
         });
 
-        // An unclosed fence runs to the end of the document. The empty line after the final newline stays after the
-        // new content, so that the document still ends with a newline.
+        // An unclosed fence runs to the end of the document. The empty line after the final newline stays after the new
+        // content, so that the document still ends with a newline.
         let end = block.closing_line.unwrap_or_else(|| match self.lines.last() {
             Some(last) if last.is_empty() => self.lines.len() - 1,
             _ => self.lines.len(),
@@ -194,10 +194,10 @@ impl Include {
 
 /// Returns the include directives of a chapter in order.
 ///
-/// The guide includes only whole files and named regions, so every other mdBook directive fails, including a line
-/// range such as `{{#include file.rs:2:10}}`, `{{#rustdoc_include}}` and `{{#playground}}`. mdBook would resolve
-/// those, and the checks of includes and region use would never see them. A directive escaped as `\{{#...}}` is text.
-/// Every error message starts with `location`, which names the chapter.
+/// The guide includes only whole files and named regions, so every other mdBook directive fails, including a line range
+/// such as `{{#include file.rs:2:10}}`, `{{#rustdoc_include}}` and `{{#playground}}`. mdBook would resolve those, and
+/// the checks of includes and region use would never see them. A directive escaped as `\{{#...}}` is text. Every error
+/// message starts with `location`, which names the chapter.
 pub(crate) fn includes(text: &str, location: &str) -> Result<Vec<Include>, Error> {
     let mut found = Vec::new();
     let mut rest = text;
@@ -306,8 +306,7 @@ fn heading(line: &str) -> Option<(usize, String)> {
     Some((level, text.to_string()))
 }
 
-/// Parses the rest of an include directive after its `{{#include`, or returns `None` for a form the guide does not
-/// use.
+/// Parses the rest of an include directive after its `{{#include`, or returns `None` for a form the guide does not use.
 fn include_directive(text: &str) -> Option<Include> {
     let trimmed = text.trim_start();
     if trimmed.len() == text.len() {
@@ -338,6 +337,8 @@ fn include_directive(text: &str) -> Option<Include> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
+    use crate::inventory::tests::message;
 
     use super::*;
 
@@ -382,14 +383,6 @@ fn other() {}
 not rust
 ```
 ";
-
-    /// Returns the message of a check failure.
-    fn message(result: Result<impl std::fmt::Debug, Error>) -> String {
-        match result {
-            Err(Error::Check { message }) => message,
-            other => panic!("expected a check failure, got {other:?}"),
-        }
-    }
 
     #[test]
     fn test_fenced_block_is_rust() {
@@ -495,7 +488,10 @@ not rust
         let mixed = "# A\n\n```rust\r\nold\r\n```\nafter\r\n";
         let document = MarkdownDocument::parse(mixed);
         let block = document.rust_block("A", 1, "`README.md`").unwrap();
-        assert_eq!(document.replace_block(block, "new\n\nlines\n"), "# A\n\n```rust\r\nnew\r\n\r\nlines\r\n```\nafter\r\n");
+        assert_eq!(
+            document.replace_block(block, "new\n\nlines\n"),
+            "# A\n\n```rust\r\nnew\r\n\r\nlines\r\n```\nafter\r\n"
+        );
 
         // The final newline after a fence that is never closed stays.
         let unclosed = "# A\n\n```rust\nold\n";

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use crate::book::{self, SITE_PREFIX};
+use crate::book::{self, SITE_DIRECTORY, SITE_PREFIX};
 use crate::{Error, Options, Repository, percent_decode};
 
 /// The loopback address that the server listens on, so that only this machine can reach the preview.
@@ -30,7 +30,7 @@ const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
 /// Builds the site unless `--no-build` is given, then serves it until the process is stopped.
 pub(crate) fn serve(repository: &Repository, options: &Options) -> Result<(), Error> {
     let site = if options.no_build() {
-        options.work_directory(repository)?.join("site")
+        options.work_directory(repository)?.join(SITE_DIRECTORY)
     } else {
         book::build(repository, options)?
     };

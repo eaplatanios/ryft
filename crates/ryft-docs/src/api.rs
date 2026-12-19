@@ -1,5 +1,4 @@
-//! The `check api` command, which builds and checks the API reference, and the host-only rustdoc subset that
-//! `build --api` adds to the site.
+//! The `check api` command, which builds and checks the API reference.
 //!
 //! `check api` reads the reviewed feature profile in `docs/api.toml` and compares it with the public library set that
 //! `cargo metadata` reports. It then builds each rustdoc artifact with one Cargo invocation in its own target
@@ -14,18 +13,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter, Write as _};
 use std::io::{self, Read as _};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::book::SITE_PREFIX;
+use crate::book::{SITE_DIRECTORY, SITE_PREFIX};
 use crate::process::{Measurement, directory_bytes, run, tail};
-use crate::{Error, Options, Repository, copy_tree, files_under, remove_tree};
-
-/// The packages of the host-only rustdoc subset.
-const SUBSET_PACKAGES: [&str; 5] = ["ryft", "ryft-core", "ryft-kernels", "ryft-macros", "ryft-optimizers"];
+use crate::{
+    Error, Metadata, MetadataPackage, Options, Repository, files_under, group_digits, remove_tree, write_json,
+};
 
 /// The rustdoc lints that the profile must deny in both artifacts.
 const REQUIRED_DENIED_LINTS: [&str; 3] =
@@ -111,8 +110,8 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     }
 
     let profile = Profile::load(repository)?;
-    let metadata = Metadata::parse(repository.metadata()?)?;
-    let problems = profile.compare(&metadata);
+    let metadata = repository.metadata()?;
+    let problems = profile.compare(metadata);
     if !problems.is_empty() {
         return Err(Error::check(format!(
             "`docs/api.toml` does not match the workspace:\n  {}",
@@ -134,17 +133,14 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
             repository,
             options,
             &profile,
-            &metadata,
+            metadata,
             &environment,
             artifact,
             &directory,
             &mut measurements,
         ) {
             Ok((manifest, problems)) => {
-                let path = directory.join("manifest.json");
-                let mut text = serde_json::to_string_pretty(&manifest).unwrap();
-                text.push('\n');
-                std::fs::write(&path, text).map_err(Error::io(&path))?;
+                write_json(&directory.join("manifest.json"), &manifest)?;
                 print_artifact(&manifest, &directory, &problems);
                 failures.extend(problems.into_iter().map(|problem| format!("{} artifact: {problem}", artifact.name())));
                 manifests.push(manifest);
@@ -159,7 +155,7 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
 
     // The budget covers what Pages serves, which is the Pages artifact and the book. The book counts only when a built
     // site is in the work directory, and then without the `api/` subset that `build --api` adds.
-    let book = work_directory.join("site").join(SITE_PREFIX);
+    let book = work_directory.join(SITE_DIRECTORY).join(SITE_PREFIX);
     let book_bytes = if book.is_dir() { Some(measure_book(&book)?) } else { None };
     if let Some(pages) = manifests.iter().find(|manifest| manifest.artifact == Artifact::Pages) {
         match budget_problem(pages.bytes, book_bytes, profile.budget_bytes) {
@@ -169,9 +165,9 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
             }
             None => println!(
                 "  ok  the Pages artifact ({} bytes) and {} stay within the budget of {} bytes",
-                grouped(pages.bytes),
+                group_digits(pages.bytes),
                 book_description(book_bytes),
-                grouped(profile.budget_bytes),
+                group_digits(profile.budget_bytes),
             ),
         }
     }
@@ -180,7 +176,7 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     if options.skip_packages() {
         println!("  --  package check skipped (`--skip-packages`)");
     } else {
-        match validate_packages(repository, options, &metadata, &environment, &work, &mut measurements) {
+        match validate_packages(repository, options, metadata, &environment, &work, &mut measurements) {
             Ok(results) => {
                 for result in &results {
                     if result.problems.is_empty() {
@@ -227,7 +223,8 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
 /// dependencies that are not enabled, build dependencies and dependencies for other platforms, which only adds waiting.
 /// The wait has one total deadline, [`DEPENDENCY_WAIT`], for all dependencies of a crate. When the deadline passes, the
 /// wrapper fails with a message that names the crate and the dependency, so that a build never continues with links
-/// that rustdoc could not place. A waiting wrapper holds one of Cargo's job slots while it sleeps.
+/// that rustdoc could not place. A waiting wrapper holds one of Cargo's job slots while it sleeps, so `check api` gives
+/// Cargo at least one slot per documented crate.
 pub(crate) fn rustdoc_wrapper() -> Option<ExitCode> {
     let order = std::env::var_os(RUSTDOC_ORDER)?;
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -251,36 +248,6 @@ pub(crate) fn rustdoc_wrapper() -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
-}
-
-// TODO(eaplatanios): Copy the Pages artifact of `check api` into the site instead, once the site is deployed.
-/// Builds rustdoc for the host-only crates under `api/` of the site.
-///
-/// This is a prototype of the layout, not the Pages profile. It lets the link check resolve the guide's API links.
-pub(crate) fn build_subset(
-    repository: &Repository,
-    options: &Options,
-    site: &Path,
-    measurements: &mut Vec<Measurement>,
-) -> Result<(), Error> {
-    let target = options.work_directory(repository)?.join("target").join("api");
-    let mut command = Command::new("cargo");
-    command.args(["doc", "--locked", "--lib", "--no-deps", "--no-default-features"]);
-    for package in SUBSET_PACKAGES {
-        command.args(["-p", package]);
-    }
-    command
-        .current_dir(repository.root())
-        .env("CARGO_TARGET_DIR", &target)
-        .env("RUSTDOCFLAGS", "-D rustdoc::broken_intra_doc_links");
-    repository.apply_toolchain(&mut command)?;
-    let (code, _, stderr) = run(&mut command, options.timeout(), Some((measurements, "cargo doc")))?;
-    if code != 0 {
-        return Err(Error::check(format!("`cargo doc` failed:\n{}", tail(&stderr))));
-    }
-    let destination = site.join(SITE_PREFIX).join("api");
-    remove_tree(&destination)?;
-    copy_tree(&target.join("doc"), &destination)
 }
 
 /// The reviewed feature profile of the API reference, read from `docs/api.toml`.
@@ -369,7 +336,12 @@ impl Profile {
     /// Compares the profile with the public library set of the workspace and returns every difference.
     fn compare(&self, metadata: &Metadata) -> Vec<String> {
         let mut problems = Vec::new();
-        let public = metadata.public_libraries().map(|package| package.name.as_str()).collect::<BTreeSet<_>>();
+        let public = metadata
+            .packages()
+            .iter()
+            .filter(|package| package.is_publishable() && package.library().is_some())
+            .map(MetadataPackage::name)
+            .collect::<BTreeSet<_>>();
         let listed = self.packages.iter().map(|package| package.name.as_str()).collect::<BTreeSet<_>>();
         for name in public.difference(&listed) {
             problems
@@ -381,13 +353,13 @@ impl Profile {
             ));
         }
         for package in self.packages.iter().filter(|package| public.contains(package.name.as_str())) {
-            let declared = &metadata.package(&package.name).unwrap().features;
+            let declared = metadata.package(&package.name).unwrap().features();
             for feature in &package.features {
                 if !declared.contains_key(feature) {
                     problems.push(format!("`{}` has no feature `{feature}`", package.name));
                 }
             }
-            for (owner, excluded) in metadata.excluded_features(&package.name, &package.features) {
+            for (owner, excluded) in excluded_features(metadata, &package.name, &package.features) {
                 problems.push(format!(
                     "`{}` with its profile features enables `{owner}/{excluded}`, which the API reference excludes",
                     package.name,
@@ -530,260 +502,6 @@ impl ArtifactSelection {
     }
 }
 
-/// The parts of `cargo metadata --no-deps` output that the profile check reads.
-#[derive(Deserialize)]
-struct Metadata {
-    /// The workspace packages, without their development dependencies.
-    packages: Vec<MetadataPackage>,
-}
-
-impl Metadata {
-    /// Parses the JSON output of `cargo metadata` and drops every development dependency, which takes part in no
-    /// library build.
-    fn parse(text: &str) -> Result<Self, Error> {
-        let mut metadata: Self = serde_json::from_str(text)
-            .map_err(|error| Error::check(format!("`cargo metadata` printed unexpected JSON: {error}")))?;
-        for package in &mut metadata.packages {
-            package.dependencies.retain(|dependency| dependency.kind.as_deref() != Some("dev"));
-        }
-        Ok(metadata)
-    }
-
-    /// Returns the workspace package named `name`.
-    fn package(&self, name: &str) -> Option<&MetadataPackage> {
-        self.packages.iter().find(|package| package.name == name)
-    }
-
-    /// Returns the publishable packages, which `cargo package` archives.
-    fn publishable(&self) -> impl Iterator<Item = &MetadataPackage> {
-        self.packages
-            .iter()
-            .filter(|package| package.publish.as_ref().is_none_or(|registries| !registries.is_empty()))
-    }
-
-    /// Returns the public libraries, which are the publishable packages with a library or procedural macro target.
-    fn public_libraries(&self) -> impl Iterator<Item = &MetadataPackage> {
-        self.publishable().filter(|package| package.library().is_some())
-    }
-
-    /// Maps the crate of each package in `names` to the crates of the other packages in `names` that it depends on,
-    /// directly or through other workspace packages.
-    ///
-    /// The map over-approximates, because it follows every declared dependency, including optional dependencies that
-    /// are not enabled, build dependencies and dependencies for other platforms. That only makes the rustdoc wrapper
-    /// wait longer. A cycle through such a dependency makes two crates wait for each other until the wrapper fails.
-    fn documented_dependencies(&self, names: &[&str]) -> BTreeMap<String, Vec<String>> {
-        let mut order = BTreeMap::new();
-        for name in names {
-            let mut reached = BTreeSet::new();
-            let mut pending = vec![*name];
-            while let Some(current) = pending.pop() {
-                let Some(package) = self.package(current) else { continue };
-                for dependency in &package.dependencies {
-                    if self.package(&dependency.name).is_some() && reached.insert(dependency.name.as_str()) {
-                        pending.push(&dependency.name);
-                    }
-                }
-            }
-            let crates = reached
-                .into_iter()
-                .filter(|dependency| names.contains(dependency) && dependency != name)
-                .filter_map(|dependency| self.package(dependency).and_then(MetadataPackage::library))
-                .collect();
-            if let Some(library) = self.package(name).and_then(MetadataPackage::library) {
-                order.insert(library, crates);
-            }
-        }
-        order
-    }
-
-    /// Returns the excluded features and optional dependencies, as `(package, name)` pairs, that building `name` with
-    /// its defaults and `features` enables in any workspace package.
-    ///
-    /// This follows Cargo's feature syntax through workspace dependencies. Dependencies from a registry have no
-    /// excluded features, so their own features are not followed.
-    fn excluded_features(&self, name: &str, features: &[String]) -> BTreeSet<(String, String)> {
-        /// A step of the feature walk.
-        enum Item {
-            /// A package that the build uses, and whether its default features are enabled.
-            Package(String, bool),
-
-            /// A feature of a package.
-            Feature(String, String),
-
-            /// A dependency of a package, named as the package's features name it.
-            Dependency(String, String),
-        }
-
-        let mut started = BTreeSet::new();
-        let mut enabled = BTreeSet::new();
-        let mut dependencies = BTreeSet::new();
-        let mut weak = Vec::new();
-        let mut pending = vec![Item::Package(name.to_string(), true)];
-        pending.extend(features.iter().map(|feature| Item::Feature(name.to_string(), feature.clone())));
-        loop {
-            while let Some(item) = pending.pop() {
-                match item {
-                    Item::Package(name, default) => {
-                        let Some(package) = self.package(&name) else { continue };
-                        if default {
-                            pending.push(Item::Feature(name.clone(), "default".to_string()));
-                        }
-                        if started.insert(name.clone()) {
-                            for dependency in package.dependencies.iter().filter(|dependency| !dependency.optional) {
-                                pending.push(Item::Dependency(name.clone(), dependency.key().to_string()));
-                            }
-                        }
-                    }
-                    Item::Feature(name, feature) => {
-                        let Some(package) = self.package(&name) else { continue };
-                        if !enabled.insert((name.clone(), feature.clone())) {
-                            continue;
-                        }
-                        for entry in package.features.get(&feature).into_iter().flatten() {
-                            if let Some(dependency) = entry.strip_prefix("dep:") {
-                                pending.push(Item::Dependency(name.clone(), dependency.to_string()));
-                            } else if let Some((dependency, feature)) = entry.split_once('/') {
-                                match dependency.strip_suffix('?') {
-                                    Some(dependency) => {
-                                        weak.push((name.clone(), dependency.to_string(), feature.to_string()))
-                                    }
-                                    None => {
-                                        pending.push(Item::Dependency(name.clone(), dependency.to_string()));
-                                        if package.features.contains_key(dependency) {
-                                            pending.push(Item::Feature(name.clone(), dependency.to_string()));
-                                        }
-                                        weak.push((name.clone(), dependency.to_string(), feature.to_string()));
-                                    }
-                                }
-                            } else {
-                                pending.push(Item::Feature(name.clone(), entry.clone()));
-                            }
-                        }
-                    }
-                    Item::Dependency(name, key) => {
-                        let Some(package) = self.package(&name) else { continue };
-                        if !dependencies.insert((name.clone(), key.clone())) {
-                            continue;
-                        }
-                        for dependency in package.dependencies.iter().filter(|dependency| dependency.key() == key) {
-                            pending.push(Item::Package(dependency.name.clone(), dependency.uses_default_features));
-                            pending.extend(
-                                dependency
-                                    .features
-                                    .iter()
-                                    .map(|feature| Item::Feature(dependency.name.clone(), feature.clone())),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // A feature of an optional dependency, written `dependency?/feature`, applies once something else enables
-            // the dependency. A plain `dependency/feature` has already enabled it.
-            for (name, key, feature) in std::mem::take(&mut weak) {
-                if dependencies.contains(&(name.clone(), key.clone())) {
-                    let package = self.package(&name).unwrap();
-                    for dependency in package.dependencies.iter().filter(|dependency| dependency.key() == key) {
-                        pending.push(Item::Feature(dependency.name.clone(), feature.clone()));
-                    }
-                } else {
-                    weak.push((name, key, feature));
-                }
-            }
-            if pending.is_empty() {
-                break;
-            }
-        }
-        enabled
-            .into_iter()
-            .chain(dependencies)
-            .filter(|(_, name)| EXCLUDED_FEATURES.contains(&name.as_str()))
-            .collect()
-    }
-}
-
-/// A workspace package as `cargo metadata` describes it.
-#[derive(Deserialize)]
-struct MetadataPackage {
-    /// The package name.
-    name: String,
-
-    /// The package version.
-    version: String,
-
-    /// The package identifier that Cargo's JSON messages use.
-    id: String,
-
-    /// The registries that the package may be published to, where `None` means any and an empty list means none.
-    publish: Option<Vec<String>>,
-
-    /// The package's targets.
-    targets: Vec<MetadataTarget>,
-
-    /// The package's features, each with the entries that it enables.
-    features: BTreeMap<String, Vec<String>>,
-
-    /// The package's dependencies, without development dependencies once [`Metadata::parse`] has returned.
-    dependencies: Vec<MetadataDependency>,
-
-    /// The path of the package's `Cargo.toml`.
-    manifest_path: PathBuf,
-
-    /// The README path that the manifest names, relative to the manifest's directory.
-    readme: Option<String>,
-}
-
-impl MetadataPackage {
-    /// Returns the crate name of the package's library or procedural macro target, as rustdoc names its directory and
-    /// Cargo passes it to rustdoc with `--crate-name`.
-    fn library(&self) -> Option<String> {
-        self.targets
-            .iter()
-            .find(|target| target.kind.iter().any(|kind| kind == "lib" || kind == "proc-macro"))
-            .map(|target| target.name.replace('-', "_"))
-    }
-}
-
-/// A target of a workspace package.
-#[derive(Deserialize)]
-struct MetadataTarget {
-    /// The target name, which may contain hyphens.
-    name: String,
-
-    /// The target kinds, such as `lib`, `proc-macro` or `bin`.
-    kind: Vec<String>,
-}
-
-/// A dependency declaration of a workspace package.
-#[derive(Deserialize)]
-struct MetadataDependency {
-    /// The name of the package that the dependency resolves to.
-    name: String,
-
-    /// The name that the declaring package uses for the dependency, when it differs from `name`.
-    rename: Option<String>,
-
-    /// The dependency kind, which is `None` for a normal dependency, `build` or `dev`.
-    kind: Option<String>,
-
-    /// Whether the dependency is optional.
-    optional: bool,
-
-    /// Whether the dependency enables its default features.
-    uses_default_features: bool,
-
-    /// The features that the dependency enables.
-    features: Vec<String>,
-}
-
-impl MetadataDependency {
-    /// Returns the name that the package's features use for this dependency.
-    fn key(&self) -> &str {
-        self.rename.as_deref().unwrap_or(&self.name)
-    }
-}
-
 /// The facts about the build that every manifest records.
 struct BuildEnvironment {
     /// The commit of `HEAD`.
@@ -907,9 +625,9 @@ impl Diagnostics {
     /// to names through `metadata`.
     fn parse(stdout: &str, stderr: &str, metadata: &Metadata) -> Self {
         let names = metadata
-            .packages
+            .packages()
             .iter()
-            .map(|package| (package.id.as_str(), package.name.as_str()))
+            .map(|package| (package.identifier(), package.name()))
             .collect::<BTreeMap<_, _>>();
         let mut diagnostics = Self::default();
         for line in stdout.lines() {
@@ -986,6 +704,147 @@ impl Diagnostics {
     }
 }
 
+/// Returns the excluded features and optional dependencies, as `(package, name)` pairs, that building the package
+/// `name` of `metadata` with its defaults and `features` enables in any workspace package.
+///
+/// This follows Cargo's feature syntax through workspace dependencies. Dependencies from a registry have no excluded
+/// features, so their own features are not followed.
+fn excluded_features(metadata: &Metadata, name: &str, features: &[String]) -> BTreeSet<(String, String)> {
+    /// A step of the feature walk.
+    enum Item {
+        /// A package that the build uses, and whether its default features are enabled.
+        Package(String, bool),
+
+        /// A feature of a package.
+        Feature(String, String),
+
+        /// A dependency of a package, named as the package's features name it.
+        Dependency(String, String),
+    }
+
+    let mut started = BTreeSet::new();
+    let mut enabled = BTreeSet::new();
+    let mut dependencies = BTreeSet::new();
+    let mut weak = Vec::new();
+    let mut pending = vec![Item::Package(name.to_string(), true)];
+    pending.extend(features.iter().map(|feature| Item::Feature(name.to_string(), feature.clone())));
+    loop {
+        while let Some(item) = pending.pop() {
+            match item {
+                Item::Package(name, default) => {
+                    let Some(package) = metadata.package(&name) else { continue };
+                    if default {
+                        pending.push(Item::Feature(name.clone(), "default".to_string()));
+                    }
+
+                    if started.insert(name.clone()) {
+                        for dependency in package.dependencies().iter().filter(|dependency| !dependency.optional()) {
+                            pending.push(Item::Dependency(name.clone(), dependency.key().to_string()));
+                        }
+                    }
+                }
+                Item::Feature(name, feature) => {
+                    let Some(package) = metadata.package(&name) else { continue };
+                    if !enabled.insert((name.clone(), feature.clone())) {
+                        continue;
+                    }
+
+                    for entry in package.features().get(&feature).into_iter().flatten() {
+                        if let Some(dependency) = entry.strip_prefix("dep:") {
+                            pending.push(Item::Dependency(name.clone(), dependency.to_string()));
+                        } else if let Some((dependency, feature)) = entry.split_once('/') {
+                            match dependency.strip_suffix('?') {
+                                Some(dependency) => {
+                                    weak.push((name.clone(), dependency.to_string(), feature.to_string()))
+                                }
+                                None => {
+                                    pending.push(Item::Dependency(name.clone(), dependency.to_string()));
+                                    if package.features().contains_key(dependency) {
+                                        pending.push(Item::Feature(name.clone(), dependency.to_string()));
+                                    }
+                                    weak.push((name.clone(), dependency.to_string(), feature.to_string()));
+                                }
+                            }
+                        } else {
+                            pending.push(Item::Feature(name.clone(), entry.clone()));
+                        }
+                    }
+                }
+                Item::Dependency(name, key) => {
+                    let Some(package) = metadata.package(&name) else { continue };
+                    if !dependencies.insert((name.clone(), key.clone())) {
+                        continue;
+                    }
+
+                    for dependency in package.dependencies().iter().filter(|dependency| dependency.key() == key) {
+                        pending.push(Item::Package(dependency.name().to_string(), dependency.uses_default_features()));
+                        pending.extend(
+                            dependency
+                                .features()
+                                .iter()
+                                .map(|feature| Item::Feature(dependency.name().to_string(), feature.clone())),
+                        );
+                    }
+                }
+            }
+        }
+
+        // A feature of an optional dependency, written `dependency?/feature`, applies once something else enables the
+        // dependency. A plain `dependency/feature` has already enabled it.
+        for (name, key, feature) in std::mem::take(&mut weak) {
+            if dependencies.contains(&(name.clone(), key.clone())) {
+                let package = metadata.package(&name).unwrap();
+                for dependency in package.dependencies().iter().filter(|dependency| dependency.key() == key) {
+                    pending.push(Item::Feature(dependency.name().to_string(), feature.clone()));
+                }
+            } else {
+                weak.push((name, key, feature));
+            }
+        }
+
+        if pending.is_empty() {
+            break;
+        }
+    }
+
+    enabled
+        .into_iter()
+        .chain(dependencies)
+        .filter(|(_, name)| EXCLUDED_FEATURES.contains(&name.as_str()))
+        .collect()
+}
+
+/// Maps the crate of each package of `metadata` in `names` to the crates of the other packages in `names` that it
+/// depends on, directly or through other workspace packages.
+///
+/// The map over-approximates, because it follows every declared dependency, including optional dependencies that are
+/// not enabled, build dependencies and dependencies for other platforms. That only makes the rustdoc wrapper wait
+/// longer. A cycle through such a dependency makes two crates wait for each other until the wrapper fails.
+fn documented_dependencies(metadata: &Metadata, names: &[&str]) -> BTreeMap<String, Vec<String>> {
+    let mut order = BTreeMap::new();
+    for name in names {
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![*name];
+        while let Some(current) = pending.pop() {
+            let Some(package) = metadata.package(current) else { continue };
+            for dependency in package.dependencies() {
+                if metadata.package(dependency.name()).is_some() && reached.insert(dependency.name()) {
+                    pending.push(dependency.name());
+                }
+            }
+        }
+        let crates = reached
+            .into_iter()
+            .filter(|dependency| names.contains(dependency) && dependency != name)
+            .filter_map(|dependency| metadata.package(dependency).and_then(MetadataPackage::library))
+            .collect();
+        if let Some(library) = metadata.package(name).and_then(MetadataPackage::library) {
+            order.insert(library, crates);
+        }
+    }
+    order
+}
+
 /// Builds one artifact and checks it. Returns its manifest and the problems found. An error means that no artifact
 /// could be built or measured.
 #[allow(clippy::too_many_arguments)]
@@ -1013,12 +872,19 @@ fn build_artifact(
         .map(|package| metadata.package(&package.name).and_then(MetadataPackage::library).unwrap())
         .collect::<BTreeSet<_>>();
     let names = packages.iter().map(|package| package.name.as_str()).collect::<Vec<_>>();
-    let order = serde_json::to_string(&metadata.documented_dependencies(&names)).unwrap();
+    let order = serde_json::to_string(&documented_dependencies(metadata, &names)).unwrap();
     let wrapper = std::env::current_exe()
         .map_err(|error| Error::check(format!("could not locate this tool's executable: {error}")))?;
 
+    // A rustdoc wrapper holds its job slot while it waits for a dependency. With fewer slots than documented crates,
+    // waiting dependents can hold every slot while the dependency they wait for is still queued, which ends in the
+    // wrapper's timeout. One slot per documented crate lets every rustdoc start, so the order always makes progress.
+    let jobs = std::thread::available_parallelism().map_or(1, NonZeroUsize::get).max(crates.len());
     let mut command = Command::new("cargo");
-    command.args(profile.cargo_arguments(artifact)).current_dir(repository.root());
+    command
+        .args(profile.cargo_arguments(artifact))
+        .arg(format!("--jobs={jobs}"))
+        .current_dir(repository.root());
     repository.apply_toolchain(&mut command)?;
     // Any value of `DOCS_RS` selects the documentation mode of the native build script, which neither downloads nor
     // links native code. It must be set after the toolchain environment, which removes it.
@@ -1080,7 +946,7 @@ fn print_artifact(manifest: &Manifest, directory: &Path, problems: &[String]) {
         "  {status}  {} artifact: {} crates, {} bytes, {} distinct warnings, at {}",
         manifest.artifact.name(),
         manifest.crates.len(),
-        grouped(manifest.bytes),
+        group_digits(manifest.bytes),
         manifest.warnings.len(),
         manifest.documentation.display(),
     );
@@ -1246,6 +1112,8 @@ fn decode_crate_names(text: &str) -> Option<Vec<String>> {
 /// When rustdoc resolves an item but cannot locate the documentation of its crate, it writes the item's path as the
 /// link target, which no browser can follow. No valid link of rustdoc's output contains `::` before its fragment.
 fn find_broken_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Error> {
+    // The scan splits on `href="`, the only attribute quoting that rustdoc writes, instead of parsing each page with
+    // `html::Page`, which found the same 15 broken links in the 756 MB Pages artifact but took nine times as long.
     let mut links = BTreeSet::new();
     for page in files_under(documentation, "html")? {
         let text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
@@ -1303,7 +1171,7 @@ fn measure_book(book: &Path) -> Result<u64, Error> {
 
 /// Describes the size of the book for the budget messages.
 fn book_description(book: Option<u64>) -> String {
-    book.map_or("a book that was not measured".to_string(), |bytes| format!("{} bytes of book", grouped(bytes)))
+    book.map_or("a book that was not measured".to_string(), |bytes| format!("{} bytes of book", group_digits(bytes)))
 }
 
 /// Returns the problem when the Pages artifact and the book exceed the budget. Nothing is ever trimmed to fit.
@@ -1312,10 +1180,10 @@ fn budget_problem(pages: u64, book: Option<u64>, budget: u64) -> Option<String> 
     (total > budget).then(|| {
         format!(
             "the Pages artifact ({} bytes) and {} exceed the budget of {} bytes by {} bytes",
-            grouped(pages),
+            group_digits(pages),
             book_description(book),
-            grouped(budget),
-            grouped(total - budget),
+            group_digits(budget),
+            group_digits(total - budget),
         )
     })
 }
@@ -1333,7 +1201,7 @@ fn validate_packages(
     let target = work.join("package");
     remove_tree(&target.join("package"))?;
     std::fs::create_dir_all(&target).map_err(Error::io(&target))?;
-    let packages = metadata.publishable().collect::<Vec<_>>();
+    let packages = metadata.packages().iter().filter(|package| package.is_publishable()).collect::<Vec<_>>();
     let mut command = Command::new("cargo");
     command.args(["package", "--locked", "--no-verify"]);
     if environment.dirty {
@@ -1344,7 +1212,7 @@ fn validate_packages(
         command.arg("--allow-dirty");
     }
     for package in &packages {
-        command.args(["-p", &package.name]);
+        command.args(["-p", package.name()]);
     }
     command.current_dir(repository.root()).env("CARGO_TARGET_DIR", &target);
     repository.apply_toolchain(&mut command)?;
@@ -1360,10 +1228,9 @@ fn validate_packages(
     }
     let mut results = Vec::new();
     for package in packages {
-        let archive = format!("{}-{}", package.name, package.version);
+        let archive = format!("{}-{}", package.name(), package.version());
         let path = target.join("package").join(format!("{archive}.crate"));
-        let directory = package.manifest_path.parent().unwrap();
-        let readme = directory.join(package.readme.as_deref().unwrap_or("README.md"));
+        let readme = package.directory().join(package.readme().unwrap_or("README.md"));
         let problems = match (read_archive(&path), std::fs::read(&readme)) {
             (Ok(files), Ok(readme)) => validate_archive(&archive, &files, &readme, &originals),
             (Err(error), _) => vec![error.to_string()],
@@ -1473,19 +1340,6 @@ fn wait_for_dependencies(order: &OsStr, arguments: &[OsString], wait: Duration) 
     Ok(())
 }
 
-/// Formats a byte count with thousands separators.
-fn grouped(number: u64) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -1494,6 +1348,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    use crate::tests::{dependency, metadata, package};
 
     use super::*;
 
@@ -1528,35 +1384,6 @@ mod tests {
         href = "beta::Item"
         reason = "The Pages artifact leaves out `beta`."
     "#;
-
-    fn package(name: &str, features: serde_json::Value, dependencies: serde_json::Value) -> serde_json::Value {
-        json!({
-            "name": name,
-            "version": "0.1.0",
-            "id": format!("path+file:///repository/{name}#0.1.0"),
-            "publish": null,
-            "targets": [{ "name": name, "kind": ["lib"] }],
-            "features": features,
-            "dependencies": dependencies,
-            "manifest_path": format!("/repository/{name}/Cargo.toml"),
-            "readme": "README.md",
-        })
-    }
-
-    fn dependency(name: &str, optional: bool) -> serde_json::Value {
-        json!({
-            "name": name,
-            "rename": null,
-            "kind": null,
-            "optional": optional,
-            "uses_default_features": true,
-            "features": [],
-        })
-    }
-
-    fn metadata(packages: Vec<serde_json::Value>) -> Metadata {
-        Metadata::parse(&json!({ "packages": packages }).to_string()).unwrap()
-    }
 
     /// Returns a workspace with the two profile packages, an unpublished library and a package without a library.
     /// Enabling `alpha/generate` enables the excluded `beta/generate-bindings` and its `bindgen` dependency.
@@ -1755,136 +1582,6 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_parse() {
-        let mut development = dependency("beta", false);
-        development["kind"] = json!("dev");
-        let mut build = dependency("gamma", false);
-        build["kind"] = json!("build");
-        let metadata =
-            metadata(vec![package("alpha", json!({}), json!([dependency("delta", true), development, build]))]);
-        assert_eq!(
-            metadata.packages[0]
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.name.as_str())
-                .collect::<Vec<_>>(),
-            ["delta", "gamma"],
-        );
-        assert!(matches!(
-            Metadata::parse("{}"),
-            Err(Error::Check { message }) if message == "`cargo metadata` printed unexpected JSON: missing field \
-                `packages` at line 1 column 2",
-        ));
-    }
-
-    #[test]
-    fn test_metadata_documented_dependencies() {
-        // `alpha-core` reaches `gamma` through `beta`, which is not documented, and `delta` through a build dependency.
-        // A development dependency is not followed. The crate names replace hyphens and follow renamed targets.
-        let mut development = dependency("epsilon", false);
-        development["kind"] = json!("dev");
-        let mut build = dependency("delta", false);
-        build["kind"] = json!("build");
-        let mut delta = package("delta", json!({}), json!([]));
-        delta["targets"] = json!([{ "name": "delta-renamed", "kind": ["proc-macro"] }]);
-        let metadata = metadata(vec![
-            package("alpha-core", json!({}), json!([dependency("beta", true), development, build])),
-            package("beta", json!({}), json!([dependency("gamma", false), dependency("serde", false)])),
-            package("gamma", json!({}), json!([])),
-            delta,
-            package("epsilon", json!({}), json!([])),
-        ]);
-        assert_eq!(
-            metadata.documented_dependencies(&["alpha-core", "gamma", "delta", "epsilon"]),
-            BTreeMap::from([
-                ("alpha_core".to_string(), vec!["delta_renamed".to_string(), "gamma".to_string()]),
-                ("delta_renamed".to_string(), Vec::new()),
-                ("epsilon".to_string(), Vec::new()),
-                ("gamma".to_string(), Vec::new()),
-            ]),
-        );
-    }
-
-    #[test]
-    fn test_metadata_excluded_features() {
-        // A weak feature applies only once something else enables the optional dependency.
-        let metadata = metadata(vec![
-            package(
-                "alpha",
-                json!({ "default": [], "weak": ["beta?/generate-bindings"], "strong": ["dep:beta"] }),
-                json!([dependency("beta", true)]),
-            ),
-            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
-        ]);
-        assert_eq!(metadata.excluded_features("alpha", &["weak".to_string()]), BTreeSet::new());
-        assert_eq!(
-            metadata.excluded_features("alpha", &["weak".to_string(), "strong".to_string()]),
-            BTreeSet::from([("beta".to_string(), "generate-bindings".to_string())]),
-        );
-    }
-
-    #[test]
-    fn test_metadata_excluded_features_development_dependencies() {
-        let mut development = dependency("beta", false);
-        development["kind"] = json!("dev");
-        development["features"] = json!(["generate-bindings"]);
-        let metadata = metadata(vec![
-            package("alpha", json!({ "default": [] }), json!([development])),
-            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
-        ]);
-        assert_eq!(metadata.excluded_features("alpha", &[]), BTreeSet::new());
-    }
-
-    #[test]
-    fn test_metadata_excluded_features_dependency_forms() {
-        // A renamed dependency is named by its new name, a dependency without default features does not enable them,
-        // and a strong `dependency/feature` also enables the implicit feature of an optional dependency.
-        let mut renamed = dependency("beta", true);
-        renamed["rename"] = json!("renamed");
-        let mut without_defaults = dependency("gamma", false);
-        without_defaults["uses_default_features"] = json!(false);
-        let metadata = metadata(vec![
-            package(
-                "alpha",
-                json!({
-                    "default": [],
-                    "renamed": ["dep:renamed"],
-                    "generate": ["renamed/generate-bindings"],
-                    "bindgen": ["dep:bindgen"],
-                    "strong": ["bindgen/std"],
-                }),
-                json!([renamed, without_defaults, dependency("bindgen", true)]),
-            ),
-            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
-            package("gamma", json!({ "default": ["generate-bindings"], "generate-bindings": [] }), json!([])),
-        ]);
-        assert_eq!(metadata.excluded_features("alpha", &[]), BTreeSet::new());
-        assert_eq!(
-            metadata.excluded_features("alpha", &["generate".to_string()]),
-            BTreeSet::from([("beta".to_string(), "generate-bindings".to_string())]),
-        );
-        assert_eq!(
-            metadata.excluded_features("alpha", &["strong".to_string()]),
-            BTreeSet::from([("alpha".to_string(), "bindgen".to_string())]),
-        );
-    }
-
-    #[test]
-    fn test_metadata_package_library() {
-        let mut macros = package("alpha-macros", json!({}), json!([]));
-        macros["targets"] = json!([{ "name": "alpha-macros", "kind": ["proc-macro"] }]);
-        let mut renamed = package("beta", json!({}), json!([]));
-        renamed["targets"] = json!([{ "name": "beta_main", "kind": ["bin"] }, { "name": "beta-lib", "kind": ["lib"] }]);
-        let mut binary = package("gamma", json!({}), json!([]));
-        binary["targets"] = json!([{ "name": "gamma", "kind": ["bin"] }]);
-        let metadata = metadata(vec![package("alpha-core", json!({}), json!([])), macros, renamed, binary]);
-        assert_eq!(
-            metadata.packages.iter().map(MetadataPackage::library).collect::<Vec<_>>(),
-            [Some("alpha_core".to_string()), Some("alpha_macros".to_string()), Some("beta_lib".to_string()), None,],
-        );
-    }
-
-    #[test]
     fn test_diagnostics_parse() {
         let stdout = [
             json!({
@@ -1977,6 +1674,98 @@ mod tests {
     }
 
     #[test]
+    fn test_excluded_features() {
+        // A weak feature applies only once something else enables the optional dependency.
+        let metadata = metadata(vec![
+            package(
+                "alpha",
+                json!({ "default": [], "weak": ["beta?/generate-bindings"], "strong": ["dep:beta"] }),
+                json!([dependency("beta", true)]),
+            ),
+            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
+        ]);
+        assert_eq!(excluded_features(&metadata, "alpha", &["weak".to_string()]), BTreeSet::new());
+        assert_eq!(
+            excluded_features(&metadata, "alpha", &["weak".to_string(), "strong".to_string()]),
+            BTreeSet::from([("beta".to_string(), "generate-bindings".to_string())]),
+        );
+    }
+
+    #[test]
+    fn test_excluded_features_development_dependencies() {
+        let mut development = dependency("beta", false);
+        development["kind"] = json!("dev");
+        development["features"] = json!(["generate-bindings"]);
+        let metadata = metadata(vec![
+            package("alpha", json!({ "default": [] }), json!([development])),
+            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
+        ]);
+        assert_eq!(excluded_features(&metadata, "alpha", &[]), BTreeSet::new());
+    }
+
+    #[test]
+    fn test_excluded_features_dependency_forms() {
+        // A renamed dependency is named by its new name, a dependency without default features does not enable them,
+        // and a strong `dependency/feature` also enables the implicit feature of an optional dependency.
+        let mut renamed = dependency("beta", true);
+        renamed["rename"] = json!("renamed");
+        let mut without_defaults = dependency("gamma", false);
+        without_defaults["uses_default_features"] = json!(false);
+        let metadata = metadata(vec![
+            package(
+                "alpha",
+                json!({
+                    "default": [],
+                    "renamed": ["dep:renamed"],
+                    "generate": ["renamed/generate-bindings"],
+                    "bindgen": ["dep:bindgen"],
+                    "strong": ["bindgen/std"],
+                }),
+                json!([renamed, without_defaults, dependency("bindgen", true)]),
+            ),
+            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
+            package("gamma", json!({ "default": ["generate-bindings"], "generate-bindings": [] }), json!([])),
+        ]);
+        assert_eq!(excluded_features(&metadata, "alpha", &[]), BTreeSet::new());
+        assert_eq!(
+            excluded_features(&metadata, "alpha", &["generate".to_string()]),
+            BTreeSet::from([("beta".to_string(), "generate-bindings".to_string())]),
+        );
+        assert_eq!(
+            excluded_features(&metadata, "alpha", &["strong".to_string()]),
+            BTreeSet::from([("alpha".to_string(), "bindgen".to_string())]),
+        );
+    }
+
+    #[test]
+    fn test_documented_dependencies() {
+        // `alpha-core` reaches `gamma` through `beta`, which is not documented, and `delta` through a build dependency.
+        // A development dependency is not followed. The crate names replace hyphens and follow renamed targets.
+        let mut development = dependency("epsilon", false);
+        development["kind"] = json!("dev");
+        let mut build = dependency("delta", false);
+        build["kind"] = json!("build");
+        let mut delta = package("delta", json!({}), json!([]));
+        delta["targets"] = json!([{ "name": "delta-renamed", "kind": ["proc-macro"] }]);
+        let metadata = metadata(vec![
+            package("alpha-core", json!({}), json!([dependency("beta", true), development, build])),
+            package("beta", json!({}), json!([dependency("gamma", false), dependency("serde", false)])),
+            package("gamma", json!({}), json!([])),
+            delta,
+            package("epsilon", json!({}), json!([])),
+        ]);
+        assert_eq!(
+            documented_dependencies(&metadata, &["alpha-core", "gamma", "delta", "epsilon"]),
+            BTreeMap::from([
+                ("alpha_core".to_string(), vec!["delta_renamed".to_string(), "gamma".to_string()]),
+                ("delta_renamed".to_string(), Vec::new()),
+                ("epsilon".to_string(), Vec::new()),
+                ("gamma".to_string(), Vec::new()),
+            ]),
+        );
+    }
+
+    #[test]
     fn test_compare_warnings() {
         let known = [warning("unclosed HTML tag `Name`"), warning("unclosed HTML tag `ValueRange`")];
         assert_eq!(compare_warnings(&known, &diagnostics(&known)), Vec::<String>::new());
@@ -2023,7 +1812,7 @@ mod tests {
             [("alpha", "alpha/extra/index.html", None), ("alpha", "alpha/index.html", Some("../beta/index.html"))];
         assert_eq!(
             validate_output(documentation, &crates, &gated).unwrap(),
-            ["unexpected documentation directory `stale`"]
+            ["unexpected documentation directory `stale`"],
         );
 
         // Missing crates, gated pages, gated text and search entries. The search index names `alpha_checkpoints`, which
@@ -2160,7 +1949,7 @@ mod tests {
         assert_eq!(problems.len(), NAMED_BROKEN_LINKS + 1);
         assert_eq!(
             problems[0],
-            "unexpected broken link `beta::Item0` in `alpha/index.html`, whose target is an item path"
+            "unexpected broken link `beta::Item0` in `alpha/index.html`, whose target is an item path",
         );
         assert_eq!(problems[NAMED_BROKEN_LINKS], "2 more unexpected broken links");
     }
@@ -2269,8 +2058,9 @@ mod tests {
         let mut beta = package("beta", json!({}), json!([]));
         beta["targets"] = json!([{ "name": "beta-lib", "kind": ["lib"] }]);
         let metadata = metadata(vec![package("alpha-core", json!({}), json!([dependency("beta", false)])), beta]);
-        let order =
-            OsString::from(serde_json::to_string(&metadata.documented_dependencies(&["alpha-core", "beta"])).unwrap());
+        let order = OsString::from(
+            serde_json::to_string(&documented_dependencies(&metadata, &["alpha-core", "beta"])).unwrap(),
+        );
         let directory = tempfile::tempdir().unwrap();
         let arguments = ["--edition", "2024", "--crate-name", "alpha_core", "src/lib.rs", "-o"]
             .into_iter()
@@ -2280,11 +2070,11 @@ mod tests {
 
         // The dependency's directory appears while the wrapper waits, well before the deadline.
         let dependency = directory.path().join("beta_lib");
+        let started = Instant::now();
         let creator = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             std::fs::create_dir(dependency).unwrap();
         });
-        let started = Instant::now();
         assert!(matches!(wait_for_dependencies(&order, &arguments, Duration::from_secs(30)), Ok(())));
         assert!(started.elapsed() >= Duration::from_millis(200));
         creator.join().unwrap();
@@ -2329,12 +2119,5 @@ mod tests {
             wait_for_dependencies(&OsString::from_vec(vec![0xff]), &[], Duration::ZERO),
             Err(Error::Check { message }) if message == "`RYFT_DOCS_RUSTDOC_ORDER` is not valid UTF-8",
         ));
-    }
-
-    #[test]
-    fn test_grouped() {
-        assert_eq!(grouped(0), "0");
-        assert_eq!(grouped(1_000), "1,000");
-        assert_eq!(grouped(632_369_465), "632,369,465");
     }
 }

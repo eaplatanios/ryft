@@ -29,7 +29,7 @@ use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::Artifact;
 use crate::inventory::Group;
@@ -69,11 +69,8 @@ pub(crate) struct Repository {
     /// The root directory of the checkout.
     root: PathBuf,
 
-    /// The cached result of [`Repository::packages`].
-    packages: OnceLock<BTreeMap<String, PathBuf>>,
-
     /// The cached result of [`Repository::metadata`].
-    metadata: OnceLock<String>,
+    metadata: OnceLock<Metadata>,
 
     /// The cached result of [`Repository::revision`].
     revision: OnceLock<String>,
@@ -88,13 +85,7 @@ impl Repository {
 
     /// Creates a [`Repository`] rooted at `root`.
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            packages: OnceLock::new(),
-            metadata: OnceLock::new(),
-            revision: OnceLock::new(),
-            toolchain: OnceLock::new(),
-        }
+        Self { root, metadata: OnceLock::new(), revision: OnceLock::new(), toolchain: OnceLock::new() }
     }
 
     /// Returns the repository root.
@@ -117,8 +108,9 @@ impl Repository {
         self.docs().join("src")
     }
 
-    /// Returns the output of `cargo metadata --locked --no-deps --format-version 1` for the workspace.
-    pub(crate) fn metadata(&self) -> Result<&str, Error> {
+    /// Returns the workspace packages as `cargo metadata --locked --no-deps --format-version 1` describes them. Cargo
+    /// runs once, and later calls reuse its parsed output.
+    pub(crate) fn metadata(&self) -> Result<&Metadata, Error> {
         if let Some(metadata) = self.metadata.get() {
             return Ok(metadata);
         }
@@ -128,24 +120,8 @@ impl Repository {
         if code != 0 {
             return Err(Error::check(format!("`cargo metadata` failed:\n{stderr}")));
         }
-        Ok(self.metadata.get_or_init(|| stdout))
-    }
-
-    /// Maps each workspace package to its directory, as Cargo reports it.
-    pub(crate) fn packages(&self) -> Result<&BTreeMap<String, PathBuf>, Error> {
-        if let Some(packages) = self.packages.get() {
-            return Ok(packages);
-        }
-        let metadata: serde_json::Value = serde_json::from_str(self.metadata()?)
-            .map_err(|error| Error::check(format!("`cargo metadata` printed invalid JSON: {error}")))?;
-        let mut packages = BTreeMap::new();
-        for package in metadata["packages"].as_array().into_iter().flatten() {
-            let (Some(name), Some(manifest)) = (package["name"].as_str(), package["manifest_path"].as_str()) else {
-                return Err(Error::check("`cargo metadata` listed a package without a name or manifest path"));
-            };
-            packages.insert(name.to_string(), Path::new(manifest).parent().unwrap().to_path_buf());
-        }
-        Ok(self.packages.get_or_init(|| packages))
+        let metadata = Metadata::parse(&stdout)?;
+        Ok(self.metadata.get_or_init(|| metadata))
     }
 
     /// Returns the full revision of `HEAD`. The guide pins every displayed Ryft dependency to it.
@@ -187,6 +163,208 @@ impl Repository {
         };
         command.env("RUSTUP_TOOLCHAIN", channel).env_remove("DOCS_RS");
         Ok(())
+    }
+}
+
+/// The workspace packages as the output of `cargo metadata --no-deps` describes them, with the parts that the commands
+/// read and without development dependencies.
+#[derive(Deserialize)]
+pub(crate) struct Metadata {
+    /// The workspace packages, in the order that Cargo lists them.
+    packages: Vec<MetadataPackage>,
+}
+
+impl Metadata {
+    /// Parses the JSON output of `cargo metadata` and drops every development dependency, which takes part in no
+    /// library build.
+    pub(crate) fn parse(text: &str) -> Result<Self, Error> {
+        let mut metadata: Self = serde_json::from_str(text)
+            .map_err(|error| Error::check(format!("`cargo metadata` printed unexpected JSON: {error}")))?;
+        for package in &mut metadata.packages {
+            package.dependencies.retain(|dependency| dependency.kind.as_deref() != Some("dev"));
+        }
+        Ok(metadata)
+    }
+
+    /// Returns the workspace packages, in the order that Cargo lists them.
+    pub(crate) fn packages(&self) -> &[MetadataPackage] {
+        &self.packages
+    }
+
+    /// Returns the workspace package named `name`.
+    pub(crate) fn package(&self, name: &str) -> Option<&MetadataPackage> {
+        self.packages.iter().find(|package| package.name == name)
+    }
+}
+
+/// A workspace package as `cargo metadata` describes it.
+#[derive(Deserialize)]
+pub(crate) struct MetadataPackage {
+    /// The package name.
+    name: String,
+
+    /// The package version.
+    version: String,
+
+    /// The package identifier that Cargo's JSON messages use.
+    #[serde(rename = "id")]
+    identifier: String,
+
+    /// The registries that the package may be published to, where `None` means any and an empty list means none.
+    publish: Option<Vec<String>>,
+
+    /// The package's targets.
+    #[serde(default)]
+    targets: Vec<MetadataTarget>,
+
+    /// The package's features, each with the entries that it enables.
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
+
+    /// The package's dependencies, without development dependencies once [`Metadata::parse`] has returned.
+    #[serde(default)]
+    dependencies: Vec<MetadataDependency>,
+
+    /// The path of the package's `Cargo.toml`.
+    manifest_path: PathBuf,
+
+    /// The README path that the manifest names, relative to the manifest's directory.
+    readme: Option<String>,
+}
+
+impl MetadataPackage {
+    /// Returns the package name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the package version.
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Returns the package identifier that Cargo's JSON messages use.
+    pub(crate) fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns whether the package may be published, which is what `cargo package` archives.
+    pub(crate) fn is_publishable(&self) -> bool {
+        self.publish.as_ref().is_none_or(|registries| !registries.is_empty())
+    }
+
+    /// Returns the package's targets.
+    pub(crate) fn targets(&self) -> &[MetadataTarget] {
+        &self.targets
+    }
+
+    /// Returns the package's features, each with the entries that it enables.
+    pub(crate) fn features(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.features
+    }
+
+    /// Returns the package's dependencies, without development dependencies.
+    pub(crate) fn dependencies(&self) -> &[MetadataDependency] {
+        &self.dependencies
+    }
+
+    /// Returns the directory that holds the package's `Cargo.toml`.
+    pub(crate) fn directory(&self) -> &Path {
+        self.manifest_path.parent().unwrap()
+    }
+
+    /// Returns the README path that the manifest names, relative to [`MetadataPackage::directory`], if it names one.
+    pub(crate) fn readme(&self) -> Option<&str> {
+        self.readme.as_deref()
+    }
+
+    /// Returns the crate name of the package's library or procedural macro target, as rustdoc names its directory and
+    /// Cargo passes it to rustdoc with `--crate-name`.
+    pub(crate) fn library(&self) -> Option<String> {
+        self.targets
+            .iter()
+            .find(|target| target.kind.iter().any(|kind| kind == "lib" || kind == "proc-macro"))
+            .map(|target| target.name.replace('-', "_"))
+    }
+}
+
+/// A target of a workspace package.
+#[derive(Deserialize)]
+pub(crate) struct MetadataTarget {
+    /// The target name, which may contain hyphens.
+    name: String,
+
+    /// The target kinds, such as `lib`, `proc-macro`, `bin` or `example`.
+    kind: Vec<String>,
+
+    /// The features that the target needs.
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
+}
+
+impl MetadataTarget {
+    /// Returns the target name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the features that the target needs.
+    pub(crate) fn required_features(&self) -> &[String] {
+        &self.required_features
+    }
+
+    /// Returns whether the target is an `[[example]]` target.
+    pub(crate) fn is_example(&self) -> bool {
+        self.kind.iter().any(|kind| kind == "example")
+    }
+}
+
+/// A dependency declaration of a workspace package.
+#[derive(Deserialize)]
+pub(crate) struct MetadataDependency {
+    /// The name of the package that the dependency resolves to.
+    name: String,
+
+    /// The name that the declaring package uses for the dependency, when it differs from `name`.
+    rename: Option<String>,
+
+    /// The dependency kind, which is `None` for a normal dependency, `build` or `dev`.
+    kind: Option<String>,
+
+    /// Whether the dependency is optional.
+    optional: bool,
+
+    /// Whether the dependency enables its default features.
+    uses_default_features: bool,
+
+    /// The features that the dependency enables.
+    features: Vec<String>,
+}
+
+impl MetadataDependency {
+    /// Returns the name of the package that the dependency resolves to.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns whether the dependency is optional.
+    pub(crate) fn optional(&self) -> bool {
+        self.optional
+    }
+
+    /// Returns whether the dependency enables its default features.
+    pub(crate) fn uses_default_features(&self) -> bool {
+        self.uses_default_features
+    }
+
+    /// Returns the features that the dependency enables.
+    pub(crate) fn features(&self) -> &[String] {
+        &self.features
+    }
+
+    /// Returns the name that the package's features use for this dependency.
+    pub(crate) fn key(&self) -> &str {
+        self.rename.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -439,15 +617,12 @@ environment:
         Ok(work)
     }
 
-    /// Writes `report` as pretty-printed JSON, followed by a line break, to the file that `--report` names. Without
-    /// `--report` this does nothing.
+    /// Writes `report` with [`write_json`] to the file that `--report` names. Without `--report` this does nothing.
     pub(crate) fn write_report(&self, report: &impl Serialize) -> Result<(), Error> {
-        let Some(path) = &self.report else {
-            return Ok(());
-        };
-        let mut text = serde_json::to_string_pretty(report).unwrap();
-        text.push('\n');
-        std::fs::write(path, text).map_err(Error::io(path))
+        match &self.report {
+            Some(path) => write_json(path, report),
+            None => Ok(()),
+        }
     }
 }
 
@@ -491,6 +666,28 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Returns `text` with `\r\n` line endings replaced by `\n` and its final newlines removed, so that two texts that
+/// differ only in those compare equal.
+pub(crate) fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").trim_end_matches('\n').to_string()
+}
+
+/// Describes where `actual` first differs from `expected`, line by line, for a message that continues with "differs in"
+/// or "the first difference is in". The two names say what each text is (e.g., `["expected", "rendered"]`).
+///
+/// For texts that differ only in their trailing lines, the description gives the two line counts instead.
+pub(crate) fn first_difference(expected: &str, actual: &str, names: [&str; 2]) -> String {
+    let [expected_name, actual_name] = names;
+    let expected_lines = expected.split('\n').collect::<Vec<_>>();
+    let actual_lines = actual.split('\n').collect::<Vec<_>>();
+    for (number, (left, right)) in expected_lines.iter().zip(&actual_lines).enumerate() {
+        if left != right {
+            return format!("line {}\n    {expected_name}: {left}\n    {actual_name}: {right}", number + 1);
+        }
+    }
+    format!("the line count ({} {expected_name}, {} {actual_name})", expected_lines.len(), actual_lines.len(),)
+}
+
 /// Decodes the `%XX` escapes of a URL path. Invalid escapes stay as they are, and when the decoded bytes are not valid
 /// UTF-8 the whole text stays as it is.
 pub(crate) fn percent_decode(text: &str) -> String {
@@ -513,15 +710,41 @@ pub(crate) fn percent_decode(text: &str) -> String {
     String::from_utf8(decoded).unwrap_or_else(|_| text.to_string())
 }
 
+/// Formats a number with `,` between groups of three digits (e.g., `1,234,567`).
+pub(crate) fn group_digits(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Writes `value` as pretty-printed JSON, followed by a line break, to the file at `path`.
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
+    let mut text = serde_json::to_string_pretty(value).unwrap();
+    text.push('\n');
+    std::fs::write(path, text).map_err(Error::io(path))
+}
+
 /// Copies the directory `from` to `to` with everything under it, creating `to` and merging into it if it exists.
+///
+/// A symbolic link to a file is copied as the file that it points to. A symbolic link to a directory is skipped. Like
+/// [`files_under`] and [`directory_bytes`](process::directory_bytes), this function never follows such a link, because
+/// following it could copy a tree twice or never end, and a copied relative link could point elsewhere from its new
+/// place. A tree that needs the linked files then fails where they are missing (e.g., in the link check of the book).
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(to).map_err(Error::io(to))?;
     for entry in std::fs::read_dir(from).map_err(Error::io(from))? {
-        let source = entry.map_err(Error::io(from))?.path();
-        let destination = to.join(source.file_name().unwrap());
-        if source.is_dir() {
+        let entry = entry.map_err(Error::io(from))?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry.file_type().map_err(Error::io(&source))?.is_dir() {
             copy_tree(&source, &destination)?;
-        } else {
+        } else if !source.is_dir() {
             std::fs::copy(&source, &destination).map_err(Error::io(&source))?;
         }
     }
@@ -597,16 +820,53 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsStr;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     use crate::inventory::tests::repository;
 
     use super::*;
+
+    /// Returns a `cargo metadata` package record under `/repository` with one library target named after the package.
+    pub(crate) fn package(
+        name: &str,
+        features: serde_json::Value,
+        dependencies: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "name": name,
+            "version": "0.1.0",
+            "id": format!("path+file:///repository/{name}#0.1.0"),
+            "publish": null,
+            "targets": [{ "name": name, "kind": ["lib"] }],
+            "features": features,
+            "dependencies": dependencies,
+            "manifest_path": format!("/repository/{name}/Cargo.toml"),
+            "readme": "README.md",
+        })
+    }
+
+    /// Returns a `cargo metadata` record of a normal dependency on `name` that enables its default features.
+    pub(crate) fn dependency(name: &str, optional: bool) -> serde_json::Value {
+        json!({
+            "name": name,
+            "rename": null,
+            "kind": null,
+            "optional": optional,
+            "uses_default_features": true,
+            "features": [],
+        })
+    }
+
+    /// Returns the parsed metadata of a workspace with the given package records.
+    pub(crate) fn metadata(packages: Vec<serde_json::Value>) -> Metadata {
+        Metadata::parse(&json!({ "packages": packages }).to_string()).unwrap()
+    }
 
     fn parse(arguments: &[&str]) -> Result<Option<Options>, Error> {
         let checkout = Repository::new(PathBuf::from("/checkout"));
@@ -614,22 +874,11 @@ mod tests {
     }
 
     #[test]
-    fn test_repository_packages() {
+    fn test_repository_metadata() {
+        // The parsed metadata is cached, so a later call does not run Cargo, which would fail in this checkout.
         let checkout = Repository::new(PathBuf::from("/checkout"));
-        let metadata = r#"{"packages": [{"name": "ryft", "manifest_path": "/checkout/crates/ryft/Cargo.toml"}]}"#;
-        checkout.metadata.set(metadata.to_string()).unwrap();
-        assert_eq!(
-            checkout.packages().unwrap(),
-            &BTreeMap::from([("ryft".to_string(), PathBuf::from("/checkout/crates/ryft"))]),
-        );
-
-        let checkout = Repository::new(PathBuf::from("/checkout"));
-        checkout.metadata.set(r#"{"packages": [{"name": "ryft"}]}"#.to_string()).unwrap();
-        assert!(matches!(
-            checkout.packages(),
-            Err(Error::Check { message })
-                if message == "`cargo metadata` listed a package without a name or manifest path",
-        ));
+        assert!(checkout.metadata.set(metadata(vec![package("ryft", json!({}), json!([]))])).is_ok());
+        assert_eq!(checkout.metadata().unwrap().package("ryft").unwrap().directory(), Path::new("/repository/ryft"));
     }
 
     #[test]
@@ -677,6 +926,97 @@ mod tests {
             Err(Error::Check { message })
                 if message == "`rust-toolchain.toml` has a `toolchain.channel` that is not a string",
         ));
+    }
+
+    #[test]
+    fn test_metadata_parse() {
+        let mut development = dependency("beta", false);
+        development["kind"] = json!("dev");
+        let mut build = dependency("gamma", false);
+        build["kind"] = json!("build");
+        let metadata =
+            metadata(vec![package("alpha", json!({}), json!([dependency("delta", true), development, build]))]);
+        assert_eq!(
+            metadata.packages()[0].dependencies().iter().map(MetadataDependency::name).collect::<Vec<_>>(),
+            ["delta", "gamma"],
+        );
+        assert!(matches!(
+            Metadata::parse("{}"),
+            Err(Error::Check { message }) if message == "`cargo metadata` printed unexpected JSON: missing field \
+                `packages` at line 1 column 2",
+        ));
+        assert!(matches!(
+            Metadata::parse(r#"{"packages": [{"name": "ryft"}]}"#),
+            Err(Error::Check { message }) if message == "`cargo metadata` printed unexpected JSON: missing field \
+                `version` at line 1 column 30",
+        ));
+    }
+
+    #[test]
+    fn test_metadata_package() {
+        let metadata = metadata(vec![package("alpha", json!({}), json!([])), package("beta", json!({}), json!([]))]);
+        assert_eq!(metadata.package("beta").map(MetadataPackage::name), Some("beta"));
+        assert!(metadata.package("gamma").is_none());
+    }
+
+    #[test]
+    fn test_metadata_package_is_publishable() {
+        let mut unpublished = package("alpha", json!({}), json!([]));
+        unpublished["publish"] = json!([]);
+        let mut registry = package("beta", json!({}), json!([]));
+        registry["publish"] = json!(["crates-io"]);
+        let metadata = metadata(vec![unpublished, registry, package("gamma", json!({}), json!([]))]);
+        assert_eq!(
+            metadata.packages().iter().map(MetadataPackage::is_publishable).collect::<Vec<_>>(),
+            [false, true, true],
+        );
+    }
+
+    #[test]
+    fn test_metadata_package_directory() {
+        let metadata = metadata(vec![package("alpha", json!({}), json!([]))]);
+        assert_eq!(metadata.packages()[0].directory(), Path::new("/repository/alpha"));
+    }
+
+    #[test]
+    fn test_metadata_package_library() {
+        let mut macros = package("alpha-macros", json!({}), json!([]));
+        macros["targets"] = json!([{ "name": "alpha-macros", "kind": ["proc-macro"] }]);
+        let mut renamed = package("beta", json!({}), json!([]));
+        renamed["targets"] = json!([{ "name": "beta_main", "kind": ["bin"] }, { "name": "beta-lib", "kind": ["lib"] }]);
+        let mut binary = package("gamma", json!({}), json!([]));
+        binary["targets"] = json!([{ "name": "gamma", "kind": ["bin"] }]);
+        let metadata = metadata(vec![package("alpha-core", json!({}), json!([])), macros, renamed, binary]);
+        assert_eq!(
+            metadata.packages().iter().map(MetadataPackage::library).collect::<Vec<_>>(),
+            [Some("alpha_core".to_string()), Some("alpha_macros".to_string()), Some("beta_lib".to_string()), None],
+        );
+    }
+
+    #[test]
+    fn test_metadata_target_is_example() {
+        let mut alpha = package("alpha", json!({}), json!([]));
+        alpha["targets"] = json!([
+            { "name": "alpha", "kind": ["lib"] },
+            { "name": "demo", "kind": ["example"], "required-features": ["extra"] },
+        ]);
+        let metadata = metadata(vec![alpha]);
+        let targets = metadata.packages()[0].targets();
+        assert_eq!(targets.iter().map(MetadataTarget::is_example).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(targets[1].name(), "demo");
+        assert_eq!(targets[1].required_features(), ["extra"]);
+        assert_eq!(targets[0].required_features(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_metadata_dependency_key() {
+        let mut renamed = dependency("beta", false);
+        renamed["rename"] = json!("renamed");
+        let metadata = metadata(vec![package("alpha", json!({}), json!([renamed, dependency("gamma", false)]))]);
+        assert_eq!(
+            metadata.packages()[0].dependencies().iter().map(MetadataDependency::key).collect::<Vec<_>>(),
+            ["renamed", "gamma"],
+        );
     }
 
     #[test]
@@ -829,12 +1169,40 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_line_endings() {
+        assert_eq!(normalize_line_endings("a\r\nb\n\n"), "a\nb");
+        assert_eq!(normalize_line_endings("a\n\nb"), "a\n\nb");
+    }
+
+    #[test]
+    fn test_first_difference() {
+        let names = ["expected", "rendered"];
+        assert_eq!(first_difference("a\nb", "a\nc", names), "line 2\n    expected: b\n    rendered: c");
+        assert_eq!(first_difference("a\nb", "a", names), "the line count (2 expected, 1 rendered)");
+    }
+
+    #[test]
     fn test_percent_decode() {
         assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("caf%C3%A9"), "café");
         assert_eq!(percent_decode("a%20%FF"), "a%20%FF");
+    }
+
+    #[test]
+    fn test_group_digits() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(1_234), "1,234");
+        assert_eq!(group_digits(632_369_465), "632,369,465");
+    }
+
+    #[test]
+    fn test_write_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("manifest.json");
+        write_json(&path, &BTreeMap::from([("bytes", vec![1, 2])])).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"bytes\": [\n    1,\n    2\n  ]\n}\n");
     }
 
     #[test]
@@ -846,6 +1214,26 @@ mod tests {
         let to = directory.path().join("to");
         copy_tree(&from, &to).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("nested").join("file.txt")).unwrap(), "text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_tree_symbolic_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("from");
+        std::fs::create_dir_all(from.join("nested")).unwrap();
+        std::fs::write(from.join("nested").join("file.txt"), "text").unwrap();
+
+        // A link back to the root would make a copy that follows links nest `from` without end. A link to a file is
+        // copied as the file.
+        symlink(&from, from.join("nested").join("root")).unwrap();
+        symlink(from.join("nested").join("file.txt"), from.join("linked.txt")).unwrap();
+        let to = directory.path().join("to");
+        copy_tree(&from, &to).unwrap();
+        assert!(!to.join("nested").join("root").exists());
+        let linked = to.join("linked.txt");
+        assert!(!std::fs::symlink_metadata(&linked).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), "text");
     }
 
     #[test]

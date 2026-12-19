@@ -2,7 +2,9 @@
 //!
 //! The book is built from a staged copy of `docs/` into a clean destination under the deployed `/ryft/` prefix. The
 //! checks then read the rendered HTML back, because that is what a reader copies. mdBook renders a missing region as an
-//! empty block and still succeeds, so a successful `mdbook build` alone establishes little.
+//! empty block and still succeeds, so a successful `mdbook build` alone establishes little. With `--api`, the build
+//! also adds the rustdoc of a few host-only crates under `api/`, so that the link check can resolve the guide's API
+//! links.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -10,12 +12,14 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::api::build_subset;
 use crate::html::{CodeBlock, Page};
 use crate::inventory::{Case, Check, Inventory, chapters, contains_lines};
 use crate::markdown::{PLACEHOLDER, columns};
-use crate::process::{COMMAND_TIMEOUT, Measurement, directory_bytes, run};
-use crate::{Error, Options, Repository, copy_tree, files_under, normalize, percent_decode, remove_tree};
+use crate::process::{COMMAND_TIMEOUT, Measurement, directory_bytes, run, tail};
+use crate::{
+    Error, Options, Repository, copy_tree, files_under, first_difference, group_digits, normalize,
+    normalize_line_endings, percent_decode, remove_tree,
+};
 
 /// The pinned versions of the book tools, which `tools` compares with the installed versions. The install command in
 /// this crate's README and the version notice in [`KNOWN_WARNINGS`] repeat them, so all three change together.
@@ -28,8 +32,14 @@ const PINNED_TOOLS: [(&str, &str); 2] = [("mdbook", "0.5.4"), ("mdbook-katex", "
 const KNOWN_WARNINGS: [&str; 1] =
     ["This mdbook-katex was built against mdbook v0.5.3, but we are being called from mdbook v0.5.4"];
 
+/// The directory under the work directory that holds the built site, whose pages are under [`SITE_PREFIX`].
+pub(crate) const SITE_DIRECTORY: &str = "site";
+
 /// The path prefix that the site is deployed at.
 pub(crate) const SITE_PREFIX: &str = "ryft";
+
+/// The packages of the host-only rustdoc subset that `build --api` adds to the site.
+const SUBSET_PACKAGES: [&str; 5] = ["ryft", "ryft-core", "ryft-kernels", "ryft-macros", "ryft-optimizers"];
 
 /// The widest line that the book's code column shows.
 ///
@@ -88,8 +98,8 @@ pub(crate) fn build(repository: &Repository, options: &Options) -> Result<PathBu
     println!(
         "  ok  site at {} ({} bytes in files, {} bytes on disk)",
         site.join(SITE_PREFIX).display(),
-        grouped(apparent),
-        grouped(allocated),
+        group_digits(apparent),
+        group_digits(allocated),
     );
     options.write_report(&BookReport { commands: measurements, site_bytes: apparent, site_disk_bytes: allocated })?;
     Ok(site)
@@ -119,7 +129,7 @@ fn build_book(
     validate_tools(options)?;
     let work = options.work_directory(repository)?;
     let stage = work.join("stage");
-    let site = work.join("site");
+    let site = work.join(SITE_DIRECTORY);
     remove_tree(&stage)?;
     remove_tree(&site)?;
     let docs = repository.docs();
@@ -149,7 +159,7 @@ fn build_book(
     std::fs::create_dir_all(&generated).map_err(Error::io(&generated))?;
     for case in inventory.cases().iter().filter(|case| case.dependencies().is_some()) {
         let entries = displayed_dependencies(repository, &inventory, case)?;
-        let path = generated.join(format!("{}.toml", case.id()));
+        let path = generated.join(format!("{}.toml", case.identifier()));
         std::fs::write(&path, entries).map_err(Error::io(&path))?;
     }
 
@@ -196,6 +206,36 @@ fn build_book(
     Ok((site, inventory))
 }
 
+// TODO(eaplatanios): Copy the Pages artifact of `check api` into the site instead, once the site is deployed.
+/// Builds rustdoc for the host-only crates under `api/` of the site.
+///
+/// This is a prototype of the layout, not the Pages profile. It lets the link check resolve the guide's API links.
+fn build_subset(
+    repository: &Repository,
+    options: &Options,
+    site: &Path,
+    measurements: &mut Vec<Measurement>,
+) -> Result<(), Error> {
+    let target = options.work_directory(repository)?.join("target").join("api");
+    let mut command = Command::new("cargo");
+    command.args(["doc", "--locked", "--lib", "--no-deps", "--no-default-features"]);
+    for package in SUBSET_PACKAGES {
+        command.args(["-p", package]);
+    }
+    command
+        .current_dir(repository.root())
+        .env("CARGO_TARGET_DIR", &target)
+        .env("RUSTDOCFLAGS", "-D rustdoc::broken_intra_doc_links");
+    repository.apply_toolchain(&mut command)?;
+    let (code, _, stderr) = run(&mut command, options.timeout(), Some((measurements, "cargo doc")))?;
+    if code != 0 {
+        return Err(Error::check(format!("`cargo doc` failed with exit code {code}:\n{}", tail(&stderr))));
+    }
+    let destination = site.join(SITE_PREFIX).join("api");
+    remove_tree(&destination)?;
+    copy_tree(&target.join("doc"), &destination)
+}
+
 /// Returns the dependency entries that the guide shows for `case`. Every Ryft crate is pinned to the same full
 /// revision.
 fn displayed_dependencies(repository: &Repository, inventory: &Inventory, case: &Case) -> Result<String, Error> {
@@ -217,7 +257,7 @@ fn validate_delivered_text(repository: &Repository, site: &Path, inventory: &Inv
             let path = repository.examples().join(output);
             let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
             outputs.insert(normalize_line_endings(&text));
-            expected_outputs.insert(case.id(), text);
+            expected_outputs.insert(case.identifier(), text);
         }
     }
     for chapter in chapters(repository)? {
@@ -239,26 +279,24 @@ fn validate_delivered_text(repository: &Repository, site: &Path, inventory: &Inv
         for case in inventory.cases() {
             if case.shown_in().contains(&chapter) {
                 backends.insert(case.backend());
-                validate_block(&chapter, &page, case.id(), "complete program", case.program(), "rust", false)?;
+                validate_block(&chapter, &page, case.identifier(), "complete program", case.program(), "rust", false)?;
                 let entries = displayed_dependencies(repository, inventory, case)?;
-                validate_block(&chapter, &page, case.id(), "dependency entries", &entries, "toml", true)?;
+                validate_block(&chapter, &page, case.identifier(), "dependency entries", &entries, "toml", true)?;
             } else if case.excerpted_in().contains(&chapter) {
-                validate_block(&chapter, &page, case.id(), "excerpt", case.excerpt(), "rust", false)?;
+                validate_block(&chapter, &page, case.identifier(), "excerpt", case.excerpt(), "rust", false)?;
             } else {
                 continue;
             }
-            if let Some(output) = expected_outputs.get(case.id()) {
-                validate_block(&chapter, &page, case.id(), "expected output", output, "text", true)?;
+            if let Some(output) = expected_outputs.get(case.identifier()) {
+                validate_block(&chapter, &page, case.identifier(), "expected output", output, "text", true)?;
             }
         }
         validate_backend_tabs(&chapter, &page, &backends)?;
     }
-    let shown = inventory
-        .cases()
-        .iter()
-        .flat_map(|case| case.shown_in().iter().chain(case.excerpted_in()))
-        .collect::<BTreeSet<_>>();
-    println!("  ok  delivered text in {} chapters matches {} cases", shown.len(), inventory.cases().len());
+    let delivered = inventory.cases().iter().filter(|case| case.shown_in().len() + case.excerpted_in().len() > 0);
+    let shown = delivered.clone().flat_map(|case| case.shown_in().iter().chain(case.excerpted_in()));
+    let shown = shown.collect::<BTreeSet<_>>();
+    println!("  ok  delivered text in {} chapters matches {} cases", shown.len(), delivered.count());
     Ok(())
 }
 
@@ -348,13 +386,13 @@ fn validate_block(
     };
     Err(Error::check(format!(
         "{chapter}: no copy target matches the {description} of case `{case}`. A reader who copies the block would not \
-         get the program that was tested. The closest `{language}` block first differs at {}",
-        first_difference(&expected, &normalize_line_endings(closest.text())),
+         get the program that was tested. The closest `{language}` block first differs in {}",
+        first_difference(&expected, &normalize_line_endings(closest.text()), ["expected", "rendered"]),
     )))
 }
 
-/// Requires the shared `backend` tab group and a heading for each backend on a page that shows cases of both
-/// backends. `backends` holds the backend of every case that the page shows.
+/// Requires the shared `backend` tab group and a heading for each backend on a page that shows cases of both backends.
+/// `backends` holds the backend of every case that the page shows.
 ///
 /// Links rely on the anchors, and `theme/guide.js` relies on the group, so every such page uses the same ones.
 fn validate_backend_tabs(chapter: &str, page: &Page, backends: &BTreeSet<Option<&str>>) -> Result<(), Error> {
@@ -479,8 +517,8 @@ fn validate_links(repository: &Repository, site: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Reports the planned chapters that are not written yet, and fails on them when `reject` is set because the site is
-/// to be published.
+/// Reports the planned chapters that are not written yet, and fails on them when `reject` is set because the site is to
+/// be published.
 fn validate_placeholders(repository: &Repository, reject: bool) -> Result<(), Error> {
     let listed = chapters(repository)?;
     let mut unwritten = Vec::new();
@@ -505,19 +543,6 @@ fn validate_placeholders(repository: &Repository, reject: bool) -> Result<(), Er
     Ok(())
 }
 
-/// Formats a number with `,` between groups of three digits.
-fn grouped(number: u64) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
 /// Returns whether `word` occurs in `line` with no word character on either side.
 fn has_word(line: &str, word: &str) -> bool {
     line.match_indices(word).any(|(start, _)| {
@@ -536,11 +561,6 @@ fn stylesheet_fonts(stylesheet: &str) -> Vec<&str> {
         .filter_map(|rest| rest.split(')').next())
         .filter(|url| url.starts_with("fonts/") && url.ends_with(".woff2"))
         .collect()
-}
-
-/// Returns `text` with `\r\n` line endings replaced by `\n` and its final newlines removed.
-fn normalize_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").trim_end_matches('\n').to_string()
 }
 
 /// Returns the first of the widest lines of `text`.
@@ -567,18 +587,6 @@ fn closest_block<'o>(candidates: &[&'o CodeBlock], expected: &str) -> Option<&'o
     closest.map(|(block, _)| block)
 }
 
-/// Describes where two texts first differ, line by line.
-fn first_difference(expected: &str, actual: &str) -> String {
-    let expected_lines = expected.split('\n').collect::<Vec<_>>();
-    let actual_lines = actual.split('\n').collect::<Vec<_>>();
-    for (number, (left, right)) in expected_lines.iter().zip(&actual_lines).enumerate() {
-        if left != right {
-            return format!("line {}\n    expected: {left}\n    rendered: {right}", number + 1);
-        }
-    }
-    format!("line count ({} expected, {} rendered)", expected_lines.len(), actual_lines.len())
-}
-
 /// Returns the parsed page at `path`, parsing it once.
 fn parse_cached<'o>(pages: &'o mut HashMap<PathBuf, Page>, path: &Path) -> Result<&'o Page, Error> {
     if !pages.contains_key(path) {
@@ -588,8 +596,10 @@ fn parse_cached<'o>(pages: &'o mut HashMap<PathBuf, Page>, path: &Path) -> Resul
     Ok(&pages[path])
 }
 
-/// Splits a URL into its scheme, whether it has a network location, its path and its fragment, as Python's
-/// `urllib.parse.urlsplit` does for the links that mdBook writes. The query is dropped.
+/// Splits a URL into its scheme, whether it has a network location, its path and its fragment, and drops the query.
+///
+/// The scheme is the text before the first `:` when it starts with a letter and holds only letters, digits, `+`, `-`
+/// and `.`. A network location follows a `//` and ends at the next `/`, where the path starts.
 fn split_url(link: &str) -> (Option<&str>, bool, &str, &str) {
     let (rest, fragment) = link.split_once('#').unwrap_or((link, ""));
     let rest = rest.split_once('?').map_or(rest, |(path, _)| path);
@@ -716,7 +726,7 @@ mod tests {
             validate_block("a.md", &shown, "example", "complete program", "fn main() {\n    walk();\n}", "rust", false),
             Err(Error::Check { message }) if message == "a.md: no copy target matches the complete program of case \
                 `example`. A reader who copies the block would not get the program that was tested. The closest \
-                `rust` block first differs at line 2\n    expected:     walk();\n    rendered:     run();",
+                `rust` block first differs in line 2\n    expected:     walk();\n    rendered:     run();",
         ));
         assert!(matches!(
             validate_block("a.md", &shown, "example", "expected output", "done", "text", true),
@@ -802,8 +812,8 @@ mod tests {
                     not define",
         ));
 
-        // The deployed file system is case sensitive. A case-insensitive one, as macOS uses by default, finds the
-        // file, so the spelling check rejects the link instead.
+        // The deployed file system is case sensitive. A case-insensitive one, as macOS uses by default, finds the file,
+        // so the spelling check rejects the link instead.
         let directory = site(&[("index.html", "<a href=\"Page.html\"></a>"), ("page.html", "")]);
         let expected = if directory.path().join(SITE_PREFIX).join("Page.html").is_file() {
             "index.html: `Page.html` differs from the file name only by case"
@@ -862,13 +872,6 @@ mod tests {
     }
 
     #[test]
-    fn test_grouped() {
-        assert_eq!(grouped(0), "0");
-        assert_eq!(grouped(1_234), "1,234");
-        assert_eq!(grouped(1_234_567), "1,234,567");
-    }
-
-    #[test]
     fn test_has_word() {
         assert!(has_word("2026-12-18 WARN (mdbook): something", "WARN"));
         assert!(has_word("[ERROR] failed", "ERROR"));
@@ -884,12 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_line_endings() {
-        assert_eq!(normalize_line_endings("a\r\nb\n\n"), "a\nb");
-        assert_eq!(normalize_line_endings("a\n\nb"), "a\n\nb");
-    }
-
-    #[test]
     fn test_widest_line() {
         assert_eq!(widest_line("ab\nabc\nxyz\na"), "abc");
     }
@@ -900,12 +897,6 @@ mod tests {
         let candidates = page.blocks().iter().collect::<Vec<_>>();
         assert_eq!(closest_block(&candidates, "a\nb\nz").unwrap().text(), "a\nb\nc");
         assert!(closest_block(&[], "a").is_none());
-    }
-
-    #[test]
-    fn test_first_difference() {
-        assert_eq!(first_difference("a\nb", "a\nc"), "line 2\n    expected: b\n    rendered: c");
-        assert_eq!(first_difference("a\nb", "a"), "line count (2 expected, 1 rendered)");
     }
 
     #[test]

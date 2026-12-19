@@ -15,7 +15,7 @@ use crate::inventory::{
 };
 use crate::markdown::columns;
 use crate::process::{COMMAND_TIMEOUT, Measurement, run, tail};
-use crate::{Error, Options, Repository, remove_tree};
+use crate::{Error, Metadata, Options, Repository, normalize_line_endings, remove_tree};
 
 /// Packages that a reference consumer must never pull in, because they build or load the native XLA stack.
 const NATIVE_PACKAGES: [&str; 4] = ["ryft-xla-sys", "ryft-xla", "ryft-mlir", "ryft-pjrt"];
@@ -50,7 +50,7 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
                 validate_case(repository, options, &inventory, case, &work, &mut measurements)?;
             }
             Check::EnvironmentRequired { environment, type_check: false } => {
-                println!("  --  {} untested: needs {environment} (not built)", case.id());
+                println!("  --  {} untested: needs {environment} (not built)", case.identifier());
             }
             Check::Excerpt { .. } | Check::Pending { .. } => {}
         }
@@ -90,8 +90,8 @@ pub(crate) fn assemble(repository: &Repository, options: &Options) -> Result<(),
     let work = options.work_directory(repository)?;
     for case in inventory.select(options.cases())? {
         if case.dependencies().is_some() {
-            let project = materialize(&inventory, repository.packages()?, case, &work)?;
-            println!("  ok  {} -> {}", case.id(), project.display());
+            let project = materialize(&inventory, repository.metadata()?, case, &work)?;
+            println!("  ok  {} -> {}", case.identifier(), project.display());
         }
     }
     Ok(())
@@ -119,19 +119,16 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
     inventory.validate_region_use(repository)?;
     inventory.validate_readmes(repository)?;
     inventory.validate_copies(repository, false)?;
-    let packages = repository.packages()?;
-    inventory.validate_owners(packages)?;
-    if let Some(doctest) = inventory.doctests().iter().find(|doctest| !packages.contains_key(doctest.package())) {
-        return Err(Error::check(format!("doctests: `{}` is not a workspace package", doctest.package())));
-    }
+    let metadata = repository.metadata()?;
+    inventory.validate_owners(metadata)?;
     if inventory.require_example_targets() {
-        inventory.validate_example_targets(repository.metadata()?)?;
+        inventory.validate_example_targets(metadata)?;
     }
     for case in inventory.cases() {
         match case.check() {
             Check::Run | Check::CheckOnly | Check::ExpectedFailure { .. } | Check::EnvironmentRequired { .. } => {}
-            Check::Excerpt { of } => println!("  ok  {} (excerpt of {of})", case.id()),
-            Check::Pending { reason } => println!("  --  {} is pending: {reason}", case.id()),
+            Check::Excerpt { of } => println!("  ok  {} (excerpt of {of})", case.identifier()),
+            Check::Pending { reason } => println!("  --  {} is pending: {reason}", case.identifier()),
         }
     }
 
@@ -144,36 +141,31 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
     println!("  --  {} cases by check: {}", inventory.cases().len(), counts.join(", "));
     let pending = inventory.pending();
     if options.reject_pending() && !pending.is_empty() {
-        let identifiers = pending.iter().map(|case| case.id()).collect::<Vec<_>>().join(", ");
+        let identifiers = pending.iter().map(|case| case.identifier()).collect::<Vec<_>>().join(", ");
         return Err(Error::check(format!("{} cases are pending and must be checked: {identifiers}", pending.len())));
     }
 
     Ok(())
 }
 
-/// Writes a fresh project for `case` under `work` and returns its directory. `packages` maps each workspace package to
-/// the directory that its dependency entry points at.
+/// Writes a fresh project for `case` under `work` and returns its directory. The dependency entry of each workspace
+/// package points at the directory that `metadata` gives for it.
 ///
 /// A library has no caller in its own project, so its manifest allows the `dead_code` lint. rustc attaches the note
 /// that names the lint to the first such warning of a compilation only, so the manifest is the one place to allow it.
-fn materialize(
-    inventory: &Inventory,
-    packages: &BTreeMap<String, PathBuf>,
-    case: &Case,
-    work: &Path,
-) -> Result<PathBuf, Error> {
-    let project = work.join("consumers").join(case.id());
+fn materialize(inventory: &Inventory, metadata: &Metadata, case: &Case, work: &Path) -> Result<PathBuf, Error> {
+    let project = work.join("consumers").join(case.identifier());
     remove_tree(&project)?;
     std::fs::create_dir_all(project.join("src")).map_err(Error::io(&project))?;
-    let dependencies = inventory.dependency_entries(case, |package| match packages.get(package) {
-        Some(directory) => Ok(vec![format!("path = \"{}\"", directory.display())]),
-        None => Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.id()))),
+    let dependencies = inventory.dependency_entries(case, |package| match metadata.package(package) {
+        Some(package) => Ok(vec![format!("path = \"{}\"", package.directory().display())]),
+        None => Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.identifier()))),
     })?;
     let mut manifest = format!(
         "[package]\nname = \"{}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
          # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n[workspace]\n\n\
          {dependencies}",
-        case.id(),
+        case.identifier(),
     );
     if case.library() {
         manifest.push_str(
@@ -219,15 +211,15 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
         if code == 0 {
             return Err(Error::check(format!(
                 "case `{}`: the program is formatted now, so remove its `rustfmt-exemption`",
-                case.id(),
+                case.identifier(),
             )));
         }
-        println!("  --  {} is not checked with rustfmt: {reason}", case.id());
+        println!("  --  {} is not checked with rustfmt: {reason}", case.identifier());
     } else if code != 0 {
         return Err(Error::check(format!(
             "case `{}`: the assembled program is not formatted with the workspace settings at {width} columns. Format \
              its sources with `--config {settings}`:\n{stdout}{stderr}",
-            case.id(),
+            case.identifier(),
         )));
     }
 
@@ -237,7 +229,7 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
         if line_width > width {
             return Err(Error::check(format!(
                 "case `{}`: line {} has {line_width} columns and the limit is {width}:\n{line}",
-                case.id(),
+                case.identifier(),
                 number + 1,
             )));
         }
@@ -260,7 +252,7 @@ fn validate_case(
     work: &Path,
     measurements: &mut Vec<Measurement>,
 ) -> Result<(), Error> {
-    let identifier = case.id();
+    let identifier = case.identifier();
     let group = case.group().unwrap();
     let example = case.example_target();
     let features = match example {
@@ -275,7 +267,7 @@ fn validate_case(
         }
         (repository.root().to_path_buf(), workspace_target(work, group))
     } else {
-        let project = materialize(inventory, repository.packages()?, case, work)?;
+        let project = materialize(inventory, repository.metadata()?, case, work)?;
         validate_format(repository, case, &project)?;
 
         // Cases in one group share compiled dependencies. The two groups have different native inputs.
@@ -373,11 +365,11 @@ fn validate_output(repository: &Repository, case: &Case, stdout: &str) -> Result
         (None, Some(text)) => (text.to_string(), "`expected-output-text`".to_string()),
         (None, None) => return Ok(()),
     };
-    let expected = expected.replace("\r\n", "\n");
-    if stdout.replace("\r\n", "\n").trim_end_matches('\n') != expected.trim_end_matches('\n') {
+    let expected = normalize_line_endings(&expected);
+    if normalize_line_endings(stdout) != expected {
         return Err(Error::check(format!(
             "case `{}`: output differs from {source}.\n--- expected\n{expected}\n--- actual\n{stdout}",
-            case.id(),
+            case.identifier(),
         )));
     }
     Ok(())
@@ -455,9 +447,11 @@ fn validate_expected_failure(identifier: &str, code: i32, stderr: &str, expected
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use serde_json::json;
     use tempfile::tempdir;
 
     use crate::inventory::tests::repository;
+    use crate::tests::{metadata, package};
 
     use super::*;
 
@@ -511,32 +505,39 @@ check = \"run\"
 expected-output = \"output.txt\"
 ";
 
+    // The expected-output file has other line endings than the program prints.
+    const FILES: [(&str, &str); 3] = [
+        ("docs/examples/cases.toml", CASES),
+        ("docs/examples/output.txt", "Kernel: add_one\r\n"),
+        ("README.md", README),
+    ];
+
     #[test]
     fn test_materialize() {
-        let (_directory, repository) = repository(&[("docs/examples/cases.toml", CASES), ("README.md", README)]);
+        let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
         let [program, library, _] = inventory.cases() else { panic!("expected three cases") };
-        let packages = BTreeMap::from([("ryft".to_string(), PathBuf::from("/checkout/crates/ryft"))]);
+        let workspace = metadata(vec![package("ryft", json!({}), json!([]))]);
         let work = tempdir().unwrap();
-        let project = materialize(&inventory, &packages, program, work.path()).unwrap();
+        let project = materialize(&inventory, &workspace, program, work.path()).unwrap();
         assert_eq!(project, work.path().join("consumers").join("program"));
         assert_eq!(
             std::fs::read_to_string(project.join("Cargo.toml")).unwrap(),
             "[package]\nname = \"program\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
              # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n\
              [workspace]\n\n\
-             [dependencies.ryft]\npath = \"/checkout/crates/ryft\"\ndefault-features = false\n",
+             [dependencies.ryft]\npath = \"/repository/ryft\"\ndefault-features = false\n",
         );
         assert_eq!(std::fs::read_to_string(project.join("src").join("main.rs")).unwrap(), "fn main() {}\n");
 
         // A library has no caller in its own project, so its manifest allows dead code.
-        let project = materialize(&inventory, &packages, library, work.path()).unwrap();
+        let project = materialize(&inventory, &workspace, library, work.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(project.join("Cargo.toml")).unwrap(),
             "[package]\nname = \"library\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
              # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n\
              [workspace]\n\n\
-             [dependencies.ryft]\npath = \"/checkout/crates/ryft\"\ndefault-features = false\n\n\
+             [dependencies.ryft]\npath = \"/repository/ryft\"\ndefault-features = false\n\n\
              # A library has no caller in its own project. The reader calls its functions from their own code.\n\
              [lints.rust]\ndead_code = \"allow\"\n",
         );
@@ -544,14 +545,14 @@ expected-output = \"output.txt\"
 
         // A dependency that is not a workspace package fails.
         assert!(matches!(
-            materialize(&inventory, &BTreeMap::new(), program, work.path()),
+            materialize(&inventory, &metadata(Vec::new()), program, work.path()),
             Err(Error::Check { message }) if message == "case `program`: `ryft` is not a workspace package",
         ));
     }
 
     #[test]
     fn test_source_file() {
-        let (_directory, repository) = repository(&[("docs/examples/cases.toml", CASES), ("README.md", README)]);
+        let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
         assert_eq!(source_file(&inventory.cases()[0]), "main.rs");
         assert_eq!(source_file(&inventory.cases()[1]), "lib.rs");
@@ -569,11 +570,7 @@ expected-output = \"output.txt\"
 
     #[test]
     fn test_validate_output() {
-        let (_directory, repository) = repository(&[
-            ("docs/examples/cases.toml", CASES),
-            ("docs/examples/output.txt", "Kernel: add_one\r\n"),
-            ("README.md", README),
-        ]);
+        let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
         let [program, library, output_file] = inventory.cases() else { panic!("expected three cases") };
 
@@ -582,7 +579,7 @@ expected-output = \"output.txt\"
         assert!(matches!(
             validate_output(&repository, program, "Kernel: add_two\n"),
             Err(Error::Check { message }) if message == "case `program`: output differs from \
-                `expected-output-text`.\n--- expected\nKernel: add_one\n\n--- actual\nKernel: add_two\n",
+                `expected-output-text`.\n--- expected\nKernel: add_one\n--- actual\nKernel: add_two\n",
         ));
 
         // An expected-output file may have other line endings than the program prints.
@@ -590,7 +587,7 @@ expected-output = \"output.txt\"
         assert!(matches!(
             validate_output(&repository, output_file, "Kernel: add_two\n"),
             Err(Error::Check { message }) if message == "case `output-file`: output differs from \
-                `docs/examples/output.txt`.\n--- expected\nKernel: add_one\n\n--- actual\nKernel: add_two\n",
+                `docs/examples/output.txt`.\n--- expected\nKernel: add_one\n--- actual\nKernel: add_two\n",
         ));
 
         // A case that only type-checks has no output to compare.
@@ -610,7 +607,7 @@ expected-output = \"output.txt\"
     #[test]
     fn test_program_diagnostics() {
         let dependency = "warning: unused import\n --> /checkout/crates/ryft-core/src/lib.rs:3:5\n";
-        assert_eq!(program_diagnostics(&format!("{MISSING_IMPORT}{SUMMARY}"), "main.rs"), [MISSING_IMPORT.trim_end()],);
+        assert_eq!(program_diagnostics(&format!("{MISSING_IMPORT}{SUMMARY}"), "main.rs"), [MISSING_IMPORT.trim_end()]);
         assert_eq!(program_diagnostics(dependency, "main.rs"), Vec::<String>::new());
         assert_eq!(program_diagnostics(MISSING_IMPORT, "lib.rs"), Vec::<String>::new());
     }
@@ -623,7 +620,7 @@ expected-output = \"output.txt\"
                           3 | type Pair = (u32, u32);\n  |      ^^^^\n  |\n\
                           = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default";
         let function = "warning: function `add` is never used\n --> src/lib.rs:5:4\n  |\n5 | fn add() {}\n  |    ^^^";
-        assert_eq!(program_diagnostics(&format!("{type_alias}\n{function}\n"), "lib.rs"), [type_alias, function],);
+        assert_eq!(program_diagnostics(&format!("{type_alias}\n{function}\n"), "lib.rs"), [type_alias, function]);
     }
 
     #[test]
