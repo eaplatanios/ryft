@@ -12,8 +12,10 @@ license.workspace = true
 # This tool must never depend on a Ryft crate or a native library. It runs the guide's examples as downstream consumers
 # in their own Cargo projects, so its own dependency graph stays small and builds without native inputs.
 [dependencies]
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
