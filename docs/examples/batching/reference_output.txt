@@ -1,0 +1,5 @@
+hidden.weights: f32[2, 4]
+per example:    f32[4, 2, 4]
+mean:           f32[2, 4]
+per example = [-0.7222, 0.8038, -0.0907, 0.8155]
+mean = 0.2016, full batch = 0.2016

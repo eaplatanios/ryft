@@ -1,0 +1,4 @@
+Array:  energy = [13.0]
+Signal: energy = f32[] [13.0]
+bound operations: 2
+max: signal backend cannot run `reduce [kind=max, axes=[0]]`

@@ -1,0 +1,7 @@
+lambda %0:f32[3] .
+let %1:f32[3] = mul %0 %0
+    %2:f32[] = reduce [kind=sum, axes=[0]] %1
+in (%2)
+bound operations: 0
+Signal: energy = f32[] [9.0]
+bound operations: 2
