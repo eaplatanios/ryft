@@ -39,7 +39,7 @@ use ryft_models::{
     BlockScaledExpertProjector, BlockScaledProjections, DecoderInputs, Inkling2Configuration,
     Inkling2ConfigurationError, Inkling2Decoder, Targets,
 };
-use ryft_optimizers::{AdamW, AdamWState, Optimizer, OptimizerError, UpdateArguments, apply_updates};
+use ryft_optimizers::{AdamW, AdamWState, Optimizable, Optimizer, OptimizerError, UpdateArguments};
 use ryft_xla::{Array, ArrayCompilationTracer, CompilationOptions, Error as XlaError, Session, jit};
 use serde_json::json;
 use thiserror::Error;
@@ -382,7 +382,7 @@ impl<'o> Inkling2Trainer<'o> {
                         *update = update.zero_like()?;
                     }
                 }
-                let decoder = apply_updates(decoder, updates).map_err(training_step_error)?;
+                let decoder = decoder.apply_updates(updates).map_err(training_step_error)?;
                 Ok((loss, decoder, optimizer_state))
             },
             session,

@@ -33,7 +33,7 @@ Run `cargo add ryft --no-default-features --features optimizers` in a Cargo proj
 `src/main.rs` and run `cargo run`.
 
 ```rust
-use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
+use ryft::optimizers::{AdamW, Optimizable, Optimizer, UpdateArguments};
 use ryft::{Array, Reduce, differentiate_at};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
         let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
-        parameters = apply_updates(parameters, updates)?;
+        parameters = parameters.apply_updates(updates)?;
         state = next_state;
     }
 

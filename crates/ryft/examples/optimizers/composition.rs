@@ -3,8 +3,8 @@
 //! Run with `cargo run -p ryft --no-default-features --features optimizers --example optimizers_composition`.
 
 use ryft::optimizers::{
-    Chain, ClipByGlobalNorm, LinearSchedule, Masked, MultiSteps, Optimizer, ScaleBySchedule, ScheduledWeightDecay,
-    UpdateArguments, apply_updates,
+    Chain, ClipByGlobalNorm, LinearSchedule, Masked, MultiSteps, Optimizable, Optimizer, ScaleBySchedule,
+    ScheduledWeightDecay, UpdateArguments,
 };
 use ryft::{Array, ParameterPath};
 
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (weight_gradient, bias_gradient) in [(6f32, 0f32), (0.0, 8.0)].into_iter().cycle().take(4) {
         let gradients = (Array::scalar(weight_gradient)?, Array::scalar(bias_gradient)?);
         let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
-        parameters = apply_updates(parameters, updates)?;
+        parameters = parameters.apply_updates(updates)?;
         state = next_state;
 
         let weight = parameters.0.elements::<f32>()?[0];

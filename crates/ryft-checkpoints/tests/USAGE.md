@@ -106,6 +106,60 @@ into several parts. Listings, size queries and provider retries are excluded. `b
 metadata. `peak_reserved_bytes` measures temporary space reserved by Ryft. A successful run also verifies both restores
 against the original bytes.
 
+## Benchmark Replication Across Two Nodes
+
+[The replication test](test_replication.rs) uses two independent in-memory stores by default. Run it from the
+repository root to check recovery, corruption, durable fallback, store selection and cleanup without network access.
+
+```sh
+timeout 600 cargo test -p ryft-checkpoints --features object-store --test test_replication
+```
+
+For a live run, [deploy one S3 service per node](../README.md#replicating-across-node-local-disks). Use a dedicated
+scratch prefix in identically named buckets on the two servers. Supply the region and credentials for both through
+the same `AWS_*` settings. Keep credentials out of URLs. The benchmark uses the CPU XLA runtime for coordination.
+Restrict the coordinator port to the two hosts on a trusted network. No shared mount or accelerator is required.
+
+On both hosts, replace the example addresses and bucket below. Use the same revision and Cargo 1.97 or newer.
+Build first so neither process waits for the other to compile. Keep the provider dependencies in a separate lockfile.
+
+```sh
+export RYFT_COORDINATOR=10.0.0.1:24680
+export RYFT_SNAPSHOT_ENDPOINT_0=https://node-a:9000
+export RYFT_SNAPSHOT_ENDPOINT_1=https://node-b:9000
+export RYFT_OBJECT_STORE_URL=s3://snapshots/ryft-bench
+mkdir -p target/replication-bench
+export CARGO_RESOLVER_LOCKFILE_PATH="$PWD/target/replication-bench/Cargo.lock"
+timeout 600 cargo test --release -p ryft-checkpoints --features xla,object-store,object_store/aws \
+    --test test_replication --no-run
+```
+
+In those shells, export `RYFT_PROCESS_INDEX=0` on the coordinator and `RYFT_PROCESS_INDEX=1` on the other host.
+Start this command on both hosts together.
+
+```sh
+timeout 600 cargo test --release -p ryft-checkpoints --features xla,object-store,object_store/aws \
+    --test test_replication -- --ignored --exact test_benchmark_live --nocapture
+```
+
+Process 0 conditionally creates a distinct marker on each server and checks that duplicate creation fails. Both
+processes check the marker order. A warmup and three measured rounds each save a 16 MiB byte array, a shared step
+and a different input cursor per process. Only the local tier accepts this step. To simulate losing the first disk,
+both readers reopen with an empty in-memory store in its place. They must select the second server and restore every
+value. The unused durable directory shares the second server for this test only.
+
+Compare the slower process for each sample and phase. `replicate` includes staging, copying, verification and
+publication. `recover` finds and verifies the surviving copy. `restore` loads its values. Each line reports elapsed
+and barrier time, logical payload throughput, Ryft read and write counts, bytes and peak reserved memory. The counts
+exclude provider overhead and retries. Opening the checkpointer, comparing results and cleanup are outside the timings.
+Replication and individual barrier waits each have a 90-second timeout.
+
+Allow at least 64 MiB of writes per server across all four rounds, plus metadata. The primary reads both copies
+during replication and both processes read the survivor twice per round. The benchmark prints the random directory name
+under `<prefix>/replication/`. The primary removes only the directories it claimed after both readers finish. If a
+process dies or cleanup fails, stop both processes before removing that directory and any incomplete multipart uploads
+on each server.
+
 ## Validate Conditional Writes
 
 The [locking test](test_locking.rs) checks that only one of two writers can replace the same version of a record. Each

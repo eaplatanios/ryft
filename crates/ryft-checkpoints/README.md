@@ -967,17 +967,17 @@ let mut writer = MultiTierCheckpointer::new("/mnt/durable", Context::default(), 
 
 Call `writer.close()?` on every participant at shutdown to wait for pending work and report any final errors.
 
-Give all participants access to the same durable root and the same ordered list of at least two shared mounts. Each
-mount must support conditional writes for snapshot announcements. The durable root needs only the usual checkpoint
+Give all participants access to the same durable root and the same ordered list of at least two stores. Each
+store must support conditional writes for snapshot announcements. The durable root needs only the usual checkpoint
 publication operations. Keep the run directories separate and reserve them for one writer group. Choose independent
-failure domains. Two directories on one disk cannot protect against losing that disk. Use three mounts to tolerate
+failure domains. Two directories on one disk cannot protect against losing that disk. Use three stores to tolerate
 losing two nodes.
 
-Offer every step to `writer.save(step, &state, &options)?` or use `save_checkpointables` for [named
-values](#saving-and-loading-named-values). All processes write their assigned tiles and loader state to the first mount.
-The primary computes SHA-256 digests while copying files to the first peer and checks logical array ranges on the
+Offer every step to `writer.save(step, &state, &options)?` or use `save_checkpointables` for
+[named values](#saving-and-loading-named-values). All processes write their assigned tiles and loader state to the first
+store. The primary computes SHA-256 digests while copying files to the first peer and checks logical array ranges on the
 source. It reads each peer's files back independently and compares their paths, sizes and digests with the source
-inventory. Only then does it publish the same `_SNAPSHOT` manifest on every mount.
+inventory. Only then does it publish the same `_SNAPSHOT` manifest on every store.
 
 Ryft reserves the name `_SNAPSHOT` and limits the manifest to 100,000,000 bytes. Each handler must write at least one
 file per entry, keep all files within that entry and leave them unchanged after publication.
@@ -988,12 +988,12 @@ The result of a save tells you which copies are ready.
 |---|---|
 | `Skipped` | Neither tier saved the step. |
 | `Saving` | A worker took ownership of the state. Neither tier has confirmed publication. |
-| `Replicating` | All writers finished the first mount. A worker is copying and verifying the snapshot. |
+| `Replicating` | All writers finished the first store. A worker is copying and verifying the snapshot. |
 | `Local` | All local copies are ready. The durable policy declined the step. |
 | `Promoting` | The local copies are ready. Call `writer.wait()?` to confirm the durable commit. |
 | `Durable` | A direct durable save committed without a local snapshot, including a forced save between snapshots. |
 
-Allow room for retained snapshots and their replacement. The first mount needs space for one new checkpoint before Ryft
+Allow room for retained snapshots and their replacement. The first store needs space for one new checkpoint before Ryft
 knows its size. If local space runs out, replication times out or a peer's files differ from the expected inventory
 before publication, a step accepted by the durable policy can still be saved directly. Handlers must support saving the
 same value again. Use `SnapshotOptions::with_timeout` to change the one-minute replication deadline. Ryft checks between
@@ -1009,9 +1009,51 @@ must use the same form of save for each step. To overlap saves with training acr
 supports concurrent exchanges on different keys. Between local snapshots, the primary can decline an offer while its
 durable worker runs. A new local snapshot always waits for the previous worker.
 
+### Replicating Across Node-Local Disks
+
+If each node has private NVMe storage, run an S3-compatible service on each node backed by that node's disk. Each
+service needs its own bucket on independent storage. Two addresses for the same bucket would lose both copies if that
+bucket failed. Keep the durable root on separate storage that survives loss of either node.
+
+Give every process access to both services over the job's private network. Use TLS, restrict access to the job and
+supply credentials through the environment. Allow listing, reading ranges, writing, deleting and completing or aborting
+multipart uploads under the run prefix. Require consistent reads and listings after writes and conditional creation
+that rejects an existing key. Keep the services running across worker restarts and disable expiry of active snapshots.
+
+Enable `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on each server.
+Replace the two mounts in [the schedule example](#choosing-the-two-schedules) with the following paths. Use the same
+server order, bucket and prefix on every process. Set the storage identifier to the endpoint and bucket so independent
+clients of one bucket agree on its identity.
+
+```rust
+use std::sync::Arc;
+
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+
+use ryft::checkpoints::{CheckpointPath, ObjectStoreFileSystem};
+
+fn node(endpoint: &str) -> Result<CheckpointPath, Box<dyn std::error::Error>> {
+    let store = AmazonS3Builder::from_env()
+        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+        .with_bucket_name("snapshots")
+        .build()?;
+    let filesystem = ObjectStoreFileSystem::new(Arc::new(store))?
+        .with_storage_id(format!("{endpoint}/snapshots"));
+    Ok(CheckpointPath::new(Arc::new(filesystem), "training"))
+}
+
+let nodes = [("a", node("https://node-a:9000")?), ("b", node("https://node-b:9000")?)];
+```
+
+All writers send their assigned data to the first server. The primary reads that copy, streams it to the second
+server and reads the second copy back for verification. Place the primary near the first server and budget for the
+return traffic. During [recovery](#restarting-from-a-surviving-copy), each participant reads a complete copy for
+verification before loading its state. Replace a failed server with an empty store and keep the surviving prefix
+unchanged. Ryft opens the stores you supply. Your launcher starts the services and manages their lifetime.
+
 ### Overlapping Local Replication With Training
 
-By default `save` waits for all local copies. To resume training after writing the first mount, add
+By default `save` waits for all local copies. To resume training after writing the first store, add
 `.with_async_replication(true)` to the `SnapshotOptions` above. The worker reads files, so the next update can reuse or
 donate device buffers. Steps that both tiers skip can proceed while local replication runs.
 
@@ -1035,7 +1077,7 @@ four after losing one node.
 ### Saving Owned State in the Background
 
 Use `save_async` when training can give the worker its own copy of the state. At step 20 the worker writes the first
-mount, verifies the replicas and promotes the snapshot. If a disk fills up or replication times out, the worker can
+store, verifies the replicas and promotes the snapshot. If a disk fills up or replication times out, the worker can
 still save the original values directly to durable storage. This works with the default `SnapshotOptions`.
 
 ```rust
@@ -1061,7 +1103,7 @@ both tiers. Canceling after the local vote can still stop the durable write.
 ### Restarting From a Surviving Copy
 
 Stop all old writers. Reopen the run with a fresh [attempt identifier](#preemption-and-restart) and replace failed
-mounts with empty ones. Keep the surviving mounts. The durable root must be reachable so Ryft can discover its latest
+stores with empty ones. Keep the surviving stores. The durable root must be reachable so Ryft can discover its latest
 steps even when local copies survive.
 
 Call `writer.recover()?` on every participant. For a fresh run it returns `None`. Otherwise the participants try the

@@ -7,7 +7,7 @@ use ryft_core::{
 use ryft_models::{
     DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, RenderedConversation, scoring,
 };
-use ryft_optimizers::apply_updates;
+use ryft_optimizers::Optimizable;
 
 /// Keeps the loop, local and global attention, routed experts and a padded vocabulary small enough for eager AD.
 fn configuration() -> Inkling2Configuration {
@@ -145,7 +145,7 @@ fn test_inkling_2_action_replay() {
 
     // Publish an independent updated realization. Readers pinned to the original still reproduce the rollout.
     let updates = gradient.try_map_parameters(|g| Mul::mul(&g, &g.fill_like(-1e-4f32)?)).unwrap();
-    let published = apply_updates(decoder.clone(), updates).unwrap();
+    let published = decoder.clone().apply_updates(updates).unwrap();
     let updated = ratios(&published);
     assert!(updated.iter().any(|ratio| (ratio - 1.).abs() > 1e-3));
     let rescored = behavior(&configuration, &published, 7);
