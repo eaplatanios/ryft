@@ -1,0 +1,20 @@
+kernel_call [
+    grid=[3:parallel],
+    identities=[0, 1, 1, 2],
+    identity_0_bounds=[0, 3),
+    identity_1_bounds=[0, 3),
+    identity_2_bounds=[0, 5),
+    parameter_0=read-only f32[5] [5] InBounds,
+    mapping_0={
+        lambda %0:dimension<grid_axis_0 ∈ [0, 3)> .
+        let %1:dimension<0> = const 0
+        in (%1)
+    },
+    parameter_1=write-only f32[5] [2] Masked,
+    mapping_1={
+        lambda %0:dimension<grid_axis_0 ∈ [0, 3)> .
+        let %1:dimension<2> = const 2
+            %2:dimension<grid_axis_0 * 2 ∈ [0, 5)> = dimension_mul %0 %1
+        in (%2)
+    },
+]

@@ -498,5 +498,10 @@ jobs:
             cargo test -p ryft-pjrt --lib
           else
             cargo test -p ryft-xla-sys --lib triton::tests
-            cargo test -p ryft-triton --lib
+            # CUDA archives can also compile AMD kernels without a ROCm runtime.
+            backends=rocm
+            if [[ "$RYFT_TEST_TRITON_ARCHIVE_DEVICE" == cuda-* ]]; then
+              backends=cuda,rocm
+            fi
+            RYFT_RUN_TRITON_COMPILER_TESTS=1 cargo test -p ryft-triton --lib --features "$backends"
           fi

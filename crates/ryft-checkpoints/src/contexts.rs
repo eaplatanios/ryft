@@ -16,6 +16,9 @@ use crate::{
     MultiprocessingOptions, ParameterizedHandler, PublicationMode,
 };
 
+#[cfg(feature = "xla")]
+use crate::xla::broadcast::CollectiveRestore;
+
 /// Coordinates checkpoint publication and deletion. The default handler `H` determines
 /// which operations you can use on `state`. For example, [`Self::state_metadata`]
 /// requires a [`CheckpointableInspector`](crate::CheckpointableInspector). You can also
@@ -213,6 +216,10 @@ impl Default for Context {
 pub struct CheckpointOperationContext {
     /// Cloning a path or handing work to a worker keeps the same operation.
     state: Arc<CheckpointOperationContextState>,
+
+    /// Present only on paths inside one collective load. Cloned handlers can serve unrelated loads concurrently.
+    #[cfg(feature = "xla")]
+    broadcast: Option<Arc<CollectiveRestore>>,
 }
 
 impl CheckpointOperationContext {
@@ -220,12 +227,26 @@ impl CheckpointOperationContext {
     pub(crate) fn new(memory_limits: MemoryLimits, recorder: StatisticsRecorder) -> Self {
         Self {
             state: Arc::new(CheckpointOperationContextState { memory_limits, recorder, cancellation: OnceLock::new() }),
+            #[cfg(feature = "xla")]
+            broadcast: None,
         }
     }
 
     /// Standalone paths have no caller to cancel them or collect a report.
     pub(crate) fn detached() -> Self {
         Self::default()
+    }
+
+    /// Selects collective or local reads while sharing cancellation, limits and statistics with the caller.
+    #[cfg(feature = "xla")]
+    pub(crate) fn with_broadcast(&self, broadcast: Option<Arc<CollectiveRestore>>) -> Self {
+        Self { state: self.state.clone(), broadcast }
+    }
+
+    /// Returns the collective coordinating the handlers of this load, if any.
+    #[cfg(feature = "xla")]
+    pub(crate) fn broadcast(&self) -> Option<&CollectiveRestore> {
+        self.broadcast.as_deref()
     }
 
     /// Returns the limits shared with other operations on the same [`Context`].

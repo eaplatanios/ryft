@@ -384,9 +384,10 @@ mod tests {
     use ryft_core::{
         ADD_OPERATION_NAME, Add, Array as CoreArray, AtomId, BatchAxis, Broadcast, ConvertElementType,
         ConvertElementTypeOperation, Device, DeviceMesh, DifferentiableType, DimensionBounds, DimensionSizeOperation,
-        DimensionType, DimensionValue, DimensionVariable, Error as CoreError, Layout, LogicalMesh, Max, MeshAxis, Min,
-        Placeholder, ProgramBuilder as CoreProgramBuilder, Shape, ShardMapOptions, ShardingError, StridedLayout, Tile,
-        TileDimension, TiledLayout, Typed, TypedProgram, UnreducedKind, ValueProjection, batch, differentiate_at,
+        DimensionType, DimensionValue, DimensionVariable, Error as CoreError, Layout, LogicalMesh, Maximum, MeshAxis,
+        Minimum, Placeholder, ProgramBuilder as CoreProgramBuilder, Shape, ShardMapOptions, ShardingError,
+        StridedLayout, Tile, TileDimension, TiledLayout, Typed, TypedProgram, UnreducedKind, ValueProjection, batch,
+        differentiate_at,
     };
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
@@ -1062,10 +1063,10 @@ mod tests {
 
         // Applies the function under test to `x` and `u` in the reduction state `state`, through an operation that
         // commutes with the reduction that completes the values of that state.
-        fn combine<V: Add + Max + Min>(state: &str, x: &V, u: &V) -> Result<V, ProgramError> {
+        fn combine<V: Add + Maximum + Minimum>(state: &str, x: &V, u: &V) -> Result<V, ProgramError> {
             match state {
-                "unreduced max" => Max::max(x, u),
-                "unreduced min" => Min::min(x, u),
+                "unreduced max" => Maximum::maximum(x, u),
+                "unreduced min" => Minimum::minimum(x, u),
                 _ => Add::add(x, u),
             }
         }

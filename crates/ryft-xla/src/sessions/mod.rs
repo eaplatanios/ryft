@@ -1319,6 +1319,43 @@ impl Session {
 
         Ok(())
     }
+
+    /// Uploads an ordinary literal or a scalar coefficient whose physical placement follows `input`.
+    pub(crate) fn upload_literal(
+        &self,
+        operation: &ConstantOperation<CoreArray>,
+        input: Option<&Array>,
+    ) -> Result<Array, ProgramError> {
+        operation.infer_output_types(&[], &[])?;
+
+        let literal = operation.value();
+        let r#type = literal.r#type().into_owned();
+        let bytes = match r#type.layout() {
+            Some(_) => Cow::Owned(decode_logical_bytes(&r#type, literal.storage_bytes())?),
+            None => Cow::Borrowed(literal.storage_bytes()),
+        };
+
+        // The coefficient follows the input's physical device order and runtime reduction axes, including
+        // automatic axes omitted from the type. It must leave a movable input uncommitted.
+        if let Some(input) = input {
+            // PJRT reads native bytes. Each real component of the scalar has a little-endian host encoding.
+            let mut bytes = bytes;
+            if cfg!(target_endian = "big") {
+                let width = if r#type.data_type().is_complex() { bytes.len() / 2 } else { bytes.len() };
+                for component in bytes.to_mut().chunks_exact_mut(width) {
+                    component.reverse();
+                }
+            }
+
+            let sharding = input.sharding().scalar_coefficient();
+            let scalar = Array::from_host_buffer(self, r#type, input.mesh().clone(), Some(sharding), bytes)?;
+            return Ok(scalar.with_committed(input.is_committed()).with_locally_assigned(input.is_locally_assigned()));
+        }
+
+        // An independent literal is committed when the session chooses its mesh or it spans multiple devices.
+        Array::from_host_buffer(self, r#type, None, None, bytes)
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
+    }
 }
 
 impl Clone for Session {
@@ -2182,20 +2219,7 @@ impl Context for Session {
                 // would compile and retain one program for every distinct literal (e.g., for every value that `Fill`
                 // is given).
                 check_count!("input", inputs, 0, ProgramError);
-                operation.infer_output_types(&[], &[])?;
-                let literal = operation.value();
-                let r#type = literal.r#type().into_owned();
-
-                // The upload takes dense row-major bytes, which is how a literal without a layout is stored.
-                let bytes = match r#type.layout() {
-                    Some(_) => Cow::Owned(decode_logical_bytes(&r#type, literal.storage_bytes())?),
-                    None => Cow::Borrowed(literal.storage_bytes()),
-                };
-
-                // The upload commits the literal when this handle has a mesh, and a literal whose sharding lays it out
-                // over more than one device is committed to them like any other eager result.
-                let output = Array::from_host_buffer(self, r#type, None, None, bytes)
-                    .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+                let output = self.upload_literal(operation, None)?;
                 return Ok(vec![Value::Array(output)]);
             }
             Operation::Array(ArrayOperation::Place(operation)) => {

@@ -1,0 +1,146 @@
+# Compilation Cache
+
+Compiling a function with XLA can take longer than running it. A session therefore keeps every executable it compiles
+in its _compilation cache_, so that a second request for the same program in the same process reuses the executable.
+That cache lives in memory and disappears when the process exits. A _disk cache_ adds a persistent level below it, from
+which a later process can restore an executable instead of compiling the program again.
+
+This chapter separates the two kinds of reuse. You will run one program that computes the energy of a signal with two
+dispatchers, writes the executable to a disk cache and then starts itself as a second process that restores it. The
+statistics it prints show where each executable came from. The chapter assumes that you know the dispatchers, hits and
+misses of [Just-In-Time Compilation](just-in-time-compilation.md) and applies to the XLA backend only.
+
+## Example
+
+The only dependency is `ryft` with its `xla` feature:
+
+```toml
+{{#include ../../generated/compilation-cache-processes.toml}}
+```
+
+The program creates its cache directory under the system's temporary directory and deletes it at the end. On Unix, the
+first session with a disk cache also creates a private signing key at `~/.ryft/cache.key` if there is none yet, as
+[Trusted Storage](#trusted-storage) explains.
+
+```rust
+{{#include ../../examples/compilation_cache/processes.rs:imports}}
+
+{{#include ../../examples/introduction/energy.rs:energy}}
+
+{{#include ../../examples/compilation_cache/processes.rs:run}}
+
+{{#include ../../examples/compilation_cache/processes.rs:main}}
+```
+
+`cargo run` prints what each process did:
+
+```text
+{{#include ../../examples/compilation_cache/processes_output.txt}}
+```
+
+## How the Cache Works
+
+### Reuse in One Process
+
+Each dispatcher keeps its own versions. The first call of each dispatcher is a miss and the second is a hit, so the
+statistics of both dispatchers are the same in both processes. A miss does not mean a compilation, though, as
+[Dispatch Misses and XLA Compilations](just-in-time-compilation.md#dispatch-misses-and-xla-compilations) showed. On a
+miss, the dispatcher traces and lowers the function and asks the session for an executable. The session looks the
+program up by its [`CompilationKey`](../api/ryft_xla/compilation/keys/struct.CompilationKey.html), which covers the complete
+StableHLO program together with its compilation options, input and output types and devices.
+
+In the first process, the first dispatcher finds nothing and the session compiles the program, which is the one
+compilation in the output. The second dispatcher traces the same function and produces the same key, so the session
+returns the executable it already holds. That is the one memory hit, and the two specializations share one executable.
+
+The session's [`compilation_cache()`](../api/ryft_xla/sessions/struct.Session.html#method.compilation_cache) returns
+the cache that all handles of the session share, and its
+[`statistics()`](../api/ryft/struct.CompilationCacheStatistics.html) count memory hits, persistent hits, compilations
+and the time spent in each. The in-memory cache keeps up to 8,192 executables by default, and
+[`Session::clear_cache`](../api/ryft_xla/sessions/struct.Session.html#method.clear_cache) empties it without touching
+the disk.
+
+### A Persistent Hit in Another Process
+
+The first session writes each new executable through to the disk cache, as a compressed file named after the SHA-256
+digest of its persistent key with the extension `.executable`. The program counts one such file before it starts the
+second process.
+
+The second process builds its session with
+[`disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env), which reads
+the directory from `RYFT_COMPILATION_CACHE_DIR`, and the first process set that variable for it. Its in-memory cache
+starts empty, so the first dispatcher's request misses in memory. The session then finds the entry on disk, checks
+it, and restores the executable without compiling. The output reports one persistent hit and no compilations. The
+second dispatcher hits in memory, as it did in the first process.
+
+The program reads the persistent hit from the statistics rather than from timings, so its output is deterministic. To
+see the write threshold at work, remove `.with_write_thresholds(Duration::ZERO, 0)` and the import of `Duration`. The
+energy compiles in less than a second, so the first process then reports `executables on disk = 0`, and the second
+process compiles again with no persistent hit.
+
+## Cache Settings
+
+| Setting | Effect |
+|---|---|
+| [`SessionBuilder::disk_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache) | Writes new executables through to `cache` and restores them from it. |
+| [`SessionBuilder::disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env) | Opens the directory in `RYFT_COMPILATION_CACHE_DIR` when the session is built, or keeps the cache in memory when the variable is unset. A directory that cannot be opened makes `build` return `Error::Io`. |
+| [`DiskCache::open(directory)`](../api/ryft/struct.DiskCache.html#method.open) | Creates the directory if needed. The cache has no size limit. |
+| [`DiskCache::with_max_bytes(directory, bytes)`](../api/ryft/struct.DiskCache.html#method.with_max_bytes) or `RYFT_COMPILATION_CACHE_MAX_BYTES` | Evicts the least recently used entries after a write that brings the cache above `bytes`. Reads and writes both count as uses. |
+| [`DiskCache::with_write_thresholds(duration, size)`](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) | Writes only executables that took at least `duration` to compile and whose serialized size is at least `size` bytes. The defaults are one second and zero bytes. Reads are not affected. |
+| [`SessionBuilder::compilation_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.compilation_cache) | Replaces the in-memory cache, for example with one of another [capacity](../api/ryft/struct.CompilationCache.html#method.with_capacity) or with an [event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) that receives every lookup, compilation and write. |
+
+Compiled Triton and cuTile kernels are stored in the same directory as auxiliary entries of at most 64 MiB, and a
+change to the surrounding program can reuse a stored kernel. The
+[XLA README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#reusing-compilations-across-processes)
+describes that path. This guide did not check it.
+
+## Compatibility Checks
+
+An executable is only valid for the program, compiler and devices it was compiled for, so the persistent key records
+all of them:
+
+- the digest of the StableHLO module without its debug locations, and the compilation options,
+- the input and output types and the mapping between program values and executable arguments,
+- the mesh and the device assignment, by position where the platform can run an executable on other devices of the
+  same kinds,
+- the PJRT platform name and version and the kinds of the devices,
+- the exact Ryft, OpenXLA and JAX build, and the `XLA_FLAGS` of the process.
+
+When the session restores an entry, it checks the recorded metadata against its own target and the requested program
+before it loads the native executable. An entry from another target, compiler, mesh or device assignment is treated as
+a miss, and the session compiles the program as if there were no entry. The same happens to an entry that fails its
+checksum or its authentication. Such failures never fail the compilation itself, and `persistent_errors` counts the
+read and write failures.
+
+To try a mismatch, add `.env("XLA_FLAGS", "--xla_cpu_enable_fast_math=true")` to the command that starts the second
+process. Its flags then differ from those of the first process, so it reports `persistent hits = 0, compilations = 1`
+although the entry is still on disk.
+
+## Invalidation
+
+There is no call that invalidates entries, and none is needed for correctness. A change to the program, the options,
+the flags or the Ryft and XLA build changes the persistent key, so the session looks for a different entry and the old
+one is never used. Old entries stay on disk, though. Bound the directory with `with_max_bytes` so that unused entries
+are evicted, or delete the directory to start cold. `Session::clear_cache` only empties the in-memory cache.
+
+## Trusted Storage
+
+A cached executable is native code that the session loads and runs, so the cache must not accept entries from
+someone else. On Unix, Ryft creates a random key in `~/.ryft/cache.key` the first time it needs one, and it signs every
+executable it writes with HMAC-SHA-256 over the purpose of the entry, its compilation key and its contents. The
+`~/.ryft` directory must have mode `0700` and the key mode `0600`, and the key must not live inside the cache
+directory. An entry without a valid signature, a modified entry and an entry signed with another key are all misses.
+If the key cannot be created or read, the session still compiles, but it does not restore executables from the disk.
+
+The signature only proves that a process with your key wrote the entry. It does not encrypt the code, and it does not
+cover tuning or profiling records. Keep the home directory and the key private, and put the cache in a directory that
+only you can write. Platforms other than Unix have no key store, so their sessions do not restore executables from a
+disk cache.
+
+## Further Examples
+
+- [Exporting Functions](exporting-functions.md) serializes a portable StableHLO module instead of an executable. An
+  export survives a change of compiler or device, which a cache entry does not.
+- [Dynamic Shapes and Padding](dynamic-shapes-and-padding.md) reduces the number of distinct programs, and with it the
+  number of cache entries, for inputs of variable length.
+- [`DiskCache`](../api/ryft/struct.DiskCache.html) documents the format of the entries and the eviction rules.

@@ -1,0 +1,6 @@
+input type = f32[length]
+length 3: energy = [12.0]
+length 5: energy = [20.0]
+length 8: energy = [32.0]
+length 9: runtime input type `f32[9]` does not refine declared type `f32[length]`
+compiled programs = 1

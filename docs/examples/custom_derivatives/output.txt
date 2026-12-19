@@ -1,0 +1,5 @@
+automatic: value = 100.0000, gradient = NaN
+with_jvp: gradient = 1.0000, tangent = 1.0000
+at 0.5: gradient = 0.6225, estimate = 0.6225
+with_vjp: gradient = 1.0000
+forward mode error: cannot apply forward mode differentiation to a `composite` call that has only reverse mode rules; it supports only reverse mode differentiation (e.g., `vjp`, `value_and_gradient`, or `jacobian_reverse`)

@@ -35,8 +35,8 @@ use std::error::Error;
 use ryft::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayOperations, Context, DifferentiableOperation, Domain,
     DotDimensionNumbers, EagerContext, LinearizationTracer, OneOperation, OperationProvider, Parameter, Parameterized,
-    Parameterwise, PartialEvaluationContext, ProgramError, ReductionKind, ReferenceFreezeOperation,
-    ReferenceMemberType, ReferenceNewOperation, ReverseModeDifferentiate, Value, Zero, differentiate_at,
+    Parameterwise, PartialEvaluationContext, ProgramError, Reduce, ReferenceFreezeOperation, ReferenceMemberType,
+    ReferenceNewOperation, ReverseModeDifferentiate, Value, Zero, differentiate_at,
 };
 
 /// A linear layer with a weight matrix and an optional bias vector.
@@ -89,14 +89,6 @@ const STEP_COUNT: usize = 300;
 
 /// Result type used by backend adapters in this example.
 type ExampleResult<T> = Result<T, Box<dyn Error>>;
-
-/// Computes the mean squared error of the MLP predictions.
-fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A, mean_scale: &A) -> Result<A, ProgramError> {
-    // Reverse mode starts from a scalar loss. Sum over the batch and output axes of the [4, 1] residuals
-    // after squaring them, then multiply by 1/4 to give each XOR example equal weight.
-    let residuals = model.forward(inputs)? - targets.clone();
-    Ok((residuals.clone() * residuals).reduce(&[0, 1], ReductionKind::Sum)? * mean_scale.clone())
-}
 
 /// Applies one gradient-descent update to all trainable arrays.
 fn gradient_descent_step<A: ArrayOperations>(
@@ -167,7 +159,6 @@ fn train<A, C, ReadValues>(
     inputs: A,
     targets: A,
     learning_rate: A,
-    mean_scale: A,
     mut read_values: ReadValues,
 ) -> ExampleResult<Training>
 where
@@ -183,8 +174,12 @@ where
         // for their gradients. The same call gives us the loss at the current weights and its gradient.
         let (step_loss, gradients) = differentiate_at(model.clone())
             .in_context(context)
-            .with_captures((inputs.clone(), targets.clone(), mean_scale.clone()))
-            .value_and_gradient(|model, (inputs, targets, mean_scale)| loss(&model, &inputs, &targets, &mean_scale))?;
+            .with_captures((inputs.clone(), targets.clone()))
+            .value_and_gradient(|model, (inputs, targets)| {
+                // Average over the batch and output axes so reverse mode starts from a scalar loss.
+                let residuals = model.forward(&inputs)? - targets;
+                (&residuals * &residuals).mean(&[0, 1])
+            })?;
 
         let &[step_loss] = read_values(&step_loss)?.as_slice() else {
             return Err(format!("expected a scalar loss from `{backend}`").into());
@@ -278,9 +273,8 @@ where
     let inputs = lift(Array::matrix(4, 2, vec![-1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])?)?;
     let targets = lift(Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?)?;
     let learning_rate = lift(Array::scalar(0.1f32)?)?;
-    let mean_scale = lift(Array::scalar(0.25f32)?)?;
 
-    train(backend, context, model, inputs, targets, learning_rate, mean_scale, read_values)
+    train(backend, context, model, inputs, targets, learning_rate, read_values)
 }
 
 /// Runs MLP training with the `ryft-core` reference CPU array backend over homogeneous arrays.

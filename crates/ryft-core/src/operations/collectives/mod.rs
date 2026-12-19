@@ -171,7 +171,7 @@ use crate::operations::comparisons::{Compare, ComparisonDirection};
 use crate::operations::constants::constant::ConstantOperation;
 use crate::operations::constants::zero_like::ZeroLike;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
-use crate::operations::dimensions::dimension_max::DimensionMax;
+use crate::operations::dimensions::dimension_maximum::DimensionMaximum;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
 use crate::operations::manipulation::broadcasting::{Broadcast, DynamicBroadcast, DynamicBroadcastOperation};
 use crate::operations::manipulation::concatenation::Concatenate;
@@ -1068,7 +1068,7 @@ trait ShapeChangingCollectiveOperation: LinearCollectiveOperation {
             + ValueProjection<DimensionType>,
         <C::Value as ValueProjection<ArrayType>>::Projected: Transpose + Value<Type = ArrayType>,
         <C::Value as ValueProjection<DimensionType>>::Projected:
-            Value<Type = DimensionType> + Mul + Div + Rem + DimensionMax + Compare<C::Value>,
+            Value<Type = DimensionType> + Mul + Div + Rem + DimensionMaximum + Compare<C::Value>,
         Self: ShapeChangingCollectiveBatching<ProjectedContext<C, ArrayType>>,
     {
         let Some((array, output_extents)) = inputs.split_first() else {
@@ -1282,7 +1282,7 @@ where
         + ValueProjection<DimensionType>,
     <C::Value as ValueProjection<ArrayType>>::Projected: Transpose + Value<Type = ArrayType>,
     <C::Value as ValueProjection<DimensionType>>::Projected:
-        Value<Type = DimensionType> + Mul + Div + Rem + DimensionMax + Compare<C::Value>,
+        Value<Type = DimensionType> + Mul + Div + Rem + DimensionMaximum + Compare<C::Value>,
 {
     type ShapeExtent = <C::Value as ValueProjection<DimensionType>>::Projected;
 
@@ -1338,7 +1338,7 @@ where
                 "collective divisor must be positive",
                 &[("divisor", ValueProjection::<DimensionType>::from_projected(right.clone()))],
             )?;
-            right.dimension_max(&one)?
+            right.dimension_maximum(&one)?
         };
         left.rem(&divisor)?.compare(&zero, ComparisonDirection::Equal)?.assert(
             "collective extent must be divisible by the participant count",

@@ -1,0 +1,16 @@
+gradient with respect to the samples:
+  all-reduce = false
+  type = f32[8, 2][sharding={mesh<['x'=4:explicit]>, [{'x'}, {}]}]
+  sharding = {mesh<['x'=4:explicit]>, [{'x'}, {}]}
+  device 0: shape = [2, 2], values = [-2.0, -4.0, 1.0, 2.0]
+  device 1: shape = [2, 2], values = [-1.0, -2.0, -0.5, -1.0]
+  device 2: shape = [2, 2], values = [2.5, 5.0, -2.0, -4.0]
+  device 3: shape = [2, 2], values = [1.0, 2.0, -1.0, -2.0]
+gradient with respect to the weights:
+  all-reduce = true
+  type = f32[2][sharding={mesh<['x'=4:explicit]>, [{}]}]
+  sharding = {mesh<['x'=4:explicit]>, [{}]}
+  device 0: shape = [2], values = [14.0, 30.0]
+  device 1: shape = [2], values = [14.0, 30.0]
+  device 2: shape = [2], values = [14.0, 30.0]
+  device 3: shape = [2], values = [14.0, 30.0]

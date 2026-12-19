@@ -33,29 +33,28 @@ const UNARY_FUNCTIONS: [(&str, &str); 18] = [
     ("tanh", "Tanh"),
 ];
 
-/// Binary capability functions on kernel body values (e.g., `left.max(right)`) and the input kinds they accept.
+/// Binary capability functions on kernel body values (e.g., `left.maximum(right)`) and the input kinds they accept.
 const BINARY_FUNCTIONS: [(&str, BinaryFunction); 7] = [
     ("atan2", BinaryFunction::Array("Atan2")),
     ("complex", BinaryFunction::Array("Complex")),
     ("log_add_exp", BinaryFunction::Array("LogAddExp")),
-    ("max", BinaryFunction::ArrayOrDimension("Max")),
-    ("min", BinaryFunction::ArrayOrDimension("Min")),
+    ("maximum", BinaryFunction::ArrayOrDimension("Maximum")),
+    ("minimum", BinaryFunction::ArrayOrDimension("Minimum")),
     ("pow", BinaryFunction::Pow),
     ("saturating_sub", BinaryFunction::ArrayOrDimension("SaturatingSub")),
 ];
 
-/// Reduction capability functions of kernel body values (e.g., `value.reduce_max([0])`), each paired with the
-/// `ReductionKind` variant that they stage. `sum` is the shorter spelling of `reduce_sum`.
-const REDUCTION_FUNCTIONS: [(&str, &str); 9] = [
+/// Reduction capability functions of kernel body values (e.g., `value.max([0])`), each paired with the
+/// `ReductionKind` variant that they stage.
+const REDUCTION_FUNCTIONS: [(&str, &str); 8] = [
     ("sum", "Sum"),
-    ("reduce_sum", "Sum"),
-    ("reduce_product", "Product"),
-    ("reduce_mean", "Mean"),
-    ("reduce_log_sum_exp", "LogSumExp"),
-    ("reduce_max", "Max"),
-    ("reduce_min", "Min"),
-    ("reduce_any", "Any"),
-    ("reduce_all", "All"),
+    ("product", "Product"),
+    ("mean", "Mean"),
+    ("log_sum_exp", "LogSumExp"),
+    ("max", "Max"),
+    ("min", "Min"),
+    ("any", "Any"),
+    ("all", "All"),
 ];
 
 impl KernelCodeGenerator {
@@ -644,6 +643,7 @@ impl KernelMethod {
                 (Self::Capability(Capability::Unary(capability)), 0)
             }
             _ => {
+                let name = name.strip_prefix("reduce_").unwrap_or(name);
                 let reduction = name.strip_suffix("_keep_dims");
                 let function = reduction.unwrap_or(name);
                 let (_, kind) = REDUCTION_FUNCTIONS.iter().find(|(name, _)| *name == function)?;
@@ -781,7 +781,7 @@ mod tests {
             "kernel rounding methods require a path to a `RoundingMethod` value",
         );
         assert_eq!(error(parse_quote!(left.load(0))), "kernel capability `load` takes 0 arguments but received 1");
-        assert_eq!(error(parse_quote!(left.max())), "kernel capability `max` takes 1 argument but received 0");
+        assert_eq!(error(parse_quote!(left.maximum())), "kernel capability `maximum` takes 1 argument but received 0");
         assert_eq!(
             error(parse_quote!(left.load())),
             "`load` cannot read the padding of the masked window of `left`, so use `load_or(fill)` instead",
@@ -1161,8 +1161,8 @@ mod tests {
 
         // Unsuffixed literal arguments of elementwise capabilities take the type of the receiver.
         let zero = scoped_input_literal("FloatingPoint", quote!("0.0"));
-        let maximum = quote!(<_ as kernels::__private::core::Max>::max(&(__kernel_input), &(#zero))?);
-        assert_eq!(mapped_call(parse_quote!(state.max(0.0))), Ok(with_input(state, maximum).to_string()));
+        let maximum = quote!(<_ as kernels::__private::core::Maximum>::maximum(&(__kernel_input), &(#zero))?);
+        assert_eq!(mapped_call(parse_quote!(state.maximum(0.0))), Ok(with_input(state, maximum).to_string()));
 
         // Reshape and broadcast shapes are metadata. Axis lists must be literal even for static metadata.
         assert_eq!(
@@ -1358,13 +1358,12 @@ mod tests {
         }
         for (name, kind) in REDUCTION_FUNCTIONS {
             for (suffix, keep_dimensions) in [("", false), ("_keep_dims", true)] {
-                assert_eq!(
-                    KernelMethod::parse(&format!("{name}{suffix}")),
-                    Some((KernelMethod::Capability(Capability::Reduction { kind, keep_dimensions }), 1)),
-                );
+                let expected = Some((KernelMethod::Capability(Capability::Reduction { kind, keep_dimensions }), 1));
+                assert_eq!(KernelMethod::parse(&format!("{name}{suffix}")), expected);
+                assert_eq!(KernelMethod::parse(&format!("reduce_{name}{suffix}")), expected);
             }
         }
-        for unsupported in ["tile_index", "neg", "sum_keep_dims_keep_dims", "max_keep_dims"] {
+        for unsupported in ["tile_index", "neg", "sum_keep_dims_keep_dims", "maximum_keep_dims"] {
             assert_eq!(KernelMethod::parse(unsupported), None);
         }
     }

@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Kept literal layouts and process error messages alive through their PJRT calls. Serialized layouts now own the bytes
+  supplied to `SerializedLayout::from_str`.
+- Kept the data and deleter of a received `Chunk` valid after the send callback returns. Host transfers now retain their
+  storage even when a plugin omits a completion event.
+- Released the receive notifier when a plugin lacks the deprecated cross-host transfer extension.
 - Kept FFI type information alive through registration so XLA can reliably call the registered deleter when releasing
   a compiled kernel's state.
 - `ExecutionFence::ready` now returns the completed result if a callback takes the previous task's waker while a new

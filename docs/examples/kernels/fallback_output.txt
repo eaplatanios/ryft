@@ -1,0 +1,10 @@
+encountered malformed program: unselected kernel operation `kernel_call` has no differentiation rule
+lambda %0:f32[5], %1:f32[5] .
+let %2:f32[5] = mul %0 %0
+    %3:f32[5] = mul %0 %1
+    %4:f32[5] = mul %0 %1
+    %5:f32[5] = add %3 %4
+in (%2, %5)
+value = [4.0, 1.0, 9.0, 16.0, 25.0]
+tangent = [-4.0, 2.0, 6.0, -8.0, 10.0]
+invalid kernel custom call: kernel call has no explicitly enabled XLA compiler binding

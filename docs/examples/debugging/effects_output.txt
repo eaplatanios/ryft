@@ -1,0 +1,15 @@
+eager call with [-2.0, 0.0, 3.0]
+  samples: [-2.0, 0.0, 3.0]
+  squares: [4.0, 0.0, 9.0]
+  energy: 13.0
+compiled call with [-2.0, 0.0, 3.0]
+  samples: [-2.0, 0.0, 3.0]
+  squares: [4.0, 0.0, 9.0]
+  energy: 13.0
+eager call with [6.0, 8.0, 0.0]
+  samples: [6.0, 8.0, 0.0]
+  squares: [36.0, 64.0, 0.0]
+  energy: 100.0
+  error: assertion failed: the energy must stay below 100; energy=100
+compiled call with [6.0, 8.0, 0.0]
+  error: assertion failed: the energy must stay below 100; energy=100

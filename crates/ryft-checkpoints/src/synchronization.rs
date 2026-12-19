@@ -132,28 +132,30 @@ impl<T: 'static + Send> Worker<T> {
         Self::spawn_with_completion(name, path, context, run, None)
     }
 
-    /// Waits until all writers have a worker before entering the first collective. If a spawn fails, dropping the
-    /// sender releases the other workers so they can exit without waiting for the missing writer.
+    /// Waits until all writers have a worker before entering the first collective. If preparation or spawning fails,
+    /// dropping the sender releases the other workers so they can exit without waiting for the missing writer.
     pub(crate) fn spawn_coordinated<F>(
         name: &str,
         path: impl Display,
         context: &CheckpointOperationContext,
         processes: &MultiprocessingOptions,
-        run: F,
+        run: Result<F, CheckpointError>,
     ) -> Result<Self, CheckpointError>
     where
         F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
     {
         if !processes.is_shared() {
-            return Self::spawn(name, path, context, run);
+            return Self::spawn(name, path, context, run?);
         }
 
         // Declare the worker first so unwinding drops the sender before joining the worker.
         let worker;
         let (start, ready) = sync_channel(1);
-        worker = Self::spawn(name, path, context, move |operation| {
-            ready.recv().map_err(|_| CheckpointError::Canceled)?;
-            run(operation)
+        worker = run.and_then(|run| {
+            Self::spawn(name, path, context, move |operation| {
+                ready.recv().map_err(|_| CheckpointError::Canceled)?;
+                run(operation)
+            })
         });
 
         let status = worker.as_ref().map(|_| ()).map_err(Clone::clone);

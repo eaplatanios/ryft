@@ -1319,6 +1319,7 @@ impl Buffer<'_> {
     /// based on the provided [`BufferSpecification`]).
     pub fn bitcast<D: AsRef<[u64]>>(&self, specification: BufferSpecification<D>) -> Result<Self, Error> {
         use ffi::PJRT_Buffer_Bitcast_Args;
+        let dimensions = specification.dimensions.as_ref();
         let mut layout = unsafe { specification.layout.to_c_api() };
         invoke_pjrt_api_error_fn!(
             self.api(),
@@ -1326,8 +1327,8 @@ impl Buffer<'_> {
             {
                 buffer = self.to_c_api(),
                 element_type = specification.element_type.to_c_api(),
-                dims = specification.dimensions.as_ref().as_ptr() as *const i64,
-                num_dims = specification.dimensions.as_ref().len(),
+                dims = dimensions.as_ptr() as *const i64,
+                num_dims = dimensions.len(),
                 device_layout = &mut layout as *mut _,
             },
             { out_buffer },
@@ -1941,12 +1942,8 @@ pub struct HostBufferData {
 
 impl HostBufferData {
     /// Constructs a new [`HostBufferData`] instance for the provided buffer.
-    pub(crate) fn from_host_buffer<B: AsRef<[u8]>>(buffer: B) -> Self {
-        let buffer = buffer.as_ref();
-        Self {
-            ptr: unsafe { slice_from_c_api(buffer.as_ptr() as *const std::ffi::c_void, buffer.len()) }.as_ptr(),
-            drop_fn: None,
-        }
+    pub(crate) fn from_host_buffer(buffer: &[u8]) -> Self {
+        Self { ptr: buffer.as_ptr().cast(), drop_fn: None }
     }
 
     /// Constructs a new [`HostBufferData`] instance that shares ownership of the provided buffer. The returned
@@ -1996,7 +1993,7 @@ impl<const N: usize> HostBuffer for &[u8; N] {
     }
 
     unsafe fn data(&self) -> HostBufferData {
-        HostBufferData::from_host_buffer(self)
+        HostBufferData::from_host_buffer(*self)
     }
 }
 
@@ -2346,14 +2343,15 @@ impl<'s> Client<'s> {
         memory: M,
     ) -> Result<Buffer<'_>, Error> {
         use ffi::PJRT_Client_CreateUninitializedBuffer_Args;
+        let dimensions = specification.dimensions.as_ref();
         let mut layout = unsafe { specification.layout.to_c_api() };
         invoke_pjrt_api_error_fn!(
             self.api(),
             PJRT_Client_CreateUninitializedBuffer,
             {
                 client = self.to_c_api(),
-                shape_dims = specification.dimensions.as_ref().as_ptr() as *const i64,
-                shape_num_dims = specification.dimensions.as_ref().len(),
+                shape_dims = dimensions.as_ptr() as *const i64,
+                shape_num_dims = dimensions.len(),
                 shape_element_type = specification.element_type.to_c_api(),
                 shape_layout = &mut layout as *mut _,
                 device = std::ptr::null_mut(),
@@ -2427,6 +2425,7 @@ impl<'s> Client<'s> {
         is_mutable: bool,
     ) -> Result<Buffer<'_>, Error> {
         use ffi::PJRT_Client_CreateViewOfDeviceBuffer_Args;
+        let dimensions = specification.dimensions.as_ref();
         let mut layout = unsafe { specification.layout.to_c_api() };
 
         extern "C" fn callback<F: FnOnce()>(_ptr: *mut std::ffi::c_void, arg: *mut std::ffi::c_void) {
@@ -2439,8 +2438,8 @@ impl<'s> Client<'s> {
             {
                 client = self.to_c_api(),
                 device_buffer_ptr = ptr,
-                dims = specification.dimensions.as_ref().as_ptr() as *const i64,
-                num_dims = specification.dimensions.as_ref().len(),
+                dims = dimensions.as_ptr() as *const i64,
+                num_dims = dimensions.len(),
                 element_type = specification.element_type.to_c_api(),
                 layout = &mut layout as *mut _,
                 device = std::ptr::null_mut(),
@@ -2498,6 +2497,7 @@ impl<'s> Client<'s> {
         V: AsRef<str>,
     {
         use ffi::PJRT_Client_CreateErrorBuffer_Args;
+        let dimensions = specification.dimensions.as_ref();
         let mut layout = unsafe { specification.layout.to_c_api() };
         let error_message = error.message();
         let payload = payload
@@ -2515,8 +2515,8 @@ impl<'s> Client<'s> {
                 error_code = error.code(),
                 error_message = error_message.as_ptr(),
                 error_message_size = error_message.count_bytes(),
-                shape_dims = specification.dimensions.as_ref().as_ptr() as *const i64,
-                shape_num_dims = specification.dimensions.as_ref().len(),
+                shape_dims = dimensions.as_ptr() as *const i64,
+                shape_num_dims = dimensions.len(),
                 shape_element_type = specification.element_type.to_c_api(),
                 shape_layout = std::ptr::null_mut(),
                 memory = memory.default_memory().to_c_api(),
@@ -2572,6 +2572,7 @@ impl<'s> Client<'s> {
         memory: M,
     ) -> Result<(Buffer<'_>, AliasBufferFulfillmentToken), Error> {
         use ffi::PJRT_Client_CreateAliasBuffer_Args;
+        let dimensions = specification.dimensions.as_ref();
         let mut layout = unsafe { specification.layout.to_c_api() };
         invoke_pjrt_api_error_fn!(
             self.api(),
@@ -2579,8 +2580,8 @@ impl<'s> Client<'s> {
             {
                 client = self.to_c_api(),
                 memory = memory.default_memory().to_c_api(),
-                shape_dims = specification.dimensions.as_ref().as_ptr() as *const i64,
-                shape_num_dims = specification.dimensions.as_ref().len(),
+                shape_dims = dimensions.as_ptr() as *const i64,
+                shape_num_dims = dimensions.len(),
                 shape_element_type = specification.element_type.to_c_api(),
                 shape_layout = &mut layout as *mut _,
             },

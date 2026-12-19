@@ -5194,8 +5194,8 @@ mod tests {
             (parse_quote!(i * 1), quote!(<_ as #core::Mul>::mul(&(#coordinate), &(#constant))?)),
             (parse_quote!(i / 1), quote!(<_ as #core::Div>::div(&(#coordinate), &(#constant))?)),
             (parse_quote!(i % 1), quote!(<_ as #core::Rem>::rem(&(#coordinate), &(#constant))?)),
-            (parse_quote!(i.min(1)), quote!(<_ as #core::Min>::min(&(#coordinate), &(#constant))?)),
-            (parse_quote!(i.max(1)), quote!(<_ as #core::Max>::max(&(#coordinate), &(#constant))?)),
+            (parse_quote!(i.minimum(1)), quote!(<_ as #core::Minimum>::minimum(&(#coordinate), &(#constant))?)),
+            (parse_quote!(i.maximum(1)), quote!(<_ as #core::Maximum>::maximum(&(#coordinate), &(#constant))?)),
             (
                 parse_quote!(i.saturating_sub(1)),
                 quote!(<_ as #core::SaturatingSub>::saturating_sub(&(#coordinate), &(#constant))?),
@@ -5205,7 +5205,7 @@ mod tests {
             assert_eq!(value.kind, ValueKind::Dimension);
             assert_eq!(value.tokens.to_string(), expected.to_string());
         }
-        for expression in [parse_quote!(i + 1typo), parse_quote!((1typo) - i), parse_quote!(i.min(1typo))] {
+        for expression in [parse_quote!(i + 1typo), parse_quote!((1typo) - i), parse_quote!(i.minimum(1typo))] {
             let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
             assert_eq!(error.to_string(), "invalid kernel integer suffix `typo`");
         }

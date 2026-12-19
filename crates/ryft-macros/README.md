@@ -13,13 +13,14 @@
 ---
 
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
-parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc
-and track changes to compiler sources.
+parameters, save and restore checkpoints, extend the operations Ryft supports, and write portable kernels. Two more
+macros render diagrams in rustdoc and track changes to compiler sources.
 
 | Macro                                     | Input             | What it does                                       |
 |-------------------------------------------|-------------------|----------------------------------------------------|
 | [`#[derive(Parameter)]`](#parameters)     | A struct or enum  | Treats each value as one leaf.                     |
 | [`#[derive(Parameterized)]`](#parameters) | A struct or enum  | Lets Ryft visit and replace its parameters.        |
+| [`#[derive(Checkpointable)]`][derive]     | A named struct    | Saves fields together and restores the struct.     |
 | [`#[derive(Operation)]`](#operations)     | An operation enum | Forwards calls to the active variant's operation.  |
 | [`#[capability]`](#capabilities)          | A trait           | Checks the trait and can delegate to member types. |
 | [`#[kernel]`](#kernels)                   | A Rust function   | Traces a kernel or an inline helper.               |
@@ -102,6 +103,10 @@ In a model with a `layers: Vec<Layer<P>>` field, the path to the first weight is
 the whole model. Use `named_parameters()` to visit paths and values together. `parameter_structure()` keeps metadata
 such as a layer name and replaces each leaf with a placeholder. For an enum it preserves the active variant.
 
+For a generic field such as `layers: S`, declare `S: Parameterized<P>` to visit the leaves inside `S`. The derive
+recognizes this bound on the type parameter or in a `where` clause. When you map the leaves from `P` to `T`, the field
+changes to `S::To<T>`. Without the bound, the derive treats `layers` as metadata.
+
 The derive requires exactly one type parameter with the `Parameter` bound. The container must own its parameters, and
 the structure with placeholders must implement `Clone`. If you rename the `ryft` dependency to `my_ryft`, put
 `#[ryft(crate = "my_ryft")]` on the struct or enum to change the path used by the generated code.
@@ -109,6 +114,29 @@ the structure with placeholders must implement `Clone`. If you rename the `ryft`
 The [parameter documentation][parameters] covers supported containers and their bounds. For example, a field of type
 `(P, usize)` can mix a parameter with metadata. Inside `Vec<(P, usize)>`, the tuple itself would need to implement
 `Parameterized<P>`. A derived struct with a named field for each part works in that case.
+
+## Checkpoints
+
+Enable `ryft`'s `checkpoints` feature to use `#[derive(Checkpointable)]`. A model that implements `Parameterized` can
+share a checkpoint with a JSON counter. The following excerpt keeps the model under the standard `state` name so a
+separate inference program can load it on its own.
+
+```rust
+use ryft::{Checkpointable, Parameter};
+
+#[derive(Checkpointable)]
+struct TrainingState<P: Parameter> {
+    #[checkpoint(name = "state")]
+    model: Model<P>,
+
+    #[checkpoint(json)]
+    step: u64,
+}
+```
+
+The derivation generates `checkpointables` for borrowed saves, `into_checkpointables` for background saves and
+`checkpoint_loads` for restoring a `TrainingState`. See [deriving a mixed checkpoint][checkpoints] for a complete
+description of the restore inputs, including how to restore a data loader on each process.
 
 ## Operations
 
@@ -163,7 +191,7 @@ trait Double<T = <Self as Capability>::Universe>: Capability + Sized {
 
 impl Double<ArrayType> for Array {
     fn double(&self) -> Result<Self, ProgramError> {
-        Ok(self.clone() + self.clone())
+        Ok(self + self)
     }
 }
 
@@ -266,17 +294,21 @@ For one request, `binder.pack(&samples, &offsets)?` packs the host arrays into o
 For a group, allocate `KernelInputBuffers` for `group.batch()`. As each request arrives,
 `binder.prepare_inputs(&samples, &offsets)?` checks the arrays and borrows their bytes. When both requests are ready,
 `group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy. In
-the staged program, `binder.unpack_group(&group, &packed)?` returns an array in lane order. Each element has the same
-type as the result of `binder.unpack`. You can unpack both requests in one statement.
+the staged program, `binder.unpack_group(&group, &packed)?` returns an array with one element per request, in the order
+passed to `try_pack`. Each element has the same type as the result of `binder.unpack`. You can unpack both requests in
+one statement.
 
 ```rust
 let [(samples_a, offsets_a), (samples_b, offsets_b)] = binder.unpack_group(&group, &packed)?;
 ```
 
-To use the same staged program when only the first lane is ready, prepare an inert set of inputs as `padding` and call
-`group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?` on the host. Every lane still executes. Include
-lengths or masks in the batch if the kernel needs to suppress effects in vacant lanes. The caller chooses which results
-to publish.
+The [packed inputs example][packed-inputs] defines such a kernel, packs two requests into one slot and runs both in the
+host interpreter.
+
+To use the same staged program when only the first request has arrived, prepare an inert set of inputs as `padding` and
+call `group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?` on the host. The kernel still runs for
+every position in the group. Include lengths or masks in the batch if the kernel needs to suppress effects for vacant
+positions. The caller chooses which results to publish.
 
 For independent requests, use `binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded
 `KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results by
@@ -312,11 +344,11 @@ calculation into a Rust function so you can use it on the host and in a kernel. 
 and returns a pair of arrays, one vector and one scalar.
 
 ```rust
-use ryft::{Array, Mul, ProgramError, Reduce, ReductionKind, kernel};
+use ryft::{Array, Mul, ProgramError, Reduce, kernel};
 
 fn energy<V: Mul + Reduce>(samples: &V) -> Result<(V, V), ProgramError> {
     let squares = samples.mul(samples)?;
-    let total = squares.reduce(&[0], ReductionKind::Sum)?;
+    let total = squares.sum(&[0])?;
     Ok((squares, total))
 }
 
@@ -436,6 +468,9 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 
 #### Axes and Grids
 
+- In a kernel body, `values.max([1])` reduces each row of a matrix to its largest entry. Use `values.max_keep_dims([1])`
+  to retain the column axis at size one. To compare corresponding entries of two arrays, use `values.maximum(other)`
+  or `values.minimum(other)`.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product. The [attribute reference][kernel]
   lists the operations and their argument forms.
@@ -616,9 +651,12 @@ or code that depends on source positions.
 - The [kernel example][kernels] uses `#[kernel]` to square five samples in tiles of two and mask the final store.
 - [`KERNEL_ANALYSIS_SHA256`][kernel-analysis] uses `sources_sha256!` to track changes to the shared kernel analyses for
   private scratch, counted loops and block mappings.
-- The [macro reference][index] documents all seven macros and their supported attributes and inputs.
+- The [macro reference][index] documents the macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
+[checkpoints]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md#deriving-a-mixed-checkpoint
+[derive]: #checkpoints
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
 [gather]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#gathering-inputs-across-devices
@@ -632,6 +670,7 @@ or code that depends on source positions.
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
 [operation]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Operation.html
 [overlap]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#overlapping-independent-requests
+[packed-inputs]: https://docs.rs/crate/ryft/latest/source/examples/kernels/packed_inputs.rs
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs

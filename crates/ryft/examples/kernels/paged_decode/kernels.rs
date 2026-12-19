@@ -1,8 +1,8 @@
 //! Shared attention kernels for the host example and the GPU qualification tests.
 
 use ryft::{
-    Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce, ReductionKind,
-    Reshape, Sub, kernel,
+    Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Maximum, Mul, ProgramError, Reduce, Reshape, Sub,
+    kernel,
 };
 
 /// Token offsets within each split and indices of splits and projection tiles must fit a `U32` scalar.
@@ -189,7 +189,7 @@ pub(crate) fn fused_paged_decode(
         (merged_maximum, merged_normalizer, merged_weighted) =
             merge_split(merged_maximum, merged_normalizer, merged_weighted, maximum, normalizer, weighted);
     }
-    output.store(((merged_weighted / merged_normalizer.max(1.0)) as bf16).reshape([1, 4, 128]));
+    output.store(((merged_weighted / merged_normalizer.maximum(1.0)) as bf16).reshape([1, 4, 128]));
 }
 
 /// Projects the four query heads of one group after the same bounded attention as [`fused_paged_decode`].
@@ -272,7 +272,7 @@ pub(crate) fn projected_paged_decode(
     // A full 512-channel weight tile and its transpose would exceed the shared memory budget on Mosaic. Select one
     // query head at a time. Only that head contributes to the sum, so rounding its context to `BF16` before the dot
     // matches the standalone attention result.
-    let context = merged_weighted / merged_normalizer.max(1.0);
+    let context = merged_weighted / merged_normalizer.maximum(1.0);
     let weight_tiles = weights.tiles([PROJECTION_TILE, 128]).pad(0.0);
     let mut projected = zeros::<f32>([1, PROJECTION_TILE]);
     for part in 0..4 {
@@ -345,7 +345,7 @@ fn merge_split(
     normalizer: &Array,
     weighted: &Array,
 ) -> (Array, Array, Array) {
-    let next = merged_maximum.max(maximum);
+    let next = merged_maximum.maximum(maximum);
     let previous_scale = (merged_maximum - next).exp();
     let split_scale = (maximum - next).exp();
     let numerator = merged_weighted * previous_scale + weighted * split_scale;
@@ -363,11 +363,11 @@ pub(crate) fn online_softmax_update<V>(
     valid_values: &V,
 ) -> Result<(V, V, V), ProgramError>
 where
-    V: Max + Reduce + Reshape + Sub + Exp + Mul + ConvertElementType + Dot + Add,
+    V: Maximum + Reduce + Reshape + Sub + Exp + Mul + ConvertElementType + Dot + Add,
 {
     // When the maximum rises, both old sums must use the new scale. This is what makes the update
     // equivalent to a single softmax over every page seen so far.
-    let next = maximum.max(&scores.reduce(&[1], ReductionKind::Max)?.reshape([4, 1])?)?;
+    let next = maximum.maximum(&scores.max(&[1])?.reshape([4, 1])?)?;
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;
 
@@ -379,7 +379,7 @@ where
         DataType::F32,
     )?;
     let weighted = rescaled.add(&contribution)?;
-    let normalizer = normalizer.mul(&scale)?.add(&weights.reduce(&[1], ReductionKind::Sum)?.reshape([4, 1])?)?;
+    let normalizer = normalizer.mul(&scale)?.add(&weights.sum(&[1])?.reshape([4, 1])?)?;
 
     Ok((next, normalizer, weighted))
 }
@@ -411,12 +411,12 @@ pub(crate) fn merge(
 
     // Each split subtracted its own maximum before exponentiating. Multiplying both sums by `exp(local - global)`
     // puts every split on the same scale before we normalize once across the whole sequence.
-    let scale = (maximum - maximum.reduce_max([0])).exp();
+    let scale = (maximum - maximum.max([0])).exp();
     let denominator = (sums.load().reshape([maxima.shape()[2]]) * scale).sum([0]);
     let weighted = partials.load().reshape([maxima.shape()[2], 128]);
     let numerator = (weighted * scale.reshape([maxima.shape()[2], 1])).sum([0]);
 
     // A non-empty row has at least one weight of one. For an empty row the numerator is zero, so clamping the
     // denominator to one returns zero without dividing by zero.
-    output.store(((numerator / denominator.max(1.0)) as bf16).reshape([1, 1, 128]));
+    output.store(((numerator / denominator.maximum(1.0)) as bf16).reshape([1, 1, 128]));
 }

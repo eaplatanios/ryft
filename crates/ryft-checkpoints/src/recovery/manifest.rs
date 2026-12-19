@@ -18,12 +18,12 @@ use crate::{ArrayDescriptor, CheckpointError, CheckpointPath, FileRecord, Parame
 
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 use crate::ArrayFormat;
-#[cfg(feature = "safetensors")]
-use crate::SafetensorsFormat;
 #[cfg(feature = "zarr")]
 use crate::ZarrFormat;
 #[cfg(feature = "zarr")]
 use crate::formats::read_array_range;
+#[cfg(feature = "safetensors")]
+use crate::{IndexedSafetensorsFormat, SafetensorsFormat};
 
 /// Selects which evidence is already available when inspecting a snapshot.
 #[derive(Copy, Clone)]
@@ -230,13 +230,21 @@ fn parameter_ranges(
         let checkpoint = match metadata.format() {
             #[cfg(feature = "safetensors")]
             "safetensors" => SafetensorsFormat.open(directory)?,
+            #[cfg(feature = "safetensors")]
+            "indexed-safetensors" => IndexedSafetensorsFormat::new().open(directory)?,
             #[cfg(feature = "zarr")]
             "zarr" => ZarrFormat::new().open(directory)?,
             _ => return Ok(arrays),
         };
 
         if checkpoint.arrays().len() != arrays.len()
-            || arrays.iter().any(|array| checkpoint.array(array.name()) != Some(array))
+            || arrays.iter().any(|array| {
+                let Some(stored) = checkpoint.array(array.name()) else { return true };
+                // Grouping arrays by writer can change their file order. The inventory uses parameter order.
+                stored.data_type() != array.data_type()
+                    || stored.shape() != array.shape()
+                    || (metadata.format() != "indexed-safetensors" && stored.byte_range() != array.byte_range())
+            })
         {
             return Err(CheckpointError::InvalidManifest {
                 message: format!("stored arrays in `{directory}` disagree with their parameter metadata"),
@@ -346,7 +354,7 @@ mod tests {
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::Context;
 
-    #[cfg(feature = "zarr")]
+    #[cfg(any(feature = "zarr", feature = "safetensors"))]
     use crate::{HostArrayHandler, ParameterizedHandler};
 
     use super::*;
@@ -400,6 +408,40 @@ mod tests {
                 ArrayDescriptor::new("$.0", DataType::F32, [2], 0..8),
                 ArrayDescriptor::new("$.1", DataType::U8, [], 8..9),
             ],
+        );
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_inventory_read_indexed_safetensors() {
+        let root = tempdir().unwrap();
+        let directory = CheckpointPath::local(root.path().join("step"));
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
+        let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
+        let state = (Array::scalar(1u8).unwrap(), Array::scalar(2i32).unwrap());
+        context.save(&directory, &state, &SaveOptions::new()).unwrap();
+        let metadata = PersistedCheckpointMetadata::read(&directory).unwrap();
+        let handlers = metadata.checkpointable_handlers();
+        let entry = directory.join("state");
+        let parameters = ParameterizedMetadata::read(&entry).unwrap();
+        assert_eq!(parameters.format(), "indexed-safetensors");
+
+        // Simulate file order differing from parameter order when separate writers group their arrays.
+        let reversed = parameters.parameters().iter().rev().cloned().collect();
+        ParameterizedMetadata::new(format.name(), reversed).write(&entry).unwrap();
+        let inventory = Inventory::read(&directory, handlers, None, Inspection::Full).unwrap();
+        assert_eq!(
+            inventory.arrays["state"],
+            [ArrayDescriptor::new("$.1", DataType::I32, [], 0..4), ArrayDescriptor::new("$.0", DataType::U8, [], 4..5),]
+        );
+
+        // An incomplete parameter table cannot certify the same physical files.
+        ParameterizedMetadata::new(format.name(), Vec::new()).write(&entry).unwrap();
+        assert_eq!(
+            Inventory::read(&directory, handlers, None, Inspection::Full),
+            Err(CheckpointError::InvalidManifest {
+                message: format!("stored arrays in `{entry}` disagree with their parameter metadata"),
+            })
         );
     }
 

@@ -1,0 +1,375 @@
+name: Check and Publish Documentation
+
+# Checks the guide, the examples that the guide and the package READMEs show, the API reference and the package
+# contents. A pull request gets these checks and a preview of the guide to download, with read-only permissions.
+#
+# On `main`, the jobs below the checks publish the site that the checks built, and only when the repository variable
+# `DOCS_DEPLOY` is `true`. Until the owner sets it, this workflow publishes nothing. `CONTRIBUTING.md` describes how to
+# turn publication on and how to roll a deployment back.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to a pull request replaces the run of the older one. Runs on `main` wait for each other instead, so that
+# no run is canceled while it deploys.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Every job builds in a fresh Cargo target directory, so incremental compilation only writes caches that no later build
+# reads. The release tag is the one that the entry page of the API reference links to, which is `REFERENCE_RELEASE_TAG`
+# in `crates/ryft-docs/src/api.rs`, so change both together.
+env:
+  CARGO_INCREMENTAL: "0"
+  REFERENCE_RELEASE_TAG: documentation
+
+jobs:
+  check-host:
+    name: Check Examples Without Native Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: &install_rust_toolchain |
+          # `rustup` installs the version in `rust-toolchain.toml`. The example checks also need `rustfmt`.
+          rustup toolchain install
+          rustup component add rustfmt
+          cargo --version
+          rustc --version
+
+      # A command may take longer on a hosted runner than the 600 seconds that the tool allows by default, which suit a
+      # workstation. The job timeout bounds the whole run.
+      - name: Check Host Examples
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check host --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+
+  check-xla-cpu:
+    name: Check Examples with XLA on the CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Without a published archive the native build script falls back to a source build with Bazel, which takes hours.
+      # Stop here with a clear message instead. The build script of `ryft-xla-sys` always downloads from
+      # `eaplatanios/ryft`, whichever fork runs this workflow. `build_ryft_xla_sys.yaml` reads the XLA commit in the
+      # same way, so change both together.
+      - name: Verify Published Native Archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_NAME: ryft-xla-sys-linux-amd64-cpu.tar.gz
+        run: |
+          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
+          RELEASE_TAG="ryft-xla-sys-$XLA_COMMIT_ID"
+          if ! gh release view "$RELEASE_TAG" --repo eaplatanios/ryft --json assets --jq '.assets[].name' \
+            | grep -Fxq "$ARCHIVE_NAME"; then
+            echo "::error::$RELEASE_TAG has no $ARCHIVE_NAME. Publish the native archives for this XLA pin first."
+            exit 1
+          fi
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      - name: Check XLA CPU Examples
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check xla-cpu --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+
+  check-guide-and-api:
+    name: Check the API Reference and Build the Site
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      reference-name: ${{ steps.reference.outputs.name }}
+      reference-sha256: ${{ steps.reference.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      # The versions in the cache key and in the install command are the ones that `ryft-docs tools` checks. Change
+      # them together with the pins in `crates/ryft-docs/src/book.rs` and `crates/ryft-docs/README.md`.
+      - name: Cache Pinned mdBook Tools
+        id: tools
+        uses: actions/cache@v6
+        with:
+          path: docs/target/tools
+          key: mdbook-tools-${{ runner.os }}-${{ runner.arch }}-mdbook-0.5.4-mdbook-katex-0.10.0
+
+      - name: Install Pinned mdBook Tools
+        if: ${{ steps.tools.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: cargo install --locked --root docs/target/tools mdbook@0.5.4 mdbook-katex@0.10.0
+
+      # This step builds both artifacts of the API reference, packages the complete one as the archive that the site
+      # offers as a download, and checks the package archives.
+      - name: Check the API Reference and Packages
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check api --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+
+      # The publication build shares the work directory of the API check, so it puts the Pages artifact that was just
+      # checked under `api/` and builds none of its own. It leaves out the chapters that are not published yet and
+      # fails when the checkout differs from the commit. It also runs after a failed API check, so that a problem of
+      # the guide is reported in the same run. It then builds the Pages artifact itself if the check did not leave one
+      # that passed.
+      - name: Build and Check the Site
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo run --locked -p ryft-docs -- tools
+          cargo run --locked -p ryft-docs -- build --publish --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+
+      # The preview holds the guide as `main` would publish it, without the pages of the API reference, which would
+      # make every preview several hundred megabytes large. The build above already resolved the guide's links to
+      # them.
+      - name: Upload the Guide Preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: guide-preview
+          path: |
+            ${{ runner.temp }}/ryft-docs/site
+            !${{ runner.temp }}/ryft-docs/site/ryft/api
+          retention-days: 7
+          if-no-files-found: error
+
+      # The archive is named after the commit that it documents. A name that carries another commit, or the mark of
+      # uncommitted changes, must never reach a release.
+      - name: Verify the Complete Reference Archive
+        id: reference
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
+        shell: bash
+        working-directory: ${{ runner.temp }}/ryft-docs/api/archive
+        run: |
+          NAME="ryft-api-reference-$GITHUB_SHA.tar.gz"
+          [[ -f "$NAME" && -f "$NAME.sha256" ]] || { echo "::error::\`check api\` wrote no $NAME"; exit 1; }
+          sha256sum --check "$NAME.sha256"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d ' ' -f 1 "$NAME.sha256")" >> "$GITHUB_OUTPUT"
+
+      # The site is uploaded once, and the deploy job publishes exactly this artifact. It is kept for 30 days, which is
+      # how long the deploy job of this run can be run again to roll the site back to this commit.
+      - name: Upload the Site for Pages
+        if: ${{ steps.reference.outcome == 'success' }}
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/ryft-docs/site/ryft
+          retention-days: 30
+
+      - name: Upload the Complete Reference Archive
+        if: ${{ steps.reference.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: api-reference
+          path: |
+            ${{ runner.temp }}/ryft-docs/api/archive/${{ steps.reference.outputs.name }}
+            ${{ runner.temp }}/ryft-docs/api/archive/${{ steps.reference.outputs.name }}.sha256
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+  # Builds and runs the guide's recipes as a reader would after pasting the displayed dependency entries, which name
+  # this commit in the public repository. Only a commit that is pushed to `main` can be fetched that way, so this job
+  # does not run for a pull request. It publishes nothing. It runs only when deployment is on, because it would fail on
+  # every push for as long as the repository is not public.
+  check-install:
+    name: Check the Install Path (${{ matrix.group }})
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [host, xla-cpu]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      - name: Check the Install Path
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          cargo run --locked -p ryft-docs -- check install "$GROUP" --timeout 2700 --work-dir "$RUNNER_TEMP/ryft-docs"
+
+  # Attaches the complete reference archive of this commit to the documentation prerelease, where the entry page of
+  # the API reference links to it. This is the only job that may write to the repository, and it checks out no code.
+  publish-reference:
+    name: Publish the Complete API Reference
+    needs: [check-host, check-xla-cpu, check-guide-and-api, check-install]
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: documentation-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.check-guide-and-api.outputs.reference-name }}
+      SHA256: ${{ needs.check-guide-and-api.outputs.reference-sha256 }}
+    steps:
+      - name: Download the Complete Reference Archive
+        uses: actions/download-artifact@v4
+        with:
+          name: api-reference
+          path: reference
+
+      # The digest must be the one that the build job computed, in the checksum file and in the archive itself.
+      - name: Verify the Digest
+        shell: bash
+        working-directory: reference
+        run: |
+          [[ "$NAME" == "ryft-api-reference-$GITHUB_SHA.tar.gz" ]] || { echo "::error::unexpected name $NAME"; exit 1; }
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job passed no digest"; exit 1; }
+          echo "$SHA256  $NAME" | sha256sum --check
+          [[ "$(cat "$NAME.sha256")" == "$SHA256  $NAME" ]] || { echo "::error::$NAME.sha256 differs"; exit 1; }
+
+      - name: Attach the Archive to the Documentation Prerelease
+        shell: bash
+        working-directory: reference
+        env:
+          NOTES: >-
+            The complete API reference of each published commit of `main`, as the entry page of the API reference on
+            the documentation site links to it. Each archive is named after the commit that it documents and has a
+            SHA-256 checksum file beside it.
+        run: |
+          if ! gh release view "$REFERENCE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$REFERENCE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --latest=false --title "Documentation Downloads" --notes "$NOTES"
+          fi
+          gh release upload "$REFERENCE_RELEASE_TAG" "$NAME" "$NAME.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+
+      # The release must deliver the bytes that were checked before the site links to them.
+      - name: Verify the Published Archive
+        shell: bash
+        run: |
+          mkdir published
+          gh release download "$REFERENCE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir published
+          echo "$SHA256  published/$NAME" | sha256sum --check
+
+  # Publishes the site that `check-guide-and-api` uploaded. It holds only the two permissions that a Pages deployment
+  # needs, and it checks out no code. Deployments wait for each other.
+  deploy:
+    name: Deploy the Site
+    needs: [check-host, check-xla-cpu, check-guide-and-api, check-install, publish-reference]
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      # A run that waited may hold an older commit than the one that `main` has now, and it must not replace a newer
+      # site. Running this job again by hand is how the owner rolls the site back, so a later attempt only warns.
+      - name: Reject a Stale Run
+        shell: bash
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          HEAD=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f 1)
+          [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the head of main"; exit 1; }
+          if [[ "$HEAD" == "$GITHUB_SHA" ]]; then
+            echo "$GITHUB_SHA is the head of main."
+          elif [[ "$RUN_ATTEMPT" == "1" ]]; then
+            echo "::error::main is at $HEAD now, so the site of $GITHUB_SHA is not deployed. The run of $HEAD deploys."
+            exit 1
+          else
+            echo "::warning::main is at $HEAD. Attempt $RUN_ATTEMPT deploys the older $GITHUB_SHA, as a rollback does."
+          fi
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # The public site must deliver what was checked. Each address below is read from the site itself.
+      - name: Check the Public Site
+        shell: bash
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          SHA256: ${{ needs.check-guide-and-api.outputs.reference-sha256 }}
+        run: |
+          BASE="${PAGE_URL%/}"
+          fetch() { curl --fail --silent --show-error --location --retry 3 "$@"; }
+
+          # The content delivery network may serve the previous site for a short while.
+          for ATTEMPT in $(seq 1 30); do
+            if fetch "$BASE/revision.json?attempt=$GITHUB_RUN_ID-$ATTEMPT" | grep -Fq "\"$GITHUB_SHA\""; then
+              break
+            fi
+            [[ "$ATTEMPT" != 30 ]] || { echo "::error::$BASE does not serve commit $GITHUB_SHA"; exit 1; }
+            sleep 10
+          done
+
+          # The entry page names the commit without a script.
+          fetch "$BASE/" > index.html
+          grep -Fq "/commit/$GITHUB_SHA" index.html || { echo "::error::the entry page names another commit"; exit 1; }
+
+          # Every chapter that the sidebar lists is served, at least one of them below the top level.
+          fetch "$BASE/toc.html" | grep -o 'href="[^"#:]*\.html"' | cut -d '"' -f 2 | sort -u > chapters.txt
+          grep -q / chapters.txt || { echo "::error::the sidebar lists no nested chapter"; exit 1; }
+          mkdir pages
+          while read -r CHAPTER; do
+            fetch "$BASE/$CHAPTER" > "pages/${CHAPTER//\//-}"
+          done < chapters.txt
+
+          # A chapter shows dependency entries that pin this commit.
+          grep -Eqr "rev = (\"|&quot;)$GITHUB_SHA" pages \
+            || { echo "::error::no chapter shows a dependency entry of $GITHUB_SHA"; exit 1; }
+
+          # The search index is the one that the entry page loads, and it lists a nested chapter. `sed` reads all of
+          # its input, where `head` would end a pipeline early and fail it.
+          SEARCH_INDEX=$(grep -o 'searchindex-[0-9a-f]*\.js' index.html | sed -n 1p)
+          [[ -n "$SEARCH_INDEX" ]] || { echo "::error::the entry page loads no search index"; exit 1; }
+          fetch "$BASE/$SEARCH_INDEX" > searchindex.js
+          grep -Fq "\"$(grep / chapters.txt | sed -n 1p)#" searchindex.js \
+            || { echo "::error::the search index does not list a nested chapter"; exit 1; }
+
+          # A missing path gets the 404 page, whose links resolve from the prefix.
+          STATUS=$(curl --silent --output missing.html --write-out '%{http_code}' "$BASE/missing-$GITHUB_RUN_ID.html")
+          [[ "$STATUS" == 404 ]] || { echo "::error::a missing path answers $STATUS instead of 404"; exit 1; }
+          grep -q '<base href="/[^"]*/">' missing.html || { echo "::error::the 404 page has no base"; exit 1; }
+
+          # The API reference documents this commit, and its facade crate is served.
+          fetch "$BASE/api/index.html" > api.html
+          grep -Fq "/commit/$GITHUB_SHA" api.html || { echo "::error::the API reference names another commit"; exit 1; }
+          grep -Fq 'href="ryft/index.html"' api.html || { echo "::error::the API index does not link ryft"; exit 1; }
+          fetch "$BASE/api/ryft/index.html" > /dev/null
+
+          # The complete reference that the API index offers is the archive that was checked.
+          DOWNLOAD=$(grep -o 'href="[^"]*\.tar\.gz"' api.html | cut -d '"' -f 2 | sed -n 1p)
+          [[ "$DOWNLOAD" == */ryft-api-reference-$GITHUB_SHA.tar.gz ]] \
+            || { echo "::error::the API index offers '$DOWNLOAD' as the complete reference"; exit 1; }
+          fetch "$DOWNLOAD" --output reference.tar.gz
+          echo "$SHA256  reference.tar.gz" | sha256sum --check
+          fetch "$DOWNLOAD.sha256" | grep -Fq "$SHA256" || { echo "::error::the published checksum differs"; exit 1; }

@@ -1,0 +1,8 @@
+platform = cpu
+device 0: kind = cpu, addressable = true
+device 1: kind = cpu, addressable = true
+device 2: kind = cpu, addressable = true
+device 3: kind = cpu, addressable = true
+default placement = [Device { id: 0, process_index: 0 }]
+with a default device = [Device { id: 1, process_index: 0 }]
+platform `cuda` is unavailable because `ryft-xla` was built without its `cuda-13` feature

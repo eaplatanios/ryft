@@ -14,36 +14,57 @@
 ))]
 use std::path::PathBuf;
 
+/// Returns the path of the CUDA 12 PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_CUDA_12_LIB`, a download or a source build. In a documentation build, where `DOCS_RS` is set,
+/// this is a non-existent placeholder path and loading it fails.
 #[cfg(feature = "cuda-12")]
 pub fn pjrt_cuda_12_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_CUDA_12"))
 }
 
+/// Returns the path of the CUDA 13 PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_CUDA_13_LIB`, a download or a source build. In a documentation build, where `DOCS_RS` is set,
+/// this is a non-existent placeholder path and loading it fails.
 #[cfg(feature = "cuda-13")]
 pub fn pjrt_cuda_13_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_CUDA_13"))
 }
 
+/// Returns the path of the ROCm 10 PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_ROCM_10_LIB`, a download or a source build. In a documentation build, where `DOCS_RS` is set,
+/// this is a non-existent placeholder path and loading it fails.
 #[cfg(feature = "rocm-10")]
 pub fn pjrt_rocm_10_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_ROCM_10"))
 }
 
+/// Returns the path of the TPU PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_TPU_LIB` or a download. In a documentation build, where `DOCS_RS` is set, this is a non-existent
+/// placeholder path and loading it fails.
 #[cfg(feature = "tpu")]
 pub fn pjrt_tpu_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_TPU"))
 }
 
+/// Returns the path of the AWS Neuron PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_NEURON_LIB` or a download. In a documentation build, where `DOCS_RS` is set, this is a non-existent
+/// placeholder path and loading it fails.
 #[cfg(feature = "neuron")]
 pub fn pjrt_neuron_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_NEURON"))
 }
 
+/// Returns the path of the Metal PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_METAL_LIB` or a download. In a documentation build, where `DOCS_RS` is set, this is a non-existent
+/// placeholder path and loading it fails.
 #[cfg(feature = "metal")]
 pub fn pjrt_metal_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_METAL"))
 }
 
+/// Returns the path of the MPS PJRT plugin shared library that the build script resolved from
+/// `PJRT_PLUGIN_MPS_LIB` or a download. In a documentation build, where `DOCS_RS` is set, this is a non-existent
+/// placeholder path and loading it fails.
 #[cfg(feature = "mps")]
 pub fn pjrt_mps_plugin_path() -> PathBuf {
     PathBuf::from(env!("RYFT_PJRT_PLUGIN_MPS"))

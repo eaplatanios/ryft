@@ -1,0 +1,9 @@
+forward mode = [1.4, 1.3076923]
+forward mode, left only = [0.6, 0.3846154]
+reverse mode = [0.6, 0.3846154] [0.8, 0.923077]
+error: `hypotenuse` is not linear in any input
+lambda %0:f32[2], %1:f32[2] .
+let %2:f32[2] = hypotenuse %1 %0
+in (%2)
+partially evaluated = [84.14868, 13.0]
+batched = [5.0, 13.0, 7.2111025, 15.6205]

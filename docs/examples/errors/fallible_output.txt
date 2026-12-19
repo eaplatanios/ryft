@@ -1,0 +1,4 @@
+eager:    failed to broadcast shape `[3]` to shape `[2]`
+closure:  <poison:f32[2]>
+traced:   `add` input types are not broadcast-compatible
+gradient: `add` input types are not broadcast-compatible

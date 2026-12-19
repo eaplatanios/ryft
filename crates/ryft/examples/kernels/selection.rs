@@ -12,7 +12,6 @@ use std::time::Duration;
 use ryft::kernels::{KernelCatalog, KernelNumerics, KernelRequest};
 use ryft::xla::{
     CompilationOptions, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget, PreparedKernel, Session,
-    Value,
 };
 use ryft::{Add, Array, ArrayType, ParameterProjection, Typed, kernel};
 
@@ -35,7 +34,7 @@ fn scale(
     output.store(input.load() * 2.0f32);
 }
 
-/// Prepares the alternatives once and submits two requests using the selected executable.
+/// Prepares the alternatives once and submits three requests using the selected executable.
 fn main() -> Result<(), Box<dyn Error>> {
     let session = Session::builder().plugin(ryft::pjrt::load_cpu_plugin()?).build()?;
     let mesh = session.mesh([])?;
@@ -92,15 +91,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Each request asks for generation 1 and one active work item. The catalog can reuse the prepared executable
     // without tracing again. Waiting on the submission gives us device outputs to read back.
+    let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+    let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?.r#await()?;
+    assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
+
+    // Calls that share read-only inputs can upload them once and submit the device arrays directly. Cloning the
+    // arrays reuses their buffers without another host transfer.
+    let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+    let program = selected.program();
+    let resident = program.upload(&[input])?;
     for _ in 0..2 {
-        let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
-        let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?.r#await()?;
-        let [Value::Array(output)] = outputs.as_slice() else {
-            return Err("expected one output array".into());
-        };
-        let actual = output.copy_to_host()?;
-        assert_eq!(actual, expected);
-        println!("{actual}");
+        let outputs = program.submit(resident.clone()).r#await()?;
+        assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
     }
+
     Ok(())
 }

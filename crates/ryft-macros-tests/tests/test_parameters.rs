@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 
-use ryft::{Parameter, ParameterError, ParameterPath, Parameterized, Placeholder};
+use ryft::{DataType, Parameter, ParameterError, ParameterPath, Parameterized, Placeholder, Typed};
 
 /// Helper for asserting that a [`Parameterized`] type has a specific [`Parameterized::ParameterStructure`] type.
 fn assert_parameter_structure_type<P: Parameter, T: Parameterized<P, ParameterStructure = S>, S>() {}
@@ -51,6 +52,72 @@ fn test_simple_struct_with_i_and_p_generics() {
     let structure = value.parameter_structure();
     let reparameterized = Struct::from_parameters(structure, [3_i64, 4_i64]).unwrap();
     assert_eq!(reparameterized, Struct { input: "metadata", values: vec![3_i64, 4_i64] });
+}
+
+#[test]
+fn test_struct_with_parameterized_generics() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct State<P: Parameter, S: Parameterized<P>, I, M>
+    where
+        I: ryft::Parameterized<P>,
+    {
+        count: P,
+        moments: Vec<S>,
+        inner: (I, M),
+    }
+
+    // The metadata has the same type as a leaf but no `Parameterized<P>` bound.
+    let state = State { count: 1i32, moments: vec![(2i32, 3i32)], inner: ([4i32], 5i32) };
+    let structure = state.parameter_structure();
+    assert_eq!(
+        structure,
+        State { count: Placeholder, moments: vec![(Placeholder, Placeholder)], inner: ([Placeholder], 5i32) },
+    );
+    let mapped = state.map_parameters(i64::from).unwrap();
+    assert_eq!(mapped, State { count: 1i64, moments: vec![(2i64, 3i64)], inner: ([4i64], 5i32) });
+    assert_eq!(mapped.parameter_structure(), structure);
+}
+
+#[test]
+fn test_nested_structure_with_inherent_methods() {
+    #[derive(Clone, Parameterized)]
+    struct Inner<P: Parameter, S: Parameterized<P>>(P, S);
+
+    // Traversal must always use the trait, even when an accessor has the same name and return type.
+    #[allow(dead_code)]
+    impl<P: Parameter, S: Parameterized<P>> Inner<P, S> {
+        fn parameter_count(&self) -> usize {
+            0
+        }
+
+        fn paths(&self) -> Vec<ParameterPath> {
+            Vec::new()
+        }
+
+        fn parameter_structure(&self) {}
+    }
+
+    #[derive(Clone, Parameterized)]
+    struct Outer<P: Parameter, S: Parameterized<P>>(Inner<P, S>);
+
+    let value = Outer(Inner(1i32, vec![2i32]));
+    assert_eq!(value.parameter_count(), 2);
+    assert_eq!(value.paths().len(), 5);
+    assert_eq!(value.map_parameters(i64::from).unwrap().into_parameters().collect::<Vec<_>>(), [1i64, 2]);
+}
+
+#[test]
+fn test_struct_with_parameterized_marker() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct Trace<P: Parameter, S: Parameterized<P>> {
+        trace: S,
+        leaf: PhantomData<fn() -> P>,
+    }
+
+    let value = Trace::<i32, _> { trace: vec![1i32], leaf: PhantomData };
+    let trace = ParameterPath::root().field("trace");
+    assert_eq!(value.paths(), [ParameterPath::root(), trace.clone(), trace.index(0)]);
+    assert_eq!(value.map_parameters(i64::from).unwrap(), Trace::<i64, _> { trace: vec![1i64], leaf: PhantomData });
 }
 
 #[test]
@@ -574,6 +641,20 @@ fn test_simple_enum() {
 }
 
 #[test]
+fn test_enum_with_parameterized_generic() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    enum Choice<P: Parameter, S: Parameterized<P>> {
+        Leaf(P),
+        Nested { parameters: (S,) },
+    }
+
+    let mut value = Choice::<i32, _>::Nested { parameters: (vec![1i32, 2],) };
+    *value.parameters_mut().next().unwrap() = 3;
+    assert_eq!(value.map_parameters(i64::from).unwrap(), Choice::<i64, _>::Nested { parameters: (vec![3i64, 2],) });
+    assert_eq!(Choice::<i32, Vec<i32>>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
+}
+
+#[test]
 fn test_empty_enum() {
     #[derive(Parameterized, Debug, Clone, PartialEq, Eq)]
     enum EmptyEnum<P: Parameter> {
@@ -1017,6 +1098,34 @@ fn test_scope_that_shadows_standard_library_names() {
         ::std::result::Result::Ok(Choice::Value(4i32)),
     );
     assert_eq!(Choice::Value(3i32).parameters().copied().collect::<::std::vec::Vec<_>>(), [3]);
+}
+
+#[test]
+fn test_parameter_types() {
+    // A derived structure can borrow leaves that have no Clone implementation.
+    #[derive(Parameter)]
+    struct Weight(DataType);
+
+    impl Typed for Weight {
+        type Type = DataType;
+
+        fn r#type(&self) -> Cow<'_, DataType> {
+            Cow::Borrowed(&self.0)
+        }
+    }
+
+    #[derive(Parameterized, Clone, Debug, PartialEq)]
+    struct Layer<P: Parameter> {
+        weights: Vec<P>,
+        name: String,
+    }
+
+    let layer = Layer { weights: vec![Weight(DataType::BF16), Weight(DataType::F32)], name: "input".to_string() };
+    assert_eq!(
+        layer.parameter_types(),
+        Ok(Layer { weights: vec![DataType::BF16, DataType::F32], name: "input".to_string() }),
+    );
+    assert_eq!(layer.weights[0].0, DataType::BF16);
 }
 
 #[test]

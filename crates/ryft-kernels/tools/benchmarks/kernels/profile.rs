@@ -29,8 +29,8 @@ fn gate_up(
     #[output(data_type = BF16, shape = [2, 2], block = [1, 2], index = [slot, 0])] right: &mut Array,
 ) {
     let stack = weights.tiles([1, 2, 2]).pad(0.0);
-    let left_route = first_routes.load().reshape([]).max(0i32).min(2i32) as u32;
-    let right_route = second_routes.load().reshape([]).max(0i32).min(2i32) as u32;
+    let left_route = first_routes.load().reshape([]).maximum(0i32).minimum(2i32) as u32;
+    let right_route = second_routes.load().reshape([]).maximum(0i32).minimum(2i32) as u32;
     let left_matrix = stack.load([left_route, 0u32, 0u32]).reshape([2, 2]) as f32;
     let right_matrix = stack.load([right_route, 0u32, 0u32]).reshape([2, 2]) as f32;
     left.store((left_matrix * (first.load() as f32)).sum([1]).reshape([1, 2]) as bf16);

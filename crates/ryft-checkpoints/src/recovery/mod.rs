@@ -9,7 +9,7 @@
 //! With borrowed state, enable [background replication](SnapshotOptions::with_async_replication) to resume training
 //! while Ryft copies a local-only snapshot. [`MultiTierCheckpointer::save_async`] takes ownership so
 //! a worker can write the first copy, verify the replicas and promote the snapshot even when both schedules coincide.
-//! Until Ryft announces a snapshot, a restart may have to use the previous step. Call [`MultiTierCheckpointer::wait`]
+//! Until Ryft announces a snapshot, a restart may have to use the previous step. Call [`MultiTierCheckpointer::close`]
 //! to collect any errors before stopping.
 //!
 //! On restart, reopen the same run and call [`MultiTierCheckpointer::recover`]. Each process can read a different
@@ -17,6 +17,7 @@
 //! entries from the returned path before resuming saves.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -329,6 +330,7 @@ pub enum SaveOutcome {
 /// let step = writer.recover()?.unwrap();
 /// assert_eq!(step.step(), 25);
 /// assert_eq!(writer.context().load(step.path(), ())?, serde_json::json!(25));
+/// writer.close()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -431,8 +433,9 @@ impl<H> MultiTierCheckpointer<H> {
     ///
     /// With [background replication](SnapshotOptions::with_async_replication), the durable policy decides before
     /// staging. A local-only step returns [`SaveOutcome::Replicating`] once the worker starts. Steps declined by both
-    /// tiers can proceed while it runs. The next accepted save waits for the worker and propagates any error. Call
-    /// [`Self::wait_for_replication`] first if you need to know whether the local snapshot was published.
+    /// tiers can proceed while it runs. The next accepted save waits for the worker. An error still pending on any
+    /// writer stops the save for all writers. Call [`Self::wait_for_replication`] first if you need to know whether
+    /// the local snapshot was published.
     ///
     /// If local I/O fails before publication or a snapshot exceeds its space or time limit, the durable policy still
     /// decides whether to save directly. Handlers must be able to save the same borrowed value again.
@@ -493,9 +496,13 @@ impl<H> MultiTierCheckpointer<H> {
                 }
 
                 let context = context.without_default_handler();
-                let accepted = self.durable.start_save(step, options.clone(), selected, move |path, options| {
-                    snapshot.promote(&context, path, options)
-                })?;
+                let accepted = self.durable.start_save(
+                    step,
+                    options.clone(),
+                    selected,
+                    |_| Ok(snapshot),
+                    move |snapshot, path, options| snapshot.promote(&context, path, options),
+                )?;
 
                 return Ok(if accepted { SaveOutcome::Promoting } else { SaveOutcome::Local });
             }
@@ -542,7 +549,7 @@ impl<H> MultiTierCheckpointer<H> {
     /// local success it releases the values before promoting the files.
     ///
     /// All writers must use the same form of save for each step. Their barrier must support concurrent exchanges on
-    /// different keys. Shared writers wait for a pending durable save before deciding on the next offer.
+    /// different keys. The primary can decline a nonlocal step while a durable save runs.
     ///
     /// Call [`Self::wait`] to collect the result. For a local-only step, [`Self::wait_for_replication`] distinguishes
     /// a verified snapshot from a skipped copy. A cancellation after the local vote can still prevent durable commit.
@@ -637,11 +644,15 @@ impl<H> MultiTierCheckpointer<H> {
     /// generation remains. Reports verification failures if all copies fail, and propagates coordination and
     /// pending worker errors.
     pub fn recover(&mut self) -> Result<Option<StepMetadata>, CheckpointError> {
-        self.wait_for_replication()?;
-        let error = self.durable.reload_for_recovery()?;
-        self.context().measure(CheckpointOperation::Load, None, |operation| {
-            let processes = self.context().multiprocessing_options();
+        let context = self.durable.shared_context();
+        context.measure(CheckpointOperation::Load, None, |operation| {
+            let processes = context.multiprocessing_options();
             let recorder = operation.recorder();
+
+            // A failed worker or history scan must stop every reader before they exchange candidates.
+            let history = self.wait_for_replication().and_then(|_| self.durable.reload_for_recovery());
+            let error =
+                if processes.is_shared() { processes.agree("recovery_history", history, recorder)? } else { history? };
 
             let mut candidates = Candidates { error, ..Candidates::default() };
             for (_, root) in &self.snapshots.nodes {
@@ -692,6 +703,17 @@ impl<H> MultiTierCheckpointer<H> {
         })
     }
 
+    /// Consumes the checkpointer and waits for pending work on both tiers. Call this at the end of a run to observe
+    /// a final error that dropping the checkpointer would discard.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::wait`].
+    #[inline]
+    pub fn close(mut self) -> Result<(), CheckpointError> {
+        self.wait()
+    }
+
     /// Borrows the owned values only for validation and while invoking handlers. Each accepted step has one worker,
     /// including when a failed local copy requires a second call to the handlers.
     fn start_save<T: 'static + Send>(
@@ -719,34 +741,42 @@ impl<H> MultiTierCheckpointer<H> {
                     self.durable.directory(),
                     operation,
                     processes,
-                    move |operation| {
+                    Ok(move |operation: &CheckpointOperationContext| {
                         let staged = settings.stage(&context, step, &borrow(&values), &options, operation, &cleaned)?;
+
                         // A local-only save needs no fallback. Release device buffers before copying files.
                         drop(values);
+
                         StagedSnapshot::finish_local(staged, operation)
-                    },
+                    }),
                 )
             })?;
             self.replication = Some((step, worker));
             return Ok(SaveOutcome::Saving);
         };
 
-        let accepted = self.durable.start_save(step, options, selected, move |path, options| {
-            if local {
-                let staged = settings.stage(&context, step, &borrow(&values), options, path.context(), &cleaned)?;
-                if let Some(staged) = staged
-                    && let Some(snapshot) = staged.replicate(path.context(), true)?
-                {
-                    // Verified copies make the original values unnecessary for the rest of the promotion.
-                    drop(values);
-                    return snapshot.promote(&context, path, options);
+        let accepted = self.durable.start_save(
+            step,
+            options,
+            selected,
+            |_| Ok(values),
+            move |values, path, options| {
+                if local {
+                    let staged = settings.stage(&context, step, &borrow(&values), options, path.context(), &cleaned)?;
+                    if let Some(staged) = staged
+                        && let Some(snapshot) = staged.replicate(path.context(), true)?
+                    {
+                        // Verified copies make the original values unnecessary for the rest of the promotion.
+                        drop(values);
+                        return snapshot.promote(&context, path, options);
+                    }
                 }
-            }
 
-            context.save_entries_with(path, &borrow(&values), options, |directory, metadata| {
-                settings.write_manifest(context.multiprocessing_options(), step, directory, metadata)
-            })
-        })?;
+                context.save_entries_with(path, &borrow(&values), options, |directory, metadata| {
+                    settings.write_manifest(context.multiprocessing_options(), step, directory, metadata)
+                })
+            },
+        )?;
 
         Ok(if accepted { SaveOutcome::Saving } else { SaveOutcome::Skipped })
     }
@@ -766,7 +796,6 @@ impl<H> MultiTierCheckpointer<H> {
 
         let shared = processes.is_shared();
         if shared {
-            self.durable.wait()?;
             let proposal = serde_json::to_vec(&(step, valid, owned)).unwrap();
             let votes =
                 processes.exchange("snapshot_step", &proposal, self.durable.directory().context().recorder())?;
@@ -785,7 +814,7 @@ impl<H> MultiTierCheckpointer<H> {
 
         let local = step.is_multiple_of(self.snapshots.interval);
         if local {
-            self.wait()?;
+            self.wait_before_save()?;
         }
 
         // On shared runs every writer must take the same branch even if one already collected the local result. A
@@ -793,8 +822,8 @@ impl<H> MultiTierCheckpointer<H> {
         let decide_early =
             if local { owned || self.snapshots.async_replication } else { shared || self.replication.is_some() };
         let selected = if decide_early {
-            let recorder = self.durable.directory().context().recorder();
-            self.durable.decide_save(step, options, None, recorder)?
+            let recorder = self.durable.directory().context().recorder().clone();
+            self.durable.decide_save(step, options, self.durable.in_progress_step(), &recorder)?
         } else {
             None
         };
@@ -803,11 +832,23 @@ impl<H> MultiTierCheckpointer<H> {
             return Ok(if local { SavePlan::Replicate } else { SavePlan::Skip });
         }
 
-        if !local {
-            self.wait_for_replication()?;
+        if !local && decide_early {
+            self.wait_before_save()?;
         }
 
         Ok(SavePlan::Save { local, selected })
+    }
+
+    /// Collects the previous result before staging a snapshot or starting an accepted durable save. A writer that
+    /// already collected its own result must still learn about any outstanding failure on a peer.
+    fn wait_before_save(&mut self) -> Result<(), CheckpointError> {
+        let result = self.wait();
+        let processes = self.context().multiprocessing_options();
+        if processes.is_shared() {
+            processes.agree("snapshot_previous", result, self.durable.directory().context().recorder())
+        } else {
+            result
+        }
     }
 
     /// Records an offer declined by both tiers without collecting the previous local worker.
@@ -816,6 +857,17 @@ impl<H> MultiTierCheckpointer<H> {
             operation.recorder().skip();
             Ok(SaveOutcome::Skipped)
         })
+    }
+}
+
+impl<H> Debug for MultiTierCheckpointer<H> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MultiTierCheckpointer")
+            .field("durable", &self.durable)
+            .field("snapshots", &self.snapshots)
+            .field("replication_step", &self.replication.as_ref().map(|(step, _)| step))
+            .finish_non_exhaustive()
     }
 }
 
@@ -854,9 +906,13 @@ impl StagedSnapshot {
     fn start(self, operation: &CheckpointOperationContext) -> Result<Worker<SaveOutcome>, CheckpointError> {
         let source = self.snapshots.nodes[0].1.join(&self.name);
         let processes = self.processes.clone();
-        Worker::spawn_coordinated("ryft-snapshot-replication", &source, operation, &processes, move |operation| {
-            Self::finish_local(Some(self), operation)
-        })
+        Worker::spawn_coordinated(
+            "ryft-snapshot-replication",
+            &source,
+            operation,
+            &processes,
+            Ok(move |operation: &CheckpointOperationContext| Self::finish_local(Some(self), operation)),
+        )
         .map_err(|error| {
             if processes.is_primary() && processes.interruption().is_none() {
                 return error.with_recovery(source.remove_checkpoint());
@@ -1460,7 +1516,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{TryRecvError, channel};
-    use std::{fs, thread};
+    use std::{fs, io, thread};
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -1469,6 +1525,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
+    use crate::filesystems::read_buffer;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::tests::RecordingFileSystem;
     use crate::{
@@ -1879,6 +1936,23 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_tier_checkpointer_save_allocation_failure() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let mut settings = snapshots(root);
+        let peer = RecordingFileSystem::default().with_failed_allocation("state/metadata");
+        settings.nodes[1].1 = CheckpointPath::new(Arc::new(peer), root.join("b/run"));
+        let mut writer = writer(root, settings);
+        let path = replica(root, "b", 1).join("state/metadata");
+        let error = read_buffer(&path, usize::MAX).unwrap_err();
+
+        assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Err(error));
+        assert_eq!(replica(root, "a", 1).exists(), Ok(false));
+        assert_eq!(replica(root, "b", 1).exists(), Ok(false));
+        assert_eq!(writer.recover(), Ok(None));
+    }
+
+    #[test]
     fn test_multi_tier_checkpointer_save_full_staging_disk() {
         let directory = tempdir().unwrap();
         let root = directory.path();
@@ -2077,6 +2151,49 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_tier_checkpointer_save_async_shared_overlap() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let timeout = Some(Duration::from_secs(10));
+        let pause = Arc::new(PauseReplication(LocalProcessBarrier::new(2), "snapshot_verified"));
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let pause = pause.clone();
+                scope.spawn(move || {
+                    let processes = MultiprocessingOptions::new(index, 2)
+                        .unwrap()
+                        .with_barrier(pause.clone())
+                        .with_barrier_timeout(timeout);
+                    let context = Context::new(JsonHandler::default()).with_multiprocessing_options(processes);
+                    let mut writer = MultiTierCheckpointer::new(
+                        root.join("durable"),
+                        context,
+                        CheckpointerOptions::new(),
+                        snapshots(root).with_interval(3),
+                    )
+                    .unwrap();
+
+                    // Pause the durable worker before its local publication vote. Both kinds of offer can still consult
+                    // the primary's policy without joining the worker.
+                    assert_eq!(writer.save_async(3, json!(3), SaveOptions::new()), Ok(SaveOutcome::Saving));
+                    if index == 1 {
+                        pause.0.wait("copied", timeout).unwrap();
+                    }
+                    assert_eq!(writer.save(4, &json!(4), &SaveOptions::new()), Ok(SaveOutcome::Skipped));
+                    assert_eq!(writer.save_async(5, json!(5), SaveOptions::new()), Ok(SaveOutcome::Skipped));
+                    if index == 1 {
+                        pause.0.wait("release", timeout).unwrap();
+                    }
+
+                    writer.wait().unwrap();
+                    assert_eq!(writer.recover().unwrap().unwrap().step(), 3);
+                });
+            }
+        });
+        assert!(root.join("durable/run/3").exists());
+    }
+
+    #[test]
     fn test_multi_tier_checkpointer_save_async_worker_error() {
         let directory = tempdir().unwrap();
         let root = directory.path();
@@ -2259,7 +2376,7 @@ mod tests {
                         .with_barrier(pause.clone())
                         .with_barrier_timeout(timeout);
                     let context = Context::new(JsonHandler::default()).with_multiprocessing_options(processes);
-                    let settings = snapshots(root).with_async_replication(true);
+                    let settings = snapshots(root).with_interval(3).with_async_replication(true);
                     let mut writer =
                         MultiTierCheckpointer::new(root.join("durable"), context, options(), settings).unwrap();
 
@@ -2270,31 +2387,49 @@ mod tests {
                         assert_eq!(writer.cancel(4), Cancellation::TooLate);
                         assert_eq!(writer.cancel(3), Cancellation::Requested);
                         pause.0.wait("release", timeout).unwrap();
+                        assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
                     }
 
-                    assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
+                    // A declined offer leaves the primary's failure pending. Both writers must still stop before
+                    // starting the next accepted durable save.
+                    assert_eq!(writer.save(5, &json!(5), &SaveOptions::new()), Ok(SaveOutcome::Skipped));
+                    assert_eq!(writer.save(8, &json!(8), &SaveOptions::new()), Err(CheckpointError::Canceled));
                     assert_eq!(writer.wait(), Ok(()));
                     assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
 
                     // Both writers must abandon the durable save as well if a peer cancels before the local vote.
-                    assert_eq!(writer.save_async(4, json!(4), SaveOptions::new()), Ok(SaveOutcome::Saving));
+                    assert_eq!(writer.save_async(12, json!(12), SaveOptions::new()), Ok(SaveOutcome::Saving));
                     if index == 1 {
                         pause.0.wait("copied", timeout).unwrap();
-                        assert_eq!(writer.cancel(4), Cancellation::Requested);
+                        assert_eq!(writer.cancel(12), Cancellation::Requested);
                         pause.0.wait("release", timeout).unwrap();
+                    } else {
+                        assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
                     }
 
-                    assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
+                    // Only the peer has an outstanding error when both writers offer another local snapshot.
+                    assert_eq!(writer.save_async(15, json!(15), SaveOptions::new()), Err(CheckpointError::Canceled));
+                    assert_eq!(writer.save_async(15, json!(15), SaveOptions::new()), Ok(SaveOutcome::Saving));
+                    if index == 1 {
+                        pause.0.wait("copied", timeout).unwrap();
+                        assert_eq!(writer.cancel(15), Cancellation::Requested);
+                        pause.0.wait("release", timeout).unwrap();
+                        assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
+                    }
+
+                    // Recovery must also report the pending failure on both readers before comparing candidates.
+                    assert_eq!(writer.recover(), Err(CheckpointError::Canceled));
                     assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
                 });
             }
         });
 
-        assert_eq!(replica(root, "a", 3).exists(), Ok(false));
-        assert_eq!(replica(root, "b", 3).exists(), Ok(false));
-        assert_eq!(replica(root, "a", 4).exists(), Ok(false));
-        assert_eq!(replica(root, "b", 4).exists(), Ok(false));
-        assert!(!root.join("durable/run/4").exists());
+        for step in [3, 12, 15] {
+            assert_eq!(replica(root, "a", step).exists(), Ok(false));
+            assert_eq!(replica(root, "b", step).exists(), Ok(false));
+        }
+        assert!(!root.join("durable/run/8").exists());
+        assert!(!root.join("durable/run/12").exists());
     }
 
     #[test]
@@ -2581,6 +2716,69 @@ mod tests {
         let selected = writer.recover().unwrap().unwrap();
         assert_eq!(selected.commit_time(), None);
         assert_eq!(writer.context().load(selected.path(), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_close() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let mut writer = writer(root, snapshots(root));
+        let context = Context::new(JsonHandler::default());
+
+        assert_eq!(writer.save(2, &json!(2), &SaveOptions::new()), Ok(SaveOutcome::Promoting));
+        assert_eq!(writer.close(), Ok(()));
+        assert_eq!(context.load(root.join("durable/run/2"), ()), Ok(json!(2)));
+        assert_eq!(context.load(replica(root, "b", 2), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_close_custom_error() {
+        /// A loader that cannot access its cursor.
+        struct FailedCursor(CheckpointError);
+
+        impl StatefulCheckpointable for FailedCursor {
+            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Err(self.0.clone())
+            }
+
+            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Err(self.0.clone())
+            }
+        }
+
+        // Both the local-only worker and the durable worker must preserve the loader's error. A custom I/O error
+        // belongs to the loader, so a full staging disk's fallback policy does not apply.
+        for step in [1, 2] {
+            let directory = tempdir().unwrap();
+            let root = directory.path();
+            let context = Context::new(StatefulHandler::Replicated);
+            let mut writer =
+                MultiTierCheckpointer::new(root.join("durable"), context, options(), snapshots(root)).unwrap();
+            let error = CheckpointError::custom(io::Error::other("cursor unavailable"));
+            let cursor = FailedCursor(error.clone());
+
+            assert_eq!(writer.save_async(step, cursor, SaveOptions::new()), Ok(SaveOutcome::Saving));
+            assert_eq!(writer.close(), Err(error));
+            assert_eq!(replica(root, "b", step).exists(), Ok(false));
+            assert!(!root.join("durable/run").join(step.to_string()).exists());
+        }
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_debug() {
+        let root = tempdir().unwrap();
+        let writer = writer(root.path(), snapshots(root.path()));
+        let durable = &writer.durable;
+        let snapshots = &writer.snapshots;
+        assert_eq!(
+            format!("{writer:?}"),
+            format!(
+                "MultiTierCheckpointer {{ durable: {durable:?}, snapshots: {snapshots:?}, \
+                 replication_step: None, .. }}",
+            ),
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+target: sm_121
+cluster_size: Applied("2")
+element_type[0]: Applied("f32")
+element_type[1]: Applied("f32")
+layout[0]: Applied("row-major")
+layout[1]: Applied("row-major")
+line_info: Applied("false")
+optimization_level: Applied("3")
+invalid cuTile configuration: unsupported compute capability `7.5`

@@ -1,0 +1,16 @@
+Sum of the squares of [-2.0, 0.0, 3.0]
+  miss: executable specialization cache miss with 0 of 256 specializations retained: no specialization is retained
+  = [13.0]
+Sum of the squares of [1.0, 2.0, 2.0]
+  = [9.0]
+Sum of the squares of [1.0, 2.0, 2.0, 0.0]
+  miss: executable specialization cache miss with 1 of 256 specializations retained: the dispatch key differs from that of the closest retained specialization because the type is `f32[4]` now and `f32[3]` before (input `$`)
+  = [9.0]
+Mean of the squares of [1.0, 2.0, 2.0]
+  miss: executable specialization cache miss with 2 of 256 specializations retained: the static parameters are `Mean`, while those of the closest retained specialization are `Sum`
+  = [3.0]
+Sum of the squares of [4.0, 5.0, 0.0]
+  = [41.0]
+hits = 2, misses = 3
+traces = 3, lowerings = 3, compilation requests = 3
+XLA compilations = 3

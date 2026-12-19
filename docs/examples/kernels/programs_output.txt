@@ -1,0 +1,36 @@
+host = [11.0]
+lambda %0:f32[5] .
+let %1:f32[5] = kernel_call [
+    grid=[3:parallel],
+    identities=[0, 1, 1, 2],
+    identity_0_bounds=[0, 3),
+    identity_1_bounds=[0, 3),
+    identity_2_bounds=[0, 5),
+    parameter_0=read-only f32[5] [5] InBounds,
+    mapping_0={
+        lambda %0:dimension<grid_axis_0 ∈ [0, 3)> .
+        let %1:dimension<0> = const 0
+        in (%1)
+    },
+    parameter_1=write-only f32[5] [2] Masked,
+    mapping_1={
+        lambda %0:dimension<grid_axis_0 ∈ [0, 3)> .
+        let %1:dimension<2> = const 2
+            %2:dimension<grid_axis_0 * 2 ∈ [0, 5)> = dimension_mul %0 %1
+        in (%2)
+    },
+] %0 [
+    body={
+        lambda %0:ref<f32[5]>, %1:ref<f32[2]>, %2:dimension<program_0 ∈ [0, 3)> .
+        let %3:f32[] = constant [value=0.0]
+            %4:dimension<2> = const 2
+            %5:dimension<program_0 * 2 ∈ [0, 5)> = dimension_mul %2 %4
+            %6:f32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %5 %3
+            %7:f32[2] = mul %6 %6
+            () = reference_write %1 %7
+        in ()
+    },
+]
+    %2:f32[] = reduce [kind=mean, axes=[0]] %1
+in (%2)
+invalid kernel custom call: kernel call has no explicitly enabled XLA compiler binding

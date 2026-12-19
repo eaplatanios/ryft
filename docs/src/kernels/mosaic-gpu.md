@@ -1,0 +1,142 @@
+# Mosaic GPU
+
+**The Mosaic GPU path is experimental.** `ryft-mosaic` compiles to the input format of the Mosaic GPU compiler in JAX,
+whose upstream interface remains experimental. Ryft pins the XLA and JAX revisions and checks the format version, so the
+supported operations and their behavior can change when Ryft moves to newer revisions.
+
+This chapter compiles the `square_samples` kernel from [The Kernel Language](kernel-language.md) for NVIDIA Hopper and
+Blackwell GPUs with Mosaic GPU, inspects what the compiler produces and shows which targets reject a kernel that uses
+GPU instructions directly. It assumes The Kernel Language, and its GPU program selects the compiler with the binding
+from [Using Kernels in Programs](using-kernels-in-programs.md#compiling-the-call).
+
+Mosaic GPU splits the work between Ryft and the CUDA PJRT plugin:
+
+| Phase       | What happens                                           | What it needs                         |
+|-------------|--------------------------------------------------------|---------------------------------------|
+| Admission   | Ryft checks the kernel against the target              | The `mosaic` feature on any host      |
+| Lowering    | Ryft builds an MLIR module and serializes it           | The `mosaic` feature on any host      |
+| Compilation | The plugin compiles the MLIR bytecode to device code   | The Linux CUDA 12 or CUDA 13 plugin   |
+| Execution   | The plugin launches the kernel as an XLA custom call   | A Hopper or Blackwell GPU             |
+
+Only the Linux CUDA PJRT plugin contains the Mosaic GPU runtime. The CPU archive, the Metal and MPS plugins and every
+build on macOS can lower a kernel but cannot compile or run it. The Mosaic TPU dialect bindings in `ryft-xla-sys` give
+Ryft no TPU compiler path. The first program below ran on an Apple silicon Mac. The second needs a GPU and ran on a
+DGX Spark.
+
+## Example
+
+The program lowers and compiles `square_samples` for a Hopper GPU, then checks a second kernel that multiplies two
+matrices with a Blackwell instruction against two targets. It needs no GPU.
+
+```toml
+{{#include ../../generated/mosaic-gpu-targets.toml}}
+```
+
+```rust
+{{#include ../../examples/mosaic/targets.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/mosaic/targets.rs:product}}
+
+{{#include ../../examples/mosaic/targets.rs:main}}
+```
+
+It prints:
+
+```text
+{{#include ../../examples/mosaic/targets_output.txt}}
+```
+
+## How Mosaic GPU Compilation Works
+
+### Target Constraints
+
+[`Target::new`](../api/ryft_mosaic/kernels/gpu/struct.Target.html#method.new) accepts an exact compute capability with a
+major version from 9 (Hopper) through 12 (Blackwell) and rejects everything older, as the first line shows for the
+Ampere `8.0`. A target also fixes how every logical program launches: 32 threads per block, one block per cluster and at
+most 48 KiB of shared memory, unless you change them with `with_threads_per_block`, `with_blocks_per_cluster` and
+`with_maximum_shared_memory_bytes`. Accepting a target does not mean that every instruction is available on it. Each
+instruction family checks its own requirements during admission.
+
+### Lowering
+
+[`Compiler::module`](../api/ryft_mosaic/kernels/gpu/struct.Compiler.html#method.module) admits the verified kernel and
+builds the typed MLIR module that Mosaic consumes. `module.verify()` checks it with MLIR's own verifier. Add
+`println!("{module}");` after that line and the program prints the whole module. In it, a `gpu.launch` starts 3 blocks
+of 32 threads, one block per grid point of `square_samples`, and the module carries the attributes
+`mosaic_gpu.arch_major = 9` and `mosaic_gpu.arch_minor = 0`.
+
+`kernel.compile` repeats the admission, lowers the kernel again, verifies the module and serializes it to MLIR bytecode.
+The resulting [`CompiledKernel`](../api/ryft_mosaic/kernels/gpu/struct.CompiledKernel.html) holds that bytecode, its
+SHA-256 hash and the buffer ABI. `buffer_types` lists the input buffers and then the output buffers, here the `f32[5]`
+samples and the `f32[5]` squares. `parameter_slots` maps each kernel parameter to its slot in the native array of buffer
+pointers, so `samples` uses slot 0 and `squares` slot 1.
+
+This is the last step that a host without a GPU can check. The Mosaic GPU
+[`Compiler`](../api/ryft_mosaic/kernels/gpu/struct.Compiler.html) starts no external tool and checks no installed
+version, so it never reports an unavailable compiler. Turning the bytecode into device code happens later, inside the
+CUDA PJRT plugin.
+
+### GPU Extensions and a Rejected Kernel
+
+`product` is declared with `#[kernel(extension = GpuOperation)]`, which lets its body use
+[`GpuOperation`](../api/ryft_mosaic/kernels/gpu/operations/enum.GpuOperation.html) instructions next to the portable
+ones. [`tmem_matmul`](../api/ryft_mosaic/kernels/gpu/authoring/fn.tmem_matmul.html) multiplies two `BF16` matrices with
+an `F32` accumulator in Blackwell tensor memory. Such a kernel is tied to Mosaic GPU, and the macro generates only its
+definition, not a function you can call on host arrays.
+
+Each family of native instructions has its own requirements:
+
+| Family           | Compute capability     | Threads per block | Inputs                              |
+|------------------|------------------------|-------------------|-------------------------------------|
+| WGMMA            | `9.0`                  | 128               | `F16` or `BF16`, `F32` accumulation |
+| `NVFP4` warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
+| Tensor memory    | `10.0`, `10.1`, `11.0` | 128               | `F16` or `BF16`, `F32` accumulation |
+
+The program admits `product` for `[128, 16]` and `[16, 32]` matrices on two Blackwell targets with 128 threads per
+block. Compute capability `10.0` admits it. `12.1`, the GB10 of the DGX Spark, is also a Blackwell GPU, but the pinned
+compiler supports the `tcgen05` tensor memory instructions only on `10.0`, `10.1` and `11.0`, so admission fails. The
+error names the operation, the requirement and the location of the `tmem_matmul` call in `src/main.rs`. Verification
+does not depend on the target and succeeded. Only admission for `12.1` failed.
+
+The remedy depends on what you need. Keep the extension and run it on a `10.0`, `10.1` or `11.0` device, or express the
+product with the portable `dot`, which the host interpreter can run and Mosaic GPU lowers with scalar accumulation by
+default. The [`ryft-mosaic`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations) shows how to
+call an extension kernel from a traced program, where its definition is all you have.
+
+## Running on a GPU
+
+The second program compiles `square_samples` for the first CUDA device and runs it. It needs Linux, a Hopper or
+Blackwell GPU and the CUDA 13 PJRT plugin, which `mosaic,cuda-13` selects. Use `mosaic,cuda-12` for the CUDA 12 plugin.
+Compute capability `10.1` requires the CUDA 12.9 runtime of the CUDA 12 plugin, and `11.0` requires CUDA 13.4. For
+this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1), the CUDA 13 PJRT plugin and the CUDA
+13.4 runtime libraries, and printed `squares: [4.0, 1.0, 9.0, 16.0, 25.0]`.
+
+```toml
+{{#include ../../generated/mosaic-gpu-run.toml}}
+```
+
+```rust
+{{#include ../../examples/mosaic/run.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/mosaic/run.rs:main}}
+```
+
+[`MosaicGpuCustomCallAdapter`](../api/ryft_mosaic/xla/struct.MosaicGpuCustomCallAdapter.html) embeds the bytecode in a
+`mosaic_gpu_v2` custom call. The CUDA PJRT plugin registers the handler for that call, so the session needs no
+additional launcher and the program contains no `unsafe` code. Ryft's XLA integration checks the device, the kernel
+identity and the native buffer layout and admits at most 48 KiB of shared memory per block. The plugin then compiles the
+bytecode to device code and launches it. In the run on the DGX Spark, the result of the program that XLA executed was a
+`mosaic_gpu_v2` custom call, so the squares that the assertion compares with the interpreter came from the GPU.
+
+## Further Examples
+
+- The [`ryft-mosaic` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) explains how
+  the compiler schedules work across threads, synchronizes asynchronous copies and accounts for shared memory.
+- The [native contract](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract)
+  of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
+- [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.

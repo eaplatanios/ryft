@@ -1,0 +1,5 @@
+initial predictions = [-0.061, -0.797, 0.797, 0.061]
+step   0: loss = 1.3196
+step 100: loss = 0.0370
+step 200: loss = 0.0000
+predictions = [-1.000, 1.000, 1.000, -1.000]

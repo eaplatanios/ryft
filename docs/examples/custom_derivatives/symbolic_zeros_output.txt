@@ -1,0 +1,4 @@
+rule traced: scale tangent is zero = true, x tangent is zero = false
+x gradient = 1.8674
+rule traced: scale tangent is zero = false, x tangent is zero = false
+scale gradient = 0.9741, x gradient = 1.8674

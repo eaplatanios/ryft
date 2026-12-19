@@ -358,12 +358,6 @@ impl PersistedCheckpointMetadata {
         &self.custom_metadata
     }
 
-    /// Sets the digest after verifying the inventory. Exclude the digest when hashing the record itself.
-    #[inline]
-    pub(crate) fn set_snapshot_digest(&mut self, digest: Option<[u8; 32]>) {
-        self.snapshot_digest = digest;
-    }
-
     /// Resolves all entries in this record relative to the checkpoint root. Read the record once and reuse the
     /// resulting directory for every entry, even if another process publishes an edit while you are reading.
     ///
@@ -383,6 +377,12 @@ impl PersistedCheckpointMetadata {
         }
 
         Ok(path.join(GENERATIONS).join(id).join("data"))
+    }
+
+    /// Sets the digest after verifying the inventory. Exclude the digest when hashing the record itself.
+    #[inline]
+    pub(crate) fn set_snapshot_digest(&mut self, digest: Option<[u8; 32]>) {
+        self.snapshot_digest = digest;
     }
 
     /// Reads [`CHECKPOINT_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized.
@@ -672,7 +672,12 @@ fn deserialize_handlers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BT
 
 /// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
-    serde_json::from_slice(&path.read()?)
+    decode_json(path, &path.read()?)
+}
+
+/// Decodes local or broadcast JSON bytes with the same file diagnostics.
+pub(crate) fn decode_json<T: DeserializeOwned>(path: &CheckpointPath, bytes: &[u8]) -> Result<T, CheckpointError> {
+    serde_json::from_slice(bytes)
         .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })
 }
 

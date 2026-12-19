@@ -1860,6 +1860,7 @@ dependencies = [
  "ryft-rocm",
  "ryft-triton",
  "ryft-xla",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1874,6 +1875,7 @@ dependencies = [
  "object_store",
  "pretty_assertions",
  "ryft-core",
+ "ryft-macros",
  "ryft-pjrt",
  "ryft-xla",
  "serde",
@@ -1930,6 +1932,20 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ryft-docs"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

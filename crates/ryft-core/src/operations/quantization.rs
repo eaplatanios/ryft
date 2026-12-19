@@ -67,7 +67,7 @@ use crate::operations::constants::constant::DimensionConstant;
 use crate::operations::constants::fill::{DynamicFill, Fill};
 use crate::operations::constants::iota::Iota;
 use crate::operations::control_flow::select::Select;
-use crate::operations::dimensions::dimension_max::DimensionMax;
+use crate::operations::dimensions::dimension_maximum::DimensionMaximum;
 use crate::operations::dimensions::dimension_size::DimensionSize;
 use crate::operations::dot::{
     Dot, DotDimensionNumbers, DotPrecision, infer_dot_output_type, validate_common_mapped_dimension,
@@ -1098,7 +1098,7 @@ where
     V::Domain: Context<Type = ArrayIrType> + DimensionConstant,
     <V as ValueProjection<ArrayType>>::Projected: Value<Type = ArrayType> + ConvertElementType + Mul,
     <V as ValueProjection<DimensionType>>::Projected:
-        Value<Type = DimensionType> + Compare<V> + DimensionMax + Div + Rem,
+        Value<Type = DimensionType> + Compare<V> + DimensionMaximum + Div + Rem,
 {
     type Output = V;
 
@@ -1151,7 +1151,7 @@ where
                     "scale extent must be positive",
                     &[("scale", ValueProjection::<DimensionType>::from_projected(scale_extent.clone()))],
                 )?;
-                let divisor = scale_extent.dimension_max(&one)?;
+                let divisor = scale_extent.dimension_maximum(&one)?;
                 element_extent.rem(&divisor)?.compare(&zero, ComparisonDirection::Equal)?.assert(
                     "element extent must be divisible by scale extent",
                     &[

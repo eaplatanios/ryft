@@ -152,10 +152,8 @@ impl<'s> Client<'s> {
     pub fn update_global_process_information(&self, processes: &[ProcessInformation]) -> Result<(), Error> {
         use ffi::PJRT_Client_UpdateGlobalProcessInfo_Args;
 
-        // We extract the process information that we need, but we also pull out the error messages and collect them
-        // into a `Vec`. That is because they need to remain alive for the duration of the lifetime of the process
-        // information as they represent the backing storage for the error messages that are referenced from there.
-        let (process_information, _): (Vec<_>, Vec<_>) = processes
+        // The process descriptors borrow their error messages until PJRT returns.
+        let (process_information, _error_messages): (Vec<_>, Vec<_>) = processes
             .iter()
             .map(|information| {
                 let ProcessInformationHandle { process_information, error_message } = information.to_c_api();
@@ -381,7 +379,7 @@ impl ProcessInformation {
             _ => crate::errors::ffi::PJRT_Error_Code_OK,
         };
         let error_message = match &self.state {
-            ProcessState::Error { error } => error.message().clone(),
+            ProcessState::Error { error } => error.message(),
             _ => std::ffi::CString::new("").unwrap(),
         };
         ProcessInformationHandle {

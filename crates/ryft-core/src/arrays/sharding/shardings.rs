@@ -200,6 +200,18 @@ impl Sharding {
         }
     }
 
+    /// Returns the sharding of a scalar coefficient applied to a value with this sharding. The coefficient shares
+    /// the value's manual variation and is reduced over every reduction axis, so it can scale partial sums without
+    /// contributing a partial sum of its own.
+    #[inline]
+    pub fn scalar_coefficient(&self) -> Self {
+        Self {
+            reduced_axes: &self.reduced_axes | &self.unreduced_axes,
+            varying_manual_axes: self.varying_manual_axes.clone(),
+            ..Self::replicated(self.mesh.clone(), 0)
+        }
+    }
+
     /// Creates a new [`Sharding`] for an array with rank `rank` whose dimension `dimension` is sharded along the mesh
     /// axis named `axis_name` and whose other dimensions are all [`ShardingDimension::Replicated`]. When `dimension`
     /// is [`None`], the result is the _fully-replicated_ sharding that [`Self::replicated`] creates.
@@ -1231,6 +1243,31 @@ mod tests {
             Sharding::new(mesh.clone(), vec![ShardingDimension::Sharded(Vec::new())]),
             Err(ShardingError::EmptySharding { dimension }) if dimension == 0,
         ));
+    }
+
+    #[test]
+    fn test_sharding_scalar_coefficient() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("batch", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("z", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let input = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["batch"])])
+            .unwrap()
+            .with_unreduced_axes(["x"])
+            .unwrap()
+            .with_reduced_axes(["y"])
+            .unwrap()
+            .with_varying_manual_axes(["z"])
+            .unwrap();
+        let expected = Sharding::replicated(mesh, 0)
+            .with_reduced_axes(["x", "y"])
+            .unwrap()
+            .with_varying_manual_axes(["z"])
+            .unwrap();
+        assert_eq!(input.scalar_coefficient(), expected);
     }
 
     #[test]

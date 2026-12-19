@@ -1,0 +1,5 @@
+$.point.x  F32 []
+$.point.y  F32 []
+$.random   U64 [2]
+error: invalid checkpoint array `$.x`: the checkpoint has no array for parameter `$.x`
+point = [2.0852, 2.3352]

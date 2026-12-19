@@ -1,0 +1,20 @@
+loss sharding = {mesh<['x'=4:manual]>, []}
+  all_reduce in the loss = 1
+  all_reduce in the gradients = 1
+  device 0: loss = 18.5
+  device 1: loss = 18.5
+  device 2: loss = 18.5
+  device 3: loss = 18.5
+  weights gradient: f32[2][sharding={mesh<['x'=4:manual]>, [{}]}]
+  samples gradient: f32[8, 2][sharding={mesh<['x'=4:manual]>, [{'x'}, {}]}]
+  loss = [18.5]
+loss sharding = {mesh<['x'=4:manual]>, [], unreduced={'x'}}
+  all_reduce in the loss = 0
+  all_reduce in the gradients = 1
+  device 0: loss = 5
+  device 1: loss = 1.25
+  device 2: loss = 10.25
+  device 3: loss = 2
+  weights gradient: f32[2][sharding={mesh<['x'=4:manual]>, [{}]}]
+  samples gradient: f32[8, 2][sharding={mesh<['x'=4:manual]>, [{'x'}, {}]}]
+  loss = [18.5]

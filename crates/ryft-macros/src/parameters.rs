@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt::Display;
 
 use proc_macro2::{Span, TokenStream};
@@ -55,6 +54,9 @@ pub(crate) struct ParameterizedCodeGenerator {
     /// exactly one type parameter in the input's [`syn::Generics`] to have a `Parameter` bound.
     parameter_type: syn::Ident,
 
+    /// Type parameters explicitly bounded by `Parameterized<P>`, in declaration order.
+    structures: Vec<syn::Ident>,
+
     /// [`syn::Generics`] from the [`syn::DeriveInput`] with the bounds added by [`Self::extract_generics`].
     /// Non-parameter fields need [`Clone`] for the generated `parameter_structure` function. Parameter fields need
     /// a `Parameterized` bound that fixes their structure, e.g., `ParameterStructure = FieldType<ryft::Placeholder>`
@@ -70,6 +72,22 @@ pub(crate) struct ParameterizedCodeGenerator {
     /// `ryft` by reducing the amount of trial and error required to get something work (i.e., users do not need to keep
     /// trying, fixing one error at a time; they get to see multiple errors at once, when there are multiple).
     errors: Vec<syn::Error>,
+}
+
+impl Default for ParameterizedCodeGenerator {
+    fn default() -> Self {
+        Self {
+            ryft_crate: DEFAULT_RYFT_CRATE.into(),
+            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
+            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
+            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
+            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
+            structures: Vec::new(),
+            generics: syn::Generics::default(),
+            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
+            errors: Vec::new(),
+        }
+    }
 }
 
 impl ParameterizedCodeGenerator {
@@ -130,13 +148,13 @@ impl ParameterizedCodeGenerator {
     ///     }
     ///
     ///     #[automatically_derived]
-    ///     pub enum CustomParameterIterator<'__p, P: '__p + Parameter> where ... {
+    ///     pub enum CustomParameterIterator<'__p, P: '__p + Parameter, __P: '__p + Parameter> where ... {
     ///         ...
     ///     }
     ///
     ///     #[automatically_derived]
-    ///     impl<'__p, P: '__p + Parameter> Iterator for CustomParameterIterator<'__p, P> {
-    ///         type Item = &'__p P;
+    ///     impl<'__p, P: '__p + Parameter, __P: '__p + Parameter> Iterator for CustomParameterIterator<'__p, P, __P> {
+    ///         type Item = &'__p __P;
     ///
     ///         fn next(&mut self) -> Option<Self::Item> {
     ///             ...
@@ -157,20 +175,7 @@ impl ParameterizedCodeGenerator {
         // handle recursive types when deriving our `Parameterized` implementation.
         replace_self_type(&mut input);
 
-        // Construct a new `ParameterizedCodeGenerator` using inconsequential default values for fields whose values
-        // need to be extracted from the provided input. These values are inconsequential because if we fail to extract
-        // them from the provided input, then we will accumulate all relevant `syn::Error`s in
-        // `ParameterizedCodeGenerator::errors` and return a compiler error before we get to use them.
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
 
         // Extracts all the necessary information from our `syn::DeriveInput`.
         generator.extract_attributes(&input);
@@ -184,9 +189,13 @@ impl ParameterizedCodeGenerator {
         let parameter_type = &generator.parameter_type;
         let ident = generator.data.ident();
         let mut parameterized_generics = generator.generics.clone();
-        generator.add_parameter_structure_clone_bound(&mut parameterized_generics);
+        let structure = generator.parameter_structure_type(false);
+        parameterized_generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(#structure: ::std::clone::Clone));
         let (impl_generics, ty_generics, where_clause) = parameterized_generics.split_for_impl();
-        let (assoc_types, additional_types_and_impls) = generator.generate_assoc_types();
+        let (assoc_types, additional_types_and_impls) = generator.generate_assoc_types(&input.vis);
         let parameter_count = generator.generate_parameter_count_function();
         let parameter_structure = generator.generate_parameter_structure_function();
         let parameters_functions = generator.generate_parameters_functions();
@@ -269,35 +278,40 @@ impl ParameterizedCodeGenerator {
     fn extract_parameter_type(&mut self, input: &syn::DeriveInput) {
         let generics = &input.generics;
 
-        // Helper that checks if the provided `syn::TypeParamBound` is a `ryft::Parameter` bound. Given that
-        // procedural macros are executed before type checking and inference is performed by the Rust compiler,
-        // we cannot consider all possible ways of specifying this bound (e.g., using aliases) and therefore
-        // this function simply checks for a match to either `Parameter` or `ryft::Parameter`, with `ryft`
-        // substituted for the provided `ryft_crate`.
-        let check_bound = |ryft_crate: &syn::Path, bound: &syn::TypeParamBound| match &bound {
-            syn::TypeParamBound::Trait(syn::TraitBound { path, .. }) => {
-                path.get_ident().map(|ident| ident == "Parameter").unwrap_or(false)
-                    || path == &ryft_crate.with_segment(Symbol::new("Parameter").into())
-            }
-            _ => false,
+        // A derive sees the spelling of a bound before name resolution. Accept the unqualified trait or the
+        // configured crate path, both inline and in a `where` clause.
+        let bounded_by = |name: &str, leaf: Option<&syn::Ident>| {
+            let matches = |bound: &syn::TypeParamBound| {
+                let syn::TypeParamBound::Trait(bound) = bound else { return false };
+                let mut path = bound.path.segments.iter();
+                let Some(segment) = path.next_back() else { return false };
+                if segment.ident != name || (path.len() != 0 && !path.eq(&self.ryft_crate.segments)) {
+                    return false;
+                }
+
+                match (&segment.arguments, leaf) {
+                    (syn::PathArguments::None, None) => true,
+                    (syn::PathArguments::AngleBracketed(arguments), Some(leaf)) => {
+                        matches!(arguments.args.first(), Some(syn::GenericArgument::Type(ty)) if ty.matches_ident(leaf))
+                    }
+                    _ => false,
+                }
+            };
+
+            generics
+                .type_params()
+                .filter(|parameter| {
+                    parameter.bounds.iter().any(matches)
+                        || generics.where_clause.iter().flat_map(|clause| &clause.predicates).any(|predicate| {
+                            let syn::WherePredicate::Type(predicate) = predicate else { return false };
+                            predicate.bounded_ty.matches_ident(&parameter.ident) && predicate.bounds.iter().any(matches)
+                        })
+                })
+                .map(|parameter| parameter.ident.clone())
+                .collect::<Vec<_>>()
         };
 
-        // Helpers that applies `check_bound` on each of the provided bounds, returning `true` if any of them do.
-        let check_bounds = |ryft_crate: &syn::Path, bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, _>| {
-            bounds.into_iter().any(|bound| check_bound(ryft_crate, bound))
-        };
-
-        // Collect all parameters that are bounded by `ryft::Parameter`.
-        let where_predicates = generics.where_clause.iter().flat_map(|clause| clause.predicates.iter());
-        let parameter_types: HashSet<&syn::Ident> = generics
-            .type_params()
-            .filter(|parameter| parameter.bounds.iter().any(|bound| check_bound(&self.ryft_crate, bound)))
-            .map(|parameter| &parameter.ident)
-            .chain(where_predicates.flat_map(|predicate| match &predicate {
-                syn::WherePredicate::Type(p) if check_bounds(&self.ryft_crate, &p.bounds) => p.bounded_ty.ident(),
-                _ => None,
-            }))
-            .collect();
+        let parameter_types = bounded_by("Parameter", None);
 
         // Check that there is only a single unique type parameter bounded by `ryft::Parameter`.
         if parameter_types.len() > 1 {
@@ -310,7 +324,8 @@ impl ParameterizedCodeGenerator {
                 `#[ryft(crate = ...)]` attribute",
             );
         } else if let Some(parameter_type) = parameter_types.into_iter().next() {
-            self.parameter_type = parameter_type.clone();
+            self.structures = bounded_by("Parameterized", Some(&parameter_type));
+            self.parameter_type = parameter_type;
         } else {
             self.add_error(
                 &input.ident,
@@ -327,24 +342,25 @@ impl ParameterizedCodeGenerator {
     /// invalid or unknown `[#ryft(...)]` attributes in any of the nested [`syn::Field`]s or [`syn::Variant`]s, as well
     /// as for types of data that are not supported by our `#[derive(Parameterized)]` macro.
     fn extract_data(&mut self, input: &syn::DeriveInput) {
-        /// Extracts the inner type from an [`Option`] type expression. This recognizes any type-path whose final path
-        /// segment is [`Option`] with exactly one type argument (e.g., `Option<T>` or `std::option::Option<T>`) and
-        /// returns that type argument. For non-[`Option`] types, malformed generic arguments, or non-type generic
-        /// arguments, this function returns [`None`].
-        fn extract_option_type(ty: &syn::Type) -> Option<syn::Type> {
+        /// Extracts the single type argument from an optionally qualified path such as `std::option::Option<T>`.
+        fn extract_inner_type(ty: &syn::Type, name: &str) -> Option<syn::Type> {
             let syn::Type::Path(type_path) = ty else {
                 return None;
             };
+
             let segment = type_path.path.segments.last()?;
-            if segment.ident != "Option" {
+            if segment.ident != name {
                 return None;
             }
+
             let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
                 return None;
             };
+
             if arguments.args.len() != 1 {
                 return None;
             }
+
             match arguments.args.first() {
                 Some(syn::GenericArgument::Type(inner_ty)) => Some(inner_ty.clone()),
                 _ => None,
@@ -377,41 +393,43 @@ impl ParameterizedCodeGenerator {
                 .for_each(|attr| generator.add_error(attr, FIELD_ATTRIBUTE_ERROR));
 
             // Check if the field is a parameter field and perform validation checks, if necessary.
-            let is_parameter = field_ty.references_ident(&generator.parameter_type);
-            match &field_ty {
-                syn::Type::Ptr(_) if is_parameter => {
-                    generator.add_error(&field_ty, "ryft parameters must be owned; pointers are not allowed")
+            let references_parameter = field_ty.references_ident(&generator.parameter_type)
+                || generator.structures.iter().any(|structure| field_ty.references_ident(structure));
+            let kind = if !references_parameter {
+                FieldKind::Metadata
+            } else if let syn::Type::Tuple(tuple) = &field_ty {
+                FieldKind::Tuple(
+                    tuple
+                        .elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ty)| extract_field(generator, i, None, ty.clone(), None))
+                        .collect(),
+                )
+            } else if let Some(inner_ty) = extract_inner_type(&field_ty, "Option") {
+                let mut inner = extract_field(generator, 0, None, inner_ty, None);
+                inner.use_receiver_directly = true;
+                FieldKind::Option(Box::new(inner))
+            } else if matches!(
+                extract_inner_type(&field_ty, "PhantomData"),
+                Some(syn::Type::FnPtr(function)) if function.inputs.is_empty()
+            ) {
+                FieldKind::Marker
+            } else {
+                match &field_ty {
+                    syn::Type::Ptr(_) => {
+                        generator.add_error(&field_ty, "ryft parameters must be owned; pointers are not allowed")
+                    }
+                    syn::Type::Reference(_) => {
+                        generator.add_error(&field_ty, "ryft parameters must be owned; references are not allowed")
+                    }
+                    _ => {}
                 }
-                syn::Type::Reference(_) if is_parameter => {
-                    generator.add_error(&field_ty, "ryft parameters must be owned; references are not allowed")
-                }
-                _ => {}
-            }
 
-            // Construct a `Field` from the provided information.
-            Field {
-                is_parameter,
-                index: field_index,
-                ident: field_ident,
-                ty: field_ty.clone(),
-                fields: if let syn::Type::Tuple(type_tuple) = &field_ty {
-                    Some(NestedFields::Tuple(
-                        type_tuple
-                            .elems
-                            .iter()
-                            .enumerate()
-                            .map(|(i, e)| extract_field(generator, i, None, e.clone(), None))
-                            .collect(),
-                    ))
-                } else if let Some(inner_ty) = extract_option_type(&field_ty) {
-                    let mut inner_field = extract_field(generator, 0, None, inner_ty, None);
-                    inner_field.use_receiver_directly = true;
-                    Some(NestedFields::Option(Box::new(inner_field)))
-                } else {
-                    None
-                },
-                use_receiver_directly: false,
-            }
+                FieldKind::Parameter
+            };
+
+            Field { kind, index: field_index, ident: field_ident, ty: field_ty, use_receiver_directly: false }
         }
 
         /// Helper function that extracts a [`Variant`] from the provided [`syn::Variant`]. This function also checks
@@ -482,106 +500,34 @@ impl ParameterizedCodeGenerator {
     fn extract_generics(&mut self, input: &syn::DeriveInput) {
         let mut generics = input.generics.clone();
 
-        /// Adds a trait bound to the provided [`syn::Generics`] for [`syn::Type`] `ty`.
-        fn add_trait_bound(generics: &mut syn::Generics, ty: syn::Type, bound: syn::Path) {
-            // Note that we may add redundant bounds here (e.g., for non-generic types) or even duplicate bounds.
-            // That is ok as the compiler will take care of removing any redundancies later on. It is actually hard
-            // and maybe even impossible to eliminate these redundancies in a robust manner here because procedural
-            // macros are executed before type checking/inference and that makes dealing with things like type aliases
-            // correctly practically impossible (as we would need information that is not necessarily part of the
-            // `syn::DeriveInput` that this code is operating over).
-            let mut bounds = syn::punctuated::Punctuated::new();
-            bounds.push(syn::TypeParamBound::Trait(syn::TraitBound {
-                paren_token: None,
-                lifetimes: None,
-                modifiers: syn::TraitBoundModifiers::default(),
-                maybe: None,
-                path: bound,
-            }));
-            generics.make_where_clause().predicates.push(syn::WherePredicate::Type(syn::PredicateType {
-                attrs: Vec::new(),
-                lifetimes: None,
-                bounded_ty: ty,
-                colon_token: <syn::Token![:]>::default(),
-                bounds,
-            }));
-        }
-
-        /// Adds `Parameterized` bounds for the provided [`Field`]'s [`syn::Type`], if it references the
-        /// [`ParameterizedCodeGenerator::parameter_type`]. If it does not, then this function will not do anything.
-        fn add_parameterized_bounds(
-            generator: &ParameterizedCodeGenerator,
-            generics: &mut syn::Generics,
-            field: &Field,
-        ) {
-            // We do not add `Parameterized` bounds for types that do not reference the
-            // `ParameterizedCodeGenerator::parameter_type`.
-            if field.is_parameter {
-                if let Some(fields) = &field.fields {
-                    match fields {
-                        NestedFields::Tuple(fields) => {
-                            fields.iter().for_each(|field| add_parameterized_bounds(generator, generics, field))
-                        }
-                        NestedFields::Option(field) => add_parameterized_bounds(generator, generics, field),
-                    }
-                } else {
-                    // We need to construct a bound that looks like this (abusing notation a bit and representing
-                    // the field type as a function of the parameter type), where `P` is the parameter type:
-                    //
-                    //   FieldType<P>: ryft::Parameterized<
-                    //     P,
-                    //     ParameterStructure = FieldType<ryft::Placeholder>,
-                    //   >
-                    //
-                    // Therefore, we need to construct the `FieldType<ryft::Placeholder>` type and that is what
-                    // is happening here using `replace_ident`. Note that we could be constructing this bound using
-                    // `parse_quote!` but we instead construct it manually in order to avoid the parsing overhead.
-                    let ryft_placeholder = generator.ryft_crate.with_segment(Symbol::new("Placeholder").into());
-
-                    let mut ty_using_parameter_placeholder = field.ty.clone();
-                    ty_using_parameter_placeholder.replace_ident(&generator.parameter_type, &ryft_placeholder);
-
-                    // We need to construct the full `ryft::Parameterized` bound and to do that, we first construct
-                    // its arguments `<P, ParameterStructure = FieldType<ryft::Placeholder>>`.
-                    let mut args = syn::punctuated::Punctuated::new();
-
-                    // Add the `P` generic argument.
-                    let parameter_type = generator.parameter_type.clone();
-                    let parameter_type =
-                        syn::Type::Path(syn::TypePath { attrs: Vec::new(), qself: None, path: parameter_type.into() });
-                    args.push(syn::GenericArgument::Type(parameter_type));
-
-                    // Add the `ParameterStructure = FieldType<ryft::Placeholder>` generic argument.
-                    args.push(syn::GenericArgument::AssocType(syn::AssocType {
-                        ident: syn::Ident::new("ParameterStructure", Span::call_site()),
-                        generics: None,
-                        eq_token: <syn::Token![=]>::default(),
-                        ty: ty_using_parameter_placeholder.clone(),
-                    }));
-
-                    // Then, we construct the full bound `syn::Path`.
-                    let bound = generator.ryft_crate.with_segment(syn::PathSegment {
-                        ident: syn::Ident::new("Parameterized", Span::call_site()),
-                        arguments: syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
-                            colon2_token: None,
-                            lt_token: <syn::Token![<]>::default(),
-                            args,
-                            gt_token: <syn::Token![>]>::default(),
-                        }),
-                    });
-
-                    add_trait_bound(generics, field.ty.clone(), bound);
-                }
-            }
-        }
-
-        /// Adds any bounds that are necessary for the provided [`Field`] to the provided [`syn::Generics`].
+        /// Derives bounds for individual fields, including metadata inside mixed tuples and options.
         fn add_field_bounds(generator: &ParameterizedCodeGenerator, generics: &mut syn::Generics, field: &Field) {
-            if field.is_parameter {
-                add_parameterized_bounds(generator, generics, field);
-            } else {
-                let bound = syn::Path::from(syn::Ident::new("Clone", Span::call_site()));
-                add_trait_bound(generics, field.ty.clone(), bound);
+            let ty = &field.ty;
+            match &field.kind {
+                FieldKind::Metadata => {
+                    generics.make_where_clause().predicates.push(syn::parse_quote!(#ty: ::std::clone::Clone))
+                }
+                FieldKind::Marker => {}
+                FieldKind::Tuple(fields) => {
+                    fields.iter().for_each(|field| add_field_bounds(generator, generics, field))
+                }
+                FieldKind::Option(inner) => add_field_bounds(generator, generics, inner),
+                FieldKind::Parameter => {
+                    // Nested structures already have a `Parameterized<P>` bound. Leave their projections to
+                    // the compiler, including inside containers such as `Vec<S>`. Keep an explicit bound for
+                    // `P` itself so the iterator lifetimes for `Option<P>` resolve correctly.
+                    if generator.structures.iter().any(|structure| ty.references_ident(structure)) {
+                        return;
+                    }
+
+                    let ryft = &generator.ryft_crate;
+                    let leaf = &generator.parameter_type;
+                    let mut structure = ty.clone();
+                    structure.replace_ident(leaf, &ryft.with_segment(Symbol::new("Placeholder").into()));
+                    generics.make_where_clause().predicates.push(syn::parse_quote!(
+                        #ty: #ryft::Parameterized<#leaf, ParameterStructure = #structure>
+                    ));
+                }
             }
         }
 
@@ -637,26 +583,6 @@ impl ParameterizedCodeGenerator {
         });
     }
 
-    /// Adds the [`Clone`] bound on `Parameterized::ParameterStructure` to the given [`syn::Generics`].
-    fn add_parameter_structure_clone_bound(&self, generics: &mut syn::Generics) {
-        let parameter_structure = self.parameterized_family_type();
-        let mut bounds = syn::punctuated::Punctuated::new();
-        bounds.push(syn::TypeParamBound::Trait(syn::TraitBound {
-            paren_token: None,
-            lifetimes: None,
-            modifiers: syn::TraitBoundModifiers::default(),
-            maybe: None,
-            path: syn::Path::from(syn::Ident::new("Clone", Span::call_site())),
-        }));
-        generics.make_where_clause().predicates.push(syn::WherePredicate::Type(syn::PredicateType {
-            attrs: Vec::new(),
-            lifetimes: None,
-            bounded_ty: parameter_structure,
-            colon_token: <syn::Token![:]>::default(),
-            bounds,
-        }));
-    }
-
     /// Generates the iterator type for the provided [`Field`]s. The returned [`TokenStream`] can appear inside
     /// another type's generic arguments (e.g., for nested tuples). The caller supplies the surrounding declaration.
     /// Both [`Self::generate_assoc_types`] and [`Self::generate_parameters_functions`] use this function so that
@@ -679,10 +605,10 @@ impl ParameterizedCodeGenerator {
         let lifetime = &self.macro_parameter_lifetime;
         fields
             .iter()
-            .filter_map(|field| match &field {
-                Field { is_parameter: false, .. } => None,
-                Field { ty, fields: None, .. } => {
-                    let parameter_ty = &self.parameter_type;
+            .filter_map(|field| match &field.kind {
+                FieldKind::Metadata | FieldKind::Marker => None,
+                FieldKind::Parameter => {
+                    let parameterized = field.parameterized(self);
                     let assoc_ty = match &iter_type {
                         IterType::Iter => quote!(ParameterIterator<#lifetime, #iter_parameter_type>),
                         IterType::IterMut => quote!(ParameterIteratorMut<#lifetime, #iter_parameter_type>),
@@ -693,12 +619,12 @@ impl ParameterizedCodeGenerator {
                         }
                         IterType::NamedIntoIter => quote!(NamedParameterIntoIterator<#iter_parameter_type>),
                     };
-                    Some(quote!(<#ty as #ryft::Parameterized<#parameter_ty>>::#assoc_ty))
+                    Some(quote!(#parameterized::#assoc_ty))
                 }
-                Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
+                FieldKind::Tuple(fields) => {
                     Some(self.generate_assoc_iter_type_for_fields(fields, iter_type, iter_parameter_type))
                 }
-                Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
+                FieldKind::Option(inner_field) => {
                     let inner_ty = &inner_field.ty;
                     let inner_iterator_ty = self.generate_assoc_iter_type_for_fields(
                         std::slice::from_ref(inner_field.as_ref()),
@@ -777,6 +703,85 @@ impl ParameterizedCodeGenerator {
             })
     }
 
+    /// With only `P: Parameter`, the placeholder structure identifies the family. With `S: Parameterized<P>`,
+    /// the family must retain `S::Family` to map its leaves to another type. For example, `State<P, S>`
+    /// belongs to `__Family<(S::Family,)>`, which maps `T` to `State<T, S::To<T>>`.
+    fn generate_family(&self, visibility: &syn::Visibility) -> (TokenStream, TokenStream) {
+        let ryft = &self.ryft_crate;
+        let leaf = &self.macro_parameter_type;
+        let parameter_type = &self.parameter_type;
+        let ident = self.data.ident();
+        let generics = self.generics.with_renamed_param(parameter_type, leaf);
+        let (_, arguments, _) = generics.split_for_impl();
+        let mut implementation = generics.clone();
+        let structure = self.parameter_structure_type(true);
+        implementation
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(#structure: ::std::clone::Clone));
+
+        let mut declaration = TokenStream::new();
+        let mut family = quote!(#structure);
+        let mut target = family.clone();
+        if !self.structures.is_empty() {
+            // Place the marker inside the derive's anonymous constant. Preserve metadata and const generics
+            // unchanged, and use a distinct family argument for each parameterized structure.
+            let mut members = Vec::new();
+            let mut families = Vec::new();
+            for parameter in &self.generics.params {
+                match parameter {
+                    syn::GenericParam::Lifetime(lifetime) => {
+                        let lifetime = &lifetime.lifetime;
+                        members.push(quote!(&#lifetime ()));
+                        families.push(quote!(&#lifetime ()));
+                    }
+                    syn::GenericParam::Type(ty) if ty.ident != self.parameter_type => {
+                        let name = &ty.ident;
+                        if self.structures.contains(name) {
+                            let nested = format_ident!("__{}Family", name);
+                            implementation.params.push(syn::parse_quote!(#nested));
+                            let predicates = &mut implementation.make_where_clause().predicates;
+                            predicates.push(syn::parse_quote!(#nested: #ryft::ParameterizedFamily<#leaf, To = #name>
+                                + #ryft::ParameterizedFamily<#ryft::Placeholder>));
+                            predicates.push(syn::parse_quote!(#name: #ryft::Parameterized<#leaf, Family = #nested>));
+                            members.push(quote!(<#name as #ryft::Parameterized<#parameter_type>>::Family));
+                            families.push(quote!(#nested));
+                        } else {
+                            members.push(quote!(#name));
+                            families.push(quote!(#name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let constants = self.generics.const_params().map(|param| {
+                let name = &param.ident;
+                let ty = &param.ty;
+                quote!(const #name: #ty)
+            });
+
+            let names = self.generics.const_params().map(|param| &param.ident).collect::<Vec<_>>();
+
+            declaration = quote! {
+                #visibility struct __Family<__T #(, #constants)*>(::std::marker::PhantomData<fn() -> __T>);
+            };
+            family = quote!(__Family<(#(#members,)*) #(, #names)*>);
+            target = quote!(__Family<(#(#families,)*) #(, #names)*>);
+        }
+
+        let (impl_generics, _, where_clause) = implementation.split_for_impl();
+        let family_impl = quote! {
+            #declaration
+            #[automatically_derived]
+            impl #impl_generics #ryft::ParameterizedFamily<#leaf> for #target #where_clause {
+                type To = #ident #arguments;
+            }
+        };
+
+        (quote!(type Family = #family;), family_impl)
+    }
+
     /// Generates the `Family`, `To`, `ParameterStructure`, and [iterator](IterType::parameters_assoc_type_name)
     /// associated types for the [`Parameterized`](crate::Parameterized) derive. Returns two [`TokenStream`]s.
     ///
@@ -803,108 +808,10 @@ impl ParameterizedCodeGenerator {
     ///      type NamedParameterIntoIterator<__P: ryft::Parameter> = ...;
     ///      ```
     ///
-    ///   2. The second [`TokenStream`] contains any additional new custom types and corresponding `impl` blocks that
-    ///      may be required (as in, referenced) by the type declarations in the first [`TokenStream`]. For example, the
-    ///      generated code may look something like this (with `...` substituted for generated code, of course, and the
-    ///      `ryft` crate possibly substituted as well):
-    ///
-    ///      ```ignore
-    ///      #[automatically_derived]
-    ///      impl<P: ryft::Parameter> ParameterizedFamily<P> for ... {
-    ///          type To = ...;
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomParameterIterator<'__p, P: '__p + Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<'__p, P: '__p + Parameter> Iterator for CustomParameterIterator<'__p, P> {
-    ///          type Item = &'__p P;
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomParameterIteratorMut<'__p, P: '__p + Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<'__p, P: '__p + Parameter> Iterator for CustomParameterIteratorMut<'__p, P> {
-    ///          type Item = &'__p mut P;
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomParameterIntoIterator<P: Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<P: Parameter> Iterator for CustomParameterIntoIterator<P> {
-    ///          type Item = P;
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomNamedParameterIterator<'__p, P: '__p + Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<'__p, P: '__p + Parameter> Iterator for CustomNamedParameterIterator<'__p, P> {
-    ///          type Item = (ryft::ParameterPath, &'__p P);
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomNamedParameterIteratorMut<'__p, P: '__p + Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<'__p, P: '__p + Parameter> Iterator for CustomNamedParameterIteratorMut<'__p, P> {
-    ///          type Item = (ryft::ParameterPath, &'__p mut P);
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      pub enum CustomNamedParameterIntoIterator<P: Parameter> where ... {
-    ///          ...
-    ///      }
-    ///
-    ///      #[automatically_derived]
-    ///      impl<P: Parameter> Iterator for CustomNamedParameterIntoIterator<P> {
-    ///          type Item = (ryft::ParameterPath, P);
-    ///
-    ///          fn next(&mut self) -> Option<Self::Item> {
-    ///              ...
-    ///          }
-    ///      }
-    ///      ```
-    ///
-    ///      This is intended to cover cases where the parameter iterators cannot be defined in terms of existing types
-    ///      and the macro may want to synthesize custom iterator types in order to not sacrifice efficiency. This is
-    ///      the case, for example, for derived `Parameterized` implementations for enum types.
-    ///      [`Self::generate_parameterized_impl`] places this [`TokenStream`] next to the generated `impl` block
-    ///      because the iterator types must be declared outside it.
-    fn generate_assoc_types(&self) -> (TokenStream, TokenStream) {
+    ///   2. The second [`TokenStream`] contains the [`ParameterizedFamily`](Self::generate_family) implementation
+    ///      and any necessary types declared alongside the `Parameterized` implementation. Enums use a separate
+    ///      iterator type for each traversal so dispatching on the active variant does not require boxing.
+    fn generate_assoc_types(&self, visibility: &syn::Visibility) -> (TokenStream, TokenStream) {
         /// Helper that generates one associated parameter-iterator type declaration for the [`Data`]
         /// owned by the provided [`ParameterizedCodeGenerator`]. This includes both unnamed iterators (i.e.,
         /// `Parameterized::ParameterIterator`, `Parameterized::ParameterIteratorMut`,
@@ -935,89 +842,29 @@ impl ParameterizedCodeGenerator {
                 }
                 Data::Enum(EnumData { ident, variants }) => {
                     let iterator_ident = format_ident!("{}{}", &ident, iter_type.parameters_assoc_type_name());
-
-                    // Refer to the implementation of `generate_type_and_impl` for more information on why the
-                    // `syn::Generics` here are constructed this way.
-                    let parameterized_fields = variants.iter().flat_map(|variant| variant.fields.iter());
-                    let generics = generator.generics_for_fields(parameterized_fields);
-                    let generics = generics.with_renamed_param(&generator.parameter_type, macro_parameter_type);
-                    let generics = match &iter_type {
-                        IterType::IntoIter | IterType::NamedIntoIter => generics.clone(),
-                        _ => generics.with_lifetime(macro_parameter_lifetime, macro_parameter_type),
-                    };
+                    let generics = generator.iterator_generics(variants, iter_type);
                     let (_, ty_generics, _) = generics.split_for_impl();
-
-                    match &iter_type {
-                        IterType::Iter => quote!(#iterator_ident #ty_generics),
-                        IterType::IterMut => quote!(#iterator_ident #ty_generics),
-                        IterType::IntoIter => quote!(#iterator_ident #ty_generics),
-                        IterType::NamedIter => quote!(#iterator_ident #ty_generics),
-                        IterType::NamedIterMut => quote!(#iterator_ident #ty_generics),
-                        IterType::NamedIntoIter => quote!(#iterator_ident #ty_generics),
-                    }
+                    quote!(#iterator_ident #ty_generics)
                 }
             };
 
-            match &iter_type {
-                IterType::Iter => quote! {
-                    type ParameterIterator<
+            let name = iter_type.parameters_assoc_type_name();
+            match iter_type {
+                IterType::IntoIter | IterType::NamedIntoIter => quote! {
+                    type #name<#macro_parameter_type: #ryft::Parameter> = #body;
+                },
+                _ => quote! {
+                    type #name<
                         #macro_parameter_lifetime,
                         #macro_parameter_type: #macro_parameter_lifetime + #ryft::Parameter,
                     > = #body where Self: #macro_parameter_lifetime;
-                },
-                IterType::IterMut => quote! {
-                    type ParameterIteratorMut<
-                        #macro_parameter_lifetime,
-                        #macro_parameter_type: #macro_parameter_lifetime + #ryft::Parameter,
-                    > = #body where Self: #macro_parameter_lifetime;
-                },
-                IterType::IntoIter => quote! {
-                    type ParameterIntoIterator<#macro_parameter_type: #ryft::Parameter> = #body;
-                },
-                IterType::NamedIter => quote! {
-                    type NamedParameterIterator<
-                        #macro_parameter_lifetime,
-                        #macro_parameter_type: #macro_parameter_lifetime + #ryft::Parameter,
-                    > = #body where Self: #macro_parameter_lifetime;
-                },
-                IterType::NamedIterMut => quote! {
-                    type NamedParameterIteratorMut<
-                        #macro_parameter_lifetime,
-                        #macro_parameter_type: #macro_parameter_lifetime + #ryft::Parameter,
-                    > = #body where Self: #macro_parameter_lifetime;
-                },
-                IterType::NamedIntoIter => quote! {
-                    type NamedParameterIntoIterator<#macro_parameter_type: #ryft::Parameter> = #body;
                 },
             }
         }
 
-        /// Helper that generates any custom iterator types and their corresponding [`Iterator`] `impl` blocks that may
-        /// be necessary for the corresponding unnamed iterator declarations (i.e.,
-        /// `Parameterized::ParameterIterator`, `Parameterized::ParameterIteratorMut`, and
-        /// `Parameterized::ParameterIntoIterator`) and named iterator declarations (i.e.,
-        /// `Parameterized::NamedParameterIterator`, `Parameterized::NamedParameterIteratorMut`, and
-        /// `Parameterized::NamedParameterIntoIterator`). Note that this function returns a [`TokenStream`] with the
-        /// complete type declarations and corresponding `impl` blocks that must be placed outside of any other `impl`
-        /// blocks that this [`ParameterizedCodeGenerator`] may produce. For example, the generated code may look
-        /// something like this (with `...` substituted for generated code, of course, and the `ryft` crate possibly
-        /// substituted as well) for a specific [`IterType`]:
-        ///
-        /// ```ignore
-        /// #[automatically_derived]
-        /// pub enum CustomParameterIterator<'__p, P: '__p + Parameter> where ... {
-        ///     ...
-        /// }
-        ///
-        /// #[automatically_derived]
-        /// impl<'__p, P: '__p + Parameter> Iterator for CustomParameterIterator<'__p, P> {
-        ///     type Item = &'__p P;
-        ///
-        ///     fn next(&mut self) -> Option<Self::Item> {
-        ///         ...
-        ///     }
-        /// }
-        /// ```
+        /// Generates the iterator enum and its [`Iterator`] implementation for this traversal. Structs can
+        /// chain the field iterators directly. See [`ParameterizedCodeGenerator::generate_parameterized_impl`]
+        /// for an example of the generated code.
         fn generate_iter_type_and_impl(
             generator: &ParameterizedCodeGenerator,
             iter_type: &IterType,
@@ -1027,7 +874,7 @@ impl ParameterizedCodeGenerator {
                 Data::Enum(EnumData { ident, variants }) => {
                     let ryft = &generator.ryft_crate;
                     let macro_parameter_lifetime = &generator.macro_parameter_lifetime;
-                    let parameter_type = &generator.parameter_type;
+                    let parameter_type = &generator.macro_parameter_type;
                     let iterator_ident = format_ident!("{}{}", &ident, iter_type.parameters_assoc_type_name());
                     let item_ty = match &iter_type {
                         IterType::Iter => quote!(&#macro_parameter_lifetime #parameter_type),
@@ -1042,24 +889,13 @@ impl ParameterizedCodeGenerator {
                         IterType::NamedIntoIter => quote!((#ryft::ParameterPath, #parameter_type)),
                     };
 
-                    // When generating types that hold references (e.g., iterators over parameter references),
-                    // we need to add a new lifetime parameter to our generics that is used to bound the lifetimes
-                    // of those references.
-                    let parameterized_fields = variants.iter().flat_map(|variant| variant.fields.iter());
-                    let generics = generator.generics_for_fields(parameterized_fields);
-                    let generics = match &iter_type {
-                        IterType::IntoIter | IterType::NamedIntoIter => generics.clone(),
-                        _ => generics.with_lifetime(macro_parameter_lifetime, parameter_type),
-                    };
+                    let generics = generator.iterator_generics(variants, iter_type);
                     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
                     let iterator_variants = variants.iter().map(|variant| {
                         let variant_ident = &variant.ident;
-                        let iterator_type = generator.generate_assoc_iter_type_for_fields(
-                            &variant.fields,
-                            iter_type,
-                            &generator.parameter_type,
-                        );
+                        let iterator_type =
+                            generator.generate_assoc_iter_type_for_fields(&variant.fields, iter_type, parameter_type);
                         let iterator_type = match &iter_type {
                             IterType::Iter | IterType::IterMut | IterType::IntoIter => iterator_type,
                             IterType::NamedIter => {
@@ -1109,48 +945,9 @@ impl ParameterizedCodeGenerator {
 
         let ryft = &self.ryft_crate;
         let macro_parameter_type = &self.macro_parameter_type;
-        let parameter_type = &self.parameter_type;
-        let ident = self.data.ident();
-
-        // For generated `To` associated types we need to rename the parameter type in our `syn::Generics`.
-        // That is because if we do not rename it, we will end up with something like this:
-        // ```
-        // impl<P: Parameter> ParameterizedFamily<P> for SomeType<Placeholder> {
-        //     type To = SomeType<P>;
-        //     ...
-        // }
-        // ```
-        // In this case, the name `P` conflicts with the generic parameter of the `impl` block itself.
-        // What we really want is something like this instead:
-        // ```
-        // impl<__P: Parameter> ParameterizedFamily<__P> for SomeType<Placeholder> {
-        //     type To = SomeType<__P>;
-        //     ...
-        // }
-        // ```
-        // where `__P` is a fresh and unique identifier. This generic parameter replacement is what
-        // takes place in the following line (the uniqueness check for the name is performed in
-        // `ParameterizedCodeGenerator::check_for_name_conflicts`).
-        let to_assoc_ty_generics = self.generics.with_renamed_param(parameter_type, macro_parameter_type);
-        let (_, to_assoc_ty_generics, _) = to_assoc_ty_generics.split_for_impl();
         let to_assoc_parameter = quote!(#macro_parameter_type: #ryft::Parameter);
+        let (family_assoc_ty, family_impl) = self.generate_family(visibility);
 
-        // Generate the `ParameterizedFamily` implementation block first.
-        let mut family_generics = self.generics.with_renamed_param(parameter_type, macro_parameter_type);
-        self.add_parameter_structure_clone_bound(&mut family_generics);
-        let (family_impl_generics, _, family_where_clause) = family_generics.split_for_impl();
-        let family_type = self.parameterized_family_type();
-        let family_impl = quote! {
-            #[automatically_derived]
-            impl #family_impl_generics #ryft::ParameterizedFamily<#macro_parameter_type>
-                for #family_type #family_where_clause
-            {
-                type To = #ident #to_assoc_ty_generics;
-            }
-        };
-
-        // Generate the `Parameterized` associated type declarations.
-        let family_assoc_ty = quote!(type Family = #family_type;);
         let to_assoc_ty = quote!(
             type To<#to_assoc_parameter>
                 = <Self::Family as #ryft::ParameterizedFamily<#macro_parameter_type>>::To
@@ -1214,23 +1011,31 @@ impl ParameterizedCodeGenerator {
         ///
         /// # Parameters
         ///
+        ///   - `generator`: Code generator for this container.
         ///   - `fields`: List of [`Field`]s for which to generate code.
         ///   - `receiver`: Optional [`TokenStream`] that represents the "owner" of the provided [`Field`]s. Note that
         ///     the owner may be a tuple, a struct, or the variant of an enum. This is used to generate expressions that
         ///     access values of the provided [`Field`]s by invoking [`Field::member`].
-        fn generate_body(fields: &[Field], receiver: Option<TokenStream>) -> TokenStream {
+        fn generate_body(
+            generator: &ParameterizedCodeGenerator,
+            fields: &[Field],
+            receiver: Option<TokenStream>,
+        ) -> TokenStream {
             fields.iter().fold(quote!(0usize), |token_stream, field| {
                 let receiver = field.member(receiver.as_ref());
-                match &field {
-                    Field { is_parameter: false, .. } => token_stream,
-                    Field { fields: None, .. } => quote!(#token_stream + #receiver.parameter_count()),
-                    Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
-                        let fields_expression = generate_body(fields, Some(receiver));
+                match &field.kind {
+                    FieldKind::Metadata | FieldKind::Marker => token_stream,
+                    FieldKind::Parameter => {
+                        let parameterized = field.parameterized(generator);
+                        quote!(#token_stream + #parameterized::parameter_count(&#receiver))
+                    }
+                    FieldKind::Tuple(fields) => {
+                        let fields_expression = generate_body(generator, fields, Some(receiver));
                         quote!(#token_stream + #fields_expression)
                     }
-                    Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
+                    FieldKind::Option(inner_field) => {
                         let fields_expression =
-                            generate_body(std::slice::from_ref(inner_field.as_ref()), Some(quote!(value)));
+                            generate_body(generator, std::slice::from_ref(inner_field.as_ref()), Some(quote!(value)));
                         quote!(#token_stream + #receiver.as_ref().map_or(0usize, |value| #fields_expression))
                     }
                 }
@@ -1238,13 +1043,13 @@ impl ParameterizedCodeGenerator {
         }
 
         let body = match &self.data {
-            Data::Struct(StructData { fields, .. }) => generate_body(fields, Some(quote!(self))),
+            Data::Struct(StructData { fields, .. }) => generate_body(self, fields, Some(quote!(self))),
             Data::Enum(EnumData { ident, variants }) => {
                 let variant_counts = variants.iter().map(|variant| {
                     let variant_ident = &variant.ident;
                     let variant_path = quote!(#ident::#variant_ident);
-                    let fields = variant.fields.iter().map(|field| field.member(None));
-                    let fields_body = generate_body(&variant.fields, None);
+                    let fields = variant.fields.iter().map(Field::pattern);
+                    let fields_body = generate_body(self, &variant.fields, None);
                     match &variant.kind {
                         Kind::Unit => quote!(#variant_path => 0usize),
                         Kind::Unnamed => quote!(#variant_path (#(#fields,)*) => #fields_body),
@@ -1276,26 +1081,41 @@ impl ParameterizedCodeGenerator {
         ///
         /// # Parameters
         ///
+        ///   - `generator`: Code generator for this container.
         ///   - `fields`: List of [`Field`]s for which to generate code.
         ///   - `receiver`: Optional [`TokenStream`] that represents the "owner" of the provided [`Field`]s. Note that
         ///     the owner may be a tuple, a struct, or the variant of an enum. This is used to generate expressions that
         ///     access values of the provided [`Field`]s by invoking [`Field::member`].
-        fn generate_body(fields: &[Field], receiver: Option<TokenStream>) -> TokenStream {
+        fn generate_body(
+            generator: &ParameterizedCodeGenerator,
+            fields: &[Field],
+            receiver: Option<TokenStream>,
+        ) -> TokenStream {
             fields
                 .iter()
                 .map(|field| {
                     let prefix = field.ident.as_ref().map(|ident| quote!(#ident:)).unwrap_or(TokenStream::new());
                     let receiver = field.member(receiver.as_ref());
-                    match &field {
-                        Field { is_parameter: false, .. } => quote!(#prefix #receiver.clone()),
-                        Field { fields: None, .. } => quote!(#prefix #receiver.parameter_structure()),
-                        Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
-                            let fields_expression = generate_body(fields, Some(receiver));
-                            quote!(#prefix (#fields_expression))
+                    match &field.kind {
+                        FieldKind::Marker => quote!(#prefix ::std::marker::PhantomData),
+                        FieldKind::Metadata => {
+                            let ty = &field.ty;
+                            quote!(#prefix <#ty as ::std::clone::Clone>::clone(&#receiver))
                         }
-                        Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
-                            let fields_expression =
-                                generate_body(std::slice::from_ref(inner_field.as_ref()), Some(quote!(value)));
+                        FieldKind::Parameter => {
+                            let parameterized = field.parameterized(generator);
+                            quote!(#prefix #parameterized::parameter_structure(&#receiver))
+                        }
+                        FieldKind::Tuple(fields) => {
+                            let fields_expression = generate_body(generator, fields, Some(receiver));
+                            quote!(#prefix (#fields_expression,))
+                        }
+                        FieldKind::Option(inner_field) => {
+                            let fields_expression = generate_body(
+                                generator,
+                                std::slice::from_ref(inner_field.as_ref()),
+                                Some(quote!(value)),
+                            );
                             quote!(#prefix #receiver.as_ref().map(|value| #fields_expression))
                         }
                     }
@@ -1306,7 +1126,7 @@ impl ParameterizedCodeGenerator {
 
         let body = match &self.data {
             Data::Struct(StructData { ident, fields, kind }) => {
-                let fields_body = generate_body(fields, Some(quote!(self)));
+                let fields_body = generate_body(self, fields, Some(quote!(self)));
                 match &kind {
                     Kind::Unit => quote!(#ident),
                     Kind::Unnamed => quote!(#ident ( #fields_body )),
@@ -1317,8 +1137,8 @@ impl ParameterizedCodeGenerator {
                 let variant_expressions = variants.iter().map(|variant| {
                     let variant_ident = &variant.ident;
                     let variant_path = quote!(#ident::#variant_ident);
-                    let fields = variant.fields.iter().map(|field| field.member(None));
-                    let fields_body = generate_body(&variant.fields, None);
+                    let fields = variant.fields.iter().map(Field::pattern);
+                    let fields_body = generate_body(self, &variant.fields, None);
                     match &variant.kind {
                         Kind::Unit => quote!(#variant_path => #variant_path),
                         Kind::Unnamed => quote!(#variant_path (#(#fields,)*) => #variant_path ( #fields_body )),
@@ -1377,7 +1197,7 @@ impl ParameterizedCodeGenerator {
                         let variant_ident = &variant.ident;
                         let variant_path = quote!(#ident::#variant_ident);
                         let iterator_ident = format_ident!("{}{}", &ident, assoc_ty);
-                        let fields = variant.fields.iter().map(|field| field.member(None));
+                        let fields = variant.fields.iter().map(Field::pattern);
                         let fields_body = generate_body_for_fields(generator, &variant.fields, None, iter_type);
                         let variant_body = if iter_type.is_named() {
                             let variant_name = variant.ident.to_string();
@@ -1432,45 +1252,33 @@ impl ParameterizedCodeGenerator {
             fields
                 .iter()
                 .filter_map(|field| {
+                    let borrowed = receiver.is_none() || field.use_receiver_directly;
                     let receiver = field.member(receiver.as_ref());
-                    let path_segment = match &field.ident {
-                        Some(ident) => {
-                            let name = ident.to_string();
-                            quote!(#ryft::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(#name)))
+                    let iterator = match &field.kind {
+                        FieldKind::Metadata | FieldKind::Marker => return None,
+                        FieldKind::Parameter => {
+                            let parameterized = field.parameterized(generator);
+
+                            // Enum patterns and option iterators already borrow their fields.
+                            let borrow = match iter_type {
+                                IterType::Iter | IterType::NamedIter if !borrowed => quote!(&),
+                                IterType::IterMut | IterType::NamedIterMut if !borrowed => quote!(&mut),
+                                _ => TokenStream::new(),
+                            };
+                            let method = match iter_type {
+                                IterType::Iter => quote!(parameters),
+                                IterType::IterMut => quote!(parameters_mut),
+                                IterType::IntoIter => quote!(into_parameters),
+                                IterType::NamedIter => quote!(named_parameters),
+                                IterType::NamedIterMut => quote!(named_parameters_mut),
+                                IterType::NamedIntoIter => quote!(into_named_parameters),
+                            };
+                            quote!(#parameterized::#method(#borrow #receiver))
                         }
-                        None => {
-                            let index = field.index;
-                            quote!(#ryft::ParameterPathSegment::TupleIndex(#index))
+                        FieldKind::Tuple(fields) => {
+                            generate_body_for_fields(generator, fields, Some(receiver), iter_type)
                         }
-                    };
-                    match &field {
-                        Field { is_parameter: false, .. } => None,
-                        Field { fields: None, .. } => Some(match &iter_type {
-                            IterType::Iter => quote!(#receiver.parameters()),
-                            IterType::IterMut => quote!(#receiver.parameters_mut()),
-                            IterType::IntoIter => quote!(#receiver.into_parameters()),
-                            IterType::NamedIter => quote!(#ryft::PathPrefixedParameterIterator::new(
-                                #receiver.named_parameters(),
-                                #path_segment,
-                            )),
-                            IterType::NamedIterMut => quote!(#ryft::PathPrefixedParameterIterator::new(
-                                #receiver.named_parameters_mut(),
-                                #path_segment,
-                            )),
-                            IterType::NamedIntoIter => quote!(#ryft::PathPrefixedParameterIterator::new(
-                                #receiver.into_named_parameters(),
-                                #path_segment,
-                            )),
-                        }),
-                        Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
-                            let iterator = generate_body_for_fields(generator, fields, Some(receiver), iter_type);
-                            if iter_type.is_named() {
-                                Some(quote!(#ryft::PathPrefixedParameterIterator::new(#iterator, #path_segment)))
-                            } else {
-                                Some(iterator)
-                            }
-                        }
-                        Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
+                        FieldKind::Option(inner_field) => {
                             let inner_type = &inner_field.ty;
                             let lifetime = &generator.macro_parameter_lifetime;
                             let inner_iterator_type = generator.generate_assoc_iter_type_for_fields(
@@ -1484,7 +1292,7 @@ impl ParameterizedCodeGenerator {
                                 Some(quote!(value)),
                                 iter_type,
                             );
-                            let iterator = match &iter_type {
+                            match &iter_type {
                                 IterType::Iter | IterType::NamedIter => quote!(#receiver.iter().flat_map(
                                     (|value| #iterator)
                                         as for<#lifetime> fn(&#lifetime #inner_type) -> #inner_iterator_type,
@@ -1496,13 +1304,15 @@ impl ParameterizedCodeGenerator {
                                 IterType::IntoIter | IterType::NamedIntoIter => quote!(#receiver.into_iter().flat_map(
                                     (|value| #iterator) as fn(#inner_type) -> #inner_iterator_type,
                                 )),
-                            };
-                            if iter_type.is_named() {
-                                Some(quote!(#ryft::PathPrefixedParameterIterator::new(#iterator, #path_segment)))
-                            } else {
-                                Some(iterator)
                             }
                         }
+                    };
+
+                    if iter_type.is_named() {
+                        let segment = field.path_segment(ryft);
+                        Some(quote!(#ryft::PathPrefixedParameterIterator::new(#iterator, #segment)))
+                    } else {
+                        Some(iterator)
                     }
                 })
                 .reduce(|chain_ty, ty| quote!(#chain_ty.chain(#ty)))
@@ -1602,23 +1412,14 @@ impl ParameterizedCodeGenerator {
                 .iter()
                 .filter_map(|field| {
                     let receiver = field.member(receiver.as_ref());
-                    let path_segment = match &field.ident {
-                        Some(ident) => {
-                            let name = ident.to_string();
-                            quote!(#ryft::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(#name)))
+                    let paths = match &field.kind {
+                        FieldKind::Metadata | FieldKind::Marker => return None,
+                        FieldKind::Parameter => {
+                            let parameterized = field.parameterized(generator);
+                            quote!(#parameterized::paths(&#receiver))
                         }
-                        None => {
-                            let index = field.index;
-                            quote!(#ryft::ParameterPathSegment::TupleIndex(#index))
-                        }
-                    };
-                    let paths = match &field {
-                        Field { is_parameter: false, .. } => return None,
-                        Field { fields: None, .. } => quote!(#receiver.paths()),
-                        Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
-                            generate_body(generator, fields, Some(receiver))
-                        }
-                        Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
+                        FieldKind::Tuple(fields) => generate_body(generator, fields, Some(receiver)),
+                        FieldKind::Option(inner_field) => {
                             let inner_paths = generate_body(
                                 generator,
                                 std::slice::from_ref(inner_field.as_ref()),
@@ -1632,7 +1433,7 @@ impl ParameterizedCodeGenerator {
                             }
                         }
                     };
-                    Some(generate_prefixed_paths(ryft, paths, path_segment))
+                    Some(generate_prefixed_paths(ryft, paths, field.path_segment(ryft)))
                 })
                 .reduce(|chain, paths| quote!(#chain.chain(#paths)))
                 .map(|paths| {
@@ -1653,7 +1454,7 @@ impl ParameterizedCodeGenerator {
                     let variant_ident = &variant.ident;
                     let variant_path = quote!(#ident::#variant_ident);
                     let variant_name = variant.ident.to_string();
-                    let fields = variant.fields.iter().map(|field| field.member(None));
+                    let fields = variant.fields.iter().map(Field::pattern);
                     let fields_body = generate_body(self, &variant.fields, None);
                     let variant_segment =
                         quote!(#ryft::ParameterPathSegment::Variant(::std::borrow::Cow::Borrowed(#variant_name)));
@@ -1708,7 +1509,6 @@ impl ParameterizedCodeGenerator {
             structure: Option<TokenStream>,
         ) -> TokenStream {
             let ryft = &generator.ryft_crate;
-            let parameter_type = &generator.parameter_type;
 
             // Note that `expected_count`, which is referenced by the generated code here is defined in the beginning
             // of the implementation of the generated `Parameterized::from_parameters_with_remainder` function body.
@@ -1719,22 +1519,26 @@ impl ParameterizedCodeGenerator {
                 .map(|field| {
                     let prefix = field.ident.as_ref().map(|ident| quote!(#ident:)).unwrap_or(TokenStream::new());
                     let structure = field.member(structure.as_ref());
-                    match &field {
-                        Field { is_parameter: false, .. } => quote!(#prefix #structure),
-                        Field { ty, fields: None, .. } => quote! {
-                            #prefix <#ty as #ryft::Parameterized<#parameter_type>>::from_parameters_with_remainder(
-                                #structure,
-                                parameters,
-                            ).map_err(|error| match error {
-                                #ryft::ParameterError::MissingParameters { paths, .. } => #missing_parameters_error,
-                                error => error,
-                            })?
-                        },
-                        Field { fields: Some(NestedFields::Tuple(fields)), .. } => {
-                            let fields_expression = generate_body(generator, fields, Some(structure));
-                            quote!(#prefix (#fields_expression))
+                    match &field.kind {
+                        FieldKind::Marker => quote!(#prefix ::std::marker::PhantomData),
+                        FieldKind::Metadata => quote!(#prefix #structure),
+                        FieldKind::Parameter => {
+                            let parameterized = field.parameterized(generator);
+                            quote! {
+                                #prefix #parameterized::from_parameters_with_remainder(
+                                    #structure,
+                                    parameters,
+                                ).map_err(|error| match error {
+                                    #ryft::ParameterError::MissingParameters { paths, .. } => #missing_parameters_error,
+                                    error => error,
+                                })?
+                            }
                         }
-                        Field { fields: Some(NestedFields::Option(inner_field)), .. } => {
+                        FieldKind::Tuple(fields) => {
+                            let fields_expression = generate_body(generator, fields, Some(structure));
+                            quote!(#prefix (#fields_expression,))
+                        }
+                        FieldKind::Option(inner_field) => {
                             let fields_expression = generate_body(
                                 generator,
                                 std::slice::from_ref(inner_field.as_ref()),
@@ -1765,7 +1569,7 @@ impl ParameterizedCodeGenerator {
                 let variant_from_parameters_with_remainders = variants.iter().map(|variant| {
                     let variant_ident = &variant.ident;
                     let variant_path = quote!(#ident::#variant_ident);
-                    let fields = variant.fields.iter().map(|field| field.member(None));
+                    let fields = variant.fields.iter().map(Field::pattern);
                     let result = generate_body(self, &variant.fields, None);
                     match &variant.kind {
                         Kind::Unit => quote!(#variant_path => #variant_path),
@@ -1792,22 +1596,47 @@ impl ParameterizedCodeGenerator {
         }
     }
 
+    /// Keeps the original leaf type for the fields' `Parameterized<P>` bounds and introduces a separate
+    /// type for the items yielded by the iterator. In particular, `S: Parameterized<P>` need not implement
+    /// `Parameterized<__P>` for arbitrary `__P`.
+    fn iterator_generics(&self, variants: &[Variant], iter_type: &IterType) -> syn::Generics {
+        let mut generics = self.generics_for_fields(variants.iter().flat_map(|variant| &variant.fields));
+        let item = &self.macro_parameter_type;
+        let ryft = &self.ryft_crate;
+        generics.params.push(syn::parse_quote!(#item: #ryft::Parameter));
+        match iter_type {
+            IterType::IntoIter | IterType::NamedIntoIter => generics,
+            _ => {
+                let lifetime = &self.macro_parameter_lifetime;
+                for parameter in generics.type_params_mut() {
+                    parameter.bounds.push(syn::TypeParamBound::Lifetime(lifetime.clone()));
+                }
+                generics.params.push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(lifetime.clone())));
+                generics
+            }
+        }
+    }
+
     /// Returns a copy of the extracted [`syn::Generics`] containing only the [`syn::GenericParam`]s referenced
     /// by parameter [`Field`]s in `fields`.
     fn generics_for_fields<'s, I: IntoIterator<Item = &'s Field>>(&'s self, fields: I) -> syn::Generics {
-        let field_types = fields.into_iter().filter(|f| f.is_parameter).map(|f| &f.ty).collect::<Vec<_>>();
-        let parameters_to_remove = self
-            .generics
-            .params
-            .iter()
-            .flat_map(|parameter| parameter.ident())
-            .filter(|ident| !field_types.iter().any(|ty| ty.matches_ident(ident) || ty.references_ident(ident)));
+        let field_types = fields
+            .into_iter()
+            .filter(|field| !matches!(field.kind, FieldKind::Metadata | FieldKind::Marker))
+            .map(|f| &f.ty)
+            .collect::<Vec<_>>();
+        let parameters_to_remove =
+            self.generics.params.iter().flat_map(|parameter| parameter.ident()).filter(|ident| {
+                // A field of type `S` still refers to `P` through its `Parameterized<P>` bound.
+                !(*ident == &self.parameter_type && !self.structures.is_empty())
+                    && !field_types.iter().any(|ty| ty.matches_ident(ident) || ty.references_ident(ident))
+            });
         self.generics.without_params(parameters_to_remove)
     }
 
-    /// Returns the type that [`Self::generate_assoc_types`] uses for `Parameterized::Family` and
-    /// `Parameterized::ParameterStructure`.
-    fn parameterized_family_type(&self) -> syn::Type {
+    /// Replaces leaves with placeholders and structures with their corresponding placeholder types. In the
+    /// family implementation, the generic arguments denote families, so project through `ParameterizedFamily`.
+    fn parameter_structure_type(&self, families: bool) -> syn::Type {
         let ident = self.data.ident();
         let parameter_type = &self.parameter_type;
         let ryft = &self.ryft_crate;
@@ -1824,7 +1653,14 @@ impl ParameterizedCodeGenerator {
                 }
                 syn::GenericParam::Type(type_param) => {
                     let ident = &type_param.ident;
-                    quote!(#ident)
+                    if !self.structures.contains(ident) {
+                        quote!(#ident)
+                    } else if families {
+                        let family = format_ident!("__{}Family", ident);
+                        quote!(<#family as #ryft::ParameterizedFamily<#ryft::Placeholder>>::To)
+                    } else {
+                        quote!(<#ident as #ryft::Parameterized<#parameter_type>>::ParameterStructure)
+                    }
                 }
                 syn::GenericParam::Const(const_param) => {
                     let ident = &const_param.ident;
@@ -1883,20 +1719,30 @@ struct Variant {
     kind: Kind,
 }
 
-/// [`Field`]s nested within another [`Field`] for cases where we need to recurse into the nested fields.
-enum NestedFields {
-    /// Tuple [`Field`]s that are nested within a [`Field`] that is a tuple.
+/// How the derive traverses and reconstructs a field. Tuples and options can mix metadata and parameters,
+/// so the derive visits their contents directly. A blanket implementation for `Option<T>` would also overlap
+/// with the implementation of [`Parameter`](crate::Parameter) for `Option<P>`.
+enum FieldKind {
+    /// A leaf or nested structure that delegates traversal to `Parameterized<P>`.
+    Parameter,
+
+    /// A value cloned into the placeholder structure.
+    Metadata,
+
+    /// A non-owning `PhantomData<fn() -> T>` marker rebuilt at the new type without adding a path.
+    Marker,
+
+    /// Fields of a tuple containing parameters.
     Tuple(Vec<Field>),
 
-    /// Option [`Field`] that is nested within a [`Field`] that is an [`Option`].
+    /// Payload of an optional parameter field.
     Option(Box<Field>),
 }
 
 /// Parsed [`syn::Field`] from a container that was annotated with `#[derive(Parameterized)]`.
 struct Field {
-    /// Indicates whether the [`syn::Type`] of this [`Field`] should be bounded by `Parameterized`.
-    /// This is determined by whether this [`Field`]'s type references [`ParameterizedCodeGenerator::parameter_type`].
-    is_parameter: bool,
+    /// Determines how this field participates in traversal.
+    kind: FieldKind,
 
     /// Index of this [`Field`] in the container that it belongs.
     index: usize,
@@ -1906,18 +1752,6 @@ struct Field {
 
     /// [`syn::Type`] of this [`Field`].
     ty: syn::Type,
-
-    /// Nested [`Field`]s of this [`Field`]. This is optional because it is only relevant for tuple and [`Option`]
-    /// wrappers. When a [`ParameterizedCodeGenerator`] synthesizes `Parameterized` implementations it needs to
-    /// recurse into nested tuple types (this is due to the fact that providing `Parameterized` implementations for
-    /// all possible tuple types with arbitrary combinations of `Parameter` and non-`Parameter` fields is too
-    /// expensive; the number of such combinations grows exponentially with the tuple size), and into nested [`Option`]
-    /// payloads to support optional mixed fields without requiring a global container-level
-    /// `impl Parameterized<P> for Option<T>`, which is problematic because we also already have
-    /// `impl<P: Parameter> Parameter for Option<P>`. In summary, this field is populated when [`Self::ty`] is either a
-    /// [`syn::Type::Tuple`] or an [`Option`] type-path, in which case it stores the corresponding extracted nested
-    /// [`Field`] description.
-    fields: Option<NestedFields>,
 
     /// Boolean flag indicating whether [`Self::member`] should use the provided receiver directly, without appending
     /// any member accessor (e.g., `.field` or `.0` to it). This is needed for synthetic nodes that do not correspond
@@ -1929,25 +1763,47 @@ struct Field {
 }
 
 impl Field {
-    /// Generates a [`TokenStream`] that represents an expression that accesses this [`Field`] on the value that
-    /// corresponds to the provided "receiver". If `receiver` is [`None`], then it is assumed that this [`Field`]
-    /// corresponds to the field of an enum [`Variant`] within a match statement, meaning that there is no receiver and
-    /// the [`Field`]'s identifier or index can be used directly. If the `receiver` is not [`None`], then the [`Field`]
-    /// is accessed using dot-notation (e.g., `receiver.field`). Note that when the field has an identifier, then its
-    /// index is ignored. If it has no identifier and the `receiver` is not [`None`], then it is accessed as a tuple
-    /// element using the index. If it has no identifier and the `receiver` is also none, then a special identifier is
-    /// synthesized for it that looks like `field_{index}`. This only happens for [`Variant`] fields of
-    /// [`Kind::Unnamed`] enums and the [`ParameterizedCodeGenerator`] ensures that the same identifier is used in the
-    /// corresponding match statement branch (e.g., `match &self { Enum(field_0) => ... field_0 ...}`).
+    /// Qualify traversal methods so an inherent method such as `parameters()` cannot shadow them.
+    fn parameterized(&self, generator: &ParameterizedCodeGenerator) -> TokenStream {
+        let ryft = &generator.ryft_crate;
+        let leaf = &generator.parameter_type;
+        let ty = &self.ty;
+        quote!(<#ty as #ryft::Parameterized<#leaf>>)
+    }
+
+    /// Bind variant fields by index so names such as `parameters` cannot shadow the reconstruction iterator.
+    fn pattern(&self) -> TokenStream {
+        let binding = self.member(None);
+        match &self.ident {
+            Some(name) => quote!(#name: #binding),
+            None => binding,
+        }
+    }
+
+    /// Accesses a struct or tuple field, an option payload, or a binding introduced by [`Self::pattern`].
     fn member(&self, receiver: Option<&TokenStream>) -> TokenStream {
-        let index = syn::Member::Unnamed(self.index.into());
-        match (self.use_receiver_directly, &self.ident, receiver) {
-            (true, _, None) => format_ident!("field_{}", self.index).into_token_stream(),
-            (true, _, Some(receiver)) => receiver.clone(),
-            (false, None, None) => format_ident!("field_{}", self.index).into_token_stream(),
-            (false, Some(ident), None) => quote!(#ident),
-            (false, Some(ident), Some(receiver)) => quote!(#receiver.#ident),
-            (false, None, Some(receiver)) => quote!(#receiver.#index),
+        match (receiver, &self.ident) {
+            (None, _) => format_ident!("field_{}", self.index).into_token_stream(),
+            (Some(receiver), _) if self.use_receiver_directly => receiver.clone(),
+            (Some(receiver), Some(name)) => quote!(#receiver.#name),
+            (Some(receiver), None) => {
+                let index = syn::Index::from(self.index);
+                quote!(#receiver.#index)
+            }
+        }
+    }
+
+    /// Generates the path segment shared by named iterators and `paths()`.
+    fn path_segment(&self, ryft: &syn::Path) -> TokenStream {
+        match &self.ident {
+            Some(ident) => {
+                let name = ident.to_string();
+                quote!(#ryft::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(#name)))
+            }
+            None => {
+                let index = self.index;
+                quote!(#ryft::ParameterPathSegment::TupleIndex(#index))
+            }
         }
     }
 }
@@ -2005,16 +1861,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_add_error_and_compile_error() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         generator.add_error(quote!(field_a), "first error");
         generator.add_error(quote!(field_b), "second error");
         let error = generator.compile_error().expect("expected combined compile error").to_string();
@@ -2025,16 +1872,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_extract_attributes() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
 
         // Text using valid attributes.
         let input = syn::parse2(quote! {
@@ -2064,16 +1902,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_extract_parameter_type() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
 
         // Test extracting the parameter type from a type bound.
         let input = syn::parse2(quote! {
@@ -2091,7 +1920,8 @@ mod tests {
         let input = syn::parse2(quote! {
             struct Container<P, U>
             where
-                P: ryft::Parameter,
+                P: ::ryft::Parameter,
+                U: ::ryft::Parameterized<P,>,
             {
                 parameter: P,
                 helper: U,
@@ -2100,6 +1930,7 @@ mod tests {
         .expect("failed to parse derive input");
         generator.extract_parameter_type(&input);
         assert_eq!(generator.parameter_type.to_string(), "P");
+        assert_eq!(generator.structures, ["U"]);
         assert!(generator.errors.is_empty());
 
         // Test extracting the parameter type when there is none.
@@ -2138,16 +1969,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_extract_data() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
 
         // Test using a struct with nested fields.
         let input = syn::parse2(quote! {
@@ -2169,14 +1991,13 @@ mod tests {
                     .iter()
                     .find(|field| field.ident.as_ref().map(|ident| ident == "nested").unwrap_or(false))
                     .expect("expected to find the `nested` field");
-                assert!(nested_field.is_parameter);
-                let tuple_fields = match nested_field.fields.as_ref() {
-                    Some(NestedFields::Tuple(fields)) => fields,
+                let tuple_fields = match &nested_field.kind {
+                    FieldKind::Tuple(fields) => fields,
                     _ => panic!("expected nested tuple fields"),
                 };
                 assert_eq!(tuple_fields.len(), 2);
-                assert!(!tuple_fields[0].is_parameter);
-                assert!(tuple_fields[1].is_parameter);
+                assert!(matches!(tuple_fields[0].kind, FieldKind::Metadata));
+                assert!(matches!(tuple_fields[1].kind, FieldKind::Parameter));
             }
             Data::Enum(_) => panic!("expected extracted data to be a struct"),
         }
@@ -2200,19 +2021,18 @@ mod tests {
                     .iter()
                     .find(|field| field.ident.as_ref().map(|ident| ident == "maybe").unwrap_or(false))
                     .expect("expected to find the `maybe` field");
-                assert!(maybe_field.is_parameter);
-                let option_inner = match maybe_field.fields.as_ref() {
-                    Some(NestedFields::Option(field)) => field,
+                let option_inner = match &maybe_field.kind {
+                    FieldKind::Option(field) => field,
                     _ => panic!("expected nested option fields"),
                 };
                 assert!(option_inner.use_receiver_directly);
-                let tuple_fields = match option_inner.fields.as_ref() {
-                    Some(NestedFields::Tuple(fields)) => fields,
+                let tuple_fields = match &option_inner.kind {
+                    FieldKind::Tuple(fields) => fields,
                     _ => panic!("expected nested tuple fields inside option"),
                 };
                 assert_eq!(tuple_fields.len(), 2);
-                assert!(!tuple_fields[0].is_parameter);
-                assert!(tuple_fields[1].is_parameter);
+                assert!(matches!(tuple_fields[0].kind, FieldKind::Metadata));
+                assert!(matches!(tuple_fields[1].kind, FieldKind::Parameter));
             }
             Data::Enum(_) => panic!("expected extracted data to be a struct"),
         }
@@ -2273,19 +2093,10 @@ mod tests {
 
     #[test]
     fn test_code_generator_extract_generics() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote! {
             struct Container<P: Parameter, T> {
-                parameter: P,
+                parameter: Vec<P>,
                 helper: T,
                 nested: (P, usize),
             }
@@ -2295,13 +2106,14 @@ mod tests {
         generator.extract_data(&input);
         generator.extract_generics(&input);
         let where_clause = generator.generics.where_clause.as_ref().expect("expected a where clause");
+        let clone: syn::Path = syn::parse_quote!(::std::clone::Clone);
         assert!(where_clause.predicates.iter().any(|predicate| match predicate {
             syn::WherePredicate::Type(predicate_type) => {
                 predicate_type.bounded_ty.matches_ident(&syn::parse_quote!(T))
                     && predicate_type.bounds.iter().any(|bound| {
                         matches!(
                             bound,
-                            syn::TypeParamBound::Trait(trait_bound) if trait_bound.path.is_ident("Clone"),
+                            syn::TypeParamBound::Trait(trait_bound) if trait_bound.path == clone,
                         )
                     })
             }
@@ -2326,16 +2138,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_check_for_name_conflicts() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote! {
             struct Container<'__p, __P: Parameter, __I, P: Parameter> {
                 marker: std::marker::PhantomData<(&'__p (), __P, __I, P)>,
@@ -2352,16 +2155,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_generate_assoc_types() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote!(
             struct Container<P: Parameter> {
                 parameter: P,
@@ -2373,7 +2167,7 @@ mod tests {
         generator.extract_parameter_type(&input);
         generator.extract_data(&input);
         generator.extract_generics(&input);
-        let (assoc_types, additional_types_and_impls) = generator.generate_assoc_types();
+        let (assoc_types, additional_types_and_impls) = generator.generate_assoc_types(&input.vis);
         let assoc_types = assoc_types.to_string();
         let additional_types_and_impls = additional_types_and_impls.to_string();
         assert_eq!(
@@ -2449,25 +2243,17 @@ mod tests {
                 # [automatically_derived] \
                 impl < __P : Parameter > ryft :: ParameterizedFamily < __P > for Container < ryft :: Placeholder > \
                 where __P : ryft :: Parameterized < __P , ParameterStructure = ryft :: Placeholder > , \
+                      usize : :: std :: clone :: Clone , \
                       __P : ryft :: Parameterized < __P , ParameterStructure = ryft :: Placeholder > , \
-                      usize : Clone , \
-                      Container < ryft :: Placeholder > : Clone { type To = Container < __P > ; }\
+                      usize : :: std :: clone :: Clone , \
+                      Container < ryft :: Placeholder > : :: std :: clone :: Clone { type To = Container < __P > ; }\
             "},
         );
     }
 
     #[test]
     fn test_code_generator_generate_parameter_count_function() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote!(
             struct Container<P: Parameter> {
                 parameter: P,
@@ -2484,9 +2270,9 @@ mod tests {
             indoc! {"
                 fn parameter_count (& self) -> usize { \
                     0usize \
-                        + self . parameter . parameter_count () \
+                        + < P as ryft :: Parameterized < P >> :: parameter_count (& self . parameter) \
                         + 0usize \
-                        + self . nested . 1 . parameter_count () \
+                        + < P as ryft :: Parameterized < P >> :: parameter_count (& self . nested . 1) \
                 }\
             "},
         );
@@ -2494,16 +2280,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_generate_parameter_structure_function() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote!(
             struct Container<P: Parameter> {
                 parameter: P,
@@ -2520,9 +2297,10 @@ mod tests {
             indoc! {"
                 fn parameter_structure (& self) -> Self :: To < ryft :: Placeholder > { \
                     Container { \
-                        parameter : self . parameter . parameter_structure () , \
-                        nested : (self . nested . 0 . clone () , self . nested . 1 . parameter_structure ()) , \
-                        helper : self . helper . clone () \
+                        parameter : < P as ryft :: Parameterized < P >> :: parameter_structure (& self . parameter) , \
+                        nested : (< usize as :: std :: clone :: Clone > :: clone (& self . nested . 0) , \
+                            < P as ryft :: Parameterized < P >> :: parameter_structure (& self . nested . 1) ,) , \
+                        helper : < usize as :: std :: clone :: Clone > :: clone (& self . helper) \
                     } \
                 }\
             "},
@@ -2531,16 +2309,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_generate_parameters_functions() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote!(
             struct Container<P: Parameter> {
                 parameter: P,
@@ -2556,49 +2325,53 @@ mod tests {
             generated,
             indoc! {"
                 fn parameters (& self) -> Self :: ParameterIterator < '_ , P > { \
-                    self . parameter . parameters () . chain (self . nested . 1 . parameters ()) \
+                    < P as ryft :: Parameterized < P >> :: parameters (& self . parameter) \
+                    . chain (< P as ryft :: Parameterized < P >> :: parameters (& self . nested . 1)) \
                 } \
                 fn parameters_mut (& mut self) -> Self :: ParameterIteratorMut < '_ , P > { \
-                    self . parameter . parameters_mut () . chain (self . nested . 1 . parameters_mut ()) \
+                    < P as ryft :: Parameterized < P >> :: parameters_mut (& mut self . parameter) \
+                    . chain (< P as ryft :: Parameterized < P >> :: parameters_mut (& mut self . nested . 1)) \
                 } \
                 fn into_parameters (self) -> Self :: ParameterIntoIterator < P > { \
-                    self . parameter . into_parameters () . chain (self . nested . 1 . into_parameters ()) \
+                    < P as ryft :: Parameterized < P >> :: into_parameters (self . parameter) \
+                    . chain (< P as ryft :: Parameterized < P >> :: into_parameters (self . nested . 1)) \
                 } \
                 fn named_parameters (& self) -> Self :: NamedParameterIterator < '_ , P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
-                        self . parameter . named_parameters () , \
-                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
+                        < P as ryft :: Parameterized < P >> :: named_parameters (& self . parameter) , \
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\"))\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
-                                self . nested . 1 . named_parameters () , \
-                                ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
+                                < P as ryft :: Parameterized < P >> :: named_parameters (& self . nested . 1) , \
+                                ryft :: ParameterPathSegment :: TupleIndex (1usize)\
                             ) , \
                             ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
                 } \
                 fn named_parameters_mut (& mut self) -> Self :: NamedParameterIteratorMut < '_ , P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
-                        self . parameter . named_parameters_mut () , \
-                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
+                        < P as ryft :: Parameterized < P >> :: named_parameters_mut (& mut self . parameter) , \
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\"))\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
-                                self . nested . 1 . named_parameters_mut () , \
-                                ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
+                                < P as ryft :: Parameterized < P >> :: named_parameters_mut (\
+                                    & mut self . nested . 1) , \
+                                ryft :: ParameterPathSegment :: TupleIndex (1usize)\
                             ) , \
                             ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
                 } \
                 fn into_named_parameters (self) -> Self :: NamedParameterIntoIterator < P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
-                        self . parameter . into_named_parameters () , \
-                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
+                        < P as ryft :: Parameterized < P >> :: into_named_parameters (self . parameter) , \
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\"))\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
-                                self . nested . 1 . into_named_parameters () , \
-                                ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
+                                < P as ryft :: Parameterized < P >> :: into_named_parameters (self . nested . 1) , \
+                                ryft :: ParameterPathSegment :: TupleIndex (1usize)\
                             ) , \
                             ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
@@ -2609,16 +2382,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_generate_paths_function() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
 
         // Test using a struct with parameter fields, a nested tuple, and a nested option.
         let input = syn::parse2(quote!(
@@ -2638,13 +2402,15 @@ mod tests {
                 fn paths (& self) -> :: std :: vec :: Vec < ryft :: ParameterPath > { \
                     :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
-                        self . parameter . paths () . into_iter () . map (| path | (path , ())) , \
+                        < Vec < P > as ryft :: Parameterized < P >> :: paths (& self . parameter) \
+                        . into_iter () . map (| path | (path , ())) , \
                         ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\"))\
                     ) . map (| (path , _) | path) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                         :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                         . chain (ryft :: PathPrefixedParameterIterator :: new (\
-                            self . nested . 1 . paths () . into_iter () . map (| path | (path , ())) , \
+                            < P as ryft :: Parameterized < P >> :: paths (& self . nested . 1) \
+                            . into_iter () . map (| path | (path , ())) , \
                             ryft :: ParameterPathSegment :: TupleIndex (1usize)\
                         ) . map (| (path , _) | path)) \
                         . collect :: < :: std :: vec :: Vec < _ >> () \
@@ -2656,7 +2422,8 @@ mod tests {
                             || :: std :: vec ! [ryft :: ParameterPath :: root ()] , \
                             | value | :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                             . chain (ryft :: PathPrefixedParameterIterator :: new (\
-                                value . paths () . into_iter () . map (| path | (path , ())) , \
+                                < P as ryft :: Parameterized < P >> :: paths (& value) \
+                                . into_iter () . map (| path | (path , ())) , \
                                 ryft :: ParameterPathSegment :: TupleIndex (0usize)\
                             ) . map (| (path , _) | path)) \
                             . collect :: < :: std :: vec :: Vec < _ >> () ,\
@@ -2712,12 +2479,13 @@ mod tests {
                             . into_iter () . map (| path | (path , ())) , \
                             ryft :: ParameterPathSegment :: Variant (:: std :: borrow :: Cow :: Borrowed (\"Data\"))\
                         ) . map (| (path , _) | path)) . collect () , \
-                        Container :: Parameter { value , } => \
+                        Container :: Parameter { value : field_0 , } => \
                         :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                         . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                             . chain (ryft :: PathPrefixedParameterIterator :: new (\
-                                value . paths () . into_iter () . map (| path | (path , ())) , \
+                                < P as ryft :: Parameterized < P >> :: paths (& field_0) \
+                                . into_iter () . map (| path | (path , ())) , \
                                 ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"value\"))\
                             ) . map (| (path , _) | path)) \
                             . collect :: < :: std :: vec :: Vec < _ >> () \
@@ -2734,16 +2502,7 @@ mod tests {
 
     #[test]
     fn test_code_generator_generate_from_parameters_with_remainder() {
-        let mut generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            generics: syn::Generics::default(),
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
-        };
+        let mut generator = ParameterizedCodeGenerator::default();
         let input = syn::parse2(quote!(
             struct Container<P: Parameter> {
                 parameter: P,
@@ -2783,7 +2542,7 @@ mod tests {
                                     ryft :: ParameterError :: MissingParameters { paths , .. } => \
                                         ryft :: ParameterError :: MissingParameters { expected_count , paths } , \
                                     error => error , \
-                                }) ?) , \
+                                }) ? ,) , \
                         helper : structure . helper \
                     }) \
                 }\
@@ -2794,11 +2553,6 @@ mod tests {
     #[test]
     fn test_code_generator_generics_for_fields() {
         let generator = ParameterizedCodeGenerator {
-            ryft_crate: DEFAULT_RYFT_CRATE.into(),
-            macro_parameter_lifetime: DEFAULT_MACRO_PARAMETER_LIFETIME.into(),
-            macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
-            macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
-            parameter_type: DEFAULT_PARAMETER_TYPE.into(),
             generics: syn::parse2::<syn::DeriveInput>(quote!(
                 struct Dummy<P, U, V>
                 where
@@ -2808,15 +2562,13 @@ mod tests {
             ))
             .expect("failed to parse generics")
             .generics,
-            data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
-            errors: Vec::new(),
+            ..ParameterizedCodeGenerator::default()
         };
         let generics = generator.generics_for_fields([&Field {
-            is_parameter: true,
+            kind: FieldKind::Parameter,
             index: 0,
             ident: Some(syn::parse_quote!(value)),
             ty: syn::parse_quote!(P),
-            fields: None,
             use_receiver_directly: false,
         }]);
         let rendered_generics = generics.to_token_stream().to_string();
@@ -2833,30 +2585,27 @@ mod tests {
     fn test_field_member() {
         let receiver = quote!(self);
         let named_field = Field {
-            is_parameter: false,
+            kind: FieldKind::Metadata,
             index: 0,
             ident: Some(syn::parse_quote!(weight)),
             ty: syn::parse_quote!(usize),
-            fields: None,
             use_receiver_directly: false,
         };
         let unnamed_field = Field {
-            is_parameter: false,
+            kind: FieldKind::Metadata,
             index: 1,
             ident: None,
             ty: syn::parse_quote!(usize),
-            fields: None,
             use_receiver_directly: false,
         };
         let receiver_field = Field {
-            is_parameter: true,
+            kind: FieldKind::Parameter,
             index: 0,
             ident: None,
             ty: syn::parse_quote!(usize),
-            fields: None,
             use_receiver_directly: true,
         };
-        assert_eq!(named_field.member(None).to_string(), "weight");
+        assert_eq!(named_field.pattern().to_string(), "weight : field_0");
         assert_eq!(named_field.member(Some(&receiver)).to_string(), "self . weight");
         assert_eq!(unnamed_field.member(None).to_string(), "field_1");
         assert_eq!(unnamed_field.member(Some(&receiver)).to_string(), "self . 1");

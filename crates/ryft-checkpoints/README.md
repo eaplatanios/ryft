@@ -20,8 +20,8 @@ trait from [`ryft-core`][ryft-core] for structures of arrays.
 - [Save one checkpoint](#example) or [save by step](#saving-by-step).
 - [Run in the background](#saving-and-loading-in-the-background), [group named values](#saving-and-loading-named-values)
   or [save in stages and edit a checkpoint](#saving-in-stages-and-editing-a-checkpoint).
-- [Choose a storage backend](#choosing-storage-and-placement), [configure Zarr](#choosing-a-zarr-layout)
-  and [measure and limit memory use](#limiting-and-measuring-transfers).
+- [Choose storage](#choosing-storage-and-placement), [write indexed safetensors](#writing-indexed-safetensors),
+  [configure Zarr](#choosing-a-zarr-layout) and [limit memory use](#limiting-and-measuring-transfers).
 - [Save sharded arrays](#saving-sharded-arrays), [restore on a different mesh](#restoring-sharded-arrays)
   or [resize arrays](#changing-shapes-and-placement).
 - [Handle preemption](#preemption-and-restart) or [recover between durable saves](#recovering-between-durable-saves).
@@ -95,11 +95,11 @@ Use a separate directory for each run because retention also applies to previous
 `SaveOptions::with_force(true)`, the step must exceed the latest saved step. Forcing a save bypasses only the policy.
 
 This program changes the bias of the [example layer](#example) at each step. The default policy saves every new step.
-`LatestN` keeps the latest two. `map_parameters` builds the structure for loading from the layer itself.
+`LatestN` keeps the latest two. `layer.parameter_types()` keeps each array's layout and sharding.
 
 ```rust
 use ryft::checkpoints::{Checkpointer, CheckpointerOptions, Context, LatestN, SaveOptions};
-use ryft::{Array, Parameterized, Typed};
+use ryft::{Array, Parameterized};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let steps = checkpointer.checkpoints().iter().map(|entry| entry.step()).collect::<Vec<_>>();
     assert_eq!(steps, [2, 3]);
 
-    let structure = layer.clone().map_parameters(|array: Array| array.r#type().into_owned())?;
+    let structure = layer.parameter_types()?;
     assert_eq!(checkpointer.load(Some(2), structure.clone())?.1, Array::scalar(1.0f32)?);
     assert_eq!(checkpointer.load(None, structure)?, layer);
     Ok(())
@@ -179,8 +179,11 @@ mapping happens first. Changing shape is opt-in. Ryft requires a scalar in the d
 whose shape changes. If the saved table holds `BF16` values, also enable `with_data_type_conversion(true)`. The fill
 remains `F32`.
 
-For changes that require computation, use an `Importer`. For example, an importer can split a combined projection, read
-weights from two sources or initialize a layer that has no saved parameters.
+For a mixed-precision model, use `with_shape_adjustment_fn` to choose a scalar from the parameter path and requested
+array type. Return `None` for parameters that must keep their stored shape.
+
+For changes that require computation, use an `Importer`. For example, an importer can split a combined projection,
+read weights from two sources or initialize a layer that has no saved parameters.
 
 ## Saving and Loading in the Background
 
@@ -206,34 +209,45 @@ A worker can outlive its caller, so values sent to or from the worker must be `S
 handlers support background saves and loads. `XlaArrayHandler` keeps a clone of the session handle. The worker uses the
 same XLA client and compilation cache.
 
+Use `checkpointer.save_async_with(step, options, || Ok(state.clone()))?` to clone the state only when the checkpointer
+accepts the step. The closure runs on the caller's thread after the previous save succeeds and Ryft checks the
+destination. If any writer fails to prepare its state, the whole group abandons that save.
+
 If you pass `state.clone()` to `save_async`, the XLA arrays share their device buffers with the worker. A training step
 can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
 memory usage.
 
-To release selected device buffers before submitting a save, stage a clone with the context's `XlaArrayHandler`. This
-excerpt assumes a context like the one in [Changing Shapes and Placement](#changing-shapes-and-placement), an XLA
-training state, a fresh `destination` path and an application function `will_donate` that selects parameters for the
-next update.
+For a managed XLA save, borrow the training state and give higher scores to parameters you want to donate first.
+This excerpt uses the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement) and a function
+`will_donate` that selects parameters for the next update.
 
 ```rust
 use ryft::checkpoints::SaveOptions;
 
-let arrays = context.handler().parameter_handler();
-let snapshot = arrays.stage_for_save(state.clone(), context.memory_limits(), |path, _| {
-    if will_donate(path) { 1 } else { 0 }
+let started = checkpointer.save_staged_async(step, &state, SaveOptions::new(), |path, _| {
+    usize::from(will_donate(path))
 })?;
-let mut response = context.save_async(&destination, snapshot, SaveOptions::new())?;
 
-// Start the next update here. Check that the save succeeded before using the checkpoint.
-response.result(None)?;
+// Start the next update here. Collect any background error before using the checkpoint.
+if started {
+    checkpointer.wait()?;
+}
 ```
 
-Staging blocks the caller while it copies the selected parameters to host memory. Higher scores go first and zero skips
-the parameter. Each parameter's local shards must fit the handler's transfer size. Together, the staged copies must fit
-the configured write and transfer limits. They belong to the returned snapshot and stay live through the save.
-Parameters that do not fit or have no supported host placement keep sharing their device buffers. Staging happens before
-distributed assignment, so it can copy replicas that the save would otherwise skip.
+Every writer offers the same step with `save_staged_async`. A skipped step does no staging. For an accepted step, the
+callers agree on tile ownership before downloading data. Each caller copies only its assigned pieces, even when several
+devices hold the same values. Ties follow parameter order. A zero score leaves that parameter's downloads to the worker.
+
+Retained host tiles share up to half of a finite write budget across saves. The rest stays available for downloads,
+encoding and storage. For example, with a 64 MiB write limit, up to 32 MiB can stay staged while the worker writes.
+The transfer limit applies to each download and can be smaller than a tile. Allow enough working space for the format,
+including complete arrays if the format assembles them in memory. With an unlimited write budget, all selected tiles
+can stay in host memory. The worker shares device buffers for parameters whose local tiles could not be staged.
+
+For a standalone `context.save_async`, `XlaArrayHandler::stage_for_save` creates a caller-owned snapshot that preserves
+the local replicas and sharding. Each selected parameter must fit in one transfer and have a supported host placement.
+Budget separately for that snapshot because the helper releases its reservations when it returns.
 
 `XlaArrayHandler::with_pinned_staging(true)` requests pinned host memory. During a streamed save, Ryft reuses one
 download buffer per tile and falls back to ordinary host memory if the device cannot register it for direct access. Even
@@ -288,7 +302,7 @@ assert_eq!(config["width"], 2);
 assert_eq!(restored.1, Array::scalar(0.5f32)?);
 ```
 
-A grouped load accepts up to twelve requests and returns a tuple in request order. To read just the configuration before
+A tuple groups up to twelve requests and returns values in request order. To read just the configuration before
 building the model, call `context.load_checkpointables(&path, (("config", JsonHandler::default(), ()),))?`. Then pass
 the model structure to `context.load` or `context.load_async`. An empty request tuple `()` checks only finalization and
 readability of the checkpoint record. With a `Checkpointer`, supply a step number for saves and `Some(step)` or `None`
@@ -298,6 +312,60 @@ For a shared batch number alone, use `Context::new(JsonHandler::default())`. Sav
 `serde_json::json!({"next_batch": 42})` or another value that implements `serde::Serialize`. Load with
 `context.load(&path, ())?` to get a `serde_json::Value`. To name this entry `loader` instead of `state`, use
 `Context::without_handler()` and supply a JSON handler in `save_checkpointables`.
+
+### Deriving a Mixed Checkpoint
+
+When the same fields travel together at every step, derive `Checkpointable` to declare their names and handlers once.
+For example, suppose you already have a `Model<P>` and an `Optimizer<P>` that implement `Parameterized<P>`, and a
+`Loader` that implements `StatefulCheckpointable`. The following excerpts save them alongside a step number.
+
+```rust
+use ryft::{Checkpointable, Parameter, Parameterized};
+
+#[derive(Checkpointable)]
+struct TrainingState<P: Parameter> {
+    #[checkpoint(name = "state")]
+    model: Model<P>,
+
+    optimizer: Optimizer<P>,
+
+    #[checkpoint(json)]
+    step: u64,
+
+    #[checkpoint(stateful, per_process)]
+    loader: Loader,
+}
+```
+
+Each field uses its Rust name unless you supply `name`. Keeping the model under `state` lets an inference job continue
+to load just the model with `context.load`. The model and optimizer each use the context's default handler. The JSON
+field must support Serde serialization and owned deserialization. Use `#[checkpoint(stateful)]` without `per_process`
+for a shared cursor.
+
+```rust
+let model = state.model.parameter_types()?;
+let optimizer = state.optimizer.parameter_types()?;
+context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new())?;
+
+let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+let restored = context.load_checkpointables(&path, request)?;
+assert_eq!(restored.step, state.step);
+```
+
+Pass non-JSON inputs in declaration order. Supply an initialized `loader` with the dataset and connections to
+keep. The request takes ownership of it and returns it as `restored.loader` with the saved cursor. Ryft validates all
+names against one checkpoint generation and restores stateful fields last. If a loader fails, earlier external effects
+cannot be undone. Use manual requests to restore into a borrowed loader.
+
+For background work, pass `state.into_checkpointables(&context)` to `save_checkpointables_async` and the same kind of
+request to `load_checkpointables_async`. The values and handlers that move to a worker must be `Send` and `'static`.
+With a `Checkpointer`, build the entries and requests with `checkpointer.context()` and supply a step in place of the
+path. The generated functions clone the default handler when they need it. Use `Context::without_handler()` when
+every field has an explicit handler.
+
+If you depend on `ryft-checkpoints` directly, import `ryft_checkpoints::Checkpointable` and place
+`#[checkpoint(crate = "ryft_checkpoints")]` below the derive. For a renamed `ryft` facade, use
+`#[ryft(crate = "my_ryft")]` instead.
 
 ### Inspecting Metadata
 
@@ -373,9 +441,9 @@ on file systems that treat them as equivalent.
 
 Ryft records completed contributions in a manifest. Before publication, the primary checks the file names and sizes of
 each whole entry. This catches missing or truncated files. A change that preserves the file size can go undetected. For
-parameter subtrees, the primary checks the saved arrays and streams the parts into one safetensors file or writes the
-final Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization
-hook after publication.
+parameter subtrees, the primary checks the saved arrays and streams the parts into the selected safetensors files or
+Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization hook
+after publication.
 
 Choose a fresh attempt identifier for each session. All writers must use the same identifier and perform the same
 changes in order. You can correct a rejected name before writing. If a write fails, call `abort`. If `finalize` fails,
@@ -398,12 +466,20 @@ unique name for the storage root, excluding any key prefix. Include the endpoint
 compares identifiers literally. Without a shared handle or matching identifiers, it cannot detect a destination nested
 inside the source across clients.
 
-Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local lock or with a
-conditional object-store update. Local replacement reserves names ending in `.ryft-pending`. A later writer removes any
-leftover staging file under the same lock. If another editor publishes first, the stale edit fails. One grouped read
-uses one generation throughout. Separate calls can see different generations. Use Ryft's loading functions or
-`PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original `state` directory
-under the checkpoint root can still hold the previous values.
+Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local file lock or
+with a conditional object-store update. If another editor publishes first, the stale edit fails.
+
+On local and shared mounts, each writer needs permission to create and reopen a writable sibling ending in `.ryft-lock`.
+The mount must support atomic replacement and honor exclusive file locks across all writers. Stop writers using the
+older directory-lock protocol before upgrading. The two protocols cannot coordinate with each other.
+
+Closing the handle or exiting the process releases the lock. Leave the empty lock file in place between writes so all
+writers lock the same file. A later writer can reclaim a partial `.ryft-pending` file under that lock. Ryft reserves
+both suffixes for checkpoint storage. Removing the checkpoint also removes its lock files.
+
+One grouped read uses one generation throughout. Separate calls can see different generations. Use Ryft's loading
+functions or `PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original
+`state` directory under the checkpoint root can still hold the previous values.
 
 Old generations and failed edits can occupy as much space as a full checkpoint each. Stop editors and wait for
 independent readers before calling `context.cleanup_generations(&path)?`. For a managed step, call
@@ -427,9 +503,9 @@ For a model, `ParameterizedHandler::new(parameter_handler, format)` pairs a `Par
 and from host arrays with an `ArrayFormat` that stores those arrays. Pass the resulting handler to `Context::new`.
 
 With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFormat` and the local file system. The
-`ryft-checkpoints` crate enables only `safetensors` by default and depends on just one Ryft crate, `ryft-core`.
+`ryft-checkpoints` crate enables only `safetensors` by default and uses `ryft-core` and `ryft-macros`.
 
-- `safetensors` writes one file per structure. Without this feature, choose a format explicitly with
+- `safetensors` supports one file per structure or indexed shards. Without this feature, choose a format explicitly with
   `ParameterizedHandler::new`. You can still use `JsonHandler`, `StatefulHandler` and `Context::without_handler()` with
   all optional features disabled.
 - `xla` adds [`ryft-pjrt`][ryft-pjrt] and [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh.
@@ -455,6 +531,23 @@ Readers recognize both modes. By default the destination must be absent. Overwri
 before writing its replacement, so a failed save can leave neither version available. Use a fresh path if you need the
 old checkpoint until the new one succeeds.
 
+Local paths use `LocalFileSynchronization::Files` by default. This synchronizes completed files, but a crash can still
+lose the rename that publishes a checkpoint. To synchronize directory entries too, use a configured file system.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{CheckpointPath, LocalFileSynchronization, LocalFileSystem};
+
+let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+let path = CheckpointPath::new(Arc::new(filesystem), "checkpoints/100");
+```
+
+Directory synchronization requires Unix and support from the underlying file system. A failure may leave a visible
+checkpoint. Check `path.is_checkpoint_finalized()?` before retrying. On Apple platforms, Ryft uses `fsync`, which can
+leave data in the drive cache. For disposable snapshots, `LocalFileSynchronization::None` skips synchronization while
+retaining buffered writes, locks and atomic publication. A crash can then lose file contents too.
+
 When you delete a checkpoint, Ryft removes its commit marker and `_CHECKPOINT_METADATA` before deleting the arrays. On
 an object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
 directory copies several objects at once and deletes the originals only after every copy succeeds.
@@ -472,6 +565,38 @@ Ryft reads the requested ranges directly. Leave the allowance at zero for sparse
 When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
 batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into` also
 accepts iterators that borrow data local to the calling thread.
+
+## Writing Indexed Safetensors
+
+Use `IndexedSafetensorsFormat` to split a structure across files or let several processes upload final objects in
+parallel. The default `SafetensorsFormat` still writes a single `parameters.safetensors` file.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{Context, HostArrayHandler, IndexedSafetensorsFormat, ParameterizedHandler};
+
+let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1 << 30);
+let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
+```
+
+The example targets 1 GiB per file. The default is 5,000,000,000 bytes. Only array bytes count toward the target. Each
+writer packs its arrays in order and starts a new file when the next array would exceed the target. A single oversized
+array can share its file with empty arrays. Writers pack empty arrays alongside payloads when possible. If all arrays
+are empty, one writer creates a single file. The target controls file size independently of transfer and memory limits.
+
+For a save with two files, the `state` directory contains `model-00001-of-00002.safetensors`,
+`model-00002-of-00002.safetensors` and `model.safetensors.index.json` alongside Ryft's `_METADATA`. The index maps each
+parameter name to its file in `weight_map` and records the combined payload size in `metadata.total_size`. The names are
+the same Ryft parameter paths used in a single-file save. Load with an `IndexedSafetensorsFormat` handler, or open the
+index directly with `IndexedSafetensorsCheckpoint`. Readers can use a different size target.
+
+For [distributed XLA saves](#saving-sharded-arrays), replace `HostArrayHandler` with the XLA handler. A writer streams a
+complete array directly when its tiles already cover the array in row-major order. Several local row slices can qualify.
+Column slices that require interleaving and arrays split across writers use temporary tiles. Participants take turns
+assembling these arrays in bounded reads. Each participant writes its own final files, and the primary writes the index
+once every participant reports success. The usual checkpoint publication step still determines when readers can load the
+checkpoint.
 
 ## Choosing a Zarr Layout
 
@@ -554,7 +679,8 @@ one upload under the fixed limits still uses one upload, even if the adaptive ta
 If you write a custom handler, manage its buffers and derive file paths from the directory Ryft gives you. These paths
 share its `CheckpointOperationContext`, so transfers on helper threads count toward the same report. Between chunks,
 call `directory.context().validate_not_canceled()?`. Join any helpers before returning. Starting a separate save or load
-inside the handler gives it its own report and cancellation decision, even on the same thread.
+inside the handler gives it its own report and cancellation decision, even on the same thread. Use
+`CheckpointError::custom(error)` to preserve a typed failure. Recover it with `error.downcast_custom::<E>()`.
 
 Run the [timing example][timing] from the workspace root to compare local safetensors and Zarr transfers.
 
@@ -602,6 +728,72 @@ limit allows only two because each element needs eight bytes of input and four b
 
 If either the stored or converted shard exceeds the upload size limit, loading requires dense row-major device storage
 and a PJRT plugin that supports partial uploads.
+
+### Sharing Reads Across Processes
+
+When several hosts need the same slices from an object store, use the shared context from
+[Saving Sharded Arrays](#saving-sharded-arrays) and call the following on every participant.
+Import `ryft::Parameterized` to derive the requested types from your state.
+
+```rust
+let restored = context.load_and_broadcast(&path, state.parameter_types()?)?;
+```
+
+With a `Checkpointer`, call `checkpointer.load_and_broadcast(None, state.parameter_types()?)?` for the latest step or
+pass `Some(step)`. Each participant waits for pending changes and checks that all selected the same checkpoint. The
+background variant, `checkpointer.load_and_broadcast_async`, keeps the checkpoint in use until the worker finishes.
+
+To restore several entries together, pass the same requests you would give to `load_checkpointables`. For example,
+the [derived training state](#deriving-a-mixed-checkpoint) can restore its model and optimizer on XLA devices while
+each process resumes its own data loader.
+
+```rust
+let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+let restored = context.load_checkpointables_and_broadcast(&path, request)?;
+```
+
+A tuple can restore just the entries you need. Here the model was saved under `state` and the counter under `step`.
+
+```rust
+use ryft::checkpoints::JsonHandler;
+
+let requests = (("state", context.handler(), model), ("step", JsonHandler::default(), ()));
+let (weights, step) = context.load_checkpointables_and_broadcast(&path, requests)?;
+```
+
+With the `xla` feature, both `Context` and `Checkpointer` provide `load_checkpointables_and_broadcast` and
+`load_checkpointables_and_broadcast_async`. For background loads, move owned handlers into the tuple. With a
+`Checkpointer`, pass a step or `None` in place of the path. Use the same names, order and handlers on every process.
+Ryft checks the entire list against one generation before loading any entry.
+
+Reader assignments carry across all XLA entries. The primary reads each requested JSON file and sends its bytes in
+chunks of at most 1 MiB. Every process decodes the file locally. Host arrays and stateful objects load independently
+on each process. Use `StatefulHandler::per_process` with the current process settings for a partitioned cursor.
+A failure stops the group at the next agreement. Changes already made to a mutable object cannot be undone.
+
+Each process opens the metadata. Ryft assigns each destination slice to the participant holding a replica with the
+fewest converted bytes assigned so far, breaking ties in mesh order. For example, two processes restoring a replicated
+model take turns reading equal-sized parameters. The totals reset on each load. Different slices may still touch the
+same compressed storage chunk.
+
+Participants must agree on the checkpoint generation, parameter order, types, fills, mesh and shardings. They use the
+smallest supported chunk size across the group. A process outside the selected subset makes no calls and receives no
+buffers. Use a shared primary even if a different process will read the data.
+
+On accelerators, only the source device receives a host upload for a slice shared across processes. XLA broadcasts
+the typed shard to its replicas and the restored array uses the output buffers directly. Allow device space for both
+the input and output of the current broadcast. Receivers allocate temporary input buffers on the device without
+uploading data to them. Local-only replicas share a host chunk. Host memory uses the same transfer budget as an
+ordinary load.
+
+Distributed CPU clients lack a common compilation topology, so the barrier exchanges up to 1 MiB per round before
+upload. For replicated chunks, allow space for ten copies for CPU exchange buffers and encoding. Ordinary `context.load`
+avoids these transfers and coordination costs and works well when processes read disjoint slices.
+
+For a background restore, use `context.load_and_broadcast_async` and wait for `response.result(None)?` on every
+participant before starting another collective restore. Cancellation takes effect at the next agreement. A barrier
+timeout cannot interrupt an active device collective. If a process crashes during one, restart the distributed job
+with a fresh attempt identifier.
 
 ## Saving Sharded Arrays
 
@@ -678,8 +870,9 @@ object per row to align every boundary. An explicit [Zarr layout](#choosing-a-za
 
 Each compressed chunk or indexed storage shard needs one writer, even on a shared mount. When a tile covers whole
 objects in write order, its owner can write them directly. Otherwise the processes stage just that array and divide its
-objects among them. For safetensors on object stores, the processes stage all arrays and the primary streams the single
-output file. Allow space for one extra copy of staged arrays until the primary removes the tiles.
+objects among them. With single-file safetensors on object stores, the processes stage all arrays and the primary
+streams the output file. [Indexed safetensors](#writing-indexed-safetensors) let several writers upload final files
+directly. Allow space for one extra copy of staged arrays until the primary removes the tiles.
 
 On a single process, Ryft copies one whole array at a time when every array fits the transfer size, downloads have no
 shared limit and pinned staging is off. Otherwise, the same tile streaming rules apply as for a distributed save. A
@@ -703,12 +896,8 @@ use ryft::checkpoints::{
 };
 
 let signal = PreemptionSignal::new();
-let options = CheckpointerOptions::new()
-    .with_save_decision_policy(AnySavePolicy::new(vec![
-        Box::new(FixedIntervalPolicy::new(100)?),
-        Box::new(PreemptionCheckpointingPolicy),
-    ]))
-    .with_preemption_signal(signal.clone());
+let policy = AnySavePolicy::default().with(FixedIntervalPolicy::new(100)?).with(PreemptionCheckpointingPolicy);
+let options = CheckpointerOptions::new().with_save_decision_policy(policy).with_preemption_signal(signal.clone());
 ```
 
 Pass these options to `Checkpointer::new`. When the scheduler calls `signal.notify()`, the next new step can be saved
@@ -776,17 +965,19 @@ let durable = CheckpointerOptions::new()
 let mut writer = MultiTierCheckpointer::new("/mnt/durable", Context::default(), durable, snapshots)?;
 ```
 
-Give all participants access to the same durable root and the same ordered list of at least two shared mounts. Each
-mount must support conditional writes for snapshot announcements. The durable root needs only the usual checkpoint
+Call `writer.close()?` on every participant at shutdown to wait for pending work and report any final errors.
+
+Give all participants access to the same durable root and the same ordered list of at least two stores. Each
+store must support conditional writes for snapshot announcements. The durable root needs only the usual checkpoint
 publication operations. Keep the run directories separate and reserve them for one writer group. Choose independent
-failure domains. Two directories on one disk cannot protect against losing that disk. Use three mounts to tolerate
+failure domains. Two directories on one disk cannot protect against losing that disk. Use three stores to tolerate
 losing two nodes.
 
-Offer every step to `writer.save(step, &state, &options)?` or use `save_checkpointables` for [named
-values](#saving-and-loading-named-values). All processes write their assigned tiles and loader state to the first mount.
-The primary computes SHA-256 digests while copying files to the first peer and checks logical array ranges on the
+Offer every step to `writer.save(step, &state, &options)?` or use `save_checkpointables` for
+[named values](#saving-and-loading-named-values). All processes write their assigned tiles and loader state to the first
+store. The primary computes SHA-256 digests while copying files to the first peer and checks logical array ranges on the
 source. It reads each peer's files back independently and compares their paths, sizes and digests with the source
-inventory. Only then does it publish the same `_SNAPSHOT` manifest on every mount.
+inventory. Only then does it publish the same `_SNAPSHOT` manifest on every store.
 
 Ryft reserves the name `_SNAPSHOT` and limits the manifest to 100,000,000 bytes. Each handler must write at least one
 file per entry, keep all files within that entry and leave them unchanged after publication.
@@ -797,12 +988,12 @@ The result of a save tells you which copies are ready.
 |---|---|
 | `Skipped` | Neither tier saved the step. |
 | `Saving` | A worker took ownership of the state. Neither tier has confirmed publication. |
-| `Replicating` | All writers finished the first mount. A worker is copying and verifying the snapshot. |
+| `Replicating` | All writers finished the first store. A worker is copying and verifying the snapshot. |
 | `Local` | All local copies are ready. The durable policy declined the step. |
 | `Promoting` | The local copies are ready. Call `writer.wait()?` to confirm the durable commit. |
 | `Durable` | A direct durable save committed without a local snapshot, including a forced save between snapshots. |
 
-Allow room for retained snapshots and their replacement. The first mount needs space for one new checkpoint before Ryft
+Allow room for retained snapshots and their replacement. The first store needs space for one new checkpoint before Ryft
 knows its size. If local space runs out, replication times out or a peer's files differ from the expected inventory
 before publication, a step accepted by the durable policy can still be saved directly. Handlers must support saving the
 same value again. Use `SnapshotOptions::with_timeout` to change the one-minute replication deadline. Ryft checks between
@@ -815,12 +1006,54 @@ coverage, because the inventory now comes from storage.
 
 Ryft runs one worker at a time. The next accepted save waits for it before it can replace local copies. All processes
 must use the same form of save for each step. To overlap saves with training across processes, use a barrier that
-supports concurrent exchanges on different keys. Shared writers wait for a pending durable save before deciding whether
-to skip the next step.
+supports concurrent exchanges on different keys. Between local snapshots, the primary can decline an offer while its
+durable worker runs. A new local snapshot always waits for the previous worker.
+
+### Replicating Across Node-Local Disks
+
+If each node has private NVMe storage, run an S3-compatible service on each node backed by that node's disk. Each
+service needs its own bucket on independent storage. Two addresses for the same bucket would lose both copies if that
+bucket failed. Keep the durable root on separate storage that survives loss of either node.
+
+Give every process access to both services over the job's private network. Use TLS, restrict access to the job and
+supply credentials through the environment. Allow listing, reading ranges, writing, deleting and completing or aborting
+multipart uploads under the run prefix. Require consistent reads and listings after writes and conditional creation
+that rejects an existing key. Keep the services running across worker restarts and disable expiry of active snapshots.
+
+Enable `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on each server.
+Replace the two mounts in [the schedule example](#choosing-the-two-schedules) with the following paths. Use the same
+server order, bucket and prefix on every process. Set the storage identifier to the endpoint and bucket so independent
+clients of one bucket agree on its identity.
+
+```rust
+use std::sync::Arc;
+
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+
+use ryft::checkpoints::{CheckpointPath, ObjectStoreFileSystem};
+
+fn node(endpoint: &str) -> Result<CheckpointPath, Box<dyn std::error::Error>> {
+    let store = AmazonS3Builder::from_env()
+        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+        .with_bucket_name("snapshots")
+        .build()?;
+    let filesystem = ObjectStoreFileSystem::new(Arc::new(store))?
+        .with_storage_id(format!("{endpoint}/snapshots"));
+    Ok(CheckpointPath::new(Arc::new(filesystem), "training"))
+}
+
+let nodes = [("a", node("https://node-a:9000")?), ("b", node("https://node-b:9000")?)];
+```
+
+All writers send their assigned data to the first server. The primary reads that copy, streams it to the second
+server and reads the second copy back for verification. Place the primary near the first server and budget for the
+return traffic. During [recovery](#restarting-from-a-surviving-copy), each participant reads a complete copy for
+verification before loading its state. Replace a failed server with an empty store and keep the surviving prefix
+unchanged. Ryft opens the stores you supply. Your launcher starts the services and manages their lifetime.
 
 ### Overlapping Local Replication With Training
 
-By default `save` waits for all local copies. To resume training after writing the first mount, add
+By default `save` waits for all local copies. To resume training after writing the first store, add
 `.with_async_replication(true)` to the `SnapshotOptions` above. The worker reads files, so the next update can reuse or
 donate device buffers. Steps that both tiers skip can proceed while local replication runs.
 
@@ -831,7 +1064,8 @@ save directly to durable storage. After local success the worker promotes step 2
 After `Replicating`, call `writer.wait_for_replication()?` to collect `Some(SaveOutcome::Local)` or
 `Some(SaveOutcome::Skipped)`. It returns `None` when no local result remains. Use `writer.is_replication_in_progress()`
 to poll first. If you only need errors, `writer.check_for_errors()?` collects finished work without blocking on a
-running worker. Call `writer.wait()?` before shutdown to collect any remaining errors. Dropping the writer waits but
+running worker. If an error is still pending on any writer, the next accepted save or recovery reports it on every
+participant. Call `writer.wait()?` before shutdown to collect any remaining errors. Dropping the writer waits but
 discards the result.
 
 Cancellation on any writer before its local publication vote prevents announcement. Canceling promotion before the
@@ -843,7 +1077,7 @@ four after losing one node.
 ### Saving Owned State in the Background
 
 Use `save_async` when training can give the worker its own copy of the state. At step 20 the worker writes the first
-mount, verifies the replicas and promotes the snapshot. If a disk fills up or replication times out, the worker can
+store, verifies the replicas and promotes the snapshot. If a disk fills up or replication times out, the worker can
 still save the original values directly to durable storage. This works with the default `SnapshotOptions`.
 
 ```rust
@@ -869,7 +1103,7 @@ both tiers. Canceling after the local vote can still stop the durable write.
 ### Restarting From a Surviving Copy
 
 Stop all old writers. Reopen the run with a fresh [attempt identifier](#preemption-and-restart) and replace failed
-mounts with empty ones. Keep the surviving mounts. The durable root must be reachable so Ryft can discover its latest
+stores with empty ones. Keep the surviving stores. The durable root must be reachable so Ryft can discover its latest
 steps even when local copies survive.
 
 Call `writer.recover()?` on every participant. For a fresh run it returns `None`. Otherwise the participants try the

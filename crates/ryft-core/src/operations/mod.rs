@@ -45,11 +45,12 @@ pub mod tagging;
 pub mod trigonometric;
 
 pub use arithmetic::{
-    ABS_OPERATION_NAME, ADD_OPERATION_NAME, Abs, AbsOperation, Add, AddOperation, ArithmeticOperations,
-    DIV_OPERATION_NAME, Div, DivOperation, MUL_OPERATION_NAME, Mul, MulOperation, NEG_OPERATION_NAME, Neg,
-    NegOperation, POW_OPERATION_NAME, Pow, PowOperation, REM_OPERATION_NAME, RSQRT_OPERATION_NAME, Rem, RemOperation,
-    Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME, SIGN_OPERATION_NAME, SQRT_OPERATION_NAME, SUB_OPERATION_NAME,
-    SaturatingSub, SaturatingSubOperation, Sign, SignOperation, Sqrt, SqrtOperation, Sub, SubOperation,
+    ABS_OPERATION_NAME, ADD_OPERATION_NAME, Abs, AbsOperation, Add, AddOperation, ArithmeticOperand,
+    ArithmeticOperations, DIV_OPERATION_NAME, Div, DivOperation, MUL_OPERATION_NAME, Mul, MulOperation,
+    NEG_OPERATION_NAME, Neg, NegOperation, POW_OPERATION_NAME, Pow, PowOperation, REM_OPERATION_NAME,
+    RSQRT_OPERATION_NAME, Rem, RemOperation, Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME, SIGN_OPERATION_NAME,
+    SQRT_OPERATION_NAME, SUB_OPERATION_NAME, SaturatingSub, SaturatingSubOperation, ScalarOperand, Sign, SignOperation,
+    Sqrt, SqrtOperation, Sub, SubOperation,
 };
 pub use assertions::{
     ASSERT_OPERATION_NAME, ArrayAssertionBatchingPolicy, Assert, AssertOperation, AssertionError, AssertionFailure,
@@ -127,7 +128,7 @@ pub use dimensions::{
     DIMENSION_MUL_OPERATION_NAME, DIMENSION_POW_OPERATION_NAME, DIMENSION_REM_OPERATION_NAME,
     DIMENSION_SIZE_OPERATION_NAME, DIMENSION_SUB_OPERATION_NAME, DIMENSION_TO_SCALAR_OPERATION_NAME,
     DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionMax, DimensionMaxOperation, DimensionMin, DimensionMinOperation,
+    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
     DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation,
 };
@@ -149,8 +150,8 @@ pub use exponential::{
     Log, LogAddExp, LogAddExpOperation, LogOperation, Logistic, LogisticOperation,
 };
 pub use extrema::{
-    CLAMP_OPERATION_NAME, Clamp, ClampOperation, ExtremaOperations, MAX_OPERATION_NAME, MIN_OPERATION_NAME, Max,
-    MaxOperation, Min, MinOperation,
+    CLAMP_OPERATION_NAME, Clamp, ClampOperation, ExtremaOperations, MAX_OPERATION_NAME, MIN_OPERATION_NAME,
+    MaxOperation, Maximum, MinOperation, Minimum,
 };
 pub use logical::{
     AND_OPERATION_NAME, And, AndOperation, LogicalOperations, NOT_OPERATION_NAME, Not, NotOperation, OR_OPERATION_NAME,

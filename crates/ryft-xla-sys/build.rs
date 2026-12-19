@@ -292,6 +292,53 @@ enum Device {
     Mps,
 }
 
+impl Device {
+    /// Returns the [`Device`]s whose PJRT plugins are enabled through Cargo features, in the order in which their
+    /// plugins are configured.
+    fn enabled_pjrt_plugins() -> Vec<Device> {
+        let mut devices = Vec::new();
+        if cfg!(feature = "cuda-12") {
+            devices.push(Device::Cuda12);
+        }
+
+        if cfg!(feature = "cuda-13") {
+            devices.push(Device::Cuda13);
+        }
+
+        if cfg!(feature = "rocm-10") {
+            devices.push(Device::Rocm10);
+        }
+
+        if cfg!(feature = "tpu") {
+            devices.push(Device::Tpu);
+        }
+
+        if cfg!(feature = "neuron") {
+            devices.push(Device::Neuron);
+        }
+
+        if cfg!(feature = "metal") {
+            devices.push(Device::Metal);
+        }
+
+        if cfg!(feature = "mps") {
+            devices.push(Device::Mps);
+        }
+
+        devices
+    }
+
+    /// Sets the build-time environment variable from which `src/lib.rs` reads the PJRT plugin path for this
+    /// [`Device`] (e.g., `RYFT_PJRT_PLUGIN_CUDA_13` for [`Device::Cuda13`]).
+    fn set_pjrt_plugin_path(&self, path: &Path) {
+        println!(
+            "cargo::rustc-env=RYFT_PJRT_PLUGIN_{}={}",
+            self.to_string().to_uppercase().replace("-", "_"),
+            path.display(),
+        );
+    }
+}
+
 impl Display for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -512,11 +559,7 @@ impl BuildConfiguration {
         } else {
             plugin_path.join(build_configuration.pjrt_plugin_library_file_name())
         };
-        println!(
-            "cargo:rustc-env=RYFT_PJRT_PLUGIN_{}={}",
-            device.to_string().to_uppercase().replace("-", "_"),
-            plugin_path.display(),
-        );
+        device.set_pjrt_plugin_path(&plugin_path);
     }
 
     /// Returns the expected PJRT plugin library file name for this [`BuildConfiguration`].
@@ -713,7 +756,7 @@ impl BuildConfiguration {
     }
 
     /// Returns a string that corresponds to the target platform of this [`BuildConfiguration`]
-    /// and which is primarily used for naming files (e.g., `linux-x86_64-cpu`).
+    /// and which is primarily used for naming files (e.g., `linux-amd64-cpu`).
     fn platform_string(&self) -> String {
         format!("{}-{}-{}", self.operating_system, self.architecture, self.device)
     }
@@ -932,46 +975,46 @@ impl BuildConfiguration {
     fn precompiled_artifact_checksum(&self, artifact: Artifact) -> Option<&'static str> {
         match (artifact, self.operating_system, self.architecture, self.device) {
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cpu) => {
-                Some("c9731b36379f84f6fd0702bb5ca62c19d6f12d34c89a72b22cf6046f3a01009b")
+                Some("5baf88516b5f7210a8ececdf1d1563da0703af96f826d093a3e47e1751521214")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cpu) => {
-                Some("a2e52adcfb293b11ef986d787e5f11bf484bf5311724f1918181bb8af29231ff")
+                Some("24fbd29e3f250e53eb092d014d60e290c2b3489eb95725aaa9b0f9a0c292673b")
             }
             (Artifact::RyftXlaSys, OperatingSystem::MacOS, Architecture::AArch64, Device::Cpu) => {
-                Some("9cf7d2de77ae16d5e44e9cd3078706d5226aa345ecc81f5de78a7e10bfdc4559")
+                Some("4a0c8bfc431a1ee4d7c104b18e1d684d27cbb04c0ae3c7795d54f03651d9316c")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Windows, Architecture::X86_64, Device::Cpu) => {
-                Some("a60652b596a108787cdef09ba77242a6c548e50f90eae402b6a1b988f1078eb6")
+                Some("d8ebe61d30f0f6842b35077624e983bab8fe9e7b691e820f3987658de33d0737")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("fb2c771a5aea577323c5351c981f0df1a42490ebd105e67292016337231e9852")
+                Some("bbdb22289cf931bfa64791f9891399e8b0ed5fb457bafbaf2542a14ef6d2b4f2")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("61a0ca977dd6b49ffd8e1ec0cd9e56b526f927a7b0c196b87ebec4ebeb26d3f9")
+                Some("332c443bbd4153d1a1acb90b8beaa7ef382dba61cf485c503c5994f8ffad153f")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("191cc82d5068a47f1ac6483bc4a3b0b15cb2956e587947bf94f4ef33dabc26d6")
+                Some("5ba6a288ff9f77800120d5f46f0b83739720ac7ce2da6fb363fa5f5fd0934e58")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("d1b32b5b65e884690da0946b8a76cc6bb7735081b1de724dd9b532fcd4d7024a")
+                Some("2c72ed3b4afd96a0fc18475effe76c19fe6b8acaf7f7833963640c53c974efc5")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("4d865a7c7c4c15b32ccf84c7cd932f03164aafb77e6b942450b05904118f1fe9")
+                Some("8c7dd7874bd7d7d53918d402c81ed58ae31a68e20b48394059cfd3e5da9382c8")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("1c10fdbf7adbf6acaa10aebc3bde3071601dbf44fa44be130f60fad5db6e676f")
+                Some("b430d14baa24291a223d543cb472bb3e8db991ae2d5af31ad9fab335e6ddade4")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("dd0052fa50d49c9cd5c4fc76a7a56afa5c01d2297d0fa8070dd102cbb61c9786")
+                Some("6fa7321a6e553d6baa32c2fdc1ae19edcc4294e27451b2b5588d937ac658e7ae")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("c5dd572c3b7f5fe094f40dbcb0a1ec95c2eb291f6c9c5765133a348d75faad9a")
+                Some("7ec7ef4d9fc0675592671736d39e31448e1fcb2a54075cee9c426713ef5d3360")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("08a92f6094ae70dd1275d4adc5b787739aca382faef907b7dccfb12843040b3f")
+                Some("73509c6b120a71b3cc5a7705626231a0e5571eccb0705365aa898b269130302b")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("4ad9129b9547e6f77009aba7b4162d35b4c3b9d7ee9976b3470a26374c5f247f")
+                Some("7228277a8d8cdcd5428c1d835d7224f4aadd53bce881f9d97cf0a9b6e6e6bcc3")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
                 Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")
@@ -1001,8 +1044,18 @@ fn main() {
     println!("cargo::rustc-env=RYFT_JAX_COMMIT={}", *JAX_COMMIT);
     println!("cargo::rustc-env=RYFT_TRITON_COMMIT={}", *TRITON_COMMIT);
 
-    // Skip linking to our XLA dependencies if this is executed from within a `docs.rs` pipeline.
+    // Documentation mode, used by docs.rs and by our API reference build, skips fetching, building, binding generation
+    // and linking. Any value of `DOCS_RS` selects it, including `0`, so normal builds must leave it unset. This is
+    // separate from rustdoc's `cfg(docsrs)`. Rerunning on changes to `DOCS_RS` keeps a reused target directory from
+    // mixing the two modes. Each enabled plugin path points to a non-existent file so that `src/lib.rs` compiles and
+    // any attempt to load that plugin from a documentation build fails.
+    println!("cargo::rerun-if-env-changed=DOCS_RS");
     if env::var("DOCS_RS").is_ok() {
+        for device in Device::enabled_pjrt_plugins() {
+            device.set_pjrt_plugin_path(Path::new(&format!(
+                "/non-existent/ryft-xla-sys-documentation-build/pjrt-plugin-{device}",
+            )));
+        }
         return;
     }
 
@@ -1022,32 +1075,7 @@ fn main() {
     let build_configuration = BuildConfiguration::from_environment().unwrap();
 
     build_configuration.configure_ryft_xla_sys();
-
-    if cfg!(feature = "cuda-12") {
-        build_configuration.configure_pjrt_plugin(Device::Cuda12);
-    }
-
-    if cfg!(feature = "cuda-13") {
-        build_configuration.configure_pjrt_plugin(Device::Cuda13);
-    }
-
-    if cfg!(feature = "rocm-10") {
-        build_configuration.configure_pjrt_plugin(Device::Rocm10);
-    }
-
-    if cfg!(feature = "tpu") {
-        build_configuration.configure_pjrt_plugin(Device::Tpu);
-    }
-
-    if cfg!(feature = "neuron") {
-        build_configuration.configure_pjrt_plugin(Device::Neuron);
-    }
-
-    if cfg!(feature = "metal") {
-        build_configuration.configure_pjrt_plugin(Device::Metal);
-    }
-
-    if cfg!(feature = "mps") {
-        build_configuration.configure_pjrt_plugin(Device::Mps);
+    for device in Device::enabled_pjrt_plugins() {
+        build_configuration.configure_pjrt_plugin(device);
     }
 }

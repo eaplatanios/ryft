@@ -1,4 +1,4 @@
-//! Read named arrays from [safetensors](https://huggingface.co/docs/safetensors/index) files or write a single file.
+//! Read and write [safetensors](https://huggingface.co/docs/safetensors/index) arrays in one file or indexed shards.
 //!
 //! Open a [`SafetensorsCheckpoint`] to inspect the arrays before choosing which ones to load. It reads the header once,
 //! checks the layout against the file size and fetches the elements on demand. Use [`ArrayCheckpoint::read`] for a
@@ -23,12 +23,16 @@
 //! types to [`stream_safetensors`] so it can write the header before requesting any data. [`SafetensorsFormat`] uses
 //! the same layout for a checkpointable in a Ryft checkpoint directory. It writes dense little-endian data directly
 //! from the array and gathers other layouts in pieces that fit the [write budget](crate::MemoryLimits).
+//!
+//! Choose [`IndexedSafetensorsFormat`] to spread complete arrays across files. Each writer streams one shard at a time.
+//! A shared save needs a [barrier](MultiprocessingOptions::with_barrier) so the primary can verify that every shard
+//! finished before it writes the index.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::iter::once;
 use std::ops::Range;
 use std::path::Path;
@@ -37,8 +41,8 @@ use std::sync::Mutex;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
-use serde::Deserialize;
 use serde::de::{Error as DeserializationError, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use ryft_core::{Array, Typed};
 
@@ -48,7 +52,7 @@ use crate::formats::{read_array_range, validate_shard_write};
 use crate::paths::is_child_name;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
-    CheckpointPath, FileReader, MultiprocessingOptions, SeekableFileWriter, ShardWriter,
+    CheckpointPath, FileReader, MultiprocessingOptions, SeekableFileWriter, ShardWriter, WholeArrayWriter,
 };
 
 /// Header key reserved for the file's string metadata.
@@ -677,6 +681,310 @@ impl ArrayFormat for SafetensorsFormat {
     }
 }
 
+/// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint).
+///
+/// Each writer groups its assigned arrays in specification order. The [size target](Self::with_shard_byte_size) counts
+/// payload bytes only. An oversized array can share its file only with empty arrays. The primary writes the index after
+/// all files finish. Use a fresh destination, as for other [formats](ArrayFormat).
+///
+/// [`ArrayFormat::write_from_checkpoint`] assigns nonempty arrays to participants in round-robin order. XLA instead
+/// streams an array from its owner whenever that writer can provide the bytes in order. It stages the remaining arrays
+/// as temporary tiles and divides their assembly among the participants. Grouping arrays by writer can change their
+/// file order. Load by name using any instance of this format.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use ryft_core::{Array, Parameterized};
+/// # use ryft_checkpoints::{Context, HostArrayHandler, IndexedSafetensorsFormat, ParameterizedHandler, SaveOptions};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let root = tempfile::tempdir()?;
+/// # let path = root.path().join("step");
+/// let format = IndexedSafetensorsFormat::new().with_shard_byte_size(4);
+/// let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
+/// let state = (Array::scalar(1i32)?, Array::scalar(2i32)?);
+/// context.save(&path, &state, &SaveOptions::new())?;
+/// assert!(path.join("state/model-00002-of-00002.safetensors").is_file());
+/// assert_eq!(context.load(&path, state.parameter_types()?)?, state);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IndexedSafetensorsFormat {
+    /// Target payload size of each output file.
+    shard_byte_size: u64,
+}
+
+impl IndexedSafetensorsFormat {
+    /// Name of the JSON index alongside the numbered shards.
+    pub const INDEX_FILE_NAME: &str = "model.safetensors.index.json";
+
+    /// Creates a format with a target of five billion payload bytes per file.
+    #[inline]
+    pub fn new() -> Self {
+        Self { shard_byte_size: 5_000_000_000 }
+    }
+
+    /// Sets the payload target for each file. A zero target fails validation on write.
+    #[inline]
+    pub fn with_shard_byte_size(mut self, shard_byte_size: u64) -> Self {
+        self.shard_byte_size = shard_byte_size;
+        self
+    }
+
+    /// Returns the payload target in bytes, excluding headers.
+    #[inline]
+    pub fn shard_byte_size(&self) -> u64 {
+        self.shard_byte_size
+    }
+
+    /// Packs each writer's arrays independently, keeping the file order deterministic across participants.
+    fn shards(
+        &self,
+        specifications: &[ArraySpecification],
+        owners: &[usize],
+        count: usize,
+    ) -> Result<(Vec<SafetensorsShard>, u64), CheckpointError> {
+        if self.shard_byte_size == 0 {
+            return Err(CheckpointError::InvalidArgument { message: "shard byte size must be positive".to_string() });
+        }
+
+        if owners.len() != specifications.len() || owners.iter().any(|&owner| owner >= count) {
+            return Err(CheckpointError::InvalidArgument {
+                message: "each array needs one participating writer".to_string(),
+            });
+        }
+
+        let mut names = HashSet::with_capacity(specifications.len());
+        let mut total_size = 0u64;
+        let mut writers = (0..count).map(|_| Vec::<SafetensorsShard>::new()).collect::<Vec<_>>();
+        for (index, (specification, &owner)) in specifications.iter().zip(owners).enumerate() {
+            let name = specification.name();
+            if name == METADATA_KEY || !names.insert(name) {
+                return Err(CheckpointError::InvalidArray {
+                    name: name.to_string(),
+                    message: "array name is reserved or used more than once".to_string(),
+                });
+            }
+
+            let (_, _, bytes) = array_layout(specification)?;
+            total_size = total_size.checked_add(bytes).ok_or_else(|| CheckpointError::InvalidArgument {
+                message: "the combined array byte count overflows `u64`".to_string(),
+            })?;
+
+            let files = &mut writers[owner];
+            if files
+                .last()
+                .is_none_or(|file| file.bytes != 0 && bytes > self.shard_byte_size.saturating_sub(file.bytes))
+            {
+                files.push(SafetensorsShard { owner, arrays: Vec::new(), bytes: 0 });
+            }
+
+            let file = files.last_mut().unwrap();
+            file.arrays.push((index, bytes));
+            file.bytes += bytes;
+        }
+
+        Ok((writers.into_iter().flatten().collect(), total_size))
+    }
+}
+
+impl Default for IndexedSafetensorsFormat {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArrayFormat for IndexedSafetensorsFormat {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "indexed-safetensors"
+    }
+
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+        Ok(Box::new(IndexedSafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::INDEX_FILE_NAME))?))
+    }
+
+    fn write<'o>(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        self.write_assigned(
+            directory,
+            specifications,
+            &vec![0; specifications.len()],
+            &MultiprocessingOptions::default(),
+            &mut |index, writer| {
+                let array = produce(index)?;
+                specifications[index].validate_array(&array)?;
+                write_little_endian_bytes(directory.context(), &array, |_, bytes| {
+                    writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(directory, error))
+                })
+            },
+        )
+    }
+
+    #[inline]
+    fn distributed_write_key(&self) -> String {
+        format!("{}:{}", self.name(), self.shard_byte_size)
+    }
+
+    #[inline]
+    fn whole_array_writer(&self) -> Option<&dyn WholeArrayWriter> {
+        Some(self)
+    }
+
+    fn write_from_checkpoint(
+        &self,
+        directory: &CheckpointPath,
+        checkpoint: &dyn ArrayCheckpoint,
+        chunk_byte_size: usize,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        // Reject a missing barrier before attempting to share the result of the index write.
+        multiprocessing.validate_barrier()?;
+        let arrays = checkpoint.arrays();
+        let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        let count = if multiprocessing.is_shared() { multiprocessing.participant_count() } else { 1 };
+
+        // The first writer can include empty arrays in its headers without taking a turn from a payload.
+        let mut writers = (0..count).cycle();
+        let owners = arrays
+            .iter()
+            .map(|array| if array.byte_count() == 0 { 0 } else { writers.next().unwrap() })
+            .collect::<Vec<_>>();
+        let written =
+            self.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
+                let array = &arrays[index];
+                array.validate_byte_range()?;
+                read_array_range(
+                    directory.context(),
+                    checkpoint,
+                    array,
+                    0..array.byte_count(),
+                    chunk_byte_size,
+                    |_, bytes| {
+                        writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(directory, error))
+                    },
+                )
+            });
+
+        // XLA coordinates the final result itself. A standalone copy also needs to propagate an index write failure.
+        multiprocessing.agree(&format!("safetensors_index:{directory}"), written, directory.context().recorder())
+    }
+}
+
+impl WholeArrayWriter for IndexedSafetensorsFormat {
+    fn write_assigned(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        owners: &[usize],
+        multiprocessing: &MultiprocessingOptions,
+        stream: &mut dyn FnMut(usize, &mut dyn Write) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        /// Counts bytes accepted for one array so a short or long stream cannot shift the next array in the file.
+        struct ArrayWriter<'o> {
+            /// Shared destination for all arrays in this shard.
+            writer: &'o mut dyn Write,
+
+            /// Numbered file to identify in errors. The callback knows only the checkpoint directory.
+            path: &'o CheckpointPath,
+
+            /// Bytes accepted since the start of this array, including partial writes.
+            bytes: u64,
+        }
+
+        impl ArrayWriter<'_> {
+            /// Identifies the shard while preserving the error kind so `write_all` can retry interrupted writes.
+            fn error(&self, error: io::Error) -> io::Error {
+                io::Error::new(error.kind(), CheckpointError::from_stream_error(self.path, error))
+            }
+        }
+
+        impl Write for ArrayWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = self.writer.write(bytes).map_err(|error| self.error(error))?;
+                self.bytes += count as u64;
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.writer.flush().map_err(|error| self.error(error))
+            }
+        }
+
+        multiprocessing.validate_barrier()?;
+        let context = directory.context();
+        let (participant, count) = if multiprocessing.is_shared() {
+            (multiprocessing.participant_index(), multiprocessing.participant_count())
+        } else {
+            (0, 1)
+        };
+
+        let written = (|| {
+            let (shards, total_size) = self.shards(specifications, owners, count)?;
+            let mut weight_map = BTreeMap::new();
+            for (index, shard) in shards.iter().enumerate() {
+                context.validate_not_canceled()?;
+                let name = format!("model-{:05}-of-{:05}.safetensors", index + 1, shards.len());
+                if multiprocessing.is_primary() {
+                    for &(array, _) in &shard.arrays {
+                        weight_map.insert(specifications[array].name().to_string(), name.clone());
+                    }
+                }
+
+                if shard.owner != participant {
+                    continue;
+                }
+
+                let path = directory.join(name);
+                let mut writer = path.writer()?;
+
+                let header = shard.arrays.iter().map(|&(array, _)| &specifications[array]);
+                write_header(context, &path, &mut writer, header, &BTreeMap::new())?;
+
+                for &(array, expected) in &shard.arrays {
+                    context.validate_not_canceled()?;
+                    let mut output = ArrayWriter { writer: &mut writer, path: &path, bytes: 0 };
+                    stream(array, &mut output)?;
+                    if output.bytes != expected {
+                        return Err(CheckpointError::InvalidArray {
+                            name: specifications[array].name().to_string(),
+                            message: format!("expected to write {expected} bytes but received {}", output.bytes),
+                        });
+                    }
+                }
+
+                writer.finish()?;
+            }
+
+            Ok(SafetensorsIndex { metadata: IndexMetadata { total_size: Some(total_size) }, weight_map })
+        })();
+
+        let index = multiprocessing.agree(&format!("safetensors_files:{directory}"), written, context.recorder())?;
+        if multiprocessing.is_primary() {
+            index.write(&directory.join(Self::INDEX_FILE_NAME))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// The writer, array indices and payload size of one numbered file in an [`IndexedSafetensorsFormat`] checkpoint.
+struct SafetensorsShard {
+    /// Position in the selected participants.
+    owner: usize,
+
+    /// Specification index and expected byte count of each array in file order.
+    arrays: Vec<(usize, u64)>,
+
+    /// Unpadded payload size.
+    bytes: u64,
+}
+
 /// Specifies how a [`SafetensorsCheckpoint`] reads array bytes after validating the header.
 #[derive(Debug)]
 enum SafetensorsReader<R> {
@@ -753,7 +1061,7 @@ impl<'de> Deserialize<'de> for Header {
 
 /// A [Hugging Face index](https://huggingface.co/docs/transformers/en/models#sharded-checkpoints)
 /// for a set of safetensors shards.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct SafetensorsIndex {
     /// Information about the checkpoint as a whole. If omitted, Ryft skips the total size check.
     #[serde(default)]
@@ -764,8 +1072,27 @@ struct SafetensorsIndex {
     weight_map: BTreeMap<String, String>,
 }
 
+impl SafetensorsIndex {
+    /// Applies the reader's index size limit before publishing the file.
+    fn write(&self, path: &CheckpointPath) -> Result<(), CheckpointError> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
+        if bytes.len() as u64 > MAXIMUM_JSON_BYTE_COUNT {
+            return Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: format!(
+                    "index size {} exceeds the maximum supported size {}",
+                    bytes.len(),
+                    MAXIMUM_JSON_BYTE_COUNT,
+                ),
+            });
+        }
+        path.write(&bytes)
+    }
+}
+
 /// Metadata that Ryft checks against the shard headers. Ryft ignores unrelated fields such as parameter counts.
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct IndexMetadata {
     /// Expected size of the array data across all shards in bytes, excluding headers and their length prefixes.
     total_size: Option<u64>,
@@ -873,13 +1200,35 @@ fn write_arrays<'o>(
     writer.flush().map_err(|error| CheckpointError::from_stream_error(&destination, error))
 }
 
+/// Resolves the on-disk tag, static shape and payload size for planning and header construction.
+fn array_layout(specification: &ArraySpecification) -> Result<(&'static str, Vec<usize>, u64), CheckpointError> {
+    let (name, array_type) = (specification.name(), specification.r#type());
+    let data_type = array_type.data_type();
+    let tag = data_type_tag(data_type).ok_or_else(|| CheckpointError::InvalidArray {
+        name: name.to_string(),
+        message: format!("data type `{data_type}` has no safetensors data type tag"),
+    })?;
+
+    let shape = array_type.static_dimensions().ok_or_else(|| CheckpointError::InvalidArray {
+        name: name.to_string(),
+        message: format!("type `{array_type}` does not have a static shape"),
+    })?;
+
+    let bytes = array_byte_count(data_type, &shape).ok_or_else(|| CheckpointError::InvalidArray {
+        name: name.to_string(),
+        message: "byte count overflows".to_string(),
+    })?;
+
+    Ok((tag, shape, bytes))
+}
+
 /// Checks the specifications and padded header size before writing the length and JSON. Returns the file offset of the
 /// data section.
-fn write_header(
+fn write_header<'o>(
     context: &CheckpointOperationContext,
     destination: impl Display,
     writer: &mut dyn Write,
-    specifications: &[ArraySpecification],
+    specifications: impl IntoIterator<Item = &'o ArraySpecification>,
     metadata: &BTreeMap<String, String>,
 ) -> Result<u64, CheckpointError> {
     let mut header = serde_json::Map::new();
@@ -892,31 +1241,18 @@ fn write_header(
     let mut offset = 0u64;
     for specification in specifications {
         context.validate_not_canceled()?;
-        let (name, array_type) = (specification.name(), specification.r#type());
-        let data_type = array_type.data_type();
-        let tag = data_type_tag(data_type).ok_or_else(|| CheckpointError::InvalidArray {
-            name: name.to_string(),
-            message: format!("data type `{data_type}` has no safetensors data type tag"),
-        })?;
-
+        let name = specification.name();
+        let (tag, shape, bytes) = array_layout(specification)?;
         if name == METADATA_KEY || header.contains_key(name) {
             return Err(CheckpointError::InvalidArray {
                 name: name.to_string(),
                 message: "array name is reserved or used more than once".to_string(),
             });
         }
-
-        let shape = array_type.static_dimensions().ok_or_else(|| CheckpointError::InvalidArray {
+        let end = offset.checked_add(bytes).ok_or_else(|| CheckpointError::InvalidArray {
             name: name.to_string(),
-            message: format!("type `{array_type}` does not have a static shape"),
+            message: "byte count overflows".to_string(),
         })?;
-
-        let end = array_byte_count(data_type, &shape)
-            .and_then(|byte_count| offset.checked_add(byte_count))
-            .ok_or_else(|| CheckpointError::InvalidArray {
-                name: name.to_string(),
-                message: "byte count overflows".to_string(),
-            })?;
 
         header.insert(
             name.to_string(),
@@ -956,11 +1292,14 @@ fn validate_header_size(header_byte_count: u64) -> Result<(), CheckpointError> {
 mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     #[cfg(feature = "object-store")]
     use std::sync::mpsc::sync_channel;
 
     use pretty_assertions::assert_eq;
+    use serde_json::{Value, json};
 
     #[cfg(feature = "object-store")]
     use object_store::memory::InMemory;
@@ -969,6 +1308,7 @@ mod tests {
 
     use crate::arrays::tests::test_checkpoint;
     use crate::tests::RecordingFileSystem;
+    use crate::{LocalProcessBarrier, MemoryLimits};
 
     #[cfg(feature = "object-store")]
     use crate::filesystems::RANGE_BATCH_SIZE;
@@ -979,7 +1319,7 @@ mod tests {
     #[cfg(feature = "object-store")]
     use crate::statistics::StatisticsReporter;
     #[cfg(feature = "object-store")]
-    use crate::{CheckpointOperation, MemoryLimits, ObjectStoreFileSystem};
+    use crate::{CheckpointOperation, ObjectStoreFileSystem};
 
     use super::*;
 
@@ -1705,6 +2045,356 @@ mod tests {
         let restored = format.open(&directory).unwrap();
         assert_eq!(restored.read("stack"), checkpoint.read("stack"));
         assert_eq!(restored.read("scalar"), Ok(Array::scalar(7u8).unwrap()));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_new() {
+        let format = IndexedSafetensorsFormat::new();
+        assert_eq!(format, IndexedSafetensorsFormat::default());
+        assert_eq!(format.name(), "indexed-safetensors");
+        assert_eq!(format.shard_byte_size(), 5_000_000_000);
+        assert_eq!(format.with_shard_byte_size(12).shard_byte_size(), 12);
+        assert_eq!(format.with_shard_byte_size(12).distributed_write_key(), "indexed-safetensors:12");
+        assert!(format.whole_array_writer().is_some());
+        assert!(SafetensorsFormat.whole_array_writer().is_none());
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(4);
+        let arrays = [
+            ("z", Array::vector(vec![1u8, 2, 3]).unwrap()),
+            ("a", Array::scalar(4u8).unwrap()),
+            ("empty", Array::vector(Vec::<i32>::new()).unwrap()),
+            ("large", Array::vector(vec![5i32, 6]).unwrap()),
+            ("tail", Array::scalar(true).unwrap()),
+        ];
+        let specifications = arrays
+            .iter()
+            .map(|(name, array)| ArraySpecification::new(*name, array.r#type().into_owned()))
+            .collect::<Vec<_>>();
+        let mut requested = Vec::new();
+        format
+            .write(&root, &specifications, &mut |index| {
+                requested.push(index);
+                Ok(Cow::Borrowed(&arrays[index].1))
+            })
+            .unwrap();
+        assert_eq!(requested, [0, 1, 2, 3, 4]);
+
+        // Headers do not count toward the target. The oversized vector occupies its own file.
+        let first = "model-00001-of-00003.safetensors";
+        let second = "model-00002-of-00003.safetensors";
+        let third = "model-00003-of-00003.safetensors";
+        let index = "model.safetensors.index.json";
+        assert_eq!(root.list().unwrap(), [first, second, third, index]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&root.join(index).read().unwrap()).unwrap(),
+            json!({
+                "metadata": {"total_size": 13},
+                "weight_map": {"z": first, "a": first, "empty": first, "large": second, "tail": third},
+            })
+        );
+        let file = SafetensorsCheckpoint::from_checkpoint_path(&root.join(first)).unwrap();
+        assert_eq!(file.array("z").unwrap().byte_range(), 0..3);
+        assert_eq!(file.array("a").unwrap().byte_range(), 3..4);
+        assert_eq!(file.array("empty").unwrap().byte_range(), 4..4);
+        let restored = IndexedSafetensorsFormat::new().open(&root).unwrap();
+        for (name, array) in arrays {
+            assert_eq!(restored.read(name), Ok(array));
+        }
+        assert_eq!(restored.read_bytes("large", 4..8), Ok(vec![6, 0, 0, 0]));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_empty() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new();
+        assert_eq!(format.write(&root, &[], &mut |_| panic!("unexpected array")), Ok(()));
+        assert_eq!(root.list().unwrap(), [IndexedSafetensorsFormat::INDEX_FILE_NAME]);
+        let bytes = root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).read().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({
+                "metadata": {"total_size": 0}, "weight_map": {},
+            })
+        );
+        assert!(format.open(&root).unwrap().arrays().is_empty());
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_invalid() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
+        let first = ArraySpecification::new("a", ArrayType::scalar(DataType::U8));
+        let second = ArraySpecification::new("b", ArrayType::scalar(DataType::U8));
+        let reserved = ArraySpecification::new("__metadata__", ArrayType::scalar(DataType::U8));
+        assert_eq!(
+            format.with_shard_byte_size(0).write(&root, &[], &mut |_| panic!("unexpected array")),
+            Err(CheckpointError::InvalidArgument { message: "shard byte size must be positive".to_string() })
+        );
+
+        // Names must be unique across files. Reject an invalid last specification before calling the producer.
+        for invalid in [first.clone(), reserved] {
+            let name = invalid.name().to_string();
+            assert_eq!(
+                format.write(&root, &[first.clone(), second.clone(), invalid], &mut |_| panic!("unexpected array")),
+                Err(CheckpointError::InvalidArray {
+                    name,
+                    message: "array name is reserved or used more than once".to_string(),
+                })
+            );
+        }
+
+        let specifications = [first, second];
+        for owners in [&[0usize][..], &[0, 1]] {
+            assert_eq!(
+                format.write_assigned(
+                    &root,
+                    &specifications,
+                    owners,
+                    &MultiprocessingOptions::default(),
+                    &mut |_, _| panic!("unexpected write"),
+                ),
+                Err(CheckpointError::InvalidArgument {
+                    message: "each array needs one participating writer".to_string()
+                })
+            );
+        }
+        assert_eq!(root.list().unwrap(), Vec::<String>::new());
+
+        // A later producer error leaves the earlier file unpublished.
+        assert_eq!(
+            format.write(&root, &specifications, &mut |index| {
+                if index == 0 { Ok(Cow::Owned(Array::scalar(1u8).unwrap())) } else { Err(CheckpointError::Canceled) }
+            }),
+            Err(CheckpointError::Canceled)
+        );
+        assert_eq!(root.join("model-00001-of-00002.safetensors").exists(), Ok(true));
+        assert_eq!(root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).exists(), Ok(false));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_indexed_safetensors_format_write_overflow() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let r#type = ArrayType::new_static(DataType::F32, [1usize << 61]);
+        let specifications = [ArraySpecification::new("a", r#type.clone()), ArraySpecification::new("b", r#type)];
+        assert_eq!(
+            IndexedSafetensorsFormat::new().write(&root, &specifications, &mut |_| panic!("unexpected array")),
+            Err(CheckpointError::InvalidArgument {
+                message: "the combined array byte count overflows `u64`".to_string()
+            })
+        );
+        assert_eq!(root.list().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_from_checkpoint() {
+        let temporary = tempfile::tempdir().unwrap();
+        let limits = MemoryLimits::new().with_read_bytes(3).with_write_bytes(5);
+        let root = CheckpointPath::local(temporary.path()).with_context(&limits.into());
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(8);
+        let source = test_checkpoint();
+
+        // Without a barrier, the original configuration error must survive the index publication step.
+        let shared = MultiprocessingOptions::new(0, 2).unwrap();
+        assert_eq!(
+            format.write_from_checkpoint(&root, &source, 16, &shared),
+            Err(CheckpointError::InvalidArgument {
+                message: "2 processes that share a primary process need a barrier".to_string(),
+            }),
+        );
+        assert!(root.list().unwrap().is_empty());
+
+        let independent = MultiprocessingOptions::new(2, 3).unwrap().with_primary_process(None).unwrap();
+        assert_eq!(format.write_from_checkpoint(&root, &source, 16, &independent), Ok(()));
+        let restored = format.open(&root).unwrap();
+        assert_eq!(restored.arrays(), source.arrays());
+        for array in source.arrays() {
+            assert_eq!(restored.read(array.name()), source.read(array.name()));
+        }
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_from_checkpoint_shared() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |process| {
+            let options = MultiprocessingOptions::new(process, 4)
+                .unwrap()
+                .with_primary_process(Some(3))
+                .unwrap()
+                .with_participants([1, 3])
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            format.write_from_checkpoint(&root, &test_checkpoint(), 3, &options)
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| run(1));
+            assert_eq!(run(3), Ok(()));
+            assert_eq!(peer.join().unwrap(), Ok(()));
+        });
+        let index = root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME);
+        let index: Value = serde_json::from_slice(&index.read().unwrap()).unwrap();
+        assert_eq!(
+            index,
+            json!({
+                "metadata": {"total_size": 33},
+                "weight_map": {
+                    "matrix": "model-00001-of-00002.safetensors",
+                    "stack": "model-00002-of-00002.safetensors",
+                    "scalar": "model-00001-of-00002.safetensors",
+                }
+            })
+        );
+        let restored = format.open(&root).unwrap();
+        assert_eq!(restored.read("stack"), test_checkpoint().read("stack"));
+        assert_eq!(restored.read("scalar"), Ok(Array::scalar(7u8).unwrap()));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_from_checkpoint_shared_empty_arrays() {
+        let header = concat!(
+            r#"{"before":{"dtype":"U8","shape":[0],"data_offsets":[0,0]},"#,
+            r#""values":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"#,
+            r#""after":{"dtype":"U8","shape":[0],"data_offsets":[2,2]}}"#,
+        );
+        let source = SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[3, 7])), "memory").unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |process| {
+            let options = MultiprocessingOptions::new(process, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            format.write_from_checkpoint(&root, &source, 3, &options)
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| run(1));
+            assert_eq!(run(0), Ok(()));
+            assert_eq!(peer.join().unwrap(), Ok(()));
+        });
+
+        // Both headers fit beside the oversized payload, even with an idle writer available.
+        assert_eq!(
+            root.list().unwrap(),
+            ["model-00001-of-00001.safetensors", IndexedSafetensorsFormat::INDEX_FILE_NAME]
+        );
+        let restored = format.open(&root).unwrap();
+        for name in ["before", "values", "after"] {
+            assert_eq!(restored.read(name), source.read(name));
+        }
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_from_checkpoint_index_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = RecordingFileSystem::default().with_failing_write(IndexedSafetensorsFormat::INDEX_FILE_NAME);
+        let root = CheckpointPath::new(Arc::new(filesystem), temporary.path());
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |process| {
+            let options = MultiprocessingOptions::new(process, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            IndexedSafetensorsFormat::new().write_from_checkpoint(&root, &test_checkpoint(), 4, &options)
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| run(1));
+            let error = CheckpointError::Io {
+                path: root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).to_string(),
+                message: "full".to_string(),
+            };
+            assert_eq!(run(0), Err(error.clone()));
+            assert_eq!(
+                peer.join().unwrap(),
+                Err(CheckpointError::Barrier {
+                    key: format!("safetensors_index:{root}"),
+                    message: format!("process 0 failed: {error}"),
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_assigned_byte_count() {
+        let format = IndexedSafetensorsFormat::new();
+        let options = MultiprocessingOptions::default();
+        let specifications = [
+            ArraySpecification::new("a", ArrayType::new_static(DataType::U8, [2])),
+            ArraySpecification::new("b", ArrayType::scalar(DataType::U8)),
+        ];
+
+        // Check each boundary before starting the next array, even if both streams together could fill the file.
+        for count in [0, 1, 3] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = CheckpointPath::local(temporary.path());
+            let result = format.write_assigned(&root, &specifications, &[0, 0], &options, &mut |index, writer| {
+                assert_eq!(index, 0);
+                for _ in 0..count {
+                    writer.write_all(&[7]).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result,
+                Err(CheckpointError::InvalidArray {
+                    name: "a".to_string(),
+                    message: format!("expected to write 2 bytes but received {count}"),
+                }),
+            );
+            assert_eq!(root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).exists(), Ok(false));
+        }
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_assigned_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |process| {
+            let options = MultiprocessingOptions::new(process, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            let specifications = [
+                ArraySpecification::new("a", ArrayType::scalar(DataType::U8)),
+                ArraySpecification::new("b", ArrayType::scalar(DataType::U8)),
+            ];
+            format.write_assigned(&root, &specifications, &[0, 1], &options, &mut |index, writer| {
+                assert_eq!(process, index);
+                if index == 1 {
+                    return Err(CheckpointError::Import { message: "missing parameter".to_string() });
+                }
+                writer.write_all(&[1]).unwrap();
+                Ok(())
+            })
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| run(1));
+            let error = CheckpointError::Import { message: "missing parameter".to_string() };
+            assert_eq!(
+                run(0),
+                Err(CheckpointError::Barrier {
+                    key: format!("safetensors_files:{root}"),
+                    message: format!("process 1 failed: {error}"),
+                })
+            );
+            assert_eq!(peer.join().unwrap(), Err(error));
+        });
+        assert_eq!(root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).exists(), Ok(false));
     }
 
     #[test]

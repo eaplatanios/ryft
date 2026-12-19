@@ -36,7 +36,8 @@
 //! covers whole objects in write order. Otherwise, all processes stage their tiles for that array and the primary
 //! removes the temporary files after every writer finishes.
 //!
-//! Loading needs no save barriers. Each process reads the ranges its devices need.
+//! Ordinary loads need no barriers. Each process reads the ranges its devices need. With the `xla` feature,
+//! `Context::load_and_broadcast` uses the same participants and barrier to share reads of replicated slices.
 //!
 //! # Restarting a Shared Job
 //!

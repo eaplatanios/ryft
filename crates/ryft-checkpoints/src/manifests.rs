@@ -354,29 +354,6 @@ impl Manifest {
     }
 }
 
-/// Hashes the complete stream, retrying reads interrupted before they returned any bytes.
-fn sha256(mut reader: impl Read) -> std::io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return Ok(sha256_hex(&hasher.finalize().into())),
-            Ok(count) => hasher.update(&buffer[..count]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Formats a SHA-256 digest as 64 lowercase hexadecimal digits.
-pub(crate) fn sha256_hex(digest: &[u8; 32]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        write!(hex, "{byte:02x}").unwrap();
-    }
-    hex
-}
-
 /// Uses [`PrettyFormatter`] for the manifest and its record lists. [`CompactFormatter`] keeps each record on one line.
 #[derive(Default)]
 struct ManifestFormatter {
@@ -451,6 +428,29 @@ impl Formatter for ManifestFormatter {
     }
 }
 
+/// Hashes the complete stream, retrying reads interrupted before they returned any bytes.
+fn sha256(mut reader: impl Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(sha256_hex(&hasher.finalize().into())),
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Formats a SHA-256 digest as 64 lowercase hexadecimal digits.
+pub(crate) fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
@@ -503,14 +503,6 @@ mod tests {
         assert_eq!(manifest.revision(), "0123abcd");
         assert_eq!(manifest.files(), &[]);
         assert_eq!(manifest.arrays(), &[]);
-    }
-
-    #[test]
-    fn test_manifest_serialization() {
-        let manifest = test_manifest();
-        let json = serde_json::to_value(&manifest).unwrap();
-        assert_eq!(json, serde_json::from_str::<Value>(&manifest.to_json().unwrap()).unwrap());
-        assert_eq!(serde_json::from_value::<Manifest>(json).unwrap(), manifest);
     }
 
     #[cfg(feature = "safetensors")]
@@ -823,6 +815,14 @@ mod tests {
             manifest.validate_file("model.safetensors", &missing),
             Err(CheckpointError::Io { path, .. }) if path == missing.display().to_string(),
         ));
+    }
+
+    #[test]
+    fn test_manifest_serialization() {
+        let manifest = test_manifest();
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(json, serde_json::from_str::<Value>(&manifest.to_json().unwrap()).unwrap());
+        assert_eq!(serde_json::from_value::<Manifest>(json).unwrap(), manifest);
     }
 
     #[test]

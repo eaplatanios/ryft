@@ -1,7 +1,8 @@
 //! Choose how to store the named arrays of a checkpointable.
 //!
-//! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr`
-//! to use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
+//! The default `safetensors` feature provides `SafetensorsFormat` for one file and `IndexedSafetensorsFormat` for
+//! whole arrays grouped into numbered files. Enable `zarr` to use `ZarrFormat`, which splits arrays into chunks
+//! in a Zarr v3 group with one array per parameter.
 //!
 //! Pass a [`ParameterHandler`](crate::ParameterHandler) and an [`ArrayFormat`] to
 //! [`ParameterizedHandler::new`](crate::ParameterizedHandler::new). The resulting handler uses the format for both
@@ -11,12 +12,14 @@
 //! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns an [`ArrayCheckpoint`] that lists the arrays and
 //! reads their contents on demand.
 //!
-//! A distributed save can avoid collecting entire arrays on one process. Each process asks
-//! [`ArrayFormat::shard_writer`] for a writer and fills the ranges it owns. If the format cannot accept these writes,
-//! the processes stage their tiles in temporary files. [`ArrayFormat::write_from_checkpoint`] can then read the tiles
-//! as one checkpoint and stream them into the chosen format.
+//! A distributed save can avoid collecting entire arrays on one process. A [`WholeArrayWriter`] lets each process
+//! stream complete arrays into its own files. Other formats can return a [`ShardWriter`] so processes can fill
+//! the ranges they own. If the format cannot accept these writes, the processes stage their tiles in temporary files.
+//! [`ArrayFormat::write_from_checkpoint`] can then read the tiles as one checkpoint and stream them into the chosen
+//! format.
 
 use std::borrow::Cow;
+use std::io::Write;
 
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
@@ -39,8 +42,8 @@ use crate::arrays::array_byte_count;
 /// Writes the named arrays of one checkpointable to a directory and opens them for reading.
 ///
 /// To add a format, implement [`Self::name`], [`Self::open`] and [`Self::write`]. The default distributed save stages
-/// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] to let
-/// processes write their shards directly.
+/// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] for
+/// direct writes to disjoint ranges or [`Self::whole_array_writer`] for sequential files of complete arrays.
 ///
 /// A [`ParameterizedHandler`](crate::ParameterizedHandler) can share its format with a background save because every
 /// format implements [`Send`] and [`Sync`]. See the [module documentation](self) for how to select a format and how
@@ -98,6 +101,13 @@ pub trait ArrayFormat: Send + Sync {
         self.name().to_string()
     }
 
+    /// Returns a writer for formats that group complete arrays into sequential files. When present, distributed
+    /// saves use this writer instead of [`Self::shard_writer`] so a process can stream its own arrays directly.
+    #[inline]
+    fn whole_array_writer(&self) -> Option<&dyn WholeArrayWriter> {
+        None
+    }
+
     /// Opens a writer for this process's share of a new checkpoint. All processes receive the same dense `arrays` in
     /// the same order. Only the primary writes headers and metadata. Wait for every process to open its writer before
     /// calling [`ShardWriter::write_at`].
@@ -107,7 +117,7 @@ pub trait ArrayFormat: Send + Sync {
     /// distinct shard. Edge shards can be smaller. The callback returns [`None`] if there is no such split.
     ///
     /// All processes must agree on whether to use a writer. The default returns `Ok(None)` without writing anything.
-    /// In that case the caller stages all tiles before calling [`Self::write_from_checkpoint`].
+    /// Without either kind of writer the caller stages all tiles before calling [`Self::write_from_checkpoint`].
     ///
     /// # Errors
     ///
@@ -163,6 +173,31 @@ pub trait ArrayFormat: Send + Sync {
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
     }
+}
+
+/// Writes complete arrays to files owned by individual participants in a shared save.
+pub trait WholeArrayWriter {
+    /// Groups arrays by their assigned writer. Each entry in `owners` is the zero-based
+    /// [participant index](MultiprocessingOptions::participant_index) for the corresponding specification. Every
+    /// participant supplies the same format settings, specifications and assignments and calls this function, even
+    /// writers without arrays. An independent writer owns every array at position zero.
+    ///
+    /// Call `stream` once per local array with its specification index and destination. The callback must supply
+    /// exactly the dense little-endian bytes of that array in order. Finish all files before publishing any shared
+    /// index. A peer can return before the primary finishes publishing the index. Callers must collect all
+    /// participants' results before using the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from streaming, storage and coordination. A failed write may leave unpublished files.
+    fn write_assigned(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        owners: &[usize],
+        multiprocessing: &MultiprocessingOptions,
+        stream: &mut dyn FnMut(usize, &mut dyn Write) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError>;
 }
 
 /// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].
@@ -289,6 +324,49 @@ pub(crate) fn for_each_chunk_range(
     }
 }
 
+/// Reads `byte_range` in pieces of at most `chunk_byte_size` bytes. Checks each piece's length and encoding before
+/// calling `write` with its offset relative to the array. An error stops the transfer after any earlier writes.
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
+pub(crate) fn read_array_range(
+    context: &CheckpointOperationContext,
+    checkpoint: &dyn ArrayCheckpoint,
+    array: &ArrayDescriptor,
+    byte_range: Range<u64>,
+    chunk_byte_size: usize,
+    mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    if chunk_byte_size == 0 {
+        return Err(CheckpointError::InvalidArgument { message: "chunk byte size must be positive".to_string() });
+    }
+
+    let name = array.name();
+    let scratch = checkpoint.read_scratch_bytes(name);
+    let read_limit = Budget::Read.limit(context).saturating_sub(scratch);
+    let mut start = byte_range.start;
+    while start < byte_range.end {
+        // A multipart writer can acquire or release a part between chunks. Keep enough space for its active buffer.
+        let size = chunk_byte_size.min(Budget::Staging.limit(context)).min(read_limit).max(1);
+        let end = start.saturating_add(size as u64).min(byte_range.end);
+
+        // Hold space in the read and write budgets until the writer consumes this chunk.
+        let _reservation = Budget::Staging.reserve_with_read_scratch(context, (end - start) as usize, scratch)?;
+
+        let bytes = checkpoint.read_bytes(name, start..end)?;
+        if bytes.len() as u64 != end - start {
+            return Err(CheckpointError::InvalidArray {
+                name: name.to_string(),
+                message: format!("read {} bytes for range {}..{}", bytes.len(), start, end),
+            });
+        }
+
+        validate_chunk(array.data_type(), &bytes)?;
+        write(start, &bytes)?;
+        start = end;
+    }
+
+    Ok(())
+}
+
 /// Streams the chunks of array `index` assigned to `process`. Each source read is at most `chunk_byte_size` bytes.
 ///
 /// Supply one process index in `owners` per chunk, including chunks that other processes write. Reuse the iterator
@@ -339,49 +417,6 @@ pub(crate) fn write_chunks(
         }
         Ok(())
     })
-}
-
-/// Reads `byte_range` in pieces of at most `chunk_byte_size` bytes. Checks each piece's length and encoding before
-/// calling `write` with its offset relative to the array. An error stops the transfer after any earlier writes.
-#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
-pub(crate) fn read_array_range(
-    context: &CheckpointOperationContext,
-    checkpoint: &dyn ArrayCheckpoint,
-    array: &ArrayDescriptor,
-    byte_range: Range<u64>,
-    chunk_byte_size: usize,
-    mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
-) -> Result<(), CheckpointError> {
-    if chunk_byte_size == 0 {
-        return Err(CheckpointError::InvalidArgument { message: "chunk byte size must be positive".to_string() });
-    }
-
-    let name = array.name();
-    let scratch = checkpoint.read_scratch_bytes(name);
-    let read_limit = Budget::Read.limit(context).saturating_sub(scratch);
-    let mut start = byte_range.start;
-    while start < byte_range.end {
-        // A multipart writer can acquire or release a part between chunks. Keep enough space for its active buffer.
-        let size = chunk_byte_size.min(Budget::Staging.limit(context)).min(read_limit).max(1);
-        let end = start.saturating_add(size as u64).min(byte_range.end);
-
-        // Hold space in the read and write budgets until the writer consumes this chunk.
-        let _reservation = Budget::Staging.reserve_with_read_scratch(context, (end - start) as usize, scratch)?;
-
-        let bytes = checkpoint.read_bytes(name, start..end)?;
-        if bytes.len() as u64 != end - start {
-            return Err(CheckpointError::InvalidArray {
-                name: name.to_string(),
-                message: format!("read {} bytes for range {}..{}", bytes.len(), start, end),
-            });
-        }
-
-        validate_chunk(array.data_type(), &bytes)?;
-        write(start, &bytes)?;
-        start = end;
-    }
-
-    Ok(())
 }
 
 /// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint,
@@ -621,38 +656,6 @@ pub(crate) mod tests {
         ));
     }
 
-    #[cfg(feature = "zarr")]
-    #[test]
-    fn test_write_chunks() {
-        let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
-        let format = ZarrFormat::new().with_chunk_shape("a", [1, 2]).with_shard_shape("a", [2, 4]);
-        let specification = ArraySpecification::new("a", ArrayType::new_static(DataType::U8, [3, 5]));
-        let array = Array::new(specification.r#type().clone(), (0..15).collect()).unwrap();
-        format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&array))).unwrap();
-
-        // Only two bytes can be staged at once while the decoder holds its buffers.
-        let scratch = format.open(&directory).unwrap().read_scratch_bytes("a");
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 2));
-        let checkpoint = format.open(&directory.with_context(&context)).unwrap();
-        let mut writer = TestWriter(Vec::new());
-        let mut owners = [0, 1, 0, 1, 2].into_iter();
-        assert_eq!(write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 0, &mut owners), Ok(()));
-        assert_eq!(
-            writer.0,
-            vec![(0, vec![0, 1]), (2, vec![2]), (5, vec![5, 6]), (7, vec![7]), (10, vec![10, 11]), (12, vec![12])],
-        );
-        assert_eq!(owners.next(), Some(2));
-        assert_eq!(Budget::Read.limit(&context), scratch + 2);
-
-        // Exhausting the assignment early must fail even on a process that owns none of the preceding chunks.
-        assert!(matches!(
-            write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 1, &mut once(0)),
-            Err(CheckpointError::InvalidArray { name, message })
-                if name == "a" && message == "chunk 1 has no assigned writer",
-        ));
-    }
-
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_read_array_range() {
@@ -697,5 +700,37 @@ pub(crate) mod tests {
                 if name == "stack" && message == "read 0 bytes for range 4..9",
         ));
         assert_eq!(Budget::Read.limit(&context), 5);
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn test_write_chunks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let format = ZarrFormat::new().with_chunk_shape("a", [1, 2]).with_shard_shape("a", [2, 4]);
+        let specification = ArraySpecification::new("a", ArrayType::new_static(DataType::U8, [3, 5]));
+        let array = Array::new(specification.r#type().clone(), (0..15).collect()).unwrap();
+        format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&array))).unwrap();
+
+        // Only two bytes can be staged at once while the decoder holds its buffers.
+        let scratch = format.open(&directory).unwrap().read_scratch_bytes("a");
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 2));
+        let checkpoint = format.open(&directory.with_context(&context)).unwrap();
+        let mut writer = TestWriter(Vec::new());
+        let mut owners = [0, 1, 0, 1, 2].into_iter();
+        assert_eq!(write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 0, &mut owners), Ok(()));
+        assert_eq!(
+            writer.0,
+            vec![(0, vec![0, 1]), (2, vec![2]), (5, vec![5, 6]), (7, vec![7]), (10, vec![10, 11]), (12, vec![12])],
+        );
+        assert_eq!(owners.next(), Some(2));
+        assert_eq!(Budget::Read.limit(&context), scratch + 2);
+
+        // Exhausting the assignment early must fail even on a process that owns none of the preceding chunks.
+        assert!(matches!(
+            write_chunks(&context, &mut writer, checkpoint.as_ref(), 0, 8, 1, &mut once(0)),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "a" && message == "chunk 1 has no assigned writer",
+        ));
     }
 }

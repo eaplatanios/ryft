@@ -167,21 +167,39 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&mut T> for Statef
     type Output = ();
 
     fn load(&self, directory: &CheckpointPath, checkpointable: &mut T) -> Result<(), CheckpointError> {
-        match *self {
-            Self::Replicated => checkpointable.load(directory),
+        let path = match *self {
+            Self::Replicated => directory.clone(),
             Self::PerProcess { process_index, process_count } => {
                 validate_process_index(process_index, process_count)?;
-
                 let path = process_directory(directory, process_index, process_count);
                 if !path.is_directory()? {
                     return Err(CheckpointError::MissingCheckpoint {
                         message: format!("no state for process {process_index} of {process_count} in `{directory}`"),
                     });
                 }
-
-                checkpointable.load(&path)
+                path
             }
+        };
+
+        #[cfg(feature = "xla")]
+        if let Some(broadcast) = directory.context().broadcast() {
+            let mode = match *self {
+                Self::Replicated => "replicated",
+                Self::PerProcess { .. } if *self == Self::per_process(broadcast.processes()) => "per-process",
+                Self::PerProcess { .. } => {
+                    return Err(CheckpointError::InvalidArgument {
+                        message: "stateful handler does not match the process restoring the checkpoint".into(),
+                    });
+                }
+            };
+
+            broadcast.check_request(directory, mode)?;
+
+            // A cursor can use other handlers internally. Its files and even its read order can differ by process.
+            return checkpointable.load(&path.with_context(&directory.context().with_broadcast(None)));
         }
+
+        checkpointable.load(&path)
     }
 }
 

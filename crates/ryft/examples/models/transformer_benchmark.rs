@@ -35,7 +35,7 @@ use ryft::xla::{
 use ryft::{
     Add, ArrayMemberType, ArrayOperations, ArrayType, AttentionConfiguration, AttentionInputs, DataType, DeviceMesh,
     Div, DotDimensionNumbers, GatherDimensionNumbers, GatherOptions, MeshAxis, MeshAxisType, Mul, Parameter,
-    Parameterized, ProgramError, ProjectedContext, ReductionKind, Sub, dot_product_attention, softmax,
+    Parameterized, ProgramError, ProjectedContext, Sub, dot_product_attention, softmax,
 };
 
 /// Result type of this benchmark.
@@ -663,12 +663,12 @@ fn layer_norm<V: ArrayOperations, R: Recorder<V>>(
     recorder: &R,
 ) -> Result<V, XlaError> {
     let keep_dims = [configuration.batch, configuration.seq, 1];
-    let sum = recorder.record(Category::Reduce, || x.reduce(&[2], ReductionKind::Sum))?;
+    let sum = recorder.record(Category::Reduce, || x.sum(&[2]))?;
     let sum = recorder.record(Category::Reshape, || sum.reshape(keep_dims))?;
     let mean = recorder.record(Category::Div, || Div::div(&sum, &inputs.d_model))?;
     let centered = recorder.record(Category::Sub, || Sub::sub(x, &mean))?;
     let squared = recorder.record(Category::Mul, || Mul::mul(&centered, &centered))?;
-    let sum = recorder.record(Category::Reduce, || squared.reduce(&[2], ReductionKind::Sum))?;
+    let sum = recorder.record(Category::Reduce, || squared.sum(&[2]))?;
     let sum = recorder.record(Category::Reshape, || sum.reshape(keep_dims))?;
     let variance = recorder.record(Category::Div, || Div::div(&sum, &inputs.d_model))?;
     let variance = recorder.record(Category::Add, || Add::add(&variance, &inputs.epsilon))?;
@@ -734,11 +734,11 @@ where
             let scores = recorder.record(Category::Add, || Add::add(&scores, &inputs.mask))?;
             let p = if configuration.primitive_softmax {
                 let keep_dims = [b, n, s, 1];
-                let max = recorder.record(Category::Reduce, || scores.reduce(&[3], ReductionKind::Max))?;
+                let max = recorder.record(Category::Reduce, || scores.max(&[3]))?;
                 let max = recorder.record(Category::Reshape, || max.reshape(keep_dims))?;
                 let shifted = recorder.record(Category::Sub, || Sub::sub(&scores, &max))?;
                 let unnormalized = recorder.record(Category::Exp, || shifted.exp())?;
-                let sum = recorder.record(Category::Reduce, || unnormalized.reduce(&[3], ReductionKind::Sum))?;
+                let sum = recorder.record(Category::Reduce, || unnormalized.sum(&[3]))?;
                 let sum = recorder.record(Category::Reshape, || sum.reshape(keep_dims))?;
                 recorder.record(Category::Div, || Div::div(&unnormalized, &sum))?
             } else if let Some(softmax_function) = attention_function.softmax {
@@ -811,7 +811,7 @@ where
     // Reduce on the device so the host can wait for the entire pass by reading just one scalar.
     let x = layer_norm(&x, &model.final_scale, &model.final_shift, inputs, configuration, recorder)?;
     let logits = recorder.record(Category::Dot, || x.dot(&model.unembedding, &plan.projection))?;
-    recorder.record(Category::Reduce, || logits.reduce(&[0, 1, 2], ReductionKind::Sum))
+    recorder.record(Category::Reduce, || logits.sum(&[0, 1, 2]))
 }
 
 /// Copies the `f32` scalar `sum` to the host.

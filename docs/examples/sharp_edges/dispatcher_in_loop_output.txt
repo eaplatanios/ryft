@@ -1,0 +1,3 @@
+dispatcher inside the loop: traces = 3
+XLA compilations = 1, memory hits = 2
+dispatcher before the loop: traces = 1

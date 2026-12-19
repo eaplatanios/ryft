@@ -98,7 +98,9 @@ this process can issue commands to. A client in a distributed job may also know 
 The program declares one argument of type `tensor<3xf32>`. [`client.buffer`][buffers] describes the same vector to the
 runtime with `BufferType::F32`, shape `[3]`, and twelve bytes in native byte order. The two `None` arguments select
 dense layouts for the host and the device. Passing `device` selects its default [memory][memories]. A shape of `[1, 3]`
-would require the same twelve bytes but describe a matrix, so it would no longer match the function's argument.
+would require the same twelve bytes but describe a matrix, so it would no longer match the function's argument. The CPU
+plugin does not reject that mismatch. The example still returns a vector of three squares, so checking the shape of
+each input against the program is up to you.
 
 `ExecutionInput::from(buffer)` keeps the buffer in a shared handle and leaves donation disabled. Donation lets the
 runtime reuse input storage for an output when the caller gives up the input. `ExecutionDeviceInputs` groups all the

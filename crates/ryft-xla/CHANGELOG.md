@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added borrowed operands and numeric scalars on either side of `+`, `-`, `*`, `/`, and `%` for eager `Array` and
+  array-valued `Value` operands. Scalars follow the array's element type and device placement.
 - Added `KernelTuner::prepare_contract` to qualify alternatives and publish warmed programs under the same
   `KernelContract` used for catalog selection.
 - Added `Session::kernel_environment` to build a device environment from a mesh and the session's runtime capabilities.

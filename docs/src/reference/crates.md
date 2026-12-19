@@ -1,0 +1,125 @@
+# Crates
+
+The Ryft workspace contains 13 libraries and two unpublished crates that run from a checkout of the
+[repository](https://github.com/eaplatanios/ryft). This page lists every crate with its purpose, Cargo features, README,
+the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at
+the commit that this guide documents.
+
+## Start with `ryft`
+
+Most programs need one dependency, the `ryft` crate. It always includes `ryft-core`, `ryft-macros` and `ryft-kernels`
+and re-exports the APIs of the first two at its root. Its features add the other libraries, each under a module of
+its own. The programs in this guide import everything through `ryft`, with the dependency entries that
+[Installation](../getting-started/installation.md#which-code-the-dependency-entries-install) explains.
+
+| Feature of `ryft` | What it adds | Where the reader finds it |
+|---|---|---|
+| None | `ryft-core`, `ryft-macros` and `ryft-kernels` | The crate root, `ryft::core`, `ryft::macros` and `ryft::kernels` |
+| `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
+| `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
+| `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression in `ryft-checkpoints` | `ryft::checkpoints` |
+| `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
+| `cuda-12`, `cuda-13` and `rocm-10` | `cuda` or `rocm`, `xla` and the matching PJRT plugin | `ryft::xla` with `Platform::Cuda` or `Platform::Rocm` |
+| `tpu`, `neuron`, `metal` and `mps` | `xla` and the matching PJRT plugin | `ryft::xla` with the matching `Platform` |
+| `cutile` | `cuda`, `xla` and the cuTile compiler of `ryft-cuda` | `ryft::cuda::kernels::cutile` |
+| `mosaic` | `xla` and `ryft-mosaic` | `ryft::mosaic` |
+| `triton` | `ryft-triton` | `ryft::triton` |
+
+Depend on `ryft-xla-sys` directly if you need its raw bindings. The [feature
+flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) in the root README describe each feature
+in more detail, and [Platform Support](platform-support.md) records which platform features have been run.
+
+## Libraries
+
+The libraries fall into the four groups of the [root README](https://github.com/eaplatanios/ryft/blob/main/README.md),
+and `ryft` combines them. The purpose of each crate is the subtitle of its README, without a closing "for Ryft" or "in
+Ryft". A crate with no features in the table has none of its own. The versions are those in the manifests at this
+commit.
+
+| Crate | Version | Purpose | Guide | API |
+|---|---|---|---|---|
+| [`ryft`](https://github.com/eaplatanios/ryft/blob/main/README.md) | `0.0.4` | A Rust framework for tracing, automatic differentiation, and just-in-time compilation | [Introduction](../index.md), [Installation](../getting-started/installation.md), [Quickstart](../getting-started/quickstart.md) | [`ryft`](../api/ryft/index.html) |
+
+### Transform a Function
+
+| Crate | Version | Purpose | Features | Guide | API |
+|---|---|---|---|---|---|
+| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, and composable program transformations | | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
+| [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.4` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
+
+### Save and Restore Training State
+
+| Crate | Version | Purpose | Features | Guide | API |
+|---|---|---|---|---|---|
+| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
+
+### Compile for CPUs, GPUs and Other Accelerators
+
+| Crate | Version | Purpose | Features | Guide | API |
+|---|---|---|---|---|---|
+| [`ryft-xla`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md) | `0.0.2` | Device arrays and just-in-time compilation with XLA | The accelerator features | [Sessions and Platforms](../xla/sessions-and-platforms.md), [Just-In-Time Compilation](../compilation/just-in-time-compilation.md), [Meshes and Sharded Arrays](../sharding/meshes-and-sharded-arrays.md) | [`ryft_xla`](../api/ryft_xla/index.html) |
+| [`ryft-mlir`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md) | `0.0.4` | Rust APIs for building and transforming MLIR programs | | [Low-Level Bindings](low-level-bindings.md) | Not on this site |
+| [`ryft-pjrt`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md) | `0.0.4` | Rust APIs for compiling and running programs with PJRT | The accelerator features | [Low-Level Bindings](low-level-bindings.md) | [`ryft_pjrt`](../api/ryft_pjrt/index.html) |
+| [`ryft-xla-sys`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md) | `0.0.4` | Native libraries and Rust bindings for XLA, MLIR, and PJRT | The accelerator features, `triton` and `generate-bindings` | [Installation](../getting-started/installation.md) | [`ryft_xla_sys`](../api/ryft_xla_sys/index.html) |
+
+The accelerator features are `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`. Each one asks
+`ryft-xla-sys` for the PJRT plugin of that accelerator. On Linux with a CUDA or ROCm feature, the `triton` feature of
+`ryft-xla-sys` selects the GPU native archive, which contains the Triton compiler, and `generate-bindings` regenerates
+the C API bindings during an XLA upgrade. The API reference on this site has no pages for `ryft-mlir`, for the reason
+that [API Reference](api-reference.md#coverage-and-features) gives.
+
+### Write Custom GPU Kernels
+
+| Crate | Version | Purpose | Features | Guide | API |
+|---|---|---|---|---|---|
+| [`ryft-kernels`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md) | `0.0.2` | Writing and verifying portable compute kernels in Rust | | [The Kernel Language](../kernels/kernel-language.md), [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) | [`ryft_kernels`](../api/ryft_kernels/index.html) |
+| [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) | `0.0.1` | CUDA kernel loading, compilation, and execution support | `collectives`, `cutile`, `xla`, `cuda-12` and `cuda-13` | [CUDA](../kernels/cuda.md), [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md) | [`ryft_cuda`](../api/ryft_cuda/index.html) |
+| [`ryft-mosaic`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) | `0.0.1` | Compiling and running Ryft kernels with Mosaic GPU | `xla` | [Mosaic GPU](../kernels/mosaic-gpu.md) | [`ryft_mosaic`](../api/ryft_mosaic/index.html) |
+| [`ryft-triton`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) | `0.0.1` | Compiling and running Ryft kernels using Triton on NVIDIA and AMD GPUs | `cuda`, `rocm`, `xla`, `cuda-12`, `cuda-13` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_triton`](../api/ryft_triton/index.html) |
+| [`ryft-rocm`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md) | `0.0.1` | ROCm kernel loading and execution support | `xla` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_rocm`](../api/ryft_rocm/index.html) |
+
+`ryft-kernels` defines and verifies a kernel and runs it in the host interpreter. The other four compile a verified
+kernel for a GPU or launch a compiled one. In each of them the `xla` feature adds the adapter that embeds the kernel
+in an XLA program. A platform feature of `ryft`, such as `cuda-13`, selects the PJRT plugin that runs that program.
+
+## Tools in the Repository
+
+Run `cargo run -p ryft-docs -- check host` to check the guide’s host examples or `cargo test -p ryft-macros-tests` to
+check the macros. Run both commands from the repository root.
+
+| Crate | Directory | Purpose | Features |
+|---|---|---|---|
+| [`ryft-docs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-docs/README.md) | `crates/ryft-docs` | Checks, builds, and previews the Ryft guide | |
+| [`ryft-macros-tests`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-macros-tests) | `crates/ryft-macros-tests` | Tests for Ryft macros | |
+
+`ryft-macros-tests` has no README. It compiles programs that use the derives and attribute macros against `ryft`,
+including programs that must fail to compile. `ryft-docs` depends on no Ryft crate and no native library. It runs the
+programs of this guide as separate Cargo projects with the dependency entries that each chapter shows.
+
+## How the Crates Depend on Each Other
+
+The following table lists the dependencies of each library on other Ryft crates. An optional dependency is enabled by
+the feature in parentheses. The dependencies point from the integrations toward the core:
+
+| Crate | Ryft dependencies | Optional Ryft dependencies |
+|---|---|---|
+| `ryft-macros` | None | None |
+| `ryft-core` | `ryft-macros` | None |
+| `ryft-kernels` | `ryft-core`, `ryft-macros` | None |
+| `ryft-checkpoints` | `ryft-core`, `ryft-macros` | `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft-xla-sys` | None | None |
+| `ryft-mlir` | `ryft-xla-sys` | None |
+| `ryft-pjrt` | `ryft-xla-sys` | None |
+| `ryft-xla` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-pjrt`, `ryft-xla-sys` | None |
+| `ryft-cuda` | None | `ryft-core`, `ryft-kernels` (`collectives`), `ryft-macros` (`cutile`), `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft-rocm` | None | `ryft-core`, `ryft-kernels`, `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft-mosaic` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft-triton` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-cuda` (`cuda`), `ryft-rocm` (`rocm`), `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft` | `ryft-core`, `ryft-kernels`, `ryft-macros` | The others except `ryft-xla-sys`, through the features above |
+
+Two consequences follow for a project. First, `ryft` with `default-features = false` builds without any native code,
+because none of its three required crates depends on `ryft-xla-sys`. Second, a build that includes `ryft-triton` or
+`ryft-mosaic` includes `ryft-xla-sys`, whose build script downloads the native archive on the first build. That is why
+the `triton` feature of `ryft` downloads the archive even without `xla`.
+[Architecture and Extensibility](../extending/architecture-and-extensibility.md) follows a computation through these
+crates.

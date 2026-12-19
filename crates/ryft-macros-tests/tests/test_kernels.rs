@@ -9,7 +9,7 @@ use core_alias::{
     BROADCAST_OPERATION_NAME, CONCATENATE_OPERATION_NAME, CONDITION_OPERATION_NAME, Ceil, Clamp, Compare,
     ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType, Dimension,
     DimensionBounds, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp,
-    LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Operation, Pow,
+    LogicalMesh, Logistic, Maximum, Memory, MeshAxis, MeshAxisType, Minimum, NestedTracingContext, Operation, Pow,
     ProgramError, ProjectedValue, REDUCE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
     RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead,
     ReferenceWrite, Reshape, Round, Rsqrt, Select, Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan,
@@ -586,7 +586,7 @@ fn unsuffixed_literals(
     #[output(data_type = Boolean, shape = [input.shape()[0]])] positive: &mut Array,
 ) {
     scaled.store(input.load() * 2.0);
-    rectified.store(input.load().max(0.0));
+    rectified.store(input.load().maximum(0.0));
     complemented.store(1 - input.load());
     positive.store(0.5 < input.load());
 }
@@ -930,7 +930,7 @@ mod capabilities {
         away.store(value.round_with_method(RoundingMethod::AwayFromZero));
     }
 
-    binary!(atan2, log_add_exp, max, min, pow);
+    binary!(atan2, log_add_exp, maximum, minimum, pow);
 
     /// Clamps a vector between two elementwise bounds.
     #[ryft_macros::kernel(crate = "kernels_alias")]
@@ -943,8 +943,8 @@ mod capabilities {
         output.store(input.load().clamp(lower.load(), upper.load()));
     }
 
-    reduction!(F32: reduce_sum, reduce_product, reduce_mean, reduce_log_sum_exp, reduce_max, reduce_min);
-    reduction!(Boolean: reduce_any, reduce_all);
+    reduction!(F32: sum, product, mean, log_sum_exp, max, min);
+    reduction!(Boolean: any, all);
 
     /// Ordinary method lookup prefers this caller's by-value receiver over a borrowed receiver.
     mod owned {
@@ -2445,7 +2445,7 @@ fn test_kernel_coordinate_arithmetic() {
     #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 5))]
     fn offsets(#[output(data_type = I32, shape = [5], block = [1], index = [i])] output: &mut Array) {
         let offset = (3 + i * 2) / 2 - 1;
-        let coordinate = (offset % 3).max(i.saturating_sub(1)).min(3);
+        let coordinate = (offset % 3).maximum(i.saturating_sub(1)).minimum(3);
         output.store((coordinate as i32).broadcast([1], []));
     }
 
@@ -2475,7 +2475,7 @@ fn test_kernel_coordinate_cast_after_condition() {
         } else {
             offset
         };
-        output.store(((coordinate + i.max(j)) as i32).broadcast([1, 1], []));
+        output.store(((coordinate + i.maximum(j)) as i32).broadcast([1, 1], []));
     }
 
     assert_eq!(joined::<Array>(), Ok(Array::matrix(3, 2, vec![2i32, 3, 5, 5, 8, 8]).unwrap()));
@@ -2518,18 +2518,18 @@ fn test_kernel_capabilities() {
     assert_eq!(capabilities::tanh(&input), input.tanh());
     assert_eq!(capabilities::atan2(&input, &other), input.atan2(&other));
     assert_eq!(capabilities::log_add_exp(&input, &other), input.log_add_exp(&other));
-    assert_eq!(capabilities::max(&input, &other), Max::max(&input, &other));
-    assert_eq!(capabilities::min(&input, &other), Min::min(&input, &other));
+    assert_eq!(capabilities::maximum(&input, &other), Maximum::maximum(&input, &other));
+    assert_eq!(capabilities::minimum(&input, &other), Minimum::minimum(&input, &other));
     assert_eq!(capabilities::pow(&input, &other), input.pow(&other));
-    assert_eq!(capabilities::reduce_sum(&input), input.reduce(&[0], ReductionKind::Sum));
-    assert_eq!(capabilities::reduce_product(&input), input.reduce(&[0], ReductionKind::Product));
-    assert_eq!(capabilities::reduce_mean(&input), input.reduce(&[0], ReductionKind::Mean));
-    assert_eq!(capabilities::reduce_log_sum_exp(&input), input.reduce(&[0], ReductionKind::LogSumExp));
-    assert_eq!(capabilities::reduce_max(&input), Ok(Array::scalar(0.75f32).unwrap()));
-    assert_eq!(capabilities::reduce_min(&input), Ok(Array::scalar(0.25f32).unwrap()));
+    assert_eq!(capabilities::sum(&input), input.reduce(&[0], ReductionKind::Sum));
+    assert_eq!(capabilities::product(&input), input.reduce(&[0], ReductionKind::Product));
+    assert_eq!(capabilities::mean(&input), input.reduce(&[0], ReductionKind::Mean));
+    assert_eq!(capabilities::log_sum_exp(&input), input.reduce(&[0], ReductionKind::LogSumExp));
+    assert_eq!(capabilities::max(&input), Ok(Array::scalar(0.75f32).unwrap()));
+    assert_eq!(capabilities::min(&input), Ok(Array::scalar(0.25f32).unwrap()));
     let flags = Array::vector(vec![true, false, true]).unwrap();
-    assert_eq!(capabilities::reduce_any(&flags), Ok(Array::scalar(true).unwrap()));
-    assert_eq!(capabilities::reduce_all(&flags), Ok(Array::scalar(false).unwrap()));
+    assert_eq!(capabilities::any(&flags), Ok(Array::scalar(true).unwrap()));
+    assert_eq!(capabilities::all(&flags), Ok(Array::scalar(false).unwrap()));
 }
 
 #[test]

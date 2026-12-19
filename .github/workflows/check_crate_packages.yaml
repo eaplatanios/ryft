@@ -1,0 +1,48 @@
+name: Check Crate Packages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-licenses:
+    name: Check Packaged Licenses and Notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare Packaged Files with Repository Originals
+        shell: python3 {0}
+        run: |
+          import json
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version=1",
+          ]))
+          packages = [package for package in metadata["packages"] if package["publish"] != []]
+
+          # Package the crates together so Cargo can resolve unpublished workspace dependencies.
+          subprocess.run([
+              "cargo", "package", "--locked", "--no-verify",
+              *[f"--package={package['name']}" for package in packages],
+          ], check=True)
+
+          directory = Path(metadata["target_directory"]) / "package"
+          for package in packages:
+              name = f"{package['name']}-{package['version']}"
+              with tarfile.open(directory / f"{name}.crate") as archive:
+                  for filename in ("LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
+                      member = archive.getmember(f"{name}/{filename}")
+                      if not member.isfile() or archive.extractfile(member).read() != Path(filename).read_bytes():
+                          raise SystemExit(f"{member.name} does not match the repository's {filename}")
+              print(f"Verified {name}")

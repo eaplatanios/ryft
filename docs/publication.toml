@@ -1,0 +1,15 @@
+# The chapters that are written and that `main` must not publish yet. `cargo run --locked -p ryft-docs -- build
+# --publish` leaves them out of the published book, and every other build still shows them.
+#
+# A chapter that is still a placeholder needs no record, because a publication build leaves it out anyway. Add a record
+# for a chapter that awaits a review or a fix:
+#
+#   [[withheld]]
+#   chapter = "sharding/meshes-and-sharded-arrays.md"
+#   reason = "it awaits the review of its sharded examples"
+#
+# - `chapter`: the path relative to `docs/src`, as `SUMMARY.md` lists it.
+# - `reason`: why the chapter is not published yet, worded to follow "because". The build prints it.
+#
+# Every build fails on a record whose chapter `SUMMARY.md` does not list, that is a placeholder or the entry page, or
+# that gives no reason. A publication build fails when a published chapter links to a withheld one.

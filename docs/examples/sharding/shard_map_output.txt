@@ -1,0 +1,19 @@
+global input: f32[8][sharding={mesh<['x'=4:manual]>, [{'x'}]}]
+local input: f32[2][sharding={mesh<['x'=4:manual]>, [{}], varying_manual={'x'}}]
+local sum: f32[][sharding={mesh<['x'=4:manual]>, [], varying_manual={'x'}}]
+total: f32[][sharding={mesh<['x'=4:manual]>, []}]
+normalized:
+  type = f32[8][sharding={mesh<['x'=4:manual]>, [{'x'}]}]
+  sharding = {mesh<['x'=4:manual]>, [{'x'}]}
+  device 0: shape = [2], values = [0.027777778, 0.055555556]
+  device 1: shape = [2], values = [0.083333336, 0.11111111]
+  device 2: shape = [2], values = [0.1388889, 0.16666667]
+  device 3: shape = [2], values = [0.19444445, 0.22222222]
+total:
+  type = f32[][sharding={mesh<['x'=4:manual]>, []}]
+  sharding = {mesh<['x'=4:manual]>, []}
+  device 0: shape = [], values = [36.0]
+  device 1: shape = [], values = [36.0]
+  device 2: shape = [], values = [36.0]
+  device 3: shape = [], values = [36.0]
+`shard_map` body output #0 varies along active manual axis `x`, which its output sharding does not tile

@@ -1,0 +1,4 @@
+reference gradient = [0.3333, -0.0000, -0.6667]
+stopped reference gradient = [0.0000, 0.0000, 0.0000]
+energy = 5.0000
+error: gradient output must be a rank-0 scalar but got f32[3]

@@ -10,8 +10,10 @@
 //!
 //! A device transfer consumes the transfer budget and the corresponding read or write budget. Copying staged tiles
 //! into the final checkpoint uses both read and write space. To avoid two multipart writers waiting for each other's
-//! buffers, a finite write limit lets one worker at a time hold write space until it releases its last buffer.
-//! A format or device that needs an entire element, part or array at once can fail if the limit is too small.
+//! buffers, a finite write limit lets one worker at a time hold write space until it releases its last buffer. Managed
+//! XLA saves can retain host tiles across the handoff to the worker. These tiles use up to half the finite write budget
+//! across all saves and leave transfer space free between copies. A format or device that needs an entire element, part
+//! or array at once can fail if the limit is too small.
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
@@ -140,6 +142,10 @@ pub(crate) enum Budget {
     /// Write to storage.
     Write,
 
+    /// Host tiles that follow a save from its caller to its worker.
+    #[cfg(any(feature = "xla", test))]
+    Retained,
+
     /// Copy staged tiles from temporary storage to the final format.
     Staging,
 
@@ -153,21 +159,27 @@ pub(crate) enum Budget {
 }
 
 impl Budget {
-    /// Returns the total capacity of an empty pool.
+    /// Returns the capacity available for working buffers after accounting for retained tiles.
     pub(crate) fn capacity(self, context: &CheckpointOperationContext) -> usize {
-        self.available(context.memory_limits(), [0; 3])
+        let limits = context.memory_limits();
+        let mut used = [0; 3];
+        if limits.write_bytes() != usize::MAX && self.indices().contains(&WRITE) {
+            let usage = limits.pool.usage.lock().expect("the checkpoint memory pool was poisoned");
+            used[WRITE] = usage.retained;
+        }
+        self.available(limits, used)
     }
 
-    /// Returns the largest buffer this worker can reserve while keeping its current buffers. This hard limit
-    /// stays independent of the reservations and requests of other workers.
+    /// Returns the largest buffer this worker can reserve alongside its buffers and the pool's retained tiles.
+    /// Ordinary reservations on other threads can delay acquisition without reducing this limit.
     pub(crate) fn limit(self, context: &CheckpointOperationContext) -> usize {
-        if self.capacity(context) == usize::MAX {
+        if self.available(context.memory_limits(), [0; 3]) == usize::MAX {
             return usize::MAX;
         }
 
         let limits = context.memory_limits();
         let usage = limits.pool.usage.lock().expect("the checkpoint memory pool was poisoned");
-        self.available(limits, usage.held(thread::current().id()))
+        self.available(limits, usage.committed(thread::current().id()))
     }
 
     /// Chooses a chunk size for a splittable transfer. Always leave room for at least one element when possible,
@@ -180,7 +192,7 @@ impl Budget {
         }
 
         let usage = limits.pool.usage.lock().expect("the checkpoint memory pool was poisoned");
-        let limit = self.available(limits, usage.held(thread::current().id()));
+        let limit = self.available(limits, usage.committed(thread::current().id()));
         if usage.transfer_workers > 1 {
             limit.min((usage.transfer_peak / usage.transfer_workers).max(minimum))
         } else {
@@ -228,7 +240,7 @@ impl Budget {
         wait: bool,
     ) -> Result<Option<Reservation>, CheckpointError> {
         context.validate_not_canceled()?;
-        let allocation = if bytes == 0 || self.capacity(context) == usize::MAX {
+        let allocation = if bytes == 0 || self.available(context.memory_limits(), [0; 3]) == usize::MAX {
             None
         } else {
             let limits = context.memory_limits();
@@ -238,7 +250,16 @@ impl Budget {
             let held = usage.held(owner);
             let reading = self.indices().contains(&READ) && limits.read_bytes() != usize::MAX;
             let scratch = if reading { scratch } else { 0 };
-            let available = self.available(limits, held);
+            let available = self.available(limits, usage.committed(owner));
+
+            // Leave at least half the pool for transfers and writers across all saves.
+            #[cfg(any(feature = "xla", test))]
+            let available = if matches!(self, Self::Retained) {
+                available.min(limits.write_bytes() / 2 - usage.retained)
+            } else {
+                available
+            };
+
             if bytes > available {
                 if !wait {
                     return Ok(None);
@@ -270,7 +291,7 @@ impl Budget {
             let mut queued = false;
             while bytes > self.available(limits, usage.total)
                 || (reading && bytes + scratch > limits.read_bytes() - usage.read_charge(owner))
-                || (writing && usage.total[WRITE] > held[WRITE])
+                || (writing && usage.total[WRITE] > held[WRITE] + usage.retained)
                 || ((!nested || !wait) && usage.has_predecessor(limits, owner, self))
             {
                 if !wait {
@@ -321,6 +342,13 @@ impl Budget {
 
             for &index in self.indices() {
                 usage.total[index] += bytes;
+
+                #[cfg(any(feature = "xla", test))]
+                if matches!(self, Self::Retained) {
+                    usage.retained += bytes;
+                    continue;
+                }
+
                 usage.owners.entry(owner).or_default().bytes[index] += bytes;
             }
 
@@ -350,6 +378,8 @@ impl Budget {
         match self {
             Self::Read => &[READ],
             Self::Write => &[WRITE],
+            #[cfg(any(feature = "xla", test))]
+            Self::Retained => &[WRITE],
             Self::Staging => &[READ, WRITE],
             #[cfg(any(feature = "xla", test))]
             Self::Upload => &[READ, TRANSFER],
@@ -385,6 +415,13 @@ impl Drop for Reservation {
 
         for &index in budget.indices() {
             usage.total[index] -= bytes;
+
+            #[cfg(any(feature = "xla", test))]
+            if matches!(budget, Budget::Retained) {
+                usage.retained -= bytes;
+                continue;
+            }
+
             usage.owners.get_mut(owner).unwrap().bytes[index] -= bytes;
         }
 
@@ -433,6 +470,9 @@ struct Usage {
     /// Combined read, write and transfer bytes.
     total: [usize; 3],
 
+    /// Part of the write total held across worker handoffs, independent of the active streaming writer.
+    retained: usize,
+
     /// Contributions of workers currently holding buffers.
     owners: HashMap<ThreadId, WorkerUsage>,
 
@@ -449,6 +489,13 @@ struct Usage {
 }
 
 impl Usage {
+    /// Includes staged tiles when sizing working buffers on either side of a handoff.
+    fn committed(&self, owner: ThreadId) -> [usize; 3] {
+        let mut held = self.held(owner);
+        held[WRITE] += self.retained;
+        held
+    }
+
     /// Returns the charge for this worker, including any enclosing operation on the same pool.
     fn held(&self, owner: ThreadId) -> [usize; 3] {
         self.owners.get(&owner).map(|usage| usage.bytes).unwrap_or_default()
@@ -846,6 +893,46 @@ mod tests {
         });
         assert!(limits.pool.usage.lock().unwrap().owners.is_empty());
         assert!(limits.pool.usage.lock().unwrap().waiters.is_empty());
+    }
+
+    #[test]
+    fn test_budget_retained() {
+        let limits = MemoryLimits::new().with_write_bytes(17).with_transfer_bytes(5);
+        let caller = CheckpointOperationContext::from(limits.clone());
+        let worker = CheckpointOperationContext::from(limits.clone());
+        let first = Budget::Retained.try_reserve(&caller, 5).unwrap().unwrap();
+        assert_eq!(Budget::Write.capacity(&worker), 12);
+        assert_eq!(Budget::Download.limit(&worker), 5);
+        assert!(Budget::Retained.try_reserve(&worker, 4).unwrap().is_none());
+        let second = Budget::Retained.try_reserve(&worker, 3).unwrap().unwrap();
+        assert_eq!(Budget::Staging.limit(&caller), 9);
+
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // The worker can fill the remaining space with an output part and its input.
+                    let part = Budget::Write.reserve(&worker, 4).unwrap();
+                    assert_eq!(Budget::Write.limit(&worker), 5);
+                    let input = Budget::Download.reserve(&worker, 5).unwrap();
+                    assert_eq!(Budget::Write.limit(&worker), 0);
+                    assert_eq!(limits.pool.usage.lock().unwrap().total[WRITE], 17);
+
+                    // Retire the transfer and part before releasing the earlier save's retained tiles.
+                    drop((input, part, first));
+
+                    assert_eq!(Budget::Write.limit(&worker), 14);
+                })
+                .join()
+                .unwrap();
+        });
+
+        assert_eq!(Budget::Write.limit(&caller), 14);
+
+        // The last retained allocation may be released on either thread.
+        drop(second);
+
+        assert_eq!(Budget::Write.capacity(&caller), 17);
+        assert_eq!(limits.pool.usage.lock().unwrap().total, [0; 3]);
     }
 
     #[test]

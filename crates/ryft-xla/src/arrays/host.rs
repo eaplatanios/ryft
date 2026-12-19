@@ -117,9 +117,9 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{
     Add, Array as CoreArray, ArrayAddressing, ArrayElement, ArrayType, Complex, ConvertElementType, DataType, Device,
-    DeviceMesh, Layout, LogicalMesh, Max, MeshAxis, MeshAxisType, Min, Or, Placement, PlacementRequest, ProgramError,
-    Sharding, Typed, UnreducedKind, decode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz,
-    f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    DeviceMesh, Layout, LogicalMesh, Maximum, MeshAxis, MeshAxisType, Minimum, Or, Placement, PlacementRequest,
+    ProgramError, Sharding, Typed, UnreducedKind, decode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3,
+    f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use ryft_pjrt::{
     Buffer, BufferSpecification, BufferType, Client, Device as PjrtDevice, DeviceId, Error as PjrtError,
@@ -348,18 +348,41 @@ impl Array {
     /// This lets a reader combine ranges that are consecutive in storage even when they are strided in the array.
     ///
     /// The reader receives the number of elements in the upload and an iterator of nonempty, increasing ranges of
-    /// global row-major element indices. It must return their native bytes concatenated in order. The iterator
-    /// computes ranges on demand, so the number of rows in an upload does not determine its memory usage.
+    /// global row-major element indices. It must return their native bytes concatenated in order. The iterator computes
+    /// ranges on demand, so the number of rows in an upload does not determine its memory usage. Shards are visited in
+    /// order of their first global element, with all chunks of one shard together. Processes that share several shards
+    /// therefore visit them in the same order even on a permuted mesh.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::from_host_reader`], including a byte count mismatch for an incomplete upload.
+    #[inline]
     pub fn from_host_chunk_reader(
         session: &Session,
         r#type: ArrayType,
         mesh: DeviceMesh,
         sharding: Option<Sharding>,
         max_chunk_bytes: usize,
+        read: impl FnMut(usize, &mut dyn Iterator<Item = Range<usize>>) -> Result<Vec<u8>, Error>,
+    ) -> Result<Self, Error> {
+        Self::from_host_chunk_reader_on_devices(session, r#type, mesh, sharding, max_chunk_bytes, |_| true, read)
+    }
+
+    /// Creates an [`Array`] like [`Self::from_host_chunk_reader`], uploading only to local devices selected by
+    /// `include`. Omitted shards retain their global placement but have no buffer. A slice with no selected devices
+    /// requires no reads. This lets a collective supply the remaining replicas after the upload. [`DataType::Zero`]
+    /// has no payload and keeps its usual placement on all local devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same placement, read and transfer errors as [`Self::from_host_chunk_reader`].
+    pub fn from_host_chunk_reader_on_devices(
+        session: &Session,
+        r#type: ArrayType,
+        mesh: DeviceMesh,
+        sharding: Option<Sharding>,
+        max_chunk_bytes: usize,
+        include: impl Fn(DeviceId) -> bool,
         mut read: impl FnMut(usize, &mut dyn Iterator<Item = Range<usize>>) -> Result<Vec<u8>, Error>,
     ) -> Result<Self, Error> {
         let data_type = r#type.data_type();
@@ -371,7 +394,7 @@ impl Array {
         let client = session.client();
         let devices = client.addressable_devices()?;
         let uploads = HostBufferUploads::new(session, r#type, Some(mesh), sharding, None, devices)?;
-        let HostBufferUploads { r#type, sharding, mesh, layout, device_layout, shards, .. } = uploads;
+        let HostBufferUploads { r#type, sharding, mesh, layout, device_layout, mut shards, .. } = uploads;
         let buffer_type = data_type.executable_buffer_type();
         let chunk_size = max_chunk_bytes / element_size;
         if chunk_size == 0 {
@@ -381,10 +404,19 @@ impl Array {
             .into());
         }
 
-        // Group local replicas by the bytes they need. Visit each group in shard order and transfer each chunk to
+        // Local mesh order can disagree across processes when replicas are interleaved with partitions.
+        shards.sort_by_key(|shard| match &shard.source {
+            HostShardSource::Window { window, .. } => window.start,
+            HostShardSource::AdditiveIdentity { .. } => 0,
+        });
+
+        // Group local replicas by the bytes they need. Visit each group once and transfer each chunk to
         // every replica before releasing it, so no replica needs a second read or a cache of earlier chunks.
         let mut replicas = HashMap::new();
         for shard in &shards {
+            if !include(shard.device.id()?) {
+                continue;
+            }
             let memories = replicas.entry((&shard.dimensions, &shard.source)).or_insert_with(Vec::new);
             memories.push(shard.device.memory(r#type.memory())?);
         }
@@ -458,6 +490,35 @@ impl Array {
         }
 
         Self::from_addressable_buffers_internal(session, r#type, Some(sharding), mesh, layout, buffers, false)
+    }
+
+    /// Allocates an uninitialized PJRT [`Buffer`] with the shape, element type, layout and memory of the shard on
+    /// `device_id`. This does not modify the array. Use it for scratch space, such as an ignored operand of a device
+    /// collective. Do not read the contents or expose them as array values before they have been initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device is absent from the mesh or belongs to another process, or if PJRT cannot
+    /// allocate the requested buffer.
+    pub fn uninitialized_shard_buffer(&self, device_id: DeviceId) -> Result<Buffer<'static>, Error> {
+        let shard = self.device_shard(device_id).ok_or(ArrayError::DeviceNotInMesh { device_id })?;
+        let client = self.session().client();
+        let process_index = client.process_index()?;
+        if shard.device().process_index() != process_index {
+            return Err(ArrayError::NonAddressableDevice { device_id, process_index }.into());
+        }
+
+        let r#type = self.r#type();
+        let dimensions = shard.shape().as_slice().iter().map(|&size| size as u64).collect::<Vec<_>>();
+        let mut specification = BufferSpecification::new(r#type.data_type().executable_buffer_type(), dimensions);
+        if let Some(layout) = r#type.layout() {
+            specification.layout = layout.to_pjrt()?;
+        }
+
+        let device = client.lookup_device(device_id)?;
+        let memory = device.memory(r#type.memory())?;
+
+        Ok(client.uninitialized_buffer(specification, memory)?)
     }
 
     /// Creates an [`Array`] like [`Self::from_host_buffer`] does, but from host bytes that `readback` produces later.
@@ -1535,8 +1596,8 @@ fn combine_unreduced_contributions(
     Ok(match kind {
         UnreducedKind::Sum if tile.r#type().data_type() == DataType::Boolean => Or::or(tile, contribution)?,
         UnreducedKind::Sum => Add::add(tile, contribution)?,
-        UnreducedKind::Max => Max::max(tile, contribution)?,
-        UnreducedKind::Min => Min::min(tile, contribution)?,
+        UnreducedKind::Max => Maximum::maximum(tile, contribution)?,
+        UnreducedKind::Min => Minimum::minimum(tile, contribution)?,
     })
 }
 
@@ -3849,6 +3910,97 @@ mod tests {
             result, Err(Error::Array(error))
                 if matches!(error.as_ref(), ArrayError::HostBufferByteCountMismatch { expected: 12, actual: 11 }),
         ));
+    }
+
+    #[test]
+    fn test_array_from_host_chunk_reader_on_devices() {
+        let session = Session::builder().client(cpu_client(4)).build().unwrap();
+        let mesh = session
+            .mesh([
+                MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+                MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            ])
+            .unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let selected = mesh.devices()[3].id();
+        for include in [true, false] {
+            let mut reads = Vec::new();
+            let array = Array::from_host_chunk_reader_on_devices(
+                &session,
+                ArrayType::new_static(DataType::U8, [7]),
+                mesh.clone(),
+                Some(sharding.clone()),
+                2,
+                |id| include && id == selected,
+                |_, ranges| {
+                    let range = ranges.next().unwrap();
+                    reads.push(range.clone());
+                    Ok(range.map(|index| index as u8).collect())
+                },
+            )
+            .unwrap();
+            assert_eq!(array.shards().len(), 4);
+            assert_eq!(array.addressable_shards().count(), usize::from(include));
+            if include {
+                assert_eq!(reads, [4..6, 6..7]);
+                assert_eq!(array.shards()[3].copy_to_host_bytes().unwrap(), [4, 5, 6]);
+            } else {
+                assert!(reads.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_array_uninitialized_shard_buffer() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let array =
+            Array::from_host_buffer(&session, ArrayType::new_static(DataType::U8, [7]), mesh, Some(sharding), [0; 7])
+                .unwrap();
+        for shard in array.addressable_shards() {
+            let buffer = array.uninitialized_shard_buffer(shard.device().id()).unwrap();
+            assert_eq!(buffer.specification().unwrap(), shard.buffer().unwrap().specification().unwrap());
+        }
+        assert!(matches!(
+            array.uninitialized_shard_buffer(usize::MAX),
+            Err(Error::Array(error)) if matches!(*error, ArrayError::DeviceNotInMesh { .. })
+        ));
+    }
+
+    #[test]
+    fn test_array_from_host_chunk_reader_shard_order() {
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session
+            .mesh([
+                MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+                MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            ])
+            .unwrap();
+        let sharding = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        // Devices in mesh order start at elements 0, 2, 4 and 6 when x partitions rows. Swapping the axes
+        // exchanges the middle two devices, but the reader still sees each shard in global element order.
+        let mut reads = Vec::new();
+        let array = Array::from_host_chunk_reader(
+            &session,
+            ArrayType::new_static(DataType::U8, [2, 4]),
+            mesh,
+            Some(sharding),
+            2,
+            |_, ranges| {
+                let range = ranges.next().unwrap();
+                reads.push(range.clone());
+                Ok(range.map(|index| index as u8).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, [0..2, 2..4, 4..6, 6..8]);
+        assert_eq!(array.copy_to_host_bytes().unwrap(), (0u8..8).collect::<Vec<_>>());
     }
 
     #[test]

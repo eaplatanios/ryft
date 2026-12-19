@@ -3,6 +3,97 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
 )]
 
+//! `ryft-core` lets you write a numerical function in Rust once and change how it runs. A function names the operations
+//! it needs through capability traits such as [`Mul`] and [`Reduce`], and the value passed to it decides what each
+//! operation does. A built-in [`Array`] computes the result immediately. A [`Tracer`] passes the operation to the
+//! active [`Context`], which can record it in a [`Program`] or apply a transformation rule, such as the derivative or
+//! batching rule of that operation. Compiler backends such as [`ryft-xla`][ryft-xla] build on the [`compilation`]
+//! module to run the same programs on devices.
+//!
+//! Most applications depend on the [`ryft`][ryft] facade, which re-exports the root APIs of this crate. The
+//! [README][readme] explains the architecture and follows one function through tracing, differentiation and batching.
+//!
+//! # Example
+//!
+//! The energy of a sampled signal is the sum of its squared samples. Calling `energy` on an [`Array`] evaluates it
+//! directly. [`differentiate_at`] selects the values to differentiate with respect to, and the same `energy` function
+//! then gives the gradient with respect to each sample.
+//!
+//! ```rust
+//! use ryft_core::{Array, Mul, ProgramError, Reduce, differentiate_at};
+//!
+//! /// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
+//! fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+//!     samples.mul(&samples)?.sum(&[0])
+//! }
+//!
+//! fn main() -> Result<(), ProgramError> {
+//!     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
+//!
+//!     // Evaluate the function directly, E(x) = (−2)² + 0² + 3² = 13.
+//!     let value = energy(samples.clone())?;
+//!     assert_eq!(value.elements::<f32>()?, vec![13.0]);
+//!
+//!     // Each sample contributes ∂E/∂xᵢ = 2xᵢ, so ∇E(x) = 2x = [−4, 0, 6].
+//!     let gradient = differentiate_at(samples).gradient(energy)?;
+//!     assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
+//!
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Changing the last sample from `3` to `4` raises the energy to `20` and its gradient entry to `8`, while the other
+//! entries stay at `-4` and `0`.
+//!
+//! # Modules
+//!
+//! Each module below documents its conceptual model and entry points. The crate root re-exports their public items.
+//!
+//!   - [`arrays`] defines multidimensional arrays and their types. [`Array`] is the eager reference implementation with
+//!     fully static shapes, used in tests and examples. [`ArrayType`] describes the data type, shape, layout, memory
+//!     space and sharding of an array, and [`ArrayIrValue`] lets arrays, dimensions and references flow through one
+//!     program.
+//!   - [`axes`] defines positional [`Axis`] values and [`NamedAxes`], which identify batch or device mesh axes through
+//!     the active context stack.
+//!   - [`batching`] vectorizes functions. [`batch`] maps a function over one axis of its inputs, and each
+//!     [`BatchableOperation`] rule decides how its operation handles batched inputs.
+//!   - [`captures`] keeps runtime values that a staged program captures outside of the program. A [`ClosedProgram`]
+//!     pairs the program with those values, so that a compiled executable can be reused with new values of compatible
+//!     types.
+//!   - [`compilation`] provides backend-neutral just-in-time compilation. [`jit`] manages input signatures,
+//!     specialization and executable caches, and a backend implements [`CompilationDomain`] to lower, compile and run
+//!     programs.
+//!   - [`contexts`] defines the [`Domain`] vocabulary of types, values, constants and operations, and the [`Context`]
+//!     protocol that gives binding an operation its meaning (e.g., [`EagerContext`] and [`StagingContext`]).
+//!   - [`differentiation`] provides forward and reverse mode automatic differentiation. Start with
+//!     [`differentiate_at`], and see [`DifferentiationContext`] for how derivative rules, partial evaluation and
+//!     transposition fit together.
+//!   - [`errors`] defines the crate-wide [`Error`] enum, [`CustomError`] for the typed errors of new operations and
+//!     transforms, and [`MaybeFallible`], which lets entry points accept both plain and fallible closures.
+//!   - [`interpretation`] replays a staged [`Program`] in a chosen context through [`Program::interpret`] and
+//!     [`Program::interpret_in_context`]. Eager execution, restaging and transforms share this walk.
+//!   - [`macros`] holds declarative macros for implementing operations, such as elementwise operations and their
+//!     derivative rules, and for checking operation rules in tests (e.g., [`check_gradient`]).
+//!   - [`operations`] defines the capability traits that functions use as bounds (e.g., [`Mul`] and [`Reduce`]) and the
+//!     [`Operation`] types and rules behind them, grouped by family (e.g., arithmetic, reductions, control flow and
+//!     collectives). [`Capability`] describes the conventions that these traits follow.
+//!   - [`parameters`] connects nested Rust values (e.g., tuples, vectors and derived structs) to flat sequences of
+//!     leaves with stable paths. Implement [`Parameterized`] for a structure and [`Parameter`] for a leaf type.
+//!   - [`partial`] provides partial evaluation, which splits a program into work available in a known context and a
+//!     residual program for the rest (see [`PartialEvaluationContext`] and [`PartitionedProgram`]).
+//!   - [`programs`] defines the typed, immutable [`Program`] representation, its [`ProgramBuilder`], the [`Operation`],
+//!     [`Type`] and [`Value`] traits, and the infrastructure that program transforms share.
+//!   - [`specialization`] provides [`SpecializationCache`], a process-local cache that maps each exact configuration of
+//!     a retained function to one traced, lowered, compiled or transformed artifact.
+//!   - [`tracing`] records a Rust function into a [`Program`]. [`trace`] runs the function once with [`Tracer`] values
+//!     in place of its inputs.
+//!   - [`utilities`] holds small shared helpers, such as the [`Color`](utilities::colors::Color) type that sharding
+//!     visualizations use.
+//!
+//! [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+//! [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+//! [readme]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+
 // Derive macros emitted by `ryft-macros` use the public `ryft::...` facade path by default. This `self`-alias
 // lets those same generated paths resolve when those macros are used inside `ryft-core` itself.
 extern crate core;
@@ -108,8 +199,8 @@ pub use operations::{
     ABS_OPERATION_NAME, ADD_OPERATION_NAME, AND_OPERATION_NAME, ARG_MAX_OPERATION_NAME, ARG_MIN_OPERATION_NAME,
     ASSERT_OPERATION_NAME, ATAN2_OPERATION_NAME, AXIS_INDEX_OPERATION_NAME, Abs, AbsOperation, AccumulatingVjp,
     Accuracy, Add, AddOperation, And, AndOperation, ArgMax, ArgMaxOperation, ArgMin, ArgMinOperation,
-    ArithmeticDimensionOperation, ArithmeticOperations, ArrayAssertionBatchingPolicy, Assert, AssertOperation,
-    AssertionError, AssertionFailure, AssertionValue, Atan2, Atan2Operation, AttentionConfiguration,
+    ArithmeticDimensionOperation, ArithmeticOperand, ArithmeticOperations, ArrayAssertionBatchingPolicy, Assert,
+    AssertOperation, AssertionError, AssertionFailure, AssertionValue, Atan2, Atan2Operation, AttentionConfiguration,
     AttentionImplementation, AttentionInputs, AttentionKey, AttentionOperations, AttentionResiduals, AttentionRules,
     AxisIndex, AxisIndexOperation, AxisTypesError, BROADCAST_LIKE_OPERATION_NAME, BROADCAST_OPERATION_NAME, BasicIndex,
     BatchedComposite, BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleFormat, BlockScaleRule,
@@ -141,8 +232,8 @@ pub use operations::{
     DOT_PRODUCT_ATTENTION_COMPOSITE_VERSION, DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME,
     DROPOUT_OPERATION_NAME, DYNAMIC_SLICE_OPERATION_NAME, DYNAMIC_UPDATE_SLICE_OPERATION_NAME, DefaultBatching,
     DefaultJvp, DefaultVjp, Diagonal, DifferentiableDotProductAttention, DimensionAddOperation, DimensionArithmeticKey,
-    DimensionConstant, DimensionDivOperation, DimensionFromScalar, DimensionFromScalarOperation, DimensionMax,
-    DimensionMaxOperation, DimensionMin, DimensionMinOperation, DimensionMulOperation, DimensionPow,
+    DimensionConstant, DimensionDivOperation, DimensionFromScalar, DimensionFromScalarOperation, DimensionMaxOperation,
+    DimensionMaximum, DimensionMinOperation, DimensionMinimum, DimensionMulOperation, DimensionPow,
     DimensionPowOperation, DimensionRemOperation, DimensionSize, DimensionSizeOperation, DimensionSubOperation,
     DimensionToScalar, DimensionToScalarOperation, Div, DivOperation, Dot, DotAlgorithm, DotAlgorithmPreset,
     DotDimensionNumbers, DotInputPrecision, DotOperation, DotOperations, DotPrecision, DotProductAttention, Dropout,
@@ -162,17 +253,17 @@ pub use operations::{
     LOG_ADD_EXP_OPERATION_NAME, LOG_OPERATION_NAME, LOGISTIC_OPERATION_NAME, LiftedCustomRules, LinearCallOperation,
     Ln1p, Ln1pOperation, LockstepDeviceGrid, LockstepDomain, LockstepOperation, LockstepValue, Log, LogAddExp,
     LogAddExpOperation, LogOperation, LogicalOperations, Logistic, LogisticOperation, MAX_OPERATION_NAME,
-    MIN_OPERATION_NAME, MUL_OPERATION_NAME, ManipulationOperations, ManualVariationAlignment, Max, MaxOperation, Min,
-    MinOperation, Mul, MulOperation, NEG_OPERATION_NAME, NOT_OPERATION_NAME, NamedComposite, NamedCompositeOperation,
-    Neg, NegOperation, Not, NotOperation, ONE_LIKE_OPERATION_NAME, ONE_OPERATION_NAME, OR_OPERATION_NAME, One, OneLike,
-    OneLikeOperation, OneOperation, Or, OrOperation, PAD_OPERATION_NAME, PARALLEL_ALL_GATHER_OPERATION_NAME,
-    PARALLEL_ALL_TO_ALL_OPERATION_NAME, PARALLEL_BROADCAST_OPERATION_NAME, PARALLEL_CAST_OPERATION_NAME,
-    PARALLEL_PERMUTE_OPERATION_NAME, PARALLEL_RAGGED_ALL_TO_ALL_OPERATION_NAME, PARALLEL_REDUCE_OPERATION_NAME,
-    PARALLEL_SUM_SCATTER_OPERATION_NAME, PARALLEL_VARY_OPERATION_NAME, PLACE_OPERATION_NAME, POW_OPERATION_NAME,
-    PRINT_OPERATION_NAME, Pad, PadOperation, ParallelAllGather, ParallelAllGatherOperation,
-    ParallelAllGatherOutputVariance, ParallelAllToAll, ParallelAllToAllOperation, ParallelArgExtrema,
-    ParallelBroadcast, ParallelBroadcastOperation, ParallelBroadcastSource, ParallelCast, ParallelCastOperation,
-    ParallelCastTarget, ParallelPermute, ParallelPermuteOperation, ParallelRaggedAllToAll,
+    MIN_OPERATION_NAME, MUL_OPERATION_NAME, ManipulationOperations, ManualVariationAlignment, MaxOperation, Maximum,
+    MinOperation, Minimum, Mul, MulOperation, NEG_OPERATION_NAME, NOT_OPERATION_NAME, NamedComposite,
+    NamedCompositeOperation, Neg, NegOperation, Not, NotOperation, ONE_LIKE_OPERATION_NAME, ONE_OPERATION_NAME,
+    OR_OPERATION_NAME, One, OneLike, OneLikeOperation, OneOperation, Or, OrOperation, PAD_OPERATION_NAME,
+    PARALLEL_ALL_GATHER_OPERATION_NAME, PARALLEL_ALL_TO_ALL_OPERATION_NAME, PARALLEL_BROADCAST_OPERATION_NAME,
+    PARALLEL_CAST_OPERATION_NAME, PARALLEL_PERMUTE_OPERATION_NAME, PARALLEL_RAGGED_ALL_TO_ALL_OPERATION_NAME,
+    PARALLEL_REDUCE_OPERATION_NAME, PARALLEL_SUM_SCATTER_OPERATION_NAME, PARALLEL_VARY_OPERATION_NAME,
+    PLACE_OPERATION_NAME, POW_OPERATION_NAME, PRINT_OPERATION_NAME, Pad, PadOperation, ParallelAllGather,
+    ParallelAllGatherOperation, ParallelAllGatherOutputVariance, ParallelAllToAll, ParallelAllToAllOperation,
+    ParallelArgExtrema, ParallelBroadcast, ParallelBroadcastOperation, ParallelBroadcastSource, ParallelCast,
+    ParallelCastOperation, ParallelCastTarget, ParallelPermute, ParallelPermuteOperation, ParallelRaggedAllToAll,
     ParallelRaggedAllToAllOperation, ParallelReduce, ParallelReduceOperation, ParallelSumScatter,
     ParallelSumScatterOperation, ParallelVary, ParallelVaryOperation, Permutation, Place, PlaceDispatch,
     PlaceOperation, PlaceThroughDomain, Placed, PlacementRequest, PlacementRequestParameter, PlacementSources, Pow,
@@ -194,7 +285,7 @@ pub use operations::{
     SCALED_DOT_OPERATION_NAME, SCAN_OPERATION_NAME, SCATTER_OPERATION_NAME, SELECT_OPERATION_NAME,
     SHARD_MAP_OPERATION_NAME, SIGN_OPERATION_NAME, SIN_OPERATION_NAME, SLICE_OPERATION_NAME, SOFTMAX_COMPOSITE_NAME,
     SOFTMAX_COMPOSITE_VERSION, SORT_OPERATION_NAME, SQRT_OPERATION_NAME, STOP_GRADIENT_OPERATION_NAME,
-    SUB_OPERATION_NAME, SaturatingSub, SaturatingSubOperation, ScaledDot, ScaledDotOperation, Scan,
+    SUB_OPERATION_NAME, SaturatingSub, SaturatingSubOperation, ScalarOperand, ScaledDot, ScaledDotOperation, Scan,
     ScanInterpretationDomain, ScanIterationCount, ScanOperation, ScanOptions, ScanType, Scatter,
     ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterOptions, ScatterReductionKind, Select,
     SelectOperation, SequentialBatching, SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherMode,

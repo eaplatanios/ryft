@@ -32,7 +32,7 @@ pub use ryft_core::*;
 pub use ryft_macros::*;
 
 #[cfg(feature = "checkpoints")]
-pub use ryft_checkpoints as checkpoints;
+pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
 
 #[cfg(feature = "ryft-mlir")]
 pub use ryft_mlir as mlir;
