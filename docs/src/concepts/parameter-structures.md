@@ -89,12 +89,24 @@ of a structure.
 
 Training changes the leaves and keeps the structure. The next program computes one step of gradient descent with a
 learning rate of 0.5 and builds two models from it. Every leaf of the first model takes the step, and only the output
-layer of the second one does. Keep everything above `main`, replace `Typed` with `Parameterwise` in the imports and
-replace `main` with this excerpt:
+layer of the second one does. Which model do you expect to have the lower loss after one step?
+
+<details>
+<summary>Complete Reference Program for Updating Selected Leaves</summary>
+
+```toml
+{{#include ../../generated/parameters-xor-update.toml}}
+```
 
 ```rust
+{{#include ../../examples/parameters/update.rs:imports}}
+
+{{#include ../../examples/xor/model.rs:model}}
+
 {{#include ../../examples/parameters/update.rs:main}}
 ```
+
+</details>
 
 ```text
 {{#include ../../examples/parameters/update_output.txt}}
@@ -124,10 +136,12 @@ replaces each leaf of the original model for which it holds `Some`, so `partial`
 original hidden layer. The assertion checks the hidden weights.
 
 The step on every leaf lowers the loss from 1.3196 to 1.0025 and the step on the output layer alone lowers it to 1.0360.
-Change the prefix in the predicate to `"$.hidden"`, and the assertion to compare the output weights, and the third line
-becomes `1.1618`. [`partition_parameters`](../api/ryft/trait.Parameterized.html#method.partition_parameters) splits a
-structure into both halves at once, and
-[`combine_parameters`](../api/ryft/trait.Parameterized.html#method.combine_parameters) joins them again.
+Try updating only the hidden layer. Change the prefix to `"$.hidden"`, compare `partial.output.weights` with
+`model.output.weights` in the assertion and change the last print label to `hidden layer`. The loss becomes 1.1618.
+
+[`partition_parameters`](../api/ryft/trait.Parameterized.html#method.partition_parameters) splits a structure into both
+halves at once, and [`combine_parameters`](../api/ryft/trait.Parameterized.html#method.combine_parameters) joins them
+again.
 
 ## Where to Go Next
 

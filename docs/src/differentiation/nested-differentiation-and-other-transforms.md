@@ -171,12 +171,25 @@ where Ryft knows how to differentiate the call operation. The closure receives a
 gradient comes back as an XLA array. The builder offers the same terminal functions as `differentiate_at`, without
 captures or auxiliary output. [`batch_in_parent`](../api/ryft/fn.batch_in_parent.html) is its counterpart for batching.
 
-To reproduce a type error, replace the XLA program's `main` above with this excerpt and remove the unused
-`differentiate_in_parent_at` import.
+Try differentiating `primal.call((), x)` with `differentiate_at(x)`. The following XLA program deliberately fails to
+compile.
+
+<details>
+<summary>Complete XLA Program That Reproduces the Type Error</summary>
+
+```toml
+{{#include ../../generated/nested-through-call.toml}}
+```
 
 ```rust
+{{#include ../../examples/nested/through_call.rs:imports}}
+
+{{#include ../../examples/nested/log_energy.rs:log_energy}}
+
 {{#include ../../examples/nested/through_call.rs:main}}
 ```
+
+</details>
 
 The compiler rejects the call with
 `error[E0271]: type mismatch resolving <DifferentiationTracer<_, _> as Value>::Domain == ProjectedContext<_, _>` and

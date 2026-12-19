@@ -19,11 +19,16 @@ Operators](../concepts/errors-and-operators.md#where-an-invalid-operator-fails) 
 ### A Rust Number Takes the Data Type of the Array
 
 Adding `0.7` to an `I32` array leaves it unchanged. A Rust number in arithmetic is converted to the data type of the
-array first, so 0.7 becomes the integer 0. To run this excerpt, use the Reference dependency from
-[Installation](../getting-started/installation.md#reference) and put `use ryft::{Add, Array, ProgramError, Typed};`
-above `main` in `src/main.rs`.
+array first, so 0.7 becomes the integer 0. Compare adding the Rust number with adding a rank-0 `F32` array in this
+reference program.
+
+```toml
+{{#include ../../generated/jax-scalars.toml}}
+```
 
 ```rust
+{{#include ../../examples/jax/scalars.rs:imports}}
+
 {{#include ../../examples/jax/scalars.rs:main}}
 ```
 
@@ -123,17 +128,25 @@ the failing call and the fix.
 A rematerialization policy silently ignores a tag that does not exist. If `hiden` is the only name you give
 `SaveOnlyTheseNames`, differentiation of `layer` saves only its inputs and recomputes the value tagged `hidden`.
 
-Start from the [Reference program in Rematerialization](../differentiation/rematerialization.md#reference). Keep its
-dependencies and `layer`. Replace the imports with the first excerpt and everything after `layer`, including
-`ArrayTracer`, with the second.
+Run `saved_residuals` twice on the same [layer](../differentiation/rematerialization.md#reference), changing only the
+spelling of the name in the policy.
+
+<details>
+<summary>Complete Reference Program for Comparing Tag Names</summary>
+
+```toml
+{{#include ../../generated/sharp-edges-misspelled-name.toml}}
+```
 
 ```rust
 {{#include ../../examples/sharp_edges/misspelled_name.rs:imports}}
-```
 
-```rust
+{{#include ../../examples/rematerialization/layer.rs:layer}}
+
 {{#include ../../examples/sharp_edges/misspelled_name.rs:main}}
 ```
+
+</details>
 
 Only the correctly spelled name saves the `f32[3]` value.
 
@@ -237,13 +250,31 @@ Training resumed from a checkpoint that holds only the model runs without an err
 Resetting Adam discards its accumulated moments and step count. Resetting the random state repeats targets that the run
 already drew.
 
-Start from the [Reference program in Checkpointing](../training/checkpointing.md#reference). Keep its dependencies,
-replace the `ryft::checkpoints` import with `use ryft::checkpoints::{Context, SaveOptions};` and replace only `main`
-with this excerpt.
+Run the [training step from Checkpointing](../training/checkpointing.md#reference) six times. Repeat the run, saving
+only the point after step four and loading it before step five.
+
+<details>
+<summary>Complete Reference Program for Restoring Only the Model</summary>
+
+```toml
+{{#include ../../generated/sharp-edges-model-only-restore.toml}}
+```
 
 ```rust
+{{#include ../../examples/sharp_edges/model_only_restore.rs:imports}}
+
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
+{{#include ../../examples/checkpointing/model.rs:state}}
+
+{{#include ../../examples/checkpointing/reference.rs:step}}
+
 {{#include ../../examples/sharp_edges/model_only_restore.rs:main}}
 ```
+
+</details>
 
 Compare the points after six steps. The first line shows the run that resets both states after step four.
 
@@ -251,7 +282,7 @@ Compare the points after six steps. The first line shows the run that resets bot
 {{#include ../../examples/sharp_edges/model_only_restore_output.txt}}
 ```
 
-Save everything the next step reads, the model, the optimizer state and the random state, in one structure.
+Save the model, optimizer state and random state together so that the next step can read all three.
 [Checkpointing](../training/checkpointing.md#everything-the-next-step-reads) does that and resumes to the same point as
 the uninterrupted run.
 

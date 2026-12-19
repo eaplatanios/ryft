@@ -118,10 +118,12 @@ an advanced state, which this program discards with `_`. `random_normal` draws s
 distribution with the requested type, `f32[3]`, and it also returns an advanced state alongside the samples. To draw
 more numbers from the same key, pass that advanced state to the next draw.
 
-The same state always produces the same numbers. Drawing again from `keys[0]` reproduces the weights, and `keys[1]`
-draws different ones, which the two assertions check. Change the key from 42 to 43 and the weights become
-`[0.7978, -1.0444, 0.2407]`. Every number that depends on them changes too, and the loss of the first example becomes
-5.2483.
+Repeating the same draw from `keys[0]` reproduces the weights. The reference program also checks that `keys[1]` gives
+different weights in this example.
+
+Change `42u64` to `43u64`. On the reference backend and on XLA CPU the weights become `[0.7978, -1.0444, 0.2407]` and
+the first loss becomes 5.2483. The third entry of the gradient stays zero because the first example's third feature is
+zero. Restore `42u64` to follow the calculations below.
 
 [Random Numbers](../operations/random-numbers.md) passes the advanced state from one draw to the next, shows what goes
 wrong when a program draws from the same state twice by mistake and builds a dropout mask.
@@ -143,10 +145,10 @@ feature $1$ multiplies all three weights, so the prediction is their sum and the
 three independent features, check that extent when you read the data. Broadcasting cannot tell whether you intended to
 share one feature across the weights.
 
-`main` returns `Box<dyn std::error::Error>` because it combines several error types: `ProgramError` from array
-operations, `DifferentiationError` from `value_and_gradient` and `BatchingError` from `batch`.
-[Errors and Operators](../concepts/errors-and-operators.md) compares fallible calls such as `mul` with operators such
-as `*` and shows where an invalid operation fails on arrays, in traced functions and in differentiated ones.
+`main` returns `Result<(), Box<dyn std::error::Error>>` so that `?` can propagate several error types, including
+`ProgramError` from array operations, `DifferentiationError` from `value_and_gradient` and `BatchingError` from `batch`.
+[Errors and Operators](../concepts/errors-and-operators.md) compares fallible calls such as `mul` with operators such as
+`*` and shows where an invalid operation fails on arrays, in traced functions and in differentiated ones.
 
 ### Differentiating the Loss
 
@@ -189,9 +191,10 @@ Ryft runs the function once over the whole batch rather than once per example. T
 stacks the four losses along a leading axis, `[3.4588, 1.2411, 0.6357, 5.0434]`. The first loss is the one that the
 gradient call printed. The loop that follows calls the function once per example and checks that the losses agree.
 
-Every mapped leaf must have the same extent along its batch axis. Pass only the first three targets, and `batch`
-returns [`BatchingError::MismatchedBatchSizes`](../api/ryft/enum.BatchingError.html#variant.MismatchedBatchSizes) with
-`expected: 4` and `actual: 3`.
+Every mapped leaf must have the same extent along its batch axis. Replace `TARGETS.to_vec()` with
+`TARGETS[..3].to_vec()` when creating the array. With four feature rows and only three targets, `batch` returns
+[`BatchingError::MismatchedBatchSizes`](../api/ryft/enum.BatchingError.html#variant.MismatchedBatchSizes) with
+`expected: 4` and `actual: 3`. Restore the fourth target before compiling the function.
 
 [Batching](../batching/batching.md) computes one gradient per example for the XOR model, chooses an axis for every
 input and output, and names the batch axis to average the gradients.
@@ -205,10 +208,10 @@ program has no equivalent step. The program wraps the batched call from the prev
 {{#include ../../examples/quickstart/xla.rs:compile}}
 ```
 
-`jit` wraps the closure in a _dispatcher_, which compiles it on demand and keeps the executables it compiled, and it
-compiles nothing yet. The type arguments describe the input as a weights array and an example pair, and the output as
-one array. The first argument of the closure, `()`, holds static parameters, which this function does not need. A
-_mesh_ names the devices that a compiled function may use. A mesh with no axes holds a single device, so
+`jit` creates a _dispatcher_ that requests compilation on demand and keeps the resulting executables for later calls.
+The type arguments describe the input as a weights array and an example pair, and the output as one array. The first
+argument of the closure, `()`, holds static parameters, which this function does not need. A _mesh_ names the devices
+that a compiled function may use. A mesh with no axes holds a single device, so
 `CompilationOptions::new(session.mesh([])?)` compiles for one device.
 
 The first call to `execute` traces the closure with the types of its inputs, compiles the result and runs it. The

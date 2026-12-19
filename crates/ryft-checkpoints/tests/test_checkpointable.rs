@@ -102,7 +102,7 @@ fn test_checkpointable_checkpointables() {
 #[test]
 fn test_checkpointable_checkpointables_local_loader() {
     /// A cursor shared with a consumer on this thread. It cannot be moved to a worker.
-    struct LocalCursor<'a>(&'a Cell<u8>);
+    struct LocalCursor<'o>(&'o Cell<u8>);
 
     impl StatefulCheckpointable for LocalCursor<'_> {
         fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
@@ -117,9 +117,9 @@ fn test_checkpointable_checkpointables_local_loader() {
 
     #[derive(Checkpointable)]
     #[checkpoint(crate = "ryft_checkpoints")]
-    struct State<'a> {
+    struct State<'o> {
         #[checkpoint(stateful)]
-        cursor: LocalCursor<'a>,
+        cursor: LocalCursor<'o>,
     }
 
     let directory = tempfile::tempdir().unwrap();

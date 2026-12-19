@@ -170,14 +170,29 @@ as in the XLA program, and print the same values once copied to the host.
 
 ### Choosing What Is Differentiated
 
-The program passes the reference as a _capture_. A capture is an input that the function reads but that is held fixed
-during differentiation, so Ryft returns no derivative for it. Compare that choice with stopping a gradient inside the
-function and returning an auxiliary output. In the reference program, add `use ryft::StopGradient;` and replace `main`
-with the following function.
+The original program passes the reference signal as a _capture_. The function reads the signal, but Ryft holds it fixed
+during differentiation and returns no gradient for it. What happens if you make both signals active and call
+`stop_gradient` on the reference inside the function? Compare the first two lines of output.
+
+<details>
+<summary>Complete Reference Program for Choosing Which Inputs to Differentiate</summary>
+
+```toml
+{{#include ../../generated/differentiation-captures.toml}}
+```
 
 ```rust
+{{#include ../../examples/differentiation/captures.rs:imports}}
+{{#include ../../examples/differentiation/reference.rs:imports}}
+
+{{#include ../../examples/introduction/energy.rs:energy}}
+
+{{#include ../../examples/differentiation/distance.rs:distance}}
+
 {{#include ../../examples/differentiation/captures.rs:main}}
 ```
+
+</details>
 
 ```text
 {{#include ../../examples/differentiation/captures_output.txt}}

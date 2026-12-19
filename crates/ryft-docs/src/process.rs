@@ -54,6 +54,7 @@ type Child = Box<dyn ChildWrapper>;
 /// normal signal handling before accepting connections, when it no longer starts any commands.
 #[cfg(unix)]
 pub(crate) fn defer_interrupts(defer: bool) -> Result<(), Error> {
+    /// Records the signal so the command's owner can stop its children outside the signal handler.
     extern "C" fn interrupt(signal: libc::c_int) {
         INTERRUPT.store(signal, Ordering::Relaxed);
     }

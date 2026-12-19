@@ -216,7 +216,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "jax/scalars_output.txt"
-excerpted-in = ["getting-started/ryft-for-jax-users.md", "reference/sharp-edges.md"]
+shown-in = ["getting-started/ryft-for-jax-users.md", "reference/sharp-edges.md"]
 
 # Guide cases for Core Concepts.
 
@@ -240,7 +240,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "parameters/update_output.txt"
-excerpted-in = ["concepts/parameter-structures.md"]
+shown-in = ["concepts/parameter-structures.md"]
 
 [[cases]]
 id = "contexts-reference"
@@ -307,7 +307,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "programs/jvp_output.txt"
-excerpted-in = ["concepts/transforms-and-programs.md"]
+shown-in = ["concepts/transforms-and-programs.md"]
 
 [[cases]]
 id = "backend-independent-reference"
@@ -797,7 +797,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "differentiation/captures_output.txt"
-excerpted-in = ["differentiation/differentiation.md"]
+shown-in = ["differentiation/differentiation.md"]
 
 [[cases]]
 id = "jacobians-reference"
@@ -844,7 +844,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "jacobians/directions_output.txt"
-excerpted-in = ["differentiation/jacobians-and-hessians.md"]
+shown-in = ["differentiation/jacobians-and-hessians.md"]
 
 [[cases]]
 id = "nested-reference"
@@ -909,7 +909,7 @@ group = "xla-cpu"
 check = "expected-failure"
 expected-error = "type mismatch resolving"
 passes-with = "nested-compiled"
-excerpted-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+shown-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
 
 [[cases]]
 id = "custom-derivatives-reference"
@@ -2043,7 +2043,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "sharp_edges/misspelled_name_output.txt"
-excerpted-in = ["reference/sharp-edges.md"]
+shown-in = ["reference/sharp-edges.md"]
 
 [[cases]]
 id = "sharp-edges-model-only-restore"
@@ -2061,7 +2061,7 @@ dependencies = "reference-training-checkpoints"
 group = "host"
 check = "run"
 expected-output = "sharp_edges/model_only_restore_output.txt"
-excerpted-in = ["reference/sharp-edges.md"]
+shown-in = ["reference/sharp-edges.md"]
 
 [[cases]]
 id = "sharp-edges-dispatcher-in-loop"

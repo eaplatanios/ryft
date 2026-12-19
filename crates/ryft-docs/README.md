@@ -18,7 +18,7 @@ Ryft crate and no native library, so building it takes a few seconds. It always 
 |---|---|
 | `check host` | Validates the inventory and runs the examples that need no native code. |
 | `check xla-cpu` | Runs the examples that enable `xla` on the CPU. |
-| `check api` | Builds both API reference artifacts from `docs/api.toml`, checks them and the package archives, and packages the complete reference as a download. |
+| `check api` | Builds and checks both API references, archives the full one and checks the package archives. |
 | `check install <group>` | Runs the guide's recipes of `host` or `xla-cpu` with the displayed Git dependency entries. |
 | `build` | Builds the book and checks what it delivers. With `--publish`, builds the site that `main` deploys. |
 | `serve` | Builds the book and previews it under `/ryft/`. |
@@ -292,9 +292,10 @@ not work, because the dependency entries are generated and it serves from `/`.
    starts at the first column is left to mdBook unchanged.
 4. Run `check host` or `check xla-cpu` for the case, then `build`.
 
-Every region must be used by a case or chapter. Use a `text` block for a diagram or transcript. For an exercise that
-changes imports, types or assertions, include the complete variant from its registered regions in a `<details>` block
-with its own dependency entries. Mark it `shown-in` so the build checks the result of the edit.
+Every region must be used by a case or chapter. Use a `text` block for a diagram or transcript. For a small edit, name
+the exact change, the expected result and how to get back to a passing program. When a follow-up example changes both
+the imports and the body, include the complete variant from its registered regions with its own dependency entries. Use
+a `<details>` block for a long variant. Mark it `shown-in` so the build checks the complete program.
 [Debugging](../../docs/src/xla/debugging.md#inspecting-programs) shows this pattern.
 
 The book's column shows 86 columns of code, so guide programs use the workspace rustfmt settings at a width of 80.
@@ -356,10 +357,10 @@ verification to perform.
 
 | `check` | Extra keys | What passes |
 |---|---|---|
-| `run` | | The program ran, completed and passed its assertions, and printed its expected output. |
+| `run` | | The program exited successfully and matched any registered output. |
 | `check-only` | | The exact program type-checked in the advertised configuration. |
 | `expected-failure` | `expected-error`, `passes-with` | The program failed with `expected-error`. |
-| `environment-required` | `environment`, optionally `type-check` and `manual` | Type checking passed, unless `type-check = false`. |
+| `environment-required` | `environment`, optional `type-check` and `manual` | By default, the program type-checked. |
 | `excerpt` | `of` | The excerpt matches the assembled program named by `of`. |
 | `pending` | `reason` | Nothing yet. The case is counted, and `--reject-pending` fails on it. |
 

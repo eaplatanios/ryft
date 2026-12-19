@@ -92,8 +92,11 @@ Three things differ from the eager call:
 
 The dispatcher looks up an executable by input type. On the first call it has none for `f32[3]`, so it requests a
 compilation. On the second call the energy changes to $1 + 4 + 4 = 9$, but the type is still `f32[3]`. The dispatcher
-finds the executable and runs it again. Appending a zero would preserve the energy and change the type to `f32[4]`,
-causing a second miss. The session has its own cache, so a miss can sometimes reuse work from another dispatcher.
+finds the executable and runs it again.
+
+Try appending `0.0` to the second vector and changing the expected counts in the last assertion from `(1, 1)` to
+`(2, 0)`. The energy stays at 9. The type changes to `f32[4]`, so the dispatcher misses a second time. The session has
+its own cache, so a miss can sometimes reuse work from another dispatcher.
 
 </div>
 

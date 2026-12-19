@@ -56,6 +56,15 @@ fn entry(field: &syn::Field) -> syn::Result<(syn::LitStr, Handler)> {
         return Err(syn::Error::new_spanned(name, "checkpoint names must be single path components"));
     }
 
+    // Match the names reserved by `validate_checkpointable_name` in `ryft-checkpoints` for all storage backends.
+    let normalized = value.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "_checkpoint_metadata" | "commit_success.txt" | "_ryft_generations")
+        || normalized.ends_with(".ryft-lock")
+        || normalized.ends_with(".ryft-pending")
+    {
+        return Err(syn::Error::new_spanned(name, format!("checkpoint name `{value}` is reserved")));
+    }
+
     Ok((name, handler))
 }
 
@@ -280,6 +289,23 @@ mod tests {
     }
 
     #[test]
+    fn test_entry_reserved_names() {
+        let reserved =
+            ["_CHECKPOINT_METADATA", "Commit_Success.txt", "_ryft_generations", "a.RYFT-LOCK", "b.ryft-pending"];
+        for name in reserved {
+            let field = parse_quote!(#[checkpoint(name = #name)] value: u64);
+            let expected = format!("checkpoint name `{name}` is reserved");
+            assert!(matches!(entry(&field), Err(error) if error.to_string() == expected));
+        }
+
+        // Only multi-tier saves reserve `_SNAPSHOT`.
+        for name in ["_SNAPSHOT", "a.ryft-lock.json", "weights.pending"] {
+            let field = parse_quote!(#[checkpoint(name = #name)] value: u64);
+            assert_eq!(entry(&field).unwrap().0.value(), name);
+        }
+    }
+
+    #[test]
     fn test_checkpoint_path() {
         let expected: syn::Path = parse_quote!(::ryft::checkpoints);
         assert_eq!(checkpoint_path(&[]).unwrap(), expected);
@@ -296,10 +322,10 @@ mod tests {
     #[test]
     fn test_expand() {
         let generated = expand(parse_quote! {
-            pub struct TrainingState<'a, P: Parameter, L, const N: usize> where L: 'a {
+            pub struct TrainingState<'o, P: Parameter, L, const N: usize> where L: 'o {
                 models: [Model<P>; N],
                 #[checkpoint(stateful)]
-                loader: Cursor<'a, L>,
+                loader: Cursor<'o, L>,
                 #[checkpoint(json)]
                 step: u64,
             }

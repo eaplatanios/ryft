@@ -134,13 +134,24 @@ elements, forward mode therefore needs $n$ directions and reverse mode needs $m$
 array and evaluates them together, which can shorten the run time, but the total work still grows with the number of
 directions.
 
-To see the directions, trace both calculations and print the recorded programs. Use the reference dependency, keep only
-the `energies` function, and import `Array`, `Mul`, `ProgramError`, `Reduce`, `differentiate_at` and `trace` from
-`ryft`. Add the following `main`.
+Trace `jacobian_forward` and `jacobian_reverse` on the same pair of signals to see how many directions each uses.
+
+<details>
+<summary>Complete Reference Program for Tracing Both Jacobians</summary>
+
+```toml
+{{#include ../../generated/jacobians-directions.toml}}
+```
 
 ```rust
+{{#include ../../examples/jacobians/directions.rs:imports}}
+
+{{#include ../../examples/jacobians/functions.rs:energies}}
+
 {{#include ../../examples/jacobians/directions.rs:main}}
 ```
+
+</details>
 
 Compare the shapes at `%8` in the two programs, then check the shape of each final output.
 

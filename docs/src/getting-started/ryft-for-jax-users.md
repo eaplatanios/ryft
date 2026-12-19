@@ -214,14 +214,21 @@ shows the repeated draw and the fix.
 ### Data Types Follow Rust Types
 
 Ryft needs no counterpart of `jax.config.update("jax_enable_x64", True)`. An array takes its data type from the Rust
-type of its elements, so `f64` elements give `F64`. A Rust number in arithmetic is converted to the data type of the
-array rather than promoted, where JAX would promote an integer array and a Python float to a floating point type:
+type of its elements, so `f64` elements give `F64`. JAX promotes an integer array and a Python float to a floating point
+type. In Ryft, arithmetic with a Rust number first converts the number to the data type of the array. Compare the two
+additions in this reference program.
+
+```toml
+{{#include ../../generated/jax-scalars.toml}}
+```
 
 ```rust
+{{#include ../../examples/jax/scalars.rs:imports}}
+
 {{#include ../../examples/jax/scalars.rs:main}}
 ```
 
-The program prints the following:
+Look at the data type and the first element of each sum.
 
 ```text
 {{#include ../../examples/jax/scalars_output.txt}}
