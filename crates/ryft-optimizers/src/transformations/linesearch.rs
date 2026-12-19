@@ -18,14 +18,14 @@
 //! # Objective Evaluations
 //!
 //! Supply the same function to [`UpdateArguments::with_objective`] or
-//! [`UpdateArguments::with_value_and_gradient_function`] in eager and compiled steps. A search evaluates trials
-//! until it finishes or reaches the configured limit. Ryft compiles a single bounded loop. The bound lets
-//! reverse mode save intermediate values for the executed trials and can affect the memory needed for gradients.
+//! [`UpdateArguments::with_value_and_gradient_function`] in eager and compiled steps. A search evaluates trials until
+//! it finishes or reaches the configured limit. Ryft compiles a single bounded loop. The bound lets reverse mode save
+//! intermediate values for the executed trials and can affect the memory needed for gradients.
 //!
-//! A closure can capture Rust settings such as a loss coefficient. When Ryft traces the [loop](ryft_core::While),
-//! the trial parameters belong to a nested trace. Pass arrays from the enclosing step, such as a training batch,
-//! through [`UpdateArguments::with_objective_and_inputs`] or [`UpdateArguments::with_value_and_gradient_inputs`].
-//! The search carries these inputs unchanged across trials so gradients can flow back to the enclosing step.
+//! A closure can capture Rust settings such as a loss coefficient. When Ryft traces the [loop](ryft_core::While), the
+//! trial parameters belong to a nested trace. Pass arrays from the enclosing step, such as a training batch, through
+//! [`UpdateArguments::with_objective_and_inputs`] or [`UpdateArguments::with_value_and_gradient_inputs`]. The search
+//! carries these inputs unchanged across trials so gradients can flow back to the enclosing step.
 
 use indexmap::IndexMap;
 use ryft_core::{
@@ -44,8 +44,8 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// The nested trace uses a different leaf type from the enclosing training step. Bind the callback where its
-/// parameter family is known, leaving the optimizer independent of the enclosing transform stack.
+/// The nested trace uses a different leaf type from the enclosing training step. Bind the callback where its parameter
+/// family is known, leaving the optimizer independent of the enclosing transform stack.
 pub(crate) type BacktrackingLoop<'o, P, S> = Box<
     dyn Fn(&ScaleByBacktrackingLinesearch, &S, BacktrackingTrial<P>) -> Result<BacktrackingTrial<P>, OptimizerError>
         + 'o,
@@ -61,8 +61,8 @@ type Point<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>
 /// Extra inputs in the same context as the trial parameters.
 type Inputs<P, S, I> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Inputs;
 
-/// Scalar result of a line search objective for outer array type `P`, parameter structure `S` and extra inputs `I`.
-/// For a single array without extra inputs, use `ObjectiveScalar<P>`. See [`ObjectiveDispatch`].
+/// Scalar result of a line search objective for outer array type `P`, parameter structure `S` and extra inputs `I`. For
+/// a single array without extra inputs, use `ObjectiveScalar<P>`. See [`ObjectiveDispatch`].
 pub type ObjectiveScalar<P, S = P, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Scalar;
 
 /// An objective that depends on additional arrays from the enclosing step.
@@ -79,9 +79,9 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
         P::Dispatch::objective(self, &(), move |x, ()| objective(x))
     }
 
-    /// Supplies the objective and its gradients for [`ScaleByZoomLinesearch`]. Return a scalar value and a gradient
-    /// for each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by `value_and_gradient`.
-    /// Use [`Self::with_value_and_gradient_inputs`] to supply extra arrays.
+    /// Supplies the objective and its gradients for [`ScaleByZoomLinesearch`]. Return a scalar value and a gradient for
+    /// each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by `value_and_gradient`. Use
+    /// [`Self::with_value_and_gradient_inputs`] to supply extra arrays.
     pub fn with_value_and_gradient_function(
         self,
         objective: &'o Objective<'o, Point<P, S>, (ObjectiveScalar<P, S>, Point<P, S>)>,
@@ -104,13 +104,13 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
         P::Dispatch::objective(self, inputs, objective)
     }
 
-    /// Supplies the objective and its gradients with extra array inputs. The second argument of `objective`
-    /// receives `inputs` at each trial, in the same context as the trial parameters.
+    /// Supplies the objective and its gradients with extra array inputs. The second argument of `objective` receives
+    /// `inputs` at each trial, in the same context as the trial parameters.
     ///
     /// # Examples
     ///
-    /// Minimize `(x − target)²` with [`Lbfgs`](crate::Lbfgs). The target stays fixed during the search.
-    /// Passing it as an input lets an enclosing computation differentiate the update with respect to the target.
+    /// Minimize `(x − target)²` with [`Lbfgs`](crate::Lbfgs). The target stays fixed during the search. Passing it as
+    /// an input lets an enclosing computation differentiate the update with respect to the target.
     ///
     /// ```
     /// # use ryft_core::{Add, Array, Mul, Sub};
@@ -146,12 +146,11 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
     }
 }
 
-/// Selects the trial values used by an objective. Host arrays call the Rust function directly. Values whose
-/// operations bind through a domain use the domain's bounded loop, including under differentiation and compilation.
+/// Selects the trial values used by an objective. Host arrays call the Rust function directly. Values whose operations
+/// bind through a domain use the domain's bounded loop, including under differentiation and compilation.
 ///
-/// For a single array, the trial point and the scalar result have the same type. Use [`ObjectiveScalar`] to name
-/// it in generic code. Both searches require [`Concretizable`] for `bool` so host arrays can stop after a successful
-/// trial.
+/// For a single array, the trial point and the scalar result have the same type. Use [`ObjectiveScalar`] to name it in
+/// generic code. Both searches require [`Concretizable`] for `bool` so host arrays can stop after a successful trial.
 ///
 /// ```
 /// # use ryft_core::{Array, Concretizable, Mul, Neg};
@@ -281,8 +280,8 @@ where
     }
 }
 
-/// A custom optimizer can call the objective outside a search. Replay that single evaluation in the caller's
-/// context so the same function works both inside and outside a loop.
+/// A custom optimizer can call the objective outside a search. Replay that single evaluation in the caller's context so
+/// the same function works both inside and outside a loop.
 fn evaluate<P, S, I, Output>(
     point: &S,
     inputs: &I,
@@ -1548,8 +1547,8 @@ impl<P: OptimizerValue> ZoomInterval<P> {
         }
     }
 
-    /// Estimates an interior minimum from the bracket. A new bracket uses its low endpoint as the cubic reference,
-    /// so the cubic fit degenerates and the first refinement uses a quadratic fit or bisection.
+    /// Estimates an interior minimum from the bracket. A new bracket uses its low endpoint as the cubic reference, so
+    /// the cubic fit degenerates and the first refinement uses a quadratic fit or bisection.
     fn middle(&self) -> Result<P, OptimizerError> {
         let delta = Sub::sub(&self.high, &self.low)?.abs()?;
         let left = self.high.minimum(&self.low)?;

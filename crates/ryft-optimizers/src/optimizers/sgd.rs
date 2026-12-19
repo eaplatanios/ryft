@@ -70,7 +70,8 @@ impl<P: Parameter, S> SgdState<P, S> {
 ///
 /// The learning rate scales the trace after it accumulates the current gradient. Changing the rate therefore rescales
 /// the contributions of past gradients too. SGD rounds to the gradient data type after applying the rate. If you enable
-/// or disable momentum, initialize a matching state. Reusing the old state returns [`OptimizerError::StructureMismatch`].
+/// or disable momentum, initialize a matching state. Reusing the old state returns
+/// [`OptimizerError::StructureMismatch`].
 ///
 /// # References
 ///

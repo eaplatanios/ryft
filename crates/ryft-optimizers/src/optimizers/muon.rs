@@ -70,9 +70,9 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// # Choosing the Matrix Leaves
 ///
 /// By default, [`ScaleByMuon`] handles every rank-2 leaf. To select matrices by path or parameter type, supply a
-/// [dimension numbers function](ScaleByMuon::with_dimension_numbers) through [`Self::with_muon`]. Returning [`MuonDimensionNumbers`]
-/// selects a leaf and defines its rows, columns and batch axes. Returning [`None`] sends even a rank-2 leaf to AdamW. A
-/// selected leaf needs a static shape and at least two dimensions.
+/// [dimension numbers function](ScaleByMuon::with_dimension_numbers) through [`Self::with_muon`]. Returning
+/// [`MuonDimensionNumbers`] selects a leaf and defines its rows, columns and batch axes. Returning [`None`] sends even
+/// a rank-2 leaf to AdamW. A selected leaf needs a static shape and at least two dimensions.
 ///
 /// Keep the selection stable across steps. [`MuonState`] holds separate statistics for each group. Both weight decay
 /// masks see the original parameter paths, which must be unique even across groups. Distinct map keys with the same

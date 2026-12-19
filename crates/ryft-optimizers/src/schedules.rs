@@ -238,8 +238,8 @@ impl CosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is non-finite or the derived end value fails to
-    /// stay finite in `f32`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `alpha` is non-finite or the derived end value fails to stay
+    /// finite in `f32`.
     pub fn with_alpha(mut self, alpha: f64) -> Result<Self, OptimizerError> {
         validate_finite("alpha", alpha)?;
         validate_finite_f32("alpha * initial_value", alpha * self.initial_value)?;
@@ -741,8 +741,8 @@ impl PiecewiseConstantSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the
-    /// starting value or any scaled endpoint fails to stay finite in `f32`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the starting
+    /// value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(initial_value: f64, boundaries_and_scales: BTreeMap<usize, f64>) -> Result<Self, OptimizerError> {
         validate_finite_f32("initial_value", initial_value)?;
         validate_scales(initial_value, &boundaries_and_scales)?;
@@ -798,8 +798,8 @@ pub enum Interpolation {
 /// η(t)  = vₙ                                              if t ≥ bₙ
 /// ```
 ///
-/// [`LinearOneCycleSchedule`] uses straight segments. [`CosineOneCycleSchedule`] uses cosine segments with zero slope at
-/// each boundary.
+/// [`LinearOneCycleSchedule`] uses straight segments. [`CosineOneCycleSchedule`] uses cosine segments with zero slope
+/// at each boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PiecewiseInterpolateSchedule {
     /// Curve connecting consecutive boundary values.
@@ -824,8 +824,8 @@ impl PiecewiseInterpolateSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the
-    /// starting value or any scaled endpoint fails to stay finite in `f32`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if any scale is negative or non-finite, or if the starting
+    /// value or any scaled endpoint fails to stay finite in `f32`.
     pub fn new(
         interpolation: Interpolation,
         initial_value: f64,

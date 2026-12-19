@@ -382,18 +382,27 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
         let statistic_type = norm.r#type().data_type();
         let epsilon = if statistic_type == DataType::F32 { f64::from(self.epsilon as f32) } else { self.epsilon };
         let minimum = if statistic_type == DataType::F32 { f64::from(f32::MIN_POSITIVE) } else { f64::MIN_POSITIVE };
-        let (scale, denominator) = if epsilon < minimum {
-            // At zero, use ε as the divisor directly. Its reciprocal may overflow even though 0 / ε is zero.
-            let at_zero = norm.equal(&norm.fill_like(0f64)?)?;
-            let (scale, denominator) = add_epsilon(scale, norm, epsilon)?;
-            let zero_scale = if epsilon == 0.0 { 1.0 } else { epsilon };
-            let scale = at_zero.select(&scale.fill_like(zero_scale)?, &scale)?;
-            let denominator = at_zero.select(&denominator.fill_like(1f64)?, &denominator)?;
-            (scale, denominator)
-        } else {
-            add_epsilon(scale, norm, self.epsilon)?
-        };
-        let updates = scale_normalized_leaves(gradients, &scale, &denominator, self.scale_factor, None)?;
+        let at_zero = (epsilon < minimum).then(|| norm.equal(&norm.fill_like(0f64)?)).transpose()?;
+        let (scale, mut denominator) = add_epsilon(scale, norm, epsilon)?;
+        if let Some(at_zero) = &at_zero {
+            denominator = at_zero.select(&denominator.fill_like(1f64)?, &denominator)?;
+        }
+
+        let (mut divisor, multiplier, mut extra) = normalization_factors(&scale, &denominator, self.scale_factor)?;
+        if let Some(at_zero) = at_zero
+            && epsilon > 0.0
+        {
+            // At zero, split a subnormal ε into a normal divisor and a multiplier. Two successive divisions can
+            // become a single division by ε in the pullback, which fails on backends that flush subnormals to zero.
+            divisor = at_zero.select(&divisor.fill_like(minimum)?, &divisor)?;
+            let correction = at_zero.select(&multiplier.fill_like(minimum / epsilon)?, &multiplier.fill_like(1f64)?)?;
+            extra = Some(match extra {
+                Some(extra) => Mul::mul(&extra, &correction)?,
+                None => correction,
+            });
+        }
+
+        let updates = scale_normalized_leaves(gradients, &divisor, &multiplier, extra.as_ref())?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }
@@ -628,41 +637,37 @@ pub(super) fn split_scale<P: OptimizerValue>(scale: &P, gain: &P) -> Result<(P, 
     Ok((scale.div(&common)?, gain.div(&common)?))
 }
 
-/// Multiplies leaves by `factor / (scale · norm)`, using unit factors when `passthrough` holds. Keep the scale separate
-/// to avoid an overflowing norm and cancel large common factors before dividing small components.
-pub(super) fn scale_normalized_leaves<P: OptimizerValue>(
-    leaves: Vec<P>,
+/// Factors `factor / (scale · norm)` into a divisor and one or two multipliers. Keep the scale separate to avoid
+/// an overflowing norm and cancel large common factors before dividing small components.
+pub(super) fn normalization_factors<P: OptimizerValue>(
     scale: &P,
     norm: &P,
     factor: f64,
-    passthrough: Option<&P>,
-) -> Result<Vec<P>, OptimizerError> {
-    let one = norm.fill_like(1f64)?;
-    let select_factor = |value: P| -> Result<P, OptimizerError> {
-        match passthrough {
-            Some(passthrough) => Ok(passthrough.select(&one, &value)?),
-            None => Ok(value),
-        }
-    };
-    let (divisor, multiplier, extra) = if factor.abs() > 1.0 {
+) -> Result<(P, P, Option<P>), OptimizerError> {
+    if factor.abs() > 1.0 {
         let (divisor, multiplier) = split_scale(scale, &Div::div(&norm.fill_like(factor)?, norm)?)?;
-        (divisor, multiplier, None)
+        Ok((divisor, multiplier, None))
     } else {
         let extra = (factor != 1.0).then(|| norm.fill_like(factor)).transpose()?;
-        (scale.clone(), Div::div(&one, norm)?, extra)
-    };
-    let divisor = select_factor(divisor)?;
-    let multiplier = select_factor(multiplier)?;
-    let extra = extra.map(select_factor).transpose()?;
-    let statistic_type = norm.r#type().data_type();
+        Ok((scale.clone(), Div::div(&norm.fill_like(1f64)?, norm)?, extra))
+    }
+}
 
+/// Applies the factors from [`normalization_factors`] before rounding each leaf to its original type.
+pub(super) fn scale_normalized_leaves<P: OptimizerValue>(
+    leaves: Vec<P>,
+    divisor: &P,
+    multiplier: &P,
+    extra: Option<&P>,
+) -> Result<Vec<P>, OptimizerError> {
+    let statistic_type = divisor.r#type().data_type();
     leaves
         .into_iter()
         .map(|leaf| {
             let data_type = leaf.r#type().data_type();
-            let scaled = Div::div(&convert_to(&leaf, statistic_type)?, &divisor)?;
-            let update = Mul::mul(&scaled, &multiplier)?;
-            let update = if let Some(extra) = &extra { Mul::mul(&update, extra)? } else { update };
+            let scaled = Div::div(&convert_to(&leaf, statistic_type)?, divisor)?;
+            let update = Mul::mul(&scaled, multiplier)?;
+            let update = if let Some(extra) = extra { Mul::mul(&update, extra)? } else { update };
             Ok(convert_to(&update, data_type)?)
         })
         .collect()
@@ -1006,16 +1011,19 @@ mod tests {
     fn test_normalize_by_update_norm_update_zero_norm() {
         // The derivative of `g / (|g| + ε)` at zero is `1 / ε` for positive `ε`.
         let zero = Array::scalar(0f32).unwrap();
-        let normalize = NormalizeByUpdateNorm::new();
-        let (update, derivative) = differentiate_at(zero.clone())
-            .value_and_gradient(|gradient| {
-                Ok(normalize.update(gradient.clone(), (), &gradient, &UpdateArguments::new()).unwrap().0)
-            })
-            .unwrap();
-        assert_eq!(update, zero);
-        assert_eq!(derivative, Array::scalar(1e6f32).unwrap());
+        // The reciprocal of the subnormal 2⁻¹²⁷ still fits in `f32`.
+        for (epsilon, expected) in [(1e-6, 1e6f32), (2f64.powi(-127), 2f32.powi(127))] {
+            let normalize = NormalizeByUpdateNorm::new().with_epsilon(epsilon).unwrap();
+            let (update, derivative) = differentiate_at(zero.clone())
+                .value_and_gradient(|gradient| {
+                    Ok(normalize.update(gradient.clone(), (), &gradient, &UpdateArguments::new()).unwrap().0)
+                })
+                .unwrap();
+            assert_eq!(update, zero);
+            assert_eq!(derivative, Array::scalar(expected).unwrap());
+        }
 
-        let normalize = normalize.with_epsilon(0.0).unwrap();
+        let normalize = NormalizeByUpdateNorm::new().with_epsilon(0.0).unwrap();
         assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()), Ok((zero, ())));
     }
 
@@ -1025,7 +1033,14 @@ mod tests {
         let normalize = NormalizeByUpdateNorm::new().with_epsilon(1e-39).unwrap();
         assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()), Ok((zero.clone(), ())));
 
+        assert_eq!(vector_updates(&normalize, &[0.0], &[&[-2.0]]), vec![vec![-1.0]]);
+
+        // The offset rounds to zero in single precision.
         let normalize = normalize.with_epsilon(1e-100).unwrap();
+        assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()), Ok((zero, ())));
+
+        let zero = Array::scalar(0f64).unwrap();
+        let normalize = normalize.with_epsilon(1e-310).unwrap();
         assert_eq!(normalize.update(zero.clone(), (), &zero, &UpdateArguments::new()), Ok((zero, ())));
     }
 

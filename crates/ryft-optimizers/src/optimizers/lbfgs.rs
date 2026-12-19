@@ -88,24 +88,23 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///
 /// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`. The default
 /// rate is constant at `1`. The line search chooses `αₜ` along `−ηₜ · p`, giving `θₜ = θₜ₋₁ + uₜ`. The schedule and
-/// history advance once per update, even if the search returns a zero step. The scaled direction rounds to the
-/// gradient data type before the search so its trial points agree with the update the caller applies.
+/// history advance once per update, even if the search returns a zero step. The scaled direction rounds to the gradient
+/// data type before the search so its trial points agree with the update the caller applies.
 ///
 /// # Choosing a Step Size
 ///
 /// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]) and allows up to 20 trials.
-/// Supply the objective with [`UpdateArguments::with_value_and_gradient_function`]. The search stops early in
-/// both eager and compiled steps. [`Self::with_learning_rate`] scales the direction before the search. For a
-/// value-only search, use [`Self::with_linesearch`] with
-/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
+/// Supply the objective with [`UpdateArguments::with_value_and_gradient_function`]. The search stops early in both
+/// eager and compiled steps. [`Self::with_learning_rate`] scales the direction before the search. For a value-only
+/// search, use [`Self::with_linesearch`] with [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
 /// [`Self::without_linesearch`] fixes `αₜ = 1` and removes the need for objective evaluations in the optimizer.
 ///
 /// # Reusing a Search Result
 ///
 /// For a deterministic objective, reuse the default search's cached value and gradients at the next step if you applied
-/// the update unchanged. Clone these arrays before passing the state back to the optimizer. This example minimizes
-/// `x² / 2` in two steps. Construct [`UpdateArguments`] inside the update call so its borrows end before the loop
-/// replaces `value` and `gradient`.
+/// the update unchanged. Clone these arrays before passing the state back to the optimizer. This example minimizes `x²
+/// / 2` in two steps. Construct [`UpdateArguments`] inside the update call so its borrows end before the loop replaces
+/// `value` and `gradient`.
 ///
 /// ```rust
 /// use ryft_core::{Array, FillLike, Mul};

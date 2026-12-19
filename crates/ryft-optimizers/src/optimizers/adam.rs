@@ -1448,8 +1448,8 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 /// extrapolation, giving `θₜ = θₜ₋₁ + uₜ`. A change in learning rate therefore scales both directions together and
 /// leaves the optimism coefficient `β` unchanged.
 ///
-/// The defaults are `α = β = 1`, `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8` outside the square root, and `ε̄ = 0` inside.
-/// Set either decay rate with [`Self::with_beta1`] or [`Self::with_beta2`]. Passing a fresh [`ScaleByAdam::new`] to
+/// The defaults are `α = β = 1`, `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8` outside the square root, and `ε̄ = 0` inside. Set
+/// either decay rate with [`Self::with_beta1`] or [`Self::with_beta2`]. Passing a fresh [`ScaleByAdam::new`] to
 /// [`Self::with_adam`] disables Nesterov momentum, giving `m̂ₜ = mₜ / (1 − β₁ᵗ)`.
 ///
 /// # References

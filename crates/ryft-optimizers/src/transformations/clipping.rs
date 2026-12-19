@@ -8,7 +8,8 @@
 use ryft_core::{Div, Mul, Parameterized, ReductionKind};
 
 use crate::transformations::normalization::{
-    map_with_parameters, scale_normalized_leaves, scaled_global_norm, scaled_norm, split_coefficient, split_scale,
+    map_with_parameters, normalization_factors, scale_normalized_leaves, scaled_global_norm, scaled_norm,
+    split_coefficient, split_scale,
 };
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, validate_non_negative,
@@ -77,8 +78,13 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
         let zero = norm.equal(&norm.fill_like(0f64)?)?;
         let bound = norm.fill_like(self.maximum_norm)?;
         let unclipped = zero.or(&norm.less_than(&Div::div(&bound, &scale)?)?)?;
-        let norm = unclipped.select(&norm.fill_like(1f64)?, &norm)?;
-        let updates = scale_normalized_leaves(gradients, &scale, &norm, self.maximum_norm, Some(&unclipped))?;
+        let one = norm.fill_like(1f64)?;
+        let norm = unclipped.select(&one, &norm)?;
+        let (divisor, multiplier, extra) = normalization_factors(&scale, &norm, self.maximum_norm)?;
+        let divisor = unclipped.select(&one, &divisor)?;
+        let multiplier = unclipped.select(&one, &multiplier)?;
+        let extra = extra.map(|extra| unclipped.select(&one, &extra)).transpose()?;
+        let updates = scale_normalized_leaves(gradients, &divisor, &multiplier, extra.as_ref())?;
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }

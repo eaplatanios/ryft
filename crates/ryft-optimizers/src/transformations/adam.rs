@@ -1402,8 +1402,8 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
 /// `t`, Adan divides each average by `1 − βᵗ` using its decay rate. The estimates `m̂`, `v̂` and `n̂` give the update
 /// `(m̂ + (1 − β₂) · v̂) / (√(n̂ + ε̄) + ε)`.
 ///
-/// Algorithm 1 and the [authors' implementation][adan-source] scale the gradient difference in the squared term and
-/// its average in the numerator by `β₂`. At the default `β₂ = 0.92`, their coefficient is `0.92` and Optax's is `0.08`.
+/// Algorithm 1 and the [authors' implementation][adan-source] scale the gradient difference in the squared term and its
+/// average in the numerator by `β₂`. At the default `β₂ = 0.92`, their coefficient is `0.92` and Optax's is `0.08`.
 ///
 /// [adan-source]: https://github.com/sail-sg/Adan/blob/2c65beaf400775753b155da4082c3819fea689b9/adan.py#L275-L287
 #[derive(Clone, Debug, PartialEq)]

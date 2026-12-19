@@ -33,8 +33,8 @@ use self::routing::Selection;
 /// selectors can use the same paths as the model. A selected root parameter contributes no suffix to a statistic path.
 ///
 /// Equality and hashing use traversal order because [`Parameterized::parameters`] is positional. When collecting
-/// `(ParameterPath, parameter)` pairs, duplicate paths keep their first position and take the last value.
-/// [`Masked`] and [`Partition`](crate::Partition) reject duplicate selected paths.
+/// `(ParameterPath, parameter)` pairs, duplicate paths keep their first position and take the last value. [`Masked`]
+/// and [`Partition`](crate::Partition) reject duplicate selected paths.
 #[derive(Clone, Debug)]
 pub struct SelectedLeaves<P>(IndexMap<ParameterPath, P>);
 
@@ -344,8 +344,8 @@ impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
 /// supply the mask.
 pub type Freeze = Masked<SetToZero>;
 
-/// Shares routing between masking and partitioning. The internal partition group trait names `Selection`, so the
-/// type is public inside this restricted module.
+/// Shares routing between masking and partitioning. The internal partition group trait names `Selection`, so the type
+/// is public inside this restricted module.
 pub(super) mod routing {
     use ryft_core::{Parameter, ParameterPath, Parameterized};
 

@@ -80,22 +80,21 @@
 //!
 //! The example passes empty [`UpdateArguments`] because Adam needs only the gradients, parameters and state. A line
 //! search also needs information about the objective. For example, [`ScaleByZoomLinesearch`] uses the current value and
-//! gradients and a function that evaluates both at trial parameters. The search stops early in both eager and
-//! compiled steps.
+//! gradients and a function that evaluates both at trial parameters. The search stops early in both eager and compiled
+//! steps.
 //!
 //! # Numerics
 //!
-//! Use signed floating-point arrays with matching shapes for each parameter and its gradient. By default, moments
-//! and norms use `f32` for `f32` and narrower types such as `bf16`, and `f64` for `f64` inputs. [`ClipByGlobalNorm`]
-//! accumulates the global norm in `f64` if any gradient leaf has that type. Built-in [schedules] return
-//! `f32` values even for `f64` parameters. For a fixed coefficient that needs double precision, use [`Scale`] on
-//! `f64` gradients.
+//! Use signed floating-point arrays with matching shapes for each parameter and its gradient. By default, moments and
+//! norms use `f32` for `f32` and narrower types such as `bf16`, and `f64` for `f64` inputs. [`ClipByGlobalNorm`]
+//! accumulates the global norm in `f64` if any gradient leaf has that type. Built-in [schedules] return `f32` values
+//! even for `f64` parameters. For a fixed coefficient that needs double precision, use [`Scale`] on `f64` gradients.
 //!
 //! Most transformations return updates in the gradient data type. [`KeepParametersNonnegative`] and [`Lookahead`] can
 //! return wider updates to preserve a constraint or synchronize parameters. [`apply_updates`] adds each update in the
-//! common data type and rounds the sum back to the parameter data type. A [`Chain`] passes each result directly
-//! to the next stage. Use at least `f32` gradients when an intermediate direction may overflow or underflow before
-//! a later scale brings it back into range. Named rules such as [`RmsProp`] keep these intermediates wider.
+//! common data type and rounds the sum back to the parameter data type. A [`Chain`] passes each result directly to the
+//! next stage. Use at least `f32` gradients when an intermediate direction may overflow or underflow before a later
+//! scale brings it back into range. Named rules such as [`RmsProp`] keep these intermediates wider.
 //!
 //! For rules that square a gradient directly, its square must fit in the statistic type. For example, a gradient above
 //! about `1.84e19` in magnitude overflows when squared in `f32`. Place [`ClipByGlobalNorm`] before the adaptive rule to
@@ -236,14 +235,14 @@ impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain:
 /// You can differentiate through an update, pass the state into and out of a compiled function or checkpoint its leaves
 /// by path with [`Parameterized::named_parameters`]. The built-in rules use array operations such as selection for
 /// decisions that depend on array values. This lets a compiled step make those decisions without reading the values
-/// back to the host. A selection still evaluates both candidates. If you differentiate through a custom rule used
-/// in a conditional wrapper, guard singular operations even on steps whose results will be discarded.
+/// back to the host. A selection still evaluates both candidates. If you differentiate through a custom rule used in a
+/// conditional wrapper, guard singular operations even on steps whose results will be discarded.
 ///
 /// # Writing a Stateless Rule
 ///
-/// This rule uses `tanh(g)` to approximate the sign of each gradient element smoothly. It rebuilds the
-/// parameter structure so [`Scale`] can check it against the model and apply the signed step size. Both rules
-/// use `()` as their state.
+/// This rule uses `tanh(g)` to approximate the sign of each gradient element smoothly. It rebuilds the parameter
+/// structure so [`Scale`] can check it against the model and apply the signed step size. Both rules use `()` as their
+/// state.
 ///
 /// ```rust
 /// use ryft_core::{Array, Parameterized};
@@ -331,13 +330,13 @@ pub trait Optimizer<P: Parameter> {
 /// the current objective value with [`Self::with_value`]. For trial points, [`ScaleByBacktrackingLinesearch`] needs
 /// [`Self::with_objective`], while [`ScaleByZoomLinesearch`] needs [`Self::with_value_and_gradient_function`] to check
 /// curvature. The caller supplies the derivatives because an optimizer cannot differentiate an arbitrary function over
-/// `P`. Both searches stop evaluating trial points when they finish. Pass dynamic inputs such as a training batch
-/// with [`Self::with_objective_and_inputs`] or [`Self::with_value_and_gradient_inputs`] so they remain available
-/// inside a compiled loop.
+/// `P`. Both searches stop evaluating trial points when they finish. Pass dynamic inputs such as a training batch with
+/// [`Self::with_objective_and_inputs`] or [`Self::with_value_and_gradient_inputs`] so they remain available inside a
+/// compiled loop.
 ///
-/// A host [`Array`](ryft_core::Array) calls the function directly. For values that bind operations through a
-/// domain, Ryft traces the function with the loop body's array type. Let the closure infer its argument types
-/// or use a function generic over [`OptimizerValue`]. Use Ryft operations for effects that must run per trial.
+/// A host [`Array`](ryft_core::Array) calls the function directly. For values that bind operations through a domain,
+/// Ryft traces the function with the loop body's array type. Let the closure infer its argument types or use a function
+/// generic over [`OptimizerValue`]. Use Ryft operations for effects that must run per trial.
 ///
 /// The arguments borrow the supplied arrays until the arguments are dropped. If you replace `value` or `gradients`
 /// after a step, construct the arguments inside the call to [`Optimizer::update`] as in the [`Lbfgs`] example.

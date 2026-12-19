@@ -93,11 +93,11 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
 /// minimization, supply gradients, then negate and scale the result `Pₖ uₖ` and usually run a line search.
 /// [`Lbfgs`](crate::Lbfgs) combines these steps.
 ///
-/// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and
-/// `δuₖ = uₖ − uₖ₋₁`. A usable pair replaces the oldest one in [`ScaleByLbfgsState`] and receives weight
-/// `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`. Unusable pairs, including those with nonpositive curvature, leave the history intact.
-/// The first step stores no pair because it has no previous inputs. Both samples round to history precision before
-/// subtraction, even when the incoming gradient has higher precision.
+/// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and `δuₖ
+/// = uₖ − uₖ₋₁`. A usable pair replaces the oldest one in [`ScaleByLbfgsState`] and receives weight `ρₖ = 1 / ⟨δuₖ,
+/// δwₖ⟩`. Unusable pairs, including those with nonpositive curvature, leave the history intact. The first step stores
+/// no pair because it has no previous inputs. Both samples round to history precision before subtraction, even when the
+/// incoming gradient has higher precision.
 ///
 /// The two-loop recursion in Algorithm 7.4 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5)
 /// uses the last `m` pairs, with `m = 10` by default. Between the two passes, it applies the scaled identity `γₖ I`. On
@@ -159,8 +159,8 @@ impl ScaleByLbfgs {
         self.scale_initial_preconditioner
     }
 
-    /// Validates the history, then replaces its oldest entry with `entry` when the pair is usable.
-    /// The leading extent stays equal to the memory size.
+    /// Validates the history, then replaces its oldest entry with `entry` when the pair is usable. The leading extent
+    /// stays equal to the memory size.
     fn push<P: OptimizerValue>(
         &self,
         name: impl Display,
@@ -400,8 +400,8 @@ fn differences<P: OptimizerValue>(memory: &[P], index: usize) -> Result<Vec<P>, 
     Ok(memory.iter().map(|memory| memory.index_axis(0, index, false)).collect::<Result<_, _>>()?)
 }
 
-/// Returns `⟨δu, δw⟩ / ‖δu‖²` and whether the pair has a finite positive squared norm and scale.
-/// Uses ones in the division for inactive pairs.
+/// Returns `⟨δu, δw⟩ / ‖δu‖²` and whether the pair has a finite positive squared norm and scale. Uses ones in the
+/// division for inactive pairs.
 fn preconditioner_scale<P: OptimizerValue>(
     curvature: &P,
     squared_norm: &P,

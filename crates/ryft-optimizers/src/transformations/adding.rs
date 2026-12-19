@@ -1,5 +1,6 @@
-//! Use [`AddDecayedWeights`] for a fixed decay rate or [`ScheduledWeightDecay`] to vary it by step. Position either rule
-//! in a [`Chain`](crate::Chain) to control whether the decay term contributes to the optimizer's running statistics.
+//! Use [`AddDecayedWeights`] for a fixed decay rate or [`ScheduledWeightDecay`] to vary it by step. Position either
+//! rule in a [`Chain`](crate::Chain) to control whether the decay term contributes to the optimizer's running
+//! statistics.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -47,7 +48,8 @@ impl AddDecayedWeights {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when the rate is not finite. The error identifies `weight_decay`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when the rate is not finite. The error identifies
+    /// `weight_decay`.
     pub(crate) fn with_rate(mut self, rate: f64) -> Result<Self, OptimizerError> {
         validate_finite("weight_decay", rate)?;
         self.rate = rate;

@@ -201,8 +201,8 @@ impl<O> MultiSteps<O> {
 
 impl<O, Window: Schedule> MultiSteps<O, Window> {
     /// Averages gradients over a window whose length `every_k_schedule` sets at the number of completed gradient steps.
-    /// The length rounds toward zero. A result outside `[1, i32::MAX]`, including NaN, selects a single
-    /// mini-step. Use [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
+    /// The length rounds toward zero. A result outside `[1, i32::MAX]`, including NaN, selects a single mini-step. Use
+    /// [`MultiSteps::new`] for exact fixed lengths beyond `2²⁴`.
     pub fn scheduled(inner: O, every_k_schedule: Window) -> Self {
         Self {
             inner,

@@ -251,9 +251,10 @@ impl<P: Parameter, I> ConditionalState<P, I> {
 /// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. The wrapper preserves the
 /// previous inner state on skipped steps. The step count starts at zero and advances on every call.
 ///
-/// With [`Self::transform`], incoming values and inner updates share a [common data type](ryft_core::DataType::promoted)
-/// so both outcomes have one output type in a compiled step. With [`Self::mask`], each zero matches the corresponding
-/// inner update in shape and data type. The inner optimizer computes a candidate update on every step.
+/// With [`Self::transform`], incoming values and inner updates share a [common data
+/// type](ryft_core::DataType::promoted) so both outcomes have one output type in a compiled step. With [`Self::mask`],
+/// each zero matches the corresponding inner update in shape and data type. The inner optimizer computes a candidate
+/// update on every step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conditional<O, C> {
     /// Optimizer that computes the candidate updates.

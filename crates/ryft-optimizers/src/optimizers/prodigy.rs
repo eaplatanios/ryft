@@ -238,8 +238,8 @@ impl<LearningRate: Schedule> Prodigy<LearningRate> {
     /// # Errors
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_learning_rate_estimate` is nonpositive or
-    /// nonfinite. Initialization and updates also require the estimate to remain positive and finite in the
-    /// shared statistic data type.
+    /// nonfinite. Initialization and updates require a normal value in the shared statistic data type because the
+    /// optimizer divides by this estimate and some backends flush subnormal values to zero.
     pub fn with_initial_learning_rate_estimate(
         mut self,
         initial_learning_rate_estimate: f64,
@@ -349,11 +349,11 @@ impl<LearningRate: Schedule> Prodigy<LearningRate> {
     /// Checks the configured estimate before storing it or using it as a divisor.
     fn validate_initial_estimate(&self, data_type: DataType) -> Result<(), OptimizerError> {
         let estimate = self.initial_learning_rate_estimate;
-        let single_precision = estimate as f32;
-        if data_type == DataType::F32 && (single_precision == 0.0 || !single_precision.is_finite()) {
+        let normal = if data_type == DataType::F32 { (estimate as f32).is_normal() } else { estimate.is_normal() };
+        if !normal {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
-                    "`initial_learning_rate_estimate` must remain positive and finite in `f32` but got `{estimate:e}`",
+                    "`initial_learning_rate_estimate` must be a normal number in `{data_type}` but got `{estimate:e}`",
                 ),
             });
         }
@@ -717,11 +717,12 @@ mod tests {
 
     #[test]
     fn test_prodigy_initial_estimate_must_fit_shared_precision() {
-        let estimate = 1e-50;
+        // This divisor is subnormal in `f32` but normal in `f64`.
+        let estimate = 1e-40;
         let default_optimizer = Prodigy::new(1.0);
         let optimizer = default_optimizer.clone().with_initial_learning_rate_estimate(estimate).unwrap();
         let parameter = Array::scalar(0f32).unwrap();
-        let expected = "`initial_learning_rate_estimate` must remain positive and finite in `f32` but got `1e-50`";
+        let expected = "`initial_learning_rate_estimate` must be a normal number in `f32` but got `1e-40`";
 
         assert!(matches!(
             optimizer.initialize(&parameter),

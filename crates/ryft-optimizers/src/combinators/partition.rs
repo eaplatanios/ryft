@@ -21,8 +21,8 @@ use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 parameterized_state! {
     /// State for each optimizer in a [`Partition`], in registration order. With one label, paths begin with
     /// `$.inner_states`. With two labels, they begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third
-    /// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`.
-    /// The paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
+    /// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The
+    /// paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
         /// Group states in registration order.
@@ -127,18 +127,15 @@ impl<G> Partition<G> {
     /// Resolves one path to its group position before running any of the optimizers.
     fn group_index(&self, path: &ParameterPath) -> Result<usize, OptimizerError> {
         let label = self.label(path);
-        self.group_labels
-            .iter()
-            .position(|group| group == &label)
-            .ok_or_else(|| {
-                let labels = self.group_labels.iter().map(|label| format!("`{label}`")).collect::<Vec<_>>().join(", ");
-                OptimizerError::InvalidConfiguration {
-                    message: format!(
-                        "the leaf at `{path}` has the label `{label}`, which has no optimizer. \
-                         Registered labels are {labels}",
-                    ),
-                }
-            })
+        self.group_labels.iter().position(|group| group == &label).ok_or_else(|| {
+            let labels = self.group_labels.iter().map(|label| format!("`{label}`")).collect::<Vec<_>>().join(", ");
+            OptimizerError::InvalidConfiguration {
+                message: format!(
+                    "the leaf at `{path}` has the label `{label}`, which has no optimizer. \
+                     Registered labels are {labels}",
+                ),
+            }
+        })
     }
 }
 
