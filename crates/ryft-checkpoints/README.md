@@ -477,6 +477,23 @@ Readers recognize both modes. By default the destination must be absent. Overwri
 before writing its replacement, so a failed save can leave neither version available. Use a fresh path if you need the
 old checkpoint until the new one succeeds.
 
+Local paths use `LocalFileSynchronization::Files` by default. This synchronizes completed files, but a crash can still
+lose the rename that publishes a checkpoint. To synchronize directory entries too, use a configured file system.
+
+```rust
+use std::sync::Arc;
+
+use ryft::checkpoints::{CheckpointPath, LocalFileSynchronization, LocalFileSystem};
+
+let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+let path = CheckpointPath::new(Arc::new(filesystem), "checkpoints/100");
+```
+
+Directory synchronization requires Unix and support from the underlying file system. A failure may leave a visible
+checkpoint. Check `path.is_checkpoint_finalized()?` before retrying. On Apple platforms, Ryft uses `fsync`, which can
+leave data in the drive cache. For disposable snapshots, `LocalFileSynchronization::None` skips synchronization while
+retaining buffered writes, locks and atomic publication. A crash can then lose file contents too.
+
 When you delete a checkpoint, Ryft removes its commit marker and `_CHECKPOINT_METADATA` before deleting the arrays. On
 an object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
 directory copies several objects at once and deletes the originals only after every copy succeeds.
@@ -511,7 +528,8 @@ let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(
 
 The example targets 1 GiB per file. The default is 5,000,000,000 bytes. Only array bytes count toward the target. Each
 writer packs its arrays in order and starts a new file when the next array would exceed the target. A single oversized
-array gets its own file. The target controls file size independently of transfer and memory limits.
+array can share its file with empty arrays. Writers pack empty arrays alongside payloads when possible. If all arrays
+are empty, one writer creates a single file. The target controls file size independently of transfer and memory limits.
 
 For a save with two files, the `state` directory contains `model-00001-of-00002.safetensors`,
 `model-00002-of-00002.safetensors` and `model.safetensors.index.json` alongside Ryft's `_METADATA`. The index maps each
@@ -607,7 +625,8 @@ one upload under the fixed limits still uses one upload, even if the adaptive ta
 If you write a custom handler, manage its buffers and derive file paths from the directory Ryft gives you. These paths
 share its `CheckpointOperationContext`, so transfers on helper threads count toward the same report. Between chunks,
 call `directory.context().validate_not_canceled()?`. Join any helpers before returning. Starting a separate save or load
-inside the handler gives it its own report and cancellation decision, even on the same thread.
+inside the handler gives it its own report and cancellation decision, even on the same thread. Use
+`CheckpointError::custom(error)` to preserve a typed failure. Recover it with `error.downcast_custom::<E>()`.
 
 Run the [timing example][timing] from the workspace root to compare local safetensors and Zarr transfers.
 
@@ -666,18 +685,24 @@ Import `ryft::Parameterized` to derive the requested types from your state.
 let restored = context.load_and_broadcast(&path, state.parameter_types()?)?;
 ```
 
-Each process opens the metadata. For each destination slice, the first participant in mesh order reads and converts the
-chunks. For example, if four processes hold two copies of each half of a matrix, two processes read one half each. Local
-replicas share an upload buffer. Different slices may still touch the same compressed storage chunk.
+With a `Checkpointer`, call `checkpointer.load_and_broadcast(None, state.parameter_types()?)?` for the latest step or
+pass `Some(step)`. Each participant waits for pending changes and checks that all selected the same checkpoint. The
+background variant, `checkpointer.load_and_broadcast_async`, keeps the checkpoint in use until the worker finishes.
+
+Each process opens the metadata. Ryft assigns each destination slice to the participant holding a replica with the
+fewest converted bytes assigned so far, breaking ties in mesh order. For example, two processes restoring a replicated
+model take turns reading equal-sized parameters. The totals reset on each load. Different slices may still touch the
+same compressed storage chunk.
 
 Participants must agree on the checkpoint generation, parameter order, types, fills, mesh and shardings. They use the
 smallest supported chunk size across the group. A process outside the selected subset makes no calls and receives no
 buffers. Use a shared primary even if a different process will read the data.
 
-On accelerators, the reader uploads its slice in bounded chunks. The other processes upload placeholder chunks. Once the
-uploads finish, XLA broadcasts the reader's typed shard to the devices that need it. The restored array uses the output
-buffers directly. Allow device space for both the uploaded shards and the broadcast outputs. Host memory uses the same
-transfer budget as an ordinary load.
+On accelerators, only the source device receives a host upload for a slice shared across processes. XLA broadcasts
+the typed shard to its replicas and the restored array uses the output buffers directly. Allow device space for both
+the input and output of the current broadcast. Receivers allocate temporary input buffers on the device without
+uploading data to them. Local-only replicas share a host chunk. Host memory uses the same transfer budget as an
+ordinary load.
 
 Distributed CPU clients lack a common compilation topology, so the barrier exchanges up to 1 MiB per round before
 upload. For replicated chunks, allow space for ten copies for CPU exchange buffers and encoding. Ordinary `context.load`
@@ -857,6 +882,8 @@ let durable = CheckpointerOptions::new()
     .with_preservation_policy(LatestN::new(3));
 let mut writer = MultiTierCheckpointer::new("/mnt/durable", Context::default(), durable, snapshots)?;
 ```
+
+Call `writer.close()?` on every participant at shutdown to wait for pending work and report any final errors.
 
 Give all participants access to the same durable root and the same ordered list of at least two shared mounts. Each
 mount must support conditional writes for snapshot announcements. The durable root needs only the usual checkpoint

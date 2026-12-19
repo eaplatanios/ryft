@@ -102,6 +102,11 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::ParameterPath;
 
+#[cfg(feature = "xla")]
+use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
+#[cfg(feature = "xla")]
+use ryft_xla::Array as XlaArray;
+
 use crate::metadata::{read_json, write_json};
 use crate::saving::timestamp_nanoseconds;
 use crate::statistics::StatisticsRecorder;
@@ -113,6 +118,9 @@ use crate::{
     ParameterizedHandler, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat,
     checkpointable_metadata, checkpointables_metadata, load_checkpointable,
 };
+
+#[cfg(feature = "xla")]
+use crate::XlaArrayHandler;
 
 /// Subdirectory for [`RootMetadata`]. Its name cannot match a step, so scanning the root always skips it.
 pub const ROOT_METADATA_DIRECTORY_NAME: &str = "metadata";
@@ -2011,12 +2019,7 @@ impl<H> Checkpointer<H> {
         let context = self.context.clone();
         context.measure(CheckpointOperation::Load, step, |operation_context| {
             let path = self.load_path(step, operation_context)?;
-            let reader = self.loads.start();
-            AsyncResponse::spawn("ryft-checkpointer-load", &path.to_string(), operation_context, move |_| {
-                // Keep the reader registered until the load returns or unwinds so deletion cannot race it.
-                let _reader = reader;
-                load(path)
-            })
+            self.loads.spawn(path, operation_context, load)
         })
     }
 
@@ -2248,6 +2251,90 @@ impl<H: ParameterHandler> Checkpointer<ParameterizedHandler<H>> {
     }
 }
 
+#[cfg(feature = "xla")]
+impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
+    /// Waits for pending changes, then restores `state` at `step` with [`Context::load_and_broadcast`]. Pass [`None`]
+    /// for the latest checkpoint. All participants must select the same checkpoint and request the same `structure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] for an absent step or an empty history
+    /// and [`CheckpointError::InvalidArgument`] if participants select different checkpoints.
+    /// Propagates errors from [`Self::wait`], coordination and [`Context::load_and_broadcast`].
+    #[inline]
+    pub fn load_and_broadcast<S: Parameterized<ArrayType>>(
+        &mut self,
+        step: Option<u64>,
+        structure: S,
+    ) -> Result<S::To<XlaArray>, CheckpointError>
+    where
+        S::Family: ParameterizedFamily<XlaArray>,
+    {
+        let context = self.shared_context();
+        context.measure(CheckpointOperation::Load, step, |operation| {
+            context.broadcast(self.broadcast_path(step, operation)?, structure)
+        })
+    }
+
+    /// Waits for pending changes and agrees on `step` before running [`Self::load_and_broadcast`] on a worker.
+    /// Pass [`None`] for the latest checkpoint. As with [`Self::load_async`], saves and deletions wait for the reader.
+    /// Call [`AsyncResponse::result`] on every participant before reusing the attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from [`Self::wait`], step selection or worker startup. The response reports errors from
+    /// [`Context::load_and_broadcast`].
+    pub fn load_and_broadcast_async<S: 'static + Send + Parameterized<ArrayType>>(
+        &mut self,
+        step: Option<u64>,
+        structure: S,
+    ) -> Result<AsyncResponse<S::To<XlaArray>>, CheckpointError>
+    where
+        S::Family: ParameterizedFamily<XlaArray>,
+        S::To<XlaArray>: 'static + Send,
+    {
+        let context = self.shared_context();
+        context.measure(CheckpointOperation::Load, step, |operation| {
+            let path = self.broadcast_path(step, operation)?;
+            let loader = context.clone();
+            let response = self.loads.spawn(path, operation, move |path| loader.broadcast(path, structure));
+
+            // If startup failed, join the first agreement in place of the missing worker.
+            let processes = context.multiprocessing_options();
+            if response.is_err() && processes.is_shared() {
+                processes.agree("restore", response, operation.recorder())
+            } else {
+                response
+            }
+        })
+    }
+
+    /// Resolves the step on every participant before any of them starts reading. Keep the keys independent of the
+    /// selected path so that participants with different histories can report the disagreement without timing out.
+    fn broadcast_path(
+        &mut self,
+        step: Option<u64>,
+        operation: &CheckpointOperationContext,
+    ) -> Result<CheckpointPath, CheckpointError> {
+        let path = self.load_path(step, operation);
+        let processes = self.context.multiprocessing_options();
+        if !processes.is_shared() {
+            return path;
+        }
+
+        let path = processes.agree("restore-history", path, operation.recorder())?;
+        let selected = path.to_string();
+        let paths = processes.exchange("restore-step", selected.as_bytes(), operation.recorder())?;
+        if paths.iter().any(|other| other != selected.as_bytes()) {
+            return Err(CheckpointError::InvalidArgument {
+                message: "participants selected different checkpoints".to_string(),
+            });
+        }
+
+        Ok(path)
+    }
+}
+
 impl<H> Debug for Checkpointer<H> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2281,6 +2368,21 @@ struct ActiveLoads {
 }
 
 impl ActiveLoads {
+    /// Starts a load that protects its checkpoint from deletion until the worker returns or unwinds.
+    fn spawn<T: 'static + Send>(
+        self: &Arc<Self>,
+        path: CheckpointPath,
+        context: &CheckpointOperationContext,
+        load: impl 'static + Send + FnOnce(CheckpointPath) -> Result<T, CheckpointError>,
+    ) -> Result<AsyncResponse<T>, CheckpointError> {
+        let reader = self.start();
+        AsyncResponse::spawn("ryft-checkpointer-load", &path.to_string(), context, move |_| {
+            // Keep the reader registered for the entire load, even if the caller drops the response.
+            let _reader = reader;
+            load(path)
+        })
+    }
+
     /// Registers a reader before spawning the worker so a subsequent save cannot overtake it.
     fn start(self: &Arc<Self>) -> ActiveLoad {
         *self.count.lock().expect("the active load count lock was poisoned") += 1;
@@ -2444,6 +2546,13 @@ mod tests {
 
     use ryft_core::{Array, ArrayType, DataType};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::{MeshAxis, MeshAxisType};
+    #[cfg(feature = "xla")]
+    use ryft_pjrt::{ClientOptions, CpuClientOptions};
+    #[cfg(feature = "xla")]
+    use ryft_xla::{Platform, Session};
+
     use crate::contexts::tests::test_context;
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE_NAME;
@@ -2455,6 +2564,10 @@ mod tests {
 
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
+    #[cfg(feature = "xla")]
+    use crate::formats::tests::TestFormat;
+    #[cfg(feature = "xla")]
+    use crate::xla::tests::with_two_processes;
 
     use super::*;
 
@@ -4661,6 +4774,98 @@ mod tests {
             .map(|report| report.step())
             .collect::<Vec<_>>();
         assert_eq!(loads, vec![Some(2), Some(1)]);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_checkpointer_load_and_broadcast() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(writer.save(1, &number(11), &SaveOptions::new()), Ok(true));
+        assert_eq!(writer.save(2, &number(22), &SaveOptions::new()), Ok(true));
+
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let timeout = Some(Duration::from_secs(10));
+        with_two_processes(|index, runtime| {
+            let options = CpuClientOptions { device_count: Some(1), ..Default::default() };
+            let session = Session::builder()
+                .platform(Platform::Cpu)
+                .client_options(ClientOptions::CPU(options))
+                .distributed_runtime(runtime.clone())
+                .build()
+                .unwrap();
+            let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+            let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(TestFormat));
+            let processes = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(timeout);
+            let (sender, reports) = channel();
+            let context = Context::new(handler)
+                .with_multiprocessing_options(processes)
+                .with_statistics_reporter(move |report| sender.send(report).unwrap());
+            let mut reader = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+
+            let first = reader.load_and_broadcast(Some(1), number_type()).unwrap();
+            assert_eq!(first.copy_to_host().unwrap(), number(11));
+
+            // Different requests are valid when they identify the same checkpoint.
+            let mut response = reader.load_and_broadcast_async((index == 0).then_some(2), number_type()).unwrap();
+            assert_eq!(response.result(timeout).unwrap().copy_to_host().unwrap(), number(22));
+            let loads = reports
+                .try_iter()
+                .filter(|report| report.operation() == CheckpointOperation::Load)
+                .map(|report| report.step())
+                .collect::<Vec<_>>();
+            assert_eq!(loads, vec![Some(1), Some(2)]);
+
+            // A missing step on one process must stop both before either worker starts.
+            let error = reader.load_and_broadcast_async((index == 0).then_some(3), number_type()).unwrap_err();
+            let missing = CheckpointError::MissingCheckpoint {
+                message: format!("step 3 has no checkpoint in `{}`", root.path().display()),
+            };
+            if index == 0 {
+                assert_eq!(error, missing);
+            } else {
+                assert_eq!(
+                    error,
+                    CheckpointError::Barrier {
+                        key: "restore-history".to_string(),
+                        message: format!("process 0 failed: {missing}"),
+                    },
+                );
+            }
+
+            let error = reader.load_and_broadcast((index == 0).then_some(1), number_type()).unwrap_err();
+            assert_eq!(
+                error,
+                CheckpointError::InvalidArgument { message: "participants selected different checkpoints".to_string() },
+            );
+        });
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_checkpointer_load_and_broadcast_async() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(writer.save(1, &number(11), &SaveOptions::new()), Ok(true));
+
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let timeout = Some(Duration::from_secs(10));
+        let options = paused_load_context(&barrier, timeout).handler().options().clone();
+        let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(TestFormat));
+        let context = Context::new(handler.with_options(options));
+        let mut reader = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+
+        let mut response = reader.load_and_broadcast_async(None, number_type()).unwrap();
+        barrier.wait("reading", timeout).unwrap();
+        assert_eq!(*reader.loads.count.lock().unwrap(), 1);
+        barrier.wait("release", timeout).unwrap();
+        assert_eq!(response.result(timeout).unwrap().copy_to_host().unwrap(), number(11));
+        assert_eq!(*reader.loads.count.lock().unwrap(), 0);
     }
 
     #[test]

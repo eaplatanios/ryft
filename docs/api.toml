@@ -1,9 +1,10 @@
 # The reviewed feature profile of the API reference. `cargo run --locked -p ryft-docs -- check api` reads this file,
 # compares it with the public library set that `cargo metadata` reports and builds two rustdoc artifacts from it.
 #
-# - The Pages artifact documents the packages with `pages = true` and is meant to be published at `/ryft/api/` beside
-#   the book.
-# - The complete artifact documents every package listed here and is meant to be offered as a download.
+# - The Pages artifact documents the packages with `pages = true`. `build --api` puts it at `/ryft/api/` beside the
+#   book, with an entry page that lists these packages.
+# - The complete artifact documents every package listed here. `check api` packages it as the archive that the entry
+#   page offers as a download.
 #
 # Each artifact is built by one `DOCS_RS=1 cargo doc --locked --lib --no-deps` invocation with an explicit `-p` per
 # package and package-qualified features, so that rustdoc writes one coherent search and implementor index. Never
@@ -29,6 +30,8 @@ denied-lints = [
 #   `generate-bindings` or `bindgen`, directly or through a workspace dependency.
 # - `pages`: whether the Pages artifact documents the package's own target. The profile features of a package with
 #   `pages = false` apply only to the complete artifact. Features that other packages enable on it still apply.
+# - `reason`: one sentence that tells a reader of the entry page why the package has no pages there. A package with
+#   `pages = false` gives it, and no other package does.
 # - `gated-pages`: pages under the rustdoc output directory that exist only with the profile's features. The check fails
 #   when one is missing, which shows that a feature did not reach the build.
 # - `gated-texts`: pairs of `page` and `text` for gated items that have no page of their own. The page must contain the
@@ -79,6 +82,9 @@ pages = true
 [[packages]]
 name = "ryft-mlir"
 pages = false
+reason = """
+  Its pages are the largest part of the complete reference, and with them the site would exceed the size that GitHub \
+  Pages serves."""
 
 [[packages]]
 name = "ryft-models"

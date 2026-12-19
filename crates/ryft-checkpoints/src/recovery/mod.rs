@@ -9,7 +9,7 @@
 //! With borrowed state, enable [background replication](SnapshotOptions::with_async_replication) to resume training
 //! while Ryft copies a local-only snapshot. [`MultiTierCheckpointer::save_async`] takes ownership so
 //! a worker can write the first copy, verify the replicas and promote the snapshot even when both schedules coincide.
-//! Until Ryft announces a snapshot, a restart may have to use the previous step. Call [`MultiTierCheckpointer::wait`]
+//! Until Ryft announces a snapshot, a restart may have to use the previous step. Call [`MultiTierCheckpointer::close`]
 //! to collect any errors before stopping.
 //!
 //! On restart, reopen the same run and call [`MultiTierCheckpointer::recover`]. Each process can read a different
@@ -330,6 +330,7 @@ pub enum SaveOutcome {
 /// let step = writer.recover()?.unwrap();
 /// assert_eq!(step.step(), 25);
 /// assert_eq!(writer.context().load(step.path(), ())?, serde_json::json!(25));
+/// writer.close()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -700,6 +701,17 @@ impl<H> MultiTierCheckpointer<H> {
 
             processes.agree("recovery_complete", result, recorder)
         })
+    }
+
+    /// Consumes the checkpointer and waits for pending work on both tiers. Call this at the end of a run to observe
+    /// a final error that dropping the checkpointer would discard.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::wait`].
+    #[inline]
+    pub fn close(mut self) -> Result<(), CheckpointError> {
+        self.wait()
     }
 
     /// Borrows the owned values only for validation and while invoking handlers. Each accepted step has one worker,
@@ -1504,7 +1516,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{TryRecvError, channel};
-    use std::{fs, thread};
+    use std::{fs, io, thread};
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -2704,6 +2716,54 @@ mod tests {
         let selected = writer.recover().unwrap().unwrap();
         assert_eq!(selected.commit_time(), None);
         assert_eq!(writer.context().load(selected.path(), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_close() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let mut writer = writer(root, snapshots(root));
+        let context = Context::new(JsonHandler::default());
+
+        assert_eq!(writer.save(2, &json!(2), &SaveOptions::new()), Ok(SaveOutcome::Promoting));
+        assert_eq!(writer.close(), Ok(()));
+        assert_eq!(context.load(root.join("durable/run/2"), ()), Ok(json!(2)));
+        assert_eq!(context.load(replica(root, "b", 2), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_multi_tier_checkpointer_close_custom_error() {
+        /// A loader that cannot access its cursor.
+        struct FailedCursor(CheckpointError);
+
+        impl StatefulCheckpointable for FailedCursor {
+            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Err(self.0.clone())
+            }
+
+            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Err(self.0.clone())
+            }
+        }
+
+        // Both the local-only worker and the durable worker must preserve the loader's error. A custom I/O error
+        // belongs to the loader, so a full staging disk's fallback policy does not apply.
+        for step in [1, 2] {
+            let directory = tempdir().unwrap();
+            let root = directory.path();
+            let context = Context::new(StatefulHandler::Replicated);
+            let mut writer =
+                MultiTierCheckpointer::new(root.join("durable"), context, options(), snapshots(root)).unwrap();
+            let error = CheckpointError::custom(io::Error::other("cursor unavailable"));
+            let cursor = FailedCursor(error.clone());
+
+            assert_eq!(writer.save_async(step, cursor, SaveOptions::new()), Ok(SaveOutcome::Saving));
+            assert_eq!(writer.close(), Err(error));
+            assert_eq!(replica(root, "b", step).exists(), Ok(false));
+            assert!(!root.join("durable/run").join(step.to_string()).exists());
+        }
     }
 
     #[test]

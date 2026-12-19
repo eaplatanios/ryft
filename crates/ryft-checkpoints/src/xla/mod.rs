@@ -540,12 +540,14 @@ impl ParameterHandler for XlaArrayHandler {
 
         // XLA still requires a positive chunk size when the array has no elements.
         let limit = capacity.max(1) * target_width;
-        let array = Array::from_host_chunk_reader(
+        let receivers = restore.as_ref().map(|restore| restore.receivers()).unwrap_or_default();
+        let array = Array::from_host_chunk_reader_on_devices(
             &self.session,
             r#type.clone(),
             self.mesh.clone(),
             sharding,
             limit,
+            |device| !receivers.contains(&device),
             |count, ranges| {
                 let mut read = || read_elements(checkpoint, descriptor, &r#type, fill, count, ranges, context);
                 match &mut restore {
@@ -803,7 +805,7 @@ type ShardingSelector =
     dyn Fn(&ParameterPath, &str, &ArrayType) -> Result<Option<Sharding>, CheckpointError> + Send + Sync;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::TcpListener;
     use std::ops::Range;
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -845,7 +847,7 @@ mod tests {
     use super::*;
 
     /// Runs both participants of a distributed CPU job on separate threads.
-    pub(super) fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
+    pub(crate) fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
         with_processes(2, test);
     }
 

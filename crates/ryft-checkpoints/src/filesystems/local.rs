@@ -929,6 +929,7 @@ mod tests {
     fn test_local_file_system_compare_and_swap_synchronization() {
         for synchronization in [
             LocalFileSynchronization::None,
+            LocalFileSynchronization::Files,
             #[cfg(unix)]
             LocalFileSynchronization::FilesAndDirectories,
         ] {

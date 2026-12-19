@@ -1409,6 +1409,23 @@ mod tests {
     }
 
     #[test]
+    fn test_context_save_checkpointables_failed_directory_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = RecordingFileSystem::default().with_failing_write("1");
+        let path = CheckpointPath::new(Arc::new(filesystem), root.path().join("1"));
+        let context = test_context().with_publication_mode(PublicationMode::AtomicRename);
+        let value = Array::scalar(7u8).unwrap();
+
+        // An error synchronizing the parent after a successful rename must leave the published data intact.
+        assert_eq!(
+            context.save(&path, &value, &SaveOptions::new()),
+            Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() })
+        );
+        assert_eq!(path.is_checkpoint_finalized(), Ok(true));
+        assert_eq!(context.load(&path, ArrayType::scalar(DataType::U8)), Ok(value));
+    }
+
+    #[test]
     fn test_context_save_checkpointables_failed_commit() {
         let root = tempfile::tempdir().unwrap();
         let filesystem = RecordingFileSystem::default()

@@ -684,10 +684,10 @@ impl ArrayFormat for SafetensorsFormat {
 /// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint).
 ///
 /// Each writer groups its assigned arrays in specification order. The [size target](Self::with_shard_byte_size) counts
-/// payload bytes only. An array larger than the target occupies a file by itself. The primary writes the index after
+/// payload bytes only. An oversized array can share its file only with empty arrays. The primary writes the index after
 /// all files finish. Use a fresh destination, as for other [formats](ArrayFormat).
 ///
-/// [`ArrayFormat::write_from_checkpoint`] assigns successive arrays to participants in round-robin order. XLA instead
+/// [`ArrayFormat::write_from_checkpoint`] assigns nonempty arrays to participants in round-robin order. XLA instead
 /// streams an array from its owner whenever that writer can provide the bytes in order. It stages the remaining arrays
 /// as temporary tiles and divides their assembly among the participants. Grouping arrays by writer can change their
 /// file order. Load by name using any instance of this format.
@@ -774,7 +774,7 @@ impl IndexedSafetensorsFormat {
             let files = &mut writers[owner];
             if files
                 .last()
-                .is_none_or(|file| file.bytes > self.shard_byte_size || bytes > self.shard_byte_size - file.bytes)
+                .is_none_or(|file| file.bytes != 0 && bytes > self.shard_byte_size.saturating_sub(file.bytes))
             {
                 files.push(SafetensorsShard { owner, arrays: Vec::new(), bytes: 0 });
             }
@@ -848,7 +848,13 @@ impl ArrayFormat for IndexedSafetensorsFormat {
         let arrays = checkpoint.arrays();
         let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
         let count = if multiprocessing.is_shared() { multiprocessing.participant_count() } else { 1 };
-        let owners = (0..count).cycle().take(arrays.len()).collect::<Vec<_>>();
+
+        // The first writer can include empty arrays in its headers without taking a turn from a payload.
+        let mut writers = (0..count).cycle();
+        let owners = arrays
+            .iter()
+            .map(|array| if array.byte_count() == 0 { 0 } else { writers.next().unwrap() })
+            .collect::<Vec<_>>();
         let written =
             self.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
                 let array = &arrays[index];
@@ -2253,6 +2259,42 @@ mod tests {
         let restored = format.open(&root).unwrap();
         assert_eq!(restored.read("stack"), test_checkpoint().read("stack"));
         assert_eq!(restored.read("scalar"), Ok(Array::scalar(7u8).unwrap()));
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_from_checkpoint_shared_empty_arrays() {
+        let header = concat!(
+            r#"{"before":{"dtype":"U8","shape":[0],"data_offsets":[0,0]},"#,
+            r#""values":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"#,
+            r#""after":{"dtype":"U8","shape":[0],"data_offsets":[2,2]}}"#,
+        );
+        let source = SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[3, 7])), "memory").unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |process| {
+            let options = MultiprocessingOptions::new(process, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            format.write_from_checkpoint(&root, &source, 3, &options)
+        };
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| run(1));
+            assert_eq!(run(0), Ok(()));
+            assert_eq!(peer.join().unwrap(), Ok(()));
+        });
+
+        // Both headers fit beside the oversized payload, even with an idle writer available.
+        assert_eq!(
+            root.list().unwrap(),
+            ["model-00001-of-00001.safetensors", IndexedSafetensorsFormat::INDEX_FILE_NAME]
+        );
+        let restored = format.open(&root).unwrap();
+        for name in ["before", "values", "after"] {
+            assert_eq!(restored.read(name), source.read(name));
+        }
     }
 
     #[test]

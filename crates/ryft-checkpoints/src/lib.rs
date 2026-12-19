@@ -118,9 +118,10 @@
 //! # When a Save Becomes Visible
 //!
 //! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
-//! [`PathBuf`](std::path::PathBuf) or string selects [`LocalFileSystem`]. It synchronizes each file before publication.
-//! On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is
-//! complete (i.e., [`PublicationMode::AtomicRename`]).
+//! [`PathBuf`](std::path::PathBuf) or string selects [`struct@LocalFileSystem`]. By default, it synchronizes each file
+//! before publication. Use [`LocalFileSystem::with_synchronization`] to choose a different policy. On file systems with
+//! atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is complete
+//! (i.e., [`PublicationMode::AtomicRename`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
@@ -247,10 +248,10 @@ mod resizing;
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{CheckpointOperationContext, Context};
-pub use errors::CheckpointError;
+pub use errors::{CheckpointError, CustomCheckpointError};
 pub use filesystems::{
-    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSystem,
-    SeekableFileWriter, StorageLocation,
+    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSynchronization,
+    LocalFileSystem, SeekableFileWriter, StorageLocation,
 };
 pub use formats::{ArrayFormat, ShardWriter, WholeArrayWriter};
 pub use handlers::{
@@ -431,7 +432,8 @@ mod tests {
         }
 
         fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
-            LocalFileSystem.rename(from, to)
+            LocalFileSystem.rename(from, to)?;
+            self.validate_write(to)
         }
 
         fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {

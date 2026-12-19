@@ -1,24 +1,25 @@
 //! Single-reader restore for [`Context::load_and_broadcast`] and [`Context::load_and_broadcast_async`].
 //!
 //! A [`CollectiveRestore`] coordinates one load. Its [`ArrayRestore`] tracks the slices of one parameter while
-//! [`Array::from_host_chunk_reader`] uploads local shards. On devices with a shared compilation topology, the reader
-//! supplies the contents of a slice and a typed collective replaces the input buffers on the other devices. Distributed
+//! [`Array::from_host_chunk_reader_on_devices`] uploads local shards. On devices with a shared compilation topology,
+//! the reader supplies the contents of a slice and a typed collective fills the replicas on other devices. Distributed
 //! CPU clients exchange the bytes before upload because each client compiles only for local devices.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
 use ryft_core::{
-    Array as HostArray, ArrayAddressing, ArrayType, ConstantOperation, Device, DeviceMesh, LogicalMesh, MeshAxis,
-    MeshAxisType, ParallelBroadcast, ParameterPath, Parameterized, ParameterizedFamily, ProgramError, ScalarOperand,
-    ShardMapOptions, Sharding, Typed, UnreducedKind, shard_map,
+    Array as HostArray, ArrayAddressing, ArrayType, ConstantOperation, Device, DeviceId, DeviceMesh, LogicalMesh,
+    MeshAxis, MeshAxisType, ParallelBroadcast, ParameterPath, Parameterized, ParameterizedFamily, ProgramError,
+    ScalarOperand, ShardMapOptions, Sharding, Typed, UnreducedKind, shard_map,
 };
-use ryft_xla::{Array, CompilationOptions, CompiledFunction, Error as XlaError, ShardLayout, StagedFunction};
+use ryft_xla::{
+    Array, ArrayError, CompilationOptions, CompiledFunction, Error as XlaError, ShardLayout, StagedFunction,
+};
 
-use crate::filesystems::read_buffer;
 use crate::loading::require_checkpointables;
 use crate::memory::Reservation;
 use crate::xla::XlaArrayHandler;
@@ -34,10 +35,11 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
     /// shardings. Use a shared primary and a [barrier](MultiprocessingOptions::with_barrier). Do not overlap calls in
     /// the same attempt. A single participant loads independently.
     ///
-    /// Each process opens the metadata. For each slice the first participating process in mesh order reads and converts
-    /// the chunks. After upload, XLA broadcasts each complete shard to the devices that hold its replicas. The restored
-    /// array uses the output buffers directly. Distributed CPU clients lack a shared compilation topology, so they
-    /// exchange chunks through the barrier before uploading them.
+    /// Each process opens the metadata. Each slice goes to the eligible reader with the fewest bytes assigned so far
+    /// in this load, breaking ties in mesh order. For replicas across processes on accelerators, only the source
+    /// device receives an upload. XLA broadcasts the complete shard and the restored array uses the output buffers
+    /// directly. Distributed CPU clients lack a shared compilation topology, so they exchange chunks through the
+    /// barrier before uploading them.
     ///
     /// # Errors
     ///
@@ -90,7 +92,7 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
 
     /// Resolves the checkpoint generation and restores the requested structure. Each process reports failures from
     /// opening the checkpoint, mapping names and loading arrays at the next agreement.
-    fn broadcast<S: Parameterized<ArrayType>>(
+    pub(crate) fn broadcast<S: Parameterized<ArrayType>>(
         &self,
         path: CheckpointPath,
         structure: S,
@@ -141,6 +143,7 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
             processes: processes.clone(),
             digest,
             exchange_on_host,
+            assigned: Mutex::default(),
             stopped: AtomicBool::new(false),
         });
         arrays.broadcast = Some(broadcast.clone());
@@ -176,13 +179,16 @@ pub(super) struct CollectiveRestore {
     /// Whether to use the CPU transport.
     exchange_on_host: bool,
 
+    /// Converted bytes assigned to each reader across all parameters visited so far.
+    assigned: Mutex<HashMap<usize, u128>>,
+
     /// Whether an agreement has already stopped the whole group.
     stopped: AtomicBool,
 }
 
 impl CollectiveRestore {
     /// Groups participating devices by the first element of their slice. The resulting order matches
-    /// [`Array::from_host_chunk_reader`] even when local device order differs from global slice order.
+    /// [`Array::from_host_chunk_reader_on_devices`] even when local device order differs from global slice order.
     pub(super) fn array_restore<'o>(
         &'o self,
         mesh: &DeviceMesh,
@@ -228,6 +234,22 @@ impl CollectiveRestore {
 
         let mut digest = self.digest.clone();
         digest.update(format!("{:?} {:?} {:?} {:?}", r#type, mesh, sharding, self.exchange_on_host));
+
+        // Every participant visits the same slices, including those it does not hold. Keep the chosen source at
+        // coordinate zero of the broadcast mesh and include it in the request checked before the first upload.
+        let mut assigned = self.assigned.lock().unwrap();
+        for group in groups.values_mut() {
+            let (source, device) = group
+                .devices
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, device)| assigned.get(&device.process_index()).copied().unwrap_or_default())
+                .unwrap();
+            *assigned.entry(device.process_index()).or_default() += group.remaining as u128 * width as u128;
+            digest.update(device.id().to_le_bytes());
+            group.devices.swap(0, source);
+        }
+
         Ok(ArrayRestore {
             broadcast: self,
             next_group: 0,
@@ -277,16 +299,16 @@ impl CollectiveRestore {
         }
 
         // Keep the original buffers for unreplicated slices, empty shards and pending sum identities.
-        let buffers = array
-            .addressable_shards()
-            .map(|shard| buffers.remove(&shard.device().id()).unwrap_or_else(|| shard.buffer().unwrap().clone()))
-            .collect();
+        for shard in array.addressable_shards() {
+            buffers.entry(shard.device().id()).or_insert_with(|| shard.buffer().unwrap().clone());
+        }
+
         Array::from_shared_addressable_buffers(
             session,
             array.r#type().into_owned(),
             array.mesh().clone(),
             Some(array.sharding().clone()),
-            buffers,
+            buffers.into_values().collect(),
         )
         .map_err(conversion)
     }
@@ -323,9 +345,9 @@ impl CollectiveRestore {
     }
 }
 
-/// The devices holding one nonempty slice of a restored array, in global mesh order.
+/// The devices holding one nonempty slice of a restored array, with the source first.
 struct ReplicaGroup {
-    /// Participating devices in mesh order. The first device determines which process reads the slice.
+    /// The reader uploads to the first device. The others receive its value.
     devices: Vec<Device>,
 
     /// Number of elements still to upload on this process.
@@ -365,10 +387,24 @@ impl ReplicaGroup {
             .with_sharding(None)?
             .with_shape(shape)
             .with_sharding(contributions.clone())?;
-        let buffers = devices
-            .iter()
-            .filter_map(|device| array.addressable_device_shard(device.id())?.buffer().cloned())
-            .collect();
+
+        // Only coordinate zero contributes a value. Allocate scratch for the other local operands just for this
+        // collective. Never substitute uninitialized memory for a missing source.
+        let process = session.client().process_index()?;
+        let mut buffers = Vec::new();
+        for device in devices.iter().filter(|device| device.process_index() == process) {
+            let shard = array.device_shard(device.id()).unwrap();
+            if let Some(buffer) = shard.buffer() {
+                buffers.push(buffer.clone());
+            } else if *device == devices[0] {
+                return Err(
+                    ArrayError::MissingShardBuffer { shard_index: shard.index(), device_id: device.id() }.into()
+                );
+            } else {
+                buffers.push(Arc::new(array.uninitialized_shard_buffer(device.id())?));
+            }
+        }
+
         let input = Array::from_shared_addressable_buffers(session, r#type.clone(), mesh.clone(), None, buffers)?;
 
         // XLA CPU rejects static collective-broadcast. A runtime source lowers to a gather and selection on CPU.
@@ -397,8 +433,10 @@ impl ReplicaGroup {
             },
             Vec::new(),
             r#type,
-            CompilationOptions::new(mesh),
+            // A receiver can donate its scratch space. The executor keeps any shared source buffers intact.
+            CompilationOptions::new(mesh).with_donation_flags(true),
         )?;
+
         let compiled = session.compile_staged_function(staged)?;
         Ok((compiled, input))
     }
@@ -430,6 +468,18 @@ pub(super) struct ArrayRestore<'o> {
 }
 
 impl ArrayRestore<'_> {
+    /// Returns the devices that will receive their buffers from a collective instead of the host uploader.
+    pub(super) fn receivers(&self) -> HashSet<DeviceId> {
+        if self.broadcast.exchange_on_host {
+            return HashSet::new();
+        }
+        self.groups
+            .iter()
+            .filter(|group| group.spans_processes())
+            .flat_map(|group| group.devices[1..].iter().map(Device::id))
+            .collect()
+    }
+
     /// Returns the host bytes required per element for a CPU exchange, or zero for ordinary uploads. The exchange holds
     /// the contribution, its hexadecimal encoding, the gathered string and the decoded value. Allow for the gathered
     /// string to double as it grows. Device broadcasts reuse the ordinary upload budget.
@@ -486,15 +536,7 @@ impl ArrayRestore<'_> {
         }
 
         let reader = group.devices[0].process_index();
-        let mut bytes = if index == reader {
-            read()?
-        } else if self.broadcast.exchange_on_host {
-            Vec::new()
-        } else {
-            // The collective needs a valid input buffer on each receiving device. Only the reader's input contributes
-            // values. The uploader releases each placeholder chunk before requesting the next.
-            read_buffer("broadcast", elements * self.width)?
-        };
+        let mut bytes = if index == reader { read()? } else { Vec::new() };
 
         if self.broadcast.exchange_on_host && group.spans_processes() {
             self.broadcast.agree_to_continue(self.context)?;
@@ -541,7 +583,8 @@ impl ArrayRestore<'_> {
     fn skip_remote(&mut self) -> Result<(), CheckpointError> {
         let processes = &self.broadcast.processes;
         while let Some(group) = self.groups.get(self.next_group) {
-            if group.is_local(processes.process_index()) {
+            let index = processes.process_index();
+            if group.devices[0].process_index() == index || (self.broadcast.exchange_on_host && group.is_local(index)) {
                 break;
             }
 
@@ -598,7 +641,13 @@ mod tests {
 
     /// Selects the device path for tests of individual upload and broadcast steps.
     fn device_restore(processes: MultiprocessingOptions) -> CollectiveRestore {
-        CollectiveRestore { processes, digest: Sha256::new(), exchange_on_host: false, stopped: AtomicBool::new(false) }
+        CollectiveRestore {
+            processes,
+            digest: Sha256::new(),
+            exchange_on_host: false,
+            assigned: Mutex::default(),
+            stopped: AtomicBool::new(false),
+        }
     }
 
     /// Creates a distributed CPU loader with the barrier used by shared saves.
@@ -668,7 +717,7 @@ mod tests {
             let reads = filesystem.take_reads();
             assert_eq!(&reads[..2], &independent_reads[..2]);
             let sizes = reads[2..].iter().map(|(_, range)| range.end - range.start).collect::<Vec<_>>();
-            assert_eq!(sizes, if index == 0 { vec![4, 4, 4, 1, 1] } else { vec![] });
+            assert_eq!(sizes, if index == 0 { vec![4, 4, 4, 1] } else { vec![1] });
         });
     }
 
@@ -740,7 +789,7 @@ mod tests {
             let reads = filesystem.take_reads();
             assert_eq!(
                 reads[2..].iter().map(|(_, range)| range.end - range.start).sum::<u64>(),
-                if index == 0 { 15 } else { 0 }
+                if index == 0 { 9 } else { 6 }
             );
         });
     }
@@ -859,18 +908,19 @@ mod tests {
             let filesystem = Arc::new(RecordingFileSystem::default().with_failed_allocation("array_1"));
             let path = CheckpointPath::new(filesystem.clone(), &path);
             let result = context.load_and_broadcast(&path, state.parameter_types().unwrap());
-            if index == 0 {
+            if index == 1 {
                 assert!(matches!(
                     result,
                     Err(CheckpointError::Allocation { path, bytes: usize::MAX, .. }) if path.ends_with("array_1")
                 ));
-                assert_eq!(filesystem.take_reads().len(), 2);
             } else {
                 assert!(matches!(result, Err(CheckpointError::Barrier { key, message })
-                        if key == "restore" && message.starts_with("process 0 failed: cannot allocate ")
+                        if key == "restore" && message.starts_with("process 1 failed: cannot allocate ")
                         && message.contains("array_1")));
-                assert!(filesystem.take_reads().is_empty());
             }
+            let reads = filesystem.take_reads();
+            assert_eq!(reads.len(), 1);
+            assert!(reads[0].0.ends_with(format!("array_{index}")));
         });
     }
 
@@ -1008,20 +1058,25 @@ mod tests {
         let left = bits.into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
         let right = [3f32, 4.].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
 
-        let input = Array::from_host_shards(
+        let mut uploads = [left.clone(), right].into_iter();
+        let input = Array::from_host_chunk_reader_on_devices(
             &session,
             r#type,
             mesh.clone(),
             Some(sharding),
-            [
-                (devices[0].id(), &[0; 16][..]),
-                (devices[1].id(), left.as_slice()),
-                (devices[2].id(), right.as_slice()),
-                (devices[3].id(), right.as_slice()),
-            ],
+            left.len(),
+            |id| id != devices[0].id(),
+            |_, _| Ok(uploads.next().unwrap()),
         )
         .unwrap();
-        input.block_until_ready().unwrap();
+        assert!(input.shards()[0].buffer().is_none());
+
+        // The caller must supply the source even when the receiver has a buffer.
+        let missing = ReplicaGroup { devices: vec![devices[0], devices[1]], remaining: 0 };
+        assert!(matches!(
+            missing.prepare_broadcast(&input),
+            Err(XlaError::Array(error)) if matches!(*error, ArrayError::MissingShardBuffer { .. })
+        ));
 
         // Only the wider slice participates. The other devices must keep their original allocations.
         let group = ReplicaGroup { devices: vec![devices[1], devices[0]], remaining: 0 };
@@ -1112,15 +1167,64 @@ mod tests {
         array.capacity = 2;
         assert_eq!(array.working_width(), 0);
 
-        // The receiver supplies placeholders for both chunks without reading the checkpoint.
-        assert_eq!(array.read(2, || unreachable!()), Ok(vec![0; 4]));
-        assert_eq!(array.read(1, || unreachable!()), Ok(vec![0; 2]));
+        assert_eq!(array.receivers(), HashSet::from([1]));
+        array.skip_remote().unwrap();
         assert_eq!(array.next_group, 1);
+        assert!(matches!(array.read(2, || unreachable!()), Err(CheckpointError::InvalidArgument { .. })));
 
+        // The next parameter goes to this process. Only its source device needs a host upload.
         let mut array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
         array.capacity = 2;
-        assert_eq!(array.read(2, || unreachable!()), Ok(vec![0; 4]));
+        assert_eq!(array.receivers(), HashSet::from([0]));
+        assert_eq!(array.read(2, || Ok(vec![1; 4])), Ok(vec![1; 4]));
         assert_eq!(context.cancel(), Cancellation::Requested);
         assert_eq!(array.read(1, || unreachable!()), Err(CheckpointError::Canceled));
+    }
+
+    #[test]
+    fn test_array_restore_skip_remote() {
+        let restore = device_restore(MultiprocessingOptions::new(0, 2).unwrap());
+        let context = CheckpointOperationContext::default();
+        let logical = LogicalMesh::new(vec![
+            MeshAxis::new("row", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("copy", 2, MeshAxisType::Explicit).unwrap(),
+        ])
+        .unwrap();
+        let mesh = DeviceMesh::new(
+            logical.clone(),
+            vec![Device::new(0, 1), Device::new(1, 0), Device::new(2, 1), Device::new(3, 0)],
+        )
+        .unwrap();
+        let sharding = Sharding::new(logical, vec![ShardingDimension::sharded(["row"])]).unwrap();
+        let r#type = ArrayType::new_static(DataType::U8, [5]);
+        let mut array = restore.array_restore(&mesh, &r#type, Some(&sharding), &context).unwrap();
+        array.capacity = 3;
+
+        // Process zero holds both slices but only uploads the shorter one. No callback consumes the first slice.
+        assert_eq!(array.receivers(), HashSet::from([1, 2]));
+        assert_eq!(array.read(2, || Ok(vec![3, 4])), Ok(vec![3, 4]));
+        assert_eq!(array.next_group, 2);
+    }
+
+    #[test]
+    fn test_collective_restore_array_restore() {
+        let context = CheckpointOperationContext::default();
+        let axis = MeshAxis::new("x", 3, MeshAxisType::Explicit).unwrap();
+        let logical = LogicalMesh::new(vec![axis]).unwrap();
+        let mesh = DeviceMesh::new(logical, vec![Device::new(2, 1), Device::new(1, 0), Device::new(0, 0)]).unwrap();
+        for _ in 0..2 {
+            let restore = device_restore(MultiprocessingOptions::new(0, 2).unwrap());
+
+            // Six bytes on process 1, then two and four on process 0. A tie goes to the first device again.
+            for (data_type, size, source) in
+                [(DataType::U16, 3, 2), (DataType::U8, 2, 1), (DataType::U8, 4, 1), (DataType::U8, 1, 2)]
+            {
+                let r#type = ArrayType::new_static(data_type, [size]);
+                let array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
+                assert_eq!(array.groups[0].devices[0].id(), source);
+                assert_eq!(array.receivers().len(), 2);
+                assert!(!array.receivers().contains(&source));
+            }
+        }
     }
 }

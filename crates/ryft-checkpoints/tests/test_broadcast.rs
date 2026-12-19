@@ -47,10 +47,12 @@ fn transfers(trace: &XSpace) -> Result<(CopyTotals, CopyTotals), &'static str> {
         return Err("the GPU profiler reported errors or warnings");
     }
 
+    let mut activity = false;
     let mut uploads = CopyTotals::default();
     let mut downloads = CopyTotals::default();
     for plane in trace.planes.iter().filter(|plane| plane.name.starts_with("/device:GPU:")) {
         for event in plane.lines.iter().flat_map(|line| &line.events) {
+            activity = true;
             let metadata = plane.event_metadata.get(&event.metadata_id).ok_or("missing GPU event metadata")?;
             let copies = match metadata.name.as_str() {
                 "MemcpyH2D" => &mut uploads,
@@ -81,8 +83,8 @@ fn transfers(trace: &XSpace) -> Result<(CopyTotals, CopyTotals), &'static str> {
         }
     }
 
-    if uploads.bytes == 0 {
-        return Err("no GPU upload observed");
+    if !activity {
+        return Err("no GPU activity observed");
     }
 
     Ok((uploads, downloads))
@@ -100,6 +102,7 @@ fn profile_load(
     let handler = context.handler().parameter_handler();
     let client = handler.session().client();
     let profiler = (platform != Platform::Cpu).then(|| {
+        handler.session().clear_device_memory_statistics().unwrap();
         let options = ProfileOptions {
             version: 1,
             device_type: ProfileDeviceType::Gpu as i32,
@@ -128,8 +131,23 @@ fn profile_load(
             .unwrap_or_else(|message| panic!("{message} (errors {:?}, warnings {:?})", trace.errors, trace.warnings));
         let index = shard.device().process_index();
         let reader = result.mesh().devices()[0].process_index();
+
         println!("process={index} reader={reader} collective={collective} uploads={uploads:?} downloads={downloads:?}");
-        assert_eq!(uploads.bytes, expected.len() as u64);
+        for (device, statistics) in handler.session().device_memory_statistics().unwrap() {
+            if let Some(statistics) = statistics {
+                println!(
+                    "device={device} bytes_in_use={} peak_bytes_in_use={:?}",
+                    statistics.bytes_in_use, statistics.peak_bytes_in_use
+                );
+            }
+        }
+
+        if collective && reader != index {
+            assert_eq!(uploads, CopyTotals::default());
+        } else {
+            assert_eq!(uploads.bytes, expected.len() as u64);
+        }
+
         if collective {
             assert_eq!(downloads, CopyTotals::default());
         } else {
@@ -211,7 +229,7 @@ fn run_participant(platform: Platform, address: &str, index: usize, directory: &
         assert_eq!(session.client().devices().unwrap().len(), 2);
     }
 
-    // Make every byte distinct from the zero placeholders on the receiving device.
+    // A short final chunk exercises the end of the upload on both reader assignments.
     let bytes = (0..4 * CHUNK_BYTES + 256).map(|i| (i % 251 + 1) as u8).collect::<Vec<_>>();
     let value = HostArray::vector(bytes).unwrap();
 
@@ -292,11 +310,17 @@ fn test_transfers() {
     // Removing the device readback must eliminate downloads even when the host plane still has a matching event.
     trace.planes[0].lines[0].events.truncate(2);
     assert_eq!(transfers(&trace), Ok((CopyTotals { count: 2, bytes: 8, duration_ps: 100 }, CopyTotals::default())));
+
+    // A receiver can show only device activity. An empty device plane cannot establish that capture worked.
+    trace.planes[0].lines.remove(0);
+    assert_eq!(transfers(&trace), Ok((CopyTotals::default(), CopyTotals::default())));
+    trace.planes[0].lines.clear();
+    assert_eq!(transfers(&trace), Err("no GPU activity observed"));
 }
 
 #[test]
 fn test_transfers_incomplete_trace() {
-    assert_eq!(transfers(&XSpace::default()), Err("no GPU upload observed"));
+    assert_eq!(transfers(&XSpace::default()), Err("no GPU activity observed"));
 
     let mut trace = transfer_trace();
     trace.planes[0].stat_metadata.remove(&4);

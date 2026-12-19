@@ -798,16 +798,18 @@ fn write(
     for (index, array) in checkpoint.arrays.iter().enumerate() {
         if whole.is_some() {
             let tiles = &checkpoint.tiles[array.name()].1;
-            if let Some(owner) = direct_owner(array, tiles) {
-                owners.push(owner);
-                continue;
-            }
-
-            // Empty arrays need only a header. Spread assembly of split arrays across participants.
-            owners.push(staged.len() % multiprocessing.participant_count());
             if tiles.is_empty() {
                 continue;
             }
+
+            // Include preceding empty arrays in this writer's header so they do not need a separate file.
+            if let Some(owner) = direct_owner(array, tiles) {
+                owners.resize(index + 1, owner);
+                continue;
+            }
+
+            // Spread assembly of split arrays across participants.
+            owners.resize(index + 1, staged.len() % multiprocessing.participant_count());
         }
 
         if let Some(writer) = &writer {
@@ -850,7 +852,11 @@ fn write(
     };
 
     let written = if let Some(whole) = whole {
+        // Keep trailing empty arrays with the last writer. The first writer handles an entirely empty payload.
+        owners.resize(checkpoint.arrays.len(), owners.last().copied().unwrap_or(0));
+
         let specifications = checkpoint.arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+
         whole.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
             let array = &checkpoint.arrays[index];
 
@@ -1072,6 +1078,7 @@ mod tests {
         assert_eq!(reports.try_recv(), Ok(0));
         assert_eq!(writer.save_staged_async(2, &state, SaveOptions::new(), &mut priority), Ok(true));
         assert_eq!(writer.wait(), Ok(()));
+
         // The worker assembles the complete array while the eight staged bytes are still live.
         assert_eq!(reports.try_recv(), Ok(16));
         assert_eq!(writer.save_staged_async(2, &state, SaveOptions::new(), priority), Ok(false));
@@ -1206,6 +1213,7 @@ mod tests {
         let state = Array::from_host_buffer(&session, matrix, mesh.clone(), None, &values).unwrap();
         let root = tempfile::tempdir().unwrap();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
+
         // The larger shard needs 114 bytes of working space in addition to the twenty retained bytes.
         let limits = MemoryLimits::new().with_write_bytes(140).with_transfer_bytes(3);
         for rows in [3, 2] {
@@ -1274,6 +1282,7 @@ mod tests {
                 assert!(matches!(&tiles[0].local, Some(TileSource::Device(_))));
             }
         }
+
         // Release both the host charges and the two remaining device references.
         drop(staged);
         assert_eq!(Budget::Write.limit(&context), 16);
@@ -1493,6 +1502,7 @@ mod tests {
                 let second = run(3, &path, threshold);
                 (primary.join().unwrap(), second)
             });
+
             // Each process writes a final object. Only the two ten-byte arrays need staging when split.
             assert_eq!((first.0, second.0), (temporary, temporary));
             assert!(first.2 <= 32 && second.2 <= 32);
@@ -1538,11 +1548,61 @@ mod tests {
                     .unwrap();
             assert_eq!(writer.save_staged_async(1, &array, SaveOptions::new(), |_, _| 1), Ok(true));
             assert_eq!(writer.wait(), Ok(()));
+
             // Rows concatenate directly. Column shards must be interleaved before streaming the final file.
             assert_eq!(reports.try_recv(), Ok(temporary));
             let restored = writer.load(None, matrix.clone()).unwrap();
             assert_eq!(restored.copy_to_host(), Ok(HostArray::matrix(4, 4, bytes.clone()).unwrap()));
         }
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_write_indexed_safetensors_empty_arrays() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let format = IndexedSafetensorsFormat::new();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let temporary = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(temporary.path());
+        let run = |index| {
+            // Only the second participant holds data. Neither empty array should require the first to write a file.
+            let tile = Tile {
+                file: "tile".to_string(),
+                owner: 1,
+                local: (index == 3).then(|| TileSource::Host(vec![5])),
+                slice: vec![],
+                source: 0..1,
+                block_bytes: 1,
+            };
+            let checkpoint = ShardedCheckpoint {
+                arrays: vec![
+                    ArrayDescriptor::new("before", DataType::U8, [0], 0..0),
+                    ArrayDescriptor::new("scalar", DataType::U8, [], 0..1),
+                    ArrayDescriptor::new("after", DataType::U8, [0], 1..1),
+                ],
+                tiles: HashMap::from([
+                    ("before".to_string(), (0, vec![])),
+                    ("scalar".to_string(), (1, vec![tile])),
+                    ("after".to_string(), (2, vec![])),
+                ]),
+            };
+            write(&root, &format, &checkpoint, &handler, &participants(index, &barrier))
+        };
+        thread::scope(|scope| {
+            let primary = scope.spawn(|| run(1));
+            assert_eq!(run(3), Ok(()));
+            assert_eq!(primary.join().unwrap(), Ok(()));
+        });
+        assert_eq!(
+            root.list().unwrap(),
+            ["model-00001-of-00001.safetensors", IndexedSafetensorsFormat::INDEX_FILE_NAME]
+        );
+        let restored = format.open(&root).unwrap();
+        assert_eq!(restored.read("before"), Ok(HostArray::vector(Vec::<u8>::new()).unwrap()));
+        assert_eq!(restored.read("scalar"), Ok(HostArray::scalar(5u8).unwrap()));
+        assert_eq!(restored.read("after"), Ok(HostArray::vector(Vec::<u8>::new()).unwrap()));
     }
 
     #[cfg(feature = "safetensors")]
@@ -1780,6 +1840,7 @@ mod tests {
 
         // A staged save leaves three bytes available. Each transfer must contain exactly one complete element.
         let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(5));
+
         // Keep both staged bytes charged through the last transfer.
         let _retained = Budget::Retained.try_reserve(&context, 2).unwrap().unwrap();
         let mut chunks = Vec::new();

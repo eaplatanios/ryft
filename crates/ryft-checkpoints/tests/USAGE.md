@@ -48,9 +48,10 @@ one process stops during a collective, stop its peer before retrying.
 Each process prints results for both reader assignments after warming up the collective. Check that both hosts pass.
 
 - The independent load includes a deliberate download. Each GPU must report 1,048,832 bytes in each direction.
-- The collective must upload the same number of bytes and download zero. Receivers upload placeholders. The test reads
-  back each local shard for verification after profiling stops. The receiver skips four 256 KiB reads and one 256-byte
-  read. Both processes still read metadata.
+- In the collective only the reader uploads 1,048,832 bytes. The receiver skips four 256 KiB reads and one 256-byte
+  read and uploads no bytes. Both read metadata. Neither downloads data until verification after capture.
+- When supported, `bytes_in_use` and `peak_bytes_in_use` include every allocation on the device. Run on idle devices.
+  The test requests a reset before each capture. Plugins without reset support may report a cumulative peak.
 - `count`, `bytes` and `duration_ps` sum GPU copy events in each direction. Durations can overlap. These counters
   exclude device-to-device traffic and do not measure network bandwidth. If the control misses a transfer, check device
   profiling permissions and the PJRT profiler diagnostics.
