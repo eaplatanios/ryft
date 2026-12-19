@@ -17,6 +17,9 @@ use crate::metadata::{read_json, write_json};
 use crate::paths::is_child_name;
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
+#[cfg(feature = "xla")]
+use crate::metadata::decode_json;
+
 /// Stores a [`Serialize`](trait@Serialize) value as pretty-printed JSON. Only the primary process writes the file.
 /// To read the value as [`serde_json::Value`], use the same file name and pass `()` to [`CheckpointableLoader::load`].
 /// To read a typed configuration directly, pass [`PhantomData::<T>`](PhantomData) for a [`DeserializeOwned`] type
@@ -99,7 +102,14 @@ impl<T: DeserializeOwned> CheckpointableLoader<PhantomData<T>> for JsonHandler {
     #[inline]
     fn load(&self, directory: &CheckpointPath, input: PhantomData<T>) -> Result<T, CheckpointError> {
         let _ = input;
-        read_json(&directory.join(&self.filename))
+        let path = directory.join(&self.filename);
+
+        #[cfg(feature = "xla")]
+        if let Some(broadcast) = directory.context().broadcast() {
+            return decode_json(&path, &broadcast.read_json(&path)?);
+        }
+
+        read_json(&path)
     }
 }
 

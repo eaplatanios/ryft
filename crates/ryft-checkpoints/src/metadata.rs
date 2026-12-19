@@ -672,7 +672,12 @@ fn deserialize_handlers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BT
 
 /// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
-    serde_json::from_slice(&path.read()?)
+    decode_json(path, &path.read()?)
+}
+
+/// Decodes local or broadcast JSON bytes with the same file diagnostics.
+pub(crate) fn decode_json<T: DeserializeOwned>(path: &CheckpointPath, bytes: &[u8]) -> Result<T, CheckpointError> {
+    serde_json::from_slice(bytes)
         .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })
 }
 

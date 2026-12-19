@@ -10,7 +10,9 @@
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime.
 //! Have every process propose the same steps. If a barrier fails, stop all writers and choose a fresh
 //! [attempt identifier](MultiprocessingOptions::with_attempt_id) before restarting. Ordinary loads require no barrier.
-//! To share reads across processes, use [`Context::load_and_broadcast`](crate::Context::load_and_broadcast).
+//! To share reads across processes, use [`Context::load_and_broadcast`](crate::Context::load_and_broadcast) for
+//! `state` or [`Context::load_checkpointables_and_broadcast`](crate::Context::load_checkpointables_and_broadcast) for
+//! a tuple of named entries or a derived struct.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -33,7 +35,6 @@ use crate::handlers::parameterized::resolve_array;
 use crate::memory::Budget;
 use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
 use crate::resizing::{conversion_bytes_per_element, read_elements};
-use crate::xla::broadcast::CollectiveRestore;
 use crate::xla::shards::save;
 use crate::{
     ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MemoryLimits,
@@ -42,6 +43,8 @@ use crate::{
 
 mod broadcast;
 mod shards;
+
+pub(crate) use broadcast::CollectiveRestore;
 
 /// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
 ///
@@ -113,9 +116,6 @@ pub struct XlaArrayHandler {
 
     /// Whether to request pinned host memory for device downloads.
     pinned_staging: bool,
-
-    /// Set only on the private handler clone of a collective load.
-    broadcast: Option<Arc<CollectiveRestore>>,
 }
 
 impl XlaArrayHandler {
@@ -130,7 +130,6 @@ impl XlaArrayHandler {
             chunk_byte_size: 64 * 1024 * 1024,
             replica_split_threshold: None,
             pinned_staging: false,
-            broadcast: None,
         }
     }
 
@@ -499,12 +498,26 @@ impl ParameterHandler for XlaArrayHandler {
             message: error.to_string(),
         };
 
-        let mut restore = self
-            .broadcast
-            .as_ref()
-            .map(|broadcast| broadcast.array_restore(&self.mesh, &r#type, sharding.as_ref(), context))
-            .transpose()
-            .map_err(conversion)?;
+        let mut restore = if let Some(broadcast) = context.broadcast() {
+            let target = self.session.target().map_err(conversion)?;
+            if target.process_index() != broadcast.processes().process_index() {
+                return Err(CheckpointError::InvalidArgument {
+                    message: "checkpoint and XLA process indices differ".into(),
+                });
+            }
+
+            let exchange_on_host = target.platform_name().eq_ignore_ascii_case("cpu")
+                && target.devices().iter().all(|device| device.device().process_index() == target.process_index());
+
+            Some(
+                broadcast
+                    .array_restore(&self.mesh, &r#type, sharding.as_ref(), exchange_on_host, context)
+                    .map_err(conversion)?,
+            )
+        } else {
+            None
+        };
+
         if let Some(restore) = &restore {
             working_width = working_width.max(restore.working_width());
         }

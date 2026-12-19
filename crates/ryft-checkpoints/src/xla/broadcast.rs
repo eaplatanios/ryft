@@ -1,4 +1,4 @@
-//! Single-reader restore for [`Context::load_and_broadcast`] and [`Context::load_and_broadcast_async`].
+//! Single-reader restore for [`Context::load_and_broadcast`] and [`Context::load_checkpointables_and_broadcast`].
 //!
 //! A [`CollectiveRestore`] coordinates one load. Its [`ArrayRestore`] tracks the slices of one parameter while
 //! [`Array::from_host_chunk_reader_on_devices`] uploads local shards. On devices with a shared compilation topology,
@@ -20,13 +20,13 @@ use ryft_xla::{
     Array, ArrayError, CompilationOptions, CompiledFunction, Error as XlaError, ShardLayout, StagedFunction,
 };
 
-use crate::loading::require_checkpointables;
+use crate::loading::derived_loads;
 use crate::memory::Reservation;
 use crate::xla::XlaArrayHandler;
 use crate::{
     ArrayDescriptor, AsyncResponse, CheckpointError, CheckpointOperation, CheckpointOperationContext, CheckpointPath,
-    CheckpointableLoader, Context, MultiprocessingOptions, ParameterizedHandler, STATE_CHECKPOINTABLE_NAME,
-    load_checkpointable,
+    CheckpointableLoader, CheckpointableLoads, Context, MultiprocessingOptions, ParameterizedHandler,
+    STATE_CHECKPOINTABLE_NAME,
 };
 
 impl Context<ParameterizedHandler<XlaArrayHandler>> {
@@ -54,9 +54,7 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
     where
         S::Family: ParameterizedFamily<Array>,
     {
-        self.measure(CheckpointOperation::Load, None, |context| {
-            self.broadcast(path.into().with_context(context), structure)
-        })
+        self.load_checkpointables_and_broadcast(path, self.state_loads(structure))
     }
 
     /// Runs [`Self::load_and_broadcast`] on a worker. Cancellation on one participant stops the group at the next
@@ -74,11 +72,71 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
         S::Family: ParameterizedFamily<Array>,
         S::To<Array>: 'static + Send,
     {
+        self.load_checkpointables_and_broadcast_async(path, self.state_loads(structure))
+    }
+
+    /// Builds a request for the conventional `state` entry that returns the structure directly.
+    pub(crate) fn state_loads<S: Parameterized<ArrayType>>(
+        &self,
+        structure: S,
+    ) -> impl CheckpointableLoads<Output = S::To<Array>> + use<S>
+    where
+        S::Family: ParameterizedFamily<Array>,
+    {
+        let handler = self.handler().clone();
+        derived_loads(&[STATE_CHECKPOINTABLE_NAME], move |directory| {
+            handler.load(&directory.join(STATE_CHECKPOINTABLE_NAME), structure)
+        })
+    }
+}
+
+impl<H> Context<H> {
+    /// Restores a tuple or derived struct like [`Self::load_checkpointables`], sharing reads across processes. Each
+    /// participant opens the metadata for one generation. [`XlaArrayHandler`] balances reads of replicated slices
+    /// across all requested entries. The primary reads each [`JsonHandler`](crate::JsonHandler) file and sends its
+    /// bytes to the group. Every participant loads its own host arrays and stateful objects. For a local cursor,
+    /// use [`StatefulHandler::per_process`](crate::StatefulHandler::per_process) with this process's settings.
+    ///
+    /// Use a shared primary and a [barrier](MultiprocessingOptions::with_barrier). All participants must request
+    /// the same entries in the same order with matching handlers and array placements. A custom loader that delegates
+    /// to collective handlers must call them in the same order on all participants. Finish one collective restore
+    /// before starting another in the same attempt. A single participant loads independently.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::load_checkpointables`], coordination and device transfers. Restoring a mutable
+    /// object can have effects that a later failure cannot undo.
+    #[inline]
+    pub fn load_checkpointables_and_broadcast<P: Into<CheckpointPath>, R: CheckpointableLoads>(
+        &self,
+        path: P,
+        requests: R,
+    ) -> Result<R::Output, CheckpointError> {
+        self.measure(CheckpointOperation::Load, None, |context| {
+            self.multiprocessing_options().broadcast(path.into().with_context(context), requests)
+        })
+    }
+
+    /// Runs [`Self::load_checkpointables_and_broadcast`] on a worker. Wait for [`AsyncResponse::result`]
+    /// on all participants before reusing the attempt. Cancellation stops the group at the next agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a worker startup error or reports the errors of [`Self::load_checkpointables_and_broadcast`] through
+    /// the response.
+    pub fn load_checkpointables_and_broadcast_async<P: Into<CheckpointPath>, R: 'static + Send + CheckpointableLoads>(
+        &self,
+        path: P,
+        requests: R,
+    ) -> Result<AsyncResponse<R::Output>, CheckpointError>
+    where
+        R::Output: 'static + Send,
+    {
         self.measure(CheckpointOperation::Load, None, |context| {
             let path = path.into().with_context(context);
-            let loader = self.clone();
+            let processes = self.multiprocessing_options().clone();
             let response = AsyncResponse::spawn("ryft-checkpoint-broadcast", &path.to_string(), context, move |_| {
-                loader.broadcast(path, structure)
+                processes.broadcast(path, requests)
             });
 
             // If startup failed, join the first agreement in place of the missing worker.
@@ -89,95 +147,54 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
             }
         })
     }
+}
 
-    /// Resolves the checkpoint generation and restores the requested structure. Each process reports failures from
-    /// opening the checkpoint, mapping names and loading arrays at the next agreement.
-    pub(crate) fn broadcast<S: Parameterized<ArrayType>>(
+impl MultiprocessingOptions {
+    /// Shares reader assignments and failure reporting across all entries of one request. Only paths passed to the
+    /// loaders carry the collective, so ordinary reads through the same handlers stay independent.
+    pub(crate) fn broadcast<R: CheckpointableLoads>(
         &self,
         path: CheckpointPath,
-        structure: S,
-    ) -> Result<S::To<Array>, CheckpointError>
-    where
-        S::Family: ParameterizedFamily<Array>,
-    {
-        let processes = self.multiprocessing_options();
-        if processes.participant_count() == 1 {
-            return load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, self.handler(), structure);
+        requests: R,
+    ) -> Result<R::Output, CheckpointError> {
+        if self.participant_count() == 1 {
+            return requests.load_entries(&path);
         }
 
-        if !processes.is_shared() {
+        if !self.is_shared() {
             return Err(CheckpointError::InvalidArgument {
                 message: "collective restore requires a shared primary".into(),
             });
         }
 
-        let context = path.context();
-        let mut arrays = self.handler().parameter_handler().clone();
-        let prepared = (|| {
-            context.validate_not_canceled()?;
-            let target = arrays.session.target().map_err(|error| CheckpointError::InvalidArgument {
-                message: format!("cannot determine the XLA restore target: {error}"),
-            })?;
-            if target.process_index() != processes.process_index() {
-                return Err(CheckpointError::InvalidArgument {
-                    message: "checkpoint and XLA process indices differ".into(),
-                });
-            }
-
-            let (metadata, directory) = require_checkpointables(&path, &[STATE_CHECKPOINTABLE_NAME])?;
-
-            let mut digest = Sha256::new();
-            digest.update(directory.to_string());
-            digest.update(metadata.initialization_timestamp_nanoseconds().to_le_bytes());
-            digest.update(self.handler().format().name());
-
-            // Distributed CPU clients expose only their local devices to compiled programs.
-            let exchange_on_host = target.platform_name().eq_ignore_ascii_case("cpu")
-                && target.devices().iter().all(|device| device.device().process_index() == target.process_index());
-
-            Ok((directory, digest, exchange_on_host))
-        })();
-
-        let (directory, digest, exchange_on_host) = processes.agree("restore", prepared, context.recorder())?;
         let broadcast = Arc::new(CollectiveRestore {
-            processes: processes.clone(),
-            digest,
-            exchange_on_host,
+            processes: self.clone(),
             assigned: Mutex::default(),
             stopped: AtomicBool::new(false),
         });
-        arrays.broadcast = Some(broadcast.clone());
-        let handler = self.handler().clone().with_parameter_handler(arrays);
-        let result = handler.load(&directory.join(STATE_CHECKPOINTABLE_NAME), structure);
+        let context = path.context().with_broadcast(Some(broadcast.clone()));
+        let result = requests.load_entries(&path.with_context(&context));
 
         // A local failure meets the next agreement of the other participants, even if their next step is a read.
         if broadcast.stopped.load(Ordering::Relaxed) {
             return result;
         }
 
-        let value = processes.agree(
-            "restore",
-            result.and_then(|value| context.begin_commit().map(|_| value)),
-            context.recorder(),
-        )?;
+        let value =
+            self.agree("restore", result.and_then(|value| context.begin_commit().map(|_| value)), context.recorder())?;
 
-        broadcast.negotiate_capacity(&[], context)?;
+        broadcast.negotiate_capacity(&[], &context)?;
 
         Ok(value)
     }
 }
 
-/// The participant group, checkpoint identity and failure state of one collective load. Each load owns a separate
+/// The participant group, reader assignments and failure state of one collective load. Each load owns a separate
 /// instance so that cancellation and errors cannot affect the next restore.
-pub(super) struct CollectiveRestore {
+#[derive(Debug)]
+pub(crate) struct CollectiveRestore {
     /// Participants and barrier for this attempt.
     processes: MultiprocessingOptions,
-
-    /// Identity of the resolved checkpoint generation and format.
-    digest: Sha256,
-
-    /// Whether to use the CPU transport.
-    exchange_on_host: bool,
 
     /// Converted bytes assigned to each reader across all parameters visited so far.
     assigned: Mutex<HashMap<usize, u128>>,
@@ -187,6 +204,59 @@ pub(super) struct CollectiveRestore {
 }
 
 impl CollectiveRestore {
+    /// Returns the process settings used by this load. Each handler must belong to the same process.
+    pub(crate) fn processes(&self) -> &MultiprocessingOptions {
+        &self.processes
+    }
+
+    /// Checks a generation or entry boundary before opening payloads. A peer may be reporting an error, finishing
+    /// a shorter request or starting another array, so all four paths use the same pair of agreements.
+    pub(crate) fn check_request(&self, path: &CheckpointPath, request: &str) -> Result<(), CheckpointError> {
+        let mut digest = Sha256::new();
+        digest.update(path.to_string());
+        digest.update([0]);
+        digest.update(request);
+        self.agree_to_continue(path.context())?;
+        self.negotiate_capacity(&digest.finalize(), path.context())?;
+        Ok(())
+    }
+
+    /// Reads a JSON file once on the primary. Exchange bounded chunks because the coordination service limits
+    /// message sizes. A short chunk ends the transfer, including an empty chunk after an exact multiple.
+    pub(crate) fn read_json(&self, path: &CheckpointPath) -> Result<Vec<u8>, CheckpointError> {
+        const CHUNK_BYTES: usize = 1 << 20;
+
+        self.check_request(path, "json")?;
+        let primary = self.processes.is_primary();
+        let mut bytes = if primary { path.read()? } else { Vec::new() };
+        let mut offset = 0;
+        loop {
+            self.agree_to_continue(path.context())?;
+            let chunk = &bytes[offset..bytes.len().min(offset + CHUNK_BYTES)];
+            let mut values = self.processes.exchange("restore-json", chunk, path.context().recorder())?;
+            let value = values.swap_remove(self.processes.primary_participant_index());
+            let last = value.len() < CHUNK_BYTES;
+            if !primary {
+                if offset == 0 {
+                    bytes = value;
+                } else {
+                    bytes.try_reserve(value.len()).map_err(|source| CheckpointError::Allocation {
+                        path: path.to_string(),
+                        bytes: offset + value.len(),
+                        source,
+                    })?;
+                    bytes.extend_from_slice(&value);
+                }
+            }
+
+            if last {
+                return Ok(bytes);
+            }
+
+            offset += CHUNK_BYTES;
+        }
+    }
+
     /// Groups participating devices by the first element of their slice. The resulting order matches
     /// [`Array::from_host_chunk_reader_on_devices`] even when local device order differs from global slice order.
     pub(super) fn array_restore<'o>(
@@ -194,6 +264,7 @@ impl CollectiveRestore {
         mesh: &DeviceMesh,
         r#type: &ArrayType,
         sharding: Option<&Sharding>,
+        exchange_on_host: bool,
         context: &'o CheckpointOperationContext,
     ) -> Result<ArrayRestore<'o>, XlaError> {
         let sharding = sharding
@@ -232,8 +303,8 @@ impl CollectiveRestore {
             group.devices.push(device);
         }
 
-        let mut digest = self.digest.clone();
-        digest.update(format!("{:?} {:?} {:?} {:?}", r#type, mesh, sharding, self.exchange_on_host));
+        let mut digest = Sha256::new();
+        digest.update(format!("{:?} {:?} {:?} {:?}", r#type, mesh, sharding, exchange_on_host));
 
         // Every participant visits the same slices, including those it does not hold. Keep the chosen source at
         // coordinate zero of the broadcast mesh and include it in the request checked before the first upload.
@@ -252,6 +323,7 @@ impl CollectiveRestore {
 
         Ok(ArrayRestore {
             broadcast: self,
+            exchange_on_host,
             next_group: 0,
             context,
             digest,
@@ -321,7 +393,7 @@ impl CollectiveRestore {
             .inspect_err(|_| self.stopped.store(true, Ordering::Relaxed))
     }
 
-    /// Checks that the participants requested the same array and returns the smallest chunk capacity in elements.
+    /// Compares request digests. Array requests append a chunk capacity in elements and use the smallest one.
     /// An empty request marks the end of the traversal so a shorter request cannot strand a peer on its next array.
     fn negotiate_capacity(
         &self,
@@ -333,14 +405,19 @@ impl CollectiveRestore {
         for value in values {
             if value.len() != request.len() || (!request.is_empty() && value[..32] != request[..32]) {
                 self.stopped.store(true, Ordering::Relaxed);
-                return Err(CheckpointError::InvalidArgument {
-                    message: "participants requested different checkpoint parameters or placements".into(),
-                });
+                let message = if request.len() == 32 || value.len() == 32 {
+                    "participants requested different checkpoint generations, entries or handlers"
+                } else {
+                    "participants requested different checkpoint parameters or placements"
+                };
+                return Err(CheckpointError::InvalidArgument { message: message.into() });
             }
-            if !value.is_empty() {
+
+            if value.len() > 32 {
                 capacity = capacity.min(usize::from_le_bytes(value[32..].try_into().unwrap()));
             }
         }
+
         Ok(capacity)
     }
 }
@@ -448,13 +525,16 @@ pub(super) struct ArrayRestore<'o> {
     /// Coordination state shared by all parameters of this restore.
     broadcast: &'o CollectiveRestore,
 
+    /// Distributed CPU clients can compile only for local devices, so they exchange chunks before upload.
+    exchange_on_host: bool,
+
     /// Index of the next slice in global element order.
     next_group: usize,
 
     /// Cancellation and statistics for the load.
     context: &'o CheckpointOperationContext,
 
-    /// Identifies the checkpoint and destination placement.
+    /// Identifies this parameter and its destination placement within the current entry.
     digest: Sha256,
 
     /// All participating slices in global row-major order, including slices already uploaded.
@@ -470,7 +550,7 @@ pub(super) struct ArrayRestore<'o> {
 impl ArrayRestore<'_> {
     /// Returns the devices that will receive their buffers from a collective instead of the host uploader.
     pub(super) fn receivers(&self) -> HashSet<DeviceId> {
-        if self.broadcast.exchange_on_host {
+        if self.exchange_on_host {
             return HashSet::new();
         }
         self.groups
@@ -484,11 +564,7 @@ impl ArrayRestore<'_> {
     /// the contribution, its hexadecimal encoding, the gathered string and the decoded value. Allow for the gathered
     /// string to double as it grows. Device broadcasts reuse the ordinary upload budget.
     pub(super) fn working_width(&self) -> usize {
-        if self.broadcast.exchange_on_host && self.groups.iter().any(ReplicaGroup::spans_processes) {
-            10 * self.width
-        } else {
-            0
-        }
+        if self.exchange_on_host && self.groups.iter().any(ReplicaGroup::spans_processes) { 10 * self.width } else { 0 }
     }
 
     /// Checks parameter order and chooses a chunk size all participants can accommodate before reading any data.
@@ -538,7 +614,7 @@ impl ArrayRestore<'_> {
         let reader = group.devices[0].process_index();
         let mut bytes = if index == reader { read()? } else { Vec::new() };
 
-        if self.broadcast.exchange_on_host && group.spans_processes() {
+        if self.exchange_on_host && group.spans_processes() {
             self.broadcast.agree_to_continue(self.context)?;
             let values = processes.exchange("restore-bytes", &bytes, self.context.recorder())?;
             if index != reader {
@@ -568,7 +644,7 @@ impl ArrayRestore<'_> {
         if self.next_group != self.groups.len() {
             return Err(CheckpointError::InvalidArgument { message: "missing local checkpoint upload".into() });
         }
-        if self.broadcast.exchange_on_host {
+        if self.exchange_on_host {
             return Ok(array);
         }
 
@@ -584,11 +660,11 @@ impl ArrayRestore<'_> {
         let processes = &self.broadcast.processes;
         while let Some(group) = self.groups.get(self.next_group) {
             let index = processes.process_index();
-            if group.devices[0].process_index() == index || (self.broadcast.exchange_on_host && group.is_local(index)) {
+            if group.devices[0].process_index() == index || (self.exchange_on_host && group.is_local(index)) {
                 break;
             }
 
-            if self.broadcast.exchange_on_host && group.spans_processes() {
+            if self.exchange_on_host && group.spans_processes() {
                 for _ in 0..group.remaining.div_ceil(self.capacity) {
                     self.broadcast.agree_to_continue(self.context)?;
                     processes.exchange("restore-bytes", &[], self.context.recorder())?;
@@ -603,22 +679,29 @@ impl ArrayRestore<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::marker::PhantomData;
+    use std::thread;
     use std::time::Duration;
 
     #[cfg(feature = "safetensors")]
     use std::sync::Barrier;
 
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     use ryft_core::{DataType, Layout, ShardingDimension, TiledLayout};
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
     use ryft_xla::{DistributedRuntime, Platform, Session};
 
+    use crate::contexts::tests::test_context;
     use crate::formats::tests::TestFormat;
     use crate::tests::RecordingFileSystem;
     use crate::xla::XlaProcessBarrier;
     use crate::xla::tests::with_two_processes;
-    use crate::{Cancellation, HostArrayHandler, SaveOptions};
+    use crate::{
+        Cancellation, Checkpointable, CheckpointableSaver, Checkpointables, HostArrayHandler, JsonHandler,
+        LocalProcessBarrier, SaveOptions, StatefulCheckpointable, StatefulHandler,
+    };
 
     #[cfg(feature = "safetensors")]
     use crate::memory::Budget;
@@ -641,13 +724,7 @@ mod tests {
 
     /// Selects the device path for tests of individual upload and broadcast steps.
     fn device_restore(processes: MultiprocessingOptions) -> CollectiveRestore {
-        CollectiveRestore {
-            processes,
-            digest: Sha256::new(),
-            exchange_on_host: false,
-            assigned: Mutex::default(),
-            stopped: AtomicBool::new(false),
-        }
+        CollectiveRestore { processes, assigned: Mutex::default(), stopped: AtomicBool::new(false) }
     }
 
     /// Creates a distributed CPU loader with the barrier used by shared saves.
@@ -1035,6 +1112,234 @@ mod tests {
     }
 
     #[test]
+    fn test_context_load_checkpointables_and_broadcast() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("step");
+        let writer = test_context();
+        let model = HostArray::vector(vec![2u8, 3]).unwrap();
+        let optimizer = HostArray::vector(vec![5u8, 7]).unwrap();
+        let json = JsonHandler::default();
+        let entries = Checkpointables::new().with("model", writer.handler(), &model).with("step", &json, &42).with(
+            "optimizer",
+            writer.handler(),
+            &optimizer,
+        );
+        writer.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
+
+        with_two_processes(|index, runtime| {
+            let context = distributed_loader(runtime, 1);
+            let processes = context.multiprocessing_options().clone().with_primary_process(Some(1)).unwrap();
+            let context = context.with_multiprocessing_options(processes);
+            let filesystem = Arc::new(RecordingFileSystem::default());
+            let checkpoint = CheckpointPath::new(filesystem.clone(), &path);
+            let requests = (
+                ("model", context.handler(), model.r#type().into_owned()),
+                ("step", &json, ()),
+                ("optimizer", context.handler(), optimizer.r#type().into_owned()),
+            );
+            let (weights, step, moments) = context.load_checkpointables_and_broadcast(&checkpoint, requests).unwrap();
+            assert_eq!(weights.copy_to_host_bytes().unwrap(), [2, 3]);
+            assert_eq!(step, json!(42));
+            assert_eq!(moments.copy_to_host_bytes().unwrap(), [5, 7]);
+
+            // Equal slices go to different readers even across entry boundaries. Both processes read the checkpoint
+            // record and two array indexes. Only the primary reads the JSON payload.
+            let entry = if index == 0 { "model" } else { "optimizer" };
+            assert_eq!(filesystem.take_reads(), [(path.join(entry).join("array_0"), 0..2)]);
+            assert_eq!(filesystem.whole_read_count(), if index == 0 { 3 } else { 4 });
+        });
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_and_broadcast_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("step");
+        let json = JsonHandler::default();
+        let entries = Checkpointables::new().with("a", &json, &1).with("aa", &json, &2);
+        Context::without_handler().save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
+
+        with_two_processes(|index, runtime| {
+            let context = distributed_loader(runtime, 1);
+            let filesystem = Arc::new(RecordingFileSystem::default());
+            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let disagreement = CheckpointError::InvalidArgument {
+                message: "participants requested different checkpoint generations, entries or handlers".to_string(),
+            };
+
+            // The names would be identical if concatenated without preserving entry boundaries.
+            let names = if index == 0 { ["a", "aa"] } else { ["aa", "a"] };
+            let requests = ((names[0], &json, ()), (names[1], &json, ()));
+            assert_eq!(context.load_checkpointables_and_broadcast(&path, requests), Err(disagreement.clone()));
+
+            let result = if index == 0 {
+                context.load_checkpointables_and_broadcast(&path, ())
+            } else {
+                context.load_checkpointables_and_broadcast(&path, (("a", &json, ()),)).map(|_| ())
+            };
+            assert_eq!(result, Err(disagreement.clone()));
+
+            // A matching entry name alone cannot identify the JSON file.
+            let handler = if index == 0 { json.clone() } else { JsonHandler::new("other").unwrap() };
+            let requests = (("a", handler, ()),);
+            assert_eq!(context.load_checkpointables_and_broadcast(&path, requests), Err(disagreement));
+
+            // A missing second name on one process must stop the first reader before it opens either payload.
+            let name = if index == 0 { "aa" } else { "missing" };
+            let requests = (("a", &json, ()), (name, &json, ()));
+            let missing = CheckpointError::MissingCheckpoint {
+                message: format!("checkpoint `{path}` has no checkpointable named `missing`"),
+            };
+            let expected = if index == 0 {
+                CheckpointError::Barrier { key: "restore".to_string(), message: format!("process 1 failed: {missing}") }
+            } else {
+                missing
+            };
+            assert_eq!(context.load_checkpointables_and_broadcast(&path, requests), Err(expected));
+            assert_eq!(filesystem.whole_read_count(), 4);
+
+            let requests = (("aa", &json, ()), ("a", &json, ()));
+            assert_eq!(context.load_checkpointables_and_broadcast(&path, requests), Ok((json!(2), json!(1))));
+        });
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_and_broadcast_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = &directory.path().join("step");
+        let other = &directory.path().join("other");
+        let handler = JsonHandler::new("counter.json").unwrap();
+        let writer = Context::new(handler.clone());
+        // The quotes around the string complete the first 1 MiB message. The second entry needs a partial chunk.
+        let exact = &"a".repeat((1 << 20) - 2);
+        let longer = &format!("{exact}bc");
+        let entries = Checkpointables::new().with("a", &handler, exact).with("b", &handler, longer);
+        writer.save_checkpointables(path, &entries, &SaveOptions::new()).unwrap();
+        writer.save_checkpointables(other, &entries, &SaveOptions::new()).unwrap();
+        let requests = (("a", &handler, PhantomData::<String>), ("b", &handler, PhantomData::<String>));
+        let (a, b) = writer.load_checkpointables_and_broadcast(path, requests).unwrap();
+        assert_eq!((&a, &b), (exact, longer));
+
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let processes = MultiprocessingOptions::new(index, 2)
+                    .unwrap()
+                    .with_barrier(barrier.clone())
+                    .with_barrier_timeout(Some(Duration::from_secs(10)));
+                let context = Context::without_handler().with_multiprocessing_options(processes);
+                scope.spawn(move || {
+                    // The generation is checked even for a request with no arrays or other payloads.
+                    let selected = if index == 0 { path } else { other };
+                    assert_eq!(
+                        context.load_checkpointables_and_broadcast(selected, ()),
+                        Err(CheckpointError::InvalidArgument {
+                            message: "participants requested different checkpoint generations, entries or handlers"
+                                .into(),
+                        }),
+                    );
+
+                    // Only the primary sees the storage error. Its peer must stop before waiting for the first chunk.
+                    let missing = (("a", JsonHandler::default(), ()),);
+                    let error = context.load_checkpointables_and_broadcast(path, missing).unwrap_err();
+                    let file = path.join("a/metadata").display().to_string();
+                    if index == 0 {
+                        assert!(matches!(error, CheckpointError::Io { path, .. } if path == file));
+                    } else {
+                        let prefix = format!("process 0 failed: failed to access checkpoint file `{file}`");
+                        assert!(matches!(error, CheckpointError::Barrier { key, message }
+                            if key == "restore" && message.starts_with(&prefix)));
+                    }
+
+                    let (a, b) = context.load_checkpointables_and_broadcast(path, requests).unwrap();
+                    assert_eq!((&a, &b), (exact, longer));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn test_context_load_checkpointables_and_broadcast_async() {
+        /// Each process stores its own JSON cursor, independently of the shared JSON counter.
+        struct Cursor(Vec<u8>);
+
+        impl StatefulCheckpointable for Cursor {
+            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                JsonHandler::default().save(directory, &self.0, &MultiprocessingOptions::default())
+            }
+
+            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                self.0 = JsonHandler::default().load(directory, PhantomData)?;
+                Ok(())
+            }
+        }
+
+        /// A checkpoint that can move from host arrays to distributed XLA arrays.
+        #[derive(Checkpointable)]
+        #[checkpoint(crate = "crate")]
+        struct State<P> {
+            /// This process's position in the dataset.
+            #[checkpoint(stateful, per_process)]
+            loader: Cursor,
+
+            /// The global sample count, decoded directly into the declared type.
+            #[checkpoint(json)]
+            samples: u128,
+
+            /// Replicated weights.
+            model: P,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("step");
+        with_two_processes(|index, runtime| {
+            let context = distributed_loader(runtime, 1);
+            let writer = test_context().with_multiprocessing_options(context.multiprocessing_options().clone());
+            let state = State {
+                loader: Cursor(vec![index as u8, 9]),
+                samples: u128::MAX,
+                model: HostArray::scalar(13u8).unwrap(),
+            };
+            writer.save_checkpointables(&path, &state.checkpointables(&writer), &SaveOptions::new()).unwrap();
+
+            let mut cursor = Cursor(Vec::new());
+            let other = StatefulHandler::PerProcess { process_index: 1 - index, process_count: 2 };
+            let wrong = (("loader", other, &mut cursor),);
+            assert_eq!(
+                context.load_checkpointables_and_broadcast(&path, wrong),
+                Err(CheckpointError::InvalidArgument {
+                    message: "stateful handler does not match the process restoring the checkpoint".to_string(),
+                }),
+            );
+            assert!(cursor.0.is_empty());
+
+            // The peer that decodes the counter successfully must still stop before changing its local cursor.
+            let local = StatefulHandler::per_process(context.multiprocessing_options());
+            let json = JsonHandler::default();
+            let loader = ("loader", local, &mut cursor);
+            if index == 0 {
+                let requests = (("samples", json, PhantomData::<String>), loader);
+                let result = context.load_checkpointables_and_broadcast(&path, requests);
+                let file = path.join("samples/metadata").display().to_string();
+                assert!(matches!(result, Err(CheckpointError::InvalidFile { path, .. }) if path == file));
+            } else {
+                let requests = (("samples", json, PhantomData::<u128>), loader);
+                let result = context.load_checkpointables_and_broadcast(&path, requests);
+                assert!(matches!(result, Err(CheckpointError::Barrier { key, message })
+                    if key == "restore" && message.starts_with("process 0 failed: ")));
+            }
+            assert!(cursor.0.is_empty());
+
+            let requests =
+                State::<Array>::checkpoint_loads(&context, Cursor(Vec::new()), state.model.r#type().into_owned());
+            let mut response = context.load_checkpointables_and_broadcast_async(&path, requests).unwrap();
+            let restored = response.result(None).unwrap();
+            assert_eq!(restored.loader.0, state.loader.0);
+            assert_eq!(restored.samples, u128::MAX);
+            assert_eq!(restored.model.copy_to_host_bytes().unwrap(), [13]);
+        });
+    }
+
+    #[test]
     fn test_collective_restore_broadcast_slices() {
         let session = local_session(4);
         let mesh = session
@@ -1163,7 +1468,7 @@ mod tests {
         let logical = LogicalMesh::new(vec![axis]).unwrap();
         let mesh = DeviceMesh::new(logical, vec![Device::new(0, 0), Device::new(1, 1)]).unwrap();
         let r#type = ArrayType::new_static(DataType::U16, [3]);
-        let mut array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
+        let mut array = restore.array_restore(&mesh, &r#type, None, false, &context).unwrap();
         array.capacity = 2;
         assert_eq!(array.working_width(), 0);
 
@@ -1173,7 +1478,7 @@ mod tests {
         assert!(matches!(array.read(2, || unreachable!()), Err(CheckpointError::InvalidArgument { .. })));
 
         // The next parameter goes to this process. Only its source device needs a host upload.
-        let mut array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
+        let mut array = restore.array_restore(&mesh, &r#type, None, false, &context).unwrap();
         array.capacity = 2;
         assert_eq!(array.receivers(), HashSet::from([0]));
         assert_eq!(array.read(2, || Ok(vec![1; 4])), Ok(vec![1; 4]));
@@ -1197,7 +1502,7 @@ mod tests {
         .unwrap();
         let sharding = Sharding::new(logical, vec![ShardingDimension::sharded(["row"])]).unwrap();
         let r#type = ArrayType::new_static(DataType::U8, [5]);
-        let mut array = restore.array_restore(&mesh, &r#type, Some(&sharding), &context).unwrap();
+        let mut array = restore.array_restore(&mesh, &r#type, Some(&sharding), false, &context).unwrap();
         array.capacity = 3;
 
         // Process zero holds both slices but only uploads the shorter one. No callback consumes the first slice.
@@ -1220,7 +1525,7 @@ mod tests {
                 [(DataType::U16, 3, 2), (DataType::U8, 2, 1), (DataType::U8, 4, 1), (DataType::U8, 1, 2)]
             {
                 let r#type = ArrayType::new_static(data_type, [size]);
-                let array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
+                let array = restore.array_restore(&mesh, &r#type, None, false, &context).unwrap();
                 assert_eq!(array.groups[0].devices[0].id(), source);
                 assert_eq!(array.receivers().len(), 2);
                 assert!(!array.receivers().contains(&source));

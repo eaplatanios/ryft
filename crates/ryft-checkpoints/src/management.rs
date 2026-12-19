@@ -2270,10 +2270,7 @@ impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
     where
         S::Family: ParameterizedFamily<XlaArray>,
     {
-        let context = self.shared_context();
-        context.measure(CheckpointOperation::Load, step, |operation| {
-            context.broadcast(self.broadcast_path(step, operation)?, structure)
-        })
+        self.load_checkpointables_and_broadcast(step, self.context().state_loads(structure))
     }
 
     /// Waits for pending changes and agrees on `step` before running [`Self::load_and_broadcast`] on a worker.
@@ -2293,14 +2290,57 @@ impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
         S::Family: ParameterizedFamily<XlaArray>,
         S::To<XlaArray>: 'static + Send,
     {
+        self.load_checkpointables_and_broadcast_async(step, self.context().state_loads(structure))
+    }
+}
+
+#[cfg(feature = "xla")]
+impl<H> Checkpointer<H> {
+    /// Restores [named entries](CheckpointableLoads) at a step with [`Context::load_checkpointables_and_broadcast`].
+    /// Pass [`None`] for the latest step. Participants wait for pending changes and agree on the selected checkpoint
+    /// before loading any entries. Supply the same requests in the same order on every participant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] for an absent step or an empty history and
+    /// [`CheckpointError::InvalidArgument`] if participants select different checkpoints. Propagates errors from
+    /// [`Self::wait`], coordination and [`Context::load_checkpointables_and_broadcast`].
+    #[inline]
+    pub fn load_checkpointables_and_broadcast<R: CheckpointableLoads>(
+        &mut self,
+        step: Option<u64>,
+        requests: R,
+    ) -> Result<R::Output, CheckpointError> {
         let context = self.shared_context();
         context.measure(CheckpointOperation::Load, step, |operation| {
             let path = self.broadcast_path(step, operation)?;
-            let loader = context.clone();
-            let response = self.loads.spawn(path, operation, move |path| loader.broadcast(path, structure));
+            context.multiprocessing_options().broadcast(path, requests)
+        })
+    }
+
+    /// Selects a step as in [`Self::load_checkpointables_and_broadcast`] and moves the requests to a worker. Saves
+    /// and deletions wait for it. Call [`AsyncResponse::result`] on every participant before reusing the attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from [`Self::wait`], step selection or worker startup. The response reports errors from
+    /// [`Context::load_checkpointables_and_broadcast`].
+    pub fn load_checkpointables_and_broadcast_async<R: 'static + Send + CheckpointableLoads>(
+        &mut self,
+        step: Option<u64>,
+        requests: R,
+    ) -> Result<AsyncResponse<R::Output>, CheckpointError>
+    where
+        R::Output: 'static + Send,
+    {
+        let context = self.shared_context();
+        context.measure(CheckpointOperation::Load, step, |operation| {
+            let path = self.broadcast_path(step, operation)?;
+            let processes = context.multiprocessing_options();
+            let participants = processes.clone();
+            let response = self.loads.spawn(path, operation, move |path| participants.broadcast(path, requests));
 
             // If startup failed, join the first agreement in place of the missing worker.
-            let processes = context.multiprocessing_options();
             if response.is_err() && processes.is_shared() {
                 processes.agree("restore", response, operation.recorder())
             } else {
@@ -4865,6 +4905,93 @@ mod tests {
         assert_eq!(*reader.loads.count.lock().unwrap(), 1);
         barrier.wait("release", timeout).unwrap();
         assert_eq!(response.result(timeout).unwrap().copy_to_host().unwrap(), number(11));
+        assert_eq!(*reader.loads.count.lock().unwrap(), 0);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_checkpointer_load_checkpointables_and_broadcast() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let mut writer = Checkpointer::new(directory, test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(writer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+        let host = test_context();
+        let model = number(22);
+        let json = JsonHandler::default();
+        let entries = Checkpointables::new().with("model", host.handler(), &model).with("epoch", &json, &2);
+        assert_eq!(writer.save_checkpointables(2, &entries, &SaveOptions::new()), Ok(true));
+
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let processes = MultiprocessingOptions::new(index, 2)
+                    .unwrap()
+                    .with_barrier(barrier.clone())
+                    .with_barrier_timeout(Some(Duration::from_secs(10)));
+                let (sender, reports) = channel();
+                let context = Context::without_handler()
+                    .with_multiprocessing_options(processes)
+                    .with_statistics_reporter(move |report| sender.send(report).unwrap());
+                scope.spawn(move || {
+                    let mut reader = Checkpointer::new(directory, context, CheckpointerOptions::new()).unwrap();
+                    let host = test_context();
+                    let requests = (("epoch", JsonHandler::default(), ()), ("model", host.handler(), number_type()));
+                    let step = (index == 0).then_some(2);
+                    assert_eq!(reader.load_checkpointables_and_broadcast(step, requests), Ok((json!(2), number(22))));
+                    let loads = reports
+                        .try_iter()
+                        .filter(|report| report.operation() == CheckpointOperation::Load)
+                        .map(|report| report.step())
+                        .collect::<Vec<_>>();
+                    assert_eq!(loads, [Some(2)]);
+
+                    // Even an empty group must agree on the selected step.
+                    assert_eq!(
+                        reader.load_checkpointables_and_broadcast((index == 0).then_some(1), ()),
+                        Err(CheckpointError::InvalidArgument {
+                            message: "participants selected different checkpoints".to_string(),
+                        }),
+                    );
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_checkpointer_load_checkpointables_and_broadcast_async() {
+        /// A managed step restored by a single worker.
+        #[derive(crate::Checkpointable, Debug, PartialEq)]
+        #[checkpoint(crate = "crate")]
+        struct State {
+            /// Training epoch saved alongside the model.
+            #[checkpoint(json)]
+            epoch: u64,
+
+            /// Array whose load pauses while the caller checks the reader count.
+            model: Array,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let timeout = Some(Duration::from_secs(10));
+        let context = paused_load_context(&barrier, timeout);
+        let mut reader = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        let entries = OwnedCheckpointables::new().with("model", test_context().handler().clone(), number(42)).with(
+            "epoch",
+            JsonHandler::default(),
+            3,
+        );
+        assert_eq!(reader.save_checkpointables_async(7, entries, SaveOptions::new()), Ok(true));
+
+        // Selecting the latest step joins its save and keeps it available until the last entry loads.
+        let request = State::checkpoint_loads(reader.context(), number_type());
+        let mut response = reader.load_checkpointables_and_broadcast_async(None, request).unwrap();
+        barrier.wait("reading", timeout).unwrap();
+        assert!(reader.pending.is_none());
+        assert_eq!(*reader.loads.count.lock().unwrap(), 1);
+        barrier.wait("release", timeout).unwrap();
+        assert_eq!(response.result(timeout), Ok(State { model: number(42), epoch: 3 }));
         assert_eq!(*reader.loads.count.lock().unwrap(), 0);
     }
 

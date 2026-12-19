@@ -562,7 +562,16 @@ fn inspect_checkpointable<M>(
 /// Resolves a group of loads before any handler runs. Skip the metadata read if cancellation already won.
 fn load_directory(path: &CheckpointPath, names: &[&str]) -> Result<CheckpointPath, CheckpointError> {
     path.context().validate_not_canceled()?;
-    let (_, directory) = require_checkpointables(path, names)?;
+    let (metadata, directory) = require_checkpointables(path, names)?;
+
+    #[cfg(feature = "xla")]
+    if let Some(broadcast) = path.context().broadcast() {
+        let timestamp = metadata.initialization_timestamp_nanoseconds();
+        broadcast.check_request(&directory, &format!("checkpoint {timestamp} {names:?}"))?;
+    }
+    #[cfg(not(feature = "xla"))]
+    let _ = metadata;
+
     Ok(directory)
 }
 

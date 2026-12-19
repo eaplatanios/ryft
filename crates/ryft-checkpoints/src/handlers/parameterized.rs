@@ -368,13 +368,6 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
         Self { parameter_handler, format, options: ParameterizedOptions::default() }
     }
 
-    /// Replaces the parameter handler for one collective restore, keeping the format and name mapping.
-    #[cfg(feature = "xla")]
-    pub(crate) fn with_parameter_handler(mut self, handler: H) -> Self {
-        self.parameter_handler = handler;
-        self
-    }
-
     /// Changes the storage format for both saving and loading.
     #[inline]
     pub fn with_format(mut self, format: Arc<dyn ArrayFormat>) -> Self {
@@ -549,6 +542,11 @@ where
     type Output = S::To<H::Parameter>;
 
     fn load(&self, directory: &CheckpointPath, structure: S) -> Result<Self::Output, CheckpointError> {
+        #[cfg(feature = "xla")]
+        if let Some(broadcast) = directory.context().broadcast() {
+            broadcast.check_request(directory, &format!("arrays {} {}", type_name::<H>(), self.format.name()))?;
+        }
+
         let checkpoint = self.format.open(directory)?;
 
         // Custom mappings can have state. Keep the names and fills we validate for the second traversal.

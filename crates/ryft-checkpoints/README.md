@@ -743,6 +743,34 @@ With a `Checkpointer`, call `checkpointer.load_and_broadcast(None, state.paramet
 pass `Some(step)`. Each participant waits for pending changes and checks that all selected the same checkpoint. The
 background variant, `checkpointer.load_and_broadcast_async`, keeps the checkpoint in use until the worker finishes.
 
+To restore several entries together, pass the same requests you would give to `load_checkpointables`. For example,
+the [derived training state](#deriving-a-mixed-checkpoint) can restore its model and optimizer on XLA devices while
+each process resumes its own data loader.
+
+```rust
+let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+let restored = context.load_checkpointables_and_broadcast(&path, request)?;
+```
+
+A tuple can restore just the entries you need. Here the model was saved under `state` and the counter under `step`.
+
+```rust
+use ryft::checkpoints::JsonHandler;
+
+let requests = (("state", context.handler(), model), ("step", JsonHandler::default(), ()));
+let (weights, step) = context.load_checkpointables_and_broadcast(&path, requests)?;
+```
+
+With the `xla` feature, both `Context` and `Checkpointer` provide `load_checkpointables_and_broadcast` and
+`load_checkpointables_and_broadcast_async`. For background loads, move owned handlers into the tuple. With a
+`Checkpointer`, pass a step or `None` in place of the path. Use the same names, order and handlers on every process.
+Ryft checks the entire list against one generation before loading any entry.
+
+Reader assignments carry across all XLA entries. The primary reads each requested JSON file and sends its bytes in
+chunks of at most 1 MiB. Every process decodes the file locally. Host arrays and stateful objects load independently
+on each process. Use `StatefulHandler::per_process` with the current process settings for a partitioned cursor.
+A failure stops the group at the next agreement. Changes already made to a mutable object cannot be undone.
+
 Each process opens the metadata. Ryft assigns each destination slice to the participant holding a replica with the
 fewest converted bytes assigned so far, breaking ties in mesh order. For example, two processes restoring a replicated
 model take turns reading equal-sized parameters. The totals reset on each load. Different slices may still touch the
