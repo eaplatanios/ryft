@@ -42,8 +42,8 @@ use crate::arrays::array_byte_count;
 /// Writes the named arrays of one checkpointable to a directory and opens them for reading.
 ///
 /// To add a format, implement [`Self::name`], [`Self::open`] and [`Self::write`]. The default distributed save stages
-/// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] to let
-/// processes write their shards directly.
+/// shards in temporary files and asks the primary process to write the arrays. Override [`Self::shard_writer`] for
+/// direct writes to disjoint ranges or [`Self::whole_array_writer`] for sequential files of complete arrays.
 ///
 /// A [`ParameterizedHandler`](crate::ParameterizedHandler) can share its format with a background save because every
 /// format implements [`Send`] and [`Sync`]. See the [module documentation](self) for how to select a format and how
@@ -182,8 +182,10 @@ pub trait WholeArrayWriter {
     /// participant supplies the same format settings, specifications and assignments and calls this function, even
     /// writers without arrays. An independent writer owns every array at position zero.
     ///
-    /// Call `stream` once per local array with its specification index and destination. The callback supplies dense
-    /// little-endian bytes in order. Finish all files before publishing any shared index.
+    /// Call `stream` once per local array with its specification index and destination. The callback must supply
+    /// exactly the dense little-endian bytes of that array in order. Finish all files before publishing any shared
+    /// index. A peer can return before the primary finishes publishing the index. Callers must collect all
+    /// participants' results before using the checkpoint.
     ///
     /// # Errors
     ///

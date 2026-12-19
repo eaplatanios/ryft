@@ -7,26 +7,26 @@
 
 use std::collections::HashSet;
 
-/// A code block of a rendered page: the text of a `code` element inside a `pre` element.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A code block of a rendered page, which is the text of a `code` element inside a `pre` element.
+#[derive(Clone, Debug)]
 pub(crate) struct CodeBlock {
     classes: Vec<String>,
     text: String,
 }
 
 impl CodeBlock {
-    /// Returns whether the block carries the class `language-<language>`.
-    pub(crate) fn is_language(&self, language: &str) -> bool {
-        self.classes.iter().any(|class| class.strip_prefix("language-") == Some(language))
-    }
-
     /// Returns the decoded text of the block, as a reader copies it.
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
+
+    /// Returns whether the block carries the class `language-<language>`.
+    pub(crate) fn is_language(&self, language: &str) -> bool {
+        self.classes.iter().any(|class| class.strip_prefix("language-") == Some(language))
+    }
 }
 
-/// The code blocks, element identifiers and links of one rendered page.
+/// The code blocks, element identifiers, links, base, tab groups and hidden lines of one rendered page.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Page {
     blocks: Vec<CodeBlock>,
@@ -34,7 +34,7 @@ pub(crate) struct Page {
     links: Vec<String>,
     base: Option<String>,
     tab_keys: HashSet<String>,
-    hidden_lines: bool,
+    has_hidden_lines: bool,
 }
 
 impl Page {
@@ -47,20 +47,20 @@ impl Page {
         while position < html.len() {
             let rest = &html[position..];
             let Some(offset) = rest.find('<') else {
-                page.data(&mut current, rest);
+                record_text(&mut current, rest);
                 break;
             };
-            page.data(&mut current, &rest[..offset]);
+            record_text(&mut current, &rest[..offset]);
             let markup = &rest[offset..];
             position += offset;
             if let Some(comment) = markup.strip_prefix("<!--") {
-                position += 4 + comment.find("-->").map_or(comment.len(), |end| end + 3);
+                position += "<!--".len() + comment.find("-->").map_or(comment.len(), |end| end + "-->".len());
             } else if markup.starts_with("<!") || markup.starts_with("<?") {
                 position += markup.find('>').map_or(markup.len(), |end| end + 1);
             } else if let Some(end_tag) = markup.strip_prefix("</") {
                 let length = end_tag.find('>').map_or(end_tag.len(), |end| end + 1);
                 let name = tag_name(end_tag);
-                position += 2 + length;
+                position += "</".len() + length;
                 match name.as_str() {
                     "code" => {
                         if let Some(block) = current.take() {
@@ -71,9 +71,9 @@ impl Page {
                     _ => {}
                 }
             } else if markup[1..].starts_with(|character: char| character.is_ascii_alphabetic()) {
-                let (name, attributes, length) = start_tag(&markup[1..]);
-                position += 1 + length;
-                page.start_tag(&name, &attributes, in_pre, &mut current);
+                let (name, attributes, length) = parse_start_tag(&markup[1..]);
+                position += "<".len() + length;
+                page.record_start_tag(&name, &attributes, in_pre, &mut current);
                 if name == "pre" {
                     in_pre = true;
                 }
@@ -83,7 +83,7 @@ impl Page {
                     position += raw.to_ascii_lowercase().find(&closing).unwrap_or(raw.len());
                 }
             } else {
-                page.data(&mut current, "<");
+                record_text(&mut current, "<");
                 position += 1;
             }
         }
@@ -115,13 +115,13 @@ impl Page {
         &self.tab_keys
     }
 
-    /// Returns whether a code block hides lines, which mdBook marks with a `boring` span.
-    pub(crate) fn hidden_lines(&self) -> bool {
-        self.hidden_lines
+    /// Returns whether a code block hides lines, which mdBook marks with a span of class `boring`.
+    pub(crate) fn has_hidden_lines(&self) -> bool {
+        self.has_hidden_lines
     }
 
     /// Records a start tag.
-    fn start_tag(
+    fn record_start_tag(
         &mut self,
         name: &str,
         attributes: &[(String, String)],
@@ -153,19 +153,19 @@ impl Page {
                 }
             }
         }
-        if name == "code" && in_pre {
-            *current = Some(CodeBlock { classes: classes.clone(), text: String::new() });
+        if name == "span" && current.is_some() && classes.iter().any(|class| class == "boring") {
+            self.has_hidden_lines = true;
         }
-        if name == "span" && current.is_some() && attribute("class").unwrap_or("").contains("boring") {
-            self.hidden_lines = true;
+        if name == "code" && in_pre {
+            *current = Some(CodeBlock { classes, text: String::new() });
         }
     }
+}
 
-    /// Records text, which belongs to the open code block if there is one.
-    fn data(&mut self, current: &mut Option<CodeBlock>, text: &str) {
-        if let Some(block) = current {
-            block.text.push_str(&decode(text));
-        }
+/// Records text, which belongs to the open code block if there is one.
+fn record_text(current: &mut Option<CodeBlock>, text: &str) {
+    if let Some(block) = current {
+        block.text.push_str(&decode(text));
     }
 }
 
@@ -178,8 +178,8 @@ fn tag_name(text: &str) -> String {
 }
 
 /// Parses a start tag after its `<`. Returns the lowercase name, the attributes with lowercase names and decoded
-/// values, and the length of the tag including its closing `>`.
-fn start_tag(text: &str) -> (String, Vec<(String, String)>, usize) {
+/// values, and the length of the tag including its closing `>`. A tag that is not closed extends to the end of `text`.
+fn parse_start_tag(text: &str) -> (String, Vec<(String, String)>, usize) {
     let name = tag_name(text);
     let mut attributes = Vec::new();
     let bytes = text.as_bytes();
@@ -273,7 +273,10 @@ mod tests {
 
     use super::*;
 
-    const PAGE: &str = r##"<!DOCTYPE HTML>
+    #[test]
+    fn test_page_parse() {
+        let page = Page::parse(
+            r##"<!DOCTYPE HTML>
 <html lang="en">
 <head>
 <base href="/ryft/">
@@ -283,7 +286,7 @@ mod tests {
 <style>pre > code { color: red; }</style>
 </head>
 <body>
-<!-- <a href="commented.html"> -->
+<!-- <a href="commented.html" id="commented"> -->
 <main>
 <h2 id="example"><a class="header" href="#example">Example</a></h2>
 <a name="legacy"></a>
@@ -300,11 +303,8 @@ mod tests {
 </main>
 </body>
 </html>
-"##;
-
-    #[test]
-    fn test_page_parse() {
-        let page = Page::parse(PAGE);
+"##,
+        );
         assert_eq!(page.blocks().len(), 3);
         assert_eq!(
             page.blocks()[0].text(),
@@ -315,19 +315,44 @@ mod tests {
         assert!(page.blocks()[1].is_language("text"));
         assert_eq!(page.blocks()[1].text(), "a &unknown; b");
         assert_eq!(page.blocks()[2].text(), "use hidden;\nfn shown() {}");
-        assert!(page.hidden_lines());
+        assert!(page.has_hidden_lines());
         assert_eq!(page.base(), Some("/ryft/"));
-        assert!(page.identifiers().contains("example"));
-        assert!(page.identifiers().contains("legacy"));
-        assert_eq!(page.tab_keys().iter().collect::<Vec<_>>(), ["backend"]);
+        assert_eq!(page.identifiers(), &HashSet::from(["example".to_string(), "legacy".to_string()]));
+        assert_eq!(page.tab_keys(), &HashSet::from(["backend".to_string()]));
         assert_eq!(page.links(), ["theme/guide.css", "theme/guide.js", "#example", "images/logo.svg"]);
     }
 
     #[test]
     fn test_page_parse_without_hidden_lines() {
-        let page = Page::parse("<pre><code class=\"language-rust\"><span class=\"hljs\">fn a() {}</span></code></pre>");
-        assert!(!page.hidden_lines());
+        let page = Page::parse(
+            "<pre><code class=\"language-rust\"><span class=\"hljs not-boring\">fn a() {}</span></code></pre>\
+             <span class=\"boring\">outside a block</span>",
+        );
+        assert!(!page.has_hidden_lines());
         assert_eq!(page.blocks()[0].text(), "fn a() {}");
+    }
+
+    #[test]
+    fn test_parse_start_tag() {
+        assert_eq!(
+            parse_start_tag("A HREF=a&amp;b data-x = 'y' hidden>rest"),
+            (
+                "a".to_string(),
+                vec![
+                    ("href".to_string(), "a&b".to_string()),
+                    ("data-x".to_string(), "y".to_string()),
+                    ("hidden".to_string(), String::new()),
+                ],
+                35,
+            ),
+        );
+        assert_eq!(parse_start_tag("br/>rest"), ("br".to_string(), Vec::new(), 4));
+
+        // A tag that is not closed extends to the end of the text, including an unterminated quoted value.
+        assert_eq!(
+            parse_start_tag("img src=\"logo.svg"),
+            ("img".to_string(), vec![("src".to_string(), "logo.svg".to_string())], 17),
+        );
     }
 
     #[test]

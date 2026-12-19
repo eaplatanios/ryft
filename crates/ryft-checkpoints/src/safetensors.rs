@@ -32,7 +32,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::iter::once;
 use std::ops::Range;
 use std::path::Path;
@@ -780,7 +780,7 @@ impl IndexedSafetensorsFormat {
             }
 
             let file = files.last_mut().unwrap();
-            file.arrays.push(index);
+            file.arrays.push((index, bytes));
             file.bytes += bytes;
         }
 
@@ -843,6 +843,8 @@ impl ArrayFormat for IndexedSafetensorsFormat {
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
+        // Reject a missing barrier before attempting to share the result of the index write.
+        multiprocessing.validate_barrier()?;
         let arrays = checkpoint.arrays();
         let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
         let count = if multiprocessing.is_shared() { multiprocessing.participant_count() } else { 1 };
@@ -877,6 +879,37 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
         multiprocessing: &MultiprocessingOptions,
         stream: &mut dyn FnMut(usize, &mut dyn Write) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
+        /// Counts bytes accepted for one array so a short or long stream cannot shift the next array in the file.
+        struct ArrayWriter<'o> {
+            /// Shared destination for all arrays in this shard.
+            writer: &'o mut dyn Write,
+
+            /// Numbered file to identify in errors. The callback knows only the checkpoint directory.
+            path: &'o CheckpointPath,
+
+            /// Bytes accepted since the start of this array, including partial writes.
+            bytes: u64,
+        }
+
+        impl ArrayWriter<'_> {
+            /// Identifies the shard while preserving the error kind so `write_all` can retry interrupted writes.
+            fn error(&self, error: io::Error) -> io::Error {
+                io::Error::new(error.kind(), CheckpointError::from_stream_error(self.path, error))
+            }
+        }
+
+        impl Write for ArrayWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = self.writer.write(bytes).map_err(|error| self.error(error))?;
+                self.bytes += count as u64;
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.writer.flush().map_err(|error| self.error(error))
+            }
+        }
+
         multiprocessing.validate_barrier()?;
         let context = directory.context();
         let (participant, count) = if multiprocessing.is_shared() {
@@ -892,7 +925,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
                 context.validate_not_canceled()?;
                 let name = format!("model-{:05}-of-{:05}.safetensors", index + 1, shards.len());
                 if multiprocessing.is_primary() {
-                    for &array in &shard.arrays {
+                    for &(array, _) in &shard.arrays {
                         weight_map.insert(specifications[array].name().to_string(), name.clone());
                     }
                 }
@@ -904,12 +937,19 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
                 let path = directory.join(name);
                 let mut writer = path.writer()?;
 
-                let header = shard.arrays.iter().map(|&array| &specifications[array]);
+                let header = shard.arrays.iter().map(|&(array, _)| &specifications[array]);
                 write_header(context, &path, &mut writer, header, &BTreeMap::new())?;
 
-                for &array in &shard.arrays {
+                for &(array, expected) in &shard.arrays {
                     context.validate_not_canceled()?;
-                    stream(array, &mut writer)?;
+                    let mut output = ArrayWriter { writer: &mut writer, path: &path, bytes: 0 };
+                    stream(array, &mut output)?;
+                    if output.bytes != expected {
+                        return Err(CheckpointError::InvalidArray {
+                            name: specifications[array].name().to_string(),
+                            message: format!("expected to write {expected} bytes but received {}", output.bytes),
+                        });
+                    }
                 }
 
                 writer.finish()?;
@@ -932,8 +972,8 @@ struct SafetensorsShard {
     /// Position in the selected participants.
     owner: usize,
 
-    /// Specification indices in the order they appear in this file.
-    arrays: Vec<usize>,
+    /// Specification index and expected byte count of each array in file order.
+    arrays: Vec<(usize, u64)>,
 
     /// Unpadded payload size.
     bytes: u64,
@@ -2091,6 +2131,7 @@ mod tests {
             format.with_shard_byte_size(0).write(&root, &[], &mut |_| panic!("unexpected array")),
             Err(CheckpointError::InvalidArgument { message: "shard byte size must be positive".to_string() })
         );
+
         // Names must be unique across files. Reject an invalid last specification before calling the producer.
         for invalid in [first.clone(), reserved] {
             let name = invalid.name().to_string();
@@ -2102,6 +2143,7 @@ mod tests {
                 })
             );
         }
+
         let specifications = [first, second];
         for owners in [&[0usize][..], &[0, 1]] {
             assert_eq!(
@@ -2110,7 +2152,7 @@ mod tests {
                     &specifications,
                     owners,
                     &MultiprocessingOptions::default(),
-                    &mut |_, _| panic!("unexpected write")
+                    &mut |_, _| panic!("unexpected write"),
                 ),
                 Err(CheckpointError::InvalidArgument {
                     message: "each array needs one participating writer".to_string()
@@ -2153,6 +2195,17 @@ mod tests {
         let root = CheckpointPath::local(temporary.path()).with_context(&limits.into());
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(8);
         let source = test_checkpoint();
+
+        // Without a barrier, the original configuration error must survive the index publication step.
+        let shared = MultiprocessingOptions::new(0, 2).unwrap();
+        assert_eq!(
+            format.write_from_checkpoint(&root, &source, 16, &shared),
+            Err(CheckpointError::InvalidArgument {
+                message: "2 processes that share a primary process need a barrier".to_string(),
+            }),
+        );
+        assert!(root.list().unwrap().is_empty());
+
         let independent = MultiprocessingOptions::new(2, 3).unwrap().with_primary_process(None).unwrap();
         assert_eq!(format.write_from_checkpoint(&root, &source, 16, &independent), Ok(()));
         let restored = format.open(&root).unwrap();
@@ -2230,6 +2283,37 @@ mod tests {
                 })
             );
         });
+    }
+
+    #[test]
+    fn test_indexed_safetensors_format_write_assigned_byte_count() {
+        let format = IndexedSafetensorsFormat::new();
+        let options = MultiprocessingOptions::default();
+        let specifications = [
+            ArraySpecification::new("a", ArrayType::new_static(DataType::U8, [2])),
+            ArraySpecification::new("b", ArrayType::scalar(DataType::U8)),
+        ];
+
+        // Check each boundary before starting the next array, even if both streams together could fill the file.
+        for count in [0, 1, 3] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = CheckpointPath::local(temporary.path());
+            let result = format.write_assigned(&root, &specifications, &[0, 0], &options, &mut |index, writer| {
+                assert_eq!(index, 0);
+                for _ in 0..count {
+                    writer.write_all(&[7]).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result,
+                Err(CheckpointError::InvalidArray {
+                    name: "a".to_string(),
+                    message: format!("expected to write 2 bytes but received {count}"),
+                }),
+            );
+            assert_eq!(root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).exists(), Ok(false));
+        }
     }
 
     #[test]

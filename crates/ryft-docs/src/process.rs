@@ -1,4 +1,5 @@
-//! Running commands with a timeout and measuring their wall time and memory.
+//! Running commands with a timeout, measuring their wall time and memory, and measuring the size of the directory trees
+//! that they produce.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -13,15 +14,31 @@ use serde::Serialize;
 
 use crate::Error;
 
-/// How much of a failing command's standard error a diagnostic repeats.
-pub(crate) const ERROR_TAIL: usize = 6000;
+/// How many characters of a failing command's standard error a diagnostic repeats.
+const ERROR_TAIL: usize = 6000;
+
+/// The time allowed for each command, unless `--timeout` changes it.
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How often [`run`] samples the memory of a measured process tree.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long [`run`] sleeps between two checks of whether its command has ended.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The wall time and peak memory of one command, as written to the `--report` file.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct Measurement {
+    /// The label that the caller of [`run`] gave the command.
     label: String,
+
+    /// The wall time of the command in seconds, rounded to hundredths.
     seconds: f64,
-    peak_tree_rss_bytes: u64,
+
+    /// The largest sampled sum of the resident memory of the command and all of its descendants.
+    peak_tree_resident_bytes: u64,
+
+    /// The exit code of the command, or `-1` when a signal ended it.
     exit_code: i32,
 }
 
@@ -36,14 +53,18 @@ pub(crate) fn run(
     timeout: Duration,
     measurements: Option<(&mut Vec<Measurement>, &str)>,
 ) -> Result<(i32, String, String), Error> {
-    let display = describe(command);
+    let description = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     let started = Instant::now();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| Error::check(format!("`{display}` could not start: {error}")))?;
+        .map_err(|error| Error::check(format!("`{description}` could not start: {error}")))?;
 
     // Both pipes are drained on their own threads, so that a command that fills one of them cannot block.
     let stdout = child.stdout.take().unwrap();
@@ -55,19 +76,22 @@ pub(crate) fn run(
     let mut peak = 0;
     let mut last_sample: Option<Instant> = None;
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| Error::check(format!("`{display}`: {error}")))? {
+        let status = child
+            .try_wait()
+            .map_err(|error| Error::check(format!("could not wait for `{description}`: {error}")))?;
+        if let Some(status) = status {
             break status;
         }
         if started.elapsed() > timeout {
-            child.kill().map_err(|error| Error::check(format!("could not stop `{display}`: {error}")))?;
-            child.wait().map_err(|error| Error::check(format!("could not stop `{display}`: {error}")))?;
-            return Err(Error::check(format!("`{display}` exceeded its {}-second timeout", timeout.as_secs())));
+            child.kill().map_err(|error| Error::check(format!("could not stop `{description}`: {error}")))?;
+            child.wait().map_err(|error| Error::check(format!("could not stop `{description}`: {error}")))?;
+            return Err(Error::check(format!("`{description}` exceeded its {timeout:?} timeout")));
         }
-        if measuring && last_sample.is_none_or(|sample| sample.elapsed() >= Duration::from_millis(250)) {
-            peak = peak.max(process_tree_rss(child.id()));
+        if measuring && last_sample.is_none_or(|sample| sample.elapsed() >= SAMPLE_INTERVAL) {
+            peak = peak.max(process_tree_resident_bytes(child.id()));
             last_sample = Some(Instant::now());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(POLL_INTERVAL);
     };
     let code = status.code().unwrap_or(-1);
     let stdout = stdout.join().unwrap();
@@ -76,14 +100,15 @@ pub(crate) fn run(
         measurements.push(Measurement {
             label: label.to_string(),
             seconds: (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
-            peak_tree_rss_bytes: peak,
+            peak_tree_resident_bytes: peak,
             exit_code: code,
         });
     }
     Ok((code, stdout, stderr))
 }
 
-/// Returns the last characters of a command's error output, which diagnostics repeat.
+/// Returns the last [`ERROR_TAIL`] characters of a command's error output, or all of it when it is shorter, for a
+/// diagnostic to repeat.
 pub(crate) fn tail(text: &str) -> &str {
     let count = text.chars().count();
     match text.char_indices().nth(count.saturating_sub(ERROR_TAIL)) {
@@ -92,7 +117,10 @@ pub(crate) fn tail(text: &str) -> &str {
     }
 }
 
-/// Returns the sum of the file sizes and the bytes allocated on disk for everything under `path`.
+/// Returns the sum of the file sizes and the sum of the bytes allocated on disk for everything under `path`.
+///
+/// A symbolic link counts as a file of its own and is never followed, so a link to a directory cannot count a tree
+/// twice or make the walk loop.
 pub(crate) fn directory_bytes(path: &Path) -> Result<(u64, u64), Error> {
     let mut apparent = 0;
     let mut allocated = 0;
@@ -100,7 +128,7 @@ pub(crate) fn directory_bytes(path: &Path) -> Result<(u64, u64), Error> {
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).map_err(Error::io(&directory))? {
             let entry = entry.map_err(Error::io(&directory))?;
-            let metadata = entry.path().symlink_metadata().map_err(Error::io(&entry.path()))?;
+            let metadata = entry.metadata().map_err(Error::io(&directory))?;
             if metadata.is_dir() {
                 pending.push(entry.path());
             } else {
@@ -110,15 +138,6 @@ pub(crate) fn directory_bytes(path: &Path) -> Result<(u64, u64), Error> {
         }
     }
     Ok((apparent, allocated))
-}
-
-/// Renders a command and its arguments for diagnostics.
-fn describe(command: &Command) -> String {
-    std::iter::once(command.get_program())
-        .chain(command.get_args())
-        .map(|part| part.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Reads a pipe to its end, replacing invalid UTF-8.
@@ -132,24 +151,29 @@ fn read_all(mut pipe: impl Read) -> String {
 }
 
 /// Returns the summed resident memory in bytes of `root` and all of its descendants, as `ps` reports it.
-fn process_tree_rss(root: u32) -> u64 {
+///
+/// Measurement is best effort, so this returns 0 when `ps` cannot run, and a report then shows a peak of 0.
+fn process_tree_resident_bytes(root: u32) -> u64 {
     let Ok(listing) = Command::new("ps").args(["-axo", "pid=,ppid=,rss="]).stderr(Stdio::null()).output() else {
         return 0;
     };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut rss = HashMap::new();
+    let mut resident_bytes = HashMap::new();
     for line in String::from_utf8_lossy(&listing.stdout).lines() {
-        let fields = line.split_whitespace().filter_map(|field| field.parse::<u64>().ok()).collect::<Vec<_>>();
-        if let [pid, parent, kilobytes] = fields[..] {
-            children.entry(parent as u32).or_default().push(pid as u32);
-            rss.insert(pid as u32, kilobytes * 1024);
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if let [process, parent, kilobytes] = fields[..]
+            && let (Ok(process), Ok(parent), Ok(kilobytes)) =
+                (process.parse::<u32>(), parent.parse::<u32>(), kilobytes.parse::<u64>())
+        {
+            children.entry(parent).or_default().push(process);
+            resident_bytes.insert(process, kilobytes * 1024);
         }
     }
     let mut total = 0;
     let mut pending = vec![root];
-    while let Some(pid) = pending.pop() {
-        total += rss.get(&pid).copied().unwrap_or(0);
-        pending.extend(children.get(&pid).into_iter().flatten());
+    while let Some(process) = pending.pop() {
+        total += resident_bytes.get(&process).copied().unwrap_or(0);
+        pending.extend(children.get(&process).into_iter().flatten());
     }
     total
 }
@@ -157,6 +181,7 @@ fn process_tree_rss(root: u32) -> u64 {
 /// Returns the bytes that a file occupies on disk.
 #[cfg(unix)]
 fn allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
+    // `st_blocks` counts 512-byte units, whatever the block size of the file system.
     metadata.blocks() * 512
 }
 
@@ -168,10 +193,14 @@ fn allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn test_run() {
         let mut command = Command::new("sh");
@@ -184,13 +213,25 @@ mod tests {
         assert_eq!(measurements[0].exit_code, 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_run_timeout() {
         let mut command = Command::new("sleep");
         command.arg("5");
         assert!(matches!(
             run(&mut command, Duration::from_millis(100), None),
-            Err(Error::Check { message }) if message == "`sleep 5` exceeded its 0-second timeout",
+            Err(Error::Check { message }) if message == "`sleep 5` exceeded its 100ms timeout",
+        ));
+    }
+
+    #[test]
+    fn test_run_missing_program() {
+        let mut command = Command::new("ryft-docs-no-such-program");
+        command.arg("argument");
+        assert!(matches!(
+            run(&mut command, Duration::from_secs(60), None),
+            Err(Error::Check { message })
+                if message.starts_with("`ryft-docs-no-such-program argument` could not start: "),
         ));
     }
 
@@ -209,6 +250,23 @@ mod tests {
         std::fs::write(directory.path().join("nested").join("b.txt"), "defg").unwrap();
         let (apparent, allocated) = directory_bytes(directory.path()).unwrap();
         assert_eq!(apparent, 7);
-        assert!(allocated >= apparent);
+        let first = std::fs::metadata(directory.path().join("a.txt")).unwrap();
+        let second = std::fs::metadata(directory.path().join("nested").join("b.txt")).unwrap();
+        assert_eq!(allocated, allocated_bytes(&first) + allocated_bytes(&second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_directory_bytes_symbolic_links() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("nested")).unwrap();
+        std::fs::write(directory.path().join("nested").join("a.txt"), "abc").unwrap();
+
+        // A link back to the root would make a walk that follows links count `a.txt` without end.
+        let link = directory.path().join("nested").join("root");
+        symlink(directory.path(), &link).unwrap();
+        let link = std::fs::symlink_metadata(&link).unwrap();
+        let (apparent, _) = directory_bytes(directory.path()).unwrap();
+        assert_eq!(apparent, 3 + link.len());
     }
 }

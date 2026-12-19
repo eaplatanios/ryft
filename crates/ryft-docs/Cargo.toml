@@ -1,12 +1,14 @@
 [package]
 name = "ryft-docs"
-version = "0.0.0"
-description = "Checks, builds and previews the Ryft guide and the examples it shows."
+version = "0.0.1"
+readme = "README.md"
 publish = false
+description = "Checks, builds and previews the Ryft guide and the examples it shows."
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+categories.workspace = true
 license.workspace = true
 
 # This tool must never depend on a Ryft crate or a native library. It runs the guide's examples as downstream consumers

@@ -2088,8 +2088,8 @@ impl<H> Checkpointer<H> {
             return Ok(None);
         };
 
-        // A peer may have collected its worker earlier. Include any remaining failure in the destination vote
-        // so that no writer starts the accepted save alone.
+        // A peer may have collected its worker earlier. Include any remaining failure in the destination vote so that
+        // no writer starts the accepted save alone.
         let context = self.shared_context();
         let processes = context.multiprocessing_options();
         let available = self.wait().and_then(|()| {
@@ -2159,8 +2159,8 @@ impl<H> Checkpointer<H> {
             busy |= *saving != 0;
         }
 
-        // Only the primary reports a running save. If it needs committed history, collect every outstanding
-        // result together, including errors from a peer whose worker finished later.
+        // Only the primary reports a running save. If it needs committed history, collect every outstanding result
+        // together, including errors from a peer whose worker finished later.
         if pending && !busy {
             processes.agree(&format!("previous:{}", self.directory), self.wait(), recorder)?;
         }
@@ -3931,8 +3931,8 @@ mod tests {
                     );
                     assert_eq!(failed, Ok(true));
 
-                    // Only the primary already collected the error. The next offer must surface the peer's
-                    // uncollected cancellation on both writers before starting another worker.
+                    // Only the primary already collected the error. The next offer must surface the peer's uncollected
+                    // cancellation on both writers before starting another worker.
                     if index == 0 {
                         assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
                     }

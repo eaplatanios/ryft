@@ -26,7 +26,7 @@ use ryft_checkpoints::ZarrFormat;
 /// file needs a multipart upload while each indexed shard fits in one request.
 const ARRAY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Opens only a cloud destination with an explicit key prefix. Pass the selected provider's settings to its builder.
+/// Opens a cloud destination with an explicit key prefix using the provider's environment settings.
 fn live_store(destination: &str) -> Result<ObjectStoreFileSystem, Box<dyn Error>> {
     let url = destination.parse()?;
     let (scheme, path) = ObjectStoreScheme::parse(&url)?;
@@ -83,12 +83,15 @@ fn round_trip(
         Ok::<_, CheckpointError>((full, partial))
     })();
 
-    // A failed save can already have removed every object under this prefix.
-    if root.exists()? {
-        root.remove()?;
-    }
-
-    let (full, partial) = result?;
+    // A failed save can already have removed every object. Preserve both errors if the store also rejects cleanup.
+    let cleanup = root.exists().and_then(|exists| if exists { root.remove() } else { Ok(()) });
+    let (full, partial) = match (result, cleanup) {
+        (Ok(arrays), Ok(())) => arrays,
+        (Err(source), Err(recovery)) => {
+            return Err(CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery) });
+        }
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+    };
     assert!(full == *state, "full restore changed the saved arrays");
     assert!(partial == state[..1], "partial restore changed the first array");
     Ok(std::array::from_fn(|_| reports.try_recv().unwrap()))

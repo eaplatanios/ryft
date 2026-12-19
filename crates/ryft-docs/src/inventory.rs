@@ -1,30 +1,33 @@
 //! The case inventory in `docs/examples/cases.toml`, the source regions it names and the checks that need no build.
 //!
-//! A case is one executable variant of an example. It names the regions under `docs/examples` that make up its
-//! program, or the Markdown block that holds it, and the dependency set that the guide advertises for it. Loading the
-//! inventory assembles every program and rejects duplicate identifiers, unknown keys, missing files and regions,
-//! ambiguous Markdown blocks and cases that nothing shows. The other validations here need the chapters, the READMEs
-//! or Cargo's metadata, so each command calls the ones it needs.
+//! A case is one executable variant of an example. It names the regions under `docs/examples` that make up its program,
+//! or the Markdown block that holds it, and the dependency set that the guide advertises for it. Loading the inventory
+//! assembles every program and rejects duplicate identifiers, unknown keys, missing files and regions, ambiguous
+//! Markdown blocks and cases that nothing shows. The other validations here need the chapters, the READMEs or Cargo's
+//! metadata, so each command calls the ones it needs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::markdown::{self, MarkdownDocument, is_region_character};
+use crate::markdown::{MarkdownDocument, includes, is_region_character, summary_chapters};
 use crate::{Error, Repository, files_under, normalize};
 
 /// The workspace package whose `[[example]]` targets each need a case when `require-example-targets` is set.
 pub(crate) const EXAMPLE_PACKAGE: &str = "ryft";
 
-/// The width of guide programs. The book shows 86 columns of code, and the rest leaves room for the copy button.
-pub(crate) const GUIDE_CODE_WIDTH: usize = 80;
-
 /// The width of programs that live in a README, which follows the workspace formatting.
 pub(crate) const WORKSPACE_CODE_WIDTH: usize = 120;
 
+/// The `owner` of a case that only the guide shows, which is the one owner that is not a workspace package.
+const GUIDE_OWNER: &str = "guide";
+
+/// The width of guide programs. The book shows 86 columns of code, and the rest leaves room for the copy button.
+const GUIDE_CODE_WIDTH: usize = 80;
+
 /// A group of cases that share compiled dependencies. The groups have different native inputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Group {
     /// Cases that use the reference backend and must not pull in the native XLA stack.
     Host,
@@ -34,20 +37,20 @@ pub(crate) enum Group {
 }
 
 impl Group {
-    /// Returns the name of this group as `cases.toml` spells it.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::XlaCpu => "xla-cpu",
-        }
-    }
-
     /// Returns the group that `name` spells, if any.
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "host" => Some(Self::Host),
             "xla-cpu" => Some(Self::XlaCpu),
             _ => None,
+        }
+    }
+
+    /// Returns the name of this group as `cases.toml` spells it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::XlaCpu => "xla-cpu",
         }
     }
 }
@@ -91,7 +94,8 @@ impl Check {
         }
     }
 
-    /// Returns whether a case with this check is built as a consumer project.
+    /// Returns whether a case with this check is built, either as a consumer project or, for an example target, in the
+    /// workspace.
     pub(crate) fn is_built(&self) -> bool {
         match self {
             Self::Run | Self::CheckOnly | Self::ExpectedFailure { .. } => true,
@@ -101,70 +105,8 @@ impl Check {
     }
 }
 
-/// A fenced Rust block in a Markdown file, named by its path from the repository root, the heading it appears
-/// under and its one-based position among the Rust blocks under that heading.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MarkdownBlock {
-    path: String,
-    heading: String,
-    index: usize,
-}
-
-impl MarkdownBlock {
-    /// Returns the path of the Markdown file from the repository root.
-    pub(crate) fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Reads the Markdown file and returns it with its parsed form and the zero-based line of the selected block.
-    pub(crate) fn read(
-        &self,
-        repository: &Repository,
-        context: &str,
-    ) -> Result<(String, MarkdownDocument, usize), Error> {
-        let path = repository.root().join(&self.path);
-        if !path.is_file() {
-            return Err(Error::check(format!("{context}: `{}` does not exist", self.path)));
-        }
-        let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
-        let document = MarkdownDocument::parse(&text);
-        let line = document
-            .rust_block(&self.heading, self.index)
-            .map_err(|message| Error::check(format!("{context}: `{}` {message}", self.path)))?
-            .opening_line();
-        Ok((text, document, line))
-    }
-
-    /// Returns a description of this block for diagnostics.
-    fn describe(&self) -> String {
-        format!("Rust block {} under `{}` in `{}`", self.index, self.heading, self.path)
-    }
-}
-
-/// Where a case's program comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProgramSource {
-    /// Regions under `docs/examples`, written as `path:region` and concatenated in order.
-    Regions(Vec<String>),
-
-    /// One fenced Rust block of a Markdown file.
-    Markdown(MarkdownBlock),
-
-    /// The `[[example]]` target that the case's `example` key names, built in the workspace and not as a consumer.
-    Example,
-}
-
-/// The options of one package in a dependency set.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DependencyOptions {
-    default_features: bool,
-    features: Vec<String>,
-    version: Option<String>,
-}
-
 /// A `cargo test --doc` run for one package and feature profile.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct Doctest {
     package: String,
@@ -198,9 +140,9 @@ impl Doctest {
 }
 
 /// One validated case with its assembled program.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Case {
-    id: String,
+    identifier: String,
     owner: Option<String>,
     backend: Option<String>,
     source: ProgramSource,
@@ -214,24 +156,41 @@ pub(crate) struct Case {
     shown_in: Vec<String>,
     excerpted_in: Vec<String>,
     copies: Vec<MarkdownBlock>,
-    example: Option<String>,
     program: String,
     excerpt: String,
 }
 
 impl Case {
-    /// Validates one case record and assembles its program.
+    /// Validates one case record and assembles its program. `chapters` lists the chapters of `SUMMARY.md`, which are
+    /// the only ones that the book checks.
     fn from_record(
         repository: &Repository,
         record: CaseRecord,
         dependency_sets: &BTreeMap<String, Vec<(String, DependencyOptions)>>,
+        chapters: &[String],
     ) -> Result<Self, Error> {
-        let id = record.id.ok_or_else(|| Error::check("case `<missing id>`: missing `id`"))?;
-        let context = format!("case `{id}`");
-        let fail = |message: String| Err(Error::check(format!("{context}: {message}")));
+        let identifier = record.identifier.ok_or_else(|| Error::check("case `<missing id>`: missing `id`"))?;
+        let location = format!("case `{identifier}`");
+
+        // The identifier names a Cargo package, a directory under the work directory and a generated file.
+        let mut characters = identifier.chars();
+        if !characters.next().is_some_and(|character| character.is_ascii_lowercase())
+            || !characters.all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-')
+        {
+            return Err(Error::check(format!(
+                "{location}: the identifier must start with a lowercase ASCII letter and hold only lowercase ASCII \
+                 letters, digits and `-`, because it names a Cargo package and a directory",
+            )));
+        }
+        if dependency_sets.values().flatten().any(|(package, _)| *package == identifier) {
+            return Err(Error::check(format!(
+                "{location}: the identifier is the name of a package in a dependency set, and a consumer package \
+                 cannot depend on a package with its own name",
+            )));
+        }
 
         let Some(check_name) = record.check else {
-            return fail("missing `check`".to_string());
+            return Err(Error::check(format!("{location}: missing `check`")));
         };
         let check_specific = [
             ("expected-error", record.expected_error.is_some(), "expected-failure"),
@@ -240,154 +199,188 @@ impl Case {
             ("type-check", record.type_check.is_some(), "environment-required"),
             ("of", record.of.is_some(), "excerpt"),
             ("reason", record.reason.is_some(), "pending"),
+            ("expected-output", record.expected_output.is_some(), "run"),
+            ("expected-output-text", record.expected_output_text.is_some(), "run"),
         ];
         for (key, present, owner) in check_specific {
             if present && check_name != owner {
-                return fail(format!("`{key}` applies only to `check = \"{owner}\"`"));
+                return Err(Error::check(format!("{location}: `{key}` applies only to `check = \"{owner}\"`")));
             }
         }
-        let required = |value: Option<String>, key: &str| {
-            value.ok_or_else(|| Error::check(format!("{context}: `check = \"{check_name}\"` needs `{key}`")))
-        };
+
+        // The text keys that a kind of check needs must say something, because the reports print them.
+        let required = [
+            ("expected-error", &record.expected_error, "expected-failure"),
+            ("passes-with", &record.passes_with, "expected-failure"),
+            ("environment", &record.environment, "environment-required"),
+            ("of", &record.of, "excerpt"),
+            ("reason", &record.reason, "pending"),
+        ];
+        for (key, value, owner) in required {
+            match value {
+                _ if check_name != owner => {}
+                None => return Err(Error::check(format!("{location}: `check = \"{check_name}\"` needs `{key}`"))),
+                Some(text) if text.trim().is_empty() => {
+                    return Err(Error::check(format!("{location}: `{key}` must not be empty")));
+                }
+                Some(_) => {}
+            }
+        }
         let check = match check_name.as_str() {
             "run" => Check::Run,
             "check-only" => Check::CheckOnly,
             "expected-failure" => Check::ExpectedFailure {
-                expected_error: required(record.expected_error, "expected-error")?,
-                passes_with: required(record.passes_with, "passes-with")?,
+                expected_error: record.expected_error.unwrap(),
+                passes_with: record.passes_with.unwrap(),
             },
             "environment-required" => Check::EnvironmentRequired {
-                environment: required(record.environment, "environment")?,
+                environment: record.environment.unwrap(),
                 type_check: record.type_check.unwrap_or(true),
             },
-            "excerpt" => Check::Excerpt { of: required(record.of, "of")? },
-            "pending" => Check::Pending { reason: required(record.reason, "reason")? },
+            "excerpt" => Check::Excerpt { of: record.of.unwrap() },
+            "pending" => Check::Pending { reason: record.reason.unwrap() },
             _ => {
-                return fail(
-                    "`check` must be `run`, `check-only`, `expected-failure`, `environment-required`, `excerpt` or \
-                     `pending`"
-                        .to_string(),
-                );
+                return Err(Error::check(format!(
+                    "{location}: `check` must be `run`, `check-only`, `expected-failure`, `environment-required`, \
+                     `excerpt` or `pending`",
+                )));
             }
         };
-        if matches!(&check, Check::ExpectedFailure { expected_error, .. } if expected_error.trim().is_empty()) {
-            return fail("`expected-error` must not be empty".to_string());
-        }
-        if record.expected_output.is_some() && !matches!(check, Check::Run) {
-            return fail("`expected-output` applies only to `check = \"run\"`".to_string());
-        }
-        if record.expected_output_text.is_some() && !matches!(check, Check::Run) {
-            return fail("`expected-output-text` applies only to `check = \"run\"`".to_string());
-        }
         if record.expected_output.is_some() && record.expected_output_text.is_some() {
-            return fail("has both `expected-output` and `expected-output-text`, and may have one of them".to_string());
+            return Err(Error::check(format!(
+                "{location}: has both `expected-output` and `expected-output-text`, and may have one of them",
+            )));
         }
         let library = record.library.unwrap_or(false);
         if library && !matches!(check, Check::CheckOnly | Check::EnvironmentRequired { .. }) {
-            return fail("`library` applies only to `check-only` and `environment-required`".to_string());
+            return Err(Error::check(format!(
+                "{location}: `library` applies only to `check = \"check-only\"` and `check = \"environment-required\"`",
+            )));
+        }
+        if let Some(backend) = &record.backend
+            && !matches!(backend.as_str(), "reference" | "xla")
+        {
+            return Err(Error::check(format!("{location}: `backend` must be `reference` or `xla`")));
         }
 
+        // A case takes its program from exactly one place. A guide snippet that also named an example target would
+        // count as covering that target without building it.
+        let source = match (record.sources, record.markdown, record.example) {
+            (Some(sources), None, None) => ProgramSource::Regions(sources),
+            (None, Some(block), None) => ProgramSource::Markdown(block),
+            (None, None, Some(target)) => ProgramSource::Example(target),
+            (None, None, None) => {
+                return Err(Error::check(format!("{location}: missing `sources`, `markdown` or `example`")));
+            }
+            _ => {
+                return Err(Error::check(format!(
+                    "{location}: has more than one of `sources`, `markdown` and `example`, and needs one of them",
+                )));
+            }
+        };
+
         // An example target builds with the manifest of its package, so it takes a group but no dependency set.
-        let target = record.example.is_some() && record.sources.is_none() && record.markdown.is_none();
+        let target = matches!(source, ProgramSource::Example(_));
         if target && record.dependencies.is_some() {
-            return fail(format!(
-                "`dependencies` does not apply to an example target, which builds with the manifest of \
-                 `{EXAMPLE_PACKAGE}`"
-            ));
+            return Err(Error::check(format!(
+                "{location}: `dependencies` does not apply to an example target, which builds with the manifest of \
+                 `{EXAMPLE_PACKAGE}`",
+            )));
         }
         if target && library {
-            return fail("`library` does not apply to an example target".to_string());
+            return Err(Error::check(format!("{location}: `library` does not apply to an example target")));
         }
         if target && matches!(check, Check::ExpectedFailure { .. }) {
-            return fail("an example target cannot be an expected failure".to_string());
+            return Err(Error::check(format!("{location}: an example target cannot be an expected failure")));
         }
 
         // A built case needs dependencies and a group. An excerpt or a pending case may name them for later.
         let builds = !matches!(check, Check::Excerpt { .. } | Check::Pending { .. });
         if builds && !target && record.dependencies.is_none() {
-            return fail("missing `dependencies`".to_string());
+            return Err(Error::check(format!("{location}: missing `dependencies`")));
         }
         if builds && record.group.is_none() {
-            return fail("missing `group`".to_string());
+            return Err(Error::check(format!("{location}: missing `group`")));
         }
         if let Some(set) = &record.dependencies
             && !dependency_sets.contains_key(set)
         {
-            return fail(format!("unknown dependency set `{set}`"));
+            return Err(Error::check(format!("{location}: unknown dependency set `{set}`")));
         }
         let group = match record.group.as_deref() {
             None => None,
             Some(name) => match Group::from_name(name) {
                 Some(group) => Some(group),
-                None => return fail("`group` must be `host` or `xla-cpu`".to_string()),
+                None => return Err(Error::check(format!("{location}: `group` must be `host` or `xla-cpu`"))),
             },
         };
 
         for chapter in record.shown_in.iter().chain(&record.excerpted_in) {
-            if !repository.sources().join(chapter).is_file() {
-                return fail(format!("`{chapter}` is not a chapter under docs/src"));
+            if !chapters.contains(chapter) {
+                return Err(Error::check(format!(
+                    "{location}: `{chapter}` is not a chapter that `docs/src/SUMMARY.md` lists, so the book never \
+                     checks it",
+                )));
             }
         }
         if let Some(output) = &record.expected_output
             && !repository.examples().join(output).is_file()
         {
-            return fail(format!("expected output `{output}` does not exist"));
+            return Err(Error::check(format!("{location}: expected output `{output}` does not exist")));
         }
 
-        let (source, program, excerpt) = match (record.sources, record.markdown) {
-            (Some(_), Some(_)) => return fail("has both `sources` and `markdown`, and needs one of them".to_string()),
-            (None, None) => match &record.example {
-                Some(example) => {
-                    let program = example_source(repository, example, &context)?;
-                    let excerpt = program.trim_end_matches('\n').to_string();
-                    (ProgramSource::Example, program, excerpt)
-                }
-                None => return fail("missing `sources`, `markdown` or `example`".to_string()),
-            },
-            (Some(sources), None) => {
+        let (program, excerpt) = match &source {
+            ProgramSource::Regions(sources) => {
                 if sources.is_empty() {
-                    return fail("`sources` is empty".to_string());
+                    return Err(Error::check(format!("{location}: `sources` is empty")));
                 }
-                let program = assemble(&sources, |source| region(repository, source, &context))?;
-                let excerpt = region(repository, sources.last().unwrap(), &context)?;
-                (ProgramSource::Regions(sources), program, excerpt)
+                let program = assemble(sources, |source| region(repository, source, &location))?;
+                let excerpt = region(repository, sources.last().unwrap(), &location)?;
+                (program, excerpt)
             }
-            (None, Some(block)) => {
-                let (_, document, line) = block.read(repository, &context)?;
-                let text = document.blocks().iter().find(|candidate| candidate.opening_line() == line).unwrap().text();
-                let program = format!("{}\n", text.trim_end_matches('\n'));
-                let excerpt = text.trim_end_matches('\n').to_string();
-                (ProgramSource::Markdown(block), program, excerpt)
+            ProgramSource::Markdown(block) => {
+                let (document, index) = block.read(repository, &location)?;
+                let text = document.blocks()[index].text().trim_end_matches('\n');
+                (format!("{text}\n"), text.to_string())
+            }
+            ProgramSource::Example(target) => {
+                let program = example_source(repository, target, &location)?;
+                let excerpt = program.trim_end_matches('\n').to_string();
+                (program, excerpt)
             }
         };
+
         // A library is assembled as `src/lib.rs` and has no `main`. An example target may keep `main` in a module.
-        let built = check.is_built() || matches!(check, Check::EnvironmentRequired { .. });
-        if built && source != ProgramSource::Example {
-            let mains = program.lines().filter(|line| line.starts_with("fn main(")).count();
+        if builds && !target {
+            let mains = program.lines().filter(|line| declares_main(line)).count();
             if library && mains != 0 {
-                return fail(format!("the library has {mains} `main` functions and needs none"));
+                return Err(Error::check(format!("{location}: the library has {mains} `main` functions and needs none")));
             }
             if !library && mains != 1 {
-                return fail(format!("the assembled program has {mains} `main` functions and needs exactly one"));
+                return Err(Error::check(format!(
+                    "{location}: the assembled program has {mains} `main` functions and needs exactly one",
+                )));
             }
         }
         for copy in &record.copies {
-            copy.read(repository, &context)?;
+            copy.read(repository, &location)?;
         }
 
         // Only a README program may differ from rustfmt, because its text lives in a README that the check reports
         // instead of rewriting. A guide program is formatted at its source.
         if let Some(reason) = &record.rustfmt_exemption {
             if !matches!(source, ProgramSource::Markdown(_)) {
-                return fail("`rustfmt-exemption` applies only to a `markdown` program".to_string());
+                return Err(Error::check(format!("{location}: `rustfmt-exemption` applies only to a `markdown` program")));
             }
             if reason.trim().is_empty() {
-                return fail("`rustfmt-exemption` must state why the README block is not formatted".to_string());
+                return Err(Error::check(format!(
+                    "{location}: `rustfmt-exemption` must state why the README block is not formatted",
+                )));
             }
         }
 
         Ok(Self {
-            id,
+            identifier,
             owner: record.owner,
             backend: record.backend,
             source,
@@ -401,7 +394,6 @@ impl Case {
             shown_in: record.shown_in,
             excerpted_in: record.excerpted_in,
             copies: record.copies,
-            example: record.example,
             program,
             excerpt,
         })
@@ -409,7 +401,7 @@ impl Case {
 
     /// Returns the case identifier, which also names its consumer package and generated dependency entries.
     pub(crate) fn id(&self) -> &str {
-        &self.id
+        &self.identifier
     }
 
     /// Returns the backend this case uses, if it names one.
@@ -417,7 +409,8 @@ impl Case {
         self.backend.as_deref()
     }
 
-    /// Returns the name of the dependency set. Every built case has one.
+    /// Returns the name of the dependency set. Every built case has one, except an example target, which builds with
+    /// the manifest of its package.
     pub(crate) fn dependencies(&self) -> Option<&str> {
         self.dependencies.as_deref()
     }
@@ -427,7 +420,7 @@ impl Case {
         self.group
     }
 
-    /// Returns the check this case receives.
+    /// Returns the check this case receives. The check of a pending case holds the reason it is pending.
     pub(crate) fn check(&self) -> &Check {
         &self.check
     }
@@ -455,9 +448,9 @@ impl Case {
 
     /// Returns the `[[example]]` target that this case builds in the workspace, if it takes its program from one.
     pub(crate) fn example_target(&self) -> Option<&str> {
-        match self.source {
-            ProgramSource::Example => self.example.as_deref(),
+        match &self.source {
             ProgramSource::Regions(_) | ProgramSource::Markdown(_) => None,
+            ProgramSource::Example(target) => Some(target),
         }
     }
 
@@ -476,7 +469,9 @@ impl Case {
         &self.program
     }
 
-    /// Returns the last source region, which chapters that list this case in `excerpted-in` show.
+    /// Returns the text that chapters that list this case in `excerpted-in` show. For a case assembled from regions it
+    /// is the last region. For a Markdown block or an example target it is the whole program without its final
+    /// newline.
     pub(crate) fn excerpt(&self) -> &str {
         &self.excerpt
     }
@@ -485,13 +480,13 @@ impl Case {
     pub(crate) fn code_width(&self) -> usize {
         match self.source {
             ProgramSource::Regions(_) => GUIDE_CODE_WIDTH,
-            ProgramSource::Markdown(_) | ProgramSource::Example => WORKSPACE_CODE_WIDTH,
+            ProgramSource::Markdown(_) | ProgramSource::Example(_) => WORKSPACE_CODE_WIDTH,
         }
     }
 }
 
 /// The validated contents of `cases.toml`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Inventory {
     cases: Vec<Case>,
     dependency_sets: BTreeMap<String, Vec<(String, DependencyOptions)>>,
@@ -511,26 +506,33 @@ impl Inventory {
     /// Validates an inventory given as text, reading the sources it names from `repository`.
     fn from_text(repository: &Repository, text: &str) -> Result<Self, Error> {
         let record: InventoryRecord =
-            toml::from_str(text).map_err(|error| Error::check(format!("cases.toml: {error}")))?;
+            toml::from_str(text).map_err(|error| Error::check(format!("`cases.toml`: {error}")))?;
 
         let mut dependency_sets = BTreeMap::new();
         for (name, packages) in &record.dependency_sets {
-            let context = format!("dependency set `{name}`");
+            let location = format!("dependency set `{name}`");
             let Some(packages) = packages.as_table() else {
-                return Err(Error::check(format!("{context}: must be a table of packages")));
+                return Err(Error::check(format!("{location}: must be a table of packages")));
             };
             let mut entries = Vec::new();
             for (package, options) in packages {
-                entries.push((package.clone(), dependency_options(options, &format!("{context}: `{package}`"))?));
+                entries.push((package.clone(), dependency_options(options, &format!("{location}: `{package}`"))?));
             }
             dependency_sets.insert(name.clone(), entries);
         }
 
+        // Only a case that a chapter shows needs the chapter list, so an inventory of README cases needs no
+        // `SUMMARY.md`.
+        let chapters = if record.cases.iter().any(|case| !case.shown_in.is_empty() || !case.excerpted_in.is_empty()) {
+            chapters(repository)?
+        } else {
+            Vec::new()
+        };
         let mut cases: Vec<Case> = Vec::new();
         for record in record.cases {
-            let case = Case::from_record(repository, record, &dependency_sets)?;
-            if cases.iter().any(|other| other.id == case.id) {
-                return Err(Error::check(format!("case `{}`: duplicate identifier", case.id)));
+            let case = Case::from_record(repository, record, &dependency_sets, &chapters)?;
+            if cases.iter().any(|other| other.identifier == case.identifier) {
+                return Err(Error::check(format!("case `{}`: duplicate identifier", case.identifier)));
             }
             cases.push(case);
         }
@@ -538,12 +540,12 @@ impl Inventory {
         let mut readmes = Vec::new();
         for readme in record.readmes {
             if readmes.contains(&readme.path) {
-                return Err(Error::check(format!("cases.toml lists the README `{}` twice", readme.path)));
+                return Err(Error::check(format!("`cases.toml` lists the README `{}` twice", readme.path)));
             }
             if !repository.root().join(&readme.path).is_file() {
                 return Err(Error::check(format!(
-                    "cases.toml lists the README `{}`, which does not exist",
-                    readme.path
+                    "`cases.toml` lists the README `{}`, which does not exist",
+                    readme.path,
                 )));
             }
             readmes.push(readme.path);
@@ -590,13 +592,13 @@ impl Inventory {
         }
         let missing = selected
             .iter()
-            .filter(|identifier| !self.cases.iter().any(|case| &case.id == *identifier))
+            .filter(|identifier| !self.cases.iter().any(|case| &case.identifier == *identifier))
             .cloned()
             .collect::<BTreeSet<_>>();
         if !missing.is_empty() {
             return Err(Error::check(format!("no case named {}", missing.into_iter().collect::<Vec<_>>().join(", "))));
         }
-        Ok(self.cases.iter().filter(|case| selected.contains(&case.id)).collect())
+        Ok(self.cases.iter().filter(|case| selected.contains(&case.identifier)).collect())
     }
 
     /// Returns the cases whose check is still pending.
@@ -612,7 +614,7 @@ impl Inventory {
         mut source: impl FnMut(&str) -> Result<Vec<String>, Error>,
     ) -> Result<String, Error> {
         let Some(set) = case.dependencies.as_deref() else {
-            return Err(Error::check(format!("case `{}`: has no dependency set", case.id)));
+            return Err(Error::check(format!("case `{}`: has no dependency set", case.identifier)));
         };
         let mut tables = Vec::new();
         for (package, options) in &self.dependency_sets[set] {
@@ -639,17 +641,19 @@ impl Inventory {
     /// check turns both into failures.
     pub(crate) fn validate_includes(&self, repository: &Repository) -> Result<(), Error> {
         for (chapter, path, name) in chapter_includes(repository)? {
-            let context = format!("docs/src/{chapter}");
+            let location = format!("docs/src/{chapter}");
             if let Some(generated) = path.strip_prefix("generated/") {
                 let identifier = Path::new(generated).file_stem().unwrap_or_default().to_string_lossy();
-                if !self.cases.iter().any(|case| case.id == identifier) {
-                    return Err(Error::check(format!("{context}: include of `{path}` names no case in cases.toml")));
+                if !self.cases.iter().any(|case| case.identifier == identifier) {
+                    return Err(Error::check(format!(
+                        "{location}: include of `{path}` names no case in `cases.toml`",
+                    )));
                 }
             } else if path.ends_with(".rs") {
-                region(repository, &format!("{path}:{}", name.as_deref().unwrap_or("")), &context)?;
+                region(repository, &format!("{path}:{}", name.as_deref().unwrap_or("")), &location)?;
             } else if !repository.examples().join(&path).is_file() {
                 return Err(Error::check(format!(
-                    "{context}: included file `{path}` does not exist under docs/examples",
+                    "{location}: included file `{path}` does not exist under `docs/examples`",
                 )));
             }
         }
@@ -658,12 +662,12 @@ impl Inventory {
 
     /// Rejects regions that no case and no chapter uses, because a stale region is code nobody checks.
     pub(crate) fn validate_region_use(&self, repository: &Repository) -> Result<(), Error> {
-        let mut used = BTreeSet::new();
+        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for case in &self.cases {
             if let ProgramSource::Regions(sources) = &case.source {
                 for source in sources {
                     let (path, name) = source.split_once(':').unwrap_or((source, ""));
-                    used.insert((path.to_string(), name.to_string()));
+                    used.entry(path.to_string()).or_default().insert(name.to_string());
                 }
             }
         }
@@ -671,14 +675,14 @@ impl Inventory {
             if let Some(region) = region
                 && !path.starts_with("generated/")
             {
-                used.insert((path, region));
+                used.entry(path).or_default().insert(region);
             }
         }
         let examples = repository.examples();
         for path in files_under(&examples, "rs")? {
-            let relative = path.strip_prefix(&examples).unwrap().to_string_lossy().replace('\\', "/");
+            let relative = slash_path(path.strip_prefix(&examples).unwrap());
             for name in regions(repository, &path)?.keys() {
-                if !used.contains(&(relative.clone(), name.clone())) {
+                if !used.get(&relative).is_some_and(|names| names.contains(name)) {
                     return Err(Error::check(format!(
                         "docs/examples/{relative}: region `{name}` is not used by any case or chapter",
                     )));
@@ -688,39 +692,29 @@ impl Inventory {
         Ok(())
     }
 
-    /// Compares every static README copy with the assembled program. Line endings and a final newline may differ.
-    pub(crate) fn validate_copies(&self, repository: &Repository) -> Result<(), Error> {
-        for case in &self.cases {
-            for copy in &case.copies {
-                let context = format!("case `{}`", case.id);
-                let (_, document, line) = copy.read(repository, &context)?;
-                let block = document.blocks().iter().find(|block| block.opening_line() == line).unwrap();
-                if let Some(difference) = copy_difference(&case.program, block.text()) {
-                    return Err(Error::check(format!(
-                        "{context}: the {} differs from the assembled program at {difference}. Run `ryft-docs sync` \
-                         to rewrite it",
-                        copy.describe(),
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Rewrites every static README copy that differs from its assembled program. Returns the rewritten files.
-    pub(crate) fn synchronize_copies(&self, repository: &Repository) -> Result<Vec<String>, Error> {
+    /// Compares every static README copy with the assembled program. Line endings and a final newline may differ. A copy
+    /// that differs is an error, unless `rewrite` is set. In that case this rewrites the copy and returns the files that
+    /// it rewrote.
+    pub(crate) fn validate_copies(&self, repository: &Repository, rewrite: bool) -> Result<Vec<String>, Error> {
         let mut rewritten = Vec::new();
         for case in &self.cases {
             for copy in &case.copies {
-                let (text, document, line) = copy.read(repository, &format!("case `{}`", case.id))?;
-                let block = document.blocks().iter().find(|block| block.opening_line() == line).unwrap();
-                if copy_difference(&case.program, block.text()).is_none() {
+                let location = format!("case `{}`", case.identifier);
+                let (document, index) = copy.read(repository, &location)?;
+                let block = &document.blocks()[index];
+                let Some(difference) = copy_difference(&case.program, block.text()) else {
                     continue;
+                };
+                if !rewrite {
+                    return Err(Error::check(format!(
+                        "{location}: the Rust block {} under `{}` in `{}` differs from the assembled program, so run \
+                         `ryft-docs sync` to rewrite it. The first difference is {difference}",
+                        copy.index, copy.heading, copy.path,
+                    )));
                 }
-                let path = repository.root().join(copy.path());
-                let updated = document.replace_block(&text, block, &case.program);
-                std::fs::write(&path, updated).map_err(Error::io(&path))?;
-                rewritten.push(copy.path().to_string());
+                let path = repository.root().join(&copy.path);
+                std::fs::write(&path, document.replace_block(block, &case.program)).map_err(Error::io(&path))?;
+                rewritten.push(copy.path.clone());
             }
         }
         Ok(rewritten)
@@ -733,11 +727,11 @@ impl Inventory {
         for case in &self.cases {
             let blocks = match &case.source {
                 ProgramSource::Markdown(block) => std::iter::once(block).chain(&case.copies).collect::<Vec<_>>(),
-                ProgramSource::Regions(_) | ProgramSource::Example => case.copies.iter().collect(),
+                ProgramSource::Regions(_) | ProgramSource::Example(_) => case.copies.iter().collect(),
             };
             for block in blocks {
-                let (_, _, line) = block.read(repository, &format!("case `{}`", case.id))?;
-                claims.entry((block.path.clone(), line)).or_default().push(&case.id);
+                let (document, index) = block.read(repository, &format!("case `{}`", case.identifier))?;
+                claims.entry((block.path.clone(), document.blocks()[index].opening_line())).or_default().push(&case.identifier);
             }
         }
         for readme in &self.readmes {
@@ -752,7 +746,7 @@ impl Inventory {
                 match claims.get(&(readme.clone(), line)).map(Vec::as_slice) {
                     None | Some([]) => {
                         return Err(Error::check(format!(
-                            "{readme}: {location} is not registered in cases.toml. Give it a case with `markdown` \
+                            "{readme}: {location} is not registered in `cases.toml`. Give it a case with `markdown` \
                              or list it in the `copies` of the case it copies",
                         )));
                     }
@@ -769,17 +763,23 @@ impl Inventory {
         Ok(())
     }
 
-    /// Requires that every `owner` names a workspace package or `guide`.
+    /// Requires that every `owner` names a workspace package or `guide`, and that every `[[doctests]]` entry names a
+    /// workspace package. `packages` maps each workspace package to its directory.
     pub(crate) fn validate_owners(&self, packages: &BTreeMap<String, PathBuf>) -> Result<(), Error> {
         for case in &self.cases {
             if let Some(owner) = &case.owner
-                && owner != "guide"
+                && owner != GUIDE_OWNER
                 && !packages.contains_key(owner)
             {
                 return Err(Error::check(format!(
-                    "case `{}`: owner `{owner}` is neither a workspace package nor `guide`",
-                    case.id,
+                    "case `{}`: owner `{owner}` is neither a workspace package nor `{GUIDE_OWNER}`",
+                    case.identifier,
                 )));
+            }
+        }
+        for doctest in &self.doctests {
+            if !packages.contains_key(&doctest.package) {
+                return Err(Error::check(format!("doctests: `{}` is not a workspace package", doctest.package)));
             }
         }
         Ok(())
@@ -791,50 +791,53 @@ impl Inventory {
     pub(crate) fn validate_example_targets(&self, metadata: &str) -> Result<(), Error> {
         let targets = example_targets(metadata, EXAMPLE_PACKAGE)?;
         for target in targets.keys() {
-            if !self.cases.iter().any(|case| case.example.as_deref() == Some(target.as_str())) {
+            if !self.cases.iter().any(|case| case.example_target() == Some(target.as_str())) {
                 return Err(Error::check(format!(
                     "example target `{target}` of `{EXAMPLE_PACKAGE}` has no case with `example = \"{target}\"`",
                 )));
             }
         }
         for case in &self.cases {
-            if let Some(example) = &case.example
-                && !targets.contains_key(example)
+            if let Some(target) = case.example_target()
+                && !targets.contains_key(target)
             {
                 return Err(Error::check(format!(
-                    "case `{}`: `{EXAMPLE_PACKAGE}` has no example target `{example}`",
-                    case.id,
+                    "case `{}`: `{EXAMPLE_PACKAGE}` has no example target `{target}`",
+                    case.identifier,
                 )));
             }
         }
         Ok(())
     }
 
-    /// Checks the relations between cases: neighbors of expected failures, the programs that excerpts come from, and
-    /// that something shows or claims every case.
+    /// Checks that every expected failure names a valid neighbor, that every excerpt occurs in the program it names,
+    /// and that something shows or claims every case.
     fn validate_relations(&self) -> Result<(), Error> {
-        let find = |identifier: &str| self.cases.iter().find(|case| case.id == identifier);
         for case in &self.cases {
-            let context = format!("case `{}`", case.id);
+            let location = format!("case `{}`", case.identifier);
             match &case.check {
-                Check::ExpectedFailure { passes_with, .. } => match find(passes_with) {
-                    None => {
-                        return Err(Error::check(format!("{context}: `passes-with` names no case `{passes_with}`")));
+                Check::ExpectedFailure { passes_with, .. } => {
+                    match self.cases.iter().find(|other| other.identifier == *passes_with) {
+                        None => {
+                            return Err(Error::check(format!(
+                                "{location}: `passes-with` names no case `{passes_with}`",
+                            )));
+                        }
+                        Some(neighbor) if !matches!(neighbor.check, Check::Run | Check::CheckOnly) => {
+                            return Err(Error::check(format!(
+                                "{location}: `passes-with` must name a case that runs or type-checks, and \
+                                 `{passes_with}` is `{}`",
+                                neighbor.check.name(),
+                            )));
+                        }
+                        Some(_) => {}
                     }
-                    Some(neighbor) if !matches!(neighbor.check, Check::Run | Check::CheckOnly) => {
-                        return Err(Error::check(format!(
-                            "{context}: `passes-with` must name a case that runs or type-checks, and `{passes_with}` \
-                             is `{}`",
-                            neighbor.check.name(),
-                        )));
-                    }
-                    Some(_) => {}
-                },
-                Check::Excerpt { of } => match find(of) {
-                    None => return Err(Error::check(format!("{context}: `of` names no case `{of}`"))),
+                }
+                Check::Excerpt { of } => match self.cases.iter().find(|other| other.identifier == *of) {
+                    None => return Err(Error::check(format!("{location}: `of` names no case `{of}`"))),
                     Some(program) if !program.check.is_built() => {
                         return Err(Error::check(format!(
-                            "{context}: `of` must name a checked program, and `{of}` is `{}`",
+                            "{location}: `of` must name a checked program, and `{of}` is `{}`",
                             program.check.name(),
                         )));
                     }
@@ -842,7 +845,7 @@ impl Inventory {
                         let excerpt = case.program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
                         if !contains_lines(&program.program, &excerpt) {
                             return Err(Error::check(format!(
-                                "{context}: the excerpt does not occur in the assembled program of `{of}`. It starts \
+                                "{location}: the excerpt does not occur in the assembled program of `{of}`. It starts \
                                  with `{}`",
                                 excerpt[0],
                             )));
@@ -851,18 +854,17 @@ impl Inventory {
                 },
                 Check::Run | Check::CheckOnly | Check::EnvironmentRequired { .. } | Check::Pending { .. } => {}
             }
-            let neighbor_of_failure = self.cases.iter().any(
-                |other| matches!(&other.check, Check::ExpectedFailure { passes_with, .. } if *passes_with == case.id),
-            );
+            let neighbor_of_failure = self.cases.iter().any(|other| {
+                matches!(&other.check, Check::ExpectedFailure { passes_with, .. } if *passes_with == case.identifier)
+            });
             let referenced = !case.shown_in.is_empty()
                 || !case.excerpted_in.is_empty()
                 || !case.copies.is_empty()
-                || case.example.is_some()
-                || matches!(case.source, ProgramSource::Markdown(_))
+                || matches!(case.source, ProgramSource::Markdown(_) | ProgramSource::Example(_))
                 || neighbor_of_failure;
             if !referenced {
                 return Err(Error::check(format!(
-                    "{context}: no chapter, README or example target shows this case, so nobody can copy what it \
+                    "{location}: no chapter, README or example target shows this case, so nobody can copy what it \
                      checks",
                 )));
             }
@@ -871,74 +873,30 @@ impl Inventory {
     }
 }
 
-/// Returns whether `program` contains `lines` as consecutive whole lines.
+/// Returns whether `program` contains `lines` as consecutive whole lines. An empty `lines` occurs in every program.
 pub(crate) fn contains_lines(program: &str, lines: &[&str]) -> bool {
     let program = program.trim_end_matches('\n').split('\n').collect::<Vec<_>>();
-    lines.len() <= program.len() && program.windows(lines.len()).any(|window| window == lines)
+    lines.is_empty() || (lines.len() <= program.len() && program.windows(lines.len()).any(|window| window == lines))
 }
 
 /// Returns the chapter paths listed in `SUMMARY.md`, relative to `docs/src`.
 pub(crate) fn chapters(repository: &Repository) -> Result<Vec<String>, Error> {
     let path = repository.sources().join("SUMMARY.md");
-    let listed = markdown::summary_chapters(&std::fs::read_to_string(&path).map_err(Error::io(&path))?);
+    let listed = summary_chapters(&std::fs::read_to_string(&path).map_err(Error::io(&path))?);
     for chapter in &listed {
         if !repository.sources().join(chapter).is_file() {
-            return Err(Error::check(format!("SUMMARY.md lists `{chapter}`, which does not exist")));
+            return Err(Error::check(format!("`SUMMARY.md` lists `{chapter}`, which does not exist")));
         }
     }
     Ok(listed)
 }
 
-/// Returns `(chapter, path, region)` for every include directive, where `path` is relative to `docs/examples` or
-/// starts with `generated/`.
-pub(crate) fn chapter_includes(repository: &Repository) -> Result<Vec<(String, String, Option<String>)>, Error> {
-    let docs = repository.docs();
-    let examples = repository.examples();
-    let generated = docs.join("generated");
-    let mut found = Vec::new();
-    for chapter in chapters(repository)? {
-        let chapter_path = repository.sources().join(&chapter);
-        let text = std::fs::read_to_string(&chapter_path).map_err(Error::io(&chapter_path))?;
-        for include in markdown::includes(&text) {
-            let target = normalize(&chapter_path.parent().unwrap().join(include.path()));
-            let region = include.region().map(str::to_string);
-            if let Ok(relative) = target.strip_prefix(&generated) {
-                found.push((chapter.clone(), format!("generated/{}", slash_path(relative)), region));
-            } else if let Ok(relative) = target.strip_prefix(&examples) {
-                found.push((chapter.clone(), slash_path(relative), region));
-            } else {
-                return Err(Error::check(format!(
-                    "{chapter}: include `{}` must point into docs/examples or docs/generated",
-                    include.path(),
-                )));
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Returns the named regions of the example source at `path` as lists of lines, with all region markers removed.
-pub(crate) fn regions(repository: &Repository, path: &Path) -> Result<BTreeMap<String, Vec<String>>, Error> {
-    let text = std::fs::read_to_string(path).map_err(Error::io(path))?;
-    let relative = path.strip_prefix(repository.root()).unwrap_or(path);
-    parse_regions(&text).map_err(|message| Error::check(format!("{}: {message}", slash_path(relative))))
-}
-
-/// Returns where a README copy first differs from the program, or `None` when they agree up to line endings and
-/// final newlines.
-pub(crate) fn copy_difference(program: &str, copy: &str) -> Option<String> {
-    let normalize = |text: &str| text.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-    let (program, copy) = (normalize(program), normalize(copy));
-    if program == copy {
-        return None;
-    }
-    let (program_lines, copy_lines) = (program.split('\n').collect::<Vec<_>>(), copy.split('\n').collect::<Vec<_>>());
-    for (number, (expected, actual)) in program_lines.iter().zip(&copy_lines).enumerate() {
-        if expected != actual {
-            return Some(format!("line {}\n    assembled: {expected}\n    copy: {actual}", number + 1));
-        }
-    }
-    Some(format!("its line count ({} assembled, {} in the copy)", program_lines.len(), copy_lines.len()))
+/// Returns the required features of the `[[example]]` target `target` of `ryft` in the JSON that `cargo metadata`
+/// prints.
+pub(crate) fn example_required_features(metadata: &str, target: &str) -> Result<Vec<String>, Error> {
+    example_targets(metadata, EXAMPLE_PACKAGE)?
+        .remove(target)
+        .ok_or_else(|| Error::check(format!("`{EXAMPLE_PACKAGE}` has no example target `{target}`")))
 }
 
 /// The top level of `cases.toml` as written.
@@ -968,29 +926,31 @@ struct ReadmeRecord {
     path: String,
 }
 
-/// One `[[cases]]` entry as written. Every key is optional here, so that a missing key fails with the case's name.
+/// One `[[cases]]` entry as written, with its keys in the order that `cases.toml` writes them. Every key is optional
+/// here, so that a missing key fails with the case's name.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct CaseRecord {
-    id: Option<String>,
+    #[serde(rename = "id")]
+    identifier: Option<String>,
     owner: Option<String>,
     backend: Option<String>,
     sources: Option<Vec<String>>,
     markdown: Option<MarkdownBlock>,
+    example: Option<String>,
     dependencies: Option<String>,
     group: Option<String>,
     check: Option<String>,
-    expected_output: Option<String>,
-    expected_output_text: Option<String>,
-    library: Option<bool>,
-    rustfmt_exemption: Option<String>,
     expected_error: Option<String>,
     passes_with: Option<String>,
     environment: Option<String>,
     type_check: Option<bool>,
     of: Option<String>,
     reason: Option<String>,
-    example: Option<String>,
+    expected_output: Option<String>,
+    expected_output_text: Option<String>,
+    library: Option<bool>,
+    rustfmt_exemption: Option<String>,
     #[serde(default)]
     shown_in: Vec<String>,
     #[serde(default)]
@@ -999,19 +959,129 @@ struct CaseRecord {
     copies: Vec<MarkdownBlock>,
 }
 
-/// Returns the regions of `text`. Regions may nest and overlap. Every marker line is left out of every region.
-fn parse_regions(text: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+/// A fenced Rust block in a Markdown file, named by its path from the repository root, the heading it appears under
+/// and its one-based position among the Rust blocks under that heading.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkdownBlock {
+    path: String,
+    heading: String,
+    index: usize,
+}
+
+impl MarkdownBlock {
+    /// Reads the Markdown file and returns its parsed form with the position of the selected block in its blocks.
+    fn read(&self, repository: &Repository, location: &str) -> Result<(MarkdownDocument, usize), Error> {
+        let path = repository.root().join(&self.path);
+        if !path.is_file() {
+            return Err(Error::check(format!("{location}: `{}` does not exist", self.path)));
+        }
+        let document = MarkdownDocument::parse(&std::fs::read_to_string(&path).map_err(Error::io(&path))?);
+        let line = document.rust_block(&self.heading, self.index, &format!("{location}: `{}`", self.path))?.opening_line();
+        let index = document.blocks().iter().position(|block| block.opening_line() == line).unwrap();
+        Ok((document, index))
+    }
+}
+
+/// Where a case's program comes from.
+#[derive(Debug)]
+enum ProgramSource {
+    /// Regions under `docs/examples`, written as `path:region` and concatenated in order.
+    Regions(Vec<String>),
+
+    /// One fenced Rust block of a Markdown file.
+    Markdown(MarkdownBlock),
+
+    /// The `[[example]]` target of `ryft` with this name, built in the workspace and not as a consumer.
+    Example(String),
+}
+
+/// The options of one package in a dependency set.
+#[derive(Debug)]
+struct DependencyOptions {
+    default_features: bool,
+    features: Vec<String>,
+    version: Option<String>,
+}
+
+/// Parses the options of one package in a dependency set.
+fn dependency_options(options: &toml::Value, location: &str) -> Result<DependencyOptions, Error> {
+    let Some(options) = options.as_table() else {
+        return Err(Error::check(format!("{location}: must be a table such as `{{ default-features = false }}`")));
+    };
+    let unknown = options
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "default-features" | "features" | "version"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        return Err(Error::check(format!("{location}: unsupported keys {}", unknown.join(", "))));
+    }
+    let default_features = match options.get("default-features") {
+        None => true,
+        Some(toml::Value::Boolean(value)) => *value,
+        Some(_) => return Err(Error::check(format!("{location}: `default-features` must be a boolean"))),
+    };
+    let features = match options.get("features") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .and_then(|values| values.iter().map(|value| value.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| Error::check(format!("{location}: `features` must be an array of strings")))?,
+    };
+
+    // A package outside the workspace, such as `tempfile`, comes from crates.io with a version requirement.
+    let version = match options.get("version") {
+        None => None,
+        Some(toml::Value::String(version)) => Some(version.clone()),
+        Some(_) => return Err(Error::check(format!("{location}: `version` must be a string"))),
+    };
+    Ok(DependencyOptions { default_features, features, version })
+}
+
+/// Resolves `path:name` under `docs/examples` to the text of one region.
+fn region(repository: &Repository, reference: &str, location: &str) -> Result<String, Error> {
+    let (path_text, name) = reference.split_once(':').unwrap_or((reference, ""));
+    let path = repository.examples().join(path_text);
+    if !path.is_file() {
+        return Err(Error::check(format!("{location}: `{path_text}` does not exist under `docs/examples`")));
+    }
+    if name.is_empty() {
+        return Err(Error::check(format!(
+            "{location}: `{reference}` must name a region, because a whole Rust file carries its region markers",
+        )));
+    }
+    let found = regions(repository, &path)?;
+    match found.get(name) {
+        Some(lines) => Ok(lines.join("\n")),
+        None => {
+            let names = found.keys().cloned().collect::<Vec<_>>();
+            let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            Err(Error::check(format!("{location}: `{path_text}` has no region `{name}` (it has {names})")))
+        }
+    }
+}
+
+/// Returns the named regions of the example source at `path` as lists of lines, with all region markers removed.
+fn regions(repository: &Repository, path: &Path) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let text = std::fs::read_to_string(path).map_err(Error::io(path))?;
+    parse_regions(&text, &slash_path(path.strip_prefix(repository.root()).unwrap_or(path)))
+}
+
+/// Returns the regions of `text`. Regions may nest and overlap. Every marker line is left out of every region. Every
+/// error message starts with `location`, which names the file.
+fn parse_regions(text: &str, location: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let mut opened: Vec<(String, Vec<String>)> = Vec::new();
     let mut closed = BTreeMap::new();
     for line in text.lines() {
         if let Some(name) = marker(line, "ANCHOR") {
             if opened.iter().any(|(open, _)| open == name) || closed.contains_key(name) {
-                return Err(format!("region `{name}` starts more than once"));
+                return Err(Error::check(format!("{location}: region `{name}` starts more than once")));
             }
             opened.push((name.to_string(), Vec::new()));
         } else if let Some(name) = marker(line, "ANCHOR_END") {
             let Some(position) = opened.iter().position(|(open, _)| open == name) else {
-                return Err(format!("region `{name}` ends without a matching start"));
+                return Err(Error::check(format!("{location}: region `{name}` ends without a matching start")));
             };
             let (name, lines) = opened.remove(position);
             closed.insert(name, lines);
@@ -1022,7 +1092,7 @@ fn parse_regions(text: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
         }
     }
     match opened.first() {
-        Some((name, _)) => Err(format!("region `{name}` never ends")),
+        Some((name, _)) => Err(Error::check(format!("{location}: region `{name}` never ends"))),
         None => Ok(closed),
     }
 }
@@ -1031,29 +1101,6 @@ fn parse_regions(text: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
 fn marker<'o>(line: &'o str, keyword: &str) -> Option<&'o str> {
     let name = line.trim().strip_prefix("//")?.trim_start().strip_prefix(keyword)?.strip_prefix(':')?.trim();
     (!name.is_empty() && name.chars().all(is_region_character)).then_some(name)
-}
-
-/// Resolves `path:name` under `docs/examples` to the text of one region.
-fn region(repository: &Repository, reference: &str, context: &str) -> Result<String, Error> {
-    let (path_text, name) = reference.split_once(':').unwrap_or((reference, ""));
-    let path = repository.examples().join(path_text);
-    if !path.is_file() {
-        return Err(Error::check(format!("{context}: `{path_text}` does not exist under docs/examples")));
-    }
-    if name.is_empty() {
-        return Err(Error::check(format!(
-            "{context}: `{reference}` must name a region, because a whole Rust file carries its region markers",
-        )));
-    }
-    let found = regions(repository, &path)?;
-    match found.get(name) {
-        Some(lines) => Ok(lines.join("\n")),
-        None => {
-            let names = found.keys().cloned().collect::<Vec<_>>();
-            let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
-            Err(Error::check(format!("{context}: `{path_text}` has no region `{name}` (it has {names})")))
-        }
-    }
 }
 
 /// Concatenates source regions into one program that ends with a newline.
@@ -1073,22 +1120,14 @@ fn assemble(sources: &[String], mut region: impl FnMut(&str) -> Result<String, E
     Ok(program)
 }
 
-/// Returns the required features of the `[[example]]` target `target` of `ryft` in the JSON that `cargo metadata`
-/// prints.
-pub(crate) fn example_required_features(metadata: &str, target: &str) -> Result<Vec<String>, Error> {
-    example_targets(metadata, EXAMPLE_PACKAGE)?
-        .remove(target)
-        .ok_or_else(|| Error::check(format!("`{EXAMPLE_PACKAGE}` has no example target `{target}`")))
-}
-
 /// Returns the source of the `[[example]]` target `target` of `ryft`, as its manifest names it. A target with several
 /// files contributes only the file that holds `main`.
-fn example_source(repository: &Repository, target: &str, context: &str) -> Result<String, Error> {
+fn example_source(repository: &Repository, target: &str, location: &str) -> Result<String, Error> {
     let directory = repository.root().join("crates").join(EXAMPLE_PACKAGE);
     let path = directory.join("Cargo.toml");
     let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
     let manifest: toml::Table = toml::from_str(&text)
-        .map_err(|error| Error::check(format!("crates/{EXAMPLE_PACKAGE}/Cargo.toml is not valid TOML: {error}")))?;
+        .map_err(|error| Error::check(format!("`crates/{EXAMPLE_PACKAGE}/Cargo.toml` is not valid TOML: {error}")))?;
     let source = manifest
         .get("example")
         .and_then(toml::Value::as_array)
@@ -1097,10 +1136,66 @@ fn example_source(repository: &Repository, target: &str, context: &str) -> Resul
         .find(|example| example.get("name").and_then(toml::Value::as_str) == Some(target))
         .and_then(|example| example.get("path").and_then(toml::Value::as_str))
         .ok_or_else(|| {
-            Error::check(format!("{context}: `{EXAMPLE_PACKAGE}` declares no example target `{target}` with a `path`"))
+            Error::check(format!("{location}: `{EXAMPLE_PACKAGE}` declares no example target `{target}` with a `path`"))
         })?;
     let path = directory.join(source);
     std::fs::read_to_string(&path).map_err(Error::io(&path))
+}
+
+/// Returns whether `line` declares a `main` function at the top level of a program, including `pub fn main()`,
+/// `pub(crate) fn main()` and the `async fn main()` of an asynchronous runtime.
+fn declares_main(line: &str) -> bool {
+    let rest = line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+    let rest = rest.strip_prefix("async ").unwrap_or(rest);
+    rest.strip_prefix("fn ")
+        .and_then(|rest| rest.trim_start().strip_prefix("main"))
+        .is_some_and(|rest| rest.trim_start().starts_with('('))
+}
+
+/// Returns `(chapter, path, region)` for every include directive, where `path` is relative to `docs/examples` or
+/// starts with `generated/`.
+fn chapter_includes(repository: &Repository) -> Result<Vec<(String, String, Option<String>)>, Error> {
+    let examples = repository.examples();
+    let generated = repository.docs().join("generated");
+    let mut found = Vec::new();
+    for chapter in chapters(repository)? {
+        let location = format!("docs/src/{chapter}");
+        let chapter_path = repository.sources().join(&chapter);
+        let text = std::fs::read_to_string(&chapter_path).map_err(Error::io(&chapter_path))?;
+        for include in includes(&text, &location)? {
+            let target = normalize(&chapter_path.parent().unwrap().join(include.path()));
+            let region = include.region().map(str::to_string);
+            if let Ok(relative) = target.strip_prefix(&generated) {
+                found.push((chapter.clone(), format!("generated/{}", slash_path(relative)), region));
+            } else if let Ok(relative) = target.strip_prefix(&examples) {
+                found.push((chapter.clone(), slash_path(relative), region));
+            } else {
+                return Err(Error::check(format!(
+                    "{location}: include `{}` must point into `docs/examples` or `docs/generated`",
+                    include.path(),
+                )));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Describes where a README copy first differs from the program, or returns `None` when they agree up to line endings
+/// and final newlines.
+fn copy_difference(program: &str, copy: &str) -> Option<String> {
+    let program = program.replace("\r\n", "\n");
+    let copy = copy.replace("\r\n", "\n");
+    let (program, copy) = (program.trim_end_matches('\n'), copy.trim_end_matches('\n'));
+    if program == copy {
+        return None;
+    }
+    let (program_lines, copy_lines) = (program.split('\n').collect::<Vec<_>>(), copy.split('\n').collect::<Vec<_>>());
+    for (number, (expected, actual)) in program_lines.iter().zip(&copy_lines).enumerate() {
+        if expected != actual {
+            return Some(format!("at line {}\n    assembled: {expected}\n    copy: {actual}", number + 1));
+        }
+    }
+    Some(format!("in the line count ({} assembled, {} in the copy)", program_lines.len(), copy_lines.len()))
 }
 
 /// Returns the `[[example]]` targets of `package` in the JSON that `cargo metadata` prints, each with its required
@@ -1142,41 +1237,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Parses the options of one package in a dependency set.
-fn dependency_options(options: &toml::Value, context: &str) -> Result<DependencyOptions, Error> {
-    let Some(options) = options.as_table() else {
-        return Err(Error::check(format!("{context}: must be a table such as `{{ default-features = false }}`")));
-    };
-    let unknown = options
-        .keys()
-        .filter(|key| !matches!(key.as_str(), "default-features" | "features" | "version"))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        return Err(Error::check(format!("{context}: unsupported keys {}", unknown.join(", "))));
-    }
-    let default_features = match options.get("default-features") {
-        None => true,
-        Some(toml::Value::Boolean(value)) => *value,
-        Some(_) => return Err(Error::check(format!("{context}: `default-features` must be a boolean"))),
-    };
-    let mut features = Vec::new();
-    if let Some(value) = options.get("features") {
-        let invalid = || Error::check(format!("{context}: `features` must be an array of strings"));
-        for feature in value.as_array().ok_or_else(invalid)? {
-            features.push(feature.as_str().ok_or_else(invalid)?.to_string());
-        }
-    }
-
-    // A package outside the workspace, such as `tempfile`, comes from crates.io with a version requirement.
-    let version = match options.get("version") {
-        None => None,
-        Some(toml::Value::String(version)) => Some(version.clone()),
-        Some(_) => return Err(Error::check(format!("{context}: `version` must be a string"))),
-    };
-    Ok(DependencyOptions { default_features, features, version })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
@@ -1194,6 +1254,14 @@ pub(crate) mod tests {
         }
         let repository = Repository::new(directory.path().canonicalize().unwrap());
         (directory, repository)
+    }
+
+    /// Returns the message of a check failure.
+    pub(crate) fn message(result: Result<impl std::fmt::Debug, Error>) -> String {
+        match result {
+            Err(Error::Check { message }) => message,
+            other => panic!("expected a check failure, got {other:?}"),
+        }
     }
 
     const MODEL: &str = "\
@@ -1247,14 +1315,15 @@ ryft = { default-features = false, features = [\"xla\", \"triton\"] }
 id = \"example\"
 backend = \"reference\"
 sources = [\"example/main.rs:imports\", \"example/model.rs:imports\", \"example/model.rs:model\", \
-    \"example/main.rs:main\"]
+           \"example/main.rs:main\"]
 dependencies = \"reference\"
 group = \"host\"
 check = \"run\"
 shown-in = [\"chapter.md\"]
 ";
 
-    /// Returns the files of a small valid guide, with `cases` appended to the one valid case.
+    /// Returns the files of a small valid guide, with `cases` appended to the one valid case. The files are, in order,
+    /// `cases.toml`, the two example sources, `SUMMARY.md` and the one chapter.
     fn guide(cases: &str) -> Vec<(&'static str, String)> {
         vec![
             ("docs/examples/cases.toml", format!("{CASE}{cases}")),
@@ -1282,20 +1351,57 @@ shown-in = [\"chapter.md\"]
         (directory, repository, inventory)
     }
 
-    /// Returns the message of a check failure.
-    fn message(result: Result<impl std::fmt::Debug, Error>) -> String {
-        match result {
-            Err(Error::Check { message }) => message,
-            other => panic!("expected a check failure, got {other:?}"),
-        }
+    #[test]
+    fn test_group_from_name() {
+        assert_eq!(Group::from_name("host"), Some(Group::Host));
+        assert_eq!(Group::from_name("xla-cpu"), Some(Group::XlaCpu));
+        assert_eq!(Group::from_name("gpu"), None);
     }
 
     #[test]
     fn test_group_name() {
         assert_eq!(Group::Host.name(), "host");
         assert_eq!(Group::XlaCpu.name(), "xla-cpu");
-        assert_eq!(Group::from_name("xla-cpu"), Some(Group::XlaCpu));
-        assert_eq!(Group::from_name("gpu"), None);
+    }
+
+    #[test]
+    fn test_check_name() {
+        assert_eq!(Check::Run.name(), "run");
+        assert_eq!(Check::CheckOnly.name(), "check-only");
+        assert_eq!(
+            Check::ExpectedFailure { expected_error: "E0308".to_string(), passes_with: "a".to_string() }.name(),
+            "expected-failure",
+        );
+        assert_eq!(
+            Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true }.name(),
+            "environment-required",
+        );
+        assert_eq!(Check::Excerpt { of: "a".to_string() }.name(), "excerpt");
+        assert_eq!(Check::Pending { reason: "later".to_string() }.name(), "pending");
+    }
+
+    #[test]
+    fn test_check_is_built() {
+        assert!(Check::Run.is_built());
+        assert!(Check::CheckOnly.is_built());
+        assert!(Check::ExpectedFailure { expected_error: "E0308".to_string(), passes_with: "a".to_string() }.is_built());
+        assert!(Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true }.is_built());
+        assert!(!Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: false }.is_built());
+        assert!(!Check::Excerpt { of: "a".to_string() }.is_built());
+        assert!(!Check::Pending { reason: "later".to_string() }.is_built());
+    }
+
+    #[test]
+    fn test_doctest_belongs_to() {
+        let doctests = "\n[[doctests]]\npackage = \"ryft-core\"\nfeatures = [\"serde\"]\ngroup = \"host\"\n";
+        let (_directory, _repository, inventory) = load(&guide(doctests));
+        let inventory = inventory.unwrap();
+        let doctest = &inventory.doctests()[0];
+        assert_eq!(doctest.package(), "ryft-core");
+        assert_eq!(doctest.features(), ["serde"]);
+        assert!(doctest.default_features());
+        assert!(doctest.belongs_to(Group::Host));
+        assert!(!doctest.belongs_to(Group::XlaCpu));
     }
 
     #[test]
@@ -1304,9 +1410,10 @@ shown-in = [\"chapter.md\"]
         let inventory = inventory.unwrap();
         let case = &inventory.cases()[0];
         assert_eq!(case.id(), "example");
+        assert_eq!(case.backend(), Some("reference"));
         assert_eq!(
             case.program(),
-            "use std::fmt;\nuse ryft::Array;\n\nfn model() {}\n\nfn main() {\n    model();\n}\n"
+            "use std::fmt;\nuse ryft::Array;\n\nfn model() {}\n\nfn main() {\n    model();\n}\n",
         );
         assert_eq!(case.excerpt(), "fn main() {\n    model();\n}");
         assert_eq!(case.code_width(), GUIDE_CODE_WIDTH);
@@ -1317,58 +1424,177 @@ shown-in = [\"chapter.md\"]
     #[test]
     fn test_inventory_load_errors() {
         let duplicate = "[[cases]]\nid = \"example\"\nsources = [\"example/main.rs:main\"]\n\
-            dependencies = \"reference\"\n\
-                         group = \"host\"\ncheck = \"run\"\nshown-in = [\"chapter.md\"]\n";
+                         dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\nshown-in = [\"chapter.md\"]\n";
         assert_eq!(message(load(&guide(duplicate)).2), "case `example`: duplicate identifier");
 
+        // Each kind of check needs its own keys and rejects the keys of the other kinds.
         let record = |extra: &str| {
             format!(
-                "[[cases]]\nid = \"other\"\nsources = [\"example/main.rs:main\"]\nshown-in = [\"chapter.md\"]\n{extra}"
+                "[[cases]]\nid = \"other\"\nsources = [\"example/main.rs:main\"]\nshown-in = [\"chapter.md\"]\n{extra}",
             )
         };
-        let cases = [
-            ("dependencies = \"reference\"\ngroup = \"host\"\n", "case `other`: missing `check`"),
-            (
-                "dependencies = \"nope\"\ngroup = \"host\"\ncheck = \"run\"\n",
-                "case `other`: unknown dependency set `nope`",
+        assert_eq!(
+            message(load(&guide(&record("dependencies = \"reference\"\ngroup = \"host\"\n"))).2),
+            "case `other`: missing `check`",
+        );
+        assert_eq!(
+            message(load(&guide(&record("dependencies = \"nope\"\ngroup = \"host\"\ncheck = \"run\"\n"))).2),
+            "case `other`: unknown dependency set `nope`",
+        );
+        assert_eq!(
+            message(load(&guide(&record("dependencies = \"reference\"\ngroup = \"gpu\"\ncheck = \"run\"\n"))).2),
+            "case `other`: `group` must be `host` or `xla-cpu`",
+        );
+        assert_eq!(
+            message(load(&guide(&record("group = \"host\"\ncheck = \"run\"\n"))).2),
+            "case `other`: missing `dependencies`",
+        );
+        assert_eq!(
+            message(load(&guide(&record("dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"maybe\"\n"))).2),
+            "case `other`: `check` must be `run`, `check-only`, `expected-failure`, `environment-required`, `excerpt` \
+             or `pending`",
+        );
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"expected-failure\"\n\
+                     passes-with = \"example\"\n",
+                )))
+                .2,
             ),
-            (
-                "dependencies = \"reference\"\ngroup = \"gpu\"\ncheck = \"run\"\n",
-                "case `other`: `group` must be `host` or `xla-cpu`",
+            "case `other`: `check = \"expected-failure\"` needs `expected-error`",
+        );
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\nexpected-error = \"E0308\"\n",
+                )))
+                .2,
             ),
-            ("group = \"host\"\ncheck = \"run\"\n", "case `other`: missing `dependencies`"),
-            (
-                "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"maybe\"\n",
-                "case `other`: `check` must be `run`, `check-only`, `expected-failure`, `environment-required`, \
-                 `excerpt` or `pending`",
+            "case `other`: `expected-error` applies only to `check = \"expected-failure\"`",
+        );
+        assert_eq!(
+            message(
+                load(&guide(&record("dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"environment-required\"\n")))
+                    .2,
             ),
-            (
-                "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"expected-failure\"\n\
-                    passes-with = \"example\"\n",
-                "case `other`: `check = \"expected-failure\"` needs `expected-error`",
+            "case `other`: `check = \"environment-required\"` needs `environment`",
+        );
+        assert_eq!(
+            message(load(&guide(&record("check = \"pending\"\n"))).2),
+            "case `other`: `check = \"pending\"` needs `reason`",
+        );
+        assert_eq!(message(load(&guide(&record("check = \"excerpt\"\n"))).2), "case `other`: `check = \"excerpt\"` needs `of`");
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"check-only\"\nexpected-output = \"x.txt\"\n",
+                )))
+                .2,
             ),
-            (
-                "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\nexpected-error = \"E0308\"\n",
-                "case `other`: `expected-error` applies only to `check = \"expected-failure\"`",
+            "case `other`: `expected-output` applies only to `check = \"run\"`",
+        );
+
+        // A required text must say something, because the reports print it.
+        assert_eq!(
+            message(load(&guide(&record("check = \"pending\"\nreason = \" \"\n"))).2),
+            "case `other`: `reason` must not be empty",
+        );
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"environment-required\"\n\
+                     environment = \"\"\n",
+                )))
+                .2,
             ),
-            (
-                "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"environment-required\"\n",
-                "case `other`: `check = \"environment-required\"` needs `environment`",
+            "case `other`: `environment` must not be empty",
+        );
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"expected-failure\"\n\
+                     expected-error = \"\"\npasses-with = \"example\"\n",
+                )))
+                .2,
             ),
-            ("check = \"pending\"\n", "case `other`: `check = \"pending\"` needs `reason`"),
-            ("check = \"excerpt\"\n", "case `other`: `check = \"excerpt\"` needs `of`"),
-            (
-                "dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"check-only\"\nexpected-output = \"x.txt\"\n",
-                "case `other`: `expected-output` applies only to `check = \"run\"`",
+            "case `other`: `expected-error` must not be empty",
+        );
+
+        // The book compares the backend tab groups by name, so a misspelled backend would turn that check off.
+        assert_eq!(
+            message(
+                load(&guide(&record(
+                    "backend = \"XLA\"\ndependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\n",
+                )))
+                .2,
             ),
-        ];
-        for (extra, expected) in cases {
-            assert_eq!(message(load(&guide(&record(extra))).2), expected);
-        }
+            "case `other`: `backend` must be `reference` or `xla`",
+        );
 
         // Unknown keys are typos, not extensions.
         let unknown = "[[cases]]\nid = \"other\"\nsource = []\n";
         assert!(message(load(&guide(unknown)).2).contains("unknown field `source`"));
+
+        // A doctest run belongs to a group.
+        assert_eq!(
+            message(load(&guide("\n[[doctests]]\npackage = \"ryft-core\"\ngroup = \"gpu\"\n")).2),
+            "doctests of `ryft-core`: `group` must be `host` or `xla-cpu`",
+        );
+    }
+
+    #[test]
+    fn test_inventory_load_identifier_errors() {
+        let record = |identifier: &str| {
+            format!(
+                "[[cases]]\nid = \"{identifier}\"\nsources = [\"example/main.rs:main\"]\ndependencies = \"reference\"\n\
+                 group = \"host\"\ncheck = \"run\"\nshown-in = [\"chapter.md\"]\n",
+            )
+        };
+        assert_eq!(message(load(&guide("[[cases]]\ncheck = \"run\"\n")).2), "case `<missing id>`: missing `id`");
+        assert_eq!(
+            message(load(&guide(&record("../escape"))).2),
+            "case `../escape`: the identifier must start with a lowercase ASCII letter and hold only lowercase ASCII \
+             letters, digits and `-`, because it names a Cargo package and a directory",
+        );
+        assert_eq!(
+            message(load(&guide(&record("2-step"))).2),
+            "case `2-step`: the identifier must start with a lowercase ASCII letter and hold only lowercase ASCII \
+             letters, digits and `-`, because it names a Cargo package and a directory",
+        );
+        assert_eq!(
+            message(load(&guide(&record("Upper"))).2),
+            "case `Upper`: the identifier must start with a lowercase ASCII letter and hold only lowercase ASCII \
+             letters, digits and `-`, because it names a Cargo package and a directory",
+        );
+
+        // A consumer package named after one of its dependencies would depend on itself.
+        assert_eq!(
+            message(load(&guide(&record("ryft-optimizers"))).2),
+            "case `ryft-optimizers`: the identifier is the name of a package in a dependency set, and a consumer \
+             package cannot depend on a package with its own name",
+        );
+    }
+
+    #[test]
+    fn test_inventory_load_chapter_errors() {
+        // The book checks only the chapters of `SUMMARY.md`, so a case shown in an unlisted chapter is never compared.
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("shown-in = [\"chapter.md\"]", "shown-in = [\"unlisted.md\"]");
+        files.push(("docs/src/unlisted.md", CHAPTER.to_string()));
+        assert_eq!(
+            message(load(&files).2),
+            "case `example`: `unlisted.md` is not a chapter that `docs/src/SUMMARY.md` lists, so the book never checks \
+             it",
+        );
+
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("shown-in = [\"chapter.md\"]", "excerpted-in = [\"missing.md\"]");
+        assert_eq!(
+            message(load(&files).2),
+            "case `example`: `missing.md` is not a chapter that `docs/src/SUMMARY.md` lists, so the book never checks \
+             it",
+        );
     }
 
     #[test]
@@ -1393,12 +1619,27 @@ shown-in = [\"chapter.md\"]
         );
         assert_eq!(
             message(load(&guide(&case("[\"example/gone.rs:main\"]"))).2),
-            "case `other`: `example/gone.rs` does not exist under docs/examples",
+            "case `other`: `example/gone.rs` does not exist under `docs/examples`",
         );
         assert_eq!(
             message(load(&guide(&case("[\"example/main.rs\"]"))).2),
             "case `other`: `example/main.rs` must name a region, because a whole Rust file carries its region markers",
         );
+        assert_eq!(message(load(&guide(&case("[]"))).2), "case `other`: `sources` is empty");
+
+        // A file without markers lists no regions.
+        let mut files = guide(&case("[\"example/plain.rs:main\"]"));
+        files.push(("docs/examples/example/plain.rs", "fn main() {}\n".to_string()));
+        assert_eq!(message(load(&files).2), "case `other`: `example/plain.rs` has no region `main` (it has none)");
+
+        // An asynchronous `main` counts as the program's `main`.
+        let mut files = guide(&case("[\"example/asynchronous.rs:main\"]"));
+        files.push((
+            "docs/examples/example/asynchronous.rs",
+            "// ANCHOR: main\n#[tokio::main]\nasync fn main() {}\n// ANCHOR_END: main\n".to_string(),
+        ));
+        let (_directory, _repository, inventory) = load(&files);
+        assert_eq!(inventory.unwrap().cases()[1].program(), "#[tokio::main]\nasync fn main() {}\n");
     }
 
     #[test]
@@ -1429,22 +1670,22 @@ shown-in = [\"chapter.md\"]
         assert_eq!(
             message(load(&guide(&failure("broken"))).2),
             "case `broken`: `passes-with` must name a case that runs or type-checks, and `broken` is \
-                `expected-failure`",
+             `expected-failure`",
         );
     }
 
     #[test]
     fn test_inventory_load_excerpt() {
-        let excerpt = |region: &str| {
+        let excerpt = |region: &str, of: &str| {
             format!(
-                "[[cases]]\nid = \"part\"\nsources = [\"{region}\"]\ncheck = \"excerpt\"\nof = \"example\"\n\
+                "[[cases]]\nid = \"part\"\nsources = [\"{region}\"]\ncheck = \"excerpt\"\nof = \"{of}\"\n\
                  excerpted-in = [\"chapter.md\"]\n",
             )
         };
-        let (_directory, _repository, inventory) = load(&guide(&excerpt("example/model.rs:model")));
+        let (_directory, _repository, inventory) = load(&guide(&excerpt("example/model.rs:model", "example")));
         assert_eq!(inventory.unwrap().cases()[1].check(), &Check::Excerpt { of: "example".to_string() });
 
-        let mut files = guide(&excerpt("example/other.rs:part"));
+        let mut files = guide(&excerpt("example/other.rs:part", "example"));
         files.push((
             "docs/examples/example/other.rs",
             "// ANCHOR: part\nfn other() {}\n// ANCHOR_END: part\n".to_string(),
@@ -1452,7 +1693,19 @@ shown-in = [\"chapter.md\"]
         assert_eq!(
             message(load(&files).2),
             "case `part`: the excerpt does not occur in the assembled program of `example`. It starts with `fn \
-                other() {}`",
+             other() {}`",
+        );
+
+        // An excerpt names a program that a check builds.
+        assert_eq!(
+            message(load(&guide(&excerpt("example/model.rs:model", "nobody"))).2),
+            "case `part`: `of` names no case `nobody`",
+        );
+        let pending = "[[cases]]\nid = \"later\"\nsources = [\"example/main.rs:main\"]\ncheck = \"pending\"\n\
+                       reason = \"needs a GPU job\"\nshown-in = [\"chapter.md\"]\n";
+        assert_eq!(
+            message(load(&guide(&format!("{pending}{}", excerpt("example/main.rs:main", "later")))).2),
+            "case `part`: `of` must name a checked program, and `later` is `pending`",
         );
     }
 
@@ -1464,6 +1717,7 @@ shown-in = [\"chapter.md\"]
         let case = &inventory.cases()[1];
         assert_eq!(case.example_target(), Some("demo"));
         assert_eq!(case.program(), "//! Demo.\n\nfn main() {\n    demo();\n}\n");
+        assert_eq!(case.excerpt(), "//! Demo.\n\nfn main() {\n    demo();\n}");
         assert_eq!(case.dependencies(), None);
         assert_eq!(inventory.cases()[0].example_target(), None);
 
@@ -1475,39 +1729,49 @@ shown-in = [\"chapter.md\"]
         let (_directory, _repository, inventory) = load(&files);
         assert_eq!(inventory.unwrap().cases()[2].check(), &Check::Excerpt { of: "example-demo".to_string() });
 
-        let cases = [
-            (
-                target.replace("check", "dependencies = \"reference\"\ncheck"),
-                "case `example-demo`: `dependencies` does not apply to an example target, which builds with the \
-                 manifest of `ryft`",
+        assert_eq!(
+            message(load(&guide_with_example(&target.replace("check", "dependencies = \"reference\"\ncheck"))).2),
+            "case `example-demo`: `dependencies` does not apply to an example target, which builds with the manifest \
+             of `ryft`",
+        );
+        assert_eq!(
+            message(load(&guide_with_example(&target.replace("\"run\"", "\"check-only\"\nlibrary = true"))).2),
+            "case `example-demo`: `library` does not apply to an example target",
+        );
+        assert_eq!(
+            message(
+                load(&guide_with_example(
+                    &target.replace("\"run\"", "\"expected-failure\"\nexpected-error = \"E0308\"\npasses-with = \"example\""),
+                ))
+                .2,
             ),
-            (
-                target.replace("\"run\"", "\"check-only\"\nlibrary = true"),
-                "case `example-demo`: `library` does not apply to an example target",
+            "case `example-demo`: an example target cannot be an expected failure",
+        );
+        assert_eq!(
+            message(load(&guide_with_example(&target.replace("\"demo\"", "\"gone\""))).2),
+            "case `example-demo`: `ryft` declares no example target `gone` with a `path`",
+        );
+        assert_eq!(
+            message(load(&guide_with_example(&target.replace("example = \"demo\"\n", "dependencies = \"reference\"\n"))).2),
+            "case `example-demo`: missing `sources`, `markdown` or `example`",
+        );
+
+        // A guide snippet that names an example target would count as covering it without building it.
+        assert_eq!(
+            message(
+                load(&guide_with_example(
+                    &target.replace("example = \"demo\"\n", "example = \"demo\"\nsources = [\"example/main.rs:main\"]\n"),
+                ))
+                .2,
             ),
-            (
-                target
-                    .replace("\"run\"", "\"expected-failure\"\nexpected-error = \"E0308\"\npasses-with = \"example\""),
-                "case `example-demo`: an example target cannot be an expected failure",
-            ),
-            (
-                target.replace("\"demo\"", "\"gone\""),
-                "case `example-demo`: `ryft` declares no example target `gone` with a `path`",
-            ),
-            (
-                target.replace("example = \"demo\"\n", "dependencies = \"reference\"\n"),
-                "case `example-demo`: missing `sources`, `markdown` or `example`",
-            ),
-        ];
-        for (record, expected) in cases {
-            assert_eq!(message(load(&guide_with_example(&record)).2), expected);
-        }
+            "case `example-demo`: has more than one of `sources`, `markdown` and `example`, and needs one of them",
+        );
     }
 
     #[test]
     fn test_inventory_load_library() {
         let readme = "# Crate\n\n## Library\n\n```rust\npub fn one() -> u32 {\n    1\n}\n```\n\n## Program\n\n\
-                      ```rust\nfn main() {}\n```\n";
+                      ```rust\nfn main() {}\n```\n\n## Public Program\n\n```rust\npub fn main() {}\n```\n";
         let record = |heading: &str, check: &str| {
             format!(
                 "[[cases]]\nid = \"library\"\n\
@@ -1527,8 +1791,12 @@ shown-in = [\"chapter.md\"]
             "case `library`: the library has 1 `main` functions and needs none",
         );
         assert_eq!(
+            message(load_record(record("Public Program", "check-only")).2),
+            "case `library`: the library has 1 `main` functions and needs none",
+        );
+        assert_eq!(
             message(load_record(record("Library", "run")).2),
-            "case `library`: `library` applies only to `check-only` and `environment-required`",
+            "case `library`: `library` applies only to `check = \"check-only\"` and `check = \"environment-required\"`",
         );
     }
 
@@ -1555,12 +1823,14 @@ shown-in = [\"chapter.md\"]
         );
         assert_eq!(
             message(
-                load_record(
-                    "check = \"run\"\nexpected-output = \"example/output.txt\"\nexpected-output-text = \"hi\"\n"
-                )
-                .2
+                load_record("check = \"run\"\nexpected-output = \"example/output.txt\"\nexpected-output-text = \"hi\"\n")
+                    .2,
             ),
             "case `readme`: has both `expected-output` and `expected-output-text`, and may have one of them",
+        );
+        assert_eq!(
+            message(load_record("check = \"run\"\nexpected-output = \"example/missing.txt\"\n").2),
+            "case `readme`: expected output `example/missing.txt` does not exist",
         );
     }
 
@@ -1590,16 +1860,68 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
-    fn test_inventory_pending() {
-        let pending = "[[cases]]\nid = \"later\"\n\
-            markdown = { path = \"README.md\", heading = \"Example\", index = 1 }\n\
-                       check = \"pending\"\nreason = \"needs a GPU job\"\n";
-        let mut files = guide(pending);
-        files.push(("README.md", "# Example\n\n```rust\nlet x = 1;\n```\n".to_string()));
+    fn test_inventory_load_markdown_source() {
+        let readme = "# Crate\n\n## Example\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let markdown = "[[cases]]\nid = \"readme\"\nowner = \"crate-a\"\n\
+                        markdown = { path = \"crates/a/README.md\", heading = \"Example\", index = 1 }\n\
+                        dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\n";
+        let mut files = guide(markdown);
+        files.push(("crates/a/README.md", readme.to_string()));
         let (_directory, _repository, inventory) = load(&files);
         let inventory = inventory.unwrap();
-        assert_eq!(inventory.pending().iter().map(|case| case.id()).collect::<Vec<_>>(), ["later"]);
-        assert_eq!(inventory.cases()[1].check(), &Check::Pending { reason: "needs a GPU job".to_string() });
+        let case = &inventory.cases()[1];
+        assert_eq!(case.program(), "fn main() {\n    println!(\"hi\");\n}\n");
+        assert_eq!(case.excerpt(), "fn main() {\n    println!(\"hi\");\n}");
+        assert_eq!(case.code_width(), WORKSPACE_CODE_WIDTH);
+
+        let mut files = guide(&markdown.replace("index = 1", "index = 2"));
+        files.push(("crates/a/README.md", readme.to_string()));
+        assert_eq!(
+            message(load(&files).2),
+            "case `readme`: `crates/a/README.md` has 1 Rust blocks under the heading `Example`, so there is no block 2",
+        );
+        let mut files = guide(&markdown.replace("\"Example\"", "\"Usage\""));
+        files.push(("crates/a/README.md", readme.to_string()));
+        assert_eq!(message(load(&files).2), "case `readme`: `crates/a/README.md` has no heading `Usage`");
+        let mut files = guide(markdown);
+        files.push(("crates/a/README.md", format!("{readme}\n## Example\n")));
+        assert_eq!(
+            message(load(&files).2),
+            "case `readme`: `crates/a/README.md` has 2 headings `Example`, so the block is ambiguous",
+        );
+        assert_eq!(message(load(&guide(markdown)).2), "case `readme`: `crates/a/README.md` does not exist");
+    }
+
+    #[test]
+    fn test_inventory_load_dependency_set_errors() {
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { path = \"../optimizers\" }");
+        assert_eq!(message(load(&files).2), "dependency set `reference`: `ryft-optimizers`: unsupported keys path");
+
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { default-features = \"no\" }");
+        assert_eq!(
+            message(load(&files).2),
+            "dependency set `reference`: `ryft-optimizers`: `default-features` must be a boolean",
+        );
+
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { features = [1] }");
+        assert_eq!(
+            message(load(&files).2),
+            "dependency set `reference`: `ryft-optimizers`: `features` must be an array of strings",
+        );
+
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = 1");
+        assert_eq!(
+            message(load(&files).2),
+            "dependency set `reference`: `ryft-optimizers`: must be a table such as `{ default-features = false }`",
+        );
+
+        let mut files = guide("");
+        files[0].1 = format!("[dependency-sets]\nbroken = 1\n\n{}", files[0].1);
+        assert_eq!(message(load(&files).2), "dependency set `broken`: must be a table of packages");
     }
 
     #[test]
@@ -1609,6 +1931,19 @@ shown-in = [\"chapter.md\"]
         assert_eq!(inventory.select(&[]).unwrap().len(), 1);
         assert_eq!(inventory.select(&["example".to_string()]).unwrap()[0].id(), "example");
         assert_eq!(message(inventory.select(&["b".to_string(), "a".to_string()])), "no case named a, b");
+    }
+
+    #[test]
+    fn test_inventory_pending() {
+        let pending = "[[cases]]\nid = \"later\"\n\
+                       markdown = { path = \"README.md\", heading = \"Example\", index = 1 }\n\
+                       check = \"pending\"\nreason = \"needs a GPU job\"\n";
+        let mut files = guide(pending);
+        files.push(("README.md", "# Example\n\n```rust\nlet x = 1;\n```\n".to_string()));
+        let (_directory, _repository, inventory) = load(&files);
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.pending().iter().map(|case| case.id()).collect::<Vec<_>>(), ["later"]);
+        assert_eq!(inventory.cases()[1].check(), &Check::Pending { reason: "needs a GPU job".to_string() });
     }
 
     #[test]
@@ -1626,7 +1961,7 @@ shown-in = [\"chapter.md\"]
         assert_eq!(
             inventory.dependency_entries(&inventory.cases()[1], source).unwrap(),
             "[dependencies.ryft]\npath = \"/checkout/ryft\"\ndefault-features = false\n\
-                features = [\"xla\", \"triton\"]\n",
+             features = [\"xla\", \"triton\"]\n",
         );
     }
 
@@ -1647,18 +1982,11 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
-    fn test_inventory_dependency_set_errors() {
-        let mut files = guide("");
-        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { path = \"../optimizers\" }");
-        assert_eq!(message(load(&files).2), "dependency set `reference`: `ryft-optimizers`: unsupported keys path");
-    }
-
-    #[test]
     fn test_inventory_validate_includes() {
         let (_directory, repository, inventory) = load(&guide(""));
         inventory.unwrap().validate_includes(&repository).unwrap();
 
-        // The Stage 0 break: an include names a region that does not exist.
+        // An include that names a missing region fails before mdBook renders it as an empty block.
         let mut files = guide("");
         files[4].1 = files[4].1.replace("model.rs:model", "model.rs:modle");
         let (_directory, repository, inventory) = load(&files);
@@ -1667,13 +1995,13 @@ shown-in = [\"chapter.md\"]
             "docs/src/chapter.md: `example/model.rs` has no region `modle` (it has imports, model)",
         );
 
-        // The Stage 0 break: an include names a file that does not exist.
+        // An include of a missing file fails.
         let mut files = guide("");
         files[4].1.push_str("\n```text\n{{#include ../examples/example/missing.txt}}\n```\n");
         let (_directory, repository, inventory) = load(&files);
         assert_eq!(
             message(inventory.unwrap().validate_includes(&repository)),
-            "docs/src/chapter.md: included file `example/missing.txt` does not exist under docs/examples",
+            "docs/src/chapter.md: included file `example/missing.txt` does not exist under `docs/examples`",
         );
 
         // Generated dependency entries must name a case.
@@ -1682,16 +2010,26 @@ shown-in = [\"chapter.md\"]
         let (_directory, repository, inventory) = load(&files);
         assert_eq!(
             message(inventory.unwrap().validate_includes(&repository)),
-            "docs/src/chapter.md: include of `generated/other.toml` names no case in cases.toml",
+            "docs/src/chapter.md: include of `generated/other.toml` names no case in `cases.toml`",
         );
 
-        // An include outside docs/examples and docs/generated is rejected.
+        // An include outside `docs/examples` and `docs/generated` is rejected.
         let mut files = guide("");
         files[4].1.push_str("{{#include ../../README.md}}\n");
         let (_directory, repository, inventory) = load(&files);
         assert_eq!(
             message(inventory.unwrap().validate_includes(&repository)),
-            "chapter.md: include `../../README.md` must point into docs/examples or docs/generated",
+            "docs/src/chapter.md: include `../../README.md` must point into `docs/examples` or `docs/generated`",
+        );
+
+        // A line range escapes the region checks, so it is rejected.
+        let mut files = guide("");
+        files[4].1.push_str("{{#include ../examples/example/main.rs:2:4}}\n");
+        let (_directory, repository, inventory) = load(&files);
+        assert_eq!(
+            message(inventory.unwrap().validate_includes(&repository)),
+            "docs/src/chapter.md: `{{#include ../examples/example/main.rs:2:4}}` is not supported, because the guide \
+             includes only whole files and named regions",
         );
     }
 
@@ -1716,63 +2054,29 @@ shown-in = [\"chapter.md\"]
         };
         let program = "use std::fmt;\nuse ryft::Array;\n\nfn model() {}\n\nfn main() {\n    model();\n}\n";
         let mut files = guide("");
-        files[0]
-            .1
-            .push_str("copies = [{ path = \"crates/a/README.md\", heading = \"Example\", index = 1 }]\n");
+        files[0].1.push_str("copies = [{ path = \"crates/a/README.md\", heading = \"Example\", index = 1 }]\n");
         files.push(("crates/a/README.md", copy(program)));
         let (_directory, repository, inventory) = load(&files);
         let inventory = inventory.unwrap();
-        inventory.validate_copies(&repository).unwrap();
-        assert_eq!(inventory.synchronize_copies(&repository).unwrap(), Vec::<String>::new());
+        inventory.validate_copies(&repository, false).unwrap();
+        assert_eq!(inventory.validate_copies(&repository, true).unwrap(), Vec::<String>::new());
 
         // Line endings and a missing final newline are not differences.
         let readme = repository.root().join("crates/a/README.md");
         std::fs::write(&readme, copy(program).replace('\n', "\r\n")).unwrap();
-        inventory.validate_copies(&repository).unwrap();
+        inventory.validate_copies(&repository, false).unwrap();
 
         // A stale copy fails and `sync` rewrites it in place, leaving the rest of the file alone.
         std::fs::write(&readme, copy(&program.replace("model();", "other();"))).unwrap();
         assert_eq!(
-            message(inventory.validate_copies(&repository)),
+            message(inventory.validate_copies(&repository, false)),
             "case `example`: the Rust block 1 under `Example` in `crates/a/README.md` differs from the assembled \
-             program at line 7\n    assembled:     model();\n    copy:     other();. Run `ryft-docs sync` to \
-             rewrite it",
+             program, so run `ryft-docs sync` to rewrite it. The first difference is at line 7\n    assembled:     \
+             model();\n    copy:     other();",
         );
-        assert_eq!(inventory.synchronize_copies(&repository).unwrap(), ["crates/a/README.md"]);
+        assert_eq!(inventory.validate_copies(&repository, true).unwrap(), ["crates/a/README.md"]);
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), copy(program));
-        inventory.validate_copies(&repository).unwrap();
-    }
-
-    #[test]
-    fn test_inventory_load_markdown_source() {
-        let readme = "# Crate\n\n## Example\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
-        let markdown = "[[cases]]\nid = \"readme\"\nowner = \"crate-a\"\n\
-                        markdown = { path = \"crates/a/README.md\", heading = \"Example\", index = 1 }\n\
-                        dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\n";
-        let mut files = guide(markdown);
-        files.push(("crates/a/README.md", readme.to_string()));
-        let (_directory, _repository, inventory) = load(&files);
-        let inventory = inventory.unwrap();
-        let case = &inventory.cases()[1];
-        assert_eq!(case.program(), "fn main() {\n    println!(\"hi\");\n}\n");
-        assert_eq!(case.code_width(), WORKSPACE_CODE_WIDTH);
-
-        let mut files = guide(&markdown.replace("index = 1", "index = 2"));
-        files.push(("crates/a/README.md", readme.to_string()));
-        assert_eq!(
-            message(load(&files).2),
-            "case `readme`: `crates/a/README.md` has 1 Rust blocks under the heading `Example`, so there is no block 2",
-        );
-        let mut files = guide(&markdown.replace("\"Example\"", "\"Usage\""));
-        files.push(("crates/a/README.md", readme.to_string()));
-        assert_eq!(message(load(&files).2), "case `readme`: `crates/a/README.md` has no heading `Usage`");
-        let mut files = guide(markdown);
-        files.push(("crates/a/README.md", format!("{readme}\n## Example\n")));
-        assert_eq!(
-            message(load(&files).2),
-            "case `readme`: `crates/a/README.md` has 2 headings `Example`, so the block is ambiguous",
-        );
-        assert_eq!(message(load(&guide(markdown)).2), "case `readme`: `crates/a/README.md` does not exist");
+        inventory.validate_copies(&repository, false).unwrap();
     }
 
     #[test]
@@ -1782,8 +2086,8 @@ shown-in = [\"chapter.md\"]
         let claim = |index: usize, heading: &str| {
             format!(
                 "[[cases]]\nid = \"readme-{index}\"\n\
-                    markdown = {{ path = \"crates/a/README.md\", heading = \"{heading}\", \
-                 index = 1 }}\ncheck = \"pending\"\nreason = \"later\"\n",
+                 markdown = {{ path = \"crates/a/README.md\", heading = \"{heading}\", index = 1 }}\n\
+                 check = \"pending\"\nreason = \"later\"\n",
             )
         };
         let readmes = "\n[[readmes]]\npath = \"crates/a/README.md\"\n";
@@ -1800,7 +2104,7 @@ shown-in = [\"chapter.md\"]
         let (_directory, repository, inventory) = load(&files);
         assert_eq!(
             message(inventory.unwrap().validate_readmes(&repository)),
-            "crates/a/README.md: the Rust block at line 11 under `More` is not registered in cases.toml. Give it a \
+            "crates/a/README.md: the Rust block at line 11 under `More` is not registered in `cases.toml`. Give it a \
              case with `markdown` or list it in the `copies` of the case it copies",
         );
 
@@ -1811,16 +2115,16 @@ shown-in = [\"chapter.md\"]
         assert_eq!(
             message(inventory.unwrap().validate_readmes(&repository)),
             "crates/a/README.md: the Rust block at line 11 under `More` is claimed by several cases (readme-2, \
-                readme-3)",
+             readme-3)",
         );
 
         // A README listed twice or missing is an inventory error.
         let mut files = guide(&format!("{readmes}{readmes}"));
         files.push(("crates/a/README.md", readme.to_string()));
-        assert_eq!(message(load(&files).2), "cases.toml lists the README `crates/a/README.md` twice");
+        assert_eq!(message(load(&files).2), "`cases.toml` lists the README `crates/a/README.md` twice");
         assert_eq!(
             message(load(&guide(readmes)).2),
-            "cases.toml lists the README `crates/a/README.md`, which does not exist",
+            "`cases.toml` lists the README `crates/a/README.md`, which does not exist",
         );
     }
 
@@ -1839,6 +2143,14 @@ shown-in = [\"chapter.md\"]
             message(inventory.validate_owners(&packages)),
             "case `example`: owner `ryft-nope` is neither a workspace package nor `guide`",
         );
+
+        // A doctest package must be a workspace package, even when a selected case skips the doctests.
+        let (_directory, _repository, inventory) =
+            load(&guide("\n[[doctests]]\npackage = \"ryft-nope\"\ngroup = \"host\"\n"));
+        assert_eq!(
+            message(inventory.unwrap().validate_owners(&packages)),
+            "doctests: `ryft-nope` is not a workspace package",
+        );
     }
 
     #[test]
@@ -1856,7 +2168,13 @@ shown-in = [\"chapter.md\"]
             [("kernels_cutile".to_string(), vec!["cutile".to_string()]), ("models_import".to_string(), vec![])],
         );
 
-        let mut files = guide("");
+        let extra = |identifier: &str| {
+            format!(
+                "[[cases]]\nid = \"{identifier}\"\nsources = [\"example/main.rs:main\"]\ndependencies = \"reference\"\n\
+                 group = \"host\"\ncheck = \"run\"\nshown-in = [\"chapter.md\"]\n",
+            )
+        };
+        let mut files = guide(&format!("{}{}", extra("second"), extra("third")));
         files[0].1 = format!("require-example-targets = true\n\n{}", files[0].1);
         let (_directory, _repository, inventory) = load(&files);
         let mut inventory = inventory.unwrap();
@@ -1865,17 +2183,36 @@ shown-in = [\"chapter.md\"]
             message(inventory.validate_example_targets(metadata)),
             "example target `kernels_cutile` of `ryft` has no case with `example = \"kernels_cutile\"`",
         );
-        let mut covered = inventory.cases[0].clone();
-        inventory.cases[0].example = Some("kernels_cutile".to_string());
-        covered.example = Some("models_import".to_string());
-        inventory.cases.push(covered.clone());
+        inventory.cases[0].source = ProgramSource::Example("kernels_cutile".to_string());
+        inventory.cases[1].source = ProgramSource::Example("models_import".to_string());
         inventory.validate_example_targets(metadata).unwrap();
-        covered.example = Some("gone".to_string());
-        inventory.cases.push(covered);
+        inventory.cases[2].source = ProgramSource::Example("gone".to_string());
         assert_eq!(
             message(inventory.validate_example_targets(metadata)),
-            "case `example`: `ryft` has no example target `gone`",
+            "case `third`: `ryft` has no example target `gone`",
         );
+    }
+
+    #[test]
+    fn test_contains_lines() {
+        let program = "fn a() {\n    one();\n    two();\n}\n";
+        assert!(contains_lines(program, &["    one();", "    two();"]));
+        assert!(contains_lines(program, &[]));
+        assert!(!contains_lines(program, &["one();"]));
+        assert!(!contains_lines(program, &["    two();", "    one();"]));
+    }
+
+    #[test]
+    fn test_chapters() {
+        let (_directory, repository) = repository(&[
+            ("docs/src/SUMMARY.md", "# Summary\n\n[Introduction](index.md)\n- [XOR](training/xor.md)\n"),
+            ("docs/src/index.md", "# Introduction\n"),
+            ("docs/src/training/xor.md", "# XOR\n"),
+        ]);
+        assert_eq!(chapters(&repository).unwrap(), ["index.md", "training/xor.md"]);
+
+        std::fs::remove_file(repository.sources().join("training/xor.md")).unwrap();
+        assert_eq!(message(chapters(&repository)), "`SUMMARY.md` lists `training/xor.md`, which does not exist");
     }
 
     #[test]
@@ -1888,24 +2225,7 @@ shown-in = [\"chapter.md\"]
         assert_eq!(example_required_features(metadata, "models_mlp").unwrap(), Vec::<String>::new());
         assert_eq!(
             message(example_required_features(metadata, "elsewhere")),
-            "`ryft` has no example target `elsewhere`"
-        );
-    }
-
-    #[test]
-    fn test_inventory_doctests() {
-        let doctests = "\n[[doctests]]\npackage = \"ryft-core\"\nfeatures = [\"serde\"]\ngroup = \"host\"\n";
-        let (_directory, _repository, inventory) = load(&guide(doctests));
-        let inventory = inventory.unwrap();
-        let doctest = &inventory.doctests()[0];
-        assert_eq!(doctest.package(), "ryft-core");
-        assert_eq!(doctest.features(), ["serde"]);
-        assert!(doctest.default_features());
-        assert!(doctest.belongs_to(Group::Host));
-        assert!(!doctest.belongs_to(Group::XlaCpu));
-        assert_eq!(
-            message(load(&guide(&doctests.replace("\"host\"", "\"gpu\""))).2),
-            "doctests of `ryft-core`: `group` must be `host` or `xla-cpu`",
+            "`ryft` has no example target `elsewhere`",
         );
     }
 
@@ -1913,25 +2233,26 @@ shown-in = [\"chapter.md\"]
     fn test_parse_regions() {
         let regions = parse_regions(
             "// ANCHOR: outer\nfn a() {}\n    // ANCHOR: inner\nfn b() {}\n// ANCHOR_END: inner\n\
-                // ANCHOR_END: outer\n",
+             // ANCHOR_END: outer\n",
+            "a.rs",
         )
         .unwrap();
         assert_eq!(regions["outer"], ["fn a() {}", "fn b() {}"]);
         assert_eq!(regions["inner"], ["fn b() {}"]);
 
-        // The Stage 0 break: a region that never ends.
-        assert_eq!(parse_regions("// ANCHOR: a\nfn a() {}\n").err(), Some("region `a` never ends".to_string()));
+        // A region that never ends, ends without a start or starts twice fails.
+        assert_eq!(message(parse_regions("// ANCHOR: a\nfn a() {}\n", "a.rs")), "a.rs: region `a` never ends");
         assert_eq!(
-            parse_regions("// ANCHOR_END: a\n").err(),
-            Some("region `a` ends without a matching start".to_string()),
+            message(parse_regions("// ANCHOR_END: a\n", "a.rs")),
+            "a.rs: region `a` ends without a matching start",
         );
         assert_eq!(
-            parse_regions("// ANCHOR: a\n// ANCHOR_END: a\n// ANCHOR: a\n// ANCHOR_END: a\n").err(),
-            Some("region `a` starts more than once".to_string()),
+            message(parse_regions("// ANCHOR: a\n// ANCHOR_END: a\n// ANCHOR: a\n// ANCHOR_END: a\n", "a.rs")),
+            "a.rs: region `a` starts more than once",
         );
 
         // Text that only resembles a marker stays in the region.
-        let regions = parse_regions("// ANCHOR: a\n// ANCHOR a\n// ANCHORS: b\n// ANCHOR_END: a\n").unwrap();
+        let regions = parse_regions("// ANCHOR: a\n// ANCHOR a\n// ANCHORS: b\n// ANCHOR_END: a\n", "a.rs").unwrap();
         assert_eq!(regions["a"], ["// ANCHOR a", "// ANCHORS: b"]);
     }
 
@@ -1943,17 +2264,22 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
-    fn test_contains_lines() {
-        let program = "fn a() {\n    one();\n    two();\n}\n";
-        assert!(contains_lines(program, &["    one();", "    two();"]));
-        assert!(!contains_lines(program, &["one();"]));
-        assert!(!contains_lines(program, &["    two();", "    one();"]));
+    fn test_declares_main() {
+        assert!(declares_main("fn main() {"));
+        assert!(declares_main("fn main () {"));
+        assert!(declares_main("pub fn main() {"));
+        assert!(declares_main("pub(crate) fn main() {"));
+        assert!(declares_main("async fn main() {"));
+        assert!(declares_main("pub async fn main() -> Result<(), Error> {"));
+        assert!(!declares_main("fn mainly() {"));
+        assert!(!declares_main("    fn main() {"));
+        assert!(!declares_main("// fn main() {"));
     }
 
     #[test]
     fn test_copy_difference() {
         assert_eq!(copy_difference("a\nb\n", "a\r\nb"), None);
-        assert_eq!(copy_difference("a\nb\n", "a\nc\n"), Some("line 2\n    assembled: b\n    copy: c".to_string()));
-        assert_eq!(copy_difference("a\nb\n", "a\n"), Some("its line count (2 assembled, 1 in the copy)".to_string()));
+        assert_eq!(copy_difference("a\nb\n", "a\nc\n"), Some("at line 2\n    assembled: b\n    copy: c".to_string()));
+        assert_eq!(copy_difference("a\nb\n", "a\n"), Some("in the line count (2 assembled, 1 in the copy)".to_string()));
     }
 }

@@ -36,7 +36,7 @@ fn run_writer(directory: &Path, writer: u8) {
         fs::create_dir(directory.join("joined")).unwrap();
     }
 
-    // Neither writer may replace the record until both have observed the same bytes and verified contention.
+    // Keep the handle open through both replacements. Each writer must observe the other holding this same lock.
     let lock = File::options().write(true).open(&sibling).unwrap();
     for holder in [0, 1] {
         let held = directory.join(format!("held-{holder}"));
@@ -51,7 +51,11 @@ fn run_writer(directory: &Path, writer: u8) {
             lock.unlock().unwrap();
         } else {
             wait_for(&held);
-            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+            match lock.try_lock() {
+                Ok(()) => panic!("both writers acquired {}", sibling.display()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => panic!("cannot lock {}: {error}", sibling.display()),
+            }
             assert_eq!(fs::read(&record).unwrap(), expected);
             fs::create_dir(blocked).unwrap();
         }
@@ -73,6 +77,7 @@ fn run_writer(directory: &Path, writer: u8) {
                 wait_for(&won);
             }
         }
+
         assert_eq!(fs::read(&record).unwrap(), expected);
         assert_eq!(fs::metadata(&sibling).unwrap().len(), 0);
         assert!(!pending.try_exists().unwrap());
@@ -83,14 +88,18 @@ fn run_writer(directory: &Path, writer: u8) {
 fn test_local_file_system_compare_and_swap_across_processes() {
     let directory = tempfile::tempdir().unwrap();
     let run = directory.path().join("run");
-    let mut peer = Command::new(env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "test_local_file_system_compare_and_swap_shared"])
-        .env("RYFT_LOCK_DIRECTORY", &run)
-        .env("RYFT_LOCK_WRITER", "1")
-        .spawn()
-        .unwrap();
-    run_writer(&run, 0);
-    assert!(peer.wait().unwrap().success());
+
+    // Reap the peer before removing its directory, even when the local writer panics.
+    thread::scope(|scope| {
+        scope.spawn(|| run_writer(&run, 0));
+        let peer = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "test_local_file_system_compare_and_swap_shared"])
+            .env("RYFT_LOCK_DIRECTORY", &run)
+            .env("RYFT_LOCK_WRITER", "1")
+            .output()
+            .unwrap();
+        assert!(peer.status.success(), "{peer:?}");
+    });
 }
 
 #[test]

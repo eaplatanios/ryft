@@ -93,7 +93,8 @@ comments by hand, so that no block scrolls sideways. Keep diagrams and dependenc
 programs, open each step with a short comment that starts with what the step does (e.g., "Create a session, which
 ..."), separate steps with a blank line and leave one before the final `Ok(())`. Explain every Ryft object where a
 program first creates it. Split a chain that rustfmt would break awkwardly into two statements. Offer backend choices
-as a tab group. [`docs/tools/USAGE.md`](../docs/tools/USAGE.md) gives the commands, and its checks enforce both limits.
+as a tab group. [`crates/ryft-docs/README.md`](../crates/ryft-docs/README.md) gives the commands, and its checks enforce
+both limits.
 
 ## Rustdoc
 

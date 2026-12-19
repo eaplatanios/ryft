@@ -130,7 +130,11 @@ fn profile_load(
         let reader = result.mesh().devices()[0].process_index();
         println!("process={index} reader={reader} collective={collective} uploads={uploads:?} downloads={downloads:?}");
         assert_eq!(uploads.bytes, expected.len() as u64);
-        assert_eq!(downloads.bytes, if collective { 0 } else { expected.len() as u64 });
+        if collective {
+            assert_eq!(downloads, CopyTotals::default());
+        } else {
+            assert_eq!(downloads.bytes, expected.len() as u64);
+        }
     }
 
     assert_eq!(result.mesh(), handler.mesh());

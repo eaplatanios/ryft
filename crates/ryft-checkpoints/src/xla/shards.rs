@@ -1,4 +1,6 @@
-//! Assigns slices to writers and streams tiles from the local devices of each [`XlaArrayHandler`].
+//! Assigns slices to writers and streams tiles from devices or retained host copies. A writer sends each tile directly
+//! to the format when the storage layout allows it. Otherwise, writers share temporary tile files so one writer can
+//! assemble each storage chunk or complete array.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -62,19 +64,19 @@ impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
     }
 }
 
-impl CheckpointableSaver<StagedSave> for ParameterizedHandler<XlaArrayHandler> {
-    fn save(
-        &self,
-        directory: &CheckpointPath,
-        staged: &StagedSave,
-        multiprocessing: &MultiprocessingOptions,
-    ) -> Result<(), CheckpointError> {
-        write(directory, self.format(), &staged.checkpoint, self.parameter_handler(), multiprocessing)?;
-        if multiprocessing.is_primary() {
-            staged.metadata.write(directory)?;
-        }
-        Ok(())
-    }
+/// Saves the tiles this process owns and verifies agreement with its peers after preparation and writing.
+///
+/// For a shared save, the participants agree on the parameters, slice boundaries and available replicas before
+/// opening a writer. They check the resulting storage layout before downloading any tiles.
+pub(super) fn save(
+    directory: &CheckpointPath,
+    format: &dyn ArrayFormat,
+    parameters: &[(ParameterMetadata, &Array)],
+    handler: &XlaArrayHandler,
+    multiprocessing: &MultiprocessingOptions,
+) -> Result<(), CheckpointError> {
+    let checkpoint = plan(directory, format, parameters, handler, multiprocessing)?;
+    write(directory, format, &checkpoint, handler, multiprocessing)
 }
 
 /// The data and metadata a worker needs to save one accepted step. The worker owns the selected host copies and shares
@@ -91,7 +93,8 @@ struct StagedSave {
 }
 
 impl StagedSave {
-    /// Agrees on the plan before copying. The worker startup vote propagates any subsequent local failure.
+    /// Assigns tiles across participants and stages local copies in priority order. The worker startup vote propagates
+    /// any failure after assignment.
     fn new<S: Parameterized<Array>>(
         path: &CheckpointPath,
         handler: &ParameterizedHandler<XlaArrayHandler>,
@@ -125,6 +128,7 @@ impl StagedSave {
                 continue;
             }
 
+            // Charge the retained bytes before allocating any tile and keep the charge through the worker handoff.
             let Some(reservation) = Budget::Retained.try_reserve(context, bytes)? else { continue };
             reservations.push(reservation);
 
@@ -153,207 +157,19 @@ impl StagedSave {
     }
 }
 
-/// Saves the tiles this process owns and verifies agreement with its peers after preparation and writing.
-///
-/// For a shared save, the participants agree on the parameters, slice boundaries and available replicas before
-/// opening a writer. They check the resulting storage layout before downloading any tiles.
-pub(super) fn save(
-    directory: &CheckpointPath,
-    format: &dyn ArrayFormat,
-    parameters: &[(ParameterMetadata, &Array)],
-    handler: &XlaArrayHandler,
-    multiprocessing: &MultiprocessingOptions,
-) -> Result<(), CheckpointError> {
-    let checkpoint = plan(directory, format, parameters, handler, multiprocessing)?;
-    write(directory, format, &checkpoint, handler, multiprocessing)
-}
-
-/// Chooses the source of each tile without opening files or downloading data.
-fn plan(
-    directory: &CheckpointPath,
-    format: &dyn ArrayFormat,
-    parameters: &[(ParameterMetadata, &Array)],
-    handler: &XlaArrayHandler,
-    multiprocessing: &MultiprocessingOptions,
-) -> Result<ShardedCheckpoint, CheckpointError> {
-    // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
-    let local = MultiprocessingOptions::default();
-    let multiprocessing = if multiprocessing.primary_process().is_some() { multiprocessing } else { &local };
-    let chunk_byte_size = handler.chunk_byte_size();
-    let context = directory.context();
-    let recorder = context.recorder();
-    let staging = directory.join(SHARDS_DIRECTORY_NAME);
-
-    // Agree on the order of the slices before interpreting any other process's availability flags. A process can
-    // own a device without holding an addressable buffer on it, for example after importing a sparse set of shards.
-    let mut digest = Sha256::new();
-    let threshold = handler.replica_split_threshold();
-    digest.update(to_vec(&(format.distributed_write_key(), threshold, format.whole_array_writer().is_some())).unwrap());
-    let plan = ShardPlan::new(context, parameters, chunk_byte_size, multiprocessing, &mut digest);
-    let plan = multiprocessing.agree(&format!("prepared:{staging}"), plan, recorder)?;
-    let layout = digest.finalize();
-    let mut proposal = layout.to_vec();
-    proposal.extend(plan.replicas.iter().flatten().map(|replica| u8::from(replica.local.is_some())));
-    let mut replicas = multiprocessing.exchange(&format!("replicas:{staging}"), &proposal, recorder)?;
-    for peer in &mut replicas {
-        if peer.len() != proposal.len() || !peer.starts_with(&layout) {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!("processes disagree on the shards or storage layout for `{directory}`"),
-            });
+impl CheckpointableSaver<StagedSave> for ParameterizedHandler<XlaArrayHandler> {
+    fn save(
+        &self,
+        directory: &CheckpointPath,
+        staged: &StagedSave,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        write(directory, self.format(), &staged.checkpoint, self.parameter_handler(), multiprocessing)?;
+        if multiprocessing.is_primary() {
+            staged.metadata.write(directory)?;
         }
-        peer.drain(..layout.len());
+        Ok(())
     }
-
-    plan.assign(threshold, multiprocessing.participant_index(), &replicas)
-}
-
-/// Opens the writer in the working directory chosen by the publication protocol.
-fn write(
-    directory: &CheckpointPath,
-    format: &dyn ArrayFormat,
-    checkpoint: &ShardedCheckpoint,
-    handler: &XlaArrayHandler,
-    multiprocessing: &MultiprocessingOptions,
-) -> Result<(), CheckpointError> {
-    // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
-    let local = MultiprocessingOptions::default();
-    let multiprocessing = if multiprocessing.primary_process().is_some() { multiprocessing } else { &local };
-    let context = directory.context();
-    let recorder = context.recorder();
-    let chunk_byte_size = handler.chunk_byte_size();
-    let staging = directory.join(SHARDS_DIRECTORY_NAME);
-    let files = TileFiles { checkpoint, directory: &staging };
-    let whole = format.whole_array_writer();
-
-    // Whole-array writers use the agreed assignments directly. Only range writers need a storage layout vote.
-    let writer = if whole.is_some() {
-        None
-    } else {
-        let opened = format.shard_writer(
-            directory,
-            &checkpoint.arrays,
-            &|index| checkpoint.shard_shape(index),
-            multiprocessing.is_primary(),
-        );
-        multiprocessing.agree(&format!("opened:{staging}"), opened, recorder)?
-    };
-
-    // Even with identical format options, different storage capabilities can change the writer's chunk grid.
-    let mut digest = Sha256::new();
-    digest.update([u8::from(writer.is_some())]);
-    let mut staged = Vec::new();
-    let mut owners = Vec::new();
-    for (index, array) in checkpoint.arrays.iter().enumerate() {
-        if whole.is_some() {
-            let tiles = &checkpoint.tiles[array.name()].1;
-            if let Some(owner) = direct_owner(array, tiles) {
-                owners.push(owner);
-                continue;
-            }
-
-            // Empty arrays need only a header. Spread assembly of split arrays across participants.
-            owners.push(staged.len() % multiprocessing.participant_count());
-            if tiles.is_empty() {
-                continue;
-            }
-        }
-
-        if let Some(writer) = &writer {
-            let Some(shape) = writer.chunk_shape(index) else { continue };
-            digest.update((index as u64).to_le_bytes());
-            for &extent in shape {
-                digest.update((extent as u64).to_le_bytes());
-            }
-
-            if checkpoint.aligned(index, shape) {
-                continue;
-            }
-        }
-
-        staged.push(index);
-    }
-
-    if whole.is_none() && multiprocessing.is_shared() {
-        let digest = digest.finalize();
-        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, recorder)?;
-        if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!("processes disagree on the shards or storage layout for `{directory}`"),
-            });
-        }
-    }
-
-    // Direct writes need neither a temporary directory nor a rendezvous to make tile files visible to their readers.
-    if !staged.is_empty() {
-        let result = staging.create_directory().and_then(|()| checkpoint.stage_tiles(handler, &staged, &staging));
-        multiprocessing.agree(&format!("staged:{staging}"), result, recorder)?;
-    }
-
-    // A sequential writer may open a multipart upload during the first call to `write_at`. Leave room for its
-    // buffer even when no writer is open yet. Staged tiles already open their file before downloading any bytes.
-    let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
-        chunk_byte_size
-    } else {
-        chunk_byte_size.min(Budget::Write.capacity(context) / 2)
-    };
-
-    let written = if let Some(whole) = whole {
-        let specifications = checkpoint.arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
-        whole.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
-            let array = &checkpoint.arrays[index];
-
-            let mut write = |bytes: &[u8]| {
-                writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(directory, error))
-            };
-
-            if staged.binary_search(&index).is_ok() {
-                return read_array_range(context, &files, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
-                    write(bytes)
-                });
-            }
-
-            for tile in &checkpoint.tiles[array.name()].1 {
-                let source = tile.local.as_ref().ok_or_else(|| CheckpointError::InvalidArgument {
-                    message: format!("this writer does not own array `{}`", array.name()),
-                })?;
-                source.read(context, handler, array, tile.source.clone(), chunk_byte_size, |_, bytes| {
-                    validate_chunk(array.data_type(), bytes)?;
-                    write(bytes)
-                })?;
-            }
-
-            Ok(())
-        })
-    } else {
-        match writer {
-            Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &files),
-            None => format.write_from_checkpoint(directory, &files, chunk_byte_size, multiprocessing),
-        }
-    };
-
-    multiprocessing.agree(&format!("written:{staging}"), written, recorder)?;
-    if !staged.is_empty() && multiprocessing.is_primary() && staging.exists()? {
-        staging.remove()?;
-    }
-
-    Ok(())
-}
-
-/// Identifies a single writer whose tiles already supply the array in dense row-major order.
-fn direct_owner(array: &ArrayDescriptor, tiles: &[Tile]) -> Option<usize> {
-    let owner = tiles.first()?.owner;
-    let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
-    let mut offset = 0;
-    for tile in tiles {
-        if tile.owner != owner
-            || tile.block_bytes != tile.source.len()
-            || tile.global_offset(array.shape(), width, 0) != offset
-        {
-            return None;
-        }
-        offset += tile.source.len();
-    }
-    Some(owner)
 }
 
 /// Global slices in mesh order, before the participants select the replicas that supply each one.
@@ -849,14 +665,14 @@ impl Tile {
 /// A single reusable destination for device copies. PJRT takes ownership of the entire value during a transfer,
 /// including the mapping and the space reserved for it.
 struct DownloadBuffer {
+    /// Optional DMA mapping. Keep this field before `bytes` so PJRT unmaps the allocation before Rust frees it.
+    _mapping: Option<DmaMappedBuffer<'static>>,
+
     /// Allocation shared by successive chunks of one tile.
     bytes: Vec<u8>,
 
     /// Number of bytes in the next transfer, which can be smaller for the last chunk.
     length: usize,
-
-    /// Keeps the DMA mapping alive until the last transfer completes. Backends can decline to map the allocation.
-    _mapping: Option<DmaMappedBuffer<'static>>,
 
     /// Keeps the whole allocation charged until the final write or a failed transfer.
     _reservation: Reservation,
@@ -870,6 +686,7 @@ impl DownloadBuffer {
         length: usize,
         client: Option<&'static Client<'static>>,
     ) -> Result<Self, CheckpointError> {
+        // The transfer owns the charge until PJRT releases the buffer, including on failure.
         let reservation = Budget::Download.reserve(context, length)?;
         let mut bytes = read_buffer(path, length)?;
         let mapping = client.and_then(|client| {
@@ -877,7 +694,7 @@ impl DownloadBuffer {
             // DownloadBuffer drops the mapping before the bytes. The client lives for the entire process.
             unsafe { client.dma_map(bytes.as_mut_ptr().cast(), length) }.ok()
         });
-        Ok(Self { bytes, length, _mapping: mapping, _reservation: reservation })
+        Ok(Self { _mapping: mapping, bytes, length, _reservation: reservation })
     }
 
     /// Waits for submission and completion errors before honoring cancellation. The event owns the reservation
@@ -903,11 +720,192 @@ impl AsMut<[u8]> for DownloadBuffer {
     }
 }
 
-impl Drop for DownloadBuffer {
-    fn drop(&mut self) {
-        // PJRT must unmap the allocation before Rust drops `bytes`, the first field.
-        drop(self._mapping.take());
+/// Chooses the source of each tile without opening files or downloading data.
+fn plan(
+    directory: &CheckpointPath,
+    format: &dyn ArrayFormat,
+    parameters: &[(ParameterMetadata, &Array)],
+    handler: &XlaArrayHandler,
+    multiprocessing: &MultiprocessingOptions,
+) -> Result<ShardedCheckpoint, CheckpointError> {
+    // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
+    let local = MultiprocessingOptions::default();
+    let multiprocessing = if multiprocessing.primary_process().is_some() { multiprocessing } else { &local };
+    let chunk_byte_size = handler.chunk_byte_size();
+    let context = directory.context();
+    let recorder = context.recorder();
+    let staging = directory.join(SHARDS_DIRECTORY_NAME);
+
+    // Agree on the order of the slices before interpreting any other process's availability flags. A process can own a
+    // device without holding an addressable buffer on it, for example after importing a sparse set of shards.
+    let mut digest = Sha256::new();
+    let threshold = handler.replica_split_threshold();
+    digest.update(to_vec(&(format.distributed_write_key(), threshold, format.whole_array_writer().is_some())).unwrap());
+    let plan = ShardPlan::new(context, parameters, chunk_byte_size, multiprocessing, &mut digest);
+    let plan = multiprocessing.agree(&format!("prepared:{staging}"), plan, recorder)?;
+    let layout = digest.finalize();
+    let mut proposal = layout.to_vec();
+    proposal.extend(plan.replicas.iter().flatten().map(|replica| u8::from(replica.local.is_some())));
+    let mut replicas = multiprocessing.exchange(&format!("replicas:{staging}"), &proposal, recorder)?;
+    for peer in &mut replicas {
+        if peer.len() != proposal.len() || !peer.starts_with(&layout) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("processes disagree on the shards or storage layout for `{directory}`"),
+            });
+        }
+        peer.drain(..layout.len());
     }
+
+    plan.assign(threshold, multiprocessing.participant_index(), &replicas)
+}
+
+/// Writes the assigned tiles and removes temporary files after all participants finish reading them.
+fn write(
+    directory: &CheckpointPath,
+    format: &dyn ArrayFormat,
+    checkpoint: &ShardedCheckpoint,
+    handler: &XlaArrayHandler,
+    multiprocessing: &MultiprocessingOptions,
+) -> Result<(), CheckpointError> {
+    // Independent processes save to different destinations. Each one owns every output chunk in its own directory.
+    let local = MultiprocessingOptions::default();
+    let multiprocessing = if multiprocessing.primary_process().is_some() { multiprocessing } else { &local };
+    let context = directory.context();
+    let recorder = context.recorder();
+    let chunk_byte_size = handler.chunk_byte_size();
+    let staging = directory.join(SHARDS_DIRECTORY_NAME);
+    let files = TileFiles { checkpoint, directory: &staging };
+    let whole = format.whole_array_writer();
+
+    // Whole-array writers use the agreed assignments directly. Only range writers need a storage layout vote.
+    let writer = if whole.is_some() {
+        None
+    } else {
+        let opened = format.shard_writer(
+            directory,
+            &checkpoint.arrays,
+            &|index| checkpoint.shard_shape(index),
+            multiprocessing.is_primary(),
+        );
+        multiprocessing.agree(&format!("opened:{staging}"), opened, recorder)?
+    };
+
+    // Even with identical format options, different storage capabilities can change the writer's chunk grid.
+    let mut digest = Sha256::new();
+    digest.update([u8::from(writer.is_some())]);
+    let mut staged = Vec::new();
+    let mut owners = Vec::new();
+    for (index, array) in checkpoint.arrays.iter().enumerate() {
+        if whole.is_some() {
+            let tiles = &checkpoint.tiles[array.name()].1;
+            if let Some(owner) = direct_owner(array, tiles) {
+                owners.push(owner);
+                continue;
+            }
+
+            // Empty arrays need only a header. Spread assembly of split arrays across participants.
+            owners.push(staged.len() % multiprocessing.participant_count());
+            if tiles.is_empty() {
+                continue;
+            }
+        }
+
+        if let Some(writer) = &writer {
+            let Some(shape) = writer.chunk_shape(index) else { continue };
+            digest.update((index as u64).to_le_bytes());
+            for &extent in shape {
+                digest.update((extent as u64).to_le_bytes());
+            }
+
+            if checkpoint.aligned(index, shape) {
+                continue;
+            }
+        }
+
+        staged.push(index);
+    }
+
+    if whole.is_none() && multiprocessing.is_shared() {
+        let digest = digest.finalize();
+        let layouts = multiprocessing.exchange(&format!("layout:{staging}"), &digest, recorder)?;
+        if layouts.iter().any(|layout| layout.as_slice() != &digest[..]) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("processes disagree on the shards or storage layout for `{directory}`"),
+            });
+        }
+    }
+
+    // Direct writes need neither a temporary directory nor a rendezvous to make tile files visible to their readers.
+    if !staged.is_empty() {
+        let result = staging.create_directory().and_then(|()| checkpoint.stage_tiles(handler, &staged, &staging));
+        multiprocessing.agree(&format!("staged:{staging}"), result, recorder)?;
+    }
+
+    // A sequential writer may open a multipart upload during the first call to `write_at`. Leave room for its buffer
+    // even when no writer is open yet. Staged tiles already open their file before downloading any bytes.
+    let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
+        chunk_byte_size
+    } else {
+        chunk_byte_size.min(Budget::Write.capacity(context) / 2)
+    };
+
+    let written = if let Some(whole) = whole {
+        let specifications = checkpoint.arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        whole.write_assigned(directory, &specifications, &owners, multiprocessing, &mut |index, writer| {
+            let array = &checkpoint.arrays[index];
+
+            let mut write = |bytes: &[u8]| {
+                writer.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(directory, error))
+            };
+
+            if staged.binary_search(&index).is_ok() {
+                return read_array_range(context, &files, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
+                    write(bytes)
+                });
+            }
+
+            for tile in &checkpoint.tiles[array.name()].1 {
+                let source = tile.local.as_ref().ok_or_else(|| CheckpointError::InvalidArgument {
+                    message: format!("this writer does not own array `{}`", array.name()),
+                })?;
+                source.read(context, handler, array, tile.source.clone(), chunk_byte_size, |_, bytes| {
+                    validate_chunk(array.data_type(), bytes)?;
+                    write(bytes)
+                })?;
+            }
+
+            Ok(())
+        })
+    } else {
+        match writer {
+            Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &files),
+            None => format.write_from_checkpoint(directory, &files, chunk_byte_size, multiprocessing),
+        }
+    };
+
+    multiprocessing.agree(&format!("written:{staging}"), written, recorder)?;
+    if !staged.is_empty() && multiprocessing.is_primary() && staging.exists()? {
+        staging.remove()?;
+    }
+
+    Ok(())
+}
+
+/// Identifies a single writer whose tiles already supply the array in dense row-major order.
+fn direct_owner(array: &ArrayDescriptor, tiles: &[Tile]) -> Option<usize> {
+    let owner = tiles.first()?.owner;
+    let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+    let mut offset = 0;
+    for tile in tiles {
+        if tile.owner != owner
+            || tile.block_bytes != tile.source.len()
+            || tile.global_offset(array.shape(), width, 0) != offset
+        {
+            return None;
+        }
+        offset += tile.source.len();
+    }
+    Some(owner)
 }
 
 /// Reads a contiguous interval of one shard in dense logical order. Each call to `consume` receives an offset
@@ -973,8 +971,10 @@ fn read_tile(
             });
         }
 
+        // Another save can retain tiles after the first limit check. Request at least one element and let the
+        // reservation below reject it if the remaining budget can no longer hold one.
         let limit = chunk_byte_size.min(Budget::Download.transfer_limit(context, width));
-        source_range.len().min(limit / width * width)
+        source_range.len().min((limit / width).max(1) * width)
     };
 
     let client = handler.session().client();
@@ -1765,6 +1765,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(chunks, vec![(0, vec![1, 2, 3]), (3, vec![4, 5, 6]), (6, vec![7])]);
+        assert_eq!(Budget::Download.limit(&context), 3);
+    }
+
+    #[test]
+    fn test_read_tile_with_retained_bytes() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh.clone());
+        let vector = ArrayType::new_static(DataType::U16, [3]);
+        let values = [1u16, 2, 3].into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
+        let array = Array::from_host_buffer(&session, vector, mesh, None, &values).unwrap();
+        let descriptor = ArrayDescriptor::new("weights", DataType::U16, [3], 0..6);
+
+        // A staged save leaves three bytes available. Each transfer must contain exactly one complete element.
+        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(5));
+        // Keep both staged bytes charged through the last transfer.
+        let _retained = Budget::Retained.try_reserve(&context, 2).unwrap().unwrap();
+        let mut chunks = Vec::new();
+        read_tile(&context, &handler, &array.shards()[0], &descriptor, 0..6, 6, |offset, bytes| {
+            assert_eq!(Budget::Download.limit(&context), 1);
+            chunks.push((offset, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chunks, vec![(0, vec![1, 0]), (2, vec![2, 0]), (4, vec![3, 0])]);
         assert_eq!(Budget::Download.limit(&context), 3);
     }
 }

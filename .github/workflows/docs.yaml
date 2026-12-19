@@ -1,7 +1,7 @@
 name: Check Documentation
 
 # Checks the guide, the examples that the guide and the package READMEs show, the API reference and the package
-# contents. It publishes nothing. Deployment is a separate step that this workflow does not contain.
+# contents. It deploys nothing. Deployment is a separate step that this workflow does not contain.
 
 on:
   pull_request:
@@ -22,7 +22,7 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  host:
+  check-host:
     name: Check Examples Without Native Code
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -40,11 +40,13 @@ jobs:
           cargo --version
           rustc --version
 
+      # A command may take longer on a hosted runner than the 600 seconds that the tool allows by default, which suit a
+      # workstation. The job timeout bounds the whole run.
       - name: Check Host Examples
         shell: bash
-        run: cargo run --locked -p ryft-docs -- check host --work-dir "$RUNNER_TEMP/ryft-docs"
+        run: cargo run --locked -p ryft-docs -- check host --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
-  xla-cpu:
+  check-xla-cpu:
     name: Check Examples with XLA on the CPU
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -54,7 +56,9 @@ jobs:
           persist-credentials: false
 
       # Without a published archive the native build script falls back to a source build with Bazel, which takes hours.
-      # Stop here with a clear message instead.
+      # Stop here with a clear message instead. The build script of `ryft-xla-sys` always downloads from
+      # `eaplatanios/ryft`, whichever fork runs this workflow. `build_ryft_xla_sys.yaml` reads the XLA commit in the
+      # same way, so change both together.
       - name: Verify Published Native Archive
         shell: bash
         env:
@@ -76,12 +80,12 @@ jobs:
 
       - name: Check XLA CPU Examples
         shell: bash
-        run: cargo run --locked -p ryft-docs -- check xla-cpu --work-dir "$RUNNER_TEMP/ryft-docs"
+        run: cargo run --locked -p ryft-docs -- check xla-cpu --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
-  book:
-    name: Build the Guide
+  check-guide-and-api:
+    name: Build the Guide and Check the API Reference
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
         with:
@@ -91,9 +95,11 @@ jobs:
         shell: bash
         run: *install_rust_toolchain
 
-      - name: Restore Pinned mdBook Tools
+      # The versions in the cache key and in the install command are the ones that `ryft-docs tools` checks. Change
+      # them together with the pins in `crates/ryft-docs/src/book.rs` and `crates/ryft-docs/README.md`.
+      - name: Cache Pinned mdBook Tools
         id: tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: docs/target/tools
           key: mdbook-tools-${{ runner.os }}-${{ runner.arch }}-mdbook-0.5.4-mdbook-katex-0.10.0
@@ -117,19 +123,9 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  api:
-    name: Check the API Reference and Packages
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust Toolchain
-        shell: bash
-        run: *install_rust_toolchain
-
+      # This step shares the work directory of the guide build, so that the size budget counts the guide together with
+      # the API reference. It also runs after a failed guide build, and then measures the API reference alone.
       - name: Check the API Reference and Packages
+        if: ${{ !cancelled() }}
         shell: bash
-        run: cargo run --locked -p ryft-docs -- check api --work-dir "$RUNNER_TEMP/ryft-docs"
+        run: cargo run --locked -p ryft-docs -- check api --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"

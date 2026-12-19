@@ -560,11 +560,8 @@ impl ParameterHandler for XlaArrayHandler {
             error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| conversion(error))
         })?;
 
-        // Other loads can use the host space while the collective runs on the devices.
-        drop(reservation);
-
         match restore {
-            Some(restore) => restore.finish(path, array),
+            Some(restore) => restore.finish(path, array, reservation),
             None => Ok(array),
         }
     }

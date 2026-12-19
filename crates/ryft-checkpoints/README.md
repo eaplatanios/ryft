@@ -209,14 +209,18 @@ A worker can outlive its caller, so values sent to or from the worker must be `S
 handlers support background saves and loads. `XlaArrayHandler` keeps a clone of the session handle. The worker uses the
 same XLA client and compilation cache.
 
+Use `checkpointer.save_async_with(step, options, || Ok(state.clone()))?` to clone the state only when the checkpointer
+accepts the step. The closure runs on the caller's thread after the previous save succeeds and Ryft checks the
+destination. If any writer fails to prepare its state, the whole group abandons that save.
+
 If you pass `state.clone()` to `save_async`, the XLA arrays share their device buffers with the worker. A training step
 can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
 memory usage.
 
 For a managed XLA save, borrow the training state and give higher scores to parameters you want to donate first.
-The following example uses the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement)
-and a function `will_donate` that selects parameters for the next update:
+This excerpt uses the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement) and a function
+`will_donate` that selects parameters for the next update.
 
 ```rust
 use ryft::checkpoints::SaveOptions;
@@ -383,9 +387,9 @@ on file systems that treat them as equivalent.
 
 Ryft records completed contributions in a manifest. Before publication, the primary checks the file names and sizes of
 each whole entry. This catches missing or truncated files. A change that preserves the file size can go undetected. For
-parameter subtrees, the primary checks the saved arrays and streams the parts into the selected safetensors files
-or Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization
-hook after publication.
+parameter subtrees, the primary checks the saved arrays and streams the parts into the selected safetensors files or
+Zarr chunks. Allow space for the parts and the assembled entry. The primary runs each saved entry's finalization hook
+after publication.
 
 Choose a fresh attempt identifier for each session. All writers must use the same identifier and perform the same
 changes in order. You can correct a rejected name before writing. If a write fails, call `abort`. If `finalize` fails,
@@ -411,13 +415,13 @@ inside the source across clients.
 Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local file lock or
 with a conditional object-store update. If another editor publishes first, the stale edit fails.
 
-On local and shared mounts, each writer needs permission to create and reopen a writable sibling ending in
-`.ryft-lock`. The mount must support atomic replacement and honor exclusive file locks across all writers. Stop
-writers using the older directory-lock protocol before upgrading. The two protocols cannot coordinate with each other.
+On local and shared mounts, each writer needs permission to create and reopen a writable sibling ending in `.ryft-lock`.
+The mount must support atomic replacement and honor exclusive file locks across all writers. Stop writers using the
+older directory-lock protocol before upgrading. The two protocols cannot coordinate with each other.
 
-Closing the handle or exiting the process releases the lock. Leave the empty lock file in place between writes so
-all writers lock the same file. A later writer can reclaim a partial `.ryft-pending` file under that lock. Ryft
-reserves both suffixes for checkpoint storage. Removing the checkpoint also removes its lock files.
+Closing the handle or exiting the process releases the lock. Leave the empty lock file in place between writes so all
+writers lock the same file. A later writer can reclaim a partial `.ryft-pending` file under that lock. Ryft reserves
+both suffixes for checkpoint storage. Removing the checkpoint also removes its lock files.
 
 One grouped read uses one generation throughout. Separate calls can see different generations. Use Ryft's loading
 functions or `PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original
@@ -505,22 +509,22 @@ let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1 << 30);
 let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
 ```
 
-The example targets 1 GiB per file. The default is 5,000,000,000 bytes. Only array bytes count toward the target.
-Each writer packs its arrays in order and starts a new file when the next array would exceed the target. A single
-oversized array gets its own file. The target controls file size independently of transfer and memory limits.
+The example targets 1 GiB per file. The default is 5,000,000,000 bytes. Only array bytes count toward the target. Each
+writer packs its arrays in order and starts a new file when the next array would exceed the target. A single oversized
+array gets its own file. The target controls file size independently of transfer and memory limits.
 
 For a save with two files, the `state` directory contains `model-00001-of-00002.safetensors`,
-`model-00002-of-00002.safetensors` and `model.safetensors.index.json` alongside Ryft's `_METADATA`. The index maps
-each parameter name to its file in `weight_map` and records the combined payload size in `metadata.total_size`.
-The names are the same Ryft parameter paths used in a single-file save. Load with an `IndexedSafetensorsFormat`
-handler, or open the index directly with `IndexedSafetensorsCheckpoint`. Readers can use a different size target.
+`model-00002-of-00002.safetensors` and `model.safetensors.index.json` alongside Ryft's `_METADATA`. The index maps each
+parameter name to its file in `weight_map` and records the combined payload size in `metadata.total_size`. The names are
+the same Ryft parameter paths used in a single-file save. Load with an `IndexedSafetensorsFormat` handler, or open the
+index directly with `IndexedSafetensorsCheckpoint`. Readers can use a different size target.
 
-For [distributed XLA saves](#saving-sharded-arrays), replace `HostArrayHandler` with the XLA handler. A writer
-streams a complete array directly when its tiles already cover the array in row-major order. Several local row
-slices can qualify. Column slices that require interleaving and arrays split across writers use temporary tiles.
-Participants take turns assembling these arrays in bounded reads. Each participant writes its own final files,
-and the primary writes the index once every participant reports success. The usual checkpoint publication step
-still determines when readers can load the checkpoint.
+For [distributed XLA saves](#saving-sharded-arrays), replace `HostArrayHandler` with the XLA handler. A writer streams a
+complete array directly when its tiles already cover the array in row-major order. Several local row slices can qualify.
+Column slices that require interleaving and arrays split across writers use temporary tiles. Participants take turns
+assembling these arrays in bounded reads. Each participant writes its own final files, and the primary writes the index
+once every participant reports success. The usual checkpoint publication step still determines when readers can load the
+checkpoint.
 
 ## Choosing a Zarr Layout
 
@@ -656,6 +660,7 @@ and a PJRT plugin that supports partial uploads.
 
 When several hosts need the same slices from an object store, use the shared context from
 [Saving Sharded Arrays](#saving-sharded-arrays) and call the following on every participant.
+Import `ryft::Parameterized` to derive the requested types from your state.
 
 ```rust
 let restored = context.load_and_broadcast(&path, state.parameter_types()?)?;
@@ -908,7 +913,8 @@ save directly to durable storage. After local success the worker promotes step 2
 After `Replicating`, call `writer.wait_for_replication()?` to collect `Some(SaveOutcome::Local)` or
 `Some(SaveOutcome::Skipped)`. It returns `None` when no local result remains. Use `writer.is_replication_in_progress()`
 to poll first. If you only need errors, `writer.check_for_errors()?` collects finished work without blocking on a
-running worker. Call `writer.wait()?` before shutdown to collect any remaining errors. Dropping the writer waits but
+running worker. If an error is still pending on any writer, the next accepted save or recovery reports it on every
+participant. Call `writer.wait()?` before shutdown to collect any remaining errors. Dropping the writer waits but
 discards the result.
 
 Cancellation on any writer before its local publication vote prevents announcement. Canceling promotion before the

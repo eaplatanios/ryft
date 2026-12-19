@@ -20,6 +20,7 @@ use ryft_xla::{Array, CompilationOptions, CompiledFunction, Error as XlaError, S
 
 use crate::filesystems::read_buffer;
 use crate::loading::require_checkpointables;
+use crate::memory::Reservation;
 use crate::xla::XlaArrayHandler;
 use crate::{
     ArrayDescriptor, AsyncResponse, CheckpointError, CheckpointOperation, CheckpointOperationContext, CheckpointPath,
@@ -29,7 +30,7 @@ use crate::{
 
 impl Context<ParameterizedHandler<XlaArrayHandler>> {
     /// Restores `state` like [`Self::load`], reading each replicated slice on just one participating process. All
-    /// participants must call this method in the same order with the same checkpoint, requested parameters, mesh and
+    /// participants must call this function in the same order with the same checkpoint, requested parameters, mesh and
     /// shardings. Use a shared primary and a [barrier](MultiprocessingOptions::with_barrier). Do not overlap calls in
     /// the same attempt. A single participant loads independently.
     ///
@@ -180,13 +181,71 @@ pub(super) struct CollectiveRestore {
 }
 
 impl CollectiveRestore {
+    /// Groups participating devices by the first element of their slice. The resulting order matches
+    /// [`Array::from_host_chunk_reader`] even when local device order differs from global slice order.
+    pub(super) fn array_restore<'o>(
+        &'o self,
+        mesh: &DeviceMesh,
+        r#type: &ArrayType,
+        sharding: Option<&Sharding>,
+        context: &'o CheckpointOperationContext,
+    ) -> Result<ArrayRestore<'o>, XlaError> {
+        let sharding = sharding
+            .or(r#type.sharding())
+            .cloned()
+            .unwrap_or_else(|| Sharding::replicated(mesh.logical_mesh().clone(), r#type.rank()));
+        let shape = r#type.static_shape().unwrap();
+        let layout = ShardLayout::new(&shape, mesh, &sharding)?;
+        let mut groups = BTreeMap::new();
+        let width = ArrayAddressing::element_byte_width_for_data_type(r#type.data_type());
+        for shard in layout.descriptors() {
+            let device = shard.device();
+            if width == 0 || !self.processes.is_participant(device.process_index()) {
+                continue;
+            }
+
+            // The host uploader synthesizes the identity on the other coordinates of a pending sum.
+            if sharding.unreduced_kind() == UnreducedKind::Sum && !sharding.unreduced_axes().is_empty() {
+                let coordinates = mesh.device_coordinates(shard.index()).unwrap();
+                if sharding
+                    .unreduced_axes()
+                    .iter()
+                    .any(|axis| coordinates[mesh.logical_mesh().axis_index(axis).unwrap()] != 0)
+                {
+                    continue;
+                }
+            }
+
+            let count = shard.shape().element_count()?;
+            if count == 0 {
+                continue;
+            }
+
+            let start = shard.slice().iter().map(|range| range.start).collect::<Vec<_>>();
+            let group = groups.entry(start).or_insert_with(|| ReplicaGroup { devices: Vec::new(), remaining: count });
+            group.devices.push(device);
+        }
+
+        let mut digest = self.digest.clone();
+        digest.update(format!("{:?} {:?} {:?} {:?}", r#type, mesh, sharding, self.exchange_on_host));
+        Ok(ArrayRestore {
+            broadcast: self,
+            next_group: 0,
+            context,
+            digest,
+            groups: groups.into_values().collect(),
+            capacity: 0,
+            width,
+        })
+    }
+
     /// Replaces the buffers of the selected slices with the output buffers of their device broadcasts. Processes
     /// without a device in a group still join both agreements so a failure anywhere stops the launch.
-    fn broadcast_slices<'a>(
+    fn broadcast_slices<'o>(
         &self,
         path: &ParameterPath,
         array: Array,
-        groups: impl Iterator<Item = &'a ReplicaGroup>,
+        groups: impl Iterator<Item = &'o ReplicaGroup>,
         context: &CheckpointOperationContext,
     ) -> Result<Array, CheckpointError> {
         let conversion = |error: XlaError| CheckpointError::ParameterConversion {
@@ -261,64 +320,6 @@ impl CollectiveRestore {
             }
         }
         Ok(capacity)
-    }
-
-    /// Groups participating devices by the first element of their slice. The resulting order matches
-    /// [`Array::from_host_chunk_reader`] even when mesh order differs between processes.
-    pub(super) fn array_restore<'a>(
-        &'a self,
-        mesh: &DeviceMesh,
-        r#type: &ArrayType,
-        sharding: Option<&Sharding>,
-        context: &'a CheckpointOperationContext,
-    ) -> Result<ArrayRestore<'a>, XlaError> {
-        let sharding = sharding
-            .or(r#type.sharding())
-            .cloned()
-            .unwrap_or_else(|| Sharding::replicated(mesh.logical_mesh().clone(), r#type.rank()));
-        let shape = r#type.static_shape().unwrap();
-        let layout = ShardLayout::new(&shape, mesh, &sharding)?;
-        let mut groups = BTreeMap::new();
-        let width = ArrayAddressing::element_byte_width_for_data_type(r#type.data_type());
-        for shard in layout.descriptors() {
-            let device = shard.device();
-            if width == 0 || !self.processes.is_participant(device.process_index()) {
-                continue;
-            }
-
-            // The host uploader synthesizes the identity on the other coordinates of a pending sum.
-            if sharding.unreduced_kind() == UnreducedKind::Sum && !sharding.unreduced_axes().is_empty() {
-                let coordinates = mesh.device_coordinates(shard.index()).unwrap();
-                if sharding
-                    .unreduced_axes()
-                    .iter()
-                    .any(|axis| coordinates[mesh.logical_mesh().axis_index(axis).unwrap()] != 0)
-                {
-                    continue;
-                }
-            }
-
-            let count = shard.shape().element_count()?;
-            if count == 0 {
-                continue;
-            }
-
-            let start = shard.slice().iter().map(|range| range.start).collect::<Vec<_>>();
-            let group = groups.entry(start).or_insert_with(|| ReplicaGroup { devices: Vec::new(), remaining: count });
-            group.devices.push(device);
-        }
-
-        let mut digest = self.digest.clone();
-        digest.update(format!("{:?} {mesh:?} {sharding:?} {:?}", r#type, self.exchange_on_host));
-        Ok(ArrayRestore {
-            broadcast: self,
-            next_group: 0,
-            context,
-            digest,
-            groups: groups.into_values().collect(),
-            capacity: 0,
-            width,
-        })
     }
 }
 
@@ -405,15 +406,15 @@ impl ReplicaGroup {
 
 /// The upload cursor and replica groups for one parameter of a [`CollectiveRestore`]. [`Self::read`] advances the
 /// cursor as XLA requests local chunks. [`Self::finish`] uses the same groups to broadcast completed device shards.
-pub(super) struct ArrayRestore<'a> {
+pub(super) struct ArrayRestore<'o> {
     /// Coordination state shared by all parameters of this restore.
-    broadcast: &'a CollectiveRestore,
+    broadcast: &'o CollectiveRestore,
 
     /// Index of the next slice in global element order.
     next_group: usize,
 
     /// Cancellation and statistics for the load.
-    context: &'a CheckpointOperationContext,
+    context: &'o CheckpointOperationContext,
 
     /// Identifies the checkpoint and destination placement.
     digest: Sha256,
@@ -512,9 +513,15 @@ impl ArrayRestore<'_> {
         Ok(bytes)
     }
 
-    /// Completes any remaining CPU exchanges or broadcasts the uploaded shards on their destination devices. Every
-    /// participant enters the same agreements, including processes without a device in the current group.
-    pub(super) fn finish(mut self, path: &ParameterPath, array: Array) -> Result<Array, CheckpointError> {
+    /// Finishes the CPU exchanges while their host buffers are still reserved. For device broadcasts, releases the
+    /// reservation after the last upload and before launching the first collective. Processes without a device in
+    /// the current group still join every agreement.
+    pub(super) fn finish(
+        mut self,
+        path: &ParameterPath,
+        array: Array,
+        reservation: Reservation,
+    ) -> Result<Array, CheckpointError> {
         self.skip_remote()?;
         if self.next_group != self.groups.len() {
             return Err(CheckpointError::InvalidArgument { message: "missing local checkpoint upload".into() });
@@ -522,6 +529,9 @@ impl ArrayRestore<'_> {
         if self.broadcast.exchange_on_host {
             return Ok(array);
         }
+
+        // Other loads can reuse the host space while the device collective runs.
+        drop(reservation);
 
         let groups = self.groups.iter().filter(|group| group.spans_processes());
         self.broadcast.broadcast_slices(path, array, groups, self.context)
@@ -568,9 +578,11 @@ mod tests {
     use crate::{Cancellation, HostArrayHandler, SaveOptions};
 
     #[cfg(feature = "safetensors")]
+    use crate::memory::Budget;
+    #[cfg(feature = "safetensors")]
     use crate::xla::tests::with_processes;
     #[cfg(feature = "safetensors")]
-    use crate::{MemoryLimits, ParameterizedOptions, SafetensorsFormat};
+    use crate::{MemoryLimits, ParameterizedOptions, ProcessBarrier, SafetensorsFormat};
 
     use super::*;
 
@@ -774,12 +786,41 @@ mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_context_load_and_broadcast_disjoint_groups() {
+        /// Checks the transfer budget even when the current process has already uploaded its last local slice.
+        #[derive(Debug)]
+        struct CheckedExchange(XlaProcessBarrier, CheckpointOperationContext);
+
+        impl ProcessBarrier for CheckedExchange {
+            fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+                self.0.wait(key, timeout)
+            }
+
+            fn exchange(
+                &self,
+                key: &str,
+                processes: &MultiprocessingOptions,
+                value: &[u8],
+                timeout: Option<Duration>,
+            ) -> Result<Vec<Vec<u8>>, CheckpointError> {
+                if key == "restore-bytes" {
+                    assert_eq!(Budget::Upload.limit(&self.1), 0);
+                }
+                self.0.exchange(key, processes, value, timeout)
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let values = HostArray::vector((0u8..7).collect()).unwrap();
         Context::default().save(&path, &values, &SaveOptions::default()).unwrap();
         with_processes(4, |index, runtime| {
-            let context = safetensors_loader(runtime, 1);
+            // Two elements and their exchange buffers use the entire transfer budget.
+            let limits = MemoryLimits::new().with_transfer_bytes(20);
+            let budget = CheckpointOperationContext::from(limits.clone());
+            let context = safetensors_loader(runtime, 1).with_memory_limits(limits);
+            let barrier = CheckedExchange(XlaProcessBarrier::new(runtime.clone()), budget.clone());
+            let processes = context.multiprocessing_options().clone().with_barrier(Arc::new(barrier));
+            let context = context.with_multiprocessing_options(processes);
             let session = context.handler().parameter_handler().session();
             let mesh = session
                 .mesh([
@@ -797,6 +838,7 @@ mod tests {
                 .load_and_broadcast(&path, values.r#type().into_owned().with_sharding(sharding).unwrap())
                 .unwrap();
             let expected = if index < 2 { vec![0, 1, 2, 3] } else { vec![4, 5, 6] };
+            assert_eq!(Budget::Upload.limit(&budget), 20);
             assert_eq!(result.addressable_shards().next().unwrap().copy_to_host_bytes().unwrap(), expected);
             let reads = filesystem.take_reads();
             assert_eq!(reads[2..].iter().map(|(_, range)| range.end - range.start).sum::<u64>(), [4, 0, 3, 0][index]);
@@ -924,18 +966,21 @@ mod tests {
         let started = Barrier::new(2);
         with_two_processes(|index, runtime| {
             let context = safetensors_loader(runtime, 1);
-            let load = || context.load_and_broadcast_async(&path, value.r#type().into_owned()).unwrap();
-            let mut response = if index == 0 {
-                let response = load();
+            let r#type = value.r#type().into_owned();
+
+            // Delay the second process until cancellation is pending on the first.
+            if index == 1 {
+                started.wait();
+            }
+            let mut response = context.load_and_broadcast_async(&path, r#type.clone()).unwrap();
+            if index == 0 {
                 assert_eq!(response.cancel(), Cancellation::Requested);
                 started.wait();
-                response
-            } else {
-                started.wait();
-                load()
-            };
+            }
             assert!(matches!(response.result(None), Err(CheckpointError::Canceled)));
-            assert_eq!(load().result(None).unwrap().copy_to_host_bytes().unwrap(), [13]);
+
+            let mut retry = context.load_and_broadcast_async(&path, r#type).unwrap();
+            assert_eq!(retry.result(None).unwrap().copy_to_host_bytes().unwrap(), [13]);
         });
     }
 
@@ -1067,15 +1112,15 @@ mod tests {
         array.capacity = 2;
         assert_eq!(array.working_width(), 0);
 
-        let read = || panic!("a receiver must never read the checkpoint");
-        assert_eq!(array.read(2, read).unwrap(), [0; 4]);
-        assert_eq!(array.read(1, read).unwrap(), [0; 2]);
+        // The receiver supplies placeholders for both chunks without reading the checkpoint.
+        assert_eq!(array.read(2, || unreachable!()), Ok(vec![0; 4]));
+        assert_eq!(array.read(1, || unreachable!()), Ok(vec![0; 2]));
         assert_eq!(array.next_group, 1);
 
         let mut array = restore.array_restore(&mesh, &r#type, None, &context).unwrap();
         array.capacity = 2;
-        assert_eq!(array.read(2, read).unwrap(), [0; 4]);
+        assert_eq!(array.read(2, || unreachable!()), Ok(vec![0; 4]));
         assert_eq!(context.cancel(), Cancellation::Requested);
-        assert_eq!(array.read(1, read), Err(CheckpointError::Canceled));
+        assert_eq!(array.read(1, || unreachable!()), Err(CheckpointError::Canceled));
     }
 }
