@@ -30,7 +30,9 @@ use std::f64::consts::PI;
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Sub};
 
-use crate::{OptimizerError, OptimizerValue, convert_to, validate_finite, validate_finite_f32, validate_positive};
+use crate::{
+    OptimizerError, OptimizerValue, OptimizerValueExtension, validate_finite, validate_finite_f32, validate_positive,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -88,7 +90,7 @@ impl<S: Schedule> Schedule for &S {
 impl Schedule for f64 {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
         validate_finite_f32("constant schedule value", *self)?;
-        Ok(convert_to(count, DataType::F32)?.fill_like(*self)?)
+        Ok(count.convert_to(DataType::F32)?.fill_like(*self)?)
     }
 }
 
@@ -695,7 +697,7 @@ impl ExponentialDecaySchedule {
 impl Schedule for ExponentialDecaySchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
         let value = if self.initial_value == 0.0 || self.decay_rate == 1.0 {
-            convert_to(count, DataType::F32)?.fill_like(self.initial_value)?
+            count.convert_to(DataType::F32)?.fill_like(self.initial_value)?
         } else {
             let elapsed = elapsed_steps(count, self.transition_begin)?;
             let exponent = step_intervals(&elapsed, self.transition_steps, self.staircase)?;
@@ -705,7 +707,7 @@ impl Schedule for ExponentialDecaySchedule {
             let half = Mul::mul(&exponent, &exponent.fill_like(0.5f64)?)?;
             let factor = exponent.fill_like(self.decay_rate)?.pow(&half)?;
             let scaled = Mul::mul(&exponent.fill_like(self.initial_value)?, &factor)?;
-            convert_to(&Mul::mul(&scaled, &factor)?, DataType::F32)?
+            Mul::mul(&scaled, &factor)?.convert_to(DataType::F32)?
         };
 
         match self.end_value {
@@ -764,7 +766,7 @@ impl PiecewiseConstantSchedule {
 
 impl Schedule for PiecewiseConstantSchedule {
     fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let step = convert_to(count, DataType::F32)?;
+        let step = count.convert_to(DataType::F32)?;
         let mut value = step.fill_like(self.initial_value)?;
         for (boundary, endpoint) in scaled_endpoints(self.initial_value, &self.boundaries_and_scales) {
             value = reached_boundary(count, boundary)?.select(&step.fill_like(endpoint)?, &value)?;
@@ -1512,7 +1514,7 @@ fn interpolate<P: OptimizerValue>(
     initial_value: f64,
     endpoints: impl IntoIterator<Item = (usize, f64)>,
 ) -> Result<P, OptimizerError> {
-    let step = &convert_to(count, DataType::F32)?;
+    let step = &count.convert_to(DataType::F32)?;
     let mut begin = 0usize;
     let mut start = initial_value;
     let mut value = step.fill_like(initial_value)?;
@@ -1549,7 +1551,7 @@ fn join<P: OptimizerValue>(
 
 /// Computes the fraction elapsed in a continuous transition, capped at both endpoints.
 fn transition_fraction<P: OptimizerValue>(elapsed: &P, duration: usize) -> Result<P, OptimizerError> {
-    let elapsed = convert_to(elapsed, DataType::F32)?;
+    let elapsed = elapsed.convert_to(DataType::F32)?;
     let duration = elapsed.fill_like(duration as f64)?;
     let elapsed = elapsed.maximum(&elapsed.fill_like(0f32)?)?.minimum(&duration)?;
     Ok(Div::div(&elapsed, &duration)?)
@@ -1560,12 +1562,12 @@ fn transition_fraction<P: OptimizerValue>(elapsed: &P, duration: usize) -> Resul
 fn step_intervals<P: OptimizerValue>(elapsed: &P, duration: usize, staircase: bool) -> Result<P, OptimizerError> {
     if staircase && elapsed.r#type().data_type().is_integer() {
         let Some(duration) = step_boundary(elapsed, duration)? else {
-            return Ok(convert_to(elapsed, DataType::F64)?.fill_like(0f64)?);
+            return Ok(elapsed.convert_to(DataType::F64)?.fill_like(0f64)?);
         };
-        return Ok(convert_to(&Div::div(elapsed, &duration)?, DataType::F64)?);
+        return Ok(Div::div(elapsed, &duration)?.convert_to(DataType::F64)?);
     }
 
-    let elapsed = convert_to(elapsed, DataType::F64)?;
+    let elapsed = elapsed.convert_to(DataType::F64)?;
     let intervals = Div::div(&elapsed, &elapsed.fill_like(duration as f64)?)?;
     if staircase { Ok(intervals.floor()?) } else { Ok(intervals) }
 }
@@ -2686,7 +2688,7 @@ mod tests {
 
         impl Schedule for SquareRootSchedule {
             fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-                let count = convert_to(count, DataType::F32)?;
+                let count = count.convert_to(DataType::F32)?;
                 Ok(Add::add(&count, &count.fill_like(1f32)?)?.sqrt()?)
             }
         }

@@ -643,7 +643,7 @@ mod tests {
         REFERENCE_TOLERANCE, assert_close, assert_reference_leaf, iterate, matrix_norms, reference_leaf,
         reference_updates, standard,
     };
-    use crate::{LinearSchedule, Masked, NewtonSchulzCoefficients, convert_to};
+    use crate::{LinearSchedule, Masked, NewtonSchulzCoefficients, OptimizerValueExtension};
 
     use super::*;
 
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(state, expected_state);
         assert_eq!(
             updates,
-            expected.iter().map(|update| convert_to(update, DataType::BF16).unwrap()).collect::<Vec<_>>(),
+            expected.iter().map(|update| update.convert_to(DataType::BF16).unwrap()).collect::<Vec<_>>(),
         );
     }
 

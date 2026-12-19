@@ -11,7 +11,7 @@ use ryft_core::{ComparisonDirection, DataType, Mul, Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, filled_statistics,
     initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_finite, validate_floating_point,
     validate_non_negative, validate_parameters, validate_positive, validate_statistics,
 };
@@ -244,8 +244,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = convert_to(&first_moment, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = first_moment.convert_to(statistic_type)?;
 
             // Both combinations must read the previous momentum. Reusing the interpolation for the next momentum would
             // let `β₁` affect later steps.
@@ -262,12 +262,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
                 }
             };
             let first_moment = update_moment(&gradient, &first_moment, self.beta2)?;
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
         }
 
         let state = ScaleByLionState {
-            count: increment_count(&state.count)?,
+            count: state.count.increment_count()?,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
         };
         Ok((S::from_parameters(structure, updates)?, state))
@@ -458,12 +458,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
         for (gradient, (step_size, previous_update)) in gradients.into_parameters().zip(statistics) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
             let step_size_type = step_size.r#type().data_type();
             let previous_update_type = previous_update.r#type().data_type();
-            let step_size = convert_to(&step_size, statistic_type)?;
-            let previous_sign = convert_to(&previous_update.sign()?, statistic_type)?;
-            let previous_update = convert_to(&previous_update, statistic_type)?;
+            let step_size = step_size.convert_to(statistic_type)?;
+            let previous_sign = previous_update.sign()?.convert_to(statistic_type)?;
+            let previous_update = previous_update.convert_to(statistic_type)?;
 
             // The signs remain comparable even when multiplying the original magnitudes would underflow.
             let sign = gradient.sign()?;
@@ -482,9 +482,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
             let changed_sign = agreement.compare(&zero, ComparisonDirection::LessThan)?;
             let step = changed_sign.select(&zero, &Mul::mul(&step_size, &sign)?)?;
             let update = changed_sign.select(&zero, &previous_update)?;
-            updates.push(convert_to(&update, data_type)?);
-            step_sizes.push(convert_to(&step_size, step_size_type)?);
-            previous_updates.push(convert_to(&step, previous_update_type)?);
+            updates.push(update.convert_to(data_type)?);
+            step_sizes.push(step_size.convert_to(step_size_type)?);
+            previous_updates.push(step.convert_to(previous_update_type)?);
         }
 
         let state = ScaleByRpropState {

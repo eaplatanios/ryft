@@ -1,13 +1,13 @@
 //! Choose the sign and size of the step at the end of a [`Chain`](crate::Chain).
-//! [`apply_updates`](crate::apply_updates) adds the step to the parameters, so gradient descent needs a negative
+//! [`apply_updates`](crate::Optimizable::apply_updates) adds the step, so gradient descent needs a negative
 //! multiplier. Use [`Scale`] for a fixed multiplier or [`ScaleBySchedule::learning_rate`] to negate a learning rate
 //! that changes with the step count. To suppress updates entirely, use [`SetToZero`].
 
 use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, convert_to,
-    increment_count, initial_count, statistic_data_type, validate_finite, validate_parameters, validate_scalar,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments, ValidationSource,
+    initial_count, statistic_data_type, validate_finite, validate_parameters, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -61,8 +61,8 @@ impl<P: OptimizerValue> Optimizer<P> for Scale {
             .into_parameters()
             .map(|gradient| {
                 let data_type = gradient.r#type().data_type();
-                let gradient = convert_to(&gradient, statistic_data_type(data_type))?;
-                Ok(convert_to(&Mul::mul(&gradient.fill_like(self.factor)?, &gradient)?, data_type)?)
+                let gradient = gradient.convert_to(statistic_data_type(data_type))?;
+                Ok(Mul::mul(&gradient.fill_like(self.factor)?, &gradient)?.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))
@@ -129,7 +129,7 @@ impl<P: OptimizerValue> ScaleByScheduleState<P> {
     /// Evaluates the schedule once for the whole model at the current step. Incrementing the counter first validates
     /// its type before a custom schedule can use it.
     pub(super) fn advance(self, schedule: &impl Schedule) -> Result<(P, Self), OptimizerError> {
-        let count = increment_count(&self.count)?;
+        let count = self.count.increment_count()?;
         let value = schedule.value(&self.count)?;
         validate_scalar("schedule_value", &value, ValidationSource::Input)?;
         Ok((value, Self { count }))
@@ -209,8 +209,8 @@ pub(crate) fn scale_updates<P: OptimizerValue, S: Parameterized<P>>(
     for update in updates.parameters_mut() {
         let data_type = update.r#type().data_type();
         let statistic_type = statistic_data_type(data_type);
-        let scaled = Mul::mul(&convert_to(factor, statistic_type)?, &convert_to(update, statistic_type)?)?;
-        *update = convert_to(&scaled, data_type)?;
+        let scaled = Mul::mul(&factor.convert_to(statistic_type)?, &update.convert_to(statistic_type)?)?;
+        *update = scaled.convert_to(data_type)?;
     }
     Ok(updates)
 }

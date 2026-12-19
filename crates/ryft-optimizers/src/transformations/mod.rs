@@ -62,7 +62,7 @@
 //! To adapt to the objective, pass its current value in [`UpdateArguments`](crate::UpdateArguments).
 //! [`ReduceOnPlateau`] in [`plateau`] reduces the scale when improvement stalls. [`ScaleByPolyak`] in [`polyak`] uses
 //! the gap to a target value. To try several step sizes along one direction, pair a rule such as [`ScaleByLbfgs`] in
-//! [`lbfgs`] with [`ScaleByBacktrackingLinesearch`] or [`ScaleByZoomLinesearch`] in [`linesearch`]. A line search also
+//! [`lbfgs`] with [`ScaleByBacktrackingLineSearch`] or [`ScaleByZoomLineSearch`] in [`line_search`]. A line search also
 //! needs the original gradients and a function to evaluate trial parameters.
 //!
 //! # Controlling Which Values Change
@@ -90,7 +90,7 @@ pub mod clipping;
 pub mod constraining;
 pub mod factorized;
 pub mod lbfgs;
-pub mod linesearch;
+pub mod line_search;
 pub mod momentum;
 pub mod muon;
 pub mod noise;
@@ -111,10 +111,10 @@ pub use clipping::{AdaptiveGradientClip, Clip, ClipByBlockRms, ClipByGlobalNorm}
 pub use constraining::{KeepParametersNonnegative, ZeroNans, ZeroNansState};
 pub use factorized::{ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleBySm3, ScaleBySm3State};
 pub use lbfgs::{ScaleByLbfgs, ScaleByLbfgsState};
-pub use linesearch::{
-    BacktrackingLinesearchInfo, InitialGuessStrategy, ObjectiveDispatch, ObjectiveScalar,
-    ScaleByBacktrackingLinesearch, ScaleByBacktrackingLinesearchState, ScaleByZoomLinesearch,
-    ScaleByZoomLinesearchState, ZoomLinesearchInfo,
+pub use line_search::{
+    BacktrackingLineSearchInfo, InitialGuessStrategy, ObjectiveDispatch, ObjectiveScalar,
+    ScaleByBacktrackingLineSearch, ScaleByBacktrackingLineSearchState, ScaleByZoomLineSearch,
+    ScaleByZoomLineSearchState, ZoomLineSearchInfo,
 };
 pub use momentum::{Ema, EmaState, Trace, TraceState};
 pub use muon::{

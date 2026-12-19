@@ -6,7 +6,7 @@ use ryft_core::{Add, DataType, Div, Mul, Parameterized, Sub};
 
 use crate::transformations::normalization::scaled_global_squared_norm;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, finite_elements, validate_finite,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, validate_finite,
     validate_non_negative, validate_parameters,
 };
 
@@ -159,16 +159,16 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
 
         let statistic_type =
             if value.r#type().data_type() == DataType::F64 { DataType::F64 } else { squared_norm.r#type().data_type() };
-        let value = convert_to(value, statistic_type)?;
+        let value = value.convert_to(statistic_type)?;
         let zero = value.fill_like(0f64)?;
 
         // Divide the denominator by scale², and both the gap and gradient by scale. This avoids squaring a large
         // magnitude or storing a step too small to represent. Leave small norms unscaled for the epsilon test.
         let one = value.fill_like(1f64)?;
-        let magnitude = convert_to(&magnitude, statistic_type)?;
+        let magnitude = magnitude.convert_to(statistic_type)?;
         let scale = magnitude.maximum(&one)?;
         let small = magnitude.minimum(&one)?;
-        let squared_norm = Mul::mul(&Mul::mul(&convert_to(&squared_norm, statistic_type)?, &small)?, &small)?;
+        let squared_norm = Mul::mul(&Mul::mul(&squared_norm.convert_to(statistic_type)?, &small)?, &small)?;
         let regularizer = Div::div(&Div::div(&value.fill_like(self.epsilon)?, &scale)?, &scale)?;
         let denominator = Add::add(&squared_norm, &regularizer)?;
 
@@ -180,7 +180,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
             // denominator. Even a unit gradient can have a large squared norm across many elements.
             let target = value.fill_like(self.minimum_value)?;
             let gap = Sub::sub(&value, &target)?;
-            let finite = finite_elements(&gap)?;
+            let finite = gap.finite_elements()?;
             let half = value.fill_like(0.5f64)?;
             let half_gap = Sub::sub(&Mul::mul(&value, &half)?, &Mul::mul(&target, &half)?)?;
             (finite.select(&gap, &half_gap)?, finite.select(&denominator, &Mul::mul(&denominator, &half)?)?)
@@ -206,8 +206,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
             .into_iter()
             .map(|gradient| {
                 let data_type = gradient.r#type().data_type();
-                let gradient = Div::div(&convert_to(&gradient, statistic_type)?, &scale)?;
-                Ok(convert_to(&Mul::mul(&step, &gradient)?, data_type)?)
+                let gradient = Div::div(&gradient.convert_to(statistic_type)?, &scale)?;
+                Ok(Mul::mul(&step, &gradient)?.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))

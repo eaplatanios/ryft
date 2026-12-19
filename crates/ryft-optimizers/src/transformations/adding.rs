@@ -9,7 +9,7 @@ use ryft_core::{Add, DataType, Mul, ParameterPath, Parameterized};
 
 use crate::transformations::scaling::ScaleByScheduleState;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, statistic_data_type,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments, statistic_data_type,
     validate_finite, validate_parameters,
 };
 
@@ -123,9 +123,9 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
 
                 let data_type = update.r#type().data_type();
                 let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
-                let parameter = convert_to(parameter, statistic_type)?;
+                let parameter = parameter.convert_to(statistic_type)?;
                 let decay = Mul::mul(&parameter.fill_like(self.rate)?, &parameter)?;
-                Ok(convert_to(&Add::add(&convert_to(&update, statistic_type)?, &decay)?, data_type)?)
+                Ok(Add::add(&update.convert_to(statistic_type)?, &decay)?.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))
@@ -180,8 +180,8 @@ impl<P: OptimizerValue, Decay: Schedule> Optimizer<P> for ScheduledWeightDecay<D
         for (gradient, parameter) in gradients.parameters_mut().zip(parameters.parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = decay_data_type(data_type, parameter.r#type().data_type());
-            let decay = Mul::mul(&convert_to(&rate, statistic_type)?, &convert_to(parameter, statistic_type)?)?;
-            let update = convert_to(&Add::add(&convert_to(gradient, statistic_type)?, &decay)?, data_type)?;
+            let decay = Mul::mul(&rate.convert_to(statistic_type)?, &parameter.convert_to(statistic_type)?)?;
+            let update = Add::add(&gradient.convert_to(statistic_type)?, &decay)?.convert_to(data_type)?;
 
             // Preserve the incoming update exactly at a zero rate, even for a non-finite parameter.
             *gradient = disabled.select(gradient, &update)?;

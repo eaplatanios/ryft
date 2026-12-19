@@ -20,10 +20,10 @@ use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::rms::safe_divide_by_root;
 use crate::transformations::static_dimensions;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, filled_statistics,
-    increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment, validate_decay_rate,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    filled_statistics, initial_count, statistic_data_type, statistic_type_for, update_moment, validate_decay_rate,
     validate_non_negative, validate_parameters, validate_real, validate_statistic, validate_statistics,
-    validate_structure, zero_count_like,
+    validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -239,7 +239,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         for (path, parameter) in parameters.named_parameters() {
             validate_real(format_args!("the parameter at `{path}`"), parameter, ValidationSource::Input)?;
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
-            let unused = convert_to(&zero_count_like(parameter)?, statistic_type)?.reshape([1])?;
+            let unused = parameter.zero_count_like()?.convert_to(statistic_type)?.reshape([1])?;
             match self.factored_axes(&path, parameter)? {
                 Some((second_largest, largest)) => {
                     rows.push(zero_reduction(parameter, vec![largest], None)?);
@@ -249,7 +249,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                 None => {
                     rows.push(unused.clone());
                     columns.push(unused);
-                    full.push(convert_to(parameter, statistic_type)?.fill_like(0f64)?);
+                    full.push(parameter.convert_to(statistic_type)?.fill_like(0f64)?);
                 }
             }
         }
@@ -278,15 +278,15 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
 
         // Subtract the offset before converting to `f32`. A large offset could otherwise round away the first few steps
         // of the delayed schedule.
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let step_type = statistic_type_for(&gradients);
         let step = if self.step_offset == 0 {
-            convert_to(&count, step_type)?
+            count.convert_to(step_type)?
         } else {
             let offset = i32::try_from(self.step_offset).unwrap_or(i32::MAX);
             let elapsed =
                 Sub::sub(&state.count, &state.count.fill_like(offset)?)?.maximum(&state.count.fill_like(0i32)?)?;
-            convert_to(&increment_count(&elapsed)?, step_type)?
+            elapsed.increment_count()?.convert_to(step_type)?
         };
 
         // Keep the new weight directly. Recovering it by subtracting the rounded decay from one can drop a whole
@@ -346,8 +346,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                 });
             }
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let weight = convert_to(&weight, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let weight = weight.convert_to(statistic_type)?;
             let decay = Sub::sub(&weight.fill_like(1f64)?, &weight)?;
 
             // Weight before squaring so a representable contribution survives even if the square alone overflows.
@@ -360,11 +360,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                 Some((second_largest, largest)) => {
                     let rank = gradient.r#type().rank();
                     let row = Add::add(
-                        &Mul::mul(&decay, &convert_to(&row, statistic_type)?)?,
+                        &Mul::mul(&decay, &row.convert_to(statistic_type)?)?,
                         &mean_second_moment(&contribution, largest)?,
                     )?;
                     let column = Add::add(
-                        &Mul::mul(&decay, &convert_to(&column, statistic_type)?)?,
+                        &Mul::mul(&decay, &column.convert_to(statistic_type)?)?,
                         &mean_second_moment(&contribution, second_largest)?,
                     )?;
 
@@ -382,20 +382,20 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                     let update = Mul::mul(&normalized, &safe_sqrt(&row_mean)?.broadcast_like(&gradient, &mean_axes)?)?;
                     let update = safe_divide_by_root(&update, &column, Some(&column_axes))?;
 
-                    updates.push(convert_to(&update, data_type)?);
-                    rows.push(convert_to(&row, row_type)?);
-                    columns.push(convert_to(&column, column_type)?);
+                    updates.push(update.convert_to(data_type)?);
+                    rows.push(row.convert_to(row_type)?);
+                    columns.push(column.convert_to(column_type)?);
                     full.push(second_moment);
                 }
                 None => {
                     let second_moment =
-                        Add::add(&Mul::mul(&decay, &convert_to(&second_moment, statistic_type)?)?, &contribution)?;
+                        Add::add(&Mul::mul(&decay, &second_moment.convert_to(statistic_type)?)?, &contribution)?;
                     let update = safe_divide_by_root(&gradient, &second_moment, None)?;
 
-                    updates.push(convert_to(&update, data_type)?);
+                    updates.push(update.convert_to(data_type)?);
                     rows.push(row);
                     columns.push(column);
-                    full.push(convert_to(&second_moment, second_moment_type)?);
+                    full.push(second_moment.convert_to(second_moment_type)?);
                 }
             }
         }
@@ -589,8 +589,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
             let accumulator_type = accumulator.r#type().data_type();
             let momentum_type = momentum.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let accumulator = convert_to(&accumulator, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let accumulator = accumulator.convert_to(statistic_type)?;
 
             // The state stores one vector per leaf in axis order. Broadcasting each segment along its own axis gives
             // every element the upper bound from each slice that contains it.
@@ -629,7 +629,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                 Add::add(&estimate, &gradient.fill_like(self.epsilon)?)?
             };
             let update = safe_divide_by_root(&gradient, &regularized, None)?;
-            let momentum = update_moment(&update, &convert_to(&momentum, statistic_type)?, self.beta1)?;
+            let momentum = update_moment(&update, &momentum.convert_to(statistic_type)?, self.beta1)?;
 
             let accumulator = if rank < 2 {
                 estimate
@@ -647,9 +647,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                 Concatenate::concatenate(&maxima, 0)?
             };
 
-            updates.push(convert_to(&momentum, data_type)?);
-            accumulators.push(convert_to(&accumulator, accumulator_type)?);
-            momenta.push(convert_to(&momentum, momentum_type)?);
+            updates.push(momentum.convert_to(data_type)?);
+            accumulators.push(accumulator.convert_to(accumulator_type)?);
+            momenta.push(momentum.convert_to(momentum_type)?);
         }
 
         let state = ScaleBySm3State {

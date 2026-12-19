@@ -9,8 +9,8 @@ use ryft_core::{Add, DataType, Mul, Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
-    filled_statistics, increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, bias_corrected,
+    bias_correction, filled_statistics, initial_count, statistic_data_type, statistic_type_for, update_moment,
     validate_decay_rate, validate_finite, validate_floating_point, validate_parameters, validate_statistics,
 };
 
@@ -137,14 +137,14 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let trace_type = trace.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
 
             // Nesterov momentum uses the updated trace before rounding it to the storage type.
             let decay = gradient.fill_like(self.decay)?;
-            let trace = Add::add(&gradient, &Mul::mul(&decay, &convert_to(&trace, statistic_type)?)?)?;
+            let trace = Add::add(&gradient, &Mul::mul(&decay, &trace.convert_to(statistic_type)?)?)?;
             let update = if self.nesterov { Add::add(&gradient, &Mul::mul(&decay, &trace)?)? } else { trace.clone() };
-            updates.push(convert_to(&update, data_type)?);
-            traces.push(convert_to(&trace, trace_type)?);
+            updates.push(update.convert_to(data_type)?);
+            traces.push(trace.convert_to(trace_type)?);
         }
 
         let state = TraceState { trace: S::from_parameters(structure.clone(), traces)?, leaf: PhantomData };
@@ -276,9 +276,9 @@ impl<P: OptimizerValue> Optimizer<P> for Ema {
         let paths = validate_parameters(&gradients, parameters)?;
         validate_statistics("ema", &paths, &state.ema, parameters)?;
 
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let correction = if self.debias {
-            let step = convert_to(&count, statistic_type_for(&gradients))?;
+            let step = count.convert_to(statistic_type_for(&gradients))?;
             Some(bias_correction(&step, self.decay)?)
         } else {
             None
@@ -292,14 +292,14 @@ impl<P: OptimizerValue> Optimizer<P> for Ema {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let average_type = average.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let average = update_moment(&gradient, &convert_to(&average, statistic_type)?, self.decay)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let average = update_moment(&gradient, &average.convert_to(statistic_type)?, self.decay)?;
             let update = match &correction {
                 Some(correction) => bias_corrected(&average, correction)?,
                 None => average.clone(),
             };
-            updates.push(convert_to(&update, data_type)?);
-            averages.push(convert_to(&average, average_type)?);
+            updates.push(update.convert_to(data_type)?);
+            averages.push(average.convert_to(average_type)?);
         }
 
         let state = EmaState { count, ema: S::from_parameters(structure.clone(), averages)? };

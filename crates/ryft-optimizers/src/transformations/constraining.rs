@@ -8,8 +8,8 @@ use ryft_core::{Add, Neg, Parameter, Parameterized, ReductionKind};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, convert_to, promote_pair,
-    validate_flag, validate_leaf_count, validate_parameters, validate_path, validate_structure, zero_count_like,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    promote_pair, validate_flag, validate_leaf_count, validate_parameters, validate_path, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -56,7 +56,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
         let found_nan = parameters
             .parameters()
             .map(|parameter| {
-                let zero = zero_count_like(parameter)?;
+                let zero = parameter.zero_count_like()?;
                 Ok(zero.not_equal(&zero)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
@@ -89,7 +89,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
             found_nan.push(if gradient.r#type().rank() == 0 {
                 is_nan.clone()
             } else {
-                is_nan.reduce(&all_axes(&is_nan), ReductionKind::Any)?
+                is_nan.reduce(&is_nan.all_axes(), ReductionKind::Any)?
             });
             updates.push(is_nan.select(&gradient.fill_like(0f64)?, &gradient)?);
         }
@@ -103,7 +103,7 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
 /// `θ` and an update `u`, the result is `−θ` if `θ + u < 0` and `u` otherwise. This also corrects an initially negative
 /// parameter if the proposed update would leave it negative.
 ///
-/// Each output uses the common data type that [`apply_updates`](crate::apply_updates) uses for addition. When the
+/// Each output has the same data type as the sum in [`apply_updates`](crate::Optimizable::apply_updates). When the
 /// update has lower precision than the parameter, preserving the precision of `−θ` makes the sum exactly zero.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeepParametersNonnegative;
@@ -142,8 +142,8 @@ impl<P: OptimizerValue> Optimizer<P> for KeepParametersNonnegative {
             .map(|(index, ((path, update), (actual, parameter)))| {
                 validate_path("parameters", index, &path, &actual)?;
                 let data_type = promote_pair(&path, ("parameter", parameter), ("update", &update))?;
-                let parameter = convert_to(parameter, data_type)?;
-                let update = convert_to(&update, data_type)?;
+                let parameter = parameter.convert_to(data_type)?;
+                let update = update.convert_to(data_type)?;
                 let negative = Add::add(&parameter, &update)?.less_than(&parameter.fill_like(0f64)?)?;
                 Ok(negative.select(&Neg::neg(&parameter)?, &update)?)
             })
@@ -159,7 +159,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, bf16};
 
-    use crate::apply_updates;
+    use crate::Optimizable;
     use crate::tests::{
         PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, state_paths,
         vector_updates,
@@ -253,7 +253,7 @@ mod tests {
         let updates = Array::vector(vec![bf16::from_f32(-2.0), bf16::from_f32(0.0), bf16::from_f32(-1.0)]).unwrap();
         let (updates, ()) =
             KeepParametersNonnegative::new().update(updates, (), &parameters, &UpdateArguments::new()).unwrap();
-        assert_eq!(apply_updates(parameters, updates), Ok(Array::vector(vec![0.0f32, 0.0, 1.0]).unwrap()));
+        assert_eq!(parameters.apply_updates(updates), Ok(Array::vector(vec![0.0f32, 0.0, 1.0]).unwrap()));
     }
 
     #[test]
@@ -275,7 +275,7 @@ mod tests {
                 .update(gradients, (), &parameters, &UpdateArguments::new())
                 .unwrap();
             updates.push(parity_elements(&step_updates));
-            parameters = apply_updates(parameters, step_updates).unwrap();
+            parameters = parameters.apply_updates(step_updates).unwrap();
         }
         assert_parity(&updates, &EXPECTED);
     }

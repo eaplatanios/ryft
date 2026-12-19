@@ -2,14 +2,14 @@
 //!
 //! [`Lbfgs`] uses recent changes in the parameters and gradients to estimate a direction, then chooses how far to move
 //! along it. The default line search needs the current objective value, its gradients, and a function that evaluates
-//! both at trial parameters. Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
+//! both at trial points. Use [`Lbfgs::without_line_search`] to control the step with a learning rate schedule alone.
 
 use ryft_core::{Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
     InitialGuessStrategy, Optimizer, OptimizerError, OptimizerValue, ScaleByLbfgs, ScaleByLbfgsState, ScaleBySchedule,
-    ScaleByScheduleState, ScaleByZoomLinesearch, Schedule, UpdateArguments, promote_gradients, restore_precision,
+    ScaleByScheduleState, ScaleByZoomLineSearch, Schedule, UpdateArguments, promote_gradients, restore_precision,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -29,7 +29,7 @@ parameterized_state! {
         learning_rate: ScaleByScheduleState<P>,
 
         /// One entry for the configured line search, or an empty vector when the optimizer skips the search.
-        linesearch: Vec<I>,
+        line_search: Vec<I>,
     }
 }
 
@@ -48,8 +48,8 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 
     /// Returns the state of the configured line search, or [`None`] when the schedule alone controls the step.
     #[inline]
-    pub fn linesearch(&self) -> Option<&I> {
-        self.linesearch.first()
+    pub fn line_search(&self) -> Option<&I> {
+        self.line_search.first()
     }
 }
 
@@ -57,10 +57,10 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// (1989)](https://doi.org/10.1007/BF01589116). Each step uses a short history of parameter and gradient differences to
 /// approximate the action of the inverse Hessian without storing a dense matrix.
 ///
-/// Pass the current gradients to [`Optimizer::update`]. For the default [`ScaleByZoomLinesearch`], supply the same
+/// Pass the current gradients to [`Optimizer::update`]. For the default [`ScaleByZoomLineSearch`], supply the same
 /// gradients and the current objective value in [`UpdateArguments`], along with a function that evaluates both at trial
 /// parameters. The search needs the original gradients to measure the slope along the preconditioned direction. Add the
-/// returned updates to the parameters with [`apply_updates`](crate::apply_updates).
+/// returned updates to the parameters with [`apply_updates`](crate::Optimizable::apply_updates).
 ///
 /// # Update Rule
 ///
@@ -96,8 +96,8 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]) and allows up to 20 trials.
 /// Supply the objective with [`UpdateArguments::with_value_and_gradient_function`]. The search stops early in both
 /// eager and compiled steps. [`Self::with_learning_rate`] scales the direction before the search. For a value-only
-/// search, use [`Self::with_linesearch`] with [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch).
-/// [`Self::without_linesearch`] fixes `αₜ = 1` and removes the need for objective evaluations in the optimizer.
+/// search, use [`Self::with_line_search`] with [`ScaleByBacktrackingLineSearch`](crate::ScaleByBacktrackingLineSearch).
+/// [`Self::without_line_search`] fixes `αₜ = 1` and removes the need for objective evaluations in the optimizer.
 ///
 /// # Reusing a Search Result
 ///
@@ -108,7 +108,7 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///
 /// ```rust
 /// use ryft_core::{Array, FillLike, Mul};
-/// use ryft_optimizers::{Lbfgs, Optimizer, OptimizerError, OptimizerValue, UpdateArguments, apply_updates};
+/// use ryft_optimizers::{Lbfgs, Optimizable, Optimizer, OptimizerError, OptimizerValue, UpdateArguments};
 ///
 /// # fn main() -> Result<(), OptimizerError> {
 /// fn objective<P: OptimizerValue>(x: &P) -> Result<(P, P), OptimizerError> {
@@ -130,10 +130,10 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///             .with_gradients(&gradient)
 ///             .with_value_and_gradient_function(&objective),
 ///     )?;
-///     x = apply_updates(x.clone(), update)?;
+///     x = x.apply_updates(update)?;
 ///     state = next_state;
 ///
-///     let search = state.linesearch().unwrap();
+///     let search = state.line_search().unwrap();
 ///     value = search.value().clone();
 ///     gradient = search.gradients().clone();
 /// }
@@ -149,7 +149,7 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///     optimization](https://doi.org/10.1007/BF01589116).
 ///   - Nocedal and Wright (2006). [Numerical Optimization](https://doi.org/10.1007/978-0-387-40065-5), second edition.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Lbfgs<LearningRate: Schedule = f64, L = ScaleByZoomLinesearch> {
+pub struct Lbfgs<LearningRate: Schedule = f64, L = ScaleByZoomLineSearch> {
     /// Preconditions the current gradient using recent parameter and gradient differences.
     lbfgs: ScaleByLbfgs,
 
@@ -157,7 +157,7 @@ pub struct Lbfgs<LearningRate: Schedule = f64, L = ScaleByZoomLinesearch> {
     learning_rate: ScaleBySchedule<LearningRate>,
 
     /// Optional search along the scaled direction.
-    linesearch: Option<L>,
+    line_search: Option<L>,
 }
 
 impl Lbfgs {
@@ -167,8 +167,8 @@ impl Lbfgs {
         Self {
             lbfgs: ScaleByLbfgs::new(),
             learning_rate: ScaleBySchedule::learning_rate(1.0),
-            linesearch: Some(
-                ScaleByZoomLinesearch::new(20).unwrap().with_initial_guess_strategy(InitialGuessStrategy::One),
+            line_search: Some(
+                ScaleByZoomLineSearch::new(20).unwrap().with_initial_guess_strategy(InitialGuessStrategy::One),
             ),
         }
     }
@@ -188,7 +188,7 @@ impl<LearningRate: Schedule, L> Lbfgs<LearningRate, L> {
         Lbfgs {
             lbfgs: self.lbfgs,
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
-            linesearch: self.linesearch,
+            line_search: self.line_search,
         }
     }
 
@@ -212,18 +212,18 @@ impl<LearningRate: Schedule, L> Lbfgs<LearningRate, L> {
     }
 
     /// Replaces the search along the scaled direction. The new search determines which [`UpdateArguments`] the
-    /// optimizer needs. Use [`Self::without_linesearch`] to disable the search without specifying a new type.
+    /// optimizer needs. Use [`Self::without_line_search`] to disable the search without specifying a new type.
     /// Passing [`None`] here requires a type for `T`.
     #[inline]
-    pub fn with_linesearch<T>(self, linesearch: Option<T>) -> Lbfgs<LearningRate, T> {
-        Lbfgs { lbfgs: self.lbfgs, learning_rate: self.learning_rate, linesearch }
+    pub fn with_line_search<T>(self, line_search: Option<T>) -> Lbfgs<LearningRate, T> {
+        Lbfgs { lbfgs: self.lbfgs, learning_rate: self.learning_rate, line_search }
     }
 
     /// Disables the line search. The optimizer returns the preconditioned gradient multiplied by the negative scheduled
     /// learning rate and accepts empty [`UpdateArguments`].
     #[inline]
-    pub fn without_linesearch(mut self) -> Self {
-        self.linesearch = None;
+    pub fn without_line_search(mut self) -> Self {
+        self.line_search = None;
         self
     }
 
@@ -241,8 +241,8 @@ impl<LearningRate: Schedule, L> Lbfgs<LearningRate, L> {
 
     /// Returns the configured line search, or [`None`] when the schedule alone controls the step.
     #[inline]
-    pub fn linesearch(&self) -> Option<&L> {
-        self.linesearch.as_ref()
+    pub fn line_search(&self) -> Option<&L> {
+        self.line_search.as_ref()
     }
 }
 
@@ -253,10 +253,10 @@ impl<P: OptimizerValue, LearningRate: Schedule, L: Optimizer<P>> Optimizer<P> fo
         Ok(LbfgsState {
             lbfgs: self.lbfgs.initialize(parameters)?,
             learning_rate: self.learning_rate.initialize(parameters)?,
-            linesearch: self
-                .linesearch
+            line_search: self
+                .line_search
                 .iter()
-                .map(|linesearch| linesearch.initialize(parameters))
+                .map(|line_search| line_search.initialize(parameters))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -268,8 +268,8 @@ impl<P: OptimizerValue, LearningRate: Schedule, L: Optimizer<P>> Optimizer<P> fo
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let LbfgsState { lbfgs, learning_rate, mut linesearch } = state;
-        if linesearch.len() != usize::from(self.linesearch.is_some()) {
+        let LbfgsState { lbfgs, learning_rate, mut line_search } = state;
+        if line_search.len() != usize::from(self.line_search.is_some()) {
             return Err(OptimizerError::StructureMismatch {
                 message: "the line search state of `Lbfgs` does not match its configuration".to_string(),
             });
@@ -279,12 +279,12 @@ impl<P: OptimizerValue, LearningRate: Schedule, L: Optimizer<P>> Optimizer<P> fo
         let (updates, lbfgs) = self.lbfgs.update(gradients, lbfgs, parameters, arguments)?;
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
         let mut updates = restore_precision(updates, &data_types)?;
-        if let Some(search) = &self.linesearch {
-            let (searched, state) = search.update(updates, linesearch.pop().unwrap(), parameters, arguments)?;
+        if let Some(search) = &self.line_search {
+            let (searched, state) = search.update(updates, line_search.pop().unwrap(), parameters, arguments)?;
             updates = searched;
-            linesearch.push(state);
+            line_search.push(state);
         }
-        Ok((updates, LbfgsState { lbfgs, learning_rate, linesearch }))
+        Ok((updates, LbfgsState { lbfgs, learning_rate, line_search }))
     }
 }
 
@@ -296,7 +296,7 @@ mod tests {
     use ryft_core::{Array, Mul, Reduce, ReductionKind, f16};
 
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
-    use crate::{ScaleByBacktrackingLinesearch, apply_updates};
+    use crate::{Optimizable, ScaleByBacktrackingLineSearch};
 
     use super::*;
 
@@ -329,21 +329,21 @@ mod tests {
                         .with_value_and_gradient_function(&objective),
                 )
                 .unwrap();
-            parameters = apply_updates(parameters, updates).unwrap();
+            parameters = parameters.apply_updates(updates).unwrap();
             state = next_state;
         }
         (parameters[0].elements::<f32>().unwrap(), values)
     }
 
     #[test]
-    fn test_lbfgs_state_linesearch() {
+    fn test_lbfgs_state_line_search() {
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = Lbfgs::new().initialize(&parameters).unwrap();
-        assert!(state.linesearch().is_some());
+        assert!(state.line_search().is_some());
         assert_eq!(state.lbfgs().count(), state.learning_rate().count());
 
-        let state = Lbfgs::new().without_linesearch().initialize(&parameters).unwrap();
-        assert!(state.linesearch().is_none());
+        let state = Lbfgs::new().without_line_search().initialize(&parameters).unwrap();
+        assert!(state.line_search().is_none());
     }
 
     #[test]
@@ -352,8 +352,8 @@ mod tests {
         assert_eq!(optimizer.lbfgs(), &ScaleByLbfgs::new());
         assert_eq!(optimizer.learning_rate(), &1.0);
         assert_eq!(
-            optimizer.linesearch(),
-            Some(&ScaleByZoomLinesearch::new(20).unwrap().with_initial_guess_strategy(InitialGuessStrategy::One)),
+            optimizer.line_search(),
+            Some(&ScaleByZoomLineSearch::new(20).unwrap().with_initial_guess_strategy(InitialGuessStrategy::One)),
         );
         assert_eq!(Lbfgs::default(), optimizer);
     }
@@ -379,16 +379,16 @@ mod tests {
     }
 
     #[test]
-    fn test_lbfgs_with_linesearch() {
-        let search = ScaleByBacktrackingLinesearch::new(10);
-        let optimizer = Lbfgs::new().with_learning_rate(0.5).with_linesearch(Some(search.clone()));
+    fn test_lbfgs_with_line_search() {
+        let search = ScaleByBacktrackingLineSearch::new(10);
+        let optimizer = Lbfgs::new().with_learning_rate(0.5).with_line_search(Some(search.clone()));
         assert_eq!(optimizer.learning_rate(), &0.5);
-        assert_eq!(optimizer.linesearch(), Some(&search));
+        assert_eq!(optimizer.line_search(), Some(&search));
     }
 
     #[test]
-    fn test_lbfgs_without_linesearch() {
-        assert_eq!(Lbfgs::new().without_linesearch().linesearch(), None);
+    fn test_lbfgs_without_line_search() {
+        assert_eq!(Lbfgs::new().without_line_search().line_search(), None);
     }
 
     #[test]
@@ -396,14 +396,14 @@ mod tests {
         let paths = state_paths(&Lbfgs::new().with_memory_size(2).unwrap());
         assert_eq!(paths[0], "$.lbfgs.count");
         assert_eq!(paths[10], "$.learning_rate.count");
-        assert_eq!(paths[11], "$.linesearch[0].learning_rate");
+        assert_eq!(paths[11], "$.line_search[0].learning_rate");
         assert_eq!(paths.len(), 18);
     }
 
     #[test]
     fn test_lbfgs_update() {
         // Without a search the schedule alone scales the initial direction `−(1, 2) / √5`.
-        let (parameters, _) = minimize(&Lbfgs::new().with_learning_rate(0.5).without_linesearch(), 1);
+        let (parameters, _) = minimize(&Lbfgs::new().with_learning_rate(0.5).without_line_search(), 1);
         assert!((parameters[0] - (1.0 - 0.5 / 5f32.sqrt())).abs() < 1e-6);
         assert!((parameters[1] - (1.0 - 1.0 / 5f32.sqrt())).abs() < 1e-6);
 
@@ -413,7 +413,7 @@ mod tests {
         assert!(parameters.iter().all(|parameter| parameter.abs() < 1e-4), "{parameters:?}");
 
         // Backtracking should also approach the minimizer using only objective values at trial points.
-        let optimizer = Lbfgs::new().with_linesearch(Some(ScaleByBacktrackingLinesearch::new(20)));
+        let optimizer = Lbfgs::new().with_line_search(Some(ScaleByBacktrackingLineSearch::new(20)));
         let (parameters, values) = minimize(&optimizer, 20);
         assert!(values.windows(2).all(|pair| pair[1] <= pair[0]), "{values:?}");
         assert!(parameters.iter().all(|parameter| parameter.abs() < 1e-3), "{parameters:?}");
@@ -423,7 +423,7 @@ mod tests {
     fn test_lbfgs_update_low_precision() {
         // Normalization alone would round the small component to zero in `f16`. The learning rate rescales it before
         // the final conversion.
-        let optimizer = Lbfgs::new().with_learning_rate(512f64).without_linesearch();
+        let optimizer = Lbfgs::new().with_learning_rate(512f64).without_line_search();
         let small = 2f32.powi(-20);
         let gradient = Array::vector(vec![f16::from_f32(512.0), f16::from_f32(small)]).unwrap();
         let parameter = Array::vector(vec![0f32; 2]).unwrap();
@@ -451,18 +451,18 @@ mod tests {
         let (update, state) = optimizer.update(x.clone(), state, &x, &arguments).unwrap();
 
         // The first trial reaches the minimum. No later trial may invoke the objective.
-        let search = state.linesearch().unwrap();
+        let search = state.line_search().unwrap();
         assert_eq!(calls.get(), 1);
-        assert_eq!(search.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(search.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(search.value(), &Array::scalar(0f32).unwrap());
-        assert_eq!(search.gradients(), &apply_updates(x.clone(), update).unwrap());
+        assert_eq!(search.gradients(), &x.clone().apply_updates(update).unwrap());
     }
 
     #[test]
-    fn test_lbfgs_update_mismatched_linesearch_state() {
+    fn test_lbfgs_update_mismatched_line_search_state() {
         let parameters = Array::scalar(1f32).unwrap();
         let with_search = Lbfgs::new();
-        let without_search = Lbfgs::new().without_linesearch();
+        let without_search = Lbfgs::new().without_line_search();
         let arguments = UpdateArguments::new();
 
         let state = without_search.initialize(&parameters).unwrap();

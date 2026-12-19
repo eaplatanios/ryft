@@ -20,7 +20,7 @@
 //!
 //! ```rust
 //! use ryft_core::{Array, ParameterPath};
-//! use ryft_optimizers::{Optimizer, Partition, Sgd, UpdateArguments, apply_updates};
+//! use ryft_optimizers::{Optimizable, Optimizer, Partition, Sgd, UpdateArguments};
 //!
 //! # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
 //! let parameters = (Array::scalar(1.0f32)?, Array::scalar(5.0f32)?);
@@ -28,7 +28,7 @@
 //! let optimizer = Partition::selective(Sgd::new(0.25), |path| *path == ParameterPath::root().tuple_index(0));
 //! let state = optimizer.initialize(&parameters)?;
 //! let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
-//! let (bias, weight) = apply_updates(parameters, updates)?;
+//! let (bias, weight) = parameters.apply_updates(updates)?;
 //! assert_eq!(bias, Array::scalar(1.0f32)?);
 //! assert_eq!(weight, Array::scalar(4.0f32)?);
 //! # Ok(())

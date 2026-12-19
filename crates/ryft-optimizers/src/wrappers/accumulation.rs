@@ -14,10 +14,10 @@ use crate::macros::parameterized_state;
 use crate::transformations::normalization::global_squared_norm;
 use crate::wrappers::conditional_update;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, all_axes, convert_to,
-    filled_statistics, finite_elements, increment_count, initial_count, promote_pair, running_mean,
-    statistic_data_type, validate_count, validate_flag, validate_floating_point, validate_leaf_count,
-    validate_non_negative, validate_parameters, validate_scalar, validate_statistics,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments, ValidationSource,
+    filled_statistics, initial_count, promote_pair, running_mean, statistic_data_type, validate_count, validate_flag,
+    validate_floating_point, validate_leaf_count, validate_non_negative, validate_parameters, validate_scalar,
+    validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -291,8 +291,9 @@ impl<O, Window: Schedule> MultiSteps<O, Window> {
                 let mut count: Option<P> = None;
                 for gradient in gradients.parameters() {
                     // Count in `i64` both within and across leaves. A wrapped `i32` count could accept a bad batch.
-                    let leaf_count = convert_to(&Not::not(&finite_elements(gradient)?)?, DataType::I64)?
-                        .reduce(&all_axes(gradient), ReductionKind::Sum)?;
+                    let leaf_count = Not::not(&gradient.finite_elements()?)?
+                        .convert_to(DataType::I64)?
+                        .reduce(&gradient.all_axes(), ReductionKind::Sum)?;
                     count = Some(match count {
                         None => leaf_count,
                         Some(count) => Add::add(&count, &leaf_count)?,
@@ -368,8 +369,8 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
             squared_norm: previous_squared_norm,
         } = state;
 
-        let count = increment_count(&mini_step)?;
-        let next_gradient_step = increment_count(&gradient_step)?;
+        let count = mini_step.increment_count()?;
+        let next_gradient_step = gradient_step.increment_count()?;
         let every_k = if let Some(length) = self.fixed_every_k {
             mini_step.fill_like(length)?
         } else {
@@ -381,7 +382,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
             let valid = length
                 .compare(&one, ComparisonDirection::GreaterThanOrEqual)?
                 .and(&length.compare(&upper, ComparisonDirection::LessThan)?)?;
-            convert_to(&valid.select(&length, &one)?, DataType::I32)?
+            valid.select(&length, &one)?.convert_to(DataType::I32)?
         };
 
         // Only an accepted mini-step can complete the window. Rejections still update the recorded decision.
@@ -397,7 +398,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
         }
         if let (Some(norm), Some(previous)) = (squared_norm.first_mut(), previous_squared_norm.first()) {
             validate_scalar("squared_norm", previous, ValidationSource::State)?;
-            *norm = convert_to(norm, previous.r#type().data_type())?;
+            *norm = norm.convert_to(previous.r#type().data_type())?;
         }
         let at_boundary = count.compare(&every_k, ComparisonDirection::GreaterThanOrEqual)?;
         let emit = match should_skip.first() {
@@ -415,11 +416,11 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
             let data_type = gradient.r#type().data_type();
             let statistic_type =
                 statistic_data_type(promote_pair(path, ("accumulated gradient", &previous), ("gradient", &gradient))?);
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let accumulator = convert_to(&previous, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let accumulator = previous.convert_to(statistic_type)?;
 
             let candidate = if self.gradient_mean {
-                running_mean(&accumulator, &gradient, &convert_to(&count, statistic_type)?)?
+                running_mean(&accumulator, &gradient, &count.convert_to(statistic_type)?)?
             } else {
                 Add::add(&gradient, &accumulator)?
             };
@@ -427,9 +428,9 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
                 Some(skipped) => skipped.select(&accumulator, &candidate)?,
                 None => candidate,
             };
-            inner_gradients.push(convert_to(&accepted, data_type)?);
+            inner_gradients.push(accepted.convert_to(data_type)?);
 
-            let stored = convert_to(&accepted, previous.r#type().data_type())?;
+            let stored = accepted.convert_to(previous.r#type().data_type())?;
             accumulated.push(emit.select(&previous.fill_like(0f64)?, &stored)?);
         }
 
@@ -542,7 +543,7 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
         let paths = validate_parameters(&gradients, parameters)?;
         validate_statistics("accumulated_updates", &paths, &state.accumulated_updates, parameters)?;
 
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let zero_count = state.count.fill_like(0i32)?;
         let reset = state.count.compare(&zero_count, ComparisonDirection::Equal)?;
         let emit = count.compare(&count.fill_like(self.every_k as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
@@ -556,12 +557,12 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
             let accumulator_type = accumulator.r#type().data_type();
             let statistic_type =
                 statistic_data_type(promote_pair(path, ("accumulated update", &accumulator), ("gradient", &gradient))?);
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
             let zero = gradient.fill_like(0f64)?;
-            let previous = reset.select(&zero, &convert_to(&accumulator, statistic_type)?)?;
+            let previous = reset.select(&zero, &accumulator.convert_to(statistic_type)?)?;
             let sum = Add::add(&previous, &gradient)?;
-            updates.push(convert_to(&emit.select(&sum, &zero)?, data_type)?);
-            accumulated.push(convert_to(&sum, accumulator_type)?);
+            updates.push(emit.select(&sum, &zero)?.convert_to(data_type)?);
+            accumulated.push(sum.convert_to(accumulator_type)?);
         }
 
         let state = ApplyEveryState {
@@ -575,7 +576,7 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
 /// Narrows a nonnegative `i64` count only after clamping it to the diagnostic range in [`MultiStepsState`].
 fn saturated_non_finite_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
     let maximum = count.fill_like(i32::MAX)?;
-    Ok(convert_to(&count.minimum(&maximum)?, DataType::I32)?)
+    Ok(count.minimum(&maximum)?.convert_to(DataType::I32)?)
 }
 
 #[cfg(test)]
@@ -666,7 +667,7 @@ mod tests {
 
         impl Schedule for InvalidLength {
             fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-                Ok(convert_to(count, DataType::F32)?.fill_like(f32::NAN)?)
+                Ok(count.convert_to(DataType::F32)?.fill_like(f32::NAN)?)
             }
         }
 

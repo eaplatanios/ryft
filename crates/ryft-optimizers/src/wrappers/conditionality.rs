@@ -14,8 +14,8 @@ use ryft_core::{ComparisonDirection, Parameter, Parameterized, ReductionKind};
 use crate::macros::parameterized_state;
 use crate::wrappers::conditional_update;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, finite_elements,
-    increment_count, initial_count, validate_flag,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    initial_count, validate_flag,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -148,14 +148,14 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
         validate_flag("last_finite", &last_finite, ValidationSource::State)?;
         let mut finite = last_finite.fill_like(true)?;
         for gradient in gradients.parameters() {
-            let leaf_finite = finite_elements(gradient)?.reduce(&all_axes(gradient), ReductionKind::All)?;
+            let leaf_finite = gradient.finite_elements()?.reduce(&gradient.all_axes(), ReductionKind::All)?;
             finite = finite.and(&leaf_finite)?;
         }
 
         let not_finite_count =
-            finite.select(&not_finite_count.fill_like(0i32)?, &increment_count(&not_finite_count)?)?;
+            finite.select(&not_finite_count.fill_like(0i32)?, &not_finite_count.increment_count()?)?;
         let total_not_finite_count =
-            finite.select(&total_not_finite_count, &increment_count(&total_not_finite_count)?)?;
+            finite.select(&total_not_finite_count, &total_not_finite_count.increment_count()?)?;
         let maximum_consecutive_errors = not_finite_count.fill_like(self.maximum_consecutive_errors as i32)?;
         let apply =
             finite.or(&not_finite_count.compare(&maximum_consecutive_errors, ComparisonDirection::GreaterThan)?)?;
@@ -310,7 +310,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ConditionalState { step, inner_state } = state;
-        let next_step = increment_count(&step)?;
+        let next_step = step.increment_count()?;
         let condition = evaluate_condition(&self.condition, &step)?;
         let (updates, inner_state) = conditional_update(
             &self.inner,
@@ -342,9 +342,7 @@ mod tests {
         parity_updates, state_data_types, state_paths, vector_updates,
     };
     use crate::wrappers::tests::argument_probe_update;
-    use crate::{
-        Adam, KeepParametersNonnegative, Scale, ScaleBySchedule, Sgd, Trace, apply_updates, filled_statistics,
-    };
+    use crate::{Adam, KeepParametersNonnegative, Optimizable, Scale, ScaleBySchedule, Sgd, Trace, filled_statistics};
 
     use super::*;
 
@@ -567,7 +565,7 @@ mod tests {
             assert_eq!(next_state.last_finite(), &Array::scalar(last_finite).unwrap());
             assert_eq!(next_state.total_not_finite_count(), &Array::scalar(total_not_finite_count).unwrap());
             updates.push(parity_elements(&step_updates));
-            parameters = apply_updates(parameters, step_updates).unwrap();
+            parameters = parameters.apply_updates(step_updates).unwrap();
             state = next_state;
         }
         assert_parity(&updates, &EXPECTED);
@@ -649,7 +647,7 @@ mod tests {
         let arguments = UpdateArguments::new();
 
         let (update, state) = optimizer.update(gradient.clone(), state, &parameter, &arguments).unwrap();
-        assert_eq!(apply_updates(parameter.clone(), update), Ok(Array::scalar(0f32).unwrap()));
+        assert_eq!(parameter.clone().apply_updates(update), Ok(Array::scalar(0f32).unwrap()));
 
         let (update, _) = optimizer.update(gradient, state, &parameter, &arguments).unwrap();
         assert_eq!(update, Array::scalar(-2f32).unwrap());

@@ -40,8 +40,8 @@
 //! # }
 //! ```
 //!
-//! The first gradient is `[-6, -4]`. Why do both elements increase by about `0.1`? On the first step, Adam divides each
-//! gradient by approximately its own magnitude. Multiplying by the negative learning rate then gives two positive
+//! The first gradient is `[-6, -4]`. Why do both elements increase by about `0.1`? On the first step, Adam divides
+//! each gradient by approximately its own magnitude. Multiplying by the negative learning rate then gives two positive
 //! updates of about the same size. On later steps, Adam draws on the running estimates of the gradients and their
 //! squares in `next_state`. Initializing the state inside the loop would discard that history.
 //!
@@ -79,7 +79,7 @@
 //! can skip steps with non-finite gradients. [`InjectLearningRate`] makes the learning rate part of the state.
 //!
 //! The example passes empty [`UpdateArguments`] because Adam needs only the gradients, parameters and state. A line
-//! search also needs information about the objective. For example, [`ScaleByZoomLinesearch`] uses the current value and
+//! search also needs information about the objective. For example, [`ScaleByZoomLineSearch`] uses the current value and
 //! gradients and a function that evaluates both at trial parameters. The search stops early in both eager and compiled
 //! steps.
 //!
@@ -130,19 +130,19 @@ pub use schedules::{
     PolynomialSchedule, Schedule, SgdrSchedule, WarmupCosineDecaySchedule, WarmupExponentialDecaySchedule,
 };
 pub use transformations::{
-    AdaptiveGradientClip, AddDecayedWeights, AddNoise, AddNoiseState, BacktrackingLinesearchInfo, Centralize, Clip,
+    AdaptiveGradientClip, AddDecayedWeights, AddNoise, AddNoiseState, BacktrackingLineSearchInfo, Centralize, Clip,
     ClipByBlockRms, ClipByGlobalNorm, Ema, EmaState, InitialGuessStrategy, KeepParametersNonnegative, LionMode,
     MuonDimensionNumbers, MuonPreconditioning, NewtonSchulzCoefficients, NormalizeByUpdateNorm, ObjectiveDispatch,
     ObjectiveScalar, PolyakVariant, ReduceOnPlateau, ReduceOnPlateauState, Scale, ScaleByAdadelta,
     ScaleByAdadeltaState, ScaleByAdam, ScaleByAdamState, ScaleByAdamax, ScaleByAdan, ScaleByAdanState, ScaleByAmsgrad,
-    ScaleByAmsgradState, ScaleByBacktrackingLinesearch, ScaleByBacktrackingLinesearchState, ScaleByBelief,
+    ScaleByAmsgradState, ScaleByBacktrackingLineSearch, ScaleByBacktrackingLineSearchState, ScaleByBelief,
     ScaleByDimuon, ScaleByDimuonState, ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByLbfgs, ScaleByLbfgsState,
     ScaleByLion, ScaleByLionState, ScaleByMuon, ScaleByMuonState, ScaleByNovoGrad, ScaleByNovoGradState,
     ScaleByOptimisticGradient, ScaleByOptimisticGradientState, ScaleByParameterBlockNorm, ScaleByParameterBlockRms,
     ScaleByPolyak, ScaleByRadam, ScaleByRms, ScaleByRmsState, ScaleByRprop, ScaleByRpropState, ScaleByRss,
     ScaleByRssState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign, ScaleBySm3, ScaleBySm3State, ScaleByStddev,
-    ScaleByStddevState, ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLinesearch, ScaleByZoomLinesearchState,
-    ScheduledWeightDecay, SetToZero, Trace, TraceState, ZeroNans, ZeroNansState, ZoomLinesearchInfo, global_norm,
+    ScaleByStddevState, ScaleByTrustRatio, ScaleByYogi, ScaleByZoomLineSearch, ScaleByZoomLineSearchState,
+    ScheduledWeightDecay, SetToZero, Trace, TraceState, ZeroNans, ZeroNansState, ZoomLineSearchInfo, global_norm,
 };
 pub use wrappers::{
     ApplyEvery, ApplyEveryState, ApplyIfFinite, ApplyIfFiniteState, Conditional, ConditionalState, InjectLearningRate,
@@ -329,8 +329,8 @@ pub trait Optimizer<P: Parameter> {
 ///
 /// For example, a line search in a [`Chain`] receives a search direction from the preceding transformation. To measure
 /// the slope along that direction, it also needs the original gradients. Pass them with [`Self::with_gradients`] and
-/// the current objective value with [`Self::with_value`]. For trial points, [`ScaleByBacktrackingLinesearch`] needs
-/// [`Self::with_objective`], while [`ScaleByZoomLinesearch`] needs [`Self::with_value_and_gradient_function`] to check
+/// the current objective value with [`Self::with_value`]. For trial points, [`ScaleByBacktrackingLineSearch`] needs
+/// [`Self::with_objective`], while [`ScaleByZoomLineSearch`] needs [`Self::with_value_and_gradient_function`] to check
 /// curvature. The caller supplies the derivatives because an optimizer cannot differentiate an arbitrary function over
 /// `P`. Both searches stop evaluating trial points when they finish. Pass dynamic inputs such as a training batch with
 /// [`Self::with_objective_and_inputs`] or [`Self::with_value_and_gradient_inputs`] so they remain available inside a
@@ -363,10 +363,10 @@ pub struct UpdateArguments<'o, P: Parameter, S> {
     value_and_gradient_function: Option<Box<Objective<'o, S, (P, S)>>>,
 
     /// A bounded backtracking loop traced with its objective in the loop body.
-    backtracking: Option<transformations::linesearch::BacktrackingLoop<'o, P, S>>,
+    backtracking: Option<transformations::line_search::BacktrackingLoop<'o, P, S>>,
 
     /// A bounded zoom loop traced with its objective and gradient in the loop body.
-    zoom: Option<transformations::linesearch::ZoomLoop<'o, P, S>>,
+    zoom: Option<transformations::line_search::ZoomLoop<'o, P, S>>,
 }
 
 impl<'o, P: Parameter, S> UpdateArguments<'o, P, S> {
@@ -545,14 +545,14 @@ pub trait Optimizable<P: OptimizerValue>: Parameterized<P> {
                 let promoted = promote_pair(&path, ("old parameter", &old), ("new parameter", new))?;
                 let data_type = old.r#type().data_type();
                 let statistic_type = statistic_data_type(promoted);
-                let new = convert_to(new, statistic_type)?;
-                let old = convert_to(&old, statistic_type)?;
+                let new = new.convert_to(statistic_type)?;
+                let old = old.convert_to(statistic_type)?;
 
                 let average = Add::add(
                     &Mul::mul(&new.fill_like(step_size)?, &new)?,
                     &Mul::mul(&old.fill_like(1.0 - step_size)?, &old)?,
                 )?;
-                Ok(convert_to(&average, data_type)?)
+                Ok(average.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok(Self::from_parameters(structure, averages)?)
@@ -588,7 +588,7 @@ pub trait Optimizable<P: OptimizerValue>: Parameterized<P> {
 
         // A period of 257 would wrap to 1 in `u8`. Widen small counters but preserve counts beyond the `i32` range.
         let steps =
-            if step_type.data_type().bit_width() < 32 { convert_to(steps, DataType::I32)? } else { steps.clone() };
+            if step_type.data_type().bit_width() < 32 { steps.convert_to(DataType::I32)? } else { steps.clone() };
         let remainder = Rem::rem(&steps, &steps.fill_like(update_period as i32)?)?;
         let update = remainder.compare(&remainder.fill_like(0i32)?, ComparisonDirection::Equal)?;
 
@@ -632,6 +632,45 @@ impl ValidationSource {
     }
 }
 
+/// Operations on individual [`OptimizerValue`] leaves shared by optimizers and transformations.
+trait OptimizerValueExtension: OptimizerValue {
+    /// Converts this value to `data_type`. If the types already match, cloning avoids staging a redundant conversion.
+    fn convert_to(&self, data_type: DataType) -> Result<Self, ProgramError> {
+        if self.r#type().data_type() == data_type { Ok(self.clone()) } else { self.convert_element_type(data_type) }
+    }
+
+    /// Lists all axes in increasing order for reductions to a rank-0 array.
+    fn all_axes(&self) -> Vec<usize> {
+        (0..self.r#type().rank()).collect()
+    }
+
+    /// Tests each element in statistic precision so formats without an infinity can use the same strict comparison.
+    fn finite_elements(&self) -> Result<Self, OptimizerError> {
+        let value = self.convert_to(statistic_data_type(self.r#type().data_type()))?;
+        Ok(value.abs()?.compare(&value.fill_like(f64::INFINITY)?, ComparisonDirection::LessThan)?)
+    }
+
+    /// Creates a rank-0 `i32` zero in the same domain, memory space and mesh as this value. Comparing this zero
+    /// with itself also gives optimizers a way to create scalar Boolean flags without an extra trait bound.
+    fn zero_count_like(&self) -> Result<Self, OptimizerError> {
+        let r#type = self.r#type().scalar_like().map_err(ProgramError::from)?.with_data_type(DataType::I32);
+        Ok(self.domain().fill(&r#type, 0i32)?)
+    }
+
+    /// Increments this rank-0 `i32` step count, saturating at `i32::MAX`. The selection uses array operations so
+    /// that the increment can run inside compiled training steps.
+    fn increment_count(&self) -> Result<Self, OptimizerError> {
+        validate_count("count", self)?;
+
+        // Signed integer additions wrap, so the wrapped sum at the maximum is computed but never selected.
+        let maximum = self.fill_like(i32::MAX)?;
+        let incremented = Add::add(self, &self.fill_like(1i32)?)?;
+        Ok(self.compare(&maximum, ComparisonDirection::LessThan)?.select(&incremented, &maximum)?)
+    }
+}
+
+impl<P: OptimizerValue> OptimizerValueExtension for P {}
+
 /// Validates and adds one update, rounding the result as in [`Optimizable::apply_updates`].
 fn apply_update<P: OptimizerValue>(path: &ParameterPath, parameter: &P, update: &P) -> Result<P, OptimizerError> {
     let data_type = promote_pair(path, ("parameter", parameter), ("update", update))?;
@@ -640,8 +679,8 @@ fn apply_update<P: OptimizerValue>(path: &ParameterPath, parameter: &P, update: 
 
 /// Rounds once to the parameter's storage type after adding in the common `data_type`.
 fn add_update<P: OptimizerValue>(parameter: &P, update: &P, data_type: DataType) -> Result<P, OptimizerError> {
-    let sum = Add::add(&convert_to(parameter, data_type)?, &convert_to(update, data_type)?)?;
-    Ok(convert_to(&sum, parameter.r#type().data_type())?)
+    let sum = Add::add(&parameter.convert_to(data_type)?, &update.convert_to(data_type)?)?;
+    Ok(sum.convert_to(parameter.r#type().data_type())?)
 }
 
 /// Returns the default precision for statistics. A leaf of type `f64` uses `f64`. All other leaves use `f32`.
@@ -699,41 +738,13 @@ fn restore_precision<P: OptimizerValue, S: Parameterized<P>>(
     Ok(updates)
 }
 
-/// Converts `value` to `data_type`. If the types already match, cloning avoids staging a redundant conversion.
-fn convert_to<P: OptimizerValue>(value: &P, data_type: DataType) -> Result<P, ProgramError> {
-    if value.r#type().data_type() == data_type { Ok(value.clone()) } else { value.convert_element_type(data_type) }
-}
-
-/// Lists all axes in increasing order for reductions to a rank-0 array.
-fn all_axes<P: OptimizerValue>(value: &P) -> Vec<usize> {
-    (0..value.r#type().rank()).collect()
-}
-
 /// Creates a rank-0 `i32` counter at zero using the domain, memory space and mesh of the first leaf. If `parameters`
 /// has no leaves, the error names `optimizer`.
 fn initial_count<P: OptimizerValue, S: Parameterized<P>>(optimizer: &str, parameters: &S) -> Result<P, OptimizerError> {
     let exemplar = parameters.parameters().next().ok_or_else(|| OptimizerError::StructureMismatch {
         message: format!("`{optimizer}` requires at least one parameter to create its step count"),
     })?;
-    zero_count_like(exemplar)
-}
-
-/// Creates a rank-0 `i32` zero in the domain of `exemplar`, preserving its memory space and mesh. Comparing this zero
-/// with itself also gives optimizers a way to create scalar Boolean flags without an extra trait bound.
-fn zero_count_like<P: OptimizerValue>(exemplar: &P) -> Result<P, OptimizerError> {
-    let r#type = exemplar.r#type().scalar_like().map_err(ProgramError::from)?.with_data_type(DataType::I32);
-    Ok(exemplar.domain().fill(&r#type, 0i32)?)
-}
-
-/// Increments the rank-0 `i32` step count `count`, saturating at `i32::MAX`. The selection uses array operations so
-/// that the increment can run inside compiled training steps.
-fn increment_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
-    validate_count("count", count)?;
-
-    // Signed integer additions wrap, so the wrapped sum at the maximum is computed but never selected.
-    let maximum = count.fill_like(i32::MAX)?;
-    let incremented = Add::add(count, &count.fill_like(1i32)?)?;
-    Ok(count.compare(&maximum, ComparisonDirection::LessThan)?.select(&incremented, &maximum)?)
+    exemplar.zero_count_like()
 }
 
 /// Checks that `value` fits in the `i32` counter for the configuration option `name`.
@@ -997,16 +1008,10 @@ fn filled_statistics<P: OptimizerValue, S: Parameterized<P>>(
         .map(|(path, parameter)| {
             validate_real(format_args!("the parameter at `{path}`"), parameter, ValidationSource::Input)?;
             let data_type = data_type.unwrap_or_else(|| statistic_data_type(parameter.r#type().data_type()));
-            Ok(convert_to(parameter, data_type)?.fill_like(value)?)
+            Ok(parameter.convert_to(data_type)?.fill_like(value)?)
         })
         .collect::<Result<Vec<_>, OptimizerError>>()?;
     Ok(S::from_parameters(parameters.parameter_structure(), statistics)?)
-}
-
-/// Tests each element in statistic precision so formats without an infinity can use the same strict comparison.
-fn finite_elements<P: OptimizerValue>(value: &P) -> Result<P, OptimizerError> {
-    let value = convert_to(value, statistic_data_type(value.r#type().data_type()))?;
-    Ok(value.abs()?.compare(&value.fill_like(f64::INFINITY)?, ComparisonDirection::LessThan)?)
 }
 
 /// Updates a running mean with the sample that brings the total to `count`, a positive scalar of the same data type.
@@ -1014,7 +1019,8 @@ fn running_mean<P: OptimizerValue>(previous: &P, value: &P, count: &P) -> Result
     // Subtract first to preserve small changes near the current mean. When finite inputs of opposite signs overflow
     // the difference, divide first. The count is then at least two because the initial mean is zero.
     let difference = Sub::sub(value, previous)?;
-    let increment = finite_elements(&difference)?
+    let increment = difference
+        .finite_elements()?
         .select(&Div::div(&difference, count)?, &Sub::sub(&Div::div(value, count)?, &Div::div(previous, count)?)?)?;
     Ok(Add::add(previous, &increment)?)
 }
@@ -1042,7 +1048,7 @@ fn bias_correction<P: OptimizerValue>(step: &P, decay: f64) -> Result<P, Optimiz
 /// Returns `moment` divided by the rank-0 factor from [`bias_correction`], converting `correction` to the data type of
 /// `moment` before division.
 fn bias_corrected<P: OptimizerValue>(moment: &P, correction: &P) -> Result<P, OptimizerError> {
-    Ok(Div::div(moment, &convert_to(correction, moment.r#type().data_type())?)?)
+    Ok(Div::div(moment, &correction.convert_to(moment.r#type().data_type())?)?)
 }
 
 /// Returns the rank-0 inner product `Σᵢ ⟨leftᵢ, rightᵢ⟩` of corresponding real leaves of `left` and `right`. The leaves
@@ -1069,9 +1075,9 @@ fn inner_product<P: OptimizerValue>(
         validate_real(format_args!("leaf {index} of the left input to `{name}`"), left, ValidationSource::Input)?;
         validate_real(format_args!("leaf {index} of the right input to `{name}`"), right, ValidationSource::Input)?;
 
-        let left = convert_to(left, statistic_type)?;
+        let left = left.convert_to(statistic_type)?;
         let leaf_product =
-            Mul::mul(&left, &convert_to(right, statistic_type)?)?.reduce(&all_axes(&left), ReductionKind::Sum)?;
+            Mul::mul(&left, &right.convert_to(statistic_type)?)?.reduce(&left.all_axes(), ReductionKind::Sum)?;
         product = Some(match product {
             None => leaf_product,
             Some(product) => Add::add(&product, &leaf_product)?,
@@ -1096,7 +1102,7 @@ mod tests {
 
     impl Schedule for VectorSchedule {
         fn value<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-            Ok(convert_to(count, DataType::F32)?.reshape([1])?)
+            Ok(count.convert_to(DataType::F32)?.reshape([1])?)
         }
     }
 
@@ -1271,7 +1277,7 @@ mod tests {
         for (leaf, curvature) in parameters.values().zip(curvatures.values()) {
             let residuals = Sub::sub(leaf, &leaf.fill_like(1.0f32)?)?;
             let leaf_gradients = Mul::mul(curvature, &residuals)?;
-            let leaf_value = Mul::mul(&leaf_gradients, &residuals)?.reduce(&all_axes(leaf), ReductionKind::Sum)?;
+            let leaf_value = Mul::mul(&leaf_gradients, &residuals)?.reduce(&leaf.all_axes(), ReductionKind::Sum)?;
             value = Add::add(&value, &Mul::mul(&leaf_value, &Array::scalar(0.5f32)?)?)?;
             gradients.push(leaf_gradients);
         }
@@ -1620,6 +1626,21 @@ mod tests {
     }
 
     #[test]
+    fn test_optimizer_value_extension_increment_count() {
+        assert_eq!(Array::scalar(0i32).unwrap().increment_count(), Ok(Array::scalar(1i32).unwrap()));
+        assert_eq!(Array::scalar(i32::MAX - 1).unwrap().increment_count(), Ok(Array::scalar(i32::MAX).unwrap()));
+
+        assert!(matches!(
+            Array::vector(vec![0i32]).unwrap().increment_count(),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected `count` to be a rank-0 `i32` array but got `i32[1]`",
+        ));
+
+        // Counts saturate at `i32::MAX` instead of wrapping to `i32::MIN`.
+        assert_eq!(Array::scalar(i32::MAX).unwrap().increment_count(), Ok(Array::scalar(i32::MAX).unwrap()));
+    }
+
+    #[test]
     fn test_promote_gradients_invalid_type() {
         let gradients = (Array::scalar(1f32).unwrap(), Array::scalar(Complex::new(1f32, 2.0)).unwrap());
         assert!(matches!(
@@ -1638,21 +1659,6 @@ mod tests {
             Err(OptimizerError::StructureMismatch { message })
                 if message == "`Probe` requires at least one parameter to create its step count",
         ));
-    }
-
-    #[test]
-    fn test_increment_count() {
-        assert_eq!(increment_count(&Array::scalar(0i32).unwrap()), Ok(Array::scalar(1i32).unwrap()));
-        assert_eq!(increment_count(&Array::scalar(i32::MAX - 1).unwrap()), Ok(Array::scalar(i32::MAX).unwrap()));
-
-        assert!(matches!(
-            increment_count(&Array::vector(vec![0i32]).unwrap()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "expected `count` to be a rank-0 `i32` array but got `i32[1]`",
-        ));
-
-        // Counts saturate at `i32::MAX` instead of wrapping to `i32::MIN`.
-        assert_eq!(increment_count(&Array::scalar(i32::MAX).unwrap()), Ok(Array::scalar(i32::MAX).unwrap()));
     }
 
     #[test]

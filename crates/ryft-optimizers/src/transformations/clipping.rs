@@ -12,7 +12,7 @@ use crate::transformations::normalization::{
     split_coefficient, split_scale,
 };
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, convert_to, validate_non_negative,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, validate_non_negative,
     validate_parameters, validate_positive,
 };
 
@@ -183,7 +183,7 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, _| {
-            let (scale, norm) = scaled_norm(update, &all_axes(update), ReductionKind::Mean, 0.0)?;
+            let (scale, norm) = scaled_norm(update, &update.all_axes(), ReductionKind::Mean, 0.0)?;
             let norm = Mul::mul(&scale, &norm)?;
             let threshold = norm.fill_like(self.threshold)?;
             let unclipped = norm.less_than_or_equal(&threshold)?;
@@ -313,7 +313,7 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, parameter| {
             let axes = self.reduction_axes(update)?;
-            let parameter = convert_to(parameter, update.r#type().data_type())?;
+            let parameter = parameter.convert_to(update.r#type().data_type())?;
             let (parameter_scale, parameter_norm) = scaled_norm(&parameter, &axes, ReductionKind::Sum, self.epsilon)?;
             let (update_scale, update_norm) = scaled_norm(update, &axes, ReductionKind::Sum, 0.0)?;
             let (parameter_scale, coefficient) = split_coefficient(parameter_scale, self.clipping)?;

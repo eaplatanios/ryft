@@ -3,12 +3,12 @@
 //! In a [`Chain`](crate::Chain), each search takes the incoming updates as the direction `u`. For example, negating the
 //! gradients gives the steepest descent direction. Supply the objective value and its original gradients at the current
 //! parameters `w` in [`UpdateArguments`]. The search evaluates trial points `w + η · u` and returns the scaled updates
-//! `η · u` for [`apply_updates`](crate::apply_updates).
+//! `η · u` for [`apply_updates`](crate::Optimizable::apply_updates).
 //!
-//! [`ScaleByBacktrackingLinesearch`] checks for sufficient decrease using just the objective value at each trial.
-//! [`ScaleByZoomLinesearch`] also evaluates gradients to check the slope along `u`. Both searches can return a step
-//! that misses a condition when they run out of trials. Inspect [`BacktrackingLinesearchInfo`] or
-//! [`ZoomLinesearchInfo`] to see which conditions the step met.
+//! [`ScaleByBacktrackingLineSearch`] checks for sufficient decrease using just the objective value at each trial.
+//! [`ScaleByZoomLineSearch`] also evaluates gradients to check the slope along `u`. Both searches can return a step
+//! that misses a condition when they run out of trials. Inspect [`BacktrackingLineSearchInfo`] or
+//! [`ZoomLineSearchInfo`] to see which conditions the step met.
 //!
 //! Both searches compare values and slopes in `f64` if any parameter uses `f64` and in `f32` otherwise. A trial rounds
 //! each scaled update to the incoming data type before adding it to the parameter, just as the caller will. An update
@@ -36,10 +36,10 @@ use ryft_core::{
 
 use crate::macros::parameterized_state;
 use crate::{
-    Objective, Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, apply_update, convert_to,
-    filled_statistics, initial_count, inner_product, maximum_finite, statistic_data_type, statistic_type_for,
-    validate_count, validate_count_limit, validate_non_negative, validate_parameters, validate_positive,
-    validate_scalar, validate_statistics, validate_structure,
+    Objective, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    apply_update, filled_statistics, initial_count, inner_product, maximum_finite, statistic_data_type,
+    statistic_type_for, validate_count, validate_count_limit, validate_non_negative, validate_parameters,
+    validate_positive, validate_scalar, validate_statistics, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -47,13 +47,13 @@ use crate::{
 /// The nested trace uses a different leaf type from the enclosing training step. Bind the callback where its parameter
 /// family is known, leaving the optimizer independent of the enclosing transform stack.
 pub(crate) type BacktrackingLoop<'o, P, S> = Box<
-    dyn Fn(&ScaleByBacktrackingLinesearch, &S, BacktrackingTrial<P>) -> Result<BacktrackingTrial<P>, OptimizerError>
+    dyn Fn(&ScaleByBacktrackingLineSearch, &S, BacktrackingTrial<P>) -> Result<BacktrackingTrial<P>, OptimizerError>
         + 'o,
 >;
 
 /// Traces the zoom search with its joint objective and gradient callback.
 pub(crate) type ZoomLoop<'o, P, S> =
-    Box<dyn Fn(&ScaleByZoomLinesearch, &S, ZoomTrial<P>) -> Result<ZoomTrial<P>, OptimizerError> + 'o>;
+    Box<dyn Fn(&ScaleByZoomLineSearch, &S, ZoomTrial<P>) -> Result<ZoomTrial<P>, OptimizerError> + 'o>;
 
 /// Trial parameters in the context that evaluates the objective.
 type Point<P, S, I = ()> = <<P as Value>::Dispatch as ObjectiveDispatch<P, S, I>>::Point;
@@ -70,7 +70,7 @@ type ObjectiveWithInputs<'o, P, S, I, Output> =
     dyn Fn(&Point<P, S, I>, &Inputs<P, S, I>) -> Result<Output, OptimizerError> + 'o;
 
 impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
-    /// Supplies the scalar objective at each trial point for [`ScaleByBacktrackingLinesearch`]. Return a rank-0
+    /// Supplies the scalar objective at each trial point for [`ScaleByBacktrackingLineSearch`]. Return a rank-0
     /// floating-point array. Use [`Self::with_objective_and_inputs`] to supply extra arrays.
     pub fn with_objective(self, objective: &'o Objective<'o, Point<P, S>, ObjectiveScalar<P, S>>) -> Self
     where
@@ -79,7 +79,7 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
         P::Dispatch::objective(self, &(), move |x, ()| objective(x))
     }
 
-    /// Supplies the objective and its gradients for [`ScaleByZoomLinesearch`]. Return a scalar value and a gradient for
+    /// Supplies the objective and its gradients for [`ScaleByZoomLineSearch`]. Return a scalar value and a gradient for
     /// each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by `value_and_gradient`. Use
     /// [`Self::with_value_and_gradient_inputs`] to supply extra arrays.
     pub fn with_value_and_gradient_function(
@@ -155,14 +155,14 @@ impl<'o, P: Value, S> UpdateArguments<'o, P, S> {
 /// ```
 /// # use ryft_core::{Array, Concretizable, Mul, Neg};
 /// # use ryft_optimizers::{
-/// #     ObjectiveDispatch, ObjectiveScalar, Optimizer, OptimizerError, OptimizerValue, ScaleByBacktrackingLinesearch,
+/// #     ObjectiveDispatch, ObjectiveScalar, Optimizer, OptimizerError, OptimizerValue, ScaleByBacktrackingLineSearch,
 /// #     UpdateArguments,
 /// # };
 /// fn step<P: OptimizerValue + Concretizable<bool>>(x: &P, value: &P, gradient: &P) -> Result<P, OptimizerError>
 /// where
 ///     P::Dispatch: ObjectiveDispatch<P, P, (), Inputs = (), Point = ObjectiveScalar<P>, Scalar: OptimizerValue>,
 /// {
-///     let search = ScaleByBacktrackingLinesearch::new(10);
+///     let search = ScaleByBacktrackingLineSearch::new(10);
 ///     let arguments = UpdateArguments::new()
 ///         .with_value(value)
 ///         .with_gradients(gradient)
@@ -272,7 +272,7 @@ where
                     Ok((trial, inputs))
                 },
                 (trial, inputs.clone()),
-                WhileOptions::new().with_iteration_bound(search.maximum_linesearch_steps)?,
+                WhileOptions::new().with_iteration_bound(search.maximum_line_search_steps)?,
             )?;
             Ok(trial)
         }));
@@ -322,24 +322,24 @@ where
     Ok(<Output::Family as ParameterizedFamily<P>>::To::from_parameters(structure, result)?)
 }
 
-/// Diagnostics for the last [`ScaleByBacktrackingLinesearch`]. Compare [`Self::decrease_error`] with the configured
+/// Diagnostics for the last [`ScaleByBacktrackingLineSearch`]. Compare [`Self::decrease_error`] with the configured
 /// absolute tolerance to check whether the step met the decrease condition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
-pub struct BacktrackingLinesearchInfo<P: Parameter> {
+pub struct BacktrackingLineSearchInfo<P: Parameter> {
     /// Number of active trials as a rank-0 `i32` array.
-    linesearch_step_count: P,
+    line_search_step_count: P,
 
     /// Rank-0 decrease error for the last active trial, initially positive infinity.
     decrease_error: P,
 }
 
-impl<P: Parameter> BacktrackingLinesearchInfo<P> {
+impl<P: Parameter> BacktrackingLineSearchInfo<P> {
     /// Returns the number of trials up to acceptance or exhaustion, including the first guess, as a rank-0
     /// `i32` array.
     #[inline]
-    pub fn linesearch_step_count(&self) -> &P {
-        &self.linesearch_step_count
+    pub fn line_search_step_count(&self) -> &P {
+        &self.line_search_step_count
     }
 
     /// Returns the amount by which the last trial exceeded the Armijo bound before absolute tolerance, clamped to zero.
@@ -350,11 +350,11 @@ impl<P: Parameter> BacktrackingLinesearchInfo<P> {
     }
 }
 
-/// Result of [`ScaleByBacktrackingLinesearch`] and starting point for its next guess. All statistics are rank-0 arrays.
+/// Result of [`ScaleByBacktrackingLineSearch`] and starting point for its next guess. All statistics are rank-0 arrays.
 /// The trial count uses `i32`. The other statistics use `f64` if any parameter uses `f64` and `f32` otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
-pub struct ScaleByBacktrackingLinesearchState<P: Parameter> {
+pub struct ScaleByBacktrackingLineSearchState<P: Parameter> {
     /// Step size returned by the last search, initially `1`.
     learning_rate: P,
 
@@ -362,10 +362,10 @@ pub struct ScaleByBacktrackingLinesearchState<P: Parameter> {
     value: P,
 
     /// Trial count and decrease error for the last search.
-    info: BacktrackingLinesearchInfo<P>,
+    info: BacktrackingLineSearchInfo<P>,
 }
 
-impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
+impl<P: Parameter> ScaleByBacktrackingLineSearchState<P> {
     /// Returns the step size that multiplied the incoming updates. A zero step leaves the parameters unchanged.
     #[inline]
     pub fn learning_rate(&self) -> &P {
@@ -381,7 +381,7 @@ impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
 
     /// Returns the trial count and decrease error for the last search.
     #[inline]
-    pub fn info(&self) -> &BacktrackingLinesearchInfo<P> {
+    pub fn info(&self) -> &BacktrackingLineSearchInfo<P> {
         &self.info
     }
 }
@@ -401,13 +401,13 @@ impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
 ///
 /// If no trial passes and the last decrease error is finite, the search returns the last step. If the final value or
 /// residual is non-finite, the search returns zero updates and keeps the current objective value. Compare
-/// [`BacktrackingLinesearchInfo::decrease_error`] with [`Self::absolute_tolerance`] to distinguish acceptance from a
+/// [`BacktrackingLineSearchInfo::decrease_error`] with [`Self::absolute_tolerance`] to distinguish acceptance from a
 /// fallback.
 ///
 /// Use [`UpdateArguments`] to supply `value` and `gradients` at `w` and an `objective` callback returning a rank-0
 /// floating-point value. The search permits up to `1 + maximum_backtracking_steps` trials.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScaleByBacktrackingLinesearch {
+pub struct ScaleByBacktrackingLineSearch {
     /// Number of retries allowed after the first trial.
     maximum_backtracking_steps: usize,
 
@@ -430,7 +430,7 @@ pub struct ScaleByBacktrackingLinesearch {
     relative_tolerance: f64,
 }
 
-impl ScaleByBacktrackingLinesearch {
+impl ScaleByBacktrackingLineSearch {
     /// Allows `maximum_backtracking_steps` retries after the first trial. Zero tests only the initial guess. By
     /// default, the search multiplies the previous step by `1.5`, caps the guess at `1`, and multiplies by `0.8` after
     /// a rejection. The slope coefficient is `1e-4` and the absolute and relative tolerances are both zero.
@@ -572,14 +572,14 @@ impl ScaleByBacktrackingLinesearch {
         objective: &Objective<'_, S, P>,
     ) -> Result<BacktrackingTrial<P>, OptimizerError> {
         let state = &mut trial.result;
-        let steps = &state.info.linesearch_step_count;
+        let steps = &state.info.line_search_step_count;
         let previous = &state.learning_rate;
         let retry = steps.greater_than(&steps.fill_like(0i32)?)?;
         let smaller = Mul::mul(&previous.fill_like(self.decrease_factor)?, previous)?;
         let rate = retry.select(&smaller, previous)?;
         let value = objective(&trial.line.candidate::<S>(structure, &rate)?)?;
         validate_scalar("objective", &value, ValidationSource::Input)?;
-        let value = convert_to(&value, rate.r#type().data_type())?;
+        let value = value.convert_to(rate.r#type().data_type())?;
         let slope = Mul::mul(&Mul::mul(&rate, &rate.fill_like(self.slope_relative_tolerance)?)?, &trial.slope)?;
         let error = search_error(&Sub::sub(&Sub::sub(&value, &trial.relative_value)?, &slope)?)?;
 
@@ -587,21 +587,21 @@ impl ScaleByBacktrackingLinesearch {
         state.value = value;
         trial.active = error.greater_than(&error.fill_like(self.absolute_tolerance)?)?;
         state.info.decrease_error = error;
-        state.info.linesearch_step_count = Add::add(steps, &steps.fill_like(1i32)?)?;
+        state.info.line_search_step_count = Add::add(steps, &steps.fill_like(1i32)?)?;
         Ok(trial)
     }
 }
 
-impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktrackingLinesearch {
-    type State<S: Parameterized<P>> = ScaleByBacktrackingLinesearchState<P>;
+impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktrackingLineSearch {
+    type State<S: Parameterized<P>> = ScaleByBacktrackingLineSearchState<P>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let (count, scalar) = initial_scalars("ScaleByBacktrackingLinesearch", parameters)?;
-        Ok(ScaleByBacktrackingLinesearchState {
+        let (count, scalar) = initial_scalars("ScaleByBacktrackingLineSearch", parameters)?;
+        Ok(ScaleByBacktrackingLineSearchState {
             learning_rate: scalar.fill_like(1f64)?,
             value: scalar.fill_like(f64::INFINITY)?,
-            info: BacktrackingLinesearchInfo {
-                linesearch_step_count: count,
+            info: BacktrackingLineSearchInfo {
+                line_search_step_count: count,
                 decrease_error: scalar.fill_like(f64::INFINITY)?,
             },
         })
@@ -614,7 +614,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let name = "ScaleByBacktrackingLinesearch";
+        let name = "ScaleByBacktrackingLineSearch";
         if self.maximum_backtracking_steps >= i32::MAX as usize {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
@@ -630,7 +630,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
         validate_structure("gradients", &paths, objective_gradients)?;
 
         validate_scalar("learning_rate", &state.learning_rate, ValidationSource::State)?;
-        validate_count("linesearch_step_count", &state.info.linesearch_step_count)?;
+        validate_count("line_search_step_count", &state.info.line_search_step_count)?;
         let data_type = state.learning_rate.r#type().data_type();
         validate_search_constants(
             data_type,
@@ -647,24 +647,24 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
         let structure = gradients.parameter_structure();
         let updates = gradients.into_parameters().collect::<Vec<_>>();
         let objective_gradients = objective_gradients.parameters().cloned().collect::<Vec<_>>();
-        let slope = convert_to(&inner_product("slope", &updates, &objective_gradients, data_type)?, data_type)?;
-        let value = convert_to(value, data_type)?;
+        let slope = inner_product("slope", &updates, &objective_gradients, data_type)?.convert_to(data_type)?;
+        let value = value.convert_to(data_type)?;
         let maximum = state.learning_rate.fill_like(self.maximum_learning_rate)?;
 
         // Multiplying a zero step by a finite factor would keep the search at the current parameters forever.
         let previous = positive_guess(&state.learning_rate)?;
         let learning_rate = Mul::mul(&previous.fill_like(self.increase_factor)?, &previous)?.minimum(&maximum)?;
         let infinity = value.fill_like(f64::INFINITY)?;
-        let steps = state.info.linesearch_step_count.fill_like(0i32)?;
+        let steps = state.info.line_search_step_count.fill_like(0i32)?;
         let mut trial = BacktrackingTrial {
             active: steps.equal(&steps)?,
             line: SearchLine { paths, parameters: parameters.parameters().cloned().collect(), updates, selected: None },
             slope,
             relative_value: Mul::mul(&value.fill_like(1.0 + self.relative_tolerance)?, &value)?,
-            result: ScaleByBacktrackingLinesearchState {
+            result: ScaleByBacktrackingLineSearchState {
                 learning_rate,
                 value: value.clone(),
-                info: BacktrackingLinesearchInfo { linesearch_step_count: steps, decrease_error: infinity.clone() },
+                info: BacktrackingLineSearchInfo { line_search_step_count: steps, decrease_error: infinity.clone() },
             },
         };
 
@@ -690,7 +690,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByBacktracki
     }
 }
 
-/// Chooses the first step size of [`ScaleByZoomLinesearch`] before the configured maximum applies.
+/// Chooses the first step size of [`ScaleByZoomLineSearch`] before the configured maximum applies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InitialGuessStrategy {
     /// Tries `1` on each update. [`Lbfgs`](crate::Lbfgs) uses this strategy to try the full quasi-Newton step first.
@@ -700,13 +700,13 @@ pub enum InitialGuessStrategy {
     Keep,
 }
 
-/// Diagnostics for [`ScaleByZoomLinesearch`]. The errors describe the selected point, which can precede the last trial.
-/// Both errors must be within [`ScaleByZoomLinesearch::tolerance`] for the conditions to hold.
+/// Diagnostics for [`ScaleByZoomLineSearch`]. The errors describe the selected point, which can precede the last trial.
+/// Both errors must be within [`ScaleByZoomLineSearch::tolerance`] for the conditions to hold.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
-pub struct ZoomLinesearchInfo<P: Parameter> {
+pub struct ZoomLineSearchInfo<P: Parameter> {
     /// Number of active trials as a rank-0 `i32` array.
-    linesearch_step_count: P,
+    line_search_step_count: P,
 
     /// Rank-0 decrease error at the selected point, initially positive infinity.
     decrease_error: P,
@@ -715,11 +715,11 @@ pub struct ZoomLinesearchInfo<P: Parameter> {
     curvature_error: P,
 }
 
-impl<P: Parameter> ZoomLinesearchInfo<P> {
+impl<P: Parameter> ZoomLineSearchInfo<P> {
     /// Returns the number of trials across both phases as a rank-0 `i32` array.
     #[inline]
-    pub fn linesearch_step_count(&self) -> &P {
-        &self.linesearch_step_count
+    pub fn line_search_step_count(&self) -> &P {
+        &self.line_search_step_count
     }
 
     /// Returns the non-negative decrease error at the selected point. With approximate decrease enabled, this is the
@@ -738,13 +738,13 @@ impl<P: Parameter> ZoomLinesearchInfo<P> {
 }
 
 parameterized_state! {
-    /// Result of [`ScaleByZoomLinesearch`]. The step size, objective value, and errors are rank-0 arrays that use `f64`
+    /// Result of [`ScaleByZoomLineSearch`]. The step size, objective value, and errors are rank-0 arrays that use `f64`
     /// if any parameter uses `f64` and `f32` otherwise. The rank-0 trial count uses `i32`.
     ///
     /// The stored gradients have the same structure `S` as the parameters. Each gradient uses `f64` for an `f64`
     /// parameter and `f32` otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByZoomLinesearchState<P, S> with family ScaleByZoomLinesearchStateFamily {
+    pub struct ScaleByZoomLineSearchState<P, S> with family ScaleByZoomLineSearchStateFamily {
         /// Step size applied to the incoming direction, initially `1`.
         learning_rate: P,
 
@@ -755,11 +755,11 @@ parameterized_state! {
         gradients: S,
 
         /// Trial count and errors for the last search.
-        info: ZoomLinesearchInfo<P>,
+        info: ZoomLineSearchInfo<P>,
     }
 }
 
-impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
+impl<P: Parameter, S> ScaleByZoomLineSearchState<P, S> {
     /// Returns the step size that multiplied the incoming direction. A zero step leaves the parameters unchanged.
     #[inline]
     pub fn learning_rate(&self) -> &P {
@@ -782,7 +782,7 @@ impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
 
     /// Returns the number of trials and the decrease and curvature errors at the selected point.
     #[inline]
-    pub fn info(&self) -> &ZoomLinesearchInfo<P> {
+    pub fn info(&self) -> &ZoomLineSearchInfo<P> {
         &self.info
     }
 }
@@ -835,12 +835,12 @@ impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
 ///
 /// If no trial met the decrease condition before the budget ran out, the search uses the final trial if both residuals
 /// are finite. A non-finite final residual in this case gives zero updates and preserves the current value and
-/// gradients. [`ZoomLinesearchInfo`] reports errors at the selected point. [`ScaleByZoomLinesearchState::gradients`]
+/// gradients. [`ZoomLineSearchInfo`] reports errors at the selected point. [`ScaleByZoomLineSearchState::gradients`]
 /// explains when you can reuse the stored gradients.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScaleByZoomLinesearch {
+pub struct ScaleByZoomLineSearch {
     /// Maximum number of trials across bracketing and zooming.
-    maximum_linesearch_steps: usize,
+    maximum_line_search_steps: usize,
 
     /// Upper bound on trial step sizes, or [`None`] for no bound.
     maximum_learning_rate: Option<f64>,
@@ -867,23 +867,23 @@ pub struct ScaleByZoomLinesearch {
     initial_guess_strategy: InitialGuessStrategy,
 }
 
-impl ScaleByZoomLinesearch {
-    /// Sets a budget of `maximum_linesearch_steps` trials across both phases. The search starts with
-    /// [`InitialGuessStrategy::Keep`] and doubles the step while looking for a bracket. See [`ScaleByZoomLinesearch`]
+impl ScaleByZoomLineSearch {
+    /// Sets a budget of `maximum_line_search_steps` trials across both phases. The search starts with
+    /// [`InitialGuessStrategy::Keep`] and doubles the step while looking for a bracket. See [`ScaleByZoomLineSearch`]
     /// for the default tolerances.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_linesearch_steps` is zero or exceeds `i32::MAX`.
-    pub fn new(maximum_linesearch_steps: usize) -> Result<Self, OptimizerError> {
-        if maximum_linesearch_steps == 0 {
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_line_search_steps` is zero or exceeds `i32::MAX`.
+    pub fn new(maximum_line_search_steps: usize) -> Result<Self, OptimizerError> {
+        if maximum_line_search_steps == 0 {
             return Err(OptimizerError::InvalidConfiguration {
-                message: "`maximum_linesearch_steps` must be positive but got `0`".to_string(),
+                message: "`maximum_line_search_steps` must be positive but got `0`".to_string(),
             });
         }
-        validate_count_limit("maximum_linesearch_steps", maximum_linesearch_steps)?;
+        validate_count_limit("maximum_line_search_steps", maximum_line_search_steps)?;
         Ok(Self {
-            maximum_linesearch_steps,
+            maximum_line_search_steps,
             maximum_learning_rate: None,
             tolerance: 0.0,
             increase_factor: 2.0,
@@ -1005,8 +1005,8 @@ impl ScaleByZoomLinesearch {
 
     /// Returns the maximum number of trials per update across both phases.
     #[inline]
-    pub fn maximum_linesearch_steps(&self) -> usize {
-        self.maximum_linesearch_steps
+    pub fn maximum_line_search_steps(&self) -> usize {
+        self.maximum_line_search_steps
     }
 
     /// Returns the upper bound on trial step sizes, or [`None`] for an unbounded search.
@@ -1100,12 +1100,12 @@ impl ScaleByZoomLinesearch {
 
         // A finite coefficient can overflow or vanish when narrowed before multiplication.
         let slope = if tolerance > f32::MAX as f64 || (tolerance > 0.0 && tolerance < f32::MIN_POSITIVE as f64) {
-            convert_to(initial_slope, DataType::F64)?
+            initial_slope.convert_to(DataType::F64)?
         } else {
             initial_slope.clone()
         };
         let bound = Mul::mul(&slope.fill_like(tolerance)?, &slope.abs()?)?;
-        Ok(convert_to(&bound, data_type)?.minimum(&maximum)?)
+        Ok(bound.convert_to(data_type)?.minimum(&maximum)?)
     }
 
     /// Advances either expansion or refinement and keeps the best sufficient-decrease fallback.
@@ -1136,10 +1136,10 @@ impl ScaleByZoomLinesearch {
         let increase_factor = zero.fill_like(self.increase_factor)?;
         let stepsize_precision = zero.fill_like(self.stepsize_precision)?;
         let maximum = self.maximum_learning_rate.map(|maximum| zero.fill_like(maximum)).transpose()?;
-        let steps = &result.info.linesearch_step_count;
+        let steps = &result.info.line_search_step_count;
         let one_trial = steps.fill_like(1i32)?;
         let first = steps.equal(&steps.fill_like(0i32)?)?;
-        let last = steps.equal(&steps.fill_like((self.maximum_linesearch_steps - 1) as i32)?)?;
+        let last = steps.equal(&steps.fill_like((self.maximum_line_search_steps - 1) as i32)?)?;
 
         // Cap the initial guess and each expansion. Reaching the cap can still produce a bracket to refine.
         let mut search_step_size = first.select(&step_size_guess, &Mul::mul(&increase_factor, &previous_step_size)?)?;
@@ -1162,14 +1162,14 @@ impl ScaleByZoomLinesearch {
         validate_scalar("objective", &new_value, ValidationSource::Input)?;
         validate_structure("gradients", &line.paths, &new_gradients)?;
 
-        let new_value = convert_to(&new_value, data_type)?;
+        let new_value = new_value.convert_to(data_type)?;
         let new_gradients = if let Some(selected) = &line.selected {
             let gradients = new_gradients.parameters().collect::<Vec<_>>();
             selected.iter().map(|&index| gradients[index].clone()).collect::<Vec<_>>()
         } else {
             new_gradients.into_parameters().collect()
         };
-        let new_slope = convert_to(&inner_product("slope", &line.updates, &new_gradients, data_type)?, data_type)?;
+        let new_slope = inner_product("slope", &line.updates, &new_gradients, data_type)?.convert_to(data_type)?;
         let decrease_error = self.decrease_error(&step_size, &new_value, &new_slope, &initial_value, &initial_slope)?;
         let curvature_error = search_error(&Sub::sub(&new_slope.abs()?, &curvature_bound)?)?;
         let finite = decrease_error.maximum(&curvature_error)?.compare(&infinity, ComparisonDirection::LessThan)?;
@@ -1186,10 +1186,10 @@ impl ScaleByZoomLinesearch {
         result.value = take.select(&new_value, &result.value)?;
         result.info.decrease_error = take.select(&decrease_error, &result.info.decrease_error)?;
         result.info.curvature_error = take.select(&curvature_error, &result.info.curvature_error)?;
-        let steps = &result.info.linesearch_step_count;
-        result.info.linesearch_step_count = Add::add(steps, &one_trial)?;
+        let steps = &result.info.line_search_step_count;
+        result.info.line_search_step_count = Add::add(steps, &one_trial)?;
         for (gradient, best) in new_gradients.iter().zip(&mut result.gradients) {
-            let gradient = convert_to(gradient, best.r#type().data_type())?;
+            let gradient = gradient.convert_to(best.r#type().data_type())?;
             *best = take.select(&gradient, best)?;
         }
 
@@ -1259,17 +1259,17 @@ impl ScaleByZoomLinesearch {
     }
 }
 
-impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinesearch {
-    type State<S: Parameterized<P>> = ScaleByZoomLinesearchState<P, S>;
+impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLineSearch {
+    type State<S: Parameterized<P>> = ScaleByZoomLineSearchState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let (count, scalar) = initial_scalars("ScaleByZoomLinesearch", parameters)?;
-        Ok(ScaleByZoomLinesearchState {
+        let (count, scalar) = initial_scalars("ScaleByZoomLineSearch", parameters)?;
+        Ok(ScaleByZoomLineSearchState {
             learning_rate: scalar.fill_like(1f64)?,
             value: scalar.fill_like(f64::INFINITY)?,
             gradients: filled_statistics(parameters, 0.0, None)?,
-            info: ZoomLinesearchInfo {
-                linesearch_step_count: count,
+            info: ZoomLineSearchInfo {
+                line_search_step_count: count,
                 decrease_error: scalar.fill_like(f64::INFINITY)?,
                 curvature_error: scalar.fill_like(f64::INFINITY)?,
             },
@@ -1283,7 +1283,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let name = "ScaleByZoomLinesearch";
+        let name = "ScaleByZoomLineSearch";
         let value = arguments.validate_value(name)?;
         let objective_gradients = arguments.validate_gradients(name)?;
         let paths = validate_parameters(&gradients, parameters)?;
@@ -1291,7 +1291,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         validate_statistics("gradients", &paths, &state.gradients, parameters)?;
 
         validate_scalar("learning_rate", &state.learning_rate, ValidationSource::State)?;
-        validate_count("linesearch_step_count", &state.info.linesearch_step_count)?;
+        validate_count("line_search_step_count", &state.info.line_search_step_count)?;
         let data_type = state.learning_rate.r#type().data_type();
         validate_search_constants(
             data_type,
@@ -1311,20 +1311,20 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         let structure = gradients.parameter_structure();
         let updates = gradients.into_parameters().collect::<Vec<_>>();
         let mut initial_gradients = objective_gradients.parameters().cloned().collect::<Vec<_>>();
-        let initial_slope = convert_to(&inner_product("slope", &updates, &initial_gradients, data_type)?, data_type)?;
+        let initial_slope = inner_product("slope", &updates, &initial_gradients, data_type)?.convert_to(data_type)?;
         for (gradient, stored) in initial_gradients.iter_mut().zip(state.gradients.parameters()) {
-            *gradient = convert_to(gradient, stored.r#type().data_type())?;
+            *gradient = gradient.convert_to(stored.r#type().data_type())?;
         }
 
         let curvature_bound = self.curvature_bound(&initial_slope)?;
-        let initial_value = convert_to(value, data_type)?;
+        let initial_value = value.convert_to(data_type)?;
         let zero = initial_value.fill_like(0f64)?;
         let step_size_guess = match self.initial_guess_strategy {
             InitialGuessStrategy::One => zero.fill_like(1f64)?,
             InitialGuessStrategy::Keep => positive_guess(&state.learning_rate)?,
         };
 
-        let steps = state.info.linesearch_step_count.fill_like(0i32)?;
+        let steps = state.info.line_search_step_count.fill_like(0i32)?;
         let active = steps.equal(&steps)?;
         let mut trial = ZoomTrial {
             line: SearchLine { paths, parameters: parameters.parameters().cloned().collect(), updates, selected: None },
@@ -1335,12 +1335,12 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
             previous_value: initial_value.clone(),
             previous_slope: initial_slope.clone(),
             step_size_guess,
-            result: ScaleByZoomLinesearchState {
+            result: ScaleByZoomLineSearchState {
                 learning_rate: zero.clone(),
                 value: initial_value.clone(),
                 gradients: initial_gradients,
-                info: ZoomLinesearchInfo {
-                    linesearch_step_count: steps,
+                info: ZoomLineSearchInfo {
+                    line_search_step_count: steps,
                     decrease_error: zero,
                     curvature_error: search_error(&Sub::sub(&initial_slope.abs()?, &curvature_bound)?)?,
                 },
@@ -1355,7 +1355,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         } else {
             let objective = arguments.validate_value_and_gradient_function(name)?;
             let parameter_structure = parameters.parameter_structure();
-            for _ in 0..self.maximum_linesearch_steps {
+            for _ in 0..self.maximum_line_search_steps {
                 trial = self.advance(trial, &parameter_structure, objective)?;
                 if !trial.active.concretize()? {
                     break;
@@ -1366,7 +1366,7 @@ impl<P: OptimizerValue + Concretizable<bool>> Optimizer<P> for ScaleByZoomLinese
         let result = trial.result;
         let updates = trial.line.updates;
         let scaled = scale_updates(updates, &result.learning_rate)?;
-        let state = ScaleByZoomLinesearchState {
+        let state = ScaleByZoomLineSearchState {
             learning_rate: result.learning_rate,
             value: result.value,
             gradients: S::from_parameters(structure.clone(), result.gradients)?,
@@ -1419,7 +1419,7 @@ impl<P: OptimizerValue> SearchLine<P> {
         Ok(())
     }
 
-    /// Builds the trial point with the same rounding as [`apply_updates`](crate::apply_updates).
+    /// Builds the trial point with the same rounding as [`apply_updates`](crate::Optimizable::apply_updates).
     fn candidate<S: Parameterized<P>>(
         &self,
         structure: &S::ParameterStructure,
@@ -1462,7 +1462,7 @@ pub(crate) struct BacktrackingTrial<P: Parameter> {
     relative_value: P,
 
     /// Last trial, even if it failed the sufficient decrease condition.
-    result: ScaleByBacktrackingLinesearchState<P>,
+    result: ScaleByBacktrackingLineSearchState<P>,
 }
 
 /// The bracket and previous trial determine the next step. The result tracks the best point independently.
@@ -1503,10 +1503,10 @@ pub(crate) struct ZoomTrial<P: Parameter> {
     step_size_guess: P,
 
     /// Best point retained so far, which can differ from the last trial.
-    result: ScaleByZoomLinesearchState<P, Vec<P>>,
+    result: ScaleByZoomLineSearchState<P, Vec<P>>,
 }
 
-/// Scalar data for interpolating the next step of [`ScaleByZoomLinesearch`]. The low endpoint provides the reference
+/// Scalar data for interpolating the next step of [`ScaleByZoomLineSearch`]. The low endpoint provides the reference
 /// value and slope. Its step size can exceed that of the high endpoint.
 #[derive(Clone, PartialEq, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
@@ -1603,7 +1603,7 @@ fn initial_scalars<P: OptimizerValue, S: Parameterized<P>>(
     parameters: &S,
 ) -> Result<(P, P), OptimizerError> {
     let count = initial_count(name, parameters)?;
-    let scalar = convert_to(&count, statistic_type_for(parameters))?;
+    let scalar = count.convert_to(statistic_type_for(parameters))?;
     Ok((count, scalar))
 }
 
@@ -1632,8 +1632,8 @@ fn positive_guess<P: OptimizerValue>(previous: &P) -> Result<P, OptimizerError> 
 /// incoming update data type.
 fn scale_update<P: OptimizerValue>(update: &P, step_size: &P) -> Result<P, OptimizerError> {
     let data_type = update.r#type().data_type();
-    let scaled = Mul::mul(step_size, &convert_to(update, statistic_data_type(data_type))?)?;
-    Ok(convert_to(&scaled, data_type)?)
+    let scaled = Mul::mul(step_size, &update.convert_to(statistic_data_type(data_type))?)?;
+    Ok(scaled.convert_to(data_type)?)
 }
 
 /// Scales all incoming updates by the selected step size. For a zero step, select explicit zeros because multiplying a
@@ -1740,7 +1740,7 @@ mod tests {
     use crate::macros::check_optimizer_builders;
     use crate::tests::{assert_parity, parity_quadratic_updates, state_paths};
     use crate::transformations::scaling::Scale;
-    use crate::{Chain, apply_updates};
+    use crate::{Chain, Optimizable};
 
     use super::*;
 
@@ -1762,68 +1762,68 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_new() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15);
-        assert_eq!(linesearch.maximum_backtracking_steps(), 15);
-        assert_eq!(linesearch.slope_relative_tolerance(), 1e-4);
-        assert_eq!(linesearch.decrease_factor(), 0.8);
-        assert_eq!(linesearch.increase_factor(), 1.5);
-        assert_eq!(linesearch.maximum_learning_rate(), 1.0);
-        assert_eq!(linesearch.absolute_tolerance(), 0.0);
-        assert_eq!(linesearch.relative_tolerance(), 0.0);
+    fn test_scale_by_backtracking_line_search_new() {
+        let line_search = ScaleByBacktrackingLineSearch::new(15);
+        assert_eq!(line_search.maximum_backtracking_steps(), 15);
+        assert_eq!(line_search.slope_relative_tolerance(), 1e-4);
+        assert_eq!(line_search.decrease_factor(), 0.8);
+        assert_eq!(line_search.increase_factor(), 1.5);
+        assert_eq!(line_search.maximum_learning_rate(), 1.0);
+        assert_eq!(line_search.absolute_tolerance(), 0.0);
+        assert_eq!(line_search.relative_tolerance(), 0.0);
     }
 
     check_optimizer_builders! {
-        let linesearch = ScaleByBacktrackingLinesearch::new(15);
-        test_scale_by_backtracking_linesearch_with_slope_relative_tolerance =>
-            assert_eq!(linesearch.with_slope_relative_tolerance(0.1).unwrap().slope_relative_tolerance(), 0.1);
-        test_scale_by_backtracking_linesearch_with_decrease_factor =>
-            assert_eq!(linesearch.with_decrease_factor(0.5).unwrap().decrease_factor(), 0.5);
-        test_scale_by_backtracking_linesearch_with_decrease_factor_invalid => assert!(matches!(
-            linesearch.with_decrease_factor(0.0),
+        let line_search = ScaleByBacktrackingLineSearch::new(15);
+        test_scale_by_backtracking_line_search_with_slope_relative_tolerance =>
+            assert_eq!(line_search.with_slope_relative_tolerance(0.1).unwrap().slope_relative_tolerance(), 0.1);
+        test_scale_by_backtracking_line_search_with_decrease_factor =>
+            assert_eq!(line_search.with_decrease_factor(0.5).unwrap().decrease_factor(), 0.5);
+        test_scale_by_backtracking_line_search_with_decrease_factor_invalid => assert!(matches!(
+            line_search.with_decrease_factor(0.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`decrease_factor` must be positive and finite but got `0`",
         ));
-        test_scale_by_backtracking_linesearch_with_increase_factor =>
-            assert_eq!(linesearch.with_increase_factor(f64::INFINITY).unwrap().increase_factor(), f64::INFINITY);
-        test_scale_by_backtracking_linesearch_with_increase_factor_invalid => assert!(matches!(
-            linesearch.with_increase_factor(f64::NAN),
+        test_scale_by_backtracking_line_search_with_increase_factor =>
+            assert_eq!(line_search.with_increase_factor(f64::INFINITY).unwrap().increase_factor(), f64::INFINITY);
+        test_scale_by_backtracking_line_search_with_increase_factor_invalid => assert!(matches!(
+            line_search.with_increase_factor(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`increase_factor` must be positive but got `NaN`",
         ));
-        test_scale_by_backtracking_linesearch_with_maximum_learning_rate =>
-            assert_eq!(linesearch.with_maximum_learning_rate(2.0).unwrap().maximum_learning_rate(), 2.0);
-        test_scale_by_backtracking_linesearch_with_absolute_tolerance =>
-            assert_eq!(linesearch.with_absolute_tolerance(1e-3).unwrap().absolute_tolerance(), 1e-3);
-        test_scale_by_backtracking_linesearch_with_absolute_tolerance_invalid => assert!(matches!(
-            linesearch.with_absolute_tolerance(-1.0),
+        test_scale_by_backtracking_line_search_with_maximum_learning_rate =>
+            assert_eq!(line_search.with_maximum_learning_rate(2.0).unwrap().maximum_learning_rate(), 2.0);
+        test_scale_by_backtracking_line_search_with_absolute_tolerance =>
+            assert_eq!(line_search.with_absolute_tolerance(1e-3).unwrap().absolute_tolerance(), 1e-3);
+        test_scale_by_backtracking_line_search_with_absolute_tolerance_invalid => assert!(matches!(
+            line_search.with_absolute_tolerance(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`absolute_tolerance` must be finite and non-negative but got `-1`",
         ));
-        test_scale_by_backtracking_linesearch_with_relative_tolerance =>
-            assert_eq!(linesearch.with_relative_tolerance(1e-2).unwrap().relative_tolerance(), 1e-2);
+        test_scale_by_backtracking_line_search_with_relative_tolerance =>
+            assert_eq!(line_search.with_relative_tolerance(1e-2).unwrap().relative_tolerance(), 1e-2);
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_initialize() {
+    fn test_scale_by_backtracking_line_search_initialize() {
         assert_eq!(
-            state_paths(&ScaleByBacktrackingLinesearch::new(15)),
-            vec!["$.learning_rate", "$.value", "$.info.linesearch_step_count", "$.info.decrease_error"],
+            state_paths(&ScaleByBacktrackingLineSearch::new(15)),
+            vec!["$.learning_rate", "$.value", "$.info.line_search_step_count", "$.info.decrease_error"],
         );
 
         // A later `f64` parameter sets the search precision even when the first leaf uses `f32`.
         let parameters = (Array::scalar(0f32).unwrap(), Array::scalar(1f64).unwrap());
-        let state = ScaleByBacktrackingLinesearch::new(15).initialize(&parameters).unwrap();
+        let state = ScaleByBacktrackingLineSearch::new(15).initialize(&parameters).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(1.0f64).unwrap());
         assert_eq!(state.value(), &Array::scalar(f64::INFINITY).unwrap());
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update() {
+    fn test_scale_by_backtracking_line_search_update() {
         // For `f(x) = x₁² + x₂²` at `x = (1, 2)`, the direction `u = −∇f(x) = (−2, −4)` gives a slope of `−20`. The
         // first guess `min(1.5 · 1, 1) = 1` leaves the value at `5`, above the bound `5 − 1 · 1e-4 · 20`. The next
         // trial `0.8` passes with `f = 0.6² + 1.2² = 1.8`.
-        let linesearch = ScaleByBacktrackingLinesearch::new(15);
+        let line_search = ScaleByBacktrackingLineSearch::new(15);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -1832,18 +1832,18 @@ mod tests {
             .with_gradients(&objective_gradients)
             .with_objective(&quadratic);
         let direction = vec![Neg::neg(&objective_gradients[0]).unwrap()];
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
 
-        let (updates, state) = linesearch.update(direction, state, &parameters, &arguments).unwrap();
+        let (updates, state) = line_search.update(direction, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![-2.0f32 * 0.8, -4.0f32 * 0.8]).unwrap()]);
         assert_eq!(state.learning_rate(), &Array::scalar(0.8f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.info().decrease_error(), &Array::scalar(0.0f32).unwrap());
         assert!((state.value().elements::<f32>().unwrap()[0] - 1.8).abs() < 1e-5);
 
         // The next guess is `min(1.5 · 0.8, 1) = 1`. From `x = (−0.6, −1.2)` this reaches `(0.6, 1.2)` with the same
         // value, so the search backtracks once more to `0.8`.
-        let parameters = apply_updates(parameters, updates).unwrap();
+        let parameters = parameters.apply_updates(updates).unwrap();
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
         let arguments = UpdateArguments::new()
@@ -1851,15 +1851,15 @@ mod tests {
             .with_gradients(&objective_gradients)
             .with_objective(&quadratic);
         let direction = vec![Neg::neg(&objective_gradients[0]).unwrap()];
-        let (_, state) = linesearch.update(direction, state, &parameters, &arguments).unwrap();
+        let (_, state) = line_search.update(direction, state, &parameters, &arguments).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(0.8f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_early_exit() {
+    fn test_scale_by_backtracking_line_search_update_early_exit() {
         // For `x²` at `x = 1`, a step of `1` leaves the value unchanged and a step of `0.5` reaches zero.
-        let search = ScaleByBacktrackingLinesearch::new(10).with_decrease_factor(0.5).unwrap();
+        let search = ScaleByBacktrackingLineSearch::new(10).with_decrease_factor(0.5).unwrap();
         let x = Array::scalar(1f32).unwrap();
         let gradient = Array::scalar(2f32).unwrap();
         let calls = Cell::new(0);
@@ -1875,8 +1875,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_staged() {
-        let search = ScaleByBacktrackingLinesearch::new(2).with_decrease_factor(0.5).unwrap();
+    fn test_scale_by_backtracking_line_search_update_staged() {
+        let search = ScaleByBacktrackingLineSearch::new(2).with_decrease_factor(0.5).unwrap();
 
         // The scale in `f(x) = scale · x²` is an input to the enclosing program.
         let inputs = (Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap());
@@ -1903,18 +1903,18 @@ mod tests {
         );
         let (update, state) = program.interpret(inputs).unwrap();
         assert_eq!(update, Array::scalar(-1f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(3i32).unwrap());
 
         // At scale 8 even the second retry misses sufficient decrease. The budget includes the initial trial.
         let (update, state) = program.interpret((Array::scalar(1f32).unwrap(), Array::scalar(8f32).unwrap())).unwrap();
         assert_eq!(update, Array::scalar(-4f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(3i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_tolerances() {
+    fn test_scale_by_backtracking_line_search_update_tolerances() {
         // At `x = 1` the first trial reaches `−1`. The required decrease is one. Both allowances of `0.5` are needed.
-        let search = ScaleByBacktrackingLinesearch::new(1)
+        let search = ScaleByBacktrackingLineSearch::new(1)
             .with_slope_relative_tolerance(0.25)
             .unwrap()
             .with_absolute_tolerance(0.5)
@@ -1929,15 +1929,15 @@ mod tests {
             .with_objective(&|x| Ok(Mul::mul(x, x)?));
         let state = search.initialize(&x).unwrap();
         let (_, state) = search.update(Neg::neg(&gradient).unwrap(), state, &x, &arguments).unwrap();
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.info().decrease_error(), &Array::scalar(0.5f32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_failure() {
+    fn test_scale_by_backtracking_line_search_update_failure() {
         // On this quadratic the ascent direction fails the test at all three step sizes, `1`, `0.8`, and `0.64`. The
         // search returns the last one with a positive decrease error.
-        let linesearch = ScaleByBacktrackingLinesearch::new(2);
+        let line_search = ScaleByBacktrackingLineSearch::new(2);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -1945,17 +1945,17 @@ mod tests {
             .with_value(&value)
             .with_gradients(&objective_gradients)
             .with_objective(&quadratic);
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
 
-        let (_, state) = linesearch.update(objective_gradients.clone(), state, &parameters, &arguments).unwrap();
+        let (_, state) = line_search.update(objective_gradients.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(0.8f32 * 0.8f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(3i32).unwrap());
         assert!(state.info().decrease_error().elements::<f32>().unwrap()[0] > 0.0);
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_non_finite_trial() {
-        let search = ScaleByBacktrackingLinesearch::new(2);
+    fn test_scale_by_backtracking_line_search_update_non_finite_trial() {
+        let search = ScaleByBacktrackingLineSearch::new(2);
         let parameter = Array::scalar(1f64).unwrap();
         let direction = Array::scalar(-1f64).unwrap();
         let gradient = Array::scalar(2f64).unwrap();
@@ -1998,8 +1998,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_mixed_precision() {
-        let search = ScaleByBacktrackingLinesearch::new(0).with_maximum_learning_rate(0.1).unwrap();
+    fn test_scale_by_backtracking_line_search_update_mixed_precision() {
+        let search = ScaleByBacktrackingLineSearch::new(0).with_maximum_learning_rate(0.1).unwrap();
         let parameter = Array::scalar(0.3f64).unwrap();
         let gradient = Array::scalar(0.6f64).unwrap();
         let value = Array::scalar(0.09f64).unwrap();
@@ -2010,17 +2010,17 @@ mod tests {
         let state = search.initialize(&parameter).unwrap();
 
         let (update, state) = search.update(Array::scalar(-3f32).unwrap(), state, &parameter, &arguments).unwrap();
-        let applied = apply_updates(parameter, update).unwrap();
+        let applied = parameter.apply_updates(update).unwrap();
         assert_eq!(state.value(), &Mul::mul(&applied, &applied).unwrap());
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_arguments() {
-        let linesearch = ScaleByBacktrackingLinesearch::new(2);
+    fn test_scale_by_backtracking_line_search_update_arguments() {
+        let line_search = ScaleByBacktrackingLineSearch::new(2);
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
 
         let complete = UpdateArguments::new()
             .with_value(&value)
@@ -2028,7 +2028,7 @@ mod tests {
             .with_objective(&quadratic);
 
         // The count includes the initial trial in addition to all permitted retries.
-        let excessive = ScaleByBacktrackingLinesearch::new(i32::MAX as usize);
+        let excessive = ScaleByBacktrackingLineSearch::new(i32::MAX as usize);
         assert!(matches!(
             excessive.update(parameters.clone(), state.clone(), &parameters, &complete),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -2039,37 +2039,37 @@ mod tests {
         let mut malformed = state.clone();
         malformed.learning_rate = Array::vector(vec![1f32]).unwrap();
         assert!(matches!(
-            linesearch.update(parameters.clone(), malformed, &parameters, &complete),
+            line_search.update(parameters.clone(), malformed, &parameters, &complete),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
         ));
 
         let arguments = UpdateArguments::new().with_gradients(&objective_gradients).with_objective(&quadratic);
         assert!(matches!(
-            linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
+            line_search.update(parameters.clone(), state.clone(), &parameters, &arguments),
             Err(OptimizerError::MissingArgument { message })
-                if message == "`ScaleByBacktrackingLinesearch` requires the `value` update argument, which was not \
+                if message == "`ScaleByBacktrackingLineSearch` requires the `value` update argument, which was not \
                                provided",
         ));
 
         let arguments = UpdateArguments::new().with_value(&value).with_objective(&quadratic);
         assert!(matches!(
-            linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
+            line_search.update(parameters.clone(), state.clone(), &parameters, &arguments),
             Err(OptimizerError::MissingArgument { message })
-                if message == "`ScaleByBacktrackingLinesearch` requires the `gradients` update argument, which was not \
+                if message == "`ScaleByBacktrackingLineSearch` requires the `gradients` update argument, which was not \
                                provided",
         ));
 
         let arguments = UpdateArguments::new().with_value(&value).with_gradients(&objective_gradients);
         assert!(matches!(
-            linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
+            line_search.update(parameters.clone(), state.clone(), &parameters, &arguments),
             Err(OptimizerError::MissingArgument { message })
-                if message == "`ScaleByBacktrackingLinesearch` requires the `objective` update argument, which was not \
+                if message == "`ScaleByBacktrackingLineSearch` requires the `objective` update argument, which was not \
                                provided",
         ));
 
         // An overflowing tolerance must not make the initial infinity sentinel appear acceptable.
-        let large = linesearch.clone().with_absolute_tolerance(1e300).unwrap();
+        let large = line_search.clone().with_absolute_tolerance(1e300).unwrap();
         assert!(matches!(
             large.update(parameters.clone(), state.clone(), &parameters, &arguments.with_objective(&quadratic)),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -2081,17 +2081,16 @@ mod tests {
             .with_gradients(&objective_gradients)
             .with_objective(&|point| Ok(point[0].clone()));
         assert!(matches!(
-            linesearch.update(parameters.clone(), state, &parameters, &arguments),
+            line_search.update(parameters.clone(), state, &parameters, &arguments),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "expected `objective` to be a rank-0 signed floating-point array but got `f32[2]`",
         ));
     }
 
     #[test]
-    fn test_scale_by_backtracking_linesearch_update_reference_trajectory() {
-        // Optax 9ecde04b:
-        // `optax.chain(optax.scale(-1.0), optax.scale_by_backtracking_linesearch(max_backtracking_steps=15))` on the
-        // parity quadratic.
+    fn test_scale_by_backtracking_line_search_update_reference_trajectory() {
+        // Optax 9ecde04b on the parity quadratic with `optax.scale(-1.0)` followed by a backtracking line search
+        // limited to 15 backtracking steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.4, 3.2, -2.4, -0.0, 1.2, 0.90000004, 4.8, -1.0, 0.6],
             [0.08000002, -1.9200001, 3.3600004, -0.0, 0.23999996, -0.18000011, -2.8800004, 1.0, -0.8400001],
@@ -2099,105 +2098,105 @@ mod tests {
             [0.004423682, -0.2477262, 3.3236601, -0.0, 0.013271047, 0.0011059389, -0.3715893, 0.46080017, -0.83091503],
         ];
 
-        let optimizer = Chain::new(Scale::new(-1.0).unwrap(), ScaleByBacktrackingLinesearch::new(15));
+        let optimizer = Chain::new(Scale::new(-1.0).unwrap(), ScaleByBacktrackingLineSearch::new(15));
         assert_parity(&parity_quadratic_updates(&optimizer, 4), &EXPECTED);
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_new() {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap();
-        assert_eq!(linesearch.maximum_linesearch_steps(), 20);
-        assert_eq!(linesearch.maximum_learning_rate(), None);
-        assert_eq!(linesearch.tolerance(), 0.0);
-        assert_eq!(linesearch.increase_factor(), 2.0);
-        assert_eq!(linesearch.slope_relative_tolerance(), 1e-4);
-        assert_eq!(linesearch.curvature_relative_tolerance(), 0.9);
-        assert_eq!(linesearch.approximate_decrease_relative_tolerance(), Some(1e-6));
-        assert_eq!(linesearch.stepsize_precision(), 1e-5);
-        assert_eq!(linesearch.initial_guess_strategy(), InitialGuessStrategy::Keep);
+    fn test_scale_by_zoom_line_search_new() {
+        let line_search = ScaleByZoomLineSearch::new(20).unwrap();
+        assert_eq!(line_search.maximum_line_search_steps(), 20);
+        assert_eq!(line_search.maximum_learning_rate(), None);
+        assert_eq!(line_search.tolerance(), 0.0);
+        assert_eq!(line_search.increase_factor(), 2.0);
+        assert_eq!(line_search.slope_relative_tolerance(), 1e-4);
+        assert_eq!(line_search.curvature_relative_tolerance(), 0.9);
+        assert_eq!(line_search.approximate_decrease_relative_tolerance(), Some(1e-6));
+        assert_eq!(line_search.stepsize_precision(), 1e-5);
+        assert_eq!(line_search.initial_guess_strategy(), InitialGuessStrategy::Keep);
 
         assert!(matches!(
-            ScaleByZoomLinesearch::new(0),
+            ScaleByZoomLineSearch::new(0),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`maximum_linesearch_steps` must be positive but got `0`",
+                if message == "`maximum_line_search_steps` must be positive but got `0`",
         ));
         assert!(matches!(
-            ScaleByZoomLinesearch::new(i32::MAX as usize + 1),
+            ScaleByZoomLineSearch::new(i32::MAX as usize + 1),
             Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`maximum_linesearch_steps` must be at most `2147483647` but got `2147483648`",
+                if message == "`maximum_line_search_steps` must be at most `2147483647` but got `2147483648`",
         ));
     }
 
     check_optimizer_builders! {
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap();
-        test_scale_by_zoom_linesearch_with_maximum_learning_rate =>
-            assert_eq!(linesearch.with_maximum_learning_rate(Some(2.0)).unwrap().maximum_learning_rate(), Some(2.0));
-        test_scale_by_zoom_linesearch_with_maximum_learning_rate_invalid => assert!(matches!(
-            linesearch.with_maximum_learning_rate(Some(0.0)),
+        let line_search = ScaleByZoomLineSearch::new(20).unwrap();
+        test_scale_by_zoom_line_search_with_maximum_learning_rate =>
+            assert_eq!(line_search.with_maximum_learning_rate(Some(2.0)).unwrap().maximum_learning_rate(), Some(2.0));
+        test_scale_by_zoom_line_search_with_maximum_learning_rate_invalid => assert!(matches!(
+            line_search.with_maximum_learning_rate(Some(0.0)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`maximum_learning_rate` must be positive and finite but got `0`",
         ));
-        test_scale_by_zoom_linesearch_with_tolerance =>
-            assert_eq!(linesearch.with_tolerance(1e-3).unwrap().tolerance(), 1e-3);
-        test_scale_by_zoom_linesearch_with_increase_factor =>
-            assert_eq!(linesearch.with_increase_factor(3.0).unwrap().increase_factor(), 3.0);
-        test_scale_by_zoom_linesearch_with_slope_relative_tolerance =>
-            assert_eq!(linesearch.with_slope_relative_tolerance(1e-3).unwrap().slope_relative_tolerance(), 1e-3);
-        test_scale_by_zoom_linesearch_with_curvature_relative_tolerance =>
-            assert_eq!(linesearch.with_curvature_relative_tolerance(0.5).unwrap().curvature_relative_tolerance(), 0.5);
-        test_scale_by_zoom_linesearch_with_curvature_relative_tolerance_invalid => assert!(matches!(
-            linesearch.with_curvature_relative_tolerance(f64::NAN),
+        test_scale_by_zoom_line_search_with_tolerance =>
+            assert_eq!(line_search.with_tolerance(1e-3).unwrap().tolerance(), 1e-3);
+        test_scale_by_zoom_line_search_with_increase_factor =>
+            assert_eq!(line_search.with_increase_factor(3.0).unwrap().increase_factor(), 3.0);
+        test_scale_by_zoom_line_search_with_slope_relative_tolerance =>
+            assert_eq!(line_search.with_slope_relative_tolerance(1e-3).unwrap().slope_relative_tolerance(), 1e-3);
+        test_scale_by_zoom_line_search_with_curvature_relative_tolerance =>
+            assert_eq!(line_search.with_curvature_relative_tolerance(0.5).unwrap().curvature_relative_tolerance(), 0.5);
+        test_scale_by_zoom_line_search_with_curvature_relative_tolerance_invalid => assert!(matches!(
+            line_search.with_curvature_relative_tolerance(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`curvature_relative_tolerance` must be non-negative but got `NaN`",
         ));
-        test_scale_by_zoom_linesearch_with_approximate_decrease_relative_tolerance => assert_eq!(
-            linesearch
+        test_scale_by_zoom_line_search_with_approximate_decrease_relative_tolerance => assert_eq!(
+            line_search
                 .with_approximate_decrease_relative_tolerance(None)
                 .unwrap()
                 .approximate_decrease_relative_tolerance(),
             None,
         );
-        test_scale_by_zoom_linesearch_with_approximate_decrease_relative_tolerance_invalid => assert!(matches!(
-            linesearch.with_approximate_decrease_relative_tolerance(Some(-1.0)),
+        test_scale_by_zoom_line_search_with_approximate_decrease_relative_tolerance_invalid => assert!(matches!(
+            line_search.with_approximate_decrease_relative_tolerance(Some(-1.0)),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`approximate_decrease_relative_tolerance` must be finite and non-negative but got `-1`",
         ));
-        test_scale_by_zoom_linesearch_with_stepsize_precision =>
-            assert_eq!(linesearch.with_stepsize_precision(1e-4).unwrap().stepsize_precision(), 1e-4);
-        test_scale_by_zoom_linesearch_with_initial_guess_strategy => assert_eq!(
-            linesearch.with_initial_guess_strategy(InitialGuessStrategy::One).initial_guess_strategy(),
+        test_scale_by_zoom_line_search_with_stepsize_precision =>
+            assert_eq!(line_search.with_stepsize_precision(1e-4).unwrap().stepsize_precision(), 1e-4);
+        test_scale_by_zoom_line_search_with_initial_guess_strategy => assert_eq!(
+            line_search.with_initial_guess_strategy(InitialGuessStrategy::One).initial_guess_strategy(),
             InitialGuessStrategy::One,
         );
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_initialize() {
+    fn test_scale_by_zoom_line_search_initialize() {
         assert_eq!(
-            state_paths(&ScaleByZoomLinesearch::new(20).unwrap()),
+            state_paths(&ScaleByZoomLineSearch::new(20).unwrap()),
             vec![
                 "$.learning_rate",
                 "$.value",
                 "$.gradients[\"bias\"]",
                 "$.gradients[\"weights\"]",
-                "$.info.linesearch_step_count",
+                "$.info.line_search_step_count",
                 "$.info.decrease_error",
                 "$.info.curvature_error",
             ],
         );
 
         let parameters = (Array::scalar(0f32).unwrap(), Array::scalar(1f64).unwrap());
-        let state = ScaleByZoomLinesearch::new(20).unwrap().initialize(&parameters).unwrap();
+        let state = ScaleByZoomLineSearch::new(20).unwrap().initialize(&parameters).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(1f64).unwrap());
         assert_eq!(state.value(), &Array::scalar(f64::INFINITY).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update() {
+    fn test_scale_by_zoom_line_search_update() {
         // For `f(x) = x₁² + x₂²` at `x = (1, 2)`, the direction `u = −∇f(x) = (−2, −4)` gives a slope of `−20`. A step
         // of `1` reaches `(−1, −2)` with unchanged value `5`, giving the bracket `[0, 1]`. The cubic repeats the point
         // `0`, so the quadratic determines the next trial. With values `5` at both ends and initial slope `−20`, its
         // minimum is at `0.5`. This step reaches `(0, 0)` and satisfies both conditions.
-        let linesearch = ScaleByZoomLinesearch::new(20).unwrap();
+        let line_search = ScaleByZoomLineSearch::new(20).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -2206,30 +2205,30 @@ mod tests {
             .with_gradients(&objective_gradients)
             .with_value_and_gradient_function(&quadratic_with_gradients);
         let direction = vec![Neg::neg(&objective_gradients[0]).unwrap()];
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
 
-        let (updates, state) = linesearch.update(direction.clone(), state, &parameters, &arguments).unwrap();
+        let (updates, state) = line_search.update(direction.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![-1.0f32, -2.0]).unwrap()]);
         assert_eq!(state.learning_rate(), &Array::scalar(0.5f32).unwrap());
         assert_eq!(state.value(), &Array::scalar(0.0f32).unwrap());
         assert_eq!(state.gradients(), &vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.info().decrease_error(), &Array::scalar(0.0f32).unwrap());
         assert_eq!(state.info().curvature_error(), &Array::scalar(0.0f32).unwrap());
 
         // Repeat from the same parameters to isolate the initial guess. `Keep` succeeds at `0.5` immediately, while
         // `One` needs another interpolation.
-        let (_, kept) = linesearch.update(direction.clone(), state.clone(), &parameters, &arguments).unwrap();
-        assert_eq!(kept.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
-        let linesearch = linesearch.with_initial_guess_strategy(InitialGuessStrategy::One);
-        let (_, restarted) = linesearch.update(direction, state, &parameters, &arguments).unwrap();
-        assert_eq!(restarted.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        let (_, kept) = line_search.update(direction.clone(), state.clone(), &parameters, &arguments).unwrap();
+        assert_eq!(kept.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
+        let line_search = line_search.with_initial_guess_strategy(InitialGuessStrategy::One);
+        let (_, restarted) = line_search.update(direction, state, &parameters, &arguments).unwrap();
+        assert_eq!(restarted.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_derivative() {
+    fn test_scale_by_zoom_line_search_update_derivative() {
         // For the direction `−2x`, quadratic interpolation chooses `0.5`, so the update `−x` has derivative `−1`.
-        let search = ScaleByZoomLinesearch::new(4).unwrap();
+        let search = ScaleByZoomLineSearch::new(4).unwrap();
         let (update, derivative) = differentiate_at(Array::scalar(1f64).unwrap())
             .value_and_gradient(|x| {
                 let gradient = Add::add(&x, &x)?;
@@ -2246,7 +2245,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_staged_derivative() {
+    fn test_scale_by_zoom_line_search_update_staged_derivative() {
         // With a fixed direction of `−2`, the update depends on the inputs only through the interpolated
         // step size `(x − target) / 2`. Dropping its derivative would give zero for both inputs.
         fn objective<P: OptimizerValue>(x: &P, target: &P) -> Result<(P, P), OptimizerError> {
@@ -2254,7 +2253,7 @@ mod tests {
             Ok((Mul::mul(&difference, &difference)?, Add::add(&difference, &difference)?))
         }
 
-        let search = ScaleByZoomLinesearch::new(3).unwrap();
+        let search = ScaleByZoomLineSearch::new(3).unwrap();
         let inputs = (Array::scalar(3f64).unwrap(), Array::scalar(2f64).unwrap());
         let (_, program) = trace(
             |inputs| {
@@ -2293,9 +2292,9 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_termination() {
+    fn test_scale_by_zoom_line_search_update_termination() {
         // On `f(x) = x⁴`, the capped step still has a negative slope. The cap ends expansion immediately.
-        let search = ScaleByZoomLinesearch::new(4).unwrap().with_curvature_relative_tolerance(0.0).unwrap();
+        let search = ScaleByZoomLineSearch::new(4).unwrap().with_curvature_relative_tolerance(0.0).unwrap();
         let x = Array::scalar(1f64).unwrap();
         let gradient = Array::scalar(4f64).unwrap();
         let arguments = UpdateArguments::new()
@@ -2308,7 +2307,7 @@ mod tests {
         let state = search.initialize(&x).unwrap();
         let capped = search.clone().with_maximum_learning_rate(Some(0.25)).unwrap();
         let (_, result) = capped.update(Array::scalar(-1f64).unwrap(), state.clone(), &x, &arguments).unwrap();
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
         assert_eq!(result.learning_rate(), &Array::scalar(0.25f64).unwrap());
         assert!(result.info().curvature_error().elements::<f64>().unwrap()[0] > 0.0);
 
@@ -2316,17 +2315,17 @@ mod tests {
         // even though the interpolated point still has nonzero slope.
         let narrow = search.with_stepsize_precision(1.0).unwrap();
         let (_, result) = narrow.update(Array::scalar(-1.5f64).unwrap(), state, &x, &arguments).unwrap();
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
         assert_eq!(result.info().decrease_error(), &Array::scalar(0f64).unwrap());
         assert!(result.info().curvature_error().elements::<f64>().unwrap()[0] > 0.0);
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_cubic_refinement() {
+    fn test_scale_by_zoom_line_search_update_cubic_refinement() {
         // For `−x³ + 7.5x² − 12x`, the capped trial at `3.5` brackets the minimum. The quadratic trial at `1.5`
         // improves the value but has positive slope, so the bracket reverses to `[1.5, 0]`. The cubic fit then reaches
         // the minimum at `1`, which lies outside the interval that would remain without the exchange.
-        let search = ScaleByZoomLinesearch::new(3)
+        let search = ScaleByZoomLineSearch::new(3)
             .unwrap()
             .with_maximum_learning_rate(Some(1.0))
             .unwrap()
@@ -2349,14 +2348,14 @@ mod tests {
 
         let (update, state) = search.update(Array::scalar(3.5f64).unwrap(), state, &x, &arguments).unwrap();
         assert!((update.elements::<f64>().unwrap()[0] - 1.0).abs() < 1e-12);
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(3i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_approximate_decrease() {
+    fn test_scale_by_zoom_line_search_update_approximate_decrease() {
         // At `x = 1` for `x⁴`, the trial at `−0.5` fails Armijo with a residual of `0.5625`. Its slope along the search
         // direction is `0.75`, within the approximate bound of `3`.
-        let search = ScaleByZoomLinesearch::new(2).unwrap().with_slope_relative_tolerance(0.25).unwrap();
+        let search = ScaleByZoomLineSearch::new(2).unwrap().with_slope_relative_tolerance(0.25).unwrap();
         let objective = |x: &Array| -> Result<_, OptimizerError> {
             let square = Mul::mul(x, x)?;
             let slope = Mul::mul(&x.fill_like(4f64)?, &Mul::mul(&square, x)?)?;
@@ -2373,18 +2372,18 @@ mod tests {
 
         let (update, result) = search.update(direction.clone(), state.clone(), &x, &arguments).unwrap();
         assert_eq!(update, direction);
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
 
         let strict = search.with_approximate_decrease_relative_tolerance(None).unwrap();
         let (_, result) = strict.update(direction, state, &x, &arguments).unwrap();
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_tolerated_decrease() {
+    fn test_scale_by_zoom_line_search_update_tolerated_decrease() {
         // For `f(x) = −x` a deliberately strict slope coefficient gives positive errors of `0.25` and `0.5`.
         // Both pass with tolerance, so the first trial leads to expansion rather than a bracket.
-        let search = ScaleByZoomLinesearch::new(2)
+        let search = ScaleByZoomLineSearch::new(2)
             .unwrap()
             .with_slope_relative_tolerance(1.25)
             .unwrap()
@@ -2407,8 +2406,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_curvature() {
-        let search = ScaleByZoomLinesearch::new(2).unwrap().with_curvature_relative_tolerance(1e300).unwrap();
+    fn test_scale_by_zoom_line_search_update_curvature() {
+        let search = ScaleByZoomLineSearch::new(2).unwrap().with_curvature_relative_tolerance(1e300).unwrap();
         let x = Array::scalar(1f32).unwrap();
         let value = Array::scalar(0.5f32).unwrap();
         let arguments = UpdateArguments::new()
@@ -2419,7 +2418,7 @@ mod tests {
         let direction = Array::scalar(-1f32).unwrap();
         let (update, result) = search.update(direction.clone(), state.clone(), &x, &arguments).unwrap();
         assert_eq!(update, direction);
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
 
         // Even an explicitly disabled curvature bound must reject non-finite slopes.
         let search = search.with_curvature_relative_tolerance(f64::INFINITY).unwrap();
@@ -2429,12 +2428,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_failure() {
+    fn test_scale_by_zoom_line_search_update_failure() {
         // Along the ascent direction `u = ∇f(x) = (2, 4)`, a step of `1` gives `f = 45` and brackets `[0, 1]`. The
         // quadratic has its minimum at `−0.5` outside that interval. Bisection tries `0.5` with `f = 20` and `0.25`
         // with `f = 11.25`. All three trials miss sufficient decrease, so the search returns the last finite trial at
         // `0.25`.
-        let linesearch = ScaleByZoomLinesearch::new(3).unwrap();
+        let line_search = ScaleByZoomLineSearch::new(3).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -2442,13 +2441,13 @@ mod tests {
             .with_value(&value)
             .with_gradients(&objective_gradients)
             .with_value_and_gradient_function(&quadratic_with_gradients);
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
 
-        let (updates, state) = linesearch.update(objective_gradients.clone(), state, &parameters, &arguments).unwrap();
+        let (updates, state) = line_search.update(objective_gradients.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![0.5f32, 1.0]).unwrap()]);
         assert_eq!(state.learning_rate(), &Array::scalar(0.25f32).unwrap());
         assert_eq!(state.value(), &Array::scalar(11.25f32).unwrap());
-        assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.info().line_search_step_count(), &Array::scalar(3i32).unwrap());
 
         // Every trial returns NaN. A zero step must retain the original value and gradients.
         let arguments = UpdateArguments::new()
@@ -2457,9 +2456,9 @@ mod tests {
             .with_value_and_gradient_function(&|parameters| {
                 Ok((quadratic(parameters)?.fill_like(f64::NAN)?, quadratic_gradients(parameters)))
             });
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
         let direction = vec![Neg::neg(&objective_gradients[0]).unwrap()];
-        let (updates, state) = linesearch.update(direction.clone(), state, &parameters, &arguments).unwrap();
+        let (updates, state) = line_search.update(direction.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::vector(vec![0f32, 0.0]).unwrap()]);
         assert_eq!(state.learning_rate(), &Array::scalar(0.0f32).unwrap());
         assert_eq!(state.value(), &Array::scalar(5.0f32).unwrap());
@@ -2467,12 +2466,12 @@ mod tests {
 
         // After a zero step, `Keep` restarts from `1` so that the next search can move.
         let arguments = arguments.with_value_and_gradient_function(&quadratic_with_gradients);
-        let (_, state) = linesearch.update(direction, state, &parameters, &arguments).unwrap();
+        let (_, state) = line_search.update(direction, state, &parameters, &arguments).unwrap();
         assert_eq!(state.learning_rate(), &Array::scalar(0.5f32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_best_safe_step() {
+    fn test_scale_by_zoom_line_search_update_best_safe_step() {
         let objective = |point: &Array| -> Result<_, OptimizerError> {
             let residual = Sub::sub(point, &Array::scalar(1.1f64)?)?;
             Ok((Mul::mul(&residual, &residual)?, Add::add(&residual, &residual)?))
@@ -2490,7 +2489,7 @@ mod tests {
         // first. A step size of `3` fails the test. In both cases the value, gradient, and errors must describe the
         // first step, and the count must include both trials.
         for factor in [2.0, 3.0] {
-            let search = ScaleByZoomLinesearch::new(2)
+            let search = ScaleByZoomLineSearch::new(2)
                 .unwrap()
                 .with_curvature_relative_tolerance(0.05)
                 .unwrap()
@@ -2502,16 +2501,16 @@ mod tests {
             assert_eq!(state.learning_rate(), &direction);
             assert_eq!(state.value(), &expected_value);
             assert_eq!(state.gradients(), &expected_gradient);
-            assert_eq!(state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+            assert_eq!(state.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
             assert_eq!(state.info().decrease_error(), &Array::scalar(0f64).unwrap());
             assert!((state.info().curvature_error().elements::<f64>().unwrap()[0] - 0.09).abs() < 1e-12);
         }
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_mixed_precision() {
+    fn test_scale_by_zoom_line_search_update_mixed_precision() {
         let objective = |x: &Array| -> Result<_, OptimizerError> { Ok((Mul::mul(x, x)?, Add::add(x, x)?)) };
-        let search = ScaleByZoomLinesearch::new(2).unwrap().with_maximum_learning_rate(Some(0.1)).unwrap();
+        let search = ScaleByZoomLineSearch::new(2).unwrap().with_maximum_learning_rate(Some(0.1)).unwrap();
         let parameter = Array::scalar(0.3f64).unwrap();
         let (value, gradient) = objective(&parameter).unwrap();
         let arguments = UpdateArguments::new()
@@ -2522,16 +2521,16 @@ mod tests {
 
         // The trial point must include the rounding of the `f32` update before addition to the `f64` parameter.
         let (update, state) = search.update(Array::scalar(-3f32).unwrap(), state, &parameter, &arguments).unwrap();
-        let (applied_value, applied_gradient) = objective(&apply_updates(parameter, update).unwrap()).unwrap();
+        let (applied_value, applied_gradient) = objective(&parameter.apply_updates(update).unwrap()).unwrap();
         assert_eq!(state.value(), &applied_value);
         assert_eq!(state.gradients(), &applied_gradient);
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_small_step() {
+    fn test_scale_by_zoom_line_search_update_small_step() {
         // The step rounds to zero in `f32`, but the scaled update reaches the minimum of `x²`.
         let step_size = 2f64.powi(-160);
-        let search = ScaleByZoomLinesearch::new(1).unwrap().with_maximum_learning_rate(Some(step_size)).unwrap();
+        let search = ScaleByZoomLineSearch::new(1).unwrap().with_maximum_learning_rate(Some(step_size)).unwrap();
         let objective = |x: &Array| -> Result<_, OptimizerError> { Ok((Mul::mul(x, x)?, Add::add(x, x)?)) };
         let parameter = Array::scalar(2f64.powi(-60)).unwrap();
         let (value, gradient) = objective(&parameter).unwrap();
@@ -2550,7 +2549,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_wide_slope() {
+    fn test_scale_by_zoom_line_search_update_wide_slope() {
         // The initial slope of `x² / 2` along the negative gradient overflows if multiplied before widening.
         let parameter = Array::scalar(1e20f64).unwrap();
         let gradient = Array::scalar(1e20f32).unwrap();
@@ -2559,17 +2558,17 @@ mod tests {
             .with_value(&value)
             .with_gradients(&gradient)
             .with_value_and_gradient_function(&|x| Ok((Mul::mul(&Mul::mul(x, x)?, &x.fill_like(0.5f64)?)?, x.clone())));
-        let search = ScaleByZoomLinesearch::new(2).unwrap().with_approximate_decrease_relative_tolerance(None).unwrap();
+        let search = ScaleByZoomLineSearch::new(2).unwrap().with_approximate_decrease_relative_tolerance(None).unwrap();
         let state = search.initialize(&parameter).unwrap();
         let direction = Neg::neg(&gradient).unwrap();
         let (update, result) = search.update(direction.clone(), state, &parameter, &arguments).unwrap();
         assert_eq!(update, direction);
-        assert_eq!(result.info().linesearch_step_count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(result.info().line_search_step_count(), &Array::scalar(1i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_arguments() {
-        let linesearch = ScaleByZoomLinesearch::new(5).unwrap();
+    fn test_scale_by_zoom_line_search_update_arguments() {
+        let line_search = ScaleByZoomLineSearch::new(5).unwrap();
         let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
         let value = quadratic(&parameters).unwrap();
         let objective_gradients = quadratic_gradients(&parameters);
@@ -2577,11 +2576,11 @@ mod tests {
             .with_value(&value)
             .with_gradients(&objective_gradients)
             .with_objective(&quadratic);
-        let state = linesearch.initialize(&parameters).unwrap();
+        let state = line_search.initialize(&parameters).unwrap();
         assert!(matches!(
-            linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
+            line_search.update(parameters.clone(), state.clone(), &parameters, &arguments),
             Err(OptimizerError::MissingArgument { message })
-                if message == "`ScaleByZoomLinesearch` requires the `value_and_gradient_function` update argument, \
+                if message == "`ScaleByZoomLineSearch` requires the `value_and_gradient_function` update argument, \
                                which was not provided",
         ));
 
@@ -2593,30 +2592,30 @@ mod tests {
             .with_gradients(&objective_gradients)
             .with_value_and_gradient_function(&quadratic_with_gradients);
         assert!(matches!(
-            linesearch.update(parameters.clone(), malformed, &parameters, &complete),
+            line_search.update(parameters.clone(), malformed, &parameters, &complete),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected `learning_rate` to be a rank-0 signed floating-point array but got `f32[1]`",
         ));
 
         let arguments = arguments.with_value_and_gradient_function(&|point| Ok((quadratic(point)?, Vec::new())));
         assert!(matches!(
-            linesearch.update(parameters.clone(), state.clone(), &parameters, &arguments),
+            line_search.update(parameters.clone(), state.clone(), &parameters, &arguments),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `gradients` to be 1 but got 0",
         ));
 
         let arguments = arguments.with_value_and_gradient_function(&|point| Ok((point[0].clone(), point.clone())));
         assert!(matches!(
-            linesearch.update(parameters.clone(), state, &parameters, &arguments),
+            line_search.update(parameters.clone(), state, &parameters, &arguments),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "expected `objective` to be a rank-0 signed floating-point array but got `f32[2]`",
         ));
     }
 
     #[test]
-    fn test_scale_by_zoom_linesearch_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.chain(optax.scale(-1.0), optax.scale_by_zoom_linesearch(max_linesearch_steps=15))` on
-        // the parity quadratic.
+    fn test_scale_by_zoom_line_search_update_reference_trajectory() {
+        // Optax 9ecde04b on the parity quadratic with `optax.scale(-1.0)` followed by a zoom line search
+        // limited to 15 steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.23721394, 1.8977115, -1.4232836, -0.0, 0.7116418, 0.53373134, 2.8465672, -0.59303486, 0.3558209],
             [0.12467302, 0.097057015, 0.6024526, -0.0, 0.37401912, 0.15390582, 0.14558564, 0.11034583, -0.15061314],
@@ -2644,7 +2643,7 @@ mod tests {
             ],
         ];
 
-        let optimizer = Chain::new(Scale::new(-1.0).unwrap(), ScaleByZoomLinesearch::new(15).unwrap());
+        let optimizer = Chain::new(Scale::new(-1.0).unwrap(), ScaleByZoomLineSearch::new(15).unwrap());
         assert_parity(&parity_quadratic_updates(&optimizer, 4), &EXPECTED);
     }
 }

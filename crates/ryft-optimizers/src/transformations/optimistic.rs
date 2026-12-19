@@ -6,8 +6,8 @@ use ryft_core::{Add, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, filled_statistics,
-    statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics, zero_count_like,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    filled_statistics, statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -110,7 +110,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
         let parameter = parameters.parameters().next().ok_or_else(|| OptimizerError::StructureMismatch {
             message: "`ScaleByOptimisticGradient` requires at least one parameter to create its first step flag".into(),
         })?;
-        let zero = zero_count_like(parameter)?;
+        let zero = parameter.zero_count_like()?;
 
         // Comparing zero with itself creates a rank-0 Boolean in the parameter domain.
         Ok(ScaleByOptimisticGradientState {
@@ -140,13 +140,13 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let previous_gradient_type = previous_gradient.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
 
             let current = Mul::mul(&gradient.fill_like(self.alpha)?, &gradient)?;
             let update = if self.beta == 0.0 {
                 current
             } else {
-                let previous_gradient = convert_to(&previous_gradient, statistic_type)?;
+                let previous_gradient = previous_gradient.convert_to(statistic_type)?;
                 let beta = gradient.fill_like(self.beta)?;
                 let difference = Sub::sub(&gradient, &previous_gradient)?;
                 let extrapolated = Add::add(&current, &Mul::mul(&beta, &difference)?)?;
@@ -163,8 +163,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
                     };
                 state.initial_step.select(&current, &extrapolated)?
             };
-            updates.push(convert_to(&update, data_type)?);
-            previous_gradients.push(convert_to(&gradient, previous_gradient_type)?);
+            updates.push(update.convert_to(data_type)?);
+            previous_gradients.push(gradient.convert_to(previous_gradient_type)?);
         }
 
         let state = ScaleByOptimisticGradientState {

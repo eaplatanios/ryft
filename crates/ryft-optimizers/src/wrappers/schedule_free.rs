@@ -13,8 +13,8 @@ use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
-    AddDecayedWeights, Chain, Optimizer, OptimizerError, OptimizerValue, ScaleByRms, ScaleBySchedule, Schedule, Sgd,
-    UpdateArguments, ValidationSource, apply_update, convert_to, increment_count, initial_count, maximum_finite,
+    AddDecayedWeights, Chain, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, ScaleByRms,
+    ScaleBySchedule, Schedule, Sgd, UpdateArguments, ValidationSource, apply_update, initial_count, maximum_finite,
     statistic_data_type, statistic_type_for, validate_finite, validate_floating_point, validate_parameters,
     validate_scalar, validate_statistics,
 };
@@ -113,10 +113,10 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
             .map(|(parameter, z)| {
                 let data_type = parameter.r#type().data_type();
                 let statistic_type = statistic_data_type(data_type);
-                let beta1 = convert_to(self.beta1(), statistic_type)?;
-                let z = convert_to(z, statistic_type)?;
-                let x = interpolate_back(&convert_to(parameter, statistic_type)?, &z, &beta1)?;
-                Ok(convert_to(&x, data_type)?)
+                let beta1 = self.beta1().convert_to(statistic_type)?;
+                let z = z.convert_to(statistic_type)?;
+                let x = interpolate_back(&parameter.convert_to(statistic_type)?, &z, &beta1)?;
+                Ok(x.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok(S::from_parameters(parameters.parameter_structure(), leaves)?)
@@ -368,7 +368,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("ScheduleFree", parameters)?;
         let data_type = statistic_type_for(parameters);
-        let scalar = convert_to(&count, data_type)?;
+        let scalar = count.convert_to(data_type)?;
         let z = parameters
             .parameters()
             .map(|parameter| {
@@ -378,7 +378,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
                         message: format!("`beta1` must remain positive in `f32` but got `{}`", self.beta1),
                     });
                 }
-                Ok(convert_to(parameter, self.state_data_type.unwrap_or(parameter_type))?)
+                Ok(parameter.convert_to(self.state_data_type.unwrap_or(parameter_type))?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
 
@@ -407,10 +407,10 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
 
         let ScheduleFreeState { beta1, weight_sum, step_count, maximum_learning_rate, base_optimizer_state, z } = state;
         let data_type = maximum_learning_rate.r#type().data_type();
-        let next_step_count = increment_count(&step_count)?;
+        let next_step_count = step_count.increment_count()?;
         let learning_rate = self.learning_rate.value(&step_count)?;
         validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
-        let learning_rate = convert_to(&learning_rate, data_type)?;
+        let learning_rate = learning_rate.convert_to(data_type)?;
         let maximum_learning_rate = maximum_learning_rate.maximum(&learning_rate)?;
 
         let power = maximum_learning_rate.fill_like(self.weight_learning_rate_power)?;
@@ -448,22 +448,22 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
             let update_type = base_update.r#type().data_type();
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
             let stored_z = apply_update(path, &previous_z, &base_update)?;
-            let y = convert_to(parameter, statistic_type)?;
-            let beta1 = convert_to(&beta1, statistic_type)?;
+            let y = parameter.convert_to(statistic_type)?;
+            let beta1 = beta1.convert_to(statistic_type)?;
             let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, &beta1)?;
-            let coefficient = convert_to(&coefficient, statistic_type)?;
+            let coefficient = coefficient.convert_to(statistic_type)?;
 
             // Recover the previous average from the training parameters and the stored iterate. This saves a full copy
             // of the parameters in the optimizer state.
-            let previous_x = interpolate_back(&y, &convert_to(&previous_z, statistic_type)?, &beta1)?;
-            let next_z = convert_to(&stored_z, statistic_type)?;
+            let previous_x = interpolate_back(&y, &previous_z.convert_to(statistic_type)?, &beta1)?;
+            let next_z = stored_z.convert_to(statistic_type)?;
             let x = Add::add(
                 &Mul::mul(&Sub::sub(&coefficient.fill_like(1f64)?, &coefficient)?, &previous_x)?,
                 &Mul::mul(&coefficient, &next_z)?,
             )?;
             let new_y = Add::add(&Mul::mul(&beta1, &x)?, &Mul::mul(&one_minus_beta1, &next_z)?)?;
 
-            updates.push(convert_to(&Sub::sub(&new_y, &y)?, update_type)?);
+            updates.push(Sub::sub(&new_y, &y)?.convert_to(update_type)?);
             iterates.push(stored_z);
         }
 
@@ -522,7 +522,7 @@ mod tests {
         state_paths,
     };
     use crate::wrappers::tests::argument_probe_update;
-    use crate::{LinearSchedule, Scale, apply_updates};
+    use crate::{LinearSchedule, Optimizable, Scale};
 
     use super::*;
 
@@ -537,7 +537,7 @@ mod tests {
             let (step_updates, next_state) =
                 optimizer.update(parity_parameters(gradients), state, &parameters, &UpdateArguments::new()).unwrap();
             updates.push(parity_elements(&step_updates));
-            parameters = apply_updates(parameters, step_updates).unwrap();
+            parameters = parameters.apply_updates(step_updates).unwrap();
             evaluation_parameters.push(parity_elements(&next_state.evaluation_parameters(&parameters).unwrap()));
             state = next_state;
         }
@@ -739,7 +739,7 @@ mod tests {
             optimizer.update(vec![Array::scalar(2.0f32).unwrap()], state, &parameters, &arguments).unwrap();
         assert_parity(&[updates[0].elements::<f32>().unwrap()], &[[-2.0]]);
         assert_eq!(state.weight_sum(), &Array::scalar(1.0f32).unwrap());
-        let parameters = apply_updates(parameters, updates).unwrap();
+        let parameters = parameters.apply_updates(updates).unwrap();
 
         let (updates, state) =
             optimizer.update(vec![Array::scalar(1.0f32).unwrap()], state, &parameters, &arguments).unwrap();
@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(state.z(), &Array::scalar(-1f32).unwrap());
         assert_eq!(state.weight_sum(), &Array::scalar(0f32).unwrap());
         assert_eq!(update, Array::scalar(-1f32).unwrap());
-        let parameter = apply_updates(parameter, update).unwrap();
+        let parameter = parameter.apply_updates(update).unwrap();
         assert_eq!(state.evaluation_parameters(&parameter), Ok(Array::scalar(1f32).unwrap()));
     }
 

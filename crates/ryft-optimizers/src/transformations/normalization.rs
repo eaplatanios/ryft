@@ -9,7 +9,7 @@
 use ryft_core::{Add, DataType, Div, Mul, Parameterized, ReductionKind};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, convert_to,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
     statistic_data_type, validate_non_negative, validate_parameters, validate_real,
 };
 
@@ -98,8 +98,8 @@ impl ScaleByTrustRatio {
 
     /// Applies the trust ratio for `parameter` in the data type used to accumulate statistics for `update`.
     pub(crate) fn scale_leaf<P: OptimizerValue>(&self, update: &P, parameter: &P) -> Result<P, OptimizerError> {
-        let parameter = convert_to(parameter, update.r#type().data_type())?;
-        let axes = all_axes(update);
+        let parameter = parameter.convert_to(update.r#type().data_type())?;
+        let axes = update.all_axes();
         let (parameter_scale, parameter_norm) = scaled_norm(&parameter, &axes, ReductionKind::Sum, self.minimum_norm)?;
         let (update_scale, update_norm) = scaled_norm(update, &axes, ReductionKind::Sum, self.minimum_norm)?;
 
@@ -203,8 +203,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParameterBlockNorm {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, parameter| {
-            let parameter = convert_to(parameter, update.r#type().data_type())?;
-            let (scale, norm) = scaled_norm(&parameter, &all_axes(update), ReductionKind::Sum, self.minimum_scale)?;
+            let parameter = parameter.convert_to(update.r#type().data_type())?;
+            let (scale, norm) = scaled_norm(&parameter, &update.all_axes(), ReductionKind::Sum, self.minimum_scale)?;
 
             // Combine a scale below one with the normalized norm before either can round a small update to zero. With a
             // scale above one the combined norm may overflow, so multiply the update by the scale first.
@@ -273,8 +273,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParameterBlockRms {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
         map_with_parameters(gradients, parameters, |update, parameter| {
-            let parameter = convert_to(parameter, update.r#type().data_type())?;
-            let (scale, norm) = scaled_norm(&parameter, &all_axes(update), ReductionKind::Mean, self.minimum_scale)?;
+            let parameter = parameter.convert_to(update.r#type().data_type())?;
+            let (scale, norm) = scaled_norm(&parameter, &update.all_axes(), ReductionKind::Mean, self.minimum_scale)?;
 
             // The RMS does not exceed the scale, so the two factors can be combined before scaling the update.
             Ok(update.mul(&Mul::mul(&scale, &norm)?)?)
@@ -491,8 +491,8 @@ pub(super) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
         .map(|(gradient, parameter)| {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
-            let update = function(&convert_to(&gradient, statistic_type)?, parameter)?;
-            Ok(convert_to(&update, data_type)?)
+            let update = function(&gradient.convert_to(statistic_type)?, parameter)?;
+            Ok(update.convert_to(data_type)?)
         })
         .collect::<Result<Vec<_>, OptimizerError>>()?;
     Ok(S::from_parameters(structure, updates)?)
@@ -525,8 +525,8 @@ pub(super) fn scaled_global_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Opti
 pub(super) fn scaled_global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Option<(P, P)>, OptimizerError> {
     let mut maximum: Option<P> = None;
     for leaf in leaves {
-        let magnitude = leaf.stop_gradient()?.abs()?.reduce_max(&all_axes(leaf))?;
-        let magnitude = convert_to(&magnitude, statistic_data_type(leaf.r#type().data_type()))?;
+        let magnitude = leaf.stop_gradient()?.abs()?.reduce_max(&leaf.all_axes())?;
+        let magnitude = magnitude.convert_to(statistic_data_type(leaf.r#type().data_type()))?;
         maximum = Some(match maximum {
             None => magnitude,
             Some(maximum) => maximum.maximum(&magnitude)?,
@@ -548,11 +548,11 @@ fn sum_of_squares<P: OptimizerValue>(
 ) -> Result<P, OptimizerError> {
     debug_assert!(!leaves.is_empty());
     if let [leaf] = leaves {
-        let mut leaf = convert_to(leaf, statistic_type)?;
+        let mut leaf = leaf.convert_to(statistic_type)?;
         if let Some(scale) = scale {
             leaf = Div::div(&leaf, scale)?;
         }
-        return Ok(Mul::mul(&leaf, &leaf)?.reduce(&all_axes(&leaf), ReductionKind::Sum)?);
+        return Ok(Mul::mul(&leaf, &leaf)?.reduce(&leaf.all_axes(), ReductionKind::Sum)?);
     }
 
     let (left, right) = leaves.split_at(leaves.len() / 2);
@@ -665,10 +665,10 @@ pub(super) fn scale_normalized_leaves<P: OptimizerValue>(
         .into_iter()
         .map(|leaf| {
             let data_type = leaf.r#type().data_type();
-            let scaled = Div::div(&convert_to(&leaf, statistic_type)?, divisor)?;
+            let scaled = Div::div(&leaf.convert_to(statistic_type)?, divisor)?;
             let update = Mul::mul(&scaled, multiplier)?;
             let update = if let Some(extra) = extra { Mul::mul(&update, extra)? } else { update };
-            Ok(convert_to(&update, data_type)?)
+            Ok(update.convert_to(data_type)?)
         })
         .collect()
 }

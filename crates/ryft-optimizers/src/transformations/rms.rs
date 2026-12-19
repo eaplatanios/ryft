@@ -19,11 +19,10 @@ use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, ReductionKind
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, all_axes, bias_corrected,
-    bias_correction, convert_to, filled_statistics, increment_count, initial_count, statistic_data_type,
-    statistic_type_for, update_moment, validate_decay_rate, validate_finite, validate_floating_point,
-    validate_non_negative, validate_parameters, validate_positive, validate_scalar, validate_statistics,
-    validate_structure, zero_count_like,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
+    bias_corrected, bias_correction, filled_statistics, initial_count, statistic_data_type, statistic_type_for,
+    update_moment, validate_decay_rate, validate_finite, validate_floating_point, validate_non_negative,
+    validate_parameters, validate_positive, validate_scalar, validate_statistics, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -214,9 +213,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
         let paths = validate_parameters(&gradients, parameters)?;
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let correction = if self.bias_correction {
-            Some(bias_correction(&convert_to(&count, statistic_type_for::<P, _>(&gradients))?, self.decay)?)
+            Some(bias_correction(&count.convert_to(statistic_type_for::<P, _>(&gradients))?, self.decay)?)
         } else {
             None
         };
@@ -230,10 +229,10 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
             let statistic_type = statistic_data_type(data_type);
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
             let second_moment = update_moment(
                 &Mul::mul(&gradient, &gradient)?,
-                &convert_to(&second_moment, statistic_type)?,
+                &second_moment.convert_to(statistic_type)?,
                 self.decay,
             )?;
 
@@ -243,8 +242,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
             };
             let update = self.normalize(&gradient, &estimate)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByRmsState { count, second_moments: S::from_parameters(structure.clone(), second_moments)? };
@@ -431,10 +430,10 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
 
         // Earlier samples carry total weight `β · (1 − βᵗ⁻¹)`. Adding the current weight `1 − β` gives `1 − βᵗ` and
         // makes the first sample's share exactly one, even when `β` is close to one.
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let weights = if self.rms.bias_correction {
             let previous =
-                bias_correction(&convert_to(&state.count, statistic_type_for::<P, _>(&gradients))?, self.rms.decay)?;
+                bias_correction(&state.count.convert_to(statistic_type_for::<P, _>(&gradients))?, self.rms.decay)?;
             let previous = Mul::mul(&previous, &previous.fill_like(self.rms.decay)?)?;
             let current = previous.fill_like(1.0 - self.rms.decay)?;
             let total = Add::add(&previous, &current)?;
@@ -455,12 +454,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let mean = convert_to(&first_moment, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let mean = first_moment.convert_to(statistic_type)?;
             let delta = Sub::sub(&gradient, &mean)?;
             let (current, previous) = match &weights {
                 Some((current, previous, _)) => {
-                    (convert_to(current, statistic_type)?, convert_to(previous, statistic_type)?)
+                    (current.convert_to(statistic_type)?, previous.convert_to(statistic_type)?)
                 }
                 None => (gradient.fill_like(1.0 - self.rms.decay)?, gradient.fill_like(self.rms.decay)?),
             };
@@ -469,17 +468,16 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
             // the raw second moment can lose them when gradients are nearly constant.
             let first_moment = Add::add(&mean, &Mul::mul(&current, &delta)?)?;
             let deviation = Mul::mul(&Mul::mul(&previous, &delta)?, &delta)?;
-            let second_moment =
-                update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.rms.decay)?;
+            let second_moment = update_moment(&deviation, &second_moment.convert_to(statistic_type)?, self.rms.decay)?;
             let variance = match &weights {
                 Some((_, _, total)) => bias_corrected(&second_moment, total)?,
                 None => second_moment.clone(),
             };
             let update = self.rms.normalize(&gradient, &variance)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByStddevState {
@@ -603,14 +601,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
             let statistic_type = statistic_data_type(data_type);
             let sum_of_squares_type = sum_of_squares.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
             let sum_of_squares =
-                Add::add(&Mul::mul(&gradient, &gradient)?, &convert_to(&sum_of_squares, statistic_type)?)?;
+                Add::add(&Mul::mul(&gradient, &gradient)?, &sum_of_squares.convert_to(statistic_type)?)?;
             let regularized = Add::add(&sum_of_squares, &gradient.fill_like(self.epsilon)?)?;
             let update = safe_divide_by_root(&gradient, &regularized, None)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            sums_of_squares.push(convert_to(&sum_of_squares, sum_of_squares_type)?);
+            updates.push(update.convert_to(data_type)?);
+            sums_of_squares.push(sum_of_squares.convert_to(sum_of_squares_type)?);
         }
 
         let state = ScaleByRssState {
@@ -767,15 +765,15 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
             let gradient_average_type = gradient_average.r#type().data_type();
             let update_average_type = update_average.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
             let epsilon = gradient.fill_like(self.epsilon)?;
             let gradient_average = update_moment(
                 &Mul::mul(&gradient, &gradient)?,
-                &convert_to(&gradient_average, statistic_type)?,
+                &gradient_average.convert_to(statistic_type)?,
                 self.rho,
             )?;
 
-            let update_average = convert_to(&update_average, statistic_type)?;
+            let update_average = update_average.convert_to(statistic_type)?;
             let ratio = Div::div(
                 &Add::add(&update_average, &epsilon)?.sqrt()?,
                 &Add::add(&gradient_average, &epsilon)?.sqrt()?,
@@ -783,9 +781,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
             let update = Mul::mul(&ratio, &gradient)?;
             let update_average = update_moment(&Mul::mul(&update, &update)?, &update_average, self.rho)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            gradient_averages.push(convert_to(&gradient_average, gradient_average_type)?);
-            update_averages.push(convert_to(&update_average, update_average_type)?);
+            updates.push(update.convert_to(data_type)?);
+            gradient_averages.push(gradient_average.convert_to(gradient_average_type)?);
+            update_averages.push(update_average.convert_to(update_average_type)?);
         }
 
         let state = ScaleByAdadeltaState {
@@ -1001,7 +999,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
         let second_moments = parameters
             .parameters()
             .map(|parameter| {
-                Ok(convert_to(&zero_count_like(parameter)?, statistic_data_type(parameter.r#type().data_type()))?)
+                Ok(parameter.zero_count_like()?.convert_to(statistic_data_type(parameter.r#type().data_type()))?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok(ScaleByNovoGradState {
@@ -1023,7 +1021,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
         validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
 
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let first_update = count.equal(&count.fill_like(1i32)?)?;
 
         let structure = gradients.parameter_structure();
@@ -1041,14 +1039,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
 
             // Sum the squares directly. Taking a norm and squaring it would introduce a square root with a singular
             // derivative at zero.
-            let squared_norm = Mul::mul(&gradient, &gradient)?.reduce(&all_axes(&gradient), ReductionKind::Sum)?;
+            let squared_norm = Mul::mul(&gradient, &gradient)?.reduce(&gradient.all_axes(), ReductionKind::Sum)?;
             let second_moment = first_update.select(
                 &squared_norm,
-                &update_moment(&squared_norm, &convert_to(&second_moment, statistic_type)?, self.beta2)?,
+                &update_moment(&squared_norm, &second_moment.convert_to(statistic_type)?, self.beta2)?,
             )?;
             let denominator = root_denominator(&second_moment, self.epsilon_root, self.epsilon)?;
 
@@ -1056,19 +1054,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
             let addition = if self.weight_decay == 0.0 {
                 normalized
             } else {
-                let parameter = convert_to(parameter, statistic_type)?;
+                let parameter = parameter.convert_to(statistic_type)?;
                 Add::add(&normalized, &Mul::mul(&parameter.fill_like(self.weight_decay)?, &parameter)?)?
             };
-            let first_moment = convert_to(&first_moment, statistic_type)?;
+            let first_moment = first_moment.convert_to(statistic_type)?;
             let accumulated = Add::add(&Mul::mul(&first_moment.fill_like(self.beta1)?, &first_moment)?, &addition)?;
             let first_moment = first_update.select(&addition, &accumulated)?;
 
             // Round to the storage type before returning the update so it agrees with the momentum kept for the next
             // step.
-            let first_moment = convert_to(&first_moment, first_moment_type)?;
-            updates.push(convert_to(&first_moment, data_type)?);
+            let first_moment = first_moment.convert_to(first_moment_type)?;
+            updates.push(first_moment.convert_to(data_type)?);
             first_moments.push(first_moment);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByNovoGradState {

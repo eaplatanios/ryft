@@ -265,7 +265,7 @@ impl<P: Parameter, S> MaskedState<P, S> {
 /// only for these leaves. Every nested rule sees the original paths, including a root path. An empty selection
 /// fails at initialization if the inner optimizer needs a leaf to create a step count. The inner optimizer validates
 /// the shapes of selected arrays. Unselected updates pass through without shape checks until
-/// [`apply_updates`](crate::apply_updates).
+/// [`apply_updates`](crate::Optimizable::apply_updates).
 ///
 /// If [`UpdateArguments`] includes gradients, the inner optimizer receives only the selected ones. A trial objective
 /// still evaluates the whole model. It changes only the selected parameters and holds the others fixed. If it returns
@@ -470,7 +470,7 @@ mod tests {
 
     use crate::combinators::chain::Chain;
     use crate::tests::{ArgumentProbe, RedactedKey, assert_parity, parity_updates, state_paths};
-    use crate::{AdamW, OptimizerValue, ScaleBySchedule, ScaleByZoomLinesearch, Sgd, Trace};
+    use crate::{AdamW, OptimizerValue, ScaleBySchedule, ScaleByZoomLineSearch, Sgd, Trace};
 
     use super::*;
 
@@ -734,7 +734,7 @@ mod tests {
         // the search. A step of 0.5 along `−∇f = (−2, −4)` takes that vector to zero. The update for `$.0` passes
         // through unchanged.
         let masked =
-            Masked::new(ScaleByZoomLinesearch::new(20).unwrap(), |path| path == &ParameterPath::root().tuple_index(1));
+            Masked::new(ScaleByZoomLineSearch::new(20).unwrap(), |path| path == &ParameterPath::root().tuple_index(1));
         let parameters = (Array::scalar(3.0f32).unwrap(), Array::vector(vec![1.0f32, 2.0]).unwrap());
 
         fn objective<P: OptimizerValue>((x, y): &(P, P)) -> Result<(P, (P, P)), OptimizerError> {

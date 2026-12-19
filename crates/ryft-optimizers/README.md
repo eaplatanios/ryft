@@ -63,9 +63,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The program checks that both values end within `0.001` of `3`. The optimizer holds only its configuration, so
 `optimizer.update` returns two values. `updates` holds a signed change for each parameter, and `next_state` holds
 what AdamW needs for its next call. `update` borrows the parameters without changing them and consumes the old state.
-`apply_updates` is the call that changes the parameters, by adding the updates to them. Because the changes come back as
-values, you decide when to apply them. Assigning `next_state` to `state` carries the optimizer's history into the next
-step. Initializing the state inside the loop would discard that history on every iteration.
+Import `Optimizable` to call `parameters.apply_updates(updates)`. It adds each update to its parameter and returns
+the new parameters. You decide when to apply the updates. Assigning `next_state` to `state` carries the optimizer's
+history into the next step. Initializing the state inside the loop would discard that history on every iteration.
 
 ## How AdamW Chooses an Update
 
@@ -94,8 +94,8 @@ Change `0..200` to `0..1` to stop after one step.
 The gradients have different sizes, so why do the values move by almost the same amount? After one step, `m = 0.1 · g`
 is `[−0.6, −0.4]` and `v = 0.001 · g²` is `[0.036, 0.016]`. The corrections divide by `1 − 0.9` and `1 − 0.999`, which
 recovers the gradient and its square. Dividing `m̂ = g` by `√v̂ = |g|` gives `−1` for both values, apart from `ε`. The
-optimizer multiplies by the negative learning rate, and `apply_updates` adds the resulting `+0.1`. On its first step,
-Adam moves every value by the learning rate, unless the gradient is close to `ε` in size.
+optimizer multiplies by the negative learning rate, and `parameters.apply_updates(updates)` adds the resulting `+0.1`.
+On its first step, Adam moves every value by the learning rate, unless the gradient is close to `ε` in size.
 
 ### What the Second Step Remembers
 

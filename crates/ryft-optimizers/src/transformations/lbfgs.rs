@@ -11,7 +11,7 @@ use ryft_core::{Add, Concatenate, DataType, Dimension, Div, Mul, Neg, Parameter,
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::scaled_global_norm;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, filled_statistics,
     initial_count, inner_product, maximum_finite, statistic_data_type, statistic_type_for, validate_count,
     validate_parameters, validate_statistics, validate_structure,
 };
@@ -218,7 +218,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let zeros = filled_statistics(parameters, 0.0, None)?.into_parameters().collect::<Vec<_>>();
         let memory =
             zeros.iter().map(|zero| zero.broadcast_leading([self.memory_size])).collect::<Result<Vec<_>, _>>()?;
-        let weight_memory = convert_to(&count, statistic_type_for(&zeros))?.broadcast_leading([self.memory_size])?;
+        let weight_memory = count.convert_to(statistic_type_for(&zeros))?.broadcast_leading([self.memory_size])?;
 
         Ok(ScaleByLbfgsState {
             count,
@@ -256,7 +256,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let current_parameters = parameters
             .parameters()
             .zip(state.parameters.parameters())
-            .map(|(parameter, previous)| convert_to(parameter, previous.r#type().data_type()))
+            .map(|(parameter, previous)| parameter.convert_to(previous.r#type().data_type()))
             .collect::<Result<Vec<_>, _>>()?;
         let mut updates = Vec::with_capacity(paths.len());
         let mut data_types = Vec::with_capacity(paths.len());
@@ -268,14 +268,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             } else {
                 statistic_data_type(data_type)
             };
-            updates.push(convert_to(gradient, precision)?);
+            updates.push(gradient.convert_to(precision)?);
         }
 
         // Use the same rounding for both samples of each difference. Keep the full current gradient for the recursion.
         let stored_updates = updates
             .iter()
             .zip(state.updates.parameters())
-            .map(|(update, previous)| convert_to(update, previous.r#type().data_type()))
+            .map(|(update, previous)| update.convert_to(previous.r#type().data_type()))
             .collect::<Result<Vec<_>, _>>()?;
         let parameter_differences = current_parameters
             .iter()
@@ -301,7 +301,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .and(&curvature.greater_than(&zero.fill_like(1.0 / maximum)?)?)?
             .and(&curvature.less_than(&infinity)?)?;
         let weight = Div::div(&one, &usable.select(&curvature, &one)?)?;
-        let weight = convert_to(&weight, storage_type)?;
+        let weight = weight.convert_to(storage_type)?;
         let mut usable = usable.and(&weight.greater_than(&weight.fill_like(0f64)?)?)?;
 
         if self.scale_initial_preconditioner {
@@ -329,7 +329,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .collect::<Result<Vec<_>, _>>()?;
         let weight_memory = self.push("`weight_memory`", &state.weight_memory, &weight, &usable)?;
 
-        let weights = convert_to(&weight_memory, weight_type)?;
+        let weights = weight_memory.convert_to(weight_type)?;
         let initial_scale = if self.scale_initial_preconditioner {
             // Apply the cap before dividing so a large gradient cannot overflow its squared norm and a tiny
             // gradient cannot overflow its reciprocal.
@@ -380,11 +380,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let preconditioned = preconditioned
             .into_iter()
             .zip(data_types)
-            .map(|(update, data_type)| convert_to(&update, data_type))
+            .map(|(update, data_type)| update.convert_to(data_type))
             .collect::<Result<Vec<_>, _>>()?;
 
         let state = ScaleByLbfgsState {
-            count: increment_count(&state.count)?,
+            count: state.count.increment_count()?,
             parameters: S::from_parameters(structure.clone(), current_parameters)?,
             updates: S::from_parameters(structure.clone(), stored_updates)?,
             parameter_difference_memory: S::from_parameters(structure.clone(), parameter_difference_memory)?,

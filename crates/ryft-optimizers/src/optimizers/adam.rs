@@ -1563,7 +1563,7 @@ mod tests {
     use crate::macros::check_optimizer_builders;
     use crate::optimizers::tests::assert_non_root_decay;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates, vector_updates_with_state};
-    use crate::{LinearSchedule, apply_updates};
+    use crate::{LinearSchedule, Optimizable};
 
     use super::*;
 
@@ -1678,7 +1678,7 @@ mod tests {
                 initial_signature,
             );
 
-            parameters = apply_updates(parameters, updates).unwrap();
+            parameters = parameters.apply_updates(updates).unwrap();
             state = next_state;
         }
     }

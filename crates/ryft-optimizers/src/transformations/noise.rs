@@ -5,7 +5,7 @@
 use ryft_core::{Add, Concatenate, DataType, Mul, Parameter, Parameterized, Random};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, initial_count,
     statistic_data_type, validate_finite, validate_non_negative, validate_parameters,
 };
 
@@ -105,7 +105,7 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
         // Build `[seed, 0]` from the zero count so the generator shares the parameter domain without an extra trait
         // bound.
         let count = initial_count("AddNoise", parameters)?;
-        let zero = convert_to(&count, DataType::U64)?.reshape([1])?;
+        let zero = count.convert_to(DataType::U64)?.reshape([1])?;
         let random_state = Concatenate::concatenate([&zero.fill_like(self.seed)?, &zero], 0)?;
         Ok(AddNoiseState { count, random_state })
     }
@@ -122,7 +122,7 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
 
         // Advance both the count and generator even when `eta` is zero. Skip the power and sampling in that case
         // because a large negative exponent can make the denominator underflow, turning zero variance into `0 / 0`.
-        let count = increment_count(&state.count)?;
+        let count = state.count.increment_count()?;
         let (_, mut keys) = state.random_state.split_rng_key(2)?;
         let sampling_state = keys.remove(1);
         let random_state = keys.remove(0);
@@ -132,7 +132,7 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
 
         // Form the standard deviation directly. Split the power around the initial scale so a large factor
         // can be offset by a small variance before the result is rounded to the sampling type.
-        let step = convert_to(&count, DataType::F64)?;
+        let step = count.convert_to(DataType::F64)?;
         let factor = step.pow(&step.fill_like(-self.gamma / 4.0)?)?;
         let scaled = Mul::mul(&step.fill_like(self.eta.sqrt())?, &factor)?;
         let standard_deviation = Mul::mul(&scaled, &factor)?;
@@ -145,11 +145,11 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
             .map(|(gradient, leaf_state)| {
                 let data_type = gradient.r#type().data_type();
                 let statistic_type = statistic_data_type(data_type);
-                let gradient = convert_to(&gradient, statistic_type)?;
+                let gradient = gradient.convert_to(statistic_type)?;
                 let noise_type = gradient.r#type().into_owned().with_layout(None);
                 let (_, noise) = leaf_state.random_normal(&noise_type)?;
-                let scaled = Mul::mul(&convert_to(&standard_deviation, statistic_type)?, &noise)?;
-                Ok(convert_to(&Add::add(&gradient, &scaled)?, data_type)?)
+                let scaled = Mul::mul(&standard_deviation.convert_to(statistic_type)?, &noise)?;
+                Ok(Add::add(&gradient, &scaled)?.convert_to(data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
 

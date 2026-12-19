@@ -9,7 +9,7 @@ use ryft_core::{Neg, Parameter, Parameterized};
 use crate::macros::parameterized_state;
 use crate::transformations::scaling::scale_updates;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource, increment_count,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments, ValidationSource,
     initial_count, validate_finite_f32, validate_scalar,
 };
 
@@ -174,7 +174,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, LearningRate: Schedule> Optimizer<P> fo
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let InjectLearningRateState { count, learning_rate, inner_state } = state;
-        let next_count = increment_count(&count)?;
+        let next_count = count.increment_count()?;
         let learning_rate = if self.scheduled { self.learning_rate.value(&count)? } else { learning_rate };
         validate_scalar("learning_rate", &learning_rate, ValidationSource::Input)?;
 

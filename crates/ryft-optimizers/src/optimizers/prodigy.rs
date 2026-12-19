@@ -13,10 +13,10 @@ use ryft_core::{Add, DataType, Div, Mul, Neg, Parameter, ParameterPath, Paramete
 use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::{
-    AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, ValidationSource,
-    all_axes, bias_correction, convert_to, filled_statistics, increment_count, initial_count, inner_product,
-    maximum_finite, statistic_data_type, statistic_type_for, validate_decay_rate, validate_finite,
-    validate_non_negative, validate_parameters, validate_positive, validate_scalar, validate_statistics,
+    AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments,
+    ValidationSource, bias_correction, filled_statistics, initial_count, inner_product, maximum_finite,
+    statistic_data_type, statistic_type_for, validate_decay_rate, validate_finite, validate_non_negative,
+    validate_parameters, validate_positive, validate_scalar, validate_statistics,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -368,10 +368,10 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
         let count = initial_count("Prodigy", parameters)?;
         let data_type = statistic_type_for(parameters);
         self.validate_initial_estimate(data_type)?;
-        let scalar = convert_to(&count, data_type)?;
+        let scalar = count.convert_to(data_type)?;
         let initial_parameters = parameters
             .parameters()
-            .map(|parameter| convert_to(parameter, statistic_data_type(parameter.r#type().data_type())))
+            .map(|parameter| parameter.convert_to(statistic_data_type(parameter.r#type().data_type())))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(ProdigyState {
@@ -424,11 +424,11 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
 
         // Wide gradients can require wider reductions than the statistics use for storage.
         let data_type = if storage_type == DataType::F64 { storage_type } else { statistic_type_for(&gradients) };
-        let estimate = convert_to(&estimate, data_type)?;
-        let weighted_numerator = convert_to(&weighted_numerator, data_type)?;
-        let next_count = increment_count(&count)?;
-        let step = convert_to(&next_count, data_type)?;
-        let learning_rate = convert_to(&learning_rate, data_type)?;
+        let estimate = estimate.convert_to(data_type)?;
+        let weighted_numerator = weighted_numerator.convert_to(data_type)?;
+        let next_count = count.increment_count()?;
+        let step = next_count.convert_to(data_type)?;
+        let learning_rate = learning_rate.convert_to(data_type)?;
         let correction = Div::div(&bias_correction(&step, self.beta2)?.sqrt()?, &bias_correction(&step, self.beta1)?)?;
         let step_size = Mul::mul(&Mul::mul(&estimate, &learning_rate)?, &correction)?;
         let beta3 = self.beta3();
@@ -436,13 +436,13 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
 
         let gradient_leaves = gradients
             .parameters()
-            .map(|gradient| convert_to(gradient, statistic_data_type(gradient.r#type().data_type())))
+            .map(|gradient| gradient.convert_to(statistic_data_type(gradient.r#type().data_type())))
             .collect::<Result<Vec<_>, _>>()?;
         let differences = initial_parameters
             .parameters()
             .zip(parameters.parameters())
             .map(|(initial, parameter)| {
-                Ok(Sub::sub(&convert_to(initial, data_type)?, &convert_to(parameter, data_type)?)?)
+                Ok(Sub::sub(&initial.convert_to(data_type)?, &parameter.convert_to(data_type)?)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         let accumulated_numerator = inner_product("numerator", &gradient_leaves, &differences, data_type)?;
@@ -488,21 +488,21 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
             let second_moment_type = second_moment.r#type().data_type();
             let sum_type = sum.r#type().data_type();
 
-            let scaled = Mul::mul(&convert_to(&estimate, leaf_type)?, gradient)?;
+            let scaled = Mul::mul(&estimate.convert_to(leaf_type)?, gradient)?;
             let first_moment = Add::add(
-                &Mul::mul(&scaled.fill_like(self.beta1)?, &convert_to(&first_moment, leaf_type)?)?,
+                &Mul::mul(&scaled.fill_like(self.beta1)?, &first_moment.convert_to(leaf_type)?)?,
                 &Mul::mul(&scaled.fill_like(1.0 - self.beta1)?, &scaled)?,
             )?;
             let second_moment = Add::add(
-                &Mul::mul(&scaled.fill_like(self.beta2)?, &convert_to(&second_moment, leaf_type)?)?,
+                &Mul::mul(&scaled.fill_like(self.beta2)?, &second_moment.convert_to(leaf_type)?)?,
                 &Mul::mul(&Mul::mul(&scaled.fill_like(1.0 - self.beta2)?, &scaled)?, &scaled)?,
             )?;
 
             let sum = Add::add(
-                &Mul::mul(&estimate.fill_like(beta3)?, &convert_to(&sum, data_type)?)?,
-                &Mul::mul(&sum_weight, &convert_to(gradient, data_type)?)?,
+                &Mul::mul(&estimate.fill_like(beta3)?, &sum.convert_to(data_type)?)?,
+                &Mul::mul(&sum_weight, &gradient.convert_to(data_type)?)?,
             )?;
-            let leaf_denominator = sum.abs()?.reduce(&all_axes(&sum), ReductionKind::Sum)?;
+            let leaf_denominator = sum.abs()?.reduce(&sum.all_axes(), ReductionKind::Sum)?;
             denominator = Some(match denominator {
                 None => leaf_denominator,
                 Some(denominator) => Add::add(&denominator, &leaf_denominator)?,
@@ -510,11 +510,11 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
 
             // The current update uses the statistic type of each gradient. Store separate copies in the types chosen
             // from the parameters at initialization so that mixed precision does not change the state layout.
-            stored_first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            stored_second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            stored_first_moments.push(first_moment.convert_to(first_moment_type)?);
+            stored_second_moments.push(second_moment.convert_to(second_moment_type)?);
             next_first_moments.push(first_moment);
             next_second_moments.push(second_moment);
-            next_gradient_sums.push(convert_to(&sum, sum_type)?);
+            next_gradient_sums.push(sum.convert_to(sum_type)?);
         }
 
         let weighted_numerator = Add::add(
@@ -537,7 +537,7 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
             .zip(&next_second_moments)
             .map(|(first_moment, second_moment)| {
                 let leaf_type = first_moment.r#type().data_type();
-                let epsilon = Mul::mul(&convert_to(&estimate, leaf_type)?, &first_moment.fill_like(self.epsilon)?)?;
+                let epsilon = Mul::mul(&estimate.convert_to(leaf_type)?, &first_moment.fill_like(self.epsilon)?)?;
                 let denominator = Add::add(&safe_sqrt(second_moment)?, &epsilon)?;
                 let zero = denominator.fill_like(0f64)?;
                 let singular = denominator.equal(&zero)?;
@@ -554,7 +554,7 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
             .zip(gradients.parameters())
             .map(|(ascent, gradient)| {
                 let leaf_type = ascent.r#type().data_type();
-                Ok(convert_to(&Mul::mul(&convert_to(&factor, leaf_type)?, &ascent)?, gradient.r#type().data_type())?)
+                Ok(Mul::mul(&factor.convert_to(leaf_type)?, &ascent)?.convert_to(gradient.r#type().data_type())?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
 
@@ -564,8 +564,8 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Prodigy<Learnin
             second_moments: S::from_parameters(structure.clone(), stored_second_moments)?,
             gradient_sums: S::from_parameters(structure.clone(), next_gradient_sums)?,
             initial_parameters,
-            learning_rate_estimate: convert_to(&estimate, storage_type)?,
-            weighted_numerator: convert_to(&weighted_numerator, storage_type)?,
+            learning_rate_estimate: estimate.convert_to(storage_type)?,
+            weighted_numerator: weighted_numerator.convert_to(storage_type)?,
         };
         Ok((S::from_parameters(structure, updates)?, state))
     }
@@ -581,7 +581,7 @@ mod tests {
         PARITY_PARAMETERS, VectorSchedule, assert_parity, parity_elements, parity_parameters, parity_quadratic,
         state_data_types, state_paths,
     };
-    use crate::{LinearSchedule, apply_updates};
+    use crate::{LinearSchedule, Optimizable};
 
     use super::*;
 
@@ -603,7 +603,7 @@ mod tests {
                 optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
             updates.push(parity_elements(&step_updates));
             estimates.push(next_state.learning_rate_estimate().elements::<f32>().unwrap()[0]);
-            parameters = apply_updates(parameters, step_updates).unwrap();
+            parameters = parameters.apply_updates(step_updates).unwrap();
             state = next_state;
         }
         (updates, estimates)

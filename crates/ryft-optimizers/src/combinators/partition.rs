@@ -264,7 +264,7 @@ mod tests {
     use ryft_core::{Add, Array, ArrayOperation, Mul, Neg, trace};
 
     use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths};
-    use crate::{Adam, Masked, OptimizerValue, Scale, ScaleByBacktrackingLinesearch, ScaleBySchedule, Sgd, Trace};
+    use crate::{Adam, Masked, OptimizerValue, Scale, ScaleByBacktrackingLineSearch, ScaleBySchedule, Sgd, Trace};
 
     use super::*;
 
@@ -475,7 +475,7 @@ mod tests {
         }
 
         // With bias fixed at 3, a step of 1 gives the original objective value. Halving the step takes the sum to zero.
-        let search = ScaleByBacktrackingLinesearch::new(3).with_decrease_factor(0.5).unwrap();
+        let search = ScaleByBacktrackingLineSearch::new(3).with_decrease_factor(0.5).unwrap();
         let weight_path = ParameterPath::root().tuple_index(1);
         let masked = Masked::new(search, move |path| path == &weight_path);
         let partition = Partition::selective(masked, |path| path == &ParameterPath::root().tuple_index(0));
@@ -508,7 +508,7 @@ mod tests {
         let (masked_state, ()) = state.inner_states();
         let search_state = masked_state.inner_state();
         assert_eq!(search_state.value(), &Array::scalar(0f32).unwrap());
-        assert_eq!(search_state.info().linesearch_step_count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(search_state.info().line_search_step_count(), &Array::scalar(2i32).unwrap());
     }
 
     #[test]

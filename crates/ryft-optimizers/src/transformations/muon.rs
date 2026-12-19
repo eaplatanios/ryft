@@ -26,10 +26,9 @@ use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::static_dimensions;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, bias_corrected, bias_correction, convert_to,
-    filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, bias_corrected,
+    bias_correction, filled_statistics, initial_count, statistic_data_type, update_moment, validate_decay_rate,
     validate_finite, validate_floating_point, validate_non_negative, validate_parameters, validate_statistics,
-    zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -531,13 +530,13 @@ impl ScaleByMuon {
             });
         }
 
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, DataType::F32)?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(DataType::F32)?;
         let correction = bias_correction(&step, self.beta)?;
         let nesterov = if self.nesterov {
             // Dividing the gradient by the bias correction before multiplying by `1 − β` can overflow even on the
             // first step, where the two scalars cancel.
-            let next_correction = bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta)?;
+            let next_correction = bias_correction(&count.increment_count()?.convert_to(DataType::F32)?, self.beta)?;
             let weight = Div::div(&correction.fill_like(1.0 - self.beta)?, &correction)?;
             Some((next_correction, weight))
         } else {
@@ -557,13 +556,13 @@ impl ScaleByMuon {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let moment_type = moment.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let moment = update_moment(&gradient, &convert_to(&moment, statistic_type)?, self.beta)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let moment = update_moment(&gradient, &moment.convert_to(statistic_type)?, self.beta)?;
 
             let corrected = if let Some((next_correction, weight)) = &nesterov {
                 Add::add(
                     &Mul::mul(&gradient.fill_like(self.beta)?, &bias_corrected(&moment, next_correction)?)?,
-                    &Mul::mul(&convert_to(weight, statistic_type)?, &gradient)?,
+                    &Mul::mul(&weight.convert_to(statistic_type)?, &gradient)?,
                 )?
             } else {
                 bias_corrected(&moment, &correction)?
@@ -580,7 +579,7 @@ impl ScaleByMuon {
             let (mut update, rows, columns) =
                 self.orthogonalize(path, &corrected, &numbers, &state.newton_schulz_coefficients)?;
             if self.adaptive {
-                let scale = Mul::mul(&corrected, &update)?.reduce(&all_axes(&update), ReductionKind::Sum)?;
+                let scale = Mul::mul(&corrected, &update)?.reduce(&update.all_axes(), ReductionKind::Sum)?;
                 update = Mul::mul(&scale.broadcast_like(&update, &[])?, &update)?;
             }
 
@@ -588,8 +587,8 @@ impl ScaleByMuon {
             if scale != 1.0 {
                 update = Mul::mul(&update.fill_like(scale)?, &update)?;
             }
-            updates.push(convert_to(&update, data_type)?);
-            moments.push(convert_to(&moment, moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            moments.push(moment.convert_to(moment_type)?);
         }
 
         let state = ScaleByMuonState {
@@ -649,7 +648,7 @@ impl ScaleByMuon {
             matrices = Div::div(&matrices, &denominators.broadcast_like(&matrices, &[0])?)?;
         }
 
-        let coefficients = convert_to(coefficients, matrices.r#type().data_type())?;
+        let coefficients = coefficients.convert_to(matrices.r#type().data_type())?;
         let constant = coefficients.r#type().rank() == 1;
         let triple = |iteration: usize| -> Result<[P; 3], OptimizerError> {
             let coefficient = |index: usize| -> Result<P, OptimizerError> {
@@ -709,7 +708,7 @@ impl ScaleByMuon {
 
     /// Builds the [`ScaleByMuonState::newton_schulz_coefficients`] array in `f32` in the same domain as `count`.
     fn coefficients<P: OptimizerValue>(&self, count: &P) -> Result<P, OptimizerError> {
-        let scalar = convert_to(count, DataType::F32)?;
+        let scalar = count.convert_to(DataType::F32)?;
         let triples = match &self.newton_schulz_coefficients {
             NewtonSchulzCoefficients::Constant(triple) => std::slice::from_ref(triple),
             NewtonSchulzCoefficients::PerStep(triples) => triples.as_slice(),
@@ -1027,9 +1026,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByDimuon {
             // A gradient can have a different data type from its parameter. Compute in the gradient's statistic data
             // type, then restore both the gradient's update type and the state's momentum type.
             let (update, moment) =
-                self.update_leaf(path, &convert_to(&gradient, statistic_type)?, &convert_to(&moment, statistic_type)?)?;
-            updates.push(convert_to(&update, data_type)?);
-            moments.push(convert_to(&moment, moment_type)?);
+                self.update_leaf(path, &gradient.convert_to(statistic_type)?, &moment.convert_to(statistic_type)?)?;
+            updates.push(update.convert_to(data_type)?);
+            moments.push(moment.convert_to(moment_type)?);
         }
 
         let state =
@@ -1141,7 +1140,7 @@ fn polar<P: OptimizerValue>(matrices: &P, transposed: bool) -> Result<P, Optimiz
     let denominators =
         Mul::mul(&norms.fill_like(1.01)?, &norms)?.maximum(&norms.fill_like(smallest_normal(data_type))?)?;
     matrices = Div::div(&matrices, &denominators.broadcast_like(&matrices, &[0])?)?;
-    let scalar = convert_to(&zero_count_like(&matrices)?, data_type)?;
+    let scalar = matrices.zero_count_like()?.convert_to(data_type)?;
     for [a, b, c] in POLAR_EXPRESS_COEFFICIENTS {
         let coefficients = [
             scalar.fill_like(a / 1.01)?,

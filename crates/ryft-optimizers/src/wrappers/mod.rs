@@ -42,8 +42,8 @@ pub use schedule_free::{ScheduleFree, ScheduleFreeAdamW, ScheduleFreeSgd, Schedu
 use ryft_core::{ParameterPath, Parameterized};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, promote_pair, validate_leaf_count,
-    validate_parameters, validate_path, validate_shape,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, promote_pair,
+    validate_leaf_count, validate_parameters, validate_path, validate_shape,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -71,7 +71,7 @@ fn conditional_update<P: OptimizerValue, S: Parameterized<P>, O: Optimizer<P>>(
         {
             validate_path("updates", index, &expected, &path)?;
             let data_type = promote_pair(&path, ("gradient", &gradient), ("update", update))?;
-            *update = apply.select(&convert_to(update, data_type)?, &convert_to(&gradient, data_type)?)?;
+            *update = apply.select(&update.convert_to(data_type)?, &gradient.convert_to(data_type)?)?;
         }
     } else {
         for update in updates.parameters_mut() {
@@ -93,7 +93,7 @@ fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
     for (index, ((path, next), (expected, previous))) in selected.named_parameters_mut().zip(otherwise).enumerate() {
         validate_path(name, index, &expected, &path)?;
         validate_shape(format_args!("`{name}` at `{path}`"), &previous, next)?;
-        *next = condition.select(&convert_to(next, previous.r#type().data_type())?, &previous)?;
+        *next = condition.select(&next.convert_to(previous.r#type().data_type())?, &previous)?;
     }
     Ok(selected)
 }

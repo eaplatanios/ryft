@@ -21,8 +21,8 @@ use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Paramet
 use crate::macros::parameterized_state;
 use crate::transformations::rms::root_denominator;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
-    filled_statistics, increment_count, initial_count, statistic_data_type, statistic_type_for, update_moment,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, bias_corrected,
+    bias_correction, filled_statistics, initial_count, statistic_data_type, statistic_type_for, update_moment,
     validate_decay_rate, validate_finite, validate_floating_point, validate_non_negative, validate_parameters,
     validate_statistics,
 };
@@ -235,8 +235,8 @@ impl ScaleByAdam {
         validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(statistic_type_for::<P, _>(&gradients))?;
         let (first_correction, second_correction, gradient_weight) =
             moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
         let rectification = match threshold {
@@ -256,11 +256,11 @@ impl ScaleByAdam {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
             let second_moment = update_moment(
                 &Mul::mul(&gradient, &gradient)?,
-                &convert_to(&second_moment, statistic_type)?,
+                &second_moment.convert_to(statistic_type)?,
                 self.beta2,
             )?;
 
@@ -276,7 +276,7 @@ impl ScaleByAdam {
                 // Use a positive second moment in the inactive branch so its derivative stays finite even when
                 // the gradient and both epsilons are zero.
                 let estimate = rectified.select(&second_estimate, &second_estimate.fill_like(1f64)?)?;
-                let numerator = Mul::mul(&convert_to(scale, statistic_type)?, &first_estimate)?;
+                let numerator = Mul::mul(&scale.convert_to(statistic_type)?, &first_estimate)?;
                 let denominator = root_denominator(&estimate, self.epsilon_root, self.epsilon)?;
                 rectified.select(&Div::div(&numerator, &denominator)?, &first_estimate)?
             } else if threshold.is_some() {
@@ -287,9 +287,9 @@ impl ScaleByAdam {
                 Div::div(&first_estimate, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?
             };
 
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByAdamState {
@@ -574,8 +574,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
         validate_statistics("maximum_second_moments", &paths, &state.maximum_second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(statistic_type_for::<P, _>(&gradients))?;
         let first_correction =
             self.first_moment_bias_correction.then(|| bias_correction(&step, self.beta1)).transpose()?;
         let second_correction =
@@ -601,11 +601,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             let second_moment_type = second_moment.r#type().data_type();
             let maximum_second_moment_type = maximum_second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
             let second_moment = update_moment(
                 &Mul::mul(&gradient, &gradient)?,
-                &convert_to(&second_moment, statistic_type)?,
+                &second_moment.convert_to(statistic_type)?,
                 self.beta2,
             )?;
 
@@ -619,14 +619,13 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             } else {
                 second_moment.clone()
             };
-            let maximum_second_moment =
-                convert_to(&maximum_second_moment, statistic_type)?.maximum(&second_estimate)?;
+            let maximum_second_moment = maximum_second_moment.convert_to(statistic_type)?.maximum(&second_estimate)?;
             let denominator = root_denominator(&maximum_second_moment, self.epsilon_root, self.epsilon)?;
 
-            updates.push(convert_to(&Div::div(&first_estimate, &denominator)?, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
-            maximum_second_moments.push(convert_to(&maximum_second_moment, maximum_second_moment_type)?);
+            updates.push(Div::div(&first_estimate, &denominator)?.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
+            maximum_second_moments.push(maximum_second_moment.convert_to(maximum_second_moment_type)?);
         }
 
         let state = ScaleByAmsgradState {
@@ -746,9 +745,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
         validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
-        let first_correction =
-            bias_correction(&convert_to(&count, statistic_type_for::<P, _>(&gradients))?, self.beta1)?;
+        let count = state.count.increment_count()?;
+        let first_correction = bias_correction(&count.convert_to(statistic_type_for::<P, _>(&gradients))?, self.beta1)?;
 
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
@@ -762,15 +760,15 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
             let first_moment_type = first_moment.r#type().data_type();
             let norm_type = norm.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
-            let decayed_norm = Mul::mul(&gradient.fill_like(self.beta2)?, &convert_to(&norm, statistic_type)?)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
+            let decayed_norm = Mul::mul(&gradient.fill_like(self.beta2)?, &norm.convert_to(statistic_type)?)?;
             let norm = Add::add(&gradient.abs()?, &gradient.fill_like(self.epsilon)?)?.maximum(&decayed_norm)?;
             let update = Div::div(&bias_corrected(&first_moment, &first_correction)?, &norm)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            norms.push(convert_to(&norm, norm_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            norms.push(norm.convert_to(norm_type)?);
         }
 
         let state = ScaleByAdamState {
@@ -1091,8 +1089,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
         validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(statistic_type_for::<P, _>(&gradients))?;
         let first_correction = bias_correction(&step, self.beta1)?;
         let second_correction = bias_correction(&step, self.beta2)?;
 
@@ -1108,9 +1106,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
-            let second_moment = convert_to(&second_moment, statistic_type)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
+            let second_moment = second_moment.convert_to(statistic_type)?;
             let squared = Mul::mul(&gradient, &gradient)?;
             let direction = Sub::sub(&second_moment, &squared)?.sign()?;
             let change = Mul::mul(&Mul::mul(&gradient.fill_like(1.0 - self.beta2)?, &direction)?, &squared)?;
@@ -1121,9 +1119,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
             let update =
                 Div::div(&first_estimate, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByAdamState {
@@ -1283,8 +1281,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
         validate_statistics("first_moments", &paths, &state.first_moments, parameters)?;
         validate_statistics("second_moments", &paths, &state.second_moments, parameters)?;
 
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(statistic_type_for::<P, _>(&gradients))?;
         let (first_correction, second_correction, gradient_weight) =
             moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
 
@@ -1300,12 +1298,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
             let prediction_error = Sub::sub(&gradient, &first_moment)?;
             let second_moment = update_moment(
                 &Mul::mul(&prediction_error, &prediction_error)?,
-                &convert_to(&second_moment, statistic_type)?,
+                &second_moment.convert_to(statistic_type)?,
                 self.beta2,
             )?;
             let second_moment = Add::add(&second_moment, &gradient.fill_like(self.epsilon_root)?)?;
@@ -1322,9 +1320,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
             // The offset inside the square root is already part of the stored prediction error.
             let denominator = root_denominator(&second_estimate, 0.0, self.epsilon)?;
 
-            updates.push(convert_to(&Div::div(&first_estimate, &denominator)?, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
+            updates.push(Div::div(&first_estimate, &denominator)?.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
         }
 
         let state = ScaleByAdamState {
@@ -1554,8 +1552,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         validate_statistics("previous_gradients", &paths, &state.previous_gradients, parameters)?;
 
         let first_update = state.count.compare(&state.count.fill_like(0i32)?, ComparisonDirection::Equal)?;
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, statistic_type_for::<P, _>(&gradients))?;
+        let count = state.count.increment_count()?;
+        let step = count.convert_to(statistic_type_for::<P, _>(&gradients))?;
         let first_correction = bias_correction(&step, self.beta1)?;
         let difference_correction = bias_correction(&step, self.beta2)?;
         let second_correction = bias_correction(&step, self.beta3)?;
@@ -1583,17 +1581,17 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             let second_moment_type = second_moment.r#type().data_type();
             let previous_gradient_type = previous_gradient.r#type().data_type();
 
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let difference = Sub::sub(&gradient, &convert_to(&previous_gradient, statistic_type)?)?;
+            let gradient = gradient.convert_to(statistic_type)?;
+            let difference = Sub::sub(&gradient, &previous_gradient.convert_to(statistic_type)?)?;
             let difference = first_update.select(&gradient.fill_like(0f64)?, &difference)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
+            let first_moment = update_moment(&gradient, &first_moment.convert_to(statistic_type)?, self.beta1)?;
             let difference_moment =
-                update_moment(&difference, &convert_to(&difference_moment, statistic_type)?, self.beta2)?;
+                update_moment(&difference, &difference_moment.convert_to(statistic_type)?, self.beta2)?;
             let difference_weight = gradient.fill_like(1.0 - self.beta2)?;
             let corrected = Add::add(&gradient, &Mul::mul(&difference_weight, &difference)?)?;
             let second_moment = update_moment(
                 &Mul::mul(&corrected, &corrected)?,
-                &convert_to(&second_moment, statistic_type)?,
+                &second_moment.convert_to(statistic_type)?,
                 self.beta3,
             )?;
 
@@ -1603,11 +1601,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             let numerator = Add::add(&first_estimate, &Mul::mul(&difference_weight, &difference_estimate)?)?;
             let update = Div::div(&numerator, &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?)?;
 
-            updates.push(convert_to(&update, data_type)?);
-            first_moments.push(convert_to(&first_moment, first_moment_type)?);
-            difference_moments.push(convert_to(&difference_moment, difference_moment_type)?);
-            second_moments.push(convert_to(&second_moment, second_moment_type)?);
-            previous_gradients.push(convert_to(&gradient, previous_gradient_type)?);
+            updates.push(update.convert_to(data_type)?);
+            first_moments.push(first_moment.convert_to(first_moment_type)?);
+            difference_moments.push(difference_moment.convert_to(difference_moment_type)?);
+            second_moments.push(second_moment.convert_to(second_moment_type)?);
+            previous_gradients.push(gradient.convert_to(previous_gradient_type)?);
         }
 
         let state = ScaleByAdanState {
@@ -1653,7 +1651,7 @@ fn first_moment_estimate<P: OptimizerValue>(
     if let Some(weight) = gradient_weight {
         Ok(Add::add(
             &Mul::mul(&first_moment.fill_like(beta1)?, &estimate)?,
-            &Mul::mul(&convert_to(weight, gradient.r#type().data_type())?, gradient)?,
+            &Mul::mul(&weight.convert_to(gradient.r#type().data_type())?, gradient)?,
         )?)
     } else {
         Ok(estimate)

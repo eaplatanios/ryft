@@ -7,7 +7,7 @@
 use ryft_core::{Mul, Not, Parameter, Parameterized, Sub};
 
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, ValidationSource, convert_to, increment_count,
+    Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
     initial_count, running_mean, statistic_data_type, statistic_type_for, validate_count, validate_count_limit,
     validate_parameters, validate_scalar,
 };
@@ -329,7 +329,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("ReduceOnPlateau", parameters)?;
         let data_type = statistic_type_for(parameters);
-        let scalar = convert_to(&count, data_type)?;
+        let scalar = count.convert_to(data_type)?;
         Ok(ReduceOnPlateauState {
             scale: scalar.fill_like(1f64)?,
             best_value: scalar.fill_like(f64::INFINITY)?,
@@ -356,12 +356,12 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         validate_count("cooldown_count", &state.cooldown_count)?;
 
         let data_type = state.average_value.r#type().data_type();
-        let group_count = increment_count(&state.count)?;
-        let value = convert_to(value, data_type)?;
+        let group_count = state.count.increment_count()?;
+        let value = value.convert_to(data_type)?;
         let average_value = if self.accumulation_size == 1 {
             value
         } else {
-            running_mean(&state.average_value, &value, &convert_to(&group_count, data_type)?)?
+            running_mean(&state.average_value, &value, &group_count.convert_to(data_type)?)?
         };
 
         // A checkpoint can contain a partial group from a larger accumulation window.
@@ -379,7 +379,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         let best_value = improved.select(&average_value, &state.best_value)?;
 
         let zero = group_count.fill_like(0i32)?;
-        let plateau_count = improved.select(&zero, &increment_count(&state.plateau_count)?)?;
+        let plateau_count = improved.select(&zero, &state.plateau_count.increment_count()?)?;
         let in_cooldown = state.cooldown_count.greater_than(&zero)?;
         let reduce = plateau_count.greater_than_or_equal(&zero.fill_like(self.patience as i32)?)?;
         let reduced_scale = reduce
@@ -408,9 +408,8 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
             .map(|gradient| {
                 let gradient_type = gradient.r#type().data_type();
                 let statistic_type = statistic_data_type(gradient_type);
-                let update =
-                    Mul::mul(&convert_to(&state.scale, statistic_type)?, &convert_to(&gradient, statistic_type)?)?;
-                Ok(convert_to(&update, gradient_type)?)
+                let update = Mul::mul(&state.scale.convert_to(statistic_type)?, &gradient.convert_to(statistic_type)?)?;
+                Ok(update.convert_to(gradient_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         Ok((S::from_parameters(structure, updates)?, state))
@@ -422,7 +421,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::Array;
 
-    use crate::apply_updates;
+    use crate::Optimizable;
     use crate::tests::{
         PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, state_paths,
     };
@@ -468,7 +467,7 @@ mod tests {
                 next_state.cooldown_count().elements::<i32>().unwrap()[0] as f32,
                 next_state.average_value().elements::<f32>().unwrap()[0],
             ]);
-            parameters = apply_updates(parameters, step_updates).unwrap();
+            parameters = parameters.apply_updates(step_updates).unwrap();
             state = next_state;
         }
         (updates, states)
