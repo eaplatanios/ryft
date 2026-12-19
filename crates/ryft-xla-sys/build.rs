@@ -292,6 +292,53 @@ enum Device {
     Mps,
 }
 
+impl Device {
+    /// Returns the [`Device`]s whose PJRT plugins are enabled through Cargo features, in the order in which their
+    /// plugins are configured.
+    fn enabled_pjrt_plugins() -> Vec<Device> {
+        let mut devices = Vec::new();
+        if cfg!(feature = "cuda-12") {
+            devices.push(Device::Cuda12);
+        }
+
+        if cfg!(feature = "cuda-13") {
+            devices.push(Device::Cuda13);
+        }
+
+        if cfg!(feature = "rocm-10") {
+            devices.push(Device::Rocm10);
+        }
+
+        if cfg!(feature = "tpu") {
+            devices.push(Device::Tpu);
+        }
+
+        if cfg!(feature = "neuron") {
+            devices.push(Device::Neuron);
+        }
+
+        if cfg!(feature = "metal") {
+            devices.push(Device::Metal);
+        }
+
+        if cfg!(feature = "mps") {
+            devices.push(Device::Mps);
+        }
+
+        devices
+    }
+
+    /// Sets the build-time environment variable from which `src/lib.rs` reads the PJRT plugin path for this
+    /// [`Device`] (e.g., `RYFT_PJRT_PLUGIN_CUDA_13` for [`Device::Cuda13`]).
+    fn set_pjrt_plugin_path(&self, path: &Path) {
+        println!(
+            "cargo::rustc-env=RYFT_PJRT_PLUGIN_{}={}",
+            self.to_string().to_uppercase().replace("-", "_"),
+            path.display(),
+        );
+    }
+}
+
 impl Display for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -512,11 +559,7 @@ impl BuildConfiguration {
         } else {
             plugin_path.join(build_configuration.pjrt_plugin_library_file_name())
         };
-        println!(
-            "cargo:rustc-env=RYFT_PJRT_PLUGIN_{}={}",
-            device.to_string().to_uppercase().replace("-", "_"),
-            plugin_path.display(),
-        );
+        device.set_pjrt_plugin_path(&plugin_path);
     }
 
     /// Returns the expected PJRT plugin library file name for this [`BuildConfiguration`].
@@ -713,7 +756,7 @@ impl BuildConfiguration {
     }
 
     /// Returns a string that corresponds to the target platform of this [`BuildConfiguration`]
-    /// and which is primarily used for naming files (e.g., `linux-x86_64-cpu`).
+    /// and which is primarily used for naming files (e.g., `linux-amd64-cpu`).
     fn platform_string(&self) -> String {
         format!("{}-{}-{}", self.operating_system, self.architecture, self.device)
     }
@@ -1001,8 +1044,18 @@ fn main() {
     println!("cargo::rustc-env=RYFT_JAX_COMMIT={}", *JAX_COMMIT);
     println!("cargo::rustc-env=RYFT_TRITON_COMMIT={}", *TRITON_COMMIT);
 
-    // Skip linking to our XLA dependencies if this is executed from within a `docs.rs` pipeline.
+    // Documentation mode, used by docs.rs and by our API reference build, skips fetching, building, binding generation
+    // and linking. Any value of `DOCS_RS` selects it, including `0`, so normal builds must leave it unset. This is
+    // separate from rustdoc's `cfg(docsrs)`. Rerunning on changes to `DOCS_RS` keeps a reused target directory from
+    // mixing the two modes. Each enabled plugin path points to a non-existent file so that `src/lib.rs` compiles and
+    // any attempt to load that plugin from a documentation build fails.
+    println!("cargo::rerun-if-env-changed=DOCS_RS");
     if env::var("DOCS_RS").is_ok() {
+        for device in Device::enabled_pjrt_plugins() {
+            device.set_pjrt_plugin_path(Path::new(&format!(
+                "/non-existent/ryft-xla-sys-documentation-build/pjrt-plugin-{device}",
+            )));
+        }
         return;
     }
 
@@ -1022,32 +1075,7 @@ fn main() {
     let build_configuration = BuildConfiguration::from_environment().unwrap();
 
     build_configuration.configure_ryft_xla_sys();
-
-    if cfg!(feature = "cuda-12") {
-        build_configuration.configure_pjrt_plugin(Device::Cuda12);
-    }
-
-    if cfg!(feature = "cuda-13") {
-        build_configuration.configure_pjrt_plugin(Device::Cuda13);
-    }
-
-    if cfg!(feature = "rocm-10") {
-        build_configuration.configure_pjrt_plugin(Device::Rocm10);
-    }
-
-    if cfg!(feature = "tpu") {
-        build_configuration.configure_pjrt_plugin(Device::Tpu);
-    }
-
-    if cfg!(feature = "neuron") {
-        build_configuration.configure_pjrt_plugin(Device::Neuron);
-    }
-
-    if cfg!(feature = "metal") {
-        build_configuration.configure_pjrt_plugin(Device::Metal);
-    }
-
-    if cfg!(feature = "mps") {
-        build_configuration.configure_pjrt_plugin(Device::Mps);
+    for device in Device::enabled_pjrt_plugins() {
+        build_configuration.configure_pjrt_plugin(device);
     }
 }

@@ -9,7 +9,8 @@
 //! If no process holds the whole matrix, the processes must save their shards together. Configure
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime.
 //! Have every process propose the same steps. If a barrier fails, stop all writers and choose a fresh
-//! [attempt identifier](MultiprocessingOptions::with_attempt_id) before restarting. Loading requires no barrier.
+//! [attempt identifier](MultiprocessingOptions::with_attempt_id) before restarting. Ordinary loads require no barrier.
+//! To share reads across processes, use [`Context::load_and_broadcast`](crate::Context::load_and_broadcast).
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -32,12 +33,14 @@ use crate::handlers::parameterized::resolve_array;
 use crate::memory::Budget;
 use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
 use crate::resizing::{conversion_bytes_per_element, read_elements};
+use crate::xla::broadcast::CollectiveRestore;
 use crate::xla::shards::save;
 use crate::{
     ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MemoryLimits,
     MultiprocessingOptions, ParameterHandler, ParameterMetadata, ParameterizedMetadata, ProcessBarrier,
 };
 
+mod broadcast;
 mod shards;
 
 /// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
@@ -110,6 +113,9 @@ pub struct XlaArrayHandler {
 
     /// Whether to request pinned host memory for device downloads.
     pinned_staging: bool,
+
+    /// Set only on the private handler clone of a collective load.
+    broadcast: Option<Arc<CollectiveRestore>>,
 }
 
 impl XlaArrayHandler {
@@ -124,6 +130,7 @@ impl XlaArrayHandler {
             chunk_byte_size: 64 * 1024 * 1024,
             replica_split_threshold: None,
             pinned_staging: false,
+            broadcast: None,
         }
     }
 
@@ -485,15 +492,29 @@ impl ParameterHandler for XlaArrayHandler {
 
         // Conversion keeps both representations in memory. With shape adjustment, a flag per element identifies
         // which converted values to replace with the destination fill.
-        let working_width = target_width.max(1) + conversion_bytes_per_element(stored, target, fill);
+        let mut working_width = target_width.max(1) + conversion_bytes_per_element(stored, target, fill);
+
+        let conversion = |error: XlaError| CheckpointError::ParameterConversion {
+            path: path.to_string(),
+            message: error.to_string(),
+        };
+
+        let mut restore = self
+            .broadcast
+            .as_ref()
+            .map(|broadcast| broadcast.array_restore(&self.mesh, &r#type, sharding.as_ref(), context))
+            .transpose()
+            .map_err(conversion)?;
+        if let Some(restore) = &restore {
+            working_width = working_width.max(restore.working_width());
+        }
+
         let scratch = checkpoint.read_scratch_bytes(name);
         let read_limit = Budget::Read.limit(context).saturating_sub(scratch);
         let limit = Budget::Upload.limit(context).min(read_limit);
         let fixed = (self.chunk_byte_size / width).min(limit / working_width);
         let suggested = Budget::Upload.transfer_limit(context, working_width) / working_width;
-        let capacity = self.upload_capacity(&r#type, sharding.as_ref(), fixed, suggested).map_err(|error| {
-            CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
-        })?;
+        let capacity = self.upload_capacity(&r#type, sharding.as_ref(), fixed, suggested).map_err(conversion)?;
         let elements = r#type
             .element_count()
             .map_err(|error| CheckpointError::ParameterConversion {
@@ -508,28 +529,44 @@ impl ParameterHandler for XlaArrayHandler {
             });
         }
 
+        let capacity = match &mut restore {
+            Some(restore) => restore.prepare(path, descriptor, fill, capacity)?,
+            None => capacity,
+        };
+
         // Hold space for one chunk until XLA finishes all uploads, including copies to multiple local devices.
-        let _reservation =
+        let reservation =
             Budget::Upload.reserve_with_read_scratch(context, elements.min(capacity) * working_width, scratch)?;
 
         // XLA still requires a positive chunk size when the array has no elements.
         let limit = capacity.max(1) * target_width;
-        Array::from_host_chunk_reader(
+        let array = Array::from_host_chunk_reader(
             &self.session,
             r#type.clone(),
             self.mesh.clone(),
             sharding,
             limit,
             |count, ranges| {
-                read_elements(checkpoint, descriptor, &r#type, fill, count, ranges, context).map_err(XlaError::custom)
+                let mut read = || read_elements(checkpoint, descriptor, &r#type, fill, count, ranges, context);
+                match &mut restore {
+                    Some(restore) => restore.read(count, read),
+                    None => read(),
+                }
+                .map_err(XlaError::custom)
             },
         )
         .map_err(|error| {
             // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
-            error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| {
-                CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
-            })
-        })
+            error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| conversion(error))
+        })?;
+
+        // Other loads can use the host space while the collective runs on the devices.
+        drop(reservation);
+
+        match restore {
+            Some(restore) => restore.finish(path, array),
+            None => Ok(array),
+        }
     }
 }
 
@@ -816,7 +853,7 @@ mod tests {
     }
 
     /// Runs one distributed CPU runtime per process on a shared loopback address.
-    fn with_processes(count: usize, test: impl Fn(usize, &DistributedRuntime) + Sync) {
+    pub(super) fn with_processes(count: usize, test: impl Fn(usize, &DistributedRuntime) + Sync) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("distributed XLA tests require a local loopback port");
         let address = listener.local_addr().unwrap().to_string();
 

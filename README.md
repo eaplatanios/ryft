@@ -42,7 +42,7 @@ computation into a reusable program.
 ### Train and Run Models
 
 Load pretrained weights, tokenize a prompt, and generate text. To train a model, use an optimizer such as
-[AdamW][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
+[Adam][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
 can resume training from a checkpoint.
 
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
@@ -178,7 +178,8 @@ runs `energy` this way.
 - **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic].
 - **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
   With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13 archive
-  to compile for both target families without installing the ROCm PJRT plugin.
+  to compile for both target families without installing the ROCm PJRT plugin. Even without `xla`, `triton` depends on
+  [`ryft-xla-sys`][ryft-xla-sys], so the first build downloads its native archive.
 
 To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For example,
 `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA launcher, XLA and
@@ -204,7 +205,12 @@ rules][xla-accelerators].
 - The [multilayer perceptron][mlp] learns XOR by differentiating a loss with respect to the model parameters. Its
   `parity` mode compares the losses and predictions for arrays and array IR values on each backend.
 - The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
-- The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
+- The [Inkling 2 import example][inkling-2-import] checks the text decoder of an Inkling 2 Mini or Small release
+  against its pinned file sizes and digests. Download the release first and pass the directory that contains its
+  configuration files, index and shards.
+- The [optimizer example][optimizer-example] uses Adam to minimize a quadratic with a known solution.
+- The [optimizer composition example][optimizer-composition] averages two batches of gradients, clips their global norm
+  and decays only the weight. It needs only host arrays.
 - The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
   latest two checkpoints and restores the newest one.
 - The [checkpoint recovery example][checkpoint-recovery] measures how much training a job repeats after losing one local
@@ -235,6 +241,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
+[inkling-2-import]: https://docs.rs/crate/ryft/latest/source/examples/models/inkling_2_import.rs
 [jax]: https://docs.jax.dev/en/latest/
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [kernel-grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
@@ -248,6 +255,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
+[optimizer-composition]: https://docs.rs/crate/ryft/latest/source/examples/optimizers/composition.rs
 [optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs

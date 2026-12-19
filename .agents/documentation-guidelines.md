@@ -129,6 +129,8 @@ as a tab group. [`docs/tools/USAGE.md`](../docs/tools/USAGE.md) gives the comman
 
 ### Where the Contract Belongs
 
+- Start a type's documentation with what one instance represents. Choose a name that conveys its role and scope.
+  Explain how callers use the type before describing the order of internal steps.
 - Document every struct, enum, trait, module and function, including private ones, with the exceptions below.
   Document the variants of an enum when their names need explanation. If one needs documentation, document all of
   them. Leave a blank line between documented variants and between documented struct fields, including private fields.

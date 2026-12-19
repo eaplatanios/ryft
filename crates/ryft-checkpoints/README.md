@@ -669,12 +669,14 @@ Participants must agree on the checkpoint generation, parameter order, types, fi
 smallest supported chunk size across the group. A process outside the selected subset makes no calls and receives no
 buffers. Use a shared primary even if a different process will read the data.
 
-An XLA all-reduce sums the reader's bytes with zeros on one device per participating host that needs the slice. This
-preserves the exact bits of the converted value. Receivers copy the result back to the host for the usual bounded upload
-to local replicas. Distributed CPU clients lack a common compilation topology, so the barrier exchanges up to 1 MiB per
-round across all participants. For replicated chunks, allow space for two copies on the device path or ten copies for
-CPU exchange buffers and encoding. Ordinary `context.load` avoids these transfers and coordination costs and works well
-when processes read disjoint slices.
+On accelerators, the reader uploads its slice in bounded chunks. The other processes upload placeholder chunks. Once the
+uploads finish, XLA broadcasts the reader's typed shard to the devices that need it. The restored array uses the output
+buffers directly. Allow device space for both the uploaded shards and the broadcast outputs. Host memory uses the same
+transfer budget as an ordinary load.
+
+Distributed CPU clients lack a common compilation topology, so the barrier exchanges up to 1 MiB per round before
+upload. For replicated chunks, allow space for ten copies for CPU exchange buffers and encoding. Ordinary `context.load`
+avoids these transfers and coordination costs and works well when processes read disjoint slices.
 
 For a background restore, use `context.load_and_broadcast_async` and wait for `response.result(None)?` on every
 participant before starting another collective restore. Cancellation takes effect at the next agreement. A barrier

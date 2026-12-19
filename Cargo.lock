@@ -1962,6 +1962,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryft-docs"
+version = "0.0.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "ryft-experimental"
 version = "0.1.0"
 dependencies = [

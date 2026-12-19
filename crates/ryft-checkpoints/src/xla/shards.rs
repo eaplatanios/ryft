@@ -77,7 +77,8 @@ impl CheckpointableSaver<StagedSave> for ParameterizedHandler<XlaArrayHandler> {
     }
 }
 
-/// An accepted step owns its tile sources and the original parameter structure independently of the training state.
+/// The data and metadata a worker needs to save one accepted step. The worker owns the selected host copies and shares
+/// the remaining device buffers, so the caller can release the original parameterized structure.
 struct StagedSave {
     /// Assigned device buffers or completed host copies.
     checkpoint: ShardedCheckpoint,
@@ -546,8 +547,8 @@ struct Replica<'o> {
     block_bytes: usize,
 }
 
-/// Describes every array in a shared save. Only staged arrays support [`ArrayCheckpoint::read_bytes`] because direct
-/// writes leave no tile files to read.
+/// The array descriptors and tile assignments for one save. Every participant knows all assignments, but each retains
+/// only the [sources](TileSource) of its own tiles.
 struct ShardedCheckpoint {
     /// Descriptors in parameter order, with the same logical offsets as a dense checkpoint.
     arrays: Vec<ArrayDescriptor>,
@@ -679,7 +680,8 @@ impl ShardedCheckpoint {
     }
 }
 
-/// Temporary tile files under the worker's publication directory.
+/// A view of the temporary tile files as dense arrays. [`ArrayCheckpoint::read_bytes`] can read only arrays written by
+/// [`ShardedCheckpoint::stage_tiles`]. Direct writes leave no tile files to read.
 struct TileFiles<'o> {
     /// Global positions of the tiles in each array.
     checkpoint: &'o ShardedCheckpoint,
@@ -752,7 +754,7 @@ impl ArrayCheckpoint for TileFiles<'_> {
     }
 }
 
-/// Only the assigned writer keeps a source for the tile.
+/// The device buffer or staged bytes that supply one [`Tile`] on its assigned writer.
 enum TileSource {
     /// A shared handle to the original device buffer.
     Device(ArrayShard),

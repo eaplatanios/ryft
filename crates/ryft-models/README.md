@@ -26,9 +26,12 @@ For pretrained weights, [open a release](#using-a-released-model) and choose whe
 | [Gemma 4][gemma] | E2B, E4B and 12B Unified | Text, images, video frames and audio |
 
 The examples use [`ryft-core`][ryft-core] host arrays. They require no checkpoint or accelerator. Add the two
-dependencies with `cargo add ryft-core ryft-models --no-default-features`. Put either example in `src/main.rs` and
-run `cargo run`. To open Safetensors files, enable the default `safetensors` feature and add
-[`ryft-checkpoints`][ryft-checkpoints] with its `safetensors` feature.
+dependencies with `cargo add ryft-core ryft-models --no-default-features`. Put either example in `src/main.rs` and run
+`cargo run`. `ryft-models` always depends on [`ryft-checkpoints`][ryft-checkpoints], and its default `safetensors`
+feature only turns on the Safetensors support in that crate. To open Safetensors files, keep the default features and
+add `ryft-checkpoints` to your own dependencies so that you can name types such as `IndexedSafetensorsCheckpoint`.
+`ryft-models` also depends on `ryft-macros` directly. It applies the `ryft-macros` derives with `ryft_core` paths, so it
+does not depend on the `ryft` facade.
 
 ## Scoring a Document with Gemma 4
 

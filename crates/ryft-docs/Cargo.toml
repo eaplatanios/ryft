@@ -1,0 +1,22 @@
+[package]
+name = "ryft-docs"
+version = "0.0.0"
+description = "Checks, builds and previews the Ryft guide and the examples it shows."
+publish = false
+
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+# This tool must never depend on a Ryft crate or a native library. It runs the guide's examples as downstream consumers
+# in their own Cargo projects, so its own dependency graph stays small and builds without native inputs.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true

@@ -273,9 +273,9 @@ impl Array {
     /// [`ArrayError::NonAddressableDevice`] when `mesh` assigns a device to this process that the PJRT client does not
     /// address. Both device checks apply whether or not a buffer is supplied for that device, because no process would
     /// then hold the buffer of its shard, so a partial import accepts the same meshes as a host upload. A device of
-    /// another process that `session` does not know (i.e., that is not in[`Session::devices`]) is rejected with
+    /// another process that `session` does not know (i.e., that is not in [`Session::devices`]) is rejected with
     /// [`ArrayError::UnknownDevice`]. A layout of `r#type` that does not address the shape of each shard is rejected
-    /// with the [`TypeError`](ryft_core::TypeError) of [`ArrayType::validate_layout`], even without buffers.
+    /// with the [`TypeError`] of [`ArrayType::validate_layout`], even without buffers.
     /// [`ArrayError::BufferTypeMismatch`] reports a data type or static shape that differs from the shard type derived
     /// from `r#type`, `mesh`, and the effective sharding. A buffer whose physical memory differs from `r#type.memory()`
     /// produces [`ArrayError::BufferMemoryMismatch`]. [`Memory::Device`] denotes the owning device's default memory.
@@ -302,15 +302,32 @@ impl Array {
         sharding: Option<Sharding>,
         buffers: Vec<Buffer<'static>>,
     ) -> Result<Self, Error> {
-        Self::from_addressable_buffers_internal(
+        Self::from_shared_addressable_buffers(
             session,
             r#type,
-            sharding,
             mesh,
-            None,
+            sharding,
             buffers.into_iter().map(Arc::new).collect(),
-            true,
         )
+    }
+
+    /// Creates an [`Array`] like [`Self::from_addressable_buffers`] from shared handles to the local [`Buffer`]s. Use
+    /// this to assemble shards from several arrays without copying their contents. The new array shares the buffers and
+    /// inherits no execution or send fences. Wait for each source with [`Self::block_until_ready`] before passing its
+    /// buffers so a failed execution cannot go unnoticed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same placement and buffer validation errors as [`Self::from_addressable_buffers`].
+    #[inline]
+    pub fn from_shared_addressable_buffers(
+        session: &Session,
+        r#type: ArrayType,
+        mesh: DeviceMesh,
+        sharding: Option<Sharding>,
+        buffers: Vec<Arc<Buffer<'static>>>,
+    ) -> Result<Self, Error> {
+        Self::from_addressable_buffers_internal(session, r#type, sharding, mesh, None, buffers, true)
     }
 
     /// Creates a new committed [`Array`] with this array's session, type, mesh and runtime sharding. Use this when
@@ -2070,6 +2087,34 @@ mod tests {
             "array type sharding `{mesh<['x'=4:explicit]>, [{}, {}]}` does not match the placement \
              `{mesh<['x'=4:explicit]>, [{'x'}, {}]}` over the non-auto mesh axes",
         );
+    }
+
+    #[test]
+    fn test_array_from_shared_addressable_buffers() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let mesh = domain_mesh(session.client(), "x", 2);
+        let r#type = ArrayType::new_static(DataType::U8, [2]);
+        let source = Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, [7, 8]).unwrap();
+        source.block_until_ready().unwrap();
+        let buffer = source.shards()[1].buffer().unwrap().clone();
+
+        let result =
+            Array::from_shared_addressable_buffers(&session, r#type.clone(), mesh.clone(), None, vec![buffer.clone()])
+                .unwrap();
+        assert!(result.shards()[0].buffer().is_none());
+        assert!(Arc::ptr_eq(result.shards()[1].buffer().unwrap(), &buffer));
+        assert!(!source.has_unique_shard_buffers());
+        assert_eq!(result.copy_to_host_bytes().unwrap(), [7, 8]);
+
+        let error = Array::from_shared_addressable_buffers(&session, r#type, mesh, None, vec![buffer.clone(), buffer])
+            .unwrap_err();
+        let id = source.shards()[1].device().id();
+        assert!(matches!(
+            &error, Error::Array(error) if matches!(
+                error.as_ref(), ArrayError::MultipleBuffersOnDevice { device_id } if *device_id == id,
+            ),
+        ));
+        assert_eq!(error.to_string(), format!("got multiple buffers for device {id}"));
     }
 
     #[test]

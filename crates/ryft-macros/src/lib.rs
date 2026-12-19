@@ -3,6 +3,35 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
 )]
 
+//! Procedural macros that the [`ryft`][ryft] facade re-exports. They describe the parameters of a model, extend the
+//! operations that Ryft supports, define portable kernels, render diagrams in rustdoc and track changes to compiler
+//! sources. Each macro documents its full contract, and the [README][readme] walks through an example for each one.
+//!
+//!   - [`#[derive(Parameter)]`](derive@Parameter) takes a struct or enum and treats each of its values as one leaf of a
+//!     parameterized structure. Functions that map over leaves then receive the whole value (e.g., a quantized integer
+//!     together with its scale).
+//!   - [`#[derive(Parameterized)]`](derive@Parameterized) takes a struct or enum with one type parameter bounded by
+//!     `Parameter` and implements `Parameterized` for it. Ryft can then visit its leaves with stable paths and rebuild
+//!     it with a different leaf type, which is how transforms return gradients in the same structure as the model.
+//!   - [`#[derive(Operation)]`](derive@Operation) takes an enum whose variants each wrap one operation payload and
+//!     implements `Operation` and the other operation contracts by forwarding every call to the payload of the active
+//!     variant. Use it to group several operations into one operation family.
+//!   - [`#[capability]`](macro@capability) takes a capability trait and checks that it follows the capability
+//!     conventions of Ryft. For each `projection(Family => Member)` argument, it also implements the trait for the
+//!     values of `Family` by projecting them onto their `Member` values.
+//!   - [`#[kernel]`](macro@kernel) takes a Rust function over array references and traces it into an experimental
+//!     kernel definition that can be inspected, verified and compiled. It replaces the function with a module that
+//!     builds the definition and, for most kernels, a callable that runs it. `#[kernel(inline)]` defines a helper that
+//!     several kernels can share.
+//!   - [`#[mermaid]`](macro@mermaid) takes a documented item and renders the Mermaid diagrams in its documentation when
+//!     a browser loads the page. Apply it only to documentation builds, with `#[cfg_attr(doc, mermaid)]`.
+//!   - [`sources_sha256!`](macro@sources_sha256) takes source files and string literals and computes their SHA-256
+//!     digest at compile time. A kernel compiler can include the digest in its configuration key to invalidate cached
+//!     artifacts when its lowering changes.
+//!
+//! [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+//! [readme]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
+
 use proc_macro::TokenStream;
 
 mod capabilities;

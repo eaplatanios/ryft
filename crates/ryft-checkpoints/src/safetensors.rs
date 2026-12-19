@@ -927,7 +927,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
     }
 }
 
-/// One sequential file, containing only arrays assigned to its writer.
+/// The writer, array indices and payload size of one numbered file in an [`IndexedSafetensorsFormat`] checkpoint.
 struct SafetensorsShard {
     /// Position in the selected participants.
     owner: usize,

@@ -53,7 +53,7 @@ reuse the captured versions.
 
 On Linux with a [supported NVIDIA GPU](#supported-contract), run `cargo add ryft --features triton,cuda-13` in your Rust
 project. Put the example in `src/main.rs` and run `cargo run`. To [compile without a GPU](#compiling-without-a-gpu), use
-the same dependency and kernel definition but replace the imports and `main` before running it.
+the same dependency with the complete program in that section.
 
 The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining 21
 positions with zeros, and the masked store writes only the 235 valid results.
@@ -127,14 +127,26 @@ during launch and cleanup, including session teardown.
 
 ### Compiling Without a GPU
 
-Keep the `square` definition from the [CUDA example](#compiling-a-kernel) and replace the imports and `main` with the
-code below. This version still needs a CUDA archive. It specifies compute capability `12.1` directly, so it can compile
-the kernel using only the type and shape of `samples`, without opening a device or allocating the sample vector.
+Replace `src/main.rs` with the program below. It keeps the `square` kernel from the [CUDA example](#compiling-a-kernel)
+and replaces the imports and `main`. This version still needs a CUDA archive. It specifies compute capability `12.1`
+directly, so it can compile the kernel using only the type and shape of `samples`, without opening a device or
+allocating the sample vector.
 
 ```rust,no_run
 use ryft::kernels::KernelSchedule;
 use ryft::triton::kernels::{Compiler, Options, Target};
 use ryft::{ArrayType, DataType, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([256]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let samples = ArrayType::new_static(DataType::F32, [1003]);

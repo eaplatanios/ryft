@@ -142,6 +142,20 @@ For each artifact the build script tries these sources in order:
    [Bazel][bazel-version], and the platform toolchain. If you expected a prebuilt archive, check the warning immediately
    before the Bazel invocation for the missing target or download error.
 
+A variable that is set always wins. Once `RYFT_XLA_SYS_ARCHIVE` or a plugin variable is set, the build script never
+falls back to the cache, a download or Bazel, even if the path does not exist. A `.tar.gz` or `.whl` path that cannot be
+opened stops the build script with an error. The script uses any other path as given, so a missing static library
+directory fails when Cargo links the program and a missing plugin fails only when the program loads that plugin.
+
+Only the targets in the [precompiled artifacts table](#precompiled-artifacts-and-supported-platforms) have published
+archives. On any other target, such as macOS on `x86_64`, Windows on `aarch64` or Linux on `aarch64` with `triton` and
+`rocm-10`, the build script skips the download and goes straight to a source build with Bazel, which takes hours. Bazel
+can build a CUDA or ROCm plugin only on Linux, so requesting one on another operating system fails.
+
+The build script has no switch that forces a source build when a published archive exists. To link a native library that
+you built yourself, point `RYFT_XLA_SYS_ARCHIVE` at the archive or the plugin variable at the plugin library that Bazel
+produces. The [native workflow][build-workflow] shows the Bazel invocation that builds the published archives.
+
 For an offline build, including one using `cargo vendor`, prepare the native files separately from the Rust
 dependencies. Set an override for the static library and for each requested plugin before invoking Cargo. A prepared
 static library directory must have the same layout as the extracted cache entry, including the renamed library in
@@ -315,7 +329,7 @@ standalone PJRT plugin archives and execution on GPU hardware untested.
 
 #### Publish New Archives
 
-For each GPU target the workflow builds `ryft-xla-sys-<os>-<arch>-<device>.tar.gz` and
+For each target the workflow builds `ryft-xla-sys-<os>-<arch>-<device>.tar.gz`. For each GPU target it also builds
 `pjrt-plugin-<os>-<arch>-<device>.tar.gz` with the same Bazel configuration.
 
 1. Commit and push the build inputs to a branch. Create and push the `ryft-xla-sys-<XLA_COMMIT>` tag at that exact Ryft
