@@ -25,7 +25,7 @@ fn main() -> Result<(), Error> {
     );
     println!("input type = {signal_type}");
 
-    // Compile `energy` once for every signal of that type.
+    // Compile one version of `energy` for all eight lengths.
     let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
         |_, _, samples| Ok(energy(samples)?),
         Vec::new(),

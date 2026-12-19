@@ -7,10 +7,10 @@ and you can call them yourself when you need a program that Ryft does not trace 
 on your behalf.
 
 This page follows one matrix product through both layers. A StableHLO function multiplies a $2 \times 3$ matrix by a
-$3 \times 2$ matrix, the CPU plugin compiles and runs it, and the program checks the four entries on the host. Along
-the way it lists which object must stay alive for which call. You need to know Rust lifetimes and matrix
-multiplication, but not MLIR or PJRT. For the managed path, where a session owns all of these objects, see
-[Sessions and Platforms](../xla/sessions-and-platforms.md).
+$3 \times 2$ matrix, the CPU plugin compiles and runs it, and the program checks the four entries on the host. Along the
+way it lists which object must stay alive for which call. You need to know Rust lifetimes and matrix multiplication, but
+not MLIR or PJRT. To let Ryft lower the program and manage compilation and execution for you, see [Sessions and
+Platforms](../xla/sessions-and-platforms.md).
 
 ## Example
 
@@ -27,7 +27,8 @@ build downloads a native library of about 160 MB unless a copy is already cached
 {{#include ../../examples/low_level_bindings/stable_hlo_matmul.rs:main}}
 ```
 
-`cargo run` prints the module the program built and the entries of the product in row-major order:
+`cargo run` prints the module and the product in row-major order. Look for `contracting_dims = [1] x [0]` on the
+`stablehlo.dot_general` line. Those dimensions tell you which entries contribute to the first result, 58.
 
 ```text
 {{#include ../../examples/low_level_bindings/stable_hlo_matmul_output.txt}}
@@ -133,10 +134,10 @@ the 16 bytes. If you drop the event before that, Ryft keeps the vector alive unt
 
 ## What Must Outlive Each Call
 
-The table lists each object of the example, what it borrows and the last call that needs it. The borrow checker
-enforces every row whose object borrows another. For the host bytes and the copy event, the guarantee comes from the
-documentation of [`Client::buffer`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/src/buffers.rs)
-and of [`Event`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/src/events.rs).
+The table lists each object of the example, what it borrows and the last call that needs it. The borrow checker enforces
+every row whose object borrows another. For the host bytes and the copy event, the guarantee comes from the
+documentation of [`Client::buffer`](../api/ryft_pjrt/clients/struct.Client.html#method.buffer) and
+[`Event`](../api/ryft_pjrt/events/struct.Event.html).
 
 | Object | Created by | Borrows | Needed until |
 |---|---|---|---|

@@ -1,8 +1,8 @@
 # Checkpointing
 
-A training run that stops, whether by choice or because a machine fails, should continue as if it had never stopped.
-That requires saving everything the next step reads. For the runs in this guide, that is the model, the optimizer state,
-the number of the step and the state of the random number generator.
+A training run should pick up where it stopped, even if a machine fails. To repeat the next update, save the model, the
+optimizer state, the step number and the state of the random number generator. Keep the training configuration too. This
+program recreates the same Adam optimizer with learning rate 0.1 each time.
 
 This chapter continues the point from [Optimizers](optimizers.md), which Adam moves toward a target. Here each step
 draws its target at random. You will save the training state after every step, stop after four steps, restart from the
@@ -70,14 +70,14 @@ explains.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends.
+The reference program and XLA CPU printed the same lines with `cargo run`.
 
 ```text
 {{#include ../../examples/checkpointing/output.txt}}
 ```
 
-The program requires the resumed point to equal the uninterrupted one exactly, not only to the four printed decimals.
-The run saved steps 1 through 4 and kept only the latest two.
+The program compares both coordinates at full precision for exact equality within each run. At restart, steps 3 and 4
+remain on disk. Saving steps 5 and 6 displaces both of them.
 
 ## How Resuming Works
 
@@ -87,25 +87,27 @@ The run saved steps 1 through 4 and kept only the latest two.
 `Parameterized`, Ryft can save and load all of it as one parameterized structure, whose leaves are the two coordinates,
 the Adam statistics and counts, and the generator state.
 
-Randomness in Ryft is functional. A generator state is an ordinary `u64` array, the same state always draws the same
-sample, and `random_uniform` returns the advanced state together with the sample. Nothing outside `TrainingState`
-remembers which targets have been drawn, so saving `random` saves the position in the sequence of targets. The
-alternatives fail in ways that are easy to miss:
+Ryft represents the ThreeFry generator state as an array of two `U64` values. `random_uniform` returns the advanced
+state together with the sample. Repeating the same draw from the same state reproduces the sample. Saving `random`
+therefore records the position in the sequence of targets.
 
-- If the restarted program creates `random` from the seed again, steps 5 and 6 repeat the targets of steps 1 and 2. The
-  resumed point ends at `[0.5802, 1.5606]` instead of `[0.5803, 1.5610]`, close enough to look right in a log.
-- If the restarted program initializes the optimizer again, Adam's averages and counts restart from zero, and step 5 is
-  a first update of the full learning rate. The resumed point ends at `[0.5857, 1.5712]`.
+Try each of these changes separately in the [Reference program](#reference), just after `checkpointer.load` returns.
 
-Both variations fail the final assertion. The step itself is not part of `TrainingState`. The checkpointer stores each
-save under its step number, and `checkpointer.latest()` tells the restarted program where to continue.
+- Insert `state.random = initial.random.clone();`. Steps 5 and 6 repeat the targets of steps 1 and 2. The resumed point
+  ends at `[0.5802, 1.5606]`, close enough to the uninterrupted `[0.5803, 1.5610]` to look right in a log.
+- Insert `state.optimizer = optimizer.initialize(&state.point)?;`. Adam's averages and counts restart from zero, so step
+  5 uses the [first update formula](xor.md#the-first-adam-update). The resumed point ends at `[0.5857, 1.5712]`.
+
+Both variations fail the final assertion. Remove the inserted line to recover the original result. The checkpointer
+stores the step number separately from `TrainingState`, so `checkpointer.latest()` still tells both variations where to
+resume.
 
 ### One Structure in One Directory
 
 [`Context::save`](../api/ryft_checkpoints/contexts/struct.Context.html#method.save) writes a structure to one directory
 and [`Context::load`](../api/ryft_checkpoints/contexts/struct.Context.html#method.load) reads it back. A _checkpointer_
-adds step numbers and retention on top of these two calls. To look inside one checkpoint, keep everything above `main`
-in the reference program, and replace the imports and `main` with these excerpts:
+adds step numbers and retention on top of these two calls. To look inside one checkpoint, replace all imports and `main`
+in the Reference program with these two excerpts. Keep the definitions between the imports and `main`.
 
 ```rust
 {{#include ../../examples/checkpointing/round_trip.rs:imports}}
@@ -119,7 +121,7 @@ in the reference program, and replace the imports and `main` with these excerpts
 {{#include ../../examples/checkpointing/round_trip_output.txt}}
 ```
 
-The default context saves the structure as one named value called `state`. It writes three files:
+The default context saves the structure as one named value called `state`. It writes three files in this directory.
 
 ```text
 checkpoint/
@@ -135,8 +137,8 @@ the arrays. Each path comes from the field names. The first moment of `x` is at 
 because `TrainingState` keeps Adam's state in the field `optimizer`.
 
 To load, pass the same structure with an array type in place of each array, which is what `parameter_types` returns.
-Ryft finds each array by its path and checks its data type and shape. That is why loading only the point fails: `Point`
-on its own has the paths `$.x` and `$.y`, and the checkpoint has no array at `$.x`. The remedy is
+Ryft finds each array by its path and checks its data type and shape. Loading only the point fails because `Point` on
+its own has the paths `$.x` and `$.y`, and the checkpoint has no array at `$.x`. The remedy is
 [`ParameterizedOptions`](../api/ryft_checkpoints/handlers/parameterized/struct.ParameterizedOptions.html).
 `with_prefix("$.point")` selects the point inside the saved structure, and `with_partial_load(true)` lets the other
 leaves stay unread. This is how you read a trained model for inference from a checkpoint that also holds the optimizer
@@ -147,16 +149,19 @@ state.
 [`Checkpointer`](../api/ryft_checkpoints/management/struct.Checkpointer.html) saves each step in its own directory under
 the run directory, named after the step. Two policies decide what happens around a save. A
 [`SaveDecisionPolicy`](../api/ryft_checkpoints/management/trait.SaveDecisionPolicy.html) decides whether to save a step
-at all. The default saves every step offered to it, and each new step must be greater than the latest saved one. A
-[`PreservationPolicy`](../api/ryft_checkpoints/management/trait.PreservationPolicy.html) decides which saved steps to
-keep after each save. [`LatestN::new(2)`](../api/ryft_checkpoints/management/struct.LatestN.html) deletes all but the
-newest two, which is why only steps 3 and 4 remain when the program opens the run again. Other policies keep the best
-steps by a recorded metric, specific steps or a trailing window of time, as the [management
+at all. With synchronous saves, the default policy accepts every new step in this loop. Each step number must exceed the
+latest saved one. A [`PreservationPolicy`](../api/ryft_checkpoints/management/trait.PreservationPolicy.html) decides
+which saved steps to keep after each save. [`LatestN::new(2)`](../api/ryft_checkpoints/management/struct.LatestN.html)
+deletes all but the newest two, which is why only steps 3 and 4 remain when the program opens the run again. Other
+policies keep the best steps by a recorded metric, specific steps or a trailing window of time, as the [management
 module](../api/ryft_checkpoints/management/index.html#choosing-which-checkpoints-to-keep) describes.
 
 Opening the run with `Checkpointer::new` reads the steps already saved there, so retention also applies to saves from
-earlier runs in the same directory. Use a separate directory for each run. `checkpointer.close()` waits for outstanding
-work and reports any error that a save left behind.
+earlier runs in the same directory. Use a separate directory for each run. If you switch to asynchronous saves,
+`latest()` can return a provisional step while its save is still running. Call
+[`checkpointer.wait()?`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.wait) before relying on the
+cached history. At the end of the run, `checkpointer.close()?` waits for outstanding work and reports any error that a
+save left behind.
 
 ### Saving Device Arrays
 

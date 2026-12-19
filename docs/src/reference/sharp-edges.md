@@ -19,11 +19,15 @@ Operators](../concepts/errors-and-operators.md#where-an-invalid-operator-fails) 
 ### A Rust Number Takes the Data Type of the Array
 
 Adding `0.7` to an `I32` array leaves it unchanged. A Rust number in arithmetic is converted to the data type of the
-array first, so 0.7 becomes the integer 0, and nothing is promoted:
+array first, so 0.7 becomes the integer 0. To run this excerpt, use the Reference dependency from
+[Installation](../getting-started/installation.md#reference) and put `use ryft::{Add, Array, ProgramError, Typed};`
+above `main` in `src/main.rs`.
 
 ```rust
 {{#include ../../examples/jax/scalars.rs:main}}
 ```
+
+Compare the `i32` and `f32` results on the last two lines.
 
 ```text
 {{#include ../../examples/jax/scalars_output.txt}}
@@ -55,9 +59,9 @@ Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake) shows the r
 
 ### Dropout Without a State Repeats Its Mask
 
-On the backends that Ryft provides, `dropout` called with `None` instead of a state draws its mask from a fixed state,
-so it drops the same elements in every call and at every training step. Pass a state, and the advanced state that
-`dropout` returns, whenever each call needs a fresh mask. [Random
+On the backends that Ryft provides, `dropout` called with `None` instead of a state draws its mask from a fixed state.
+Repeated calls with the same shape, data type and probability therefore drop the same elements. Pass a state and use the
+advanced state that `dropout` returns for the next draw. A fresh draw can still repeat a mask by chance. [Random
 Numbers](../operations/random-numbers.md#building-a-dropout-mask) checks that two calls without a state agree.
 
 ## Differentiation
@@ -82,11 +86,12 @@ Flow](../operations/control-flow.md#one-branch-with-condition) describes the fai
 
 ### Reverse Mode Does Not Pass Through a Traced `while`
 
-The gradient of a function that runs `r#while` fails inside `trace` or `jit` with `` `while` does not support
-transposition ``, although the same function differentiates eagerly. A traced loop has no iteration count to run
-backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)`, which stages it as a `scan` that reverse
-mode can pass through, and choose a bound that the expected inputs never reach, because the loop stops there even if its
-condition still holds. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows both.
+The gradient of a function that runs `r#while` fails inside `trace` or `jit` with
+`` `while` does not support transposition ``, although the same function differentiates eagerly. A traced loop has no
+iteration count to run backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)`, which stages it as a
+`scan` that reverse mode can pass through. The loop stops at the bound even if its condition still holds, so check
+convergence before using the result. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows
+both.
 
 ### A Gradient Needs a Rank-0 Output
 
@@ -115,14 +120,17 @@ the failing call and the fix.
 
 ### A Misspelled Name in a Policy Saves Nothing Extra
 
-A rematerialization policy that names a tag that does not exist is not an error. The policy then saves only the inputs,
-the gradient stays correct, and the only symptom is more recomputation. The following program lists what
-`SaveOnlyTheseNames` saves for the tag `hidden` of the layer in
-[Rematerialization](../differentiation/rematerialization.md) and for the misspelling `hiden`:
+A rematerialization policy silently ignores a tag that does not exist. If `hiden` is the only name you give
+`SaveOnlyTheseNames`, differentiation of `layer` saves only its inputs and recomputes the value tagged `hidden`.
+
+Start from the [Reference program in Rematerialization](../differentiation/rematerialization.md#reference). Keep its
+dependencies, imports and `layer`. Replace everything after `layer`, including `ArrayTracer`, with this excerpt.
 
 ```rust
 {{#include ../../examples/sharp_edges/misspelled_name.rs:main}}
 ```
+
+Only the correctly spelled name saves the `f32[3]` value.
 
 ```text
 {{#include ../../examples/sharp_edges/misspelled_name_output.txt}}
@@ -154,12 +162,17 @@ Limits](../batching/batching-rules-and-limits.md#rejected-effects) shows the err
 ### A Dispatcher Created in a Loop Never Reuses Its Versions
 
 `jit` returns a dispatcher that keeps the versions it compiled. A dispatcher created inside a loop starts empty at every
-iteration, so every call traces and lowers the function again. The session's compilation cache still finds the
-executable, which hides the cost from the XLA compilation count:
+iteration, so every call traces and lowers the function again. The session's compilation cache can still find the
+executable, which hides the cost from the XLA compilation count.
+
+Start from the [XLA program in the Introduction](../index.md#xla). Keep its dependencies, imports and `energy`. Replace
+`main` with this excerpt.
 
 ```rust
 {{#include ../../examples/sharp_edges/dispatcher_in_loop.rs:main}}
 ```
+
+The first loop traces three times. The session compiles once and finds the executable in memory twice.
 
 ```text
 {{#include ../../examples/sharp_edges/dispatcher_in_loop_output.txt}}
@@ -194,13 +207,13 @@ Ahead-of-Time Compilation](../compilation/staging-and-ahead-of-time-compilation.
 [Transforms and Programs](../concepts/transforms-and-programs.md#replaying-a-program) show the two errors, and [Dynamic
 Shapes and Padding](../compilation/dynamic-shapes-and-padding.md) shows padding and bucketing.
 
-### Restored Arrays Compile the Step Again
+### Restored Arrays Can Cause a Dispatch Miss
 
-A training loop that resumes from a checkpoint reports `compiled 2 times, reused 199 times` rather than one compilation.
-The arrays that the checkpointer restores carry their placement on the mesh in their types, while the arrays that the
-program placed itself and the outputs of the compiled step do not, so the first step after the restore misses. The
-results are unaffected, and in that program the cost is one extra compilation. [A Complete Training
-Loop](../training/complete-training-loop.md#a-second-compilation-after-restoring) shows the miss.
+The training loop reports `dispatch misses = 2, hits = 199`. The restored arrays carry their placement on the mesh in
+their types. The arrays that the program placed itself and the outputs of the compiled step do not. The first step after
+the restore therefore needs a different specialization. The result still agrees with the uninterrupted run. To count XLA
+compilations, compare `session.compilation_cache().statistics().compilations` before and after that step. [A Complete
+Training Loop](../training/complete-training-loop.md#a-second-dispatch-miss-after-restoring) shows the miss.
 
 ## Training
 
@@ -214,15 +227,19 @@ gradients. Applying them moves `y` away from the target, and nothing reports an 
 
 ### Restoring Only the Model Changes the Next Steps
 
-Training resumed from a checkpoint that holds only the model runs without an error but ends at a different point. The
-optimizer state starts again from zero, so the next step is a first Adam update of the full learning rate, and a random
-state seeded again repeats targets that the run already drew. The following program continues the training of
-[Checkpointing](../training/checkpointing.md), with the `TrainingState` and `train_step` of that chapter, from a saved
-point with both states reset:
+Training resumed from a checkpoint that holds only the model runs without an error but ends at a different point.
+Resetting Adam discards its accumulated moments and step count. Resetting the random state repeats targets that the run
+already drew.
+
+Start from the [Reference program in Checkpointing](../training/checkpointing.md#reference). Keep its dependencies,
+replace the `ryft::checkpoints` import with `use ryft::checkpoints::{Context, SaveOptions};` and replace only `main`
+with this excerpt.
 
 ```rust
 {{#include ../../examples/sharp_edges/model_only_restore.rs:main}}
 ```
+
+Compare the points after six steps. The first run resets both states after step four.
 
 ```text
 {{#include ../../examples/sharp_edges/model_only_restore_output.txt}}
@@ -234,12 +251,13 @@ the uninterrupted run.
 
 ## Sharding
 
-### A Replicated Output Differs Across Devices
+### A Varying Output Fails the Replication Check
 
-A `shard_map` that returns a value computed from local data through a replicated output sharding fails before anything
-runs with ``ShardMapError::OutputVaryingAlongUntiledManualAxis`` and the message ``body output #0 varies along active
-manual axis `x`, which its output sharding does not tile``. A replicated output must be the same on every device. Reduce
-the value with a collective such as `parallel_reduce` if it is one value for the whole mesh, or declare an output
-sharding that splits a dimension over the axis if each device holds a piece. [Manual Parallelism with
+A `shard_map` that promises replication along `x` but returns a local sum whose type varies along `x` fails the default
+variation check with `ShardMapError::OutputVaryingAlongUntiledManualAxis`. The message reads
+``body output #0 varies along active manual axis `x`, which its output sharding does not tile``. Ryft checks the type
+before execution, so even inputs that would give equal local sums fail the check. Reduce the value with a collective
+such as `parallel_reduce` if it is one value for the whole mesh, or declare an output sharding that splits a dimension
+over the axis if each device holds a piece. [Manual Parallelism with
 `shard_map`](../sharding/manual-parallelism-with-shard-map.md#an-output-that-differs-across-devices) shows the error and
 describes both fixes.

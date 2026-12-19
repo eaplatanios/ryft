@@ -16,15 +16,15 @@ Python, JAX or a GPU. Each phase has its own requirements:
 | Execution   | The CUDA launcher runs the PTX          | A supported GPU and the matching PJRT plugin       |
 
 On Linux, enabling `triton` together with `cuda-13`, `cuda-12` or `rocm-10` selects a GPU archive that contains the
-compiler. The ROCm archive compiles only for AMD. Any other combination, including every build on macOS, links the CPU
-archive, which has no Triton compiler. The first program below ran on an Apple silicon Mac and therefore reaches the end
-of lowering and no further. The second program needs a GPU and ran on a DGX Spark.
+compiler. The ROCm archive compiles only for AMD. With the default archive selection, omitting those plugin features or
+building on macOS links the CPU archive, which has no Triton compiler. The first program below ran on an Apple silicon
+Mac and therefore reaches the end of lowering and no further. The second program needs a GPU and ran on a DGX Spark.
 
 ## Example
 
-The program builds a report for one set of options, admits `square_samples` for two CUDA targets and then admits a
-kernel that Triton cannot compile. The `cuda` feature enables PTX artifacts and the CUDA launcher. Without `cuda-13` it
-selects no GPU archive, so the program runs on any host that builds the XLA CPU archive.
+The program builds a report for one set of options, checks admission of `square_samples` for two CUDA targets and tries
+a kernel that Triton cannot compile. The `cuda` feature enables PTX artifacts and the CUDA launcher. This dependency
+entry selects neither CUDA plugin, so the program runs on any host that builds the XLA CPU archive.
 
 ```toml
 {{#include ../../generated/triton-admission.toml}}
@@ -40,7 +40,9 @@ selects no GPU archive, so the program runs on any host that builds the XLA CPU 
 {{#include ../../examples/triton/admission.rs:main}}
 ```
 
-It prints:
+Look for the three diagnostics after the settings. On the CPU archive the `12.1` request reaches the compiler
+availability check. The `9.0` request fails on the target. The last line lists the supported parameter types. Notice
+that `F64`, used in `square_doubles`, is missing.
 
 ```text
 {{#include ../../examples/triton/admission_output.txt}}

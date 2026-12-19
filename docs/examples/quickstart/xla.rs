@@ -8,8 +8,8 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a session, which connects this program to the devices that
-    // XLA can run on and owns the arrays placed there.
+    // Create a session to access the devices available to XLA. Use the
+    // default placement to put the arrays on the first device.
     let session = Session::new()?;
     let placement = PlacementOptions::default();
 
@@ -49,6 +49,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(ProgramError::Type(error)) => println!("rejected: {error}"),
         result => panic!("expected a type error but got {result:?}"),
     }
+
+    // Give the model a single feature. Broadcasting pairs that feature
+    // with every weight, so this call succeeds.
+    let single = (Array::vector(vec![1.0f32])?, Array::scalar(1.0f32)?);
+    let single = session.place(single, placement.clone())?;
+    let broadcast = squared_error(weights.clone(), single)?.copy_to_host()?;
+    println!("broadcast loss = {:.4?}", broadcast.elements::<f32>()?);
 
     // Differentiate the loss of the first example with respect to the
     // weights. The example is a capture, so it gets no gradient.
@@ -111,10 +118,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!((output - loss).abs() < 1e-5);
     }
 
-    // Check how often the dispatcher compiled.
+    // Check that the second call found the first call's executable.
     let statistics = compiled.statistics();
     println!(
-        "compiled {} time, reused {} time",
+        "dispatch misses = {}, hits = {}",
         statistics.dispatch_misses, statistics.dispatch_hits
     );
     assert_eq!((statistics.dispatch_misses, statistics.dispatch_hits), (1, 1));

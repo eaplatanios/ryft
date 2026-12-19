@@ -6,9 +6,8 @@ Ryft is a Rust framework for numerical computing and machine learning. You write
 Ryft can run it on arrays, differentiate it, apply it across a batch, and compile it for a CPU or an accelerator.
 No Python runtime is involved.
 
-This page runs one function in two ways. An eager call computes the result on the host as the function executes.
-A compiled call hands the same function to XLA, which prepares code once and reuses it for later inputs of the same
-shape. By the end, you will have seen both results agree, and you can choose where to go next.
+This page runs one function in two ways. The Reference backend computes each operation on the host as the function
+executes. The XLA backend compiles the whole function for a device and reuses the executable for a second input.
 
 ## One Function
 
@@ -16,8 +15,9 @@ The energy of a sampled signal is the sum of its squared samples. For a signal $
 
 $$ E(x) = \sum_i x_i^2 \qquad\text{and}\qquad \frac{\partial E}{\partial x_i} = 2 x_i . $$
 
-For the samples $(-2, 0, 3)$ the energy is $4 + 0 + 9 = 13$ and the gradient is $(-4, 0, 6)$. Both programs below
-check these numbers.
+For the samples $(-2, 0, 3)$ the energy is $4 + 0 + 9 = 13$ and the gradient is $(-4, 0, 6)$. Both programs check the
+energy. The Reference program also checks the gradient. The XLA program changes the samples to $(1, 2, 2)$ and checks
+both the new energy and whether the second call reused the executable.
 
 The function is the same in both programs. The following excerpt is the whole definition:
 
@@ -78,7 +78,7 @@ a native library of about 160 MB unless a copy is already cached, and it needs n
 {{#include ../examples/introduction/compiled.rs:main}}
 ```
 
-`cargo run` prints one energy per signal and then how often the dispatcher compiled:
+`cargo run` prints one energy per signal and the number of misses and hits in the dispatcher's cache:
 
 ```text
 {{#include ../examples/introduction/compiled_output.txt}}
@@ -90,19 +90,28 @@ Three things differ from the eager call:
 - `compiled.execute` returns a device array while work may still be pending.
 - `copy_to_host` waits for the result and brings it back so that Rust can print it.
 
-The second signal has different samples and the same shape, so the compiled code is reused. A signal with four
-samples would need a second compilation.
+The dispatcher looks up an executable by input type. On the first call it has none for `f32[3]`, so it requests a
+compilation. On the second call the energy changes to $1 + 4 + 4 = 9$, but the type is still `f32[3]`. The dispatcher
+finds the executable and runs it again. Appending a zero would preserve the energy and change the type to `f32[4]`,
+causing a second miss. The session has its own cache, so a miss can sometimes reuse work from another dispatcher.
 
 </div>
 
 ## Where to Go Next
 
-- [Installation](getting-started/installation.md) sets up a project for either backend and explains what the XLA
-  backend downloads.
-- [Quickstart](getting-started/quickstart.md) creates arrays, draws random weights and handles an error, and then
-  differentiates, batches and compiles one loss function.
-- [Training a Network on XOR](training/xor.md) trains a two-layer network with Adam on built-in arrays, follows one
-  weight through its first update, and then moves the same loop to XLA.
+Start with [Installation](getting-started/installation.md) to set up a project for either backend. Then choose a task.
+
+- **Train and resume a model.** In [Quickstart](getting-started/quickstart.md), differentiate and batch one loss
+  function. Follow one weight through its first Adam update in [Training a Network on XOR](training/xor.md). Use
+  [Parameter Structures](concepts/parameter-structures.md) to find the weight in the gradient and
+  [Optimizers](training/optimizers.md) to see what the next update remembers. [Checkpointing](training/checkpointing.md)
+  and [A Complete Training Loop](training/complete-training-loop.md) show how to save that state and verify the first
+  update after a restart.
+- **Understand how Ryft transforms a function.** Follow `energy` into [Backends and
+  Contexts](concepts/backends-and-contexts.md). In [Transforms and Programs](concepts/transforms-and-programs.md), find
+  the multiplication and sum in the trace and see which instructions differentiation adds. [Arrays and Array IR
+  Values](concepts/arrays-and-array-ir-values.md) explains what a program can carry. [Just-In-Time
+  Compilation](compilation/just-in-time-compilation.md) shows which work the next call can reuse.
 - [The Kernel Language](kernels/kernel-language.md) writes a computation for one block of an array and checks on the
   host how Ryft applies it across the whole array.
 - [Sessions and Platforms](xla/sessions-and-platforms.md) shows which platform and devices a session selected and how

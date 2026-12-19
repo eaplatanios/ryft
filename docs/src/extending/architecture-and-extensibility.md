@@ -27,11 +27,12 @@ introduction called it in three ways, and each one reaches a different set of cr
   [`MulOperation`](../api/ryft/struct.MulOperation.html) through the context, the context applies that operation's
   differentiation rule, and the numbers are still computed by `Array`. Transforms, their contexts and the rules of the
   built-in operations are all part of `ryft-core`.
-- **`jit` from `ryft-xla`.** Compiling calls `energy` with symbolic values that record each operation instead of
-  computing it. The result is a _program_, the list of operations that `energy` applied, together with their inputs
-  and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir`, then compiles and runs it through
-  PJRT with `ryft-pjrt`. When the XOR tutorial ran on XLA without compiling, the session built a program with a
-  single operation for each device operation the loop reached and ran it the same way.
+- **`jit` from `ryft-xla`.** The first call to the dispatcher's `execute` method traces `energy` with symbolic values
+  that record each operation. The result is a _program_, the list of operations that `energy` applied, together with
+  their inputs and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir`, then compiles and runs
+  it through PJRT with `ryft-pjrt`. The eager XLA loop in the XOR tutorial also uses compilation. For each device
+  operation that the loop reaches, the session looks for a cached program for that operation alone and prepares one on a
+  miss.
 
 ```text
           Rust functions and parameterized structures

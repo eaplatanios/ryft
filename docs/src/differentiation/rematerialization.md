@@ -76,28 +76,33 @@ The program places the inputs on a device before each gradient and copies the gr
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends:
+Run `cargo run` and count the saved values. The first block has four and `nothing_savable` has two. In the last block,
+look for `@Host[Pinned]` beside the value tagged `hidden`.
 
 ```text
 {{#include ../../examples/rematerialization/output.txt}}
 ```
 
-Each block lists the values that one variant saves for the backward computation. The program also checks that every
-policy produces the gradient of `layer` without rematerialization. A policy changes what is kept and what is
-recomputed, never the result beyond rounding. The reference program compares the gradients exactly. The XLA program
-allows a difference of 1e-6, because a recomputed value can round differently from a saved one. On the XLA CPU plugin
-the gradients agree exactly. On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, one run differed
-in the last digit of a gradient, and five later runs printed the same output as the CPU plugin.
+Each block lists what one variant saves for the backward computation. The program separately checks the gradient against
+that of `layer` without rematerialization. The reference program compares the gradients exactly. The XLA program allows
+an absolute difference of `1e-6` per element because a recomputed value can round differently from a saved one.
+
+An exact comparison passed on the XLA CPU plugin. On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime
+libraries, it failed by one unit in the last place. With the tolerance above, [five subsequent
+runs](../reference/platform-support.md#evidence) passed. The printed residual lists matched the CPU output.
 
 ## How Rematerialization Works
 
 ### Listing What Is Saved
 
-[`saved_residuals`](../api/ryft/fn.saved_residuals.html) traces a function at the given input types, prepares it for
-reverse mode and reports each residual with its type and where it comes from: an input by its position among the
-flattened inputs, a tagged value by its name, or the output of an operation by the operation's name. The list is in the
-order in which the backward computation receives the values, which is why the weights, input 1, come before $x$. It runs
-nothing, so it needs types rather than arrays.
+[`saved_residuals`](../api/ryft/fn.saved_residuals.html) calls the Rust closure with tracers built from the input types.
+An ordinary `println!` inside the closure runs during tracing. Ryft records the array operations and prepares the
+resulting program for reverse mode without evaluating it on numerical inputs. This is why you can inspect the residuals
+before you have any arrays.
+
+Each entry gives the type of a residual and identifies its source by an input position in the flattened inputs, a tag or
+the name of the producing operation. The list follows the order in which the backward computation receives the values,
+which is why the weights, input 1, come before $x$.
 
 The first block matches the analysis above. Without rematerialization, reverse mode keeps $w$, $x$, $\cos(h)$ and
 $\sin(h)$.
@@ -135,10 +140,9 @@ differentiation. `SaveOnlyTheseNames::new(["hidden"])` saves the tagged value, r
 recomputes everything else. Tags let you choose values by their role in your model rather than by the operation that
 produced them.
 
-A name that matches no tag is not an error. Change the policy to `SaveOnlyTheseNames::new(["hiden"])` and its block
-lists only the two inputs, while the gradient stays the same, because the policy then saves nothing beyond what
-`NothingSavable` saves. The only symptom is more recomputation. Check a policy with `saved_residuals` whenever you
-change the names in a model or in a policy.
+A name that matches no tag is not an error. Change the policy to `SaveOnlyTheseNames::new(["hiden"])`. Its block lists
+only the two inputs, just like `NothingSavable`. The gradient check still passes, but the backward computation has to
+repeat the dot product. Restore `"hidden"` and check that `saved_residuals` lists the tagged value again.
 
 ### Writing a Policy
 
@@ -154,27 +158,27 @@ differentiation leaves intact counts as one producer of its outputs, so a policy
 
 ## Offloading
 
-A saved value does not have to stay in device memory. A policy can _offload_ it, which transfers the value to another
-memory once it is computed and back before the backward computation reads it. This excerpt of the XLA program offloads
-the value tagged `hidden` to pinned host memory:
+A policy can _offload_ a saved value to another memory and bring it back before the backward computation reads it. This
+excerpt of the XLA program requests pinned host memory for the value tagged `hidden`.
 
 ```rust
 {{#include ../../examples/rematerialization/xla.rs:offload}}
 ```
 
 [`SaveAndOffloadOnlyTheseNames`](../api/ryft/struct.SaveAndOffloadOnlyTheseNames.html) takes the names to save, the
-names to offload and the destination [`Memory`](../api/ryft/enum.Memory.html). Its block in the output lists the tagged
-value with the type `f32[3]@Host[Pinned]`, the type of the offloaded copy.
-[`OffloadDotsWithNoBatchDimensions`](../api/ryft/struct.OffloadDotsWithNoBatchDimensions.html) offloads dot products
-instead of named values.
+names to offload and the destination [`Memory`](../api/ryft/enum.Memory.html). The type `f32[3]@Host[Pinned]` in its
+residual list shows the requested destination.
+[`OffloadDotsWithNoBatchDimensions`](../api/ryft/struct.OffloadDotsWithNoBatchDimensions.html) selects dot products by
+their dimensions instead of by name.
 
-XLA lowers each transfer to a placement annotation that its [host offloading
-passes](https://openxla.org/xla/tools_and_passes/host_offloading) turn into copies between memories, which needs a
-device that exposes pinned host memory. The program ran on the XLA CPU device, which exposes it, and the gradient
-matched the gradient without rematerialization. On a CPU, device memory is already host memory, so that run shows that
-the program executes correctly, not that it saves memory. The savings apply to a GPU or a TPU, where device memory is
-separate, and this guide has not tested offloading there. The reference program runs the same policy, but reference
-arrays only change their type, so that run lists the offloaded value without moving any data.
+XLA lowers each transfer to a placement annotation. Its [host offloading
+passes](https://openxla.org/xla/tools_and_passes/host_offloading) can turn these annotations into copies between
+memories on devices that expose pinned host memory. On a CPU the device already uses host memory. The reference backend
+changes the type alone and moves no data.
+
+The gradient comparisons on CPU and GB10 included this policy. They check numerical agreement. To find out whether
+offloading helps your model, measure the transfers and peak device memory with and without the policy. This guide has no
+such measurements or TPU results.
 
 ## Further Examples
 

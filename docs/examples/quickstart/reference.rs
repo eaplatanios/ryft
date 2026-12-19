@@ -44,6 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(ProgramError::Type(error)) => println!("rejected: {error}"),
         result => panic!("expected a type error but got {result:?}"),
     }
+
+    // Give the model a single feature. Broadcasting pairs that feature
+    // with every weight, so this call succeeds.
+    let single = (Array::vector(vec![1.0f32])?, Array::scalar(1.0f32)?);
+    let broadcast = squared_error(weights.clone(), single)?;
+    println!("broadcast loss = {:.4?}", broadcast.elements::<f32>()?);
     // ANCHOR_END: error
 
     // ANCHOR: gradient

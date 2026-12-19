@@ -1,5 +1,6 @@
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Start from the same four examples and the same weight of 0.5.
     let (model, inputs, targets) = xor_problem()?;
 
     // Create the optimizer and its initial state for this model.
@@ -24,10 +25,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = model.apply_updates(updates)?;
     let next = model.hidden.weights.elements::<f32>()?[0];
 
-    // Print all three. The first Adam update has the size of the learning
-    // rate and the opposite sign of the gradient.
+    // Compare the update with the learning rate. This gradient is large
+    // enough that the stability term barely affects the update.
     print!("gradient = {gradient:.4}, update = {update:.4}, ");
     println!("weight = 0.5000 -> {next:.4}");
+    assert!((gradient - 0.2016).abs() < 1e-4);
     assert!((update + 0.05).abs() < 1e-6);
     assert!((next - 0.45).abs() < 1e-6);
 

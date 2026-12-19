@@ -64,10 +64,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Differentiate the reverse mode composite in forward mode,
     // for which it has no rule.
-    let error = differentiate_at(large)
+    let error = differentiate_at(large.clone())
         .jvp(Array::scalar(1.0f32)?, |x| reverse.call(x))
-        .expect_err("a composite without a JVP rule rejects forward mode");
+        .expect_err("a VJP rule alone does not support forward mode");
     println!("forward mode error: {error}");
+
+    // Allow Ryft to derive the forward rule from the primal while keeping
+    // the custom backward rule. Here `select` discards the NaN tangent.
+    let both = reverse.with_jvp_from_primal();
+    let (_, tangent) = differentiate_at(large)
+        .jvp(Array::scalar(1.0f32)?, |x| both.call(x))?;
+    let tangent = tangent.elements::<f32>()?[0];
+    println!("with_jvp_from_primal: tangent = {tangent:.4}");
+    assert_eq!(tangent, 1.0);
 
     Ok(())
 }

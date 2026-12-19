@@ -1,5 +1,5 @@
 // ANCHOR: state
-/// Everything that the next training step depends on.
+/// The arrays that change from one training step to the next.
 #[derive(Clone, Parameterized)]
 struct TrainingState<P: Parameter> {
     point: Point<P>,

@@ -8,7 +8,7 @@ use ryft::{
 
 // ANCHOR: operation
 /// Operation that computes `sqrt(a² + b²)` elementwise for two arrays of the
-/// same shape and floating-point data type.
+/// same `F32` or `F64` array type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HypotenuseOperation;
 
@@ -22,8 +22,9 @@ impl Operation for HypotenuseOperation {
     fn infer_output_types(
         &self,
         input_types: &[ArrayType],
-        _region_interfaces: &[RegionInterface<ArrayType>],
+        region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
+        let _ = region_interfaces;
         let [left, right] = input_types else {
             return Err(TypeError::invalid(format!(
                 "`hypotenuse` takes 2 inputs but got {}",
@@ -53,20 +54,22 @@ impl<C: Domain<Type = ArrayType, Value = Array>> InterpretableOperation<C>
 {
     fn interpret<D: InterpretationDriver<C>>(
         &self,
-        _context: &C,
-        _driver: &D,
+        context: &C,
+        driver: &D,
         inputs: &[Array],
     ) -> Result<Vec<Array>, ProgramError> {
+        let _ = (context, driver);
         let input_types =
             inputs.iter().map(|input| input.r#type().into_owned());
         let output_type =
             self.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
         let output_type = output_type.into_iter().next().unwrap();
-        let output = match output_type.data_type() {
-            DataType::F32 => {
-                hypotenuse(output_type, &inputs[0], &inputs[1], f32::hypot)?
-            }
-            _ => hypotenuse(output_type, &inputs[0], &inputs[1], f64::hypot)?,
+
+        // Type inference has restricted both inputs to `F32` or `F64`.
+        let output = if output_type.data_type() == DataType::F32 {
+            hypotenuse(output_type, &inputs[0], &inputs[1], f32::hypot)?
+        } else {
+            hypotenuse(output_type, &inputs[0], &inputs[1], f64::hypot)?
         };
         Ok(vec![output])
     }

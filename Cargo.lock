@@ -1967,7 +1967,9 @@ name = "ryft-docs"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "libc",
  "pretty_assertions",
+ "process-wrap",
  "serde",
  "serde_json",
  "tar",

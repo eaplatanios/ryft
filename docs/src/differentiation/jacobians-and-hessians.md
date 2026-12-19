@@ -1,8 +1,8 @@
 # Jacobians and Hessians
 
-A gradient holds one partial derivative per input for a function with one output. A function with several outputs has
-one partial derivative for every pair of an output and an input, and together they form its _Jacobian_. The second
-partial derivatives of a scalar function form its _Hessian_. Ryft materializes both as blocks of arrays.
+A gradient gives one derivative per input element for a scalar output. A _Jacobian_ gives one partial derivative for
+every pair of an output element and an input element. The second partial derivatives of a scalar function form its
+_Hessian_. Ryft materializes both as blocks of arrays.
 
 This chapter assumes you have read [Differentiation](differentiation.md), which introduces forward mode, reverse mode
 and captures. You will compute the same Jacobian in both modes, see why one mode does less work for a given function,
@@ -18,9 +18,9 @@ E_k = \sum_i x_{k,i}^2 \qquad\text{and}\qquad
 \frac{\partial E_k}{\partial x_{l,i}} = \begin{cases} 2 x_{k,i} & k = l \\ 0 & k \neq l \end{cases} .
 $$
 
-For the two signals $(-2, 0, 3)$ and $(1, 2, 2)$ from the [Introduction](../index.md), the energies are 13 and 9. The
-function has 6 inputs and 2 outputs. Each energy depends only on its own row, so half of the 12 partial derivatives are
-zero.
+For the two signals $(-2, 0, 3)$ and $(1, 2, 2)$ from the [Introduction](../index.md), the energies are 13 and 9. Six
+input elements and two output elements give 12 partial derivatives. Each energy depends only on its own row, so the six
+derivatives with respect to the other row are always zero. There is one more zero at these particular inputs.
 
 ```rust
 {{#include ../../examples/jacobians/functions.rs:energies}}
@@ -99,16 +99,16 @@ printing it. The derivative calls are unchanged.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends:
+Run `cargo run` on either backend. Look for the two rows of zeros in each Jacobian and the zero between `-4.0` and
+`6.0`. The remaining four lines show the Hessian blocks.
 
 ```text
 {{#include ../../examples/jacobians/output.txt}}
 ```
 
-Both modes produce the same Jacobian, which the program asserts. The rows of zeros are the derivatives of one energy
-with respect to the samples of the other signal. The reverse mode result shows one zero as `-0.0`, the product of a zero
-and the negative sample $-2$. A negative zero compares equal to zero, so the assertion holds. The Hessian blocks match
-the fractions above, and the program checks the block for the weights and the bias.
+Both modes produce the same Jacobian, which the program asserts. In reverse mode the product of a zero and the negative
+sample $-2$ prints as `-0.0`. A negative zero compares equal to zero. The Hessian blocks match the fractions above, and
+the program checks the block for the weights and the bias.
 
 ## How Jacobians and Hessians Work
 
@@ -116,11 +116,14 @@ the fractions above, and the program checks the block for the weights and the bi
 
 [`jacobian_forward`](../api/ryft/struct.DifferentiationBuilder.html#method.jacobian_forward) and
 [`jacobian_reverse`](../api/ryft/struct.DifferentiationBuilder.html#method.jacobian_reverse) return a
-[`Jacobian`](../api/ryft/struct.Jacobian.html), which holds one _block_ for every pair of an output leaf and an input
-leaf. Here the input and the output are each a single array, so there is one block. A block places the output axes
-before the input axes. The output has shape `[2]` and the input `[2, 3]`, so the block has shape `[2, 2, 3]`, and entry
-$[k, l, i]$ is $\partial E_k / \partial x_{l,i}$. The first block row, `[[-4.0, 0.0, 6.0], [0.0, 0.0, 0.0]]`, is the
-gradient of the first energy, $2 \cdot (-2, 0, 3)$ for its own row and zero for the other row.
+[`Jacobian`](../api/ryft/struct.Jacobian.html) with one _block_ per pair of an output leaf and an input leaf. Each is a
+single array here, so there is one block. It places the output axes before the input axes. The output has shape `[2]`
+and the input `[2, 3]`, so the block has shape `[2, 2, 3]`. Entry $[k, l, i]$ is $\partial E_k / \partial x_{l,i}$.
+
+The first block row, `[[-4.0, 0.0, 6.0], [0.0, 0.0, 0.0]]`, gives the gradient of the first energy. The first three
+entries are twice the samples of the first signal. Predict which zero disappears if you change the middle sample of that
+signal to `1.0` in `signals` and run the program again. Only entry `[0, 0, 1]` changes, from 0 to 2. The six zeros for
+the other row follow from the independence of the two signals and remain zero.
 
 ### Choosing a Mode
 
@@ -131,12 +134,15 @@ elements, forward mode therefore needs $n$ directions and reverse mode needs $m$
 array and evaluates them together, which can shorten the run time, but the total work still grows with the number of
 directions.
 
-To see the directions, trace both calculations and print the recorded programs. A program that uses only `energies`
-needs the imports `Array`, `Mul`, `ProgramError`, `Reduce`, `differentiate_at` and `trace`. Its `main` is:
+To see the directions, trace both calculations and print the recorded programs. Use the reference dependency, keep only
+the `energies` function, and import `Array`, `Mul`, `ProgramError`, `Reduce`, `differentiate_at` and `trace` from
+`ryft`. Add the following `main`.
 
 ```rust
 {{#include ../../examples/jacobians/directions.rs:main}}
 ```
+
+Compare the shapes at `%8` in the two programs, then check the shape of each final output.
 
 ```text
 {{#include ../../examples/jacobians/directions_output.txt}}
@@ -148,15 +154,16 @@ values. In both programs, `%3` to `%8` build an identity matrix of basis directi
 energy. The remaining operations multiply those directions by $x$ twice and add the products, which is the derivative of
 $x \cdot x$, and arrange the result into the shape of the block.
 
-So choose by the dimensions of your function. Use `jacobian_reverse` when there are fewer outputs than inputs, as here,
-and `jacobian_forward` when there are at least as many outputs as inputs. The API reference for each function gives the
-cost model, including the memory that each mode keeps for its directions.
+For real arrays, prefer `jacobian_reverse` when there are fewer output elements than input elements, as here. Use
+`jacobian_forward` when there are at least as many output elements as input elements. The API reference for each
+function gives its cost model, including the memory it keeps for directions, and the restrictions on complex values.
 
 ### Reading a Hessian by Path
 
-[`hessian`](../api/ryft/struct.DifferentiationBuilder.html#method.hessian) computes the Jacobian of the gradient. It
-runs reverse mode for the gradient, which needs one weight for the scalar loss, and forward mode over that gradient,
-which needs one direction per parameter element. That combination suits a scalar output, which is the common case.
+For a scalar loss, [`hessian`](../api/ryft/struct.DifferentiationBuilder.html#method.hessian) computes the Jacobian of
+the gradient. It runs reverse mode for the gradient with one weight on the loss, then forward mode over that gradient
+with one direction per input element. For a function with several output elements, the inner reverse mode calculation
+uses one weight vector per output element to compute the Jacobian, and the outer transform differentiates that Jacobian.
 
 The result is a [`Hessian`](../api/ryft/struct.Hessian.html) with one block for every output leaf and every ordered pair
 of input leaves. The layer has two leaves, so there are four blocks. Each leaf has a _parameter path_, which
@@ -171,9 +178,9 @@ has shape `[2, 1, 1]`.
 `ParameterPath::root().field("bias")` names the bias. The loss is the whole output, so its path is the root itself. The
 captured examples and targets are not part of the active input, so the Hessian has no blocks for them.
 
-The two mixed blocks hold the same numbers in different shapes, `[2, 1, 1]` and `[1, 2, 1]`, because the order of
-differentiation does not change a second derivative. Change the weights or the targets and the program prints the same
-Hessian, because the loss is quadratic in the parameters. The examples alone determine it.
+The two mixed blocks hold the same numbers in different shapes, `[2, 1, 1]` and `[1, 2, 1]`. This loss is a quadratic
+polynomial, so its mixed partial derivatives agree and each second derivative is constant in the parameters. Change the
+weights or the targets and the program prints the same Hessian. The examples alone determine it.
 
 ### Limits
 

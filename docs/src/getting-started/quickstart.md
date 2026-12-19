@@ -71,7 +71,7 @@ a copy is already cached, and it needs no GPU.
 {{#include ../../examples/quickstart/xla.rs:main}}
 ```
 
-`cargo run` prints the same seven lines as the reference program, followed by three lines from the compiled calls:
+`cargo run` prints the same eight lines as the reference program, followed by three lines from the compiled calls:
 
 ```text
 {{#include ../../examples/quickstart/xla_output.txt}}
@@ -138,9 +138,10 @@ product of a three-element array and a two-element array is not defined, so `mul
 `squared_error` passes it to the caller. The program matches that variant and prints its message. Success would be a
 mistake in this program, so the other arm panics.
 
-Shape checks reject extents that cannot be combined, which is not the same as rejecting every mistake. Give the short
-example one feature instead of two, and the call succeeds. An extent of 1 broadcasts against any extent, so the single
-feature is multiplied with all three weights and the loss is 3.0476.
+Why does the next call succeed with even fewer features? An extent of 1 broadcasts against any extent. The single
+feature $1$ multiplies all three weights, so the prediction is their sum and the loss is $3.0476$. If the model requires
+three independent features, check that extent when you read the data. Broadcasting cannot tell whether you intended to
+share one feature across the weights.
 
 `main` returns `Box<dyn std::error::Error>` because it combines several error types: `ProgramError` from array
 operations, `DifferentiationError` from `value_and_gradient` and `BatchingError` from `batch`.
@@ -211,11 +212,11 @@ _mesh_ names the devices that a compiled function may use. A mesh with no axes h
 `CompilationOptions::new(session.mesh([])?)` compiles for one device.
 
 The first call to `execute` traces the closure with the types of its inputs, compiles the result and runs it. The
-executable computes all four losses in one call, and the program checks that they agree with the eager ones. The
-second call passes weights drawn from `keys[1]`. Its inputs have different values but the same types, `f32[3]`,
-`f32[4, 3]` and `f32[4]`, so the dispatcher reuses the executable. The statistics report one compilation and one reuse.
-The input types are part of what the dispatcher compares, so a batch with a different number of examples would be
-compiled separately.
+executable computes all four losses in one call, and the program checks that they agree with the eager ones. The second
+call passes weights drawn from `keys[1]`. Its inputs have different values but the same types, `f32[3]`, `f32[4, 3]` and
+`f32[4]`, so the dispatcher reuses the executable. The statistics show one dispatch miss and one hit. Changing the
+number of examples would cause a second miss. The session checks its own compilation cache on each request, so the
+number of actual compilations can be smaller than the number of misses.
 
 [Just-In-Time Compilation](../compilation/just-in-time-compilation.md) shows which calls reuse an executable, explains
 each call that compiles again, for example because an input has another shape, and compiles a whole training step.

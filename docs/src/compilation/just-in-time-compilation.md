@@ -1,10 +1,10 @@
 # Just-In-Time Compilation
 
-`ryft::xla::jit` wraps a Rust function so that XLA compiles it on first use and later calls reuse the compiled code.
-This chapter shows when that reuse happens. You will call one compiled function with different inputs, see which calls
-reuse earlier work and read the explanation Ryft gives for each call that does not. Then you will compile the whole
-training step of [Training a Network on XOR](../training/xor.md), with the model and the optimizer state donated to
-each step. The chapter assumes you have run the [Introduction](../index.md) and know what a
+`ryft::xla::jit` wraps a Rust function so that its first call requests an executable and later calls with matching
+inputs can reuse it. This chapter shows when that reuse happens. You will call one compiled function with different
+inputs, see which calls reuse earlier work and read the explanation Ryft gives for each call that does not. Then you
+will compile the whole training step of [Training a Network on XOR](../training/xor.md), with the model and the
+optimizer state donated to each step. The chapter assumes you have run the [Introduction](../index.md) and know what a
 [session](../xla/sessions-and-platforms.md) is. It applies to the XLA backend only.
 
 ## Example
@@ -25,7 +25,8 @@ calls the same compiled function five times:
 {{#include ../../examples/jit/specializations.rs:main}}
 ```
 
-`cargo run` prints each call, its result and, for some calls, a line that starts with `miss:`:
+Run `cargo run` and read the ends of the three `miss:` lines. The first says the cache is empty. The next two explain
+what changed. Look for `f32[4]` on one and `Mean` on the other.
 
 ```text
 {{#include ../../examples/jit/specializations_output.txt}}
@@ -45,7 +46,12 @@ version is a _specialization_. The key holds:
 - the static input, here the `ReductionKind`,
 - the structure of the dynamic input, here a single array,
 - the type of each array, which includes its data type and shape,
-- and the placement of each array on the devices.
+- and any runtime shardings over auto mesh axes that the dispatcher needs in addition to those types.
+
+For these single-device inputs the type captures all the placement information that matters to dispatch. On a mesh with
+[auto axes](../sharding/meshes-and-sharded-arrays.md#explicit-versus-auto-axes), an array's type omits the placement
+over those axes. The [`DispatchKey`](../api/ryft_xla/compilation/keys/struct.DispatchKey.html) then records the relevant
+runtime placement unless the compilation options already specify the input shardings.
 
 The values of the samples are not part of the key. The second call has different samples from the first and the
 same key, so it is a _hit_. The five calls of the example make the following decisions:
@@ -66,8 +72,8 @@ finds the version that the first call prepared even though two other versions we
 On a miss the dispatcher runs three phases before it can execute anything. The closure receives _tracers_ instead of
 arrays. A tracer is a value that records each operation applied to it, so _tracing_ the closure produces a _program_,
 the recorded list of operations with their input and output types. _Lowering_ translates the program into
-[StableHLO](https://openxla.org/stablehlo/spec), and _compilation_ asks XLA for an executable. A hit skips all three
-and goes straight to _execution_:
+[StableHLO](https://openxla.org/stablehlo/spec), and _compilation_ asks the session to find or compile an executable. A
+hit skips all three and goes straight to _execution_.
 
 ```text
                   `compiled.execute(kind, input)`
@@ -165,9 +171,10 @@ and takes only the imports and `forward` from that file. The new parts are `trai
 {{#include ../../examples/jit/xor_step_output.txt}}
 ```
 
-The first five lines are the lines that the eager run of the XOR chapter prints, on both of its backends. They agree
-to the printed precision, which is what this program checks. It does not check that every intermediate value is the
-same to the last bit. The last line shows that the step was compiled once and reused for the other 199 steps.
+The first five lines agree to the printed precision with the eager runs in the XOR chapter on the CPU. The program
+checks that each prediction is within 0.01 of its target. The last line shows one dispatch miss followed by 199 hits.
+Only the first step asked the session for an executable. The dispatcher counters alone cannot tell whether the session
+compiled it or found it in the cache.
 
 ### One Step as One Function
 
@@ -224,13 +231,14 @@ error[E0277]: the trait bound `Mlp<Placeholder>: Hash` is not satisfied
 help: consider annotating `Mlp<Placeholder>` with `#[derive(Eq, Hash, PartialEq)]`
 ```
 
-Derive `PartialEq`, `Eq` and `Hash` on every structure that you pass to `jit`, as the program above does for `Linear`
-and `Mlp`. The derives add no requirement on the leaf type of a model that you do not compare or hash.
+Restore the derives of `PartialEq`, `Eq` and `Hash` on both `Linear` and `Mlp`. The dispatcher hashes the parameter
+structure of the input, so the model's array values need no such derives. Structures used only for outputs need none of
+these derives either.
 
 ## Further Examples
 
-- [Staging and Ahead-of-Time Compilation](staging-and-ahead-of-time-compilation.md) separates tracing, lowering,
-  compilation and execution into calls that you make yourself.
+- [Staging and Ahead-of-Time Compilation](staging-and-ahead-of-time-compilation.md) shows how to trace a function, lower
+  and compile it before the inputs exist, then run it when they arrive.
 - [Dynamic Shapes and Padding](dynamic-shapes-and-padding.md) avoids one specialization per sequence length.
 - [Compilation Cache](compilation-cache.md) reuses executables across processes.
 - [What Gets Reused?](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#what-gets-reused) in

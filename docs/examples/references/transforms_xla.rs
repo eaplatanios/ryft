@@ -28,15 +28,26 @@ fn main() -> Result<(), Error> {
     // function adds the stored value to itself and returns the square of
     // the result.
     let state = device(Array::scalar(3.0f32)?)?.reference_new()?;
-    let (value, gradient) = differentiate_at(state.clone())
-        .value_and_gradient(|state| {
+    let differentiate = || {
+        differentiate_at(state.clone()).value_and_gradient(|state| {
             state.add_update(&state.read()?)?;
             let doubled = state.read()?;
             doubled.mul(&doubled)
-        })?;
-    let (value, gradient) = (host(&value)?, host(&gradient)?);
-    println!("value = {value}, gradient = {gradient}");
-    println!("state after differentiation = {}", host(&state.read()?)?);
+        })
+    };
+    let (first, first_gradient) = differentiate()?;
+    let (first, first_gradient) = (host(&first)?, host(&first_gradient)?);
+    println!("first: value = {first}, gradient = {first_gradient}");
+    println!("state after first call = {}", host(&state.read()?)?);
+
+    // Repeat the calculation. The first call doubled the contents of
+    // the same reference, so this call starts at 6.
+    let (second, second_gradient) = differentiate()?;
+    let (second, second_gradient) = (host(&second)?, host(&second_gradient)?);
+    println!("second: value = {second}, gradient = {second_gradient}");
+    println!("state after second call = {}", host(&state.read()?)?);
+    assert_eq!(first_gradient, Array::scalar(24.0f32)?);
+    assert_eq!(second_gradient, Array::scalar(48.0f32)?);
 
     // Compile for one device. A mesh names the devices a function may use,
     // and a mesh with no axes holds a single device.
@@ -82,7 +93,6 @@ fn main() -> Result<(), Error> {
     println!("running sums = {}", host(&sums)?);
     println!("total after scan = {}", host(&total.read()?)?);
 
-    assert_eq!(gradient, Array::scalar(24.0f32)?);
     assert_eq!(host(&total.read()?)?, Array::scalar(6.0f32)?);
 
     Ok(())

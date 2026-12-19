@@ -11,14 +11,24 @@ fn main() -> Result<(), ProgramError> {
     // function adds the stored value to itself and returns the square of
     // the result.
     let state = ArrayIrValue::Array(Array::scalar(3.0f32)?).reference_new()?;
-    let (value, gradient) = differentiate_at(state.clone())
-        .value_and_gradient(|state| {
+    let differentiate = || {
+        differentiate_at(state.clone()).value_and_gradient(|state| {
             state.add_update(&state.read()?)?;
             let doubled = state.read()?;
             doubled.mul(&doubled)
-        })?;
-    println!("value = {value}, gradient = {gradient}");
-    println!("state after differentiation = {}", state.read()?);
+        })
+    };
+    let (first, first_gradient) = differentiate()?;
+    println!("first: value = {first}, gradient = {first_gradient}");
+    println!("state after first call = {}", state.read()?);
+
+    // Repeat the calculation. The first call doubled the contents of
+    // the same reference, so this call starts at 6.
+    let (second, second_gradient) = differentiate()?;
+    println!("second: value = {second}, gradient = {second_gradient}");
+    println!("state after second call = {}", state.read()?);
+    assert_eq!(first_gradient, ArrayIrValue::Array(Array::scalar(24.0f32)?));
+    assert_eq!(second_gradient, ArrayIrValue::Array(Array::scalar(48.0f32)?));
 
     // Carry a reference through a scan, which runs the body once for each
     // element of `values`. The body adds the element into the reference,
@@ -38,7 +48,6 @@ fn main() -> Result<(), ProgramError> {
     println!("running sums = {sums}");
     println!("total after scan = {}", total.read()?);
 
-    assert_eq!(gradient, ArrayIrValue::Array(Array::scalar(24.0f32)?));
     assert_eq!(total.read()?, ArrayIrValue::Array(Array::scalar(6.0f32)?));
 
     Ok(())

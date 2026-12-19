@@ -6,12 +6,14 @@ use ryft::xla::{
 // ANCHOR_END: imports
 
 // ANCHOR: model
+/// A linear layer whose parameter structure can serve as a dispatch key.
 #[derive(Clone, PartialEq, Eq, Hash, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,
     bias: P,
 }
 
+/// A two-layer network with a `tanh` activation between layers.
 #[derive(Clone, PartialEq, Eq, Hash, Parameterized)]
 struct Mlp<P: Parameter> {
     hidden: Linear<P>,
@@ -44,8 +46,7 @@ fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
     )?;
     let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
 
-    // Create a model with fixed initial weights, so that every run prints
-    // the same numbers.
+    // Fix the initial weights to compare runs from the same starting point.
     let model = Mlp {
         hidden: Linear {
             weights: Array::matrix(
@@ -80,14 +81,15 @@ fn train_step(
     optimizer: &Adam<f64>,
     (model, state, inputs, targets): StepInputs<ArrayCompilationTracer>,
 ) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
-    // Compute the loss function and its gradients.
+    // Differentiate the loss with respect to the model. The mini-batch
+    // is captured data and receives no gradients.
     let (loss, gradients) = differentiate_at(model.clone())
         .with_captures((inputs, targets))
         .value_and_gradient(|model, (inputs, targets)| {
             loss(&model, &inputs, &targets)
         })?;
 
-    // Perform a model update as a single optimization step.
+    // Apply Adam's updates and return the running statistics for reuse.
     let (updates, state) =
         optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
     let model = model.apply_updates(updates)?;
@@ -96,6 +98,7 @@ fn train_step(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Start with the same model, inputs and targets as the eager XOR loop.
     let (model, inputs, targets) = xor_problem()?;
 
     // Create a session and copy the model and the data to a device.
@@ -134,7 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if index % 50 == 0 {
             println!(
                 "step {:>3}: loss = {:.4}",
-                index, loss.copy_to_host()?.elements::<f32>()?[0],
+                index,
+                loss.copy_to_host()?.elements::<f32>()?[0],
             );
         }
     }
@@ -157,10 +161,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!((prediction - target).abs() < 0.01);
     }
 
-    // Check that the dispatcher compiled the step once and reused it.
+    // Check that only the first call needed a new specialization.
     let statistics = step.statistics();
     println!(
-        "compiled {} time, reused {} times",
+        "dispatch misses = {}, hits = {}",
         statistics.dispatch_misses, statistics.dispatch_hits,
     );
     assert_eq!(

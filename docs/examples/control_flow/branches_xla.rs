@@ -42,7 +42,8 @@ fn main() -> Result<(), Error> {
     println!("guarded select: gradient {gradient}");
     assert_eq!(gradient.elements::<f32>()?, vec![0.5, 0.25]);
 
-    // Batch the function with a condition over the elements of the vector.
+    // Batch the scalar function and its gradient together. A mapped
+    // predicate selects a value and a derivative for each item.
     let (value, gradient) = batch(
         |x| {
             let value = extended_sqrt(x.clone())?;
@@ -57,6 +58,7 @@ fn main() -> Result<(), Error> {
     let value = value.copy_to_host()?;
     let gradient = gradient.copy_to_host()?;
     println!("batched condition: value {value}, gradient {gradient}");
+    assert_eq!(gradient.elements::<f32>()?, vec![0.5, 0.25]);
 
     Ok(())
 }

@@ -12,7 +12,8 @@ that a program can count.
 
 ## Example
 
-The program uses the `energy` function of the [Introduction](../index.md) and needs `ryft` with its `xla` feature:
+The program uses the `energy` function of the [Introduction](../index.md). It needs `ryft` with its `xla` feature and
+`tempfile` for a fresh dump directory.
 
 ```toml
 {{#include ../../generated/flags-dumps.toml}}
@@ -26,29 +27,37 @@ The program uses the `energy` function of the [Introduction](../index.md) and ne
 {{#include ../../examples/flags/dumps.rs:main}}
 ```
 
-On the CPU platform, it prints:
+Run `cargo run` without arguments. The program counts the optimized modules in each directory before removing the
+temporary files. On the CPU platform the two compilations of `energy` account for one module in `process` and one in
+`function`. Look for the extra module in `process`.
 
 ```text
 {{#include ../../examples/flags/dumps_output.txt}}
 ```
 
-XLA also writes two lines of its own log to standard error, which announce that dumping is enabled.
+XLA also logs that dumping is enabled on standard error.
 
 ## How the Three Levels Work
 
 ### The Process: `XLA_FLAGS`
 
-XLA reads `XLA_FLAGS` from the environment of the process itself, once, when it initializes. Set it before the first
-session exists. The program sets it at the start of `main`, which needs `unsafe` because another thread could read the
-environment at the same time. From a shell, set it for one run instead:
+XLA reads `XLA_FLAGS` once when it initializes. The program starts a child process with the flag already set and passes
+it the temporary directory as its first argument. Only the child creates sessions. This keeps the environment of the
+running program unchanged.
+
+To inspect the files yourself, pass a fresh directory as the first argument. The program then uses the flags you set in
+the shell and leaves the files in place. In a Unix shell, run these commands in the same Cargo project.
 
 ```sh
-XLA_FLAGS="--xla_dump_to=/tmp/xla-dumps" cargo run
+dumps=$(mktemp -d) &&
+  XLA_FLAGS="--xla_dump_to=$dumps/process" cargo run -- "$dumps" &&
+  ls "$dumps/process"
 ```
 
-To check the timing, we moved the `set_var` call below `Session::new()` and ran the program again. XLA never created the
-`process` directory, so reading it failed with `No such file or directory`. By the time `Session::new` returns, XLA has
-already read its flags.
+The argument tells the program where to count files. The flag tells XLA where to write them. Keep the `/process` suffix
+on the flag so that the two agree. Each run starts new sessions without a disk cache. In your own project, start a new
+process and temporarily disable the disk cache or point it at an empty directory. Restoring an executable skips the
+compilation that would write the dump.
 
 The `process` directory holds two optimized modules. One is the `energy` function. The other is a module of one
 operation that Ryft compiles, but never runs, to find out whether the compiler accepts the Shardy sharding annotations
@@ -86,11 +95,11 @@ sets one XLA option by name for the compilations of one function, and it takes p
 option. The `function` directory holds the one module that the overridden function compiled, and the `process` directory
 did not receive a second copy of it.
 
-The override is part of the key under which the session caches the compiled program. The first overridden dispatcher
-therefore missed the program that the plain dispatcher had compiled, and the session compiled `energy` a second time.
-The second overridden dispatcher had empty caches of its own, but it asked for the same key, so the compilation cache of
-the session returned the program without compiling it. That is the first output line: two compilations and one memory
-hit.
+The session includes the override in its in-memory cache key. The first dispatcher with the override therefore missed
+the program that the plain dispatcher had compiled, and the session compiled `energy` a second time. The next dispatcher
+asked for the same key, so the session returned the executable it already had. That accounts for the two compilations
+and one memory hit in the first output line. The [disk cache](../compilation/compilation-cache.md#invalidation) omits
+this override because it only changes where XLA writes diagnostics.
 
 ### Every Compilation of a Session
 
@@ -107,20 +116,16 @@ function wins where both name the same option. A complete
 
 ## Changing Flags After Initialization
 
-Ryft reads `XLA_FLAGS` again for every compilation and records it in the compilation key, which keeps programs compiled
-under different flags apart. XLA does not read the variable again, so a change after initialization costs compilations
-without changing the flags that the compiler uses.
+To change a compiler option while the process runs, use an override on a session or function. To change `XLA_FLAGS`,
+start a new process. By the time `Session::new` returns, XLA has already read its flags.
 
-We checked this with a variation of the program that sets `XLA_FLAGS` to `--xla_cpu_enable_fast_math=false` right after
-the first call of the plain dispatcher. Calling that dispatcher again compiled nothing, because the dispatcher reused
-its own program. A new dispatcher with the same options compiled `energy` again, because the key had changed, and XLA
-still wrote that module to the `process` directory, because it still used the flags it read at initialization. The eager
-dispatch cache of a session does not read the variable at all on a hit, and
-[`Session::clear_cache`](../api/ryft_xla/sessions/struct.Session.html#method.clear_cache) empties it along with the
-compilation cache.
+Ryft reads the environment again when it builds a compilation key. It sorts the flags and filters out settings such as
+`--xla_dump_to` that leave generated code unchanged. Changing a flag such as `--xla_cpu_enable_fast_math` after XLA
+initializes can therefore cause a cache miss even while XLA continues to use its initial settings. A hit in a `jit`
+dispatcher or in the eager dispatch cache skips compilation key construction altogether.
 
-To change a compiler option while the process runs, use an override in the options of a session or function. To change
-`XLA_FLAGS`, start a new process.
+[`Session::clear_cache`](../api/ryft_xla/sessions/struct.Session.html#method.clear_cache) clears the session's eager
+dispatch cache and in-memory compilation cache. A dispatcher that you keep can still reuse its own specializations.
 
 ## Further Examples
 

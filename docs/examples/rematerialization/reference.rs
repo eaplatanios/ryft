@@ -53,6 +53,7 @@ fn report<P: Clone + ResidualPolicy<ArrayType>>(
     let gradient =
         differentiate_at(inputs()?).gradient(|inputs| function.call(inputs))?;
     assert_eq!(&gradient, expected);
+
     Ok(())
 }
 

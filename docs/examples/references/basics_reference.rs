@@ -28,6 +28,20 @@ fn main() -> Result<(), ProgramError> {
     println!("view read: {}", middle.read()?);
     println!("counts read: {}", counts.read()?);
 
+    // Try writing three elements through the two-element view. Check
+    // that the rejected write leaves the last count unchanged.
+    let replacement =
+        ArrayIrValue::Array(Array::vector(vec![5.0f32, 6.0, 7.0])?);
+    let error = middle.write(&replacement).expect_err("wrong view length");
+    println!("write error: {error}");
+    let unchanged = counts.read()?;
+    println!("after rejected write: {unchanged}");
+
+    // Widen the view to include the last count and retry the same write.
+    let tail = counts.at(&index![1..4]).view()?;
+    tail.write(&replacement)?;
+    println!("wider view: {}", tail.read()?);
+
     // Freeze the reference to take its final contents. A clone of the
     // handle names the same allocation, so it cannot be read afterward.
     let alias = counts.clone();
@@ -40,7 +54,10 @@ fn main() -> Result<(), ProgramError> {
     // stored value and leave this array unchanged.
     println!("zeros: {zeros}");
 
-    let expected = Array::vector(vec![1.0f32, 5.0, 6.0, 0.0])?;
+    // Check that only the successful write changed the last count.
+    let before = Array::vector(vec![1.0f32, 5.0, 6.0, 0.0])?;
+    assert_eq!(unchanged, ArrayIrValue::Array(before));
+    let expected = Array::vector(vec![1.0f32, 5.0, 6.0, 7.0])?;
     assert_eq!(last, ArrayIrValue::Array(expected));
 
     Ok(())

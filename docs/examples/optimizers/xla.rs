@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // for this point. The state lives on the same device as the point.
     let optimizer = Adam::new(0.1);
     let mut state = optimizer.initialize(&point)?;
+
     for step in 1..=200 {
         // Compute the gradients of the loss at the current point.
         let (_, gradients) = differentiate_at(point.clone())
@@ -46,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         point = point.apply_updates(updates)?;
         state = next_state;
 
+        // Follow the point as it passes the target and returns to it.
         if [1, 2, 50, 100, 200].contains(&step) {
             let coordinates = point.coordinates()?;
             println!("step {step:>3}: point = {coordinates:.4?}");

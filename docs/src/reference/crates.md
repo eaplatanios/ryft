@@ -9,9 +9,10 @@ README, the chapters of this guide that use it and its [API reference](api-refer
 ## Start with `ryft`
 
 Most programs need one dependency, the `ryft` crate. It always includes `ryft-core`, `ryft-macros` and `ryft-kernels`
-and re-exports the APIs of the first two at its root. Its features add the other libraries, each under a module of
-its own. The programs in this guide import everything through `ryft`, with the dependency entries that
-[Installation](../getting-started/installation.md#which-code-the-dependency-entries-install) explains.
+and re-exports the APIs of the first two at its root. Use `ryft::Array` for the built-in array and enable `xla` to use
+`ryft::xla::Session` through the same dependency.
+[Installation](../getting-started/installation.md#which-code-the-dependency-entries-install) explains the dependency
+entries.
 
 | Feature of `ryft` | What it adds | Where the reader finds it |
 |---|---|---|
@@ -27,10 +28,13 @@ its own. The programs in this guide import everything through `ryft`, with the d
 | `mosaic` | `xla` and `ryft-mosaic` | `ryft::mosaic` |
 | `triton` | `ryft-triton` | `ryft::triton` |
 
-`ryft` does not re-export `ryft-models` or `ryft-xla-sys`. A program that uses a model depends on `ryft-models`
-directly, as [Models](../training/models.md) does. The
-[feature flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) of the root README describe each
-feature in more detail, and [Platform Support](platform-support.md) records which platform features have been run.
+`ryft` does not re-export `ryft-models` or `ryft-xla-sys`. [Models](../training/models.md) adds `ryft-models` directly
+to import `ryft_models::Inkling2Decoder`. You can also depend directly on a crate that `ryft` re-exports. [Training a
+Network on XOR](../training/xor.md) imports `ryft_optimizers::Adam` this way and leaves the `optimizers` feature of
+`ryft` disabled.
+
+The [feature flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) of the root README describe
+each feature in more detail, and [Platform Support](platform-support.md) records which platform features have been run.
 
 ## Libraries
 

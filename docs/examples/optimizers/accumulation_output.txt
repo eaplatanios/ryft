@@ -4,3 +4,4 @@ batch 1
 batch 2
   gradient = [-8.0, -6.0], update = [0.1000, 0.1000]
   accumulated = [0.0, 0.0], first moments = [-0.6, -0.4]
+weighted first moments = [-0.4444, -0.2444]

@@ -32,15 +32,16 @@ The program needs only `ryft`, without XLA:
 {{#include ../../examples/backend/signal.rs:main}}
 ```
 
-`cargo run` prints:
+In the output of `cargo run`, compare the scalar `f32[]` after summing over axis 0 with the vector `f32[3]` after
+summing over no axes.
 
 ```text
 {{#include ../../examples/backend/signal_output.txt}}
 ```
 
-Both backends compute an energy of 13 for the samples $(-2, 0, 3)$. `energy` asked the new backend for two
-operations, a multiplication and a sum. The backend then refused to compute a maximum, and the program caught the
-error instead of panicking. The assertions check the energy and the kind of error.
+Both backends compute an energy of 13 for the samples $(-2, 0, 3)$. `energy` asks the new backend for two operations, a
+multiplication and a sum. The next sum preserves the three samples. The backend then refuses to compute a maximum, and
+the program checks the kind of error.
 
 A backend consists of three parts, and the program defines one in each region:
 
@@ -104,11 +105,20 @@ accepts the inputs and returns `f32[3]`, and the match computes $(4, 0, 9)$. `su
 `ReduceOperation` over axis 0, the type rule returns `f32[]`, and the match computes 13. Each successful bind
 increments the shared count, which is why the program prints 2.
 
-The type rules run before the match, so `bind` computes only for inputs that Ryft has already checked. The match
-then decides what the backend implements. `ReduceOperation` describes sums, products, means, maxima and other
-reductions, and this backend implements only the sum. `samples.max(&[0])` therefore compiles, because the family
-accepts `ReduceOperation`, and fails when it runs, with the `ProgramError::UnsupportedOperation` that the last arm
-returns.
+### Checking a Backend Against Its Type Rules
+
+Now sum the original samples over no axes. No dimension disappears, so the type rule returns `f32[3]` and the backend
+must preserve all three samples. A backend that always sums the whole vector would store just `[1.0]` under that type.
+Type inference checks the inputs and predicts the output type. Only the backend knows how many samples it actually
+stored.
+
+Calling `samples.sum(&[])` would return the input without reaching the backend. The program therefore passes a
+`ReduceOperation` directly to `context.bind`. The count reaches 3. The assertions compare the output type with the input
+type, the inferred element count with the stored length and the samples with the original values.
+
+`ReduceOperation` also describes products, means, maxima and other reductions. The family accepts `ReduceOperation`, so
+`samples.max(&[0])` compiles. The match in `bind` implements only the sum, so the call fails when it runs with the
+`ProgramError::UnsupportedOperation` that the last arm returns.
 
 ## Replaying a Program
 
@@ -118,6 +128,8 @@ The derived operation family also lets Ryft record a function as a program over 
 ```rust
 {{#include ../../examples/backend/replay.rs:main}}
 ```
+
+Compare the count immediately after tracing with the count after replay on the second signal.
 
 ```text
 {{#include ../../examples/backend/replay_output.txt}}
@@ -140,10 +152,10 @@ squashes the samples into the range from −1 to 1 before computing the energy:
 The program no longer compiles. The compiler reports one error, `E0277`, which says that the trait bound
 `SignalOperation: From<TanhOperation<ArrayType>>` is not satisfied. Its notes add that this bound is required for
 `Signal` to implement `ryft::Tanh<ArrayType>`, and that `squashed_energy` requires `Tanh`. Ryft implements `Tanh` for
-`Signal` only when its operation family accepts `TanhOperation`. To add it, add a variant
-`Tanh(TanhOperation<ArrayType>)` to `SignalOperation` and a match arm in `bind` that applies `f32::tanh` to every
-sample. With that change, the squashed energy of $(-2, 0, 3)$ is `1.9194832`, which is
-$\tanh(-2)^2 + \tanh(0)^2 + \tanh(3)^2$.
+`Signal` only when its operation family accepts `TanhOperation`. Import `ryft::TanhOperation`, add the variant
+`Tanh(TanhOperation<ArrayType>)` to `SignalOperation` and add a match arm before the catch-all arm of `bind`. For
+`SignalOperation::Tanh(_)`, use `inputs[0].samples.iter().map(|x| x.tanh()).collect()` as the arm's expression. The
+squashed energy of $(-2, 0, 3)$ is `1.9194832`, which is $\tanh(-2)^2 + \tanh(0)^2 + \tanh(3)^2$.
 
 The two rejections in this chapter differ in when they happen. A capability whose operation the family lacks is
 missing at compile time, so a generic function that needs it does not compile for the backend. An operation the

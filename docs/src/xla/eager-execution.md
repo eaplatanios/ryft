@@ -1,8 +1,8 @@
 # Eager Execution
 
-An XLA array runs each operation as soon as your program applies it. Nothing has to be traced or compiled by hand, so
-code that works on reference arrays works on XLA arrays too, and the [XOR tutorial](../training/xor.md) trains its model
-this way. Under the surface, every operation is still a compiled XLA program.
+An XLA array dispatches each operation as your program reaches it. You can train a model this way, as the [XOR
+tutorial](../training/xor.md) does, without tracing or compiling a function yourself. The session compiles individual
+operations such as multiplication and summation for the device.
 
 This chapter measures what that costs. You will call the same function eagerly and as a compiled function, count the
 programs that each mode compiles and reuses, and separate the cost of the first call from the cost of every later one.
@@ -43,9 +43,10 @@ The timings go to standard error, because they differ from run to run. The secti
 a _program_ (a list of operations over typed values) that holds only that operation, compiles it for the devices of the
 inputs, and runs it. The first eager call therefore compiles two programs, which is the first line of the output.
 
-Each call returns as soon as its work is queued on the device. The program calls `session.synchronize()` to wait for
-that work, which is why it can report the time the device took to complete it separately from the time the call took to
-return.
+The sum can consume the output of the multiplication while that array is still pending. The host can also receive the
+result of the sum before its value is ready. The program calls
+[`session.synchronize()`](../api/ryft_xla/sessions/struct.Session.html#method.synchronize) to wait for the work already
+registered with this session, including transfers.
 
 ### The Eager Dispatch Cache
 
@@ -55,7 +56,7 @@ that the operation is lowered for. A hit runs the cached program directly, witho
 100 calls, the two programs were compiled once and found 198 times, two per call after the first.
 
 The 512-sample signal has another input type, so both of its operations miss the cache and compile again, and the counts
-rise to 4 misses and 4 compilations. A function that sees many shapes compiles a pair of programs for each of them.
+rise to 4 misses and 4 compilations. Each new signal length in this example costs another pair of programs.
 [`Session::eager_dispatch_statistics`](../api/ryft_xla/sessions/struct.Session.html#method.eager_dispatch_statistics)
 returns the counts, and a miss count that keeps growing in a loop is the sign of that problem.
 
@@ -77,30 +78,26 @@ loop. Both modes return the same energy here, $1024 \times 0.5^2 = 256$.
 
 ## First Calls and Later Calls
 
-On the first call, a mode pays for compilation. On later calls, it pays only for dispatch and for the device work. The
-program prints the first call and the mean of the 99 later calls, each as the time to return (dispatch) plus the time
-the device took after that (completion). It never copies a result to the host inside the timed calls, so the transfer
-back is not part of either number.
+The program prints the first call separately because it includes compilation. It averages the remaining 99 calls. Each
+pair of times measures two intervals on the host.
 
-One run on an Apple M5 Max, on the CPU platform, with a debug build and a vector of 1,024 `F32` samples, printed the
-following, with dispatch first and completion second. The setup line covers creating the session and placing the
-samples. Other programs were building on the machine at the time.
+- **Dispatch** runs from the start of the call until it returns. This can include device work that finishes before the
+  host regains control.
+- **Host wait** measures how much longer the host spends in `session.synchronize()`. This includes the cost of
+  synchronization itself. A short wait can mean the device finished most of the work during dispatch.
 
-```text
-setup: 4.8ms
-eager: first call 40.6ms + 65.0µs, later calls 77.4µs + 39.2µs
-compiled: first call 21.1ms + 76.1µs, later calls 107.0µs + 130.1µs
-```
+Add the two times to estimate how long the host waited for a complete call. Neither interval isolates device execution
+time. The program waits for the initial upload before timing eager calls and for the shorter signal before timing
+compiled calls. It stops the clock before dropping the output. Only the final correctness check copies results to the
+host.
 
-The first calls differ in a way that held in every run. The first eager call compiled two programs, and the first
-compiled call compiled one after tracing and lowering the function. In eight runs, the first eager call took between 35
-and 48 ms and the first compiled call between 14 and 23 ms, apart from one run whose first eager call took 180 ms.
+In one debug run on the CPU on macOS arm64, the first eager dispatch took 23.5 ms and the first compiled dispatch took
+9.7 ms. For the next 99 calls, eager dispatch averaged 39.9 µs and the remaining host wait averaged 1.9 µs. The
+corresponding times for the compiled function were 31.5 µs and 3.6 µs. The longer wait still gave a shorter total of
+35.1 µs per compiled call versus 41.8 µs per eager call.
 
-The later calls do not show a reliable difference for this function. The compiled function dispatches one program per
-call and the eager function two, but with only two small operations, the noise of a busy machine was larger than that
-difference, and in some runs the compiled calls were the slower ones. Each eager operation pays for its own dispatch, so
-a larger step makes more eager dispatches per call, but this guide measured neither a larger step nor a release build.
-Measure your own step, with warm-up calls excluded, before you choose a mode for speed.
+These measurements used 1,024 `F32` samples while other programs were building. Measure your own step in a release
+build, excluding warmup, before choosing a mode for speed.
 
 ## Choosing a Mode
 
@@ -109,8 +106,16 @@ with the same input types, such as a training step. A compiled call dispatches o
 and compiling gives XLA the whole function to optimize. A generic function such as `energy` runs in both modes, so you
 can check it eagerly before you compile it.
 
-When input shapes change on every call, neither mode reuses its programs, and both keep compiling. Pad the inputs to a
-few shapes, or let a compiled function do it with
+How many misses would you expect if the shape changed on every call? In the compiled loop, replace `for _ in 0..100`
+with `for length in [1024, 512, 1024, 512]`. Start the loop body with
+`let samples = Array::vector(vec![0.5f32; length])?;` and
+`let samples = session.place(samples, PlacementOptions::default())?;`. Change the label to
+`"compiled, after 4 calls: {} misses, {} hits"`. Compare the counts only, since the new uploads can overlap the timed
+calls.
+
+The dispatcher misses twice and hits twice. Both versions fit in its cache. Run again with `[1024, 1025, 1026, 1027]`.
+Now each shape is new, so all four calls miss. If this happens in your application, pad the inputs to a few shapes, or
+let a compiled function do it with
 [`CompilationOptions::with_input_extent_bucketing`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_input_extent_bucketing).
 
 ## Further Examples

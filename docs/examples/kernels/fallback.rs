@@ -11,6 +11,8 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Specialize the kernel for five samples. All three traces use this
+    // input type so that only the derivative rule changes.
     let signal = ArrayType::new_static(DataType::F32, [5]);
     let definition = square_samples::definition(&signal)?;
 

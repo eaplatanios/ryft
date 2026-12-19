@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use proc_macro2::{Span, TokenStream};
@@ -54,8 +55,8 @@ pub(crate) struct ParameterizedCodeGenerator {
     /// exactly one type parameter in the input's [`syn::Generics`] to have a `Parameter` bound.
     parameter_type: syn::Ident,
 
-    /// Type parameters explicitly bounded by `Parameterized<P>`, in declaration order.
-    structures: Vec<syn::Ident>,
+    /// Type parameters bounded by `Parameterized<P>` and their optional `Family` equalities.
+    structures: BTreeMap<syn::Ident, Option<syn::Type>>,
 
     /// [`syn::Generics`] from the [`syn::DeriveInput`] with the bounds added by [`Self::extract_generics`].
     /// Non-parameter fields need [`Clone`] for the generated `parameter_structure` function. Parameter fields need
@@ -82,7 +83,7 @@ impl Default for ParameterizedCodeGenerator {
             macro_parameter_type: DEFAULT_MACRO_PARAMETER_TYPE.into(),
             macro_iterator_type: DEFAULT_MACRO_ITERATOR_TYPE.into(),
             parameter_type: DEFAULT_PARAMETER_TYPE.into(),
-            structures: Vec::new(),
+            structures: BTreeMap::new(),
             generics: syn::Generics::default(),
             data: Data::Struct(StructData { ident: Symbol::new("Data").into(), fields: Vec::new(), kind: Kind::Unit }),
             errors: Vec::new(),
@@ -278,8 +279,8 @@ impl ParameterizedCodeGenerator {
 
         // A derive sees the spelling of a bound before name resolution. Accept the unqualified trait or the
         // configured crate path, both inline and in a `where` clause.
-        let mut bounded_by = |name: &str, leaf: Option<&syn::Ident>| {
-            let mut parameters = Vec::new();
+        let bounded_by = |name: &str, leaf: Option<&syn::Ident>| {
+            let mut parameters = BTreeMap::new();
             for parameter in generics.type_params() {
                 let predicates = generics.where_clause.iter().flat_map(|clause| &clause.predicates);
                 let bounds = predicates.filter_map(|predicate| match predicate {
@@ -289,7 +290,6 @@ impl ParameterizedCodeGenerator {
                     _ => None,
                 });
 
-                let mut matched = false;
                 for bound in parameter.bounds.iter().chain(bounds.flatten()) {
                     let syn::TypeParamBound::Trait(bound) = bound else { continue };
                     let mut path = bound.path.segments.iter();
@@ -305,26 +305,17 @@ impl ParameterizedCodeGenerator {
                             continue;
                         }
 
-                        // The generated family needs to infer each nested family independently.
+                        let family = parameters.entry(parameter.ident.clone()).or_insert(None);
                         for argument in arguments {
                             if let syn::GenericArgument::AssocType(binding) = argument
                                 && binding.ident == "Family"
                             {
-                                self.add_error(
-                                    binding,
-                                    "move the `Family` constraint to the `impl` or function that requires it",
-                                );
+                                *family = Some(binding.ty.clone());
                             }
                         }
-                    } else if !segment.arguments.is_none() {
-                        continue;
+                    } else if segment.arguments.is_none() {
+                        parameters.insert(parameter.ident.clone(), None);
                     }
-
-                    matched = true;
-                }
-
-                if matched {
-                    parameters.push(parameter.ident.clone());
                 }
             }
 
@@ -343,7 +334,7 @@ impl ParameterizedCodeGenerator {
                 substituted for the custom ryft `crate` provided, if one was provided using the \
                 `#[ryft(crate = ...)]` attribute",
             );
-        } else if let Some(parameter_type) = parameter_types.into_iter().next() {
+        } else if let Some(parameter_type) = parameter_types.into_keys().next() {
             self.structures = bounded_by("Parameterized", Some(&parameter_type));
             self.parameter_type = parameter_type;
         } else {
@@ -414,7 +405,7 @@ impl ParameterizedCodeGenerator {
 
             // Check if the field is a parameter field and perform validation checks, if necessary.
             let references_parameter = field_ty.references_ident(&generator.parameter_type)
-                || generator.structures.iter().any(|structure| field_ty.references_ident(structure));
+                || generator.structures.keys().any(|structure| field_ty.references_ident(structure));
             let kind = if !references_parameter {
                 FieldKind::Metadata
             } else if let syn::Type::Tuple(tuple) = &field_ty {
@@ -536,7 +527,7 @@ impl ParameterizedCodeGenerator {
                     // Nested structures already have a `Parameterized<P>` bound. Leave their projections to
                     // the compiler, including inside containers such as `Vec<S>`. Keep an explicit bound for
                     // `P` itself so the iterator lifetimes for `Option<P>` resolve correctly.
-                    if generator.structures.iter().any(|structure| ty.references_ident(structure)) {
+                    if generator.structures.keys().any(|structure| ty.references_ident(structure)) {
                         return;
                     }
 
@@ -549,6 +540,25 @@ impl ParameterizedCodeGenerator {
                     ));
                 }
             }
+        }
+
+        // With `S: Parameterized<P, Family = F>`, the compiler needs the equalities in both directions
+        // to normalize `S::ParameterStructure` when mapping to and from placeholders.
+        let ryft = &self.ryft_crate;
+        let leaf = &self.parameter_type;
+        for (name, family) in &self.structures {
+            let Some(family) = family else { continue };
+            let predicates = &mut generics.make_where_clause().predicates;
+            predicates.push(syn::parse_quote!(
+                #family: #ryft::ParameterizedFamily<#leaf, To = #name>
+                    + #ryft::ParameterizedFamily<#ryft::Placeholder, To: ::std::clone::Clone>
+            ));
+            predicates.push(syn::parse_quote!(
+                #name: #ryft::Parameterized<
+                    #leaf,
+                    ParameterStructure = <#family as #ryft::ParameterizedFamily<#ryft::Placeholder>>::To,
+                >
+            ));
         }
 
         // Go over all `Fields` in the underlying `Data` (including fields that may be nested inside `Variant`s),
@@ -687,9 +697,9 @@ impl ParameterizedCodeGenerator {
             })
     }
 
-    /// With only `P: Parameter`, the placeholder structure identifies the family. With `S: Parameterized<P>`,
-    /// the family must retain `S::Family` to map its leaves to another type. For example, `State<P, S>`
-    /// belongs to `__Family<(S::Family,)>`, which maps `T` to `State<T, S::To<T>>`.
+    /// The placeholder structure identifies the family unless a nested family must be inferred. For example,
+    /// with `S: Parameterized<P>`, `State<P, S>` belongs to `__Family<(S::Family,)>`, which maps `T` to
+    /// `State<T, S::To<T>>`. With `S: Parameterized<P, Family = F>`, the declaration already identifies `F`.
     fn generate_family(&self, visibility: &syn::Visibility) -> (TokenStream, TokenStream) {
         let ryft = &self.ryft_crate;
         let leaf = &self.macro_parameter_type;
@@ -707,9 +717,10 @@ impl ParameterizedCodeGenerator {
         let mut declaration = TokenStream::new();
         let mut family = quote!(#structure);
         let mut target = family.clone();
-        if !self.structures.is_empty() {
+        if self.structures.values().any(Option::is_none) {
             // Place the marker inside the derive's anonymous constant. Preserve metadata and const generics
-            // unchanged, and use a distinct family argument for each parameterized structure.
+            // unchanged. Only inferred families need a fresh argument. Explicit families are already
+            // determined by the other generic arguments or by the declaration itself.
             let mut members = Vec::new();
             let mut families = Vec::new();
             for parameter in &self.generics.params {
@@ -721,18 +732,25 @@ impl ParameterizedCodeGenerator {
                     }
                     syn::GenericParam::Type(ty) if ty.ident != self.parameter_type => {
                         let name = &ty.ident;
-                        if self.structures.contains(name) {
-                            let nested = format_ident!("__{}Family", name);
-                            implementation.params.push(syn::parse_quote!(#nested));
-                            let predicates = &mut implementation.make_where_clause().predicates;
-                            predicates.push(syn::parse_quote!(#nested: #ryft::ParameterizedFamily<#leaf, To = #name>
-                                + #ryft::ParameterizedFamily<#ryft::Placeholder>));
-                            predicates.push(syn::parse_quote!(#name: #ryft::Parameterized<#leaf, Family = #nested>));
-                            members.push(quote!(<#name as #ryft::Parameterized<#parameter_type>>::Family));
-                            families.push(quote!(#nested));
-                        } else {
-                            members.push(quote!(#name));
-                            families.push(quote!(#name));
+                        match self.structures.get(name) {
+                            Some(Some(_)) => continue,
+                            Some(None) => {
+                                let nested = format_ident!("__{}Family", name);
+                                implementation.params.push(syn::parse_quote!(#nested));
+                                let predicates = &mut implementation.make_where_clause().predicates;
+                                predicates.push(syn::parse_quote!(
+                                    #nested: #ryft::ParameterizedFamily<#leaf, To = #name>
+                                        + #ryft::ParameterizedFamily<#ryft::Placeholder>
+                                ));
+                                predicates
+                                    .push(syn::parse_quote!(#name: #ryft::Parameterized<#leaf, Family = #nested>));
+                                members.push(quote!(<#name as #ryft::Parameterized<#parameter_type>>::Family));
+                                families.push(quote!(#nested));
+                            }
+                            None => {
+                                members.push(quote!(#name));
+                                families.push(quote!(#name));
+                            }
                         }
                     }
                     _ => {}
@@ -1494,14 +1512,19 @@ impl ParameterizedCodeGenerator {
                 }
                 syn::GenericParam::Type(type_param) => {
                     let ident = &type_param.ident;
-                    if !self.structures.contains(ident) {
-                        quote!(#ident)
-                    } else if families {
-                        let family = format_ident!("__{}Family", ident);
-                        quote!(<#family as #ryft::ParameterizedFamily<#ryft::Placeholder>>::To)
-                    } else {
-                        quote!(<#ident as #ryft::Parameterized<#parameter_type>>::ParameterStructure)
-                    }
+                    let family = match self.structures.get(ident) {
+                        None => return quote!(#ident),
+                        Some(Some(family)) => {
+                            let mut family = family.clone();
+                            family.replace_ident(parameter_type, &ryft.with_segment(Symbol::new("Placeholder").into()));
+                            quote!(#family)
+                        }
+                        Some(None) if families => format_ident!("__{}Family", ident).into_token_stream(),
+                        Some(None) => {
+                            return quote!(<#ident as #ryft::Parameterized<#parameter_type>>::ParameterStructure);
+                        }
+                    };
+                    quote!(<#family as #ryft::ParameterizedFamily<#ryft::Placeholder>>::To)
                 }
                 syn::GenericParam::Const(const_param) => {
                     let ident = &const_param.ident;
@@ -1790,15 +1813,16 @@ mod tests {
         .expect("failed to parse derive input");
         generator.extract_parameter_type(&input);
         assert_eq!(generator.parameter_type.to_string(), "P");
-        assert_eq!(generator.structures, ["U"]);
+        assert_eq!(generator.structures.get(&syn::parse_quote!(U)), Some(&None));
         assert!(generator.errors.is_empty());
 
-        // A family equality on the declaration would constrain every replacement of the leaf type.
+        // A later declaration of the same bound must preserve the explicit family.
         let input = syn::parse_quote! {
-            struct Pinned<P: Parameter, S: Parameterized<P, Family = F>, F>(P, S, PhantomData<F>);
+            struct Pinned<P: Parameter, S: Parameterized<P, Family = F>, F>(P, S) where S: Parameterized<P>;
         };
         generator.extract_parameter_type(&input);
-        assert!(generator.errors.pop().unwrap().to_string().contains("move the `Family` constraint"));
+        assert_eq!(generator.structures[&syn::parse_quote!(S)], Some(syn::parse_quote!(F)));
+        assert!(generator.errors.is_empty());
 
         // Test extracting the parameter type when there is none.
         let input = syn::parse2(quote! {

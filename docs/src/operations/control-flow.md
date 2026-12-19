@@ -1,11 +1,13 @@
 # Control Flow
 
-A Rust `if` or `while` decides with a Rust `bool`. When Ryft differentiates, batches or compiles a function, it runs the
-function with _tracers_, stand-ins for arrays that record each operation into a _program_ instead of holding values, so
-the function cannot read a Boolean from an array and branch on it in Rust. The control flow operations make that
-decision in Ryft instead. This chapter compares `condition` and `select` on a piecewise function, then runs a `while`
-loop and a `scan`, differentiates and batches each one, and reproduces the case that Ryft rejects. It assumes that you
-have read [Differentiation](../differentiation/differentiation.md) and [Batching](../batching/batching.md).
+How do you take the square root only when an array value exceeds 1? A Rust `if` needs a Rust `bool`. A Ryft function may
+receive a _tracer_, a value that stands for an array during differentiation, batching or compilation. The tracer can
+carry a Boolean array through a computation even when Rust cannot read the Boolean.
+
+Compare `condition` and `select` on a piecewise function, then use `r#while` to estimate a square root and `scan` to
+grow a balance. You will see how batching changes which branches run and why a loop may need an iteration bound for
+reverse mode. This chapter assumes you have read [Differentiation](../differentiation/differentiation.md) and
+[Batching](../batching/batching.md).
 
 ## Branches
 
@@ -55,7 +57,8 @@ each result back to the host to print it.
 
 </div>
 
-Both programs print:
+Compare the gradients at $-4$. Both programs compute the right value with all three functions, but only the unguarded
+`select` gives a NaN gradient.
 
 ```text
 {{#include ../../examples/control_flow/branches_output.txt}}
@@ -69,10 +72,10 @@ return the same structure of array types. When the call runs, only the branch th
 Differentiation follows the same branch, so the gradient at $-4$ is the slope of the line and the gradient at $4$ is
 $1 / (2 \sqrt{4})$.
 
-A branch whose output does not depend on its input currently breaks this gradient. If the false branch returns
-`x.zero_like()` instead of the tangent line, the eager gradient on the reference backend fails with a `MalformedProgram`
-error which says that linearization produced a known tangent output. This page has not checked the XLA backend for
-it.
+Try making the false branch constant in the Reference program. In `extended_sqrt`, replace `|x| tangent_line(&x)` with
+`|x| ryft::ZeroLike::zero_like(&x)`. The eager gradient currently fails with a `MalformedProgram` error saying that
+linearization produced a known tangent output. Restore `|x| tangent_line(&x)` to run the remaining comparisons. This
+guide has not checked that failure on XLA.
 
 The branch functions receive tracers, so `extended_sqrt` names two bounds. `V: ArrayOperations + Condition` lets the
 function compare and branch on its input, and the bound on `Tracer<NestedTracingContext<V::Domain>>` lets the branches
@@ -93,11 +96,19 @@ operation that is undefined where `select` does not use its result.
 
 ### Batching a Condition
 
-`batch` maps `extended_sqrt` over both elements, so the predicate has one value per batch item. A single branch can no
-longer serve every item. Ryft then evaluates both branches for every item and selects each item's result, as `select`
-does. In this program the values and the gradients stay correct, but a branch that is expensive, or undefined for inputs
-that it does not handle, now runs on those inputs as well. [Batching Rules and
-Limits](../batching/batching-rules-and-limits.md) covers the batching rules of control flow.
+The program batches both the scalar function and its gradient. The predicate has one value per item, so Ryft evaluates
+both branches across the batch and selects each item's output. The result for $-4$ includes the derivative of the
+tangent line, $0.5$. With a single predicate shared by every item, Ryft runs one branch on the whole batch.
+
+Why does a mapped `condition` give the expected gradient when the unguarded `select` gives NaN? In the program above,
+`batch` maps the already defined scalar gradient, which chooses the derivative of the selected branch. You can also
+differentiate a batched condition. In that order, Ryft [stops gradients](../api/ryft/struct.ConditionOperation.html)
+through the inputs of the inactive branch for each item. A plain `select` receives two already computed arrays and has
+no branches to protect.
+
+The inactive branch still computes its primal values. It can waste work or fail on inputs that never select it.
+[Batching Rules and Limits](../batching/batching-rules-and-limits.md) shows why Ryft rejects effects such as printing in
+these branches.
 
 ## Loops
 
@@ -106,8 +117,10 @@ on the data. [`scan`](../api/ryft/fn.scan.html) runs its body once for each slic
 its number of iterations is known from the shape. The `while` keyword is reserved in Rust, so the function is called
 `r#while`.
 
-The first loop computes $\sqrt{a}$ with Newton's method, which replaces an estimate $y$ with $(y + a / y) / 2$ until
-$|y^2 - a| < 10^{-5}$. The second loop grows a balance of 100 by the rates $0.1$, $0.2$ and $-0.1$ in turn.
+The first loop estimates $\sqrt{a}$ for an `F32` scalar between 1 and 100. Newton's method starts at $y = a$ and
+replaces $y$ with $(y + a / y) / 2$. Stop when $|y^2 - a| \le 10^{-5}a$ or after 20 updates. The program checks the
+residual $|y^2 - a|$ after the loop. The second loop grows a balance of 100 by the rates $0.1$, $0.2$ and $-0.1$ in
+turn.
 
 <div class="tabs" data-tabs-key="backend">
 
@@ -133,8 +146,8 @@ $|y^2 - a| < 10^{-5}$. The second loop grows a balance of 100 by the rates $0.1$
 {{#include ../../generated/control-flow-loops-xla.toml}}
 ```
 
-The `newton_sqrt` and `compound` functions are the same as in the reference program. The `main` function places the
-inputs on a device and compiles the gradient with `jit` where the reference program traces it.
+The XLA program uses the same `newton_sqrt` and `compound` functions. It places the inputs on a device and compiles the
+bounded Newton gradient with `jit`.
 
 ```rust
 {{#include ../../examples/control_flow/loops_xla.rs:imports}}
@@ -148,7 +161,8 @@ inputs on a device and compiles the gradient with `jit` where the reference prog
 
 </div>
 
-Both programs print:
+Look for three estimates in `batched roots`. Both programs then try tracing the gradient without an iteration bound,
+print the expected error and retry with the bound restored.
 
 ```text
 {{#include ../../examples/control_flow/loops_output.txt}}
@@ -156,30 +170,37 @@ Both programs print:
 
 ### A Loop That Stops on a Condition
 
-The state of the Newton loop is the pair `(a, y)`, and both functions receive it as tracers. Ryft traces the condition
-and the body once, not once per iteration, and the loop then runs until the condition returns false. The result
-$1.4142157$ is within $3 \cdot 10^{-6}$ of $\sqrt{2} \approx 1.4142136$.
+The state is the pair `(a, y)`. Ryft traces the condition and the body once, passing both values as tracers. At
+execution time the loop tests the condition before each update and respects the iteration bound. For $a = 2$, the
+estimate after three steps is $1.4142157$, within $3 \cdot 10^{-6}$ of $\sqrt{2} \approx 1.4142136$.
 
-When the loop runs eagerly, differentiation follows the iterations that actually ran, on both backends. The gradient
-$0.35356596$ is the derivative of the final estimate, which is close to $1 / (2 \sqrt{2}) \approx 0.35355$.
+Why scale the tolerance by $a$? With an absolute tolerance of $10^{-5}$, the estimate for 73 on the reference backend
+settles at `8.544004`. Another update produces the same `F32` value, yet the squared estimate still misses 73 by about
+$1.53 \cdot 10^{-5}$. Without a bound the loop would run forever. The scaled tolerance allows an error of $0.00073$
+here.
 
-Batching the loop over $[1, 2, 9]$ gives every batch item its own predicate. The loop runs while any item has not
-converged, and an item that has converged keeps its state. The input 1 starts at its own square root and keeps it.
+Batching over $[1, 2, 73]$ gives each item its own predicate. The first item starts at its root. The second stops
+changing after three updates and the last after six. An item that converges keeps its estimate while the other items
+continue. A single item that never converges would keep the whole batch running until the bound.
+
+Try changing `with_iteration_bound(20)` to `with_iteration_bound(5)`. The first two estimates still pass. The estimate
+for 73 is about 8.55323, so the residual is about 0.158 and the check for the last item fails. Restore the bound of 20
+to finish the example.
+
+In eager execution, differentiation follows the iterations that actually ran. The gradient $0.35356596$ is the
+derivative of the final estimate at $a = 2$. It is close to $1 / (2 \sqrt{2}) \approx 0.35355$.
 
 ### Reverse Mode in a Traced Loop
 
-The reference program traces the gradient with [`trace`](../api/ryft/fn.trace.html), and the XLA program compiles it
-with `jit`. Both fail with the error on the fourth line of the output, and the programs print only its first clause. The
-full message goes on to say that reverse mode through a traced `while` loop is not supported, that eager differentiation
-runs the loop on concrete values, and that a loop built with `with_iteration_bound` stages a scan that reverse mode can
-handle.
+The reference program calls [`trace`](../api/ryft/fn.trace.html) on a gradient with `WhileOptions::new()`, which removes
+the bound. The XLA dispatcher tries to trace the same gradient on its first call. Both attempts fail during tracing. The
+fourth line of the output gives the first clause of the error.
 
-Reverse mode has to run the loop backward, which needs values from every iteration. In a traced program, the number of
-iterations is not known until the program runs, so Ryft cannot decide how many values to store. An iteration bound fixes
-that number. The option [`with_iteration_bound`](../api/ryft/struct.WhileOptions.html#method.with_iteration_bound)
-limits the loop to at most 20 iterations, and both the traced and the compiled gradients then succeed. The bound is part
-of the loop's definition. A loop that reaches it stops even if its condition still holds, so choose a bound that the
-inputs you expect never reach.
+Reverse mode needs values from the forward iterations to run the loop backward. With no bound, Ryft cannot determine how
+much storage to reserve in the traced program.
+[`with_iteration_bound`](../api/ryft/struct.WhileOptions.html#method.with_iteration_bound) lets Ryft stage the backward
+pass as a scan. With the bound restored, the reference program interprets the traced gradient and XLA compiles and
+executes it. Both give `0.35357` to five decimal places.
 
 ### A Loop over Slices with `scan`
 
@@ -202,9 +223,9 @@ reference program checks that the traced gradient equals the eager one.
 
 | Operation | Decides with | What runs |
 |---|---|---|
-| `condition` | one Boolean | the selected branch, or both branches under batching |
+| `condition` | one Boolean | one branch for a shared predicate, both for a mapped predicate |
 | `select` | one Boolean per element | nothing, because both inputs exist already |
-| `r#while` | one Boolean per iteration | the body, until the condition is false |
+| `r#while` | one Boolean per iteration | the body until the condition is false or the bound is reached |
 | `scan` | the extent of the first axis | the body, once per slice |
 
 Reverse mode works through all four in an eager call. In a traced program, `r#while` also needs an iteration bound.

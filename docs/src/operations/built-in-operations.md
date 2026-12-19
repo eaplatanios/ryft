@@ -30,7 +30,8 @@ choice has its own dependency entries, a complete program for `src/main.rs` and 
 {{#include ../../examples/operations/reference.rs:main}}
 ```
 
-The program prints:
+Find the line for `matrix + x`. Each row gets the same vector. After `matrix + 1`, look for the error that names two
+incompatible shapes, then see how reshaping the vector fixes the addition.
 
 ```text
 {{#include ../../examples/operations/reference_output.txt}}
@@ -54,7 +55,8 @@ and copies every result back to the host to print it.
 {{#include ../../examples/operations/xla.rs:main}}
 ```
 
-The program prints:
+Find the `add` error after `matrix + 1`. XLA reports that the input types cannot broadcast. The next line shows the
+result after reshaping the vector into a column.
 
 ```text
 {{#include ../../examples/operations/xla_output.txt}}
@@ -125,10 +127,13 @@ types and `reduce_precision`.
 
 ## Broadcasting
 
-An operation with several inputs first broadcasts their shapes to a common shape, following the [NumPy broadcasting
-rules](https://numpy.org/doc/stable/user/basics.broadcasting.html). Ryft compares the shapes from the last dimension.
-Two extents match when they are equal or when one of them is 1, and a missing leading dimension counts as extent 1. The
-program shows three cases:
+Elementwise operations such as `add` and `mul` broadcast their inputs to a common shape, following the [NumPy
+broadcasting rules](https://numpy.org/doc/stable/user/basics.broadcasting.html). Ryft compares the shapes from the last
+dimension. Two extents match when they are equal or one is 1. A missing leading dimension counts as extent 1.
+
+Other operations have their own shape rules. [Concatenation](../arrays/indexing-and-manipulation.md#concatenation) joins
+arrays along one axis. A [dot product](dot-products-and-einsum.md) pairs the axes you specify and sums over the
+contracting axes. The three expressions below all use elementwise broadcasting.
 
 | Expression | Shapes | Result |
 |---|---|---|

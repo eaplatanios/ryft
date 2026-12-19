@@ -86,8 +86,9 @@ fn main() -> Result<(), Error> {
     println!("scales: {}", scales.copy_to_host()?);
     println!("dequantized: {}", dequantized.copy_to_host()?);
 
-    // Compare both with the original values. The first eight values come
-    // back exactly. The others keep the error of a 1-bit mantissa.
+    // Compare both with the original values. Block scaling recovers
+    // the first eight values exactly and keeps the relative error of
+    // the last four within the bound for a 1-bit mantissa.
     let error = max_relative_error(&narrowed, &values)?;
     let error = error.copy_to_host()?.elements::<f32>()?[0];
     println!("narrowed: error {error:.3e}");

@@ -3,4 +3,4 @@ step  50: loss = 0.0767
 step 100: loss = 0.0001
 step 150: loss = 0.0000
 predictions = [-1.000, 1.000, 1.000, -1.000]
-compiled 1 time, reused 199 times
+dispatch misses = 1, hits = 199

@@ -10,6 +10,8 @@ use ryft::xla::{Error, PlacementOptions, Platform, Session};
 /// Prints the bytes in use, the bytes that the allocator holds and the peak
 /// bytes in use on the first GPU of `session`.
 fn print_memory(session: &Session, step: &str) -> Result<(), Error> {
+    // Compare the bytes in use with the size of the allocator's pool
+    // when the plugin reports these statistics.
     if let Some((_, Some(statistics))) =
         session.device_memory_statistics()?.into_iter().next()
     {
@@ -19,6 +21,7 @@ fn print_memory(session: &Session, step: &str) -> Result<(), Error> {
         println!("{step}: in use = {in_use}, held = {held:?}");
         println!("{step}: peak in use = {peak:?}");
     }
+
     Ok(())
 }
 

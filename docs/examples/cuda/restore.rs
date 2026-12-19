@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let placement = PlacementOptions::to(Device::from_pjrt(&device)?);
     let input = session.place(samples, placement)?;
 
-    // Bind the image to the resident input and launch it once.
+    // Bind the image to the resident input and wait for one launch to finish.
     // SAFETY: The cubin comes from our own compilation of this kernel,
     // and `from_manifest` checked it against the verified definition, which
     // writes every output element and stays in bounds. Nothing else in this
@@ -39,8 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { CuTileBinding::new(&kernel, compiled, vec![input])? };
     let outputs = binding.submit()?.r#await()?;
 
-    // Copy the result to the host, which waits for the kernel to finish,
-    // and compare it with the interpreter.
+    // Copy the result to the host and release the binding before checking
+    // the squares against the interpreter.
     let squares = outputs[0].copy_to_host()?;
     binding.shutdown()?;
     assert_eq!(squares, expected);

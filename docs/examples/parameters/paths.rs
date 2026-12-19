@@ -7,6 +7,7 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create the two-layer XOR model whose fields we will visit.
     let (model, inputs, targets) = xor_problem()?;
 
     // List the leaves of the model. Each path starts at the whole model, `$`,

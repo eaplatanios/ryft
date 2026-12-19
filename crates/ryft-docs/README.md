@@ -1,18 +1,15 @@
-<h1 align="center">
-    Ryft Docs
-</h1>
+**Ryft Docs**
 
 ---
 
-<p align="center">
-  Checks, Builds, and Previews the Ryft Guide
-</p>
+*Check, Build, and Preview the Ryft Guide*
 
 ---
 
-`ryft-docs` builds the guide under `docs/` and checks that every program it shows is the program that was tested. It
-also checks the Rust blocks of the package READMEs that `docs/examples/cases.toml` registers. Use it before changing a
-chapter, an example or a registered README, and to preview the book under the `/ryft/` prefix it is deployed at.
+`ryft-docs` builds the [guide](../../docs/src/index.md), checks the examples registered in
+[`cases.toml`](../../docs/examples/cases.toml) and previews the site under its deployment prefix, `/ryft/`. Run an
+example check to test the Rust program. Run a book build to check that readers see the same source, dependency entries
+and expected output. The inventory also covers package README blocks and Cargo examples.
 
 Run every command from the repository root as `cargo run --locked -p ryft-docs -- <command>`. The tool depends on no
 Ryft crate and no native library, so building it takes a few seconds. It always checks the checkout it was built from.
@@ -57,24 +54,48 @@ Delete the work directory when you are done.
 cargo run --locked -p ryft-docs -- check host
 ```
 
-This validates `docs/examples/cases.toml`, every region marker and every include fragment in the chapters. It checks
-that a case claims every Rust block of every README listed under `[[readmes]]`, and that every static README copy equals
-its assembled program. It then assembles each `host` case into a fresh Cargo project with an empty `[workspace]` and
-only the advertised dependencies, pointed at this checkout by path. For each case it checks the formatting, resolves a
-lockfile, confirms with `cargo tree` that the native XLA stack is absent, builds with `--locked`, runs the program and
-compares its output with the expected text. Finally it runs the `host` doctest profiles. A pass means a reader who
-copies the program and the dependency entries gets the result the chapter shows. It needs no GPU and downloads nothing
-beyond crates.
+The inventory checks cover region markers, includes, ownership of README blocks and agreement between static copies and
+their sources. For each selected consumer, the tool assembles a fresh Cargo project with an empty `[workspace]` and only
+the advertised dependencies. Workspace dependencies point to this checkout by path. Use
+[`check install`](#check-the-install-path) to test the displayed Git entries.
 
-Pass `--case <id>` to check one case, and repeat it for several. Selecting a case skips the doctests. Each Cargo command
-has a 600-second limit, which `--timeout` changes. The tool prints how many cases are pending. Pass `--reject-pending`
-to fail on them, as a release check does.
+The tool checks formatting, resolves a lockfile and uses `cargo tree` to check that a host project avoids the native XLA
+stack. It builds with `--locked`. A `run` case must finish successfully and match any registered output. The [case
+description](#describe-a-case) covers type checks, expected failures and excerpts. Registered Cargo examples build in
+the workspace with the target's required features. The group ends with its package doctests.
 
-An `environment-required` case is only type-checked, because the machine that runs the check may lack what the case
-needs. On a machine that provides it, add `--run-environment-required` to `check host` or `check xla-cpu` together with
-`--case <id>` for each case to run. The named `environment-required` cases are then built and run like `run` cases. Such
-a case states no expected output, so the tool prints what the program wrote and fails only if the program does. A
-library case is still type-checked. The option requires `--case`, so that a plain check never runs them.
+To check an individual program, pass `--case <id>`. Repeat the option to check several. All requested cases must belong
+to the selected group. Explicit selection skips doctests. The summary and JSON report count selected cases, runs, type
+checks, expected failures and skips separately from doctests. Add `--reject-pending` to fail on any pending inventory
+entry, including one outside the selected group.
+
+Each Cargo command has a 600-second limit, adjustable with `--timeout`. The deadline includes collecting output. On
+timeout the tool stops the Unix process group or Windows job and allows a short wait to reap the child. A Unix
+descendant that leaves the group can outlive the check.
+
+### Check Examples With Extra Requirements
+
+An `environment-required` case normally gets a type check. With `type-check = false` the tool skips the build entirely.
+Both outcomes are reported as untested at runtime. To run a program on a machine with its listed prerequisites, name the
+case explicitly. For example, on a Linux host with the CUDA 13 PJRT plugin and a supported NVIDIA GPU, run
+
+```sh
+cargo run --locked -p ryft-docs -- check xla-cpu --case memory-cuda --run-environment-required
+```
+
+The tool prints the output and checks the exit status. A library still gets only a type check. Cases marked
+`manual = true` reject this option because the program needs additional inputs or a different invocation. For example,
+[the cuTile restore program](../../docs/src/kernels/cuda.md#loading-and-running-a-precompiled-kernel) reads two files
+from the compilation step. Run it in the same directory as that step. The tool creates a fresh directory per consumer.
+
+Three Cargo examples also require a manual launch. Use the commands in their source files.
+
+- [Hugging Face import](../ryft/examples/checkpoints/hugging_face.rs) takes a Safetensors file and an empty or missing
+  run directory. A new directory keeps retention from deleting previous checkpoints.
+- [Inkling 2 import](../ryft/examples/models/inkling_2_import.rs) takes the release directory containing the index,
+  configuration files and all indexed shards.
+- [cuTile](../ryft/examples/kernels/cutile.rs) needs `--features cutile,cuda-13` to run on the GPU. Set
+  `RYFT_CUTILE_TILEIRAS` to the path of `tileiras` from CUDA 13.3 or newer.
 
 ## Check the XLA Examples on the CPU
 
@@ -94,11 +115,14 @@ cargo run --locked -p ryft-docs -- build
 ```
 
 This stages a copy of `docs/`, generates the dependency entries pinned to the revision of `HEAD`, builds the book into a
-clean destination and reads the HTML back. It fails if a chapter's complete program, dependency entries or expected
-output differ from the case that was tested, if a Rust block matches no checked program, if a page that offers both
-backends lacks its tab group, or if a local link, a fragment, an image or a repository `blob`, `tree` or `edit` link
-does not resolve. mdBook itself renders a missing region as an empty block and still succeeds, so run this check and not
-`mdbook build` alone. Any mdBook warning other than the known mdbook-katex version notice fails the build.
+clean destination and reads the HTML back. It compares each `shown-in` program and its dependency entries with the
+inventory. For `excerpted-in` it checks the excerpt. It also compares the registered output and checks that other Rust
+blocks occur in nonpending programs. This checks the delivered text even for programs that need another platform. The
+build does not run those programs or apply edits described in prose.
+
+The build rejects a missing backend tab group, unresolved local links and fragments, and repository `blob`, `tree` or
+`edit` links that name missing paths. mdBook alone can render a missing region as an empty block and still succeed. Any
+mdBook warning other than the known mdbook-katex version notice fails the build.
 
 The build also checks the rendered site as a whole. No page may give one `id` to two elements, because a link reaches
 only the first of them. The `404.html` page must carry a `base` of `/ryft/`, since Pages serves it at any depth. The
@@ -117,7 +141,8 @@ its enabled features, names the commit, and explains with the `reason` of `docs/
 The whole site must then stay within `budget-bytes` of `docs/api.toml`. The reference adds about 800 MB to the site.
 Without `--api` the API links are listed as unverified.
 
-`--report <path>` writes the timings, peak memory and site size of `build`, `check host` or `check xla-cpu` as JSON.
+`--report <path>` writes measurements as JSON. The book report includes site size. The example and installation reports
+include `counts` for the selected cases and `commands` with timings and peak memory samples.
 
 ## Check the API Reference
 
@@ -227,6 +252,9 @@ chapter shows with its dependency entries. For each case it resolves a lockfile,
 the output with the expected text, in the directory `install` and the target directory `target/install-<group>` of the
 work directory. A pass means that a reader who pastes a recipe today gets the result that the chapter shows.
 
+To install just one recipe, add `--case <id>`. Every requested case must belong to the group and qualify for
+installation. The tool rejects the whole selection before installing anything if even one case fails these checks.
+
 Cargo fetches the commit from GitHub, so the commit must be pushed, and the `xla-cpu` group also downloads the native
 archive. The working tree must match `HEAD` unless `--allow-dirty` is given, because the programs come from the working
 tree and the crates from the commit. The workflow runs both groups on `main` before it deploys.
@@ -259,8 +287,10 @@ not work, because the dependency entries are generated and it serves from `/`.
    starts at the first column is left to mdBook unchanged.
 4. Run `check host` or `check xla-cpu` for the case, then `build`.
 
-Every region must be used by a case or a chapter, and every Rust block in a chapter must come from a checked program.
-Use a `text` block for a diagram or a transcript.
+Every region must be used by a case or chapter. Use a `text` block for a diagram or transcript. For an exercise that
+changes imports, types or assertions, include the complete variant from its registered regions in a `<details>` block
+with its own dependency entries. Mark it `shown-in` so the build checks the result of the edit.
+[Debugging](../../docs/src/xla/debugging.md#inspecting-programs) shows this pattern.
 
 The book's column shows 86 columns of code, so guide programs use the workspace rustfmt settings at a width of 80.
 
@@ -274,7 +304,7 @@ fails any other code block with a line past 86 columns. Program output is exempt
 
 ## Describe a Case
 
-Each `[[cases]]` record is one executable variant. These keys describe where its program comes from and how it is shown.
+Each `[[cases]]` record describes a program or excerpt, where readers see it and how to check it.
 
 - `id`: a unique name. It also names the consumer package and the generated dependency entries. It starts with a
   lowercase ASCII letter, holds only lowercase ASCII letters, digits and `-`, and is not the name of a package in a
@@ -315,29 +345,29 @@ Each `[[cases]]` record is one executable variant. These keys describe where its
   directory under the work directory that the doctests of the same group share. A `host` target must have no native
   package in its graph, including its development dependencies.
 
-Every case must be shown by a chapter, by a README through `markdown` or `copies`, by an example target, or by an
-`expected-failure` case that names it in `passes-with`. The `check` key says what the check establishes.
+A chapter, README or Cargo example must show the case. A supporting case can also supply the program for an `excerpt`
+through `of`, or the working counterpart to an `expected-failure` through `passes-with`. The `check` key selects the
+verification to perform.
 
 | `check` | Extra keys | What passes |
 |---|---|---|
 | `run` | | The program ran, completed and passed its assertions, and printed its expected output. |
 | `check-only` | | The exact program type-checked in the advertised configuration. |
 | `expected-failure` | `expected-error`, `passes-with` | The program failed with `expected-error`. |
-| `environment-required` | `environment`, optionally `type-check` | Type checking passed, unless `type-check = false`. |
-| `excerpt` | `of` | The text occurs as consecutive lines in the assembled program of the case `of`. |
+| `environment-required` | `environment`, optionally `type-check` and `manual` | Type checking passed, unless `type-check = false`. |
+| `excerpt` | `of` | The excerpt matches the assembled program named by `of`. |
 | `pending` | `reason` | Nothing yet. The case is counted, and `--reject-pending` fails on it. |
 
 An `expected-failure` case passes when every compiler error, or the program's error output if it compiled, contains
 `expected-error`, and `passes-with` must name a valid neighboring `run` or `check-only` case. The case fails its check
-when an unrelated error, such as a missing import, appears beside the expected one. An `environment-required` case is
-reported as untested with the `environment` it needs, never as passed. An `excerpt` starts at the first column of its
-block even when its lines sit inside a function of the program, so the check lets it leave out the leading spaces that
-all of its lines share there. It may also open with the `use` statements that its lines need. The program keeps its
-imports at the top of the file and may group them differently, so the check requires only that the program imports
-each of those paths. rustfmt lays a statement out by the width that its indentation leaves, so a statement can wrap
-differently in the program than at the first column of a README. The check therefore also accepts a README fragment
-whose tokens occur in the program in the same order, whatever their layout. An `excerpt` or `pending` case needs no
-`dependencies` or `group`. None of the extra keys that hold text may be empty.
+when an unrelated error, such as a missing import, appears beside the expected one. See [Check Examples With Extra
+Requirements](#check-examples-with-extra-requirements) for `environment-required` cases.
+
+An `excerpt` may omit indentation shared by all its lines in the complete program. It can start with the `use`
+statements it needs even if the program groups those imports differently. The checker verifies each imported path. Since
+rustfmt may wrap a statement differently inside a function, the checker also accepts a fragment whose tokens occur in
+the program in the same order, whatever their layout. An `excerpt` or `pending` case needs no `dependencies` or `group`.
+None of the extra keys that hold text may be empty.
 
 The inventory takes three other tables. A `[[readmes]]` entry such as `path = "crates/ryft-kernels/README.md"` requires
 that exactly one case claims each fenced `rust` block of that README, through `markdown` or `copies`. A `[[doctests]]`

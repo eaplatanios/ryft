@@ -7,9 +7,12 @@ use ryft::xla::{Error, PlacementOptions, Session};
 /// Prints how many arrays of `session` are alive and how many bytes they
 /// hold on each device.
 fn print_live_arrays(session: &Session, step: &str) -> Result<(), Error> {
+    // Pair the count, available in every session, with the payload sizes
+    // that require live array tracking.
     let live = session.array_statistics().live_arrays;
     let bytes = session.live_array_bytes_by_device()?;
     println!("{step}: live arrays = {live}, bytes by device = {bytes:?}");
+
     Ok(())
 }
 // ANCHOR_END: print_live_arrays
@@ -34,8 +37,8 @@ fn main() -> Result<(), Error> {
     let host = samples.copy_to_host()?;
     print_live_arrays(&session, "read back")?;
 
-    // Drop the device array. Its device buffer is released with its last
-    // handle, while the host copy stays.
+    // Drop the only handle to the device array so it leaves the live
+    // count. The host copy stays usable.
     drop(samples);
     print_live_arrays(&session, "dropped")?;
     assert_eq!(host.elements::<f32>()?.len(), 256);

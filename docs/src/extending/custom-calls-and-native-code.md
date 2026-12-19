@@ -29,7 +29,8 @@ program needs no C compiler and no other crate:
 {{#include ../../examples/custom_calls/native.rs:main}}
 ```
 
-On the CPU, `cargo run` prints the following:
+The CPU output of `cargo run` shows three outcomes. The first call returns 13. The handler rejects the second input, and
+the last call fails before reaching the handler because the new session lacks the provider.
 
 ```text
 {{#include ../../examples/custom_calls/native_output.txt}}
@@ -83,11 +84,19 @@ A handler that finishes its work later, such as a GPU kernel on a stream, must t
 keep everything it uses alive until then. [`FfiFuture`](../api/ryft_pjrt/extensions/ffi/futures/struct.FfiFuture.html)
 represents such work. The CUDA integration below launches on the stream of the invocation instead.
 
-Registration is global to the process.
-[`Client::register_ffi_handler`](../api/ryft_pjrt/clients/struct.Client.html#method.register_ffi_handler) adds the
-handler to the registry of the PJRT plugin, and every program in every session of that process that names the target
-reaches it. A temporary variation of the example confirmed this with a custom call that had no runtime requirement,
-in a session without the provider. Before the provider ran, the call failed with the following message:
+Keep the handler independent of the session that launched it. An opaque registered handler must never reenter Ryft
+dispatch or wait on a barrier. For example, calling `session.synchronize()` inside `native_energy` could wait for the
+very call that needs the handler to return. Compute from the buffers in the handler, return to XLA and wait in the
+caller. See [Effects and Completion](../api/ryft_xla/sessions/struct.Session.html#effects-and-completion).
+
+### Which Programs Can Call a Handler
+
+[`Client::register_ffi_handler`](../api/ryft_pjrt/clients/struct.Client.html#method.register_ffi_handler) registers the
+target name for a platform in the PJRT plugin. Other sessions in the same process using that plugin and platform can
+reach the handler. Registering `guide.energy` for the CPU does not register it for CUDA.
+
+In a variation of the example, a second CPU session had no provider and called `guide.energy` with no runtime
+requirement. Before the first session ran the provider, the second session reported the missing handler.
 
 ```text
 No FFI handler registered for guide.energy on a platform Host (canonical host)

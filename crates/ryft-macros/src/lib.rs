@@ -103,8 +103,10 @@ pub fn derive_parameter(input: TokenStream) -> TokenStream {
 ///
 /// To traverse a generic field of type `S`, declare `S: Parameterized<P>` inline or in a `where` clause. Mapping
 /// leaves to `T` then changes `S` to `S::To<T>`. The derive preserves fields independent of these types as metadata.
-/// Put any equality constraint on `S::Family` on the `impl` or function that needs it. The derive infers the family
-/// for each nested structure.
+///
+/// The derive infers the family from `S` unless you specify `S: Parameterized<P, Family = F>`. Use a generic parameter
+/// or a named family type for `F`. Rust may fail to resolve projections such as `<Vec<P> as Parameterized<P>>::Family`.
+/// For a given `P`, each family determines a single structure type, so use the same `S` for fields that share a family.
 #[proc_macro_derive(Parameterized, attributes(ryft))]
 pub fn derive_parameterized(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameterized_impl(input)

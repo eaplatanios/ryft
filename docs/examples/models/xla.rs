@@ -6,9 +6,8 @@ use ryft_models::{DecoderInputs, Inkling2Configuration, Inkling2Decoder};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Describe the reduced decoder, computing in `F32`, and create its
-    // parameters from a fixed seed, so that every run computes the same
-    // logits.
+    // Compute in `F32` and fix the seed to repeat the initial parameters.
+    // Device computations can still give different logits.
     let configuration =
         Inkling2Configuration::reduced().with_compute_type(DataType::F32);
     let decoder = Inkling2Decoder::random(&configuration, 7)?;

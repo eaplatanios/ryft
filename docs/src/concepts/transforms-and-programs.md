@@ -25,7 +25,8 @@ The only dependency is `ryft`, and `default-features = false` runs the example w
 {{#include ../../examples/programs/trace.rs:main}}
 ```
 
-`cargo run` prints the output type, the program, the replayed energy and the error that the last replay returns:
+Look for the two occurrences of `f32[3]` in the program. The same trace accepts different samples and returns 9, but the
+last call supplies four samples. The error names both the supplied type, `f32[4]`, and the required type, `f32[3]`.
 
 ```text
 {{#include ../../examples/programs/trace_output.txt}}

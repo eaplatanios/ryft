@@ -87,7 +87,8 @@ context of XLA arrays instead of the context of reference arrays. The functions 
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends:
+On either backend, compare the automatic gradient with the two custom gradients. The last two lines show why forward
+mode fails with a reverse mode rule alone and the tangent after the program adds a forward rule.
 
 ```text
 {{#include ../../examples/custom_derivatives/output.txt}}
@@ -95,8 +96,7 @@ context of XLA arrays instead of the context of reference arrays. The functions 
 
 Differentiating `softplus` as written gives the right value, 100, and a NaN gradient. Both composites give the gradient
 1, which is $\sigma(100)$ rounded to `F32`. At 0.5 the rule agrees with a central finite difference, and both are
-$\sigma(0.5) \approx 0.6225$. The program checks that the two are within $10^{-3}$. The composite with only reverse mode
-rules refuses forward mode with the error on the last line.
+$\sigma(0.5) \approx 0.6225$. The program checks that the two are within $10^{-3}$.
 
 ## How a Custom Derivative Works
 
@@ -115,10 +115,8 @@ rely on it.
 ### A JVP Rule Serves Both Modes
 
 [`composite`](../api/ryft/fn.composite.html) turns a closure into a _composite_, a function that carries its own rules
-for some transforms. Every call and every transform without a rule runs the closure itself, the _primal_, with one
-exception described below. The closure annotates its input with `ArrayTracer`, the tracer type that composites use for
-the arrays of a backend. That annotation tells Rust which arrays the composite accepts and is why the alias differs
-between the two programs.
+for some transforms. The closure defines the _primal_, the function you want to evaluate. Its `ArrayTracer` annotation
+tells Rust which backend's arrays the composite accepts. That is why the alias differs between the two programs.
 
 [`with_jvp`](../api/ryft/struct.Composite.html#method.with_jvp) attaches a rule $(x, \dot x) \mapsto (y, \dot y)$ for
 the Jacobian-Vector Product. Differentiation replays that rule instead of differentiating the primal. Forward mode uses
@@ -126,9 +124,10 @@ it directly, and reverse mode transposes the linear map $\dot x \mapsto \sigma(x
 fixes both the gradient and the tangent. The rule is traced the first time a derivative needs it, so a program that is
 never differentiated never runs it.
 
-Ryft checks that the rule returns values with the right structure and types. It does not check that the rule computes
-the derivative of the primal, or that its first output equals the primal's. Both are your responsibility, which is why
-the program compares the rule with a finite difference at an input where `softplus` is accurate.
+Ryft checks the structure and types of the outputs. You must ensure that the first output equals the primal and the
+second is its derivative applied to the input direction. In particular, the second output must be linear in that
+direction. Doubling the tangent must double the resulting tangent while leaving the primal unchanged. The example also
+compares the rule with a finite difference at an input where `softplus` is accurate.
 
 ### Reverse Mode Rules and Residuals
 
@@ -151,15 +150,16 @@ can write, because that one rule covers every mode.
 
 ### Forward Mode Needs a JVP Rule
 
-A composite with only reverse mode rules rejects forward mode. Ryft could differentiate the primal instead, but that
-derivative might contradict the backward rule you wrote, so it reports an error rather than guess. The program catches
-the error from `jvp` and prints it.
+A composite with only reverse mode rules rejects forward mode differentiation through an active input. Automatically
+differentiating its primal could contradict the backward rule you wrote. The program catches this error from `jvp` and
+prints it.
 
-To support both modes, configure a forward mode rule as well, as in
-`composite(...).with_jvp(softplus_jvp).with_vjp(...)`. Make that change to `reverse` and the `jvp` call returns the
-tangent 1, so `expect_err` panics instead. `with_jvp_from_primal()` in place of `with_jvp(softplus_jvp)` also returns 1
-here, because it differentiates the primal in forward mode, which survives this function as described above. Each mode
-uses exactly one rule:
+The program then calls `reverse.with_jvp_from_primal()` to derive the forward rule explicitly and keep the custom
+reverse rule. The last assertion checks that the tangent is 1. To provide the rule yourself, replace
+`reverse.with_jvp_from_primal()` with `reverse.with_jvp(softplus_jvp)` and update the label in the final `println!`. The
+same assertion should pass.
+
+The table shows which rule applies to an active input of an unnamed composite such as `softplus`.
 
 | Configuration | Forward mode | Reverse mode |
 |---|---|---|
@@ -169,31 +169,54 @@ uses exactly one rule:
 | `with_jvp` and `with_vjp` | JVP rule | Forward and backward rules |
 | `with_jvp_from_primal` and `with_vjp` | Derivative of the primal | Forward and backward rules |
 
+A [named composite](../extending/lowering-rules-and-runtime-extensions.md#replacing-a-named-composite) requires an
+explicit choice. Differentiation fails when the named composite has no derivative rule. Add `with_jvp_from_primal()` to
+differentiate its body or supply custom rules.
+
 ### Structural Zeros
 
-An input that is not differentiated has a tangent that is zero before the rule runs. Ryft represents it as a _structural
-zero_, a [`MaybeZero::Zero`](../api/ryft/enum.MaybeZero.html) that holds only the type of the zero, so that no array of
-zeros is created. JAX calls this a symbolic zero, which is where the name
-[`with_symbolic_zero_jvp`](../api/ryft/struct.Composite.html#method.with_symbolic_zero_jvp) comes from. That function
-passes each tangent to the rule as a `MaybeZero`, so the rule can recognize a structural zero and skip the work it would
-cause. The excerpt below differentiates $s \cdot \operatorname{softplus}(x)$ first with respect to $x$ alone, with the
-scale $s = 3$ as a capture, and then with respect to both. To run it, add `Add`, `MaybeZero` and `Typed` to the imports
-of the reference program, remove `softplus_jvp`, which it does not use, and replace `main` with:
+When Ryft knows a tangent is zero before it evaluates the rule, it can represent the tangent as a _structural zero_.
+[`MaybeZero::Zero`](../api/ryft/enum.MaybeZero.html) holds just the type, which avoids allocating an array of zeros. An
+array filled with zeros still counts as a value if Ryft only knows its type. JAX calls a structural zero a symbolic
+zero, which explains the name
+[`with_symbolic_zero_jvp`](../api/ryft/struct.Composite.html#method.with_symbolic_zero_jvp).
+
+This rule receives each tangent as a `MaybeZero`. For $s \cdot \operatorname{softplus}(x)$, the product rule gives two
+terms, $\dot s \cdot \operatorname{softplus}(x)$ and $s\,\sigma(x)\,\dot x$. First hold $s = 3$ fixed as a capture and
+differentiate with respect to $x$ alone. Which term can you skip? Then differentiate with respect to both inputs.
+
+<details>
+<summary>Complete Reference program for structural zeros</summary>
+
+```toml
+{{#include ../../generated/custom-derivatives-symbolic-zeros.toml}}
+```
 
 ```rust
+{{#include ../../examples/custom_derivatives/symbolic_zeros.rs:imports}}
+
+{{#include ../../examples/custom_derivatives/softplus.rs:softplus}}
+
 {{#include ../../examples/custom_derivatives/symbolic_zeros.rs:main}}
 ```
+
+</details>
+
+Compare the `rule traced` lines. Only the scale tangent changes from a structural zero to a value.
 
 ```text
 {{#include ../../examples/custom_derivatives/symbolic_zeros_output.txt}}
 ```
 
-The capture's tangent reaches the rule as a structural zero, so the rule computes only the term
-$s\,\sigma(x)\,\dot x = 3\,\sigma(0.5) \approx 1.8674$. Each pattern of zero tangents is traced as a separate version
-of the rule, which is why the second request prints a second line. The rule returns `MaybeZero::Zero` for an output
-only when no term contributes, which keeps that output's tangent structural for the transforms that consume it.
-[`with_symbolic_zero_vjp`](../api/ryft/struct.Composite.html#method.with_symbolic_zero_vjp) does the same for a backward
-rule, whose weights on unused outputs arrive as structural zeros.
+With a captured scale, the rule skips the first term and keeps $s\,\sigma(x)\,\dot x$. A unit direction gives
+$3\,\sigma(0.5) \approx 1.8674$. The rule still computes the primal. Making the scale active adds the derivative
+$\operatorname{softplus}(0.5) \approx 0.9741$ with respect to the scale and leaves the derivative with respect to $x$
+unchanged. The program checks both.
+
+Each pattern of structural zeros gets a separate trace of the rule, which explains the two `rule traced` lines.
+Returning `MaybeZero::Zero` when neither term contributes keeps that information available to later transforms.
+[`with_symbolic_zero_vjp`](../api/ryft/struct.Composite.html#method.with_symbolic_zero_vjp) lets a backward rule receive
+the weights on unused outputs as structural zeros.
 
 ## Further Examples
 

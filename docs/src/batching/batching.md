@@ -134,7 +134,8 @@ $$
 $$
 
 A name that no enclosing `batch` binds is an error. Change `"examples"` to `"example"` in the call to `parallel_reduce`,
-and `batch` returns `Error: Axis(UnboundAxisName { name: "example" })`.
+and `batch` returns `Error: Axis(UnboundAxisName { name: "example" })`. Restore `"examples"` to match the name passed to
+`BatchAxisSpecification::named`.
 
 ### Checking Against a Loop
 
@@ -154,14 +155,17 @@ Error: MismatchedBatchSizes { expected: 2, actual: 4 }
 ```
 
 Axis 0 of `model.hidden.weights` has two entries and axis 0 of `model.hidden.bias` has four, so there is no single
-number of batch items. If the extents happened to agree, `batch` would accept the input and give each batch item a slice
-of every parameter array instead of the whole model. Replicate every leaf that all examples share.
+number of batch items. Even if the extents agreed, each batch item would receive a slice of every parameter array.
+Restore the original input axes to give every example the whole model.
 
 Requesting the wrong output axis fails as well. Replace the output axes with a single `BatchAxis::replicated()`, and
-`batch` returns `Error: MismatchedOutputAxes { expected: BatchAxis(None), actual: BatchAxis(Some(Axis(0))) }`, because
-the per-example gradients differ across batch items and a replicated output would have to discard all but one of them.
-Ryft never reduces a mapped output for you. Reduce it inside the function, as the program does with `parallel_reduce`,
-when one shared value is what you want.
+`batch` returns `Error: MismatchedOutputAxes { expected: BatchAxis(None), actual: BatchAxis(Some(Axis(0))) }`. The
+gradient has a mapped axis, so requesting a replicated result fails even if all the gradients happen to be equal. Ryft
+checks the axes without comparing the values.
+
+Restore the original output axes to keep the per-example gradients. To get one shared value, reduce the mapped values
+inside the function with `parallel_reduce` as the program does for the mean. If you batch a recorded program directly,
+[you can also keep the axes chosen by its batching rules](batching-rules-and-limits.md#changing-the-output-axes-policy).
 
 ## What Changes with XLA
 
@@ -180,8 +184,9 @@ The [XLA program](#xla) differs from the reference one in three places.
   `batch` rejects.
 - [Nested Differentiation and Other Transforms](../differentiation/nested-differentiation-and-other-transforms.md)
   checks a higher derivative and shows which transforms still apply across an XLA compilation boundary.
-- [Tracing a Batched Function](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#tracing-a-batched-function)
-  in the `ryft-core` README prints the program of a batched function and shows how the batching rule moves the axis
-  of a sum.
+- [Tracing a Batched Function][tracing-batched] in the `ryft-core` README prints the program of a batched function and
+  shows how the batching rule moves the axis of a sum.
 - The API reference for [`batch`](../api/ryft/fn.batch.html) and [`BatchingError`](../api/ryft/enum.BatchingError.html)
   defines how input and output axes are broadcast and every error that `batch` can return.
+
+[tracing-batched]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#tracing-a-batched-function

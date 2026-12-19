@@ -1,15 +1,15 @@
 //! Checks, builds and previews the Ryft guide and its API reference. See `README.md` beside this crate's manifest for
 //! the commands.
 //!
-//! The unit of verification is the program a reader copies. Each case in `docs/examples/cases.toml` names the source
-//! regions or the Markdown block that make up one program and the dependency entries the guide advertises for it. This
-//! tool assembles the program, compares it with what the built book and the static README copies deliver, and runs it
-//! in a fresh Cargo project that has an empty `[workspace]` and no dependencies beyond the advertised ones.
+//! The unit of verification is the program a reader copies. The inventory in `docs/examples/cases.toml` names the
+//! source regions, Markdown block or Cargo example that supplies each program, and the check to perform. The book build
+//! compares the rendered text with those sources. The example checks build consumer programs in isolated Cargo projects
+//! with an empty `[workspace]` and only the listed dependencies. Cargo examples build in the workspace.
 //!
 //! The tool depends on no Ryft crate. Cargo unifies features within one build, so a consumer check must run in its own
 //! project, and this tool must build without the native inputs that some of those consumers need.
 //!
-//! The [`api`] module builds and checks the API reference and the package archives. While `check api` builds the
+//! The `api` module builds and checks the API reference and the package archives. While `check api` builds the
 //! reference, Cargo runs this executable in place of rustdoc, so that each crate waits for the documentation of the
 //! Ryft crates that it links to.
 
@@ -464,7 +464,7 @@ commands:
   tools                  print the install command of the pinned mdBook tools and check their versions
 
 options (a command ignores the options that it does not read):
-  --case <id>             check only this case (repeatable)
+  --case <id>             select a case in the requested group (repeatable, skips doctests)
   --work-dir <path>       directory outside the repository for staged sources, builds and the site
   --tools <path>          Cargo install root that holds the pinned mdBook tools
   --timeout <seconds>     seconds allowed for each Cargo command (default 600)
@@ -474,11 +474,11 @@ options (a command ignores the options that it does not read):
   --reject-placeholders   fail if a chapter is still a placeholder, for a book that must be complete
   --reject-pending        fail if a case is still pending
   --run-environment-required
-                          build and run the `environment-required` cases named with `--case`, on a machine that
-                          provides what they need
+                          run the selected environment-dependent programs, rejecting manual launches and
+                          type-checking libraries (requires --case)
   --port <port>           port of the preview server (default 3000)
   --no-build              serve the existing site without rebuilding
-  --report <path>         write timings and sizes to this JSON file
+  --report <path>         write measurements and, for example checks, case counts to this JSON file
   --artifact <name>       only `check api` reads this: build only the `pages` or the `complete` artifact
   --skip-packages         only `check api` reads this: skip the package archive check
 

@@ -6,6 +6,7 @@ fn energies<A: Mul + Reduce>(signals: A) -> Result<A, ProgramError> {
 // ANCHOR_END: energies
 
 // ANCHOR: linear
+/// A linear layer with separate weight and bias arrays.
 #[derive(Clone, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,

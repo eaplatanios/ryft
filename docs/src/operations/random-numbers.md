@@ -1,9 +1,8 @@
 # Random Numbers
 
-Ryft has no hidden random number generator. A _random state_ is an ordinary `u64` array, the same state always produces
-the same numbers, and every draw returns a new state together with its samples. This chapter splits one state into
-independent states, draws from them twice, reproduces a draw, shows what goes wrong when a program draws from the same
-state twice by mistake, and builds a dropout mask. It assumes that you have read
+To reproduce a random draw, keep its starting state. Ryft represents that state as an ordinary `u64` array, and a draw
+returns the advanced state along with its samples. This chapter splits one state into independent states, reproduces a
+draw, shows what happens when two layers reuse a state and builds a dropout mask. It assumes that you have read
 [Quickstart](../getting-started/quickstart.md).
 
 ## Example
@@ -39,14 +38,15 @@ and copies each result back to the host to print it. Pick the backend you want t
 
 </div>
 
-Both programs print the same lines:
+In both programs, `again` reproduces `first`, and the counter at the end of each `next state` advances by two. Compare
+the two layers on the `reused key` and `split keys` lines.
 
 ```text
 {{#include ../../examples/random/output.txt}}
 ```
 
-The two backends draw bit for bit the same numbers in this program, on the CPU. For dropout, the API specifies only the
-distribution of the mask, so another backend may draw a different mask from the same state.
+Both programs printed these numbers on the CPU. The exact dropout mask depends on the implementation. Another backend
+may draw a different mask even with the same state, shape and rate.
 
 ## How Random State Works
 
@@ -70,19 +70,19 @@ needs its own random numbers, and pass each part its own state.
 
 ### Drawing and Reproducing Samples
 
-[`random_uniform`](../api/ryft/trait.Random.html#tymethod.random_uniform) returns a pair of the advanced state and
-samples in $[0, 1)$ of the requested type. The program passes the state that the first draw returns to the second draw,
-so the second sample differs from the first. The third draw uses the samples key again on purpose. It starts from the
-same key and counter and reproduces the first sample exactly. To reproduce a run, keep the state and start from it
-again.
+[`random_uniform`](../api/ryft/trait.Random.html#tymethod.random_uniform) returns the advanced state and samples in
+$[0,1)$ of the requested type. The program passes the state that the first draw returns to the second draw. The third
+draw starts from the original samples key with its counter at zero, reproducing the first sample exactly. To replay a
+draw, keep the starting state and repeat the same call with the same shape and data type.
 [`random_normal`](../api/ryft/trait.Random.html#tymethod.random_normal) and
 [`random_categorical`](../api/ryft/trait.Random.html#method.random_categorical) follow the same pattern.
 
 ## Reusing a State by Mistake
 
 The program initializes two layers from `layers_key` and discards the state that each draw returns. Both draws start
-from the same key and counter, so both layers receive the same weights, `[0.5521919, 1.7816848]`. Nothing fails. A model
-initialized this way trains with identical layers, and dropout masks drawn this way repeat at every step.
+from the same key and counter, so both layers receive the same initial weights, `[0.5521919, 1.7816848]`. Their weights
+can diverge during training if they receive different updates. Reusing a state for dropout with the same shape and rate
+repeats the mask at every step.
 
 The API makes the advanced state a return value, so reuse shows up in the code as a discarded state (`let (_, ...)`)
 followed by another draw from the same value. Ryft does not track which states a program has used, and every draw
@@ -90,17 +90,19 @@ borrows its state, so the compiler cannot reject the second draw either. Unless 
 every state for exactly one draw or one split. Two habits keep to that rule:
 
 - Pass the state that a draw returns to the next draw, as the two uniform draws do.
-- Split a fresh state once per consumer, as the fixed version does with `state.split_rng_key(2)`. It splits the
-  advanced state that the first split returned. Splitting `layers_key` instead would start from the same key and
-  counter as the two draws before it.
+- Split a fresh state once per consumer, as the fixed version does with `state.split_rng_key(2)`. It splits the advanced
+  state that the first split returned. Splitting `layers_key` instead would start from the same key and counter as the
+  two draws before it.
 
 ## Building a Dropout Mask
 
-[`dropout`](../api/ryft/trait.Dropout.html#method.dropout) keeps each element with probability $1 - p$ and scales the
-kept elements by $1 / (1 - p)$, so that the expected value of every element is unchanged. With $p = 0.5$ every element
-of the matrix of ones becomes 0 or 2. Called with a state, it returns the advanced state, and the next call with that
-state draws a different mask. The same state always draws the same mask, which is what lets differentiation apply the
-same mask to the derivatives.
+For a drop rate $0 \le p < 1$, [`dropout`](../api/ryft/trait.Dropout.html#method.dropout) keeps each element with
+probability $1 - p$ and scales kept elements by $1 / (1 - p)$. With $p = 0.5$, each 1 in the example becomes either 0 or
+2. The expected value stays 1. At $p = 1$, Ryft returns all zeros.
+
+Pass the advanced state to draw a fresh mask. Two fresh draws can still coincide. For example, with just one element and
+$p = 0.5$, there are only two possible masks. Repeating the same state, shape and rate on the same implementation
+reproduces the mask, which lets differentiation apply that mask to the derivatives.
 
 Without a state, the backends that Ryft provides draw the mask from a fixed state, so the program's two calls apply the
 same mask, as they would at every training step. The API also allows a backend to replace a dropout without a state by a

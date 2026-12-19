@@ -2,14 +2,22 @@
 //! that they produce.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(not(windows))]
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
 use serde::Serialize;
 
 use crate::Error;
@@ -25,6 +33,13 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long [`run`] sleeps between two checks of whether its command has ended.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long to wait for the terminated command before a background thread takes over reaping it.
+const REAP_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The job owns every process that the command starts, including those that outlive the initial process.
+#[cfg(windows)]
+type Child = Box<dyn ChildWrapper>;
 
 /// The wall time and peak memory of one command, as written to the `--report` file.
 #[derive(Serialize)]
@@ -42,8 +57,9 @@ pub(crate) struct Measurement {
     exit_code: i32,
 }
 
-/// Runs `command` and returns its exit code, standard output and standard error. The timeout applies to this command
-/// alone. A process that a signal ended reports the exit code `-1`.
+/// Runs `command` and returns its exit code, standard output and standard error. A process that a signal ended reports
+/// the exit code `-1`. The timeout covers the command and both output pipes. On timeout or a capture failure, the
+/// checker stops the Unix process group or Windows job, including descendants that inherited a pipe.
 ///
 /// When `measurements` is given, this appends the wall time and the peak resident memory summed over the whole process
 /// tree, sampled four times per second, under the given label. The sum matters because Cargo runs several compilers at
@@ -59,43 +75,45 @@ pub(crate) fn run(
         .collect::<Vec<_>>()
         .join(" ");
     let started = Instant::now();
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::check(format!("`{description}` could not start: {error}")))?;
-
-    // Both pipes are drained on their own threads, so that a command that fills one of them cannot block.
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let stdout = thread::spawn(move || read_all(stdout));
-    let stderr = thread::spawn(move || read_all(stderr));
-
-    let measuring = measurements.is_some();
-    let mut peak = 0;
-    let mut last_sample: Option<Instant> = None;
-    let status = loop {
-        let status = child
-            .try_wait()
-            .map_err(|error| Error::check(format!("could not wait for `{description}`: {error}")))?;
-        if let Some(status) = status {
-            break status;
-        }
-        if started.elapsed() > timeout {
-            child.kill().map_err(|error| Error::check(format!("could not stop `{description}`: {error}")))?;
-            child.wait().map_err(|error| Error::check(format!("could not stop `{description}`: {error}")))?;
-            return Err(Error::check(format!("`{description}` exceeded its {timeout:?} timeout")));
-        }
-        if measuring && last_sample.is_none_or(|sample| sample.elapsed() >= SAMPLE_INTERVAL) {
-            peak = peak.max(process_tree_resident_bytes(child.id()));
-            last_sample = Some(Instant::now());
-        }
-        thread::sleep(POLL_INTERVAL);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(not(windows))]
+    let child = command.spawn();
+    #[cfg(windows)]
+    let child = {
+        // Assign the suspended process to its job before it can start any children. The wrapper takes ownership of the
+        // command for the duration of the spawn.
+        let mut wrapper = CommandWrap::from(std::mem::replace(command, Command::new("")));
+        let child = wrapper.wrap(JobObject).spawn();
+        *command = wrapper.into_command();
+        child
     };
-    let code = status.code().unwrap_or(-1);
-    let stdout = stdout.join().unwrap();
-    let stderr = stderr.join().unwrap();
+    let mut child = child.map_err(|error| Error::check(format!("`{description}` could not start: {error}")))?;
+
+    let mut peak = 0;
+    let sample = measurements.is_some().then_some(&mut peak);
+    let (code, stdout, stderr) = match collect(&mut child, started, timeout, sample) {
+        Ok(result) => result,
+        Err(error) => {
+            let mut message = if error.kind() == io::ErrorKind::TimedOut {
+                format!("`{description}` exceeded its {timeout:?} timeout")
+            } else {
+                format!("could not collect the result of `{description}`: {error}")
+            };
+
+            // A different reaper may own the child now. Never signal a group after losing its identifier.
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                return Err(Error::check(message));
+            }
+            if let Err(error) = stop(child) {
+                message.push_str(&format!(", cleanup failed: {error}"));
+            }
+            return Err(Error::check(message));
+        }
+    };
+
     if let Some((measurements, label)) = measurements {
         measurements.push(Measurement {
             label: label.to_string(),
@@ -140,26 +158,156 @@ pub(crate) fn directory_bytes(path: &Path) -> Result<(u64, u64), Error> {
     Ok((apparent, allocated))
 }
 
-/// Reads a pipe to its end, replacing invalid UTF-8.
-fn read_all(mut pipe: impl Read) -> String {
-    let mut bytes = Vec::new();
-    // A read error ends the output early. The exit status still reports how the command ended.
-    if pipe.read_to_end(&mut bytes).is_err() {
-        bytes.extend_from_slice(b"\n<output truncated by a read error>\n");
+/// Drains both pipes concurrently. Leave the child unreaped until both reach the end, even if the child has exited. On
+/// Unix this reserves its process group identifier for cleanup while descendants can still hold either pipe.
+fn collect(
+    child: &mut Child,
+    started: Instant,
+    timeout: Duration,
+    mut peak: Option<&mut u64>,
+) -> io::Result<(i32, String, String)> {
+    #[cfg(not(windows))]
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    #[cfg(windows)]
+    let (stdout, stderr) = (child.stdout().take().unwrap(), child.stderr().take().unwrap());
+
+    let mut readers = [
+        Some(thread::Builder::new().spawn(move || read_all(stdout, started, timeout))?),
+        Some(thread::Builder::new().spawn(move || read_all(stderr, started, timeout))?),
+    ];
+    let mut output = [String::new(), String::new()];
+    let mut last_sample: Option<Instant> = None;
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Finish every fallible read before reaping the child. After a successful wait, the group identifier could
+        // already name another command.
+        for (reader, text) in readers.iter_mut().zip(&mut output) {
+            if reader.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+                *text = reader.take().unwrap().join().map_err(|_| io::Error::other("output reader panicked"))??;
+            }
+        }
+        if readers.iter().all(Option::is_none)
+            && let Some(status) = child.try_wait()?
+        {
+            let [stdout, stderr] = output;
+            return Ok((status.code().unwrap_or(-1), stdout, stderr));
+        }
+
+        if let Some(peak) = peak.as_deref_mut()
+            && last_sample.is_none_or(|sample| sample.elapsed() >= SAMPLE_INTERVAL)
+        {
+            *peak = (*peak).max(process_tree_resident_bytes(child.id(), remaining.min(SAMPLE_INTERVAL)));
+            last_sample = Some(Instant::now());
+            continue;
+        }
+        thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Reads one pipe under the command's deadline. Polling lets the reader stop even if a writer leaves the Unix process
+/// group. On Windows the job owns all writers and terminating it closes their handles.
+fn read_all(
+    #[cfg(unix)] mut pipe: impl Read + AsRawFd,
+    #[cfg(not(unix))] mut pipe: impl Read,
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        #[cfg(unix)]
+        {
+            let mut descriptor = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX).max(1);
+            // SAFETY: The pipe owns the descriptor throughout the call and `poll` may write exactly one entry.
+            match unsafe { libc::poll(&mut descriptor, 1, milliseconds) } {
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                0 => continue,
+                _ => {}
+            }
+        }
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Stops the command and its descendants, and bounds the time the caller spends reaping the child.
+fn stop(mut child: Child) -> io::Result<()> {
+    #[cfg(unix)]
+    let result = {
+        let group = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: The child started its own group with `process_group(0)` and has not been reaped.
+        if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            let error = io::Error::last_os_error();
+            // The leader can have exited just as the timeout expired. A group with no live members needs no signal.
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => Ok(()),
+                // Still stop and reap the child if the group signal failed.
+                _ => match child.kill() {
+                    Ok(()) => Err(error),
+                    Err(fallback) => Err(io::Error::other(format!("group signal failed ({error}), child: {fallback}"))),
+                },
+            }
+        }
+    };
+    #[cfg(windows)]
+    let result = child.start_kill();
+    #[cfg(not(any(unix, windows)))]
+    let result = child.kill();
+
+    let started = Instant::now();
+    while started.elapsed() < REAP_TIMEOUT {
+        match child.try_wait() {
+            Ok(Some(_)) => return result,
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // A slow or failed termination must not block the caller. Keep ownership until the child can be reaped.
+    thread::Builder::new().spawn(move || {
+        if let Err(error) = child.wait() {
+            eprintln!("could not reap a stopped command: {error}");
+        }
+    })?;
+    result
 }
 
 /// Returns the summed resident memory in bytes of `root` and all of its descendants, as `ps` reports it.
 ///
 /// Measurement is best effort, so this returns 0 when `ps` cannot run, and a report then shows a peak of 0.
-fn process_tree_resident_bytes(root: u32) -> u64 {
-    let Ok(listing) = Command::new("ps").args(["-axo", "pid=,ppid=,rss="]).stderr(Stdio::null()).output() else {
+fn process_tree_resident_bytes(root: u32, timeout: Duration) -> u64 {
+    let mut command = Command::new("ps");
+    command.args(["-axo", "pid=,ppid=,rss="]);
+
+    // Do not measure the sampler itself. A stalled `ps` must not hold up the command's deadline.
+    let Ok((0, listing, _)) = run(&mut command, timeout, None) else {
         return 0;
     };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut resident_bytes = HashMap::new();
-    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+    for line in listing.lines() {
         let fields = line.split_whitespace().collect::<Vec<_>>();
         if let [process, parent, kilobytes] = fields[..]
             && let (Ok(process), Ok(parent), Ok(kilobytes)) =
@@ -194,11 +342,45 @@ fn allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::ffi::CString;
+    #[cfg(unix)]
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
 
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    /// A byte followed by end of file proves the descendant opened the extra pipe and stopped holding it.
+    #[cfg(unix)]
+    fn assert_descendant_stopped(script: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("held");
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: The name is a NUL-terminated path in the test's own temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut reader = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+
+        let mut command = Command::new("sh");
+        command.current_dir(directory.path()).args(["-c", script]);
+        let started = Instant::now();
+        assert!(matches!(
+            run(&mut command, Duration::from_millis(500), None),
+            Err(Error::Check { message }) if message == format!("`sh -c {script}` exceeded its 500ms timeout"),
+        ));
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(3), "the descendant retained its pipe");
+            match reader.read(&mut byte) {
+                Ok(0) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                result => panic!("unexpected pipe read: {result:?}"),
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -215,6 +397,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_run_captures_both_pipes() {
+        // The shell and its descendant each write more than a pipe can hold. Preserve the shell's own exit code.
+        let mut command = Command::new("sh");
+        command.args(["-c", "(printf %131072s err >&2) & printf %131072s out; exit 7"]);
+        let result = run(&mut command, Duration::from_secs(5), None).unwrap();
+        let padding = " ".repeat(131_072 - 3);
+        assert_eq!(result, (7, format!("{padding}out"), format!("{padding}err")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_run_timeout() {
         let mut command = Command::new("sleep");
         command.arg("5");
@@ -222,6 +415,27 @@ mod tests {
             run(&mut command, Duration::from_millis(100), None),
             Err(Error::Check { message }) if message == "`sleep 5` exceeded its 100ms timeout",
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_timeout_with_descendant() {
+        // The shell is still waiting when the timeout expires.
+        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held & wait");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_timeout_after_pipes_close() {
+        // Reaching the end of both pipes does not mean the shell or its descendant has exited.
+        assert_descendant_stopped("exec >/dev/null 2>&1; (printf x >&3; exec sleep 10) 3>held & wait");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_timeout_after_child_exits() {
+        // The shell exits successfully, but the descendant keeps only the standard error pipe open.
+        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held >/dev/null & exit 0");
     }
 
     #[test]

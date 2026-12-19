@@ -1,13 +1,12 @@
 # Buffers and Data Transfers
 
-An XLA array is a handle to memory on a device. Each device holds its part of the array in a _buffer_, and moving data
-between the host and the devices is work that runs alongside your program. This chapter places arrays on the devices of
-a session, runs a compiled step twice, and then waits for the result in three different ways. It applies to the XLA
-backend only, because a built-in `Array` always lives in host memory.
+An XLA array holds a handle to each local _buffer_, the device memory that stores part or all of the array. Placing an
+array can return while the transfer is still running. Which device did Ryft choose, how long does the storage stay in
+use, and when must the host wait?
 
-It assumes you have read [Sessions and Platforms](../xla/sessions-and-platforms.md), which shows how a session selects
-its platform and devices. By the end, you can tell which device an array lives on and why, see how many arrays a
-session keeps alive, and recognize each place where the host waits for a device.
+Run a step twice and watch the live array count change as you place, clone and drop arrays. This example assumes you
+have read [Sessions and Platforms](../xla/sessions-and-platforms.md). It uses XLA because the built-in `Array` always
+lives in host memory.
 
 ## Example
 
@@ -25,17 +24,17 @@ devices:
 {{#include ../../examples/arrays/transfers.rs:main}}
 ```
 
-`cargo run` prints the following:
+Run `cargo run` and follow `scale` and `product`. On the CPU, `scale` starts on device 0 but `product` lands on device
+1. After the two steps, only `scale` and the final state remain.
 
 ```text
 {{#include ../../examples/arrays/transfers_output.txt}}
 ```
 
-The first line names the selected platform. With an accelerator feature enabled on a host that has that accelerator,
-it names that platform instead, and the device lines change with it. The program copies an array to device 1 when the
-session has several devices, and to device 0 when it has one, so every array then lives on that one device. On a DGX
-Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, it printed `platform = cuda`, placed every array on
-device 0 and reported `bytes by device = {0: 40}`. The output below is the CPU run.
+Check the first line to see which platform the session selected. With an accelerator feature enabled, a plugin that
+fails to load can still leave you on the CPU. The program copies an array to the second device when one is available and
+uses the first device otherwise. On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, it printed
+`platform = cuda`, placed every array on device 0 and reported `bytes by device = {0: 40}` after placement.
 
 ## How Arrays Reach a Device
 
@@ -52,11 +51,11 @@ arrays. The waits at the end of this chapter cover these transfers as well.
 
 ### Uploading Bytes
 
-[`Array::from_host_buffer`](../api/ryft_xla/arrays/struct.Array.html#method.from_host_buffer) uploads one array from
-its bytes in row-major order. It takes the `ArrayType` separately, along with an optional mesh and sharding, so you do
-not need to build a host `Array` first. That is useful when the bytes already exist, for example after reading a file.
-The program uploads the same three values as `weights` and asserts that both arrays read back equal. With `None` for
-the mesh and the sharding, the upload lands where `session.place` put `weights`, on device 0.
+[`Array::from_host_buffer`](../api/ryft_xla/arrays/struct.Array.html#method.from_host_buffer) uploads one array from its
+bytes in row-major order. It takes the `ArrayType` separately, along with an optional mesh and sharding, so you do not
+need to build a host `Array` first. That is useful when the bytes already exist, for example after reading a file. The
+program uploads the same three values as `weights` and asserts that both arrays read back equal. With `None` for the
+mesh and the sharding, the upload lands where `session.place` put `weights`, on device 0.
 
 | | `session.place` | `Array::from_host_buffer` |
 |---|---|---|
@@ -87,27 +86,36 @@ alive, and a session built with `live_array_tracking(true)` can also total their
 [`live_array_bytes_by_device`](../api/ryft_xla/sessions/struct.Session.html#method.live_array_bytes_by_device).
 
 After the placements and the multiplication, five arrays are alive. Device 0 holds `weights` and `uploaded`, 12 bytes
-each, and the 4 bytes of `scale`, which makes 28. Device 1 holds `moved` and `product`, 12 bytes each. A clone of an
-array shares its buffers and counts once, so cloning costs no device memory. Dropping the last handle of an array
-releases its buffers, which is why two arrays and 16 bytes remain after the `drop`. The count of live arrays is the
-first thing to check when device memory grows from one step of a loop to the next.
+each, and the 4 bytes of `scale`, which makes 28. Device 1 holds `moved` and `product`, 12 bytes each. A clone shares
+the buffers of the original and counts once. Dropping the last handles to `uploaded`, `moved` and `product` leaves two
+live arrays and 16 bytes on device 0.
+
+The byte count measures payloads. Two arrays can share a buffer, which Ryft counts once. In the single-device run,
+`moved` and `weights` share storage, which explains why the total is 40 bytes instead of 52. Work in flight may still
+hold buffers after the last array handle drops, and an allocator may reserve more memory. See [GPU
+Memory](../xla/gpu-memory.md) for how to compare these measurements.
 
 ### Running a Compiled Step Twice
 
-`jit` compiles the step on its first call and reuses the compiled code on the second, as the output reports. Each call
-moves `state` into `execute` and returns the next state. `with_donation_flags(true)` allows XLA to reuse the buffer of
-the input for the output, because the program will not read the input again. XLA may also decline, and the host cannot
-see which it did, so donation does not change any line of the output. After two steps, two arrays and 16 bytes are
-alive, the same as before the loop.
+The first call to the dispatcher returned by `jit` misses its cache and the second hits it. The dispatcher reuses the
+same specialization because the input type stays the same. A miss may still find compiled code in the session cache, as
+[Just-In-Time Compilation](../compilation/just-in-time-compilation.md) shows.
+
+Each call moves `state` into `execute` and returns the next state. `with_donation_flags(true)` lets XLA reuse the input
+buffer for the output. After two steps, two arrays and 16 bytes are alive, the same as before the loop. That count would
+also hold if XLA allocated a new buffer and released the old one.
 
 Rust ownership keeps donation safe. Once `state` moves into `execute`, the program cannot read the old value. A clone
 taken before the call could still read it, so Ryft passes an input that has another clone without donating it, as
 [`ExecutionArguments`](../api/ryft_xla/execution/struct.ExecutionArguments.html#method.from_arrays_with_donation)
 describes.
 [`with_donation_flags`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_donation_flags)
-takes one flag per array of the input, here a single `true`. To see the effect of a clone, add
-`let backup = weights.clone();` before the loop. The clone keeps the original buffer alive, so the last line then
-reports three live arrays and 28 bytes on device 0, and `backup` still holds `[0.5, -1.0, 2.0]`.
+takes one flag per input array, here a single `true`.
+
+Try adding `let backup = state.clone();` immediately after `let mut state = weights;` and before the loop. The clone
+keeps the original buffer alive, so the final report then shows three live arrays and 28 bytes on device 0. Add
+`println!("{}", backup.copy_to_host()?);` after that report to check that the original values are still `[0.5, -1.0,
+2.0]`.
 
 ## Where the Host Waits
 
@@ -120,21 +128,23 @@ values. The program then waits in three ways, each a _host synchronization_ that
 | `session.synchronize()` | All work the session had submitted when the call started | Nothing |
 | `state.copy_to_host()` | This array | The elements, as a host `Array` |
 
-Use [`block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready) to measure how long a
-step takes on the device without paying for a copy, and
-[`synchronize`](../api/ryft_xla/sessions/struct.Session.html#method.synchronize) before the process exits so that no
-submitted work is left running. Each of the three calls also returns the errors of the work it waited for.
+For an end-to-end timing, drain earlier work with
+[`synchronize`](../api/ryft_xla/sessions/struct.Session.html#method.synchronize) before starting the clock. Call
+[`block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready) on the result before stopping
+the clock. The interval includes dispatch and waiting for the device, with no copy back to the host. Each of the three
+calls also reports errors from the work it waited for.
 
-[`copy_to_host`](../api/ryft_xla/arrays/struct.Array.html#method.copy_to_host) is the one that a training loop most
-often triggers by accident. Printing a loss on every step copies it, so the host waits for every step to finish before
-it can submit the next one. [Training a Network on XOR](../training/xor.md#what-changes-with-xla) prints only every
-fiftieth loss.
+With an XLA array named `loss`, `println!("{loss}")` prints only its type, for example `array(type=f32[])`. To print the
+value, use `println!("{}", loss.copy_to_host()?);`. The call to
+[`copy_to_host`](../api/ryft_xla/arrays/struct.Array.html#method.copy_to_host) makes the host wait for the loss before
+it can submit more work. [Training a Network on XOR](../training/xor.md#what-changes-with-xla) limits that wait by
+reading the loss only every 50 steps.
 
 ## Further Examples
 
-- [Sessions and Platforms](../xla/sessions-and-platforms.md) selects the platform and gives a session a default
-  device, which changes where an upload without a target lands.
-- The [transfers](../api/ryft_xla/arrays/transfers/index.html#strategies) module of the API reference describes how
-  Ryft moves an array between devices, shardings and memories.
+- [Sessions and Platforms](../xla/sessions-and-platforms.md) selects the platform and gives a session a default device,
+  which changes where an upload without a target lands.
+- The [transfers](../api/ryft_xla/arrays/transfers/index.html#strategies) module of the API reference describes how Ryft
+  moves an array between devices, shardings and memories.
 - [`Session::place`](../api/ryft_xla/sessions/struct.Session.html#method.place) documents donation and aliasing for
   placement itself, which can reuse the buffers of an array that moves to another sharding.

@@ -1,6 +1,4 @@
 // ANCHOR: imports
-use std::env;
-use std::fs;
 use std::path::Path;
 
 use ryft::xla::{
@@ -28,12 +26,16 @@ fn new_session(
 /// Calls a new compiled version of `energy` `calls` times and prints the
 /// phase of its profile-guided optimization after each call.
 fn run(session: &Session, calls: usize) -> Result<(), Error> {
+    // Create a dispatcher that inherits the policy of this session.
     let options = CompilationOptions::new(session.mesh([])?);
     let compiled = jit::<_, ArrayType, ArrayType, _>(
         |(), samples| Ok(energy(samples)?),
         session,
         options,
     );
+
+    // Reuse the same specialization on each call. Wait for its result
+    // before checking the energy and reading the phase.
     for call in 0..calls {
         let input = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
         let input = session.place(input, PlacementOptions::default())?;
@@ -67,18 +69,16 @@ fn run(session: &Session, calls: usize) -> Result<(), Error> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Collect two profiles in at most four attempts after one warmup call.
     let options = ProfileGuidedOptimizationOptions::new(2, 4)?;
-    let name = format!("ryft-profiles-{}", std::process::id());
-    let directory = env::temp_dir().join(name);
+    let directory = tempfile::tempdir()?;
 
     // Profile, recompile and persist the profile in the first session.
     println!("first session:");
-    run(&new_session(&directory, options)?, 5)?;
+    run(&new_session(directory.path(), options)?, 5)?;
 
     // Restore the persisted profile in a second session.
     println!("second session:");
-    run(&new_session(&directory, options)?, 1)?;
-
-    fs::remove_dir_all(&directory)?;
+    run(&new_session(directory.path(), options)?, 1)?;
+    directory.close()?;
 
     Ok(())
 }

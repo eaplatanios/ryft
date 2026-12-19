@@ -63,9 +63,10 @@ impl<V: Value<Type = ArrayType>>
     type Operation = Self;
 
     fn provide(
-        _request: ParallelVaryOperation,
-        _input_types: &[&ArrayType],
+        request: ParallelVaryOperation,
+        input_types: &[&ArrayType],
     ) -> Result<Self, ProgramError> {
+        let _ = (request, input_types);
         Err(ProgramError::UnsupportedOperation {
             message: "`parallel_vary` needs a manual mesh axis".to_string(),
         })
@@ -79,9 +80,10 @@ impl<V: Value<Type = ArrayType>>
     type Operation = Self;
 
     fn provide(
-        _request: ParallelReduceOperation,
-        _input_types: &[&ArrayType],
+        request: ParallelReduceOperation,
+        input_types: &[&ArrayType],
     ) -> Result<Self, ProgramError> {
+        let _ = (request, input_types);
         Err(ProgramError::UnsupportedOperation {
             message: "`parallel_reduce` needs a manual mesh axis".to_string(),
         })
@@ -100,16 +102,18 @@ impl<V: Value<Type = ArrayType>> ReferenceAccessOperation
 
     fn reference_access_descriptor(
         &self,
-        _input_index: usize,
+        input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
+        let _ = input_index;
         None
     }
 
     fn with_reference_access_transforms(
         &self,
-        _input_index: usize,
-        _transforms: Vec<Self::Transform>,
+        input_index: usize,
+        transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
+        let _ = (input_index, transforms);
         Err(ProgramError::MalformedProgram("no reference inputs".to_string()))
     }
 }
@@ -130,7 +134,8 @@ where
 // ANCHOR_END: family
 
 // ANCHOR: jvp
-// The tangent of `sqrt(a² + b²)` is `(a * da + b * db) / sqrt(a² + b²)`.
+// Away from the origin the tangent is `(a * da + b * db) / hypot(a, b)`.
+// This rule assumes the products and their sum fit in the input type.
 impl<C: Context<Type = ArrayType>> DifferentiableOperation<C>
     for HypotenuseOperation
 where
@@ -140,9 +145,11 @@ where
     fn jvp<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         &self,
         context: &DifferentiationContext<C, P>,
-        _driver: &D,
+        driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        let _ = driver;
+
         // Compute the output from the primal inputs.
         let primals = inputs
             .iter()
@@ -191,12 +198,13 @@ where
 {
     fn transpose<D: TranspositionDriver<V, O>>(
         &self,
-        _context: &mut TranspositionContext<V, O>,
-        _driver: &D,
-        _inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
-        _outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
-        _accumulators: &[CotangentAccumulator],
+        context: &mut TranspositionContext<V, O>,
+        driver: &D,
+        inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
+        outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
+        accumulators: &[CotangentAccumulator],
     ) -> Result<(), DifferentiationError> {
+        let _ = (context, driver, inputs, outputs, accumulators);
         Err(ProgramError::UnsupportedOperation {
             message: "`hypotenuse` is not linear in any input".to_string(),
         }
@@ -228,10 +236,12 @@ where
     fn batch<D: BatchingDriver<C, ArrayBatchingPolicy<P>>>(
         &self,
         context: &BatchingContext<C, ArrayBatchingPolicy<P>>,
-        _driver: &D,
+        driver: &D,
         inputs: &[ArrayBatch<C::Value>],
     ) -> Result<Vec<ArrayBatch<C::Value>>, BatchingError> {
-        // Without a batched input, compute one output for every batch item.
+        let _ = driver;
+
+        // Without a batched input, compute one output shared by all items.
         let Some(axis) =
             inputs.iter().find_map(ArrayBatch::batch_axis_position)
         else {

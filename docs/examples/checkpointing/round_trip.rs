@@ -46,18 +46,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(restored.point.coordinates()?, state.point.coordinates()?);
     assert!(restored.random == state.random);
 
-    // Try to load only the point, first with the default context and then
-    // with a handler that selects `$.point` and may leave arrays unread.
+    // Try to load only the point. Its root paths lack the `$.point` prefix.
     let point_types = state.point.parameter_types()?;
-    if let Err(error) = context.load(&path, point_types.clone()) {
-        println!("error: {error}");
+    match context.load(&path, point_types.clone()) {
+        Err(error) => println!("error: {error}"),
+        Ok(_) => return Err("loaded a point with the wrong paths".into()),
     }
+
+    // Select the point by its path and allow other arrays to stay unread.
     let options = ParameterizedOptions::new()
         .with_prefix("$.point")
         .with_partial_load(true);
     let handler = ParameterizedHandler::default().with_options(options);
     let point = Context::new(handler).load(&path, point_types)?;
     println!("point = {:.4?}", point.coordinates()?);
+    assert_eq!(point.coordinates()?, state.point.coordinates()?);
 
     Ok(())
 }

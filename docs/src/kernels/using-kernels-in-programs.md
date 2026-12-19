@@ -19,9 +19,9 @@ programs that run on the host use this dependency entry:
 ## Example
 
 The average power of a signal is the mean of its squared samples. For the five samples of The Kernel Language, the
-squares are 4, 1, 9, 16 and 25, so the average power is $55 / 5 = 11$. `average_power` accepts any type that implements
-[`KernelCall`](../api/ryft_kernels/authoring/trait.KernelCall.html), the capability that the function generated for
-`square_samples` requires, so the same function runs on host arrays and on XLA tracers.
+squares are 4, 1, 9, 16 and 25, so the average power is $55 / 5 = 11$. The two bounds of `average_power` describe the
+two steps. [`KernelCall`](../api/ryft_kernels/authoring/trait.KernelCall.html) lets the function call `square_samples`,
+and [`Reduce`](../api/ryft/trait.Reduce.html) lets it take the mean. Host arrays and XLA array tracers support both.
 
 ```rust
 {{#include ../../examples/kernels/programs.rs:imports}}
@@ -33,7 +33,8 @@ squares are 4, 1, 9, 16 and 25, so the average power is $55 / 5 = 11$. `average_
 {{#include ../../examples/kernels/programs.rs:main}}
 ```
 
-The program prints the host result, the traced function and the error from compiling it:
+Look for `host = [11.0]`, then follow the output `%1` of `kernel_call` to the `reduce` near the end of the trace. The
+last line explains why XLA cannot compile the function with these options.
 
 ```text
 {{#include ../../examples/kernels/programs_output.txt}}
@@ -105,6 +106,9 @@ Keep the kernel and `average_power`, and trace the function for a batch of two s
 {{#include ../../examples/kernels/batching.rs:main}}
 ```
 
+Compare the `grid` near the top with the preceding trace. The extra axis selects the signal. At the bottom, `reduce` now
+removes axis 1, so the program returns two means. The last line shows the two rows of squares before that reduction.
+
 ```text
 {{#include ../../examples/kernels/batching_output.txt}}
 ```
@@ -169,6 +173,9 @@ program tries the call without either, then with each.
 
 {{#include ../../examples/kernels/fallback.rs:main}}
 ```
+
+The first and last lines report different failures. Between them, check whether you can find a `kernel_call` in the
+derivative that produced the printed value and tangent.
 
 ```text
 {{#include ../../examples/kernels/fallback_output.txt}}

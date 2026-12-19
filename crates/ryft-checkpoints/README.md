@@ -151,10 +151,10 @@ deletion and returns `None` if the file is absent.
 
 ## Changing Shapes and Placement
 
-Suppose `state` holds a pair of an embedding table and its optimizer state. A new vocabulary adds 128 tokens to a table
-of 32,000 rows and 768 columns. To load only the table, select `$.0` and allow the optimizer arrays to remain unread.
-The following excerpt uses the `xla` feature, an existing session, a new device mesh and a `Sharding` for the larger
-table on that mesh.
+Suppose `state` holds a pair of an embedding table and its optimizer state. A new vocabulary adds one token. To load
+only the table, select `$.0` and allow the optimizer arrays to remain unread. This excerpt uses the `xla` and
+`checkpoints` features, the saved checkpoint's `path`, an existing session, a new device mesh and a `Sharding` for the
+larger table on that mesh. Try a table with two rows, `[1, 2]` and `[3, 4]`. What should the third row hold?
 
 ```rust
 use std::sync::Arc;
@@ -168,16 +168,21 @@ let options = ParameterizedOptions::new()
     .with_shape_adjustment(Array::scalar(0.0f32)?);
 let arrays = XlaArrayHandler::new(&session, mesh);
 let handler = ParameterizedHandler::new(arrays, Arc::new(SafetensorsFormat)).with_options(options);
-let target = ArrayType::new_static(DataType::F32, [32_128, 768]).with_sharding(sharding)?;
+let target = ArrayType::new_static(DataType::F32, [3, 2]).with_sharding(sharding)?;
 let context = Context::new(handler);
 let embeddings = context.load(&path, target)?;
+let expected = vec![1f32, 2.0, 3.0, 4.0, 0.0, 0.0];
+assert_eq!(embeddings.copy_to_host()?.elements::<f32>()?, expected);
 ```
 
-Rows 0 through 31,999 keep their values. The last 128 rows start at zero. Shrinking the table keeps its first rows. On
-each axis Ryft keeps indices from zero up to the smaller extent, so one axis can grow while another shrinks. Name
-mapping happens first. Changing shape is opt-in. Ryft requires a scalar in the destination data type for every array
-whose shape changes. If the saved table holds `BF16` values, also enable `with_data_type_conversion(true)`. The fill
-remains `F32`.
+The first two rows keep their values. The new row starts at zero because `with_shape_adjustment` supplies a zero fill.
+The same rule adds 128 rows to a table of 32,000 rows and 768 columns when the target shape is `[32_128, 768]`. For a
+large table, inspect only the new rows to avoid copying the whole table back to the host.
+
+Shrinking the table keeps its first rows. On each axis Ryft keeps indices from zero up to the smaller extent, so one
+axis can grow while another shrinks. Name mapping happens first. Changing shape is opt-in. Ryft requires a scalar in
+the destination data type for every array whose shape changes. If the saved table holds `BF16` values, also enable
+`with_data_type_conversion(true)`. The fill remains `F32`.
 
 For a mixed-precision model, use `with_shape_adjustment_fn` to choose a scalar from the parameter path and requested
 array type. Return `None` for parameters that must keep their stored shape.
@@ -218,18 +223,21 @@ can request buffer donation so XLA can reuse input buffers for its outputs. Ryft
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
 memory usage.
 
-For a managed XLA save, borrow the training state and give higher scores to parameters you want to donate first.
-This excerpt uses the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement) and a function
-`will_donate` that selects parameters for the next update.
+For a managed XLA save, borrow the training state and give higher scores to parameters you want to donate first. This
+excerpt uses a `Checkpointer` with the XLA handler from [Changing Shapes and Placement](#changing-shapes-and-placement)
+and a function `will_donate` that selects parameters for the next update. If `state` is just the resized table, its path
+is now the root. Reset the handler's load options with `.with_options(ParameterizedOptions::new())` before creating the
+checkpointer and use `let will_donate = ryft::ParameterPath::is_root;` to select that array.
 
 ```rust
 use ryft::checkpoints::SaveOptions;
 
-let started = checkpointer.save_staged_async(step, &state, SaveOptions::new(), |path, _| {
+let options = SaveOptions::new();
+let started = checkpointer.save_staged_async(step, &state, options, |path, _| {
     usize::from(will_donate(path))
 })?;
 
-// Start the next update here. Collect any background error before using the checkpoint.
+// Start the next update here, then check for any save error.
 if started {
     checkpointer.wait()?;
 }
@@ -317,7 +325,8 @@ For a shared batch number alone, use `Context::new(JsonHandler::default())`. Sav
 
 When the same fields travel together at every step, derive `Checkpointable` to declare their names and handlers once.
 For example, suppose you already have a `Model<P>` and an `Optimizer<P>` that implement `Parameterized<P>`, and a
-`Loader` that implements `StatefulCheckpointable`. The following excerpts save them alongside a step number.
+`Loader` that implements `StatefulCheckpointable`. The following excerpts save them alongside a step number. They use
+the `checkpoints` feature, a `TrainingState<Array>` of host arrays and the default context from the [example](#example).
 
 ```rust
 use ryft::{Checkpointable, Parameter, Parameterized};
@@ -343,11 +352,14 @@ field must support Serde serialization and owned deserialization. Use `#[checkpo
 for a shared cursor.
 
 ```rust
+use ryft::checkpoints::SaveOptions;
+use ryft::Array;
+
 let model = state.model.parameter_types()?;
 let optimizer = state.optimizer.parameter_types()?;
 context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new())?;
 
-let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+let request = TrainingState::<Array>::checkpoint_loads(&context, model, optimizer, loader);
 let restored = context.load_checkpointables(&path, request)?;
 assert_eq!(restored.step, state.step);
 ```
@@ -532,21 +544,25 @@ before writing its replacement, so a failed save can leave neither version avail
 old checkpoint until the new one succeeds.
 
 Local paths use `LocalFileSynchronization::Files` by default. This synchronizes completed files, but a crash can still
-lose the rename that publishes a checkpoint. To synchronize directory entries too, use a configured file system.
+lose the rename that publishes a checkpoint. To synchronize directory entries too, use a configured file system. Pass
+`durable_path("checkpoints/100")` as the path when you save and load step 100.
 
 ```rust
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ryft::checkpoints::{CheckpointPath, LocalFileSynchronization, LocalFileSystem};
 
-let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
-let path = CheckpointPath::new(Arc::new(filesystem), "checkpoints/100");
+fn durable_path(path: impl Into<PathBuf>) -> CheckpointPath {
+    let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
+    CheckpointPath::new(Arc::new(filesystem), path)
+}
 ```
 
 Directory synchronization requires Unix and support from the underlying file system. A failure may leave a visible
-checkpoint. Check `path.is_checkpoint_finalized()?` before retrying. On Apple platforms, Ryft uses `fsync`, which can
-leave data in the drive cache. For disposable snapshots, `LocalFileSynchronization::None` skips synchronization while
-retaining buffered writes, locks and atomic publication. A crash can then lose file contents too.
+checkpoint. Call `is_checkpoint_finalized()?` on the returned path before retrying. On Apple platforms, Ryft uses
+`fsync`, which can leave data in the drive cache. For disposable snapshots, `LocalFileSynchronization::None` skips
+synchronization while retaining buffered writes, locks and atomic publication. A crash can then lose file contents too.
 
 When you delete a checkpoint, Ryft removes its commit marker and `_CHECKPOINT_METADATA` before deleting the arrays. On
 an object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
@@ -743,16 +759,21 @@ With a `Checkpointer`, call `checkpointer.load_and_broadcast(None, state.paramet
 pass `Some(step)`. Each participant waits for pending changes and checks that all selected the same checkpoint. The
 background variant, `checkpointer.load_and_broadcast_async`, keeps the checkpoint in use until the worker finishes.
 
-To restore several entries together, pass the same requests you would give to `load_checkpointables`. For example,
-the [derived training state](#deriving-a-mixed-checkpoint) can restore its model and optimizer on XLA devices while
-each process resumes its own data loader.
+To restore several entries together, pass the same requests you would give to `load_checkpointables`. For example, the
+[derived training state](#deriving-a-mixed-checkpoint) can restore its model and optimizer on XLA devices while each
+process resumes its own data loader. Use the array types of your model and optimizer as before and select
+`TrainingState<xla::Array>` for device arrays.
 
 ```rust
-let request = TrainingState::checkpoint_loads(&context, model, optimizer, loader);
+use ryft::xla;
+
+let request = TrainingState::<xla::Array>::checkpoint_loads(&context, model, optimizer, loader);
 let restored = context.load_checkpointables_and_broadcast(&path, request)?;
 ```
 
-A tuple can restore just the entries you need. Here the model was saved under `state` and the counter under `step`.
+A tuple can restore just the entries you need. Here the model was saved under `state` and the counter under `step`. If
+you just ran the previous request, recreate `model` with `restored.model.parameter_types()?` because the request took
+ownership of the types.
 
 ```rust
 use ryft::checkpoints::JsonHandler;
@@ -820,7 +841,8 @@ let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Ar
 let context = Context::new(handler).with_multiprocessing_options(processes);
 let mut response = context.save_async(&path, state.clone(), SaveOptions::new())?;
 
-// Prepare the next batch here. Wait before the next step so the worker releases its share of the device buffers.
+// Prepare the next batch here. Wait before the next step so the worker
+// releases its share of the device buffers.
 response.result(None)?;
 ```
 
@@ -1020,10 +1042,10 @@ supply credentials through the environment. Allow listing, reading ranges, writi
 multipart uploads under the run prefix. Require consistent reads and listings after writes and conditional creation
 that rejects an existing key. Keep the services running across worker restarts and disable expiry of active snapshots.
 
-Enable `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on each server.
-Replace the two mounts in [the schedule example](#choosing-the-two-schedules) with the following paths. Use the same
-server order, bucket and prefix on every process. Set the storage identifier to the endpoint and bucket so independent
-clients of one bucket agree on its identity.
+Enable `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on each server. In
+[the schedule example](#choosing-the-two-schedules), replace the `let nodes` line with `let nodes = snapshot_nodes()?;`
+and add these functions. Use the same server order, bucket and prefix on every process. Set the storage identifier to
+the endpoint and bucket so independent clients of one bucket agree on its identity.
 
 ```rust
 use std::sync::Arc;
@@ -1037,12 +1059,13 @@ fn node(endpoint: &str) -> Result<CheckpointPath, Box<dyn std::error::Error>> {
         .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
         .with_bucket_name("snapshots")
         .build()?;
-    let filesystem = ObjectStoreFileSystem::new(Arc::new(store))?
-        .with_storage_id(format!("{endpoint}/snapshots"));
+    let filesystem = ObjectStoreFileSystem::new(Arc::new(store))?.with_storage_id(format!("{endpoint}/snapshots"));
     Ok(CheckpointPath::new(Arc::new(filesystem), "training"))
 }
 
-let nodes = [("a", node("https://node-a:9000")?), ("b", node("https://node-b:9000")?)];
+fn snapshot_nodes() -> Result<[(&'static str, CheckpointPath); 2], Box<dyn std::error::Error>> {
+    Ok([("a", node("https://node-a:9000")?), ("b", node("https://node-b:9000")?)])
+}
 ```
 
 All writers send their assigned data to the first server. The primary reads that copy, streams it to the second

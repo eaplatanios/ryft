@@ -2,8 +2,8 @@
 use ryft::xla::{self, Error, PlacementOptions, Session};
 use ryft::{
     Array, Div, MeshAxis, MeshAxisType, ParallelReduce, Placement, Reduce,
-    ReductionKind, ShardMapOptions, Sharding, ShardingDimension, Typed,
-    shard_map,
+    ReductionKind, ShardMapError, ShardMapOptions, Sharding, ShardingDimension,
+    Typed, shard_map,
 };
 // ANCHOR_END: imports
 
@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let replicated = Sharding::replicated(logical_mesh.clone(), 0);
     let samples = Array::vector((1..=8).map(|i| i as f32).collect())?;
     let target = Placement::new(mesh, split.clone())?;
-    let samples = session.place(samples, PlacementOptions::to(target))?;
+    let samples =
+        session.place(samples, PlacementOptions::to(target.clone()))?;
     println!("global input: {}", samples.r#type());
 
     // Normalize the samples so that they sum to one. Each device sums its
@@ -57,20 +58,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert_eq!(total.copy_to_host()?.elements::<f32>()?, [36.0]);
 
-    // Return the local sum without the collective. Each device holds a
-    // different sum, so the replicated output sharding is rejected.
-    let result = shard_map(
-        |local| local.reduce(&[0], ReductionKind::Sum),
-        samples,
-        logical_mesh,
-        split,
-        replicated,
-        ShardMapOptions::new(),
-    );
-    match result {
-        Err(error) => println!("{error}"),
-        Ok(_) => panic!("the local sums differ across devices"),
-    }
+    // Omit the collective. The local sum may vary along `x`, so its type
+    // cannot guarantee that every device returns the same value.
+    let replication_error = |values: xla::Array| {
+        shard_map(
+            |local| local.reduce(&[0], ReductionKind::Sum),
+            values,
+            logical_mesh.clone(),
+            split.clone(),
+            replicated.clone(),
+            ShardMapOptions::new(),
+        )
+        .err()
+        .ok_or("expected a replication error")
+    };
+    let error = replication_error(samples)?;
+    assert!(matches!(
+        error,
+        ShardMapError::OutputVaryingAlongUntiledManualAxis { .. }
+    ));
+
+    // Try eight ones. All four local sums would be 2, but the type check
+    // still fails before the devices compute them.
+    let ones = Array::vector(vec![1.0f32; 8])?;
+    let ones = session.place(ones, PlacementOptions::to(target))?;
+    assert_eq!(replication_error(ones)?, error);
+    println!("{error}");
 
     Ok(())
 }

@@ -1,9 +1,8 @@
 # Compilation Cache
 
-Compiling a function with XLA can take longer than running it. A session therefore keeps every executable it compiles
-in its _compilation cache_, so that a second request for the same program in the same process reuses the executable.
-That cache lives in memory and disappears when the process exits. A _disk cache_ adds a persistent level below it, from
-which a later process can restore an executable instead of compiling the program again.
+Compiling a function with XLA can take longer than running it. A session keeps recently compiled executables in its
+_compilation cache_ so that another dispatcher in the same session can reuse them. A _disk cache_ adds a persistent
+level below the in-memory cache. A later process can then restore an executable instead of compiling the program again.
 
 This chapter separates the two kinds of reuse. You will run one program that computes the energy of a signal with two
 dispatchers, writes the executable to a disk cache and then starts itself as a second process that restores it. The
@@ -12,15 +11,15 @@ misses of [Just-In-Time Compilation](just-in-time-compilation.md) and applies to
 
 ## Example
 
-The only dependency is `ryft` with its `xla` feature:
+Use `ryft` with its `xla` feature and `tempfile` for a fresh cache directory. For a persistent hit, both processes must
+have access to the same signing key on Unix, as [Trusted Storage](#trusted-storage) explains.
 
 ```toml
 {{#include ../../generated/compilation-cache-processes.toml}}
 ```
 
-The program creates its cache directory under the system's temporary directory and deletes it at the end. On Unix, the
-first session with a disk cache also creates a private signing key at `~/.ryft/cache.key` if there is none yet, as
-[Trusted Storage](#trusted-storage) explains.
+The program removes its temporary directory at the end. On Unix, Ryft creates a private signing key at
+`~/.ryft/cache.key` if needed. That key survives the run so that other processes can use the cache.
 
 ```rust
 {{#include ../../examples/compilation_cache/processes.rs:imports}}
@@ -32,7 +31,8 @@ first session with a disk cache also creates a private signing key at `~/.ryft/c
 {{#include ../../examples/compilation_cache/processes.rs:main}}
 ```
 
-`cargo run` prints what each process did:
+Run `cargo run` and compare the two `session cache` lines. The first process compiles once and the second reports a
+persistent hit.
 
 ```text
 {{#include ../../examples/compilation_cache/processes_output.txt}}
@@ -43,11 +43,11 @@ first session with a disk cache also creates a private signing key at `~/.ryft/c
 ### Reuse in One Process
 
 Each dispatcher keeps its own versions. The first call of each dispatcher is a miss and the second is a hit, so the
-statistics of both dispatchers are the same in both processes. A miss does not mean a compilation, though, as
-[Dispatch Misses and XLA Compilations](just-in-time-compilation.md#dispatch-misses-and-xla-compilations) showed. On a
-miss, the dispatcher traces and lowers the function and asks the session for an executable. The session looks the
-program up by its [`CompilationKey`](../api/ryft_xla/compilation/keys/struct.CompilationKey.html), which covers the complete
-StableHLO program together with its compilation options, input and output types and devices.
+statistics of both dispatchers are the same in both processes. A miss does not mean a compilation, though, as [Dispatch
+Misses and XLA Compilations](just-in-time-compilation.md#dispatch-misses-and-xla-compilations) showed. On a miss, the
+dispatcher traces and lowers the function and asks the session for an executable. The session looks the program up by
+its [`CompilationKey`](../api/ryft_xla/compilation/keys/struct.CompilationKey.html), which covers the complete StableHLO
+program together with its compilation options, input and output types and devices.
 
 In the first process, the first dispatcher finds nothing and the session compiles the program, which is the one
 compilation in the output. The second dispatcher traces the same function and produces the same key, so the session
@@ -73,10 +73,10 @@ starts empty, so the first dispatcher's request misses in memory. The session th
 it, and restores the executable without compiling. The output reports one persistent hit and no compilations. The
 second dispatcher hits in memory, as it did in the first process.
 
-The program reads the persistent hit from the statistics rather than from timings, so its output is deterministic. To
-see the write threshold at work, remove `.with_write_thresholds(Duration::ZERO, 0)` and the import of `Duration`. The
-energy compiles in less than a second, so the first process then reports `executables on disk = 0`, and the second
-process compiles again with no persistent hit.
+To see the write threshold at work, remove `.with_write_thresholds(Duration::ZERO, 0)` and the import of `Duration`. If
+`energy` compiles in less than the default threshold of one second, the first process reports `executables on disk = 0`
+and the second process compiles again. A slower compilation can still produce a persistent hit. Restore the zero
+thresholds before trying the next experiment.
 
 ## Cache Settings
 
@@ -104,7 +104,7 @@ all of them:
 - the mesh and the device assignment, by position where the platform can run an executable on other devices of the
   same kinds,
 - the PJRT platform name and version and the kinds of the devices,
-- the exact Ryft, OpenXLA and JAX build, and the `XLA_FLAGS` of the process.
+- the `ryft-xla` package version, the OpenXLA and JAX revisions and the canonical form of `XLA_FLAGS`.
 
 When the session restores an entry, it checks the recorded metadata against its own target and the requested program
 before it loads the native executable. An entry from another target, compiler, mesh or device assignment is treated as
@@ -112,25 +112,33 @@ a miss, and the session compiles the program as if there were no entry. The same
 checksum or its authentication. Such failures never fail the compilation itself, and `persistent_errors` counts the
 read and write failures.
 
-To try a mismatch, add `.env("XLA_FLAGS", "--xla_cpu_enable_fast_math=true")` to the command that starts the second
-process. Its flags then differ from those of the first process, so it reports `persistent hits = 0, compilations = 1`
-although the entry is still on disk.
-
 ## Invalidation
 
-There is no call that invalidates entries, and none is needed for correctness. A change to the program, the options,
-the flags or the Ryft and XLA build changes the persistent key, so the session looks for a different entry and the old
-one is never used. Old entries stay on disk, though. Bound the directory with `with_max_bytes` so that unused entries
-are evicted, or delete the directory to start cold. `Session::clear_cache` only empties the in-memory cache.
+Start with `XLA_FLAGS` unset. Add `.env("XLA_FLAGS", "--xla_cpu_enable_fast_math=true")` just before `.status()?` in the
+command that starts the second process. Predict whether the second process will reuse the executable. Fast math can
+change the code XLA generates, so the flag changes the key. The second process reports
+`persistent hits = 0, compilations = 1` even though the first executable is still on disk.
+
+Now replace that added call with `.env("XLA_FLAGS", "--xla_dump_to=dumps")`. The child runs in the temporary directory,
+so any dumps go there. The second process can reuse the executable and reports one persistent hit. Ryft sorts the flags
+and filters out diagnostic settings such as the dump path. It also omits the corresponding option overrides from the
+persistent key. [Configuration Flags](../xla/configuration-flags.md) shows why an override can still cause a miss in
+memory.
+
+Local changes to Ryft can leave the package version and both upstream revisions unchanged. Use a fresh cache directory
+when testing such changes or when you need XLA to compile again. Old entries stay on disk until you delete them or the
+cache evicts them. Set a size limit with `with_max_bytes` to evict old entries automatically. `Session::clear_cache`
+leaves the disk cache intact.
 
 ## Trusted Storage
 
-A cached executable is native code that the session loads and runs, so the cache must not accept entries from
-someone else. On Unix, Ryft creates a random key in `~/.ryft/cache.key` the first time it needs one, and it signs every
+A cached executable is native code that the session loads and runs, so the cache must not accept entries from someone
+else. On Unix, Ryft creates a random key in `~/.ryft/cache.key` the first time it needs one, and it signs every
 executable it writes with HMAC-SHA-256 over the purpose of the entry, its compilation key and its contents. The
-`~/.ryft` directory must have mode `0700` and the key mode `0600`, and the key must not live inside the cache
-directory. An entry without a valid signature, a modified entry and an entry signed with another key are all misses.
-If the key cannot be created or read, the session still compiles, but it does not restore executables from the disk.
+`~/.ryft` directory must have mode `0700` and the key mode `0600`, and the key must not live inside the cache directory.
+Ryft checks that you own the home directory and that neither the group nor other users can write to it. An entry without
+a valid signature, a modified entry and an entry signed with another key are all misses. If the key cannot be created or
+read, the session still compiles, but it does not restore executables from the disk.
 
 The signature only proves that a process with your key wrote the entry. It does not encrypt the code, and it does not
 cover tuning or profiling records. Keep the home directory and the key private, and put the cache in a directory that
@@ -139,8 +147,8 @@ disk cache.
 
 ## Further Examples
 
-- [Exporting Functions](exporting-functions.md) serializes a portable StableHLO module instead of an executable. An
-  export survives a change of compiler or device, which a cache entry does not.
+- [Exporting Functions](exporting-functions.md) serializes a portable StableHLO module that a compatible consumer can
+  compile for its own devices.
 - [Dynamic Shapes and Padding](dynamic-shapes-and-padding.md) reduces the number of distinct programs, and with it the
   number of cache entries, for inputs of variable length.
 - [`DiskCache`](../api/ryft/struct.DiskCache.html) documents the format of the entries and the eviction rules.

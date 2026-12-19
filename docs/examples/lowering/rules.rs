@@ -89,8 +89,7 @@ impl LoweringRule for AbsAsMaximum {
 // ANCHOR_END: abs_rule
 
 // ANCHOR: energy_rule
-/// Replaces calls of the named composite `guide.energy` on rank-1 inputs
-/// with one dot product of the samples with themselves.
+/// Replaces the sum of squares of three `F32` samples with their dot product.
 struct EnergyAsDot;
 
 impl LoweringRule for EnergyAsDot {
@@ -125,12 +124,15 @@ impl LoweringRule for EnergyAsDot {
         output_types: &[Type],
         target_platform: Option<&str>,
     ) -> Result<CompositeReplacement, Error> {
-        let _ = (output_types, target_platform);
-        let rank = match input_types {
-            [Type::Array(samples)] => samples.rank(),
-            _ => 0,
-        };
-        if key.version() == 1 && rank == 1 {
+        let _ = target_platform;
+
+        // Match the name, version and attributes as well as both types.
+        // The mean square has the same types but a different key.
+        let energy = CompositeKey::new("guide.energy", 1);
+        let input = Type::from(ArrayType::new_static(DataType::F32, [3]));
+        let output = Type::from(ArrayType::scalar(DataType::F32));
+        let supported = input_types == [input] && output_types == [output];
+        if key == &energy && supported {
             Ok(CompositeReplacement::Optional)
         } else {
             Ok(CompositeReplacement::None)
@@ -152,17 +154,23 @@ fn main() -> Result<(), Error> {
         .named_composite_lowering_rule("guide.energy", EnergyAsDot)
         .build()?;
 
-    // Define the energy as a named composite. Its body is the `energy`
-    // function, and its key names the computation that the body performs.
+    // Define two named composites. Both reduce the first dimension, so
+    // they share an output type rule. Give the mean square a distinct key
+    // because its body also divides by the number of samples.
+    let output_type = |samples: Type| -> Result<Type, ProgramError> {
+        let samples = <&ArrayType>::try_from(&samples)?;
+        Ok(Type::from(samples.without_dimension(0)?.0))
+    };
     let key = CompositeKey::new("guide.energy", 1);
+    let mean_key = key.clone().with_attribute("mean", true);
     let named_energy = composite(|samples: ArrayTracer| energy(samples))
-        .with_named_composite(key, |samples: Type| {
-            let samples = <&ArrayType>::try_from(&samples)?;
-            Ok(Type::from(samples.without_dimension(0)?.0))
-        });
+        .with_named_composite(key, output_type);
+    let mean_square =
+        composite(|samples: ArrayTracer| samples.mul(&samples)?.mean(&[0]))
+            .with_named_composite(mean_key, output_type);
 
-    // Lower and run `abs` and the energy in both sessions, and check that
-    // the custom rules compute what the built-in lowering computes.
+    // Compare both sessions on the same input. Check that the mean
+    // square still divides the energy by three in the custom session.
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
     let mut results = Vec::new();
     for (name, session) in [("built-in", &builtin), ("custom", &custom)] {
@@ -174,7 +182,13 @@ fn main() -> Result<(), Error> {
             lower_and_run(session, samples.clone(), |x| named_energy.call(x))?;
         let energy = energy.elements::<f32>()?;
         println!("  energy = {energy:?}");
-        results.push((magnitudes, energy));
+        let mean =
+            lower_and_run(session, samples.clone(), |x| mean_square.call(x))?;
+        let mean = mean.elements::<f32>()?;
+        println!("  mean square = {mean:?}");
+        assert_eq!(energy, [13.0]);
+        assert_eq!(mean, [13.0 / 3.0]);
+        results.push((magnitudes, energy, mean));
     }
     assert_eq!(results[0], results[1]);
 

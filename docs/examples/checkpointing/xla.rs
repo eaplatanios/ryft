@@ -103,22 +103,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpointer.checkpoints().iter().map(StepMetadata::step).collect();
     let latest = checkpointer.latest().ok_or("no saved step")?.step();
     println!("saved steps = {steps:?}, resuming after step {latest}");
+    assert_eq!(steps, [3, 4]);
+    assert_eq!(latest, 4);
     let mut state =
         checkpointer.load(Some(latest), initial.parameter_types()?)?;
 
-    // Take the remaining steps and compare with the uninterrupted run.
+    // Take the remaining steps. Each save replaces the oldest checkpoint.
     for step in latest + 1..=6 {
         state = train_step(&optimizer, state)?;
         checkpointer.save(step, &state, &SaveOptions::new())?;
     }
+    let steps: Vec<u64> =
+        checkpointer.checkpoints().iter().map(StepMetadata::step).collect();
+    assert_eq!(steps, [5, 6]);
+    checkpointer.close()?;
 
+    // Compare both coordinates at full precision with the uninterrupted run.
     let resumed = state.point.coordinates()?;
     let uninterrupted = expected.point.coordinates()?;
     println!("resumed:       point = {resumed:.4?}");
     println!("uninterrupted: point = {uninterrupted:.4?}");
     assert_eq!(resumed, uninterrupted);
-
-    checkpointer.close()?;
 
     Ok(())
 }

@@ -9,4 +9,4 @@ saved the state after update 150
 update 200: loss = 0.0033
 saved the state after update 200
 predictions = [-0.932, 1.077, 0.942, -1.041]
-compiled 2 times, reused 199 times
+dispatch misses = 2, hits = 199

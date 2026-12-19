@@ -13,6 +13,7 @@ fn main() -> Result<(), Error> {
     let session = Session::new()?;
     let samples = Array::vector(vec![0.5f32; 1024])?;
     let samples = session.place(samples, PlacementOptions::default())?;
+    session.synchronize()?;
     eprintln!("setup: {:.1?}", start.elapsed());
 
     // Call the function eagerly. Each operation runs as a program of its
@@ -33,9 +34,11 @@ fn main() -> Result<(), Error> {
     let shorter = Array::vector(vec![0.5f32; 512])?;
     let shorter = session.place(shorter, PlacementOptions::default())?;
     energy(shorter)?;
+    session.synchronize()?;
     report(&session, "eager, after 512 samples");
 
-    // Compile the whole function instead, for one device.
+    // Create a dispatcher that compiles the whole function for one device
+    // on its first call.
     let options = CompilationOptions::new(session.mesh([])?);
     let compiled = jit::<_, ArrayType, ArrayType, _>(
         |(), samples| Ok(energy(samples)?),
@@ -64,8 +67,8 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs `call` and returns how long it took to return (i.e., to dispatch
-/// its work) and how long the device took to complete that work after.
+/// Measures the time until `call` returns and the remaining time the host
+/// spends waiting for the session.
 fn time<T, E: Into<Error>>(
     session: &Session,
     call: impl FnOnce() -> Result<T, E>,
@@ -74,8 +77,12 @@ fn time<T, E: Into<Error>>(
     let output = call().map_err(Into::into)?;
     let dispatch = start.elapsed();
     session.synchronize()?;
+    let wait = start.elapsed() - dispatch;
+
+    // Release the output outside both intervals so cleanup adds no time.
     drop(output);
-    Ok((dispatch, start.elapsed() - dispatch))
+
+    Ok((dispatch, wait))
 }
 
 /// Prints the activity of the eager dispatch cache of `session` and the
@@ -89,16 +96,17 @@ fn report(session: &Session, label: &str) {
     );
 }
 
-/// Prints the dispatch and completion times of the first call and their
+/// Prints the dispatch and host wait times of the first call and their
 /// means over the later calls to standard error.
 fn report_timings(label: &str, timings: &[(Duration, Duration)]) {
     let (first, later) = timings.split_first().unwrap();
     let count = later.len() as u32;
-    let dispatch = later.iter().map(|(d, _)| *d).sum::<Duration>() / count;
-    let completion = later.iter().map(|(_, c)| *c).sum::<Duration>() / count;
+    let dispatch = later.iter().map(|time| time.0).sum::<Duration>() / count;
+    let wait = later.iter().map(|time| time.1).sum::<Duration>() / count;
     eprintln!(
-        "{}: first call {:.1?} + {:.1?}, later calls {:.1?} + {:.1?}",
-        label, first.0, first.1, dispatch, completion,
+        "{label} (dispatch + host wait): first call {:.1?} + {:.1?}, \
+         later calls {dispatch:.1?} + {wait:.1?}",
+        first.0, first.1,
     );
 }
 // ANCHOR_END: main

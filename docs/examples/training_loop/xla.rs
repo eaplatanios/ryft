@@ -35,7 +35,7 @@ const BATCH_SIZE: usize = 8;
 /// Number of mini-batches in the dataset, which the loop visits in turn.
 const BATCH_COUNT: usize = 4;
 
-/// Number of mini-batches on the device, including the one in use.
+/// Limit on queued mini-batches, including the next one to submit.
 const PREFETCH: u64 = 2;
 
 /// Performs one training step on the tracers of a compiled function.
@@ -43,14 +43,15 @@ fn train_step(
     optimizer: &Adam<f64>,
     ((model, state), inputs, targets): StepInputs<ArrayCompilationTracer>,
 ) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
-    // Compute the loss function and its gradients.
+    // Differentiate the loss with respect to the model, using the
+    // mini-batch as captured data.
     let (loss, gradients) = differentiate_at(model.clone())
         .with_captures((inputs, targets))
         .value_and_gradient(|model, (inputs, targets)| {
             loss(&model, &inputs, &targets)
         })?;
 
-    // Perform a model update as a single optimization step.
+    // Update both the model and the running statistics of Adam.
     let (updates, state) =
         optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
     let model = model.apply_updates(updates)?;
@@ -93,9 +94,8 @@ fn train(
     let mut next = updates.start;
     for index in updates.clone() {
         // ANCHOR: prefetch
-        // Keep up to `PREFETCH` mini-batches on the device. Placement usually
-        // returns before its copy completes, so copying the next mini-batch
-        // overlaps with the current step.
+        // Queue up to `PREFETCH` mini-batches. A copy for a later step
+        // can overlap the current step. Earlier steps may still be running.
         while next < updates.end && next < index + PREFETCH {
             let batch = mini_batch(next as usize % BATCH_COUNT)?;
             let options = PlacementOptions::default();
@@ -131,18 +131,35 @@ fn train(
     Ok(state)
 }
 
-/// Copies the parameters of `model` to the host.
-fn host_parameters(model: &Mlp<xla::Array>) -> Result<Vec<f32>, xla::Error> {
-    let mut parameters = Vec::new();
-    for array in model.parameters() {
-        parameters.extend(array.copy_to_host()?.elements::<f32>()?);
+/// Checks both counts after `step` updates and copies the model and its
+/// two sets of Adam moments to the host for comparison.
+fn snapshot(
+    (model, optimizer): &TrainingState<xla::Array>,
+    step: u64,
+) -> Result<Vec<f32>, xla::Error> {
+    // Check that bias correction and the schedule advanced together.
+    let adam = optimizer.adam();
+    for count in [adam.count(), optimizer.learning_rate().count()] {
+        let value = count.copy_to_host()?.elements::<i32>()?[0];
+        assert_eq!(value as u64, step);
     }
-    Ok(parameters)
+
+    // Visit the weights and biases in the same order in all three groups.
+    let mut values = Vec::<f32>::new();
+    for group in [model, adam.first_moments(), adam.second_moments()] {
+        for array in group.parameters() {
+            values.extend(array.copy_to_host()?.elements::<f32>()?);
+        }
+    }
+    assert_eq!(values.len(), 3 * 17);
+    assert!(values.iter().all(|value| value.is_finite()));
+    Ok(values)
 }
 // ANCHOR_END: step
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn Error>> {
+    // Keep the four exact XOR examples for the final prediction check.
     let (model, inputs, targets) = xor_problem()?;
 
     // Create a session, which connects this program to the devices that
@@ -186,25 +203,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         Checkpointer::new(directory.path(), context, options)?;
     // ANCHOR_END: checkpointer
 
-    // Train for 101 updates and keep the parameters after the last one.
+    // Train for 101 updates and keep a host snapshot for comparison.
     let training = train(&session, &step, &mut checkpointer, training, 0..101)?;
-    let uninterrupted = host_parameters(&training.0)?;
+    let uninterrupted = snapshot(&training, 101)?;
 
     // ANCHOR: resume
-    // Stop the run as if it were interrupted. Only the types of the training
-    // state remain, and they tell the checkpointer what to restore.
+    // Keep the array types so the checkpointer knows what to restore.
     let types = training.parameter_types()?;
+
+    // Release the device state to simulate losing it in an interruption.
     drop(training);
 
     // Restore the latest checkpoint and repeat the update that follows it.
     let saved = checkpointer.latest().ok_or("no checkpoint")?.step();
+    assert_eq!(saved, 100);
     let training = checkpointer.load(Some(saved), types)?;
     println!("restored the state after update {saved}");
     let training =
         train(&session, &step, &mut checkpointer, training, saved..saved + 1)?;
-    let resumed = host_parameters(&training.0)?;
+    let resumed = snapshot(&training, saved + 1)?;
 
-    // Compare the update after resuming with the uninterrupted update.
+    // Compare every parameter and moment after the repeated update.
+    assert_eq!(uninterrupted.len(), resumed.len());
     let difference = uninterrupted
         .iter()
         .zip(&resumed)
@@ -215,30 +235,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ANCHOR_END: resume
 
     // ANCHOR: timing
-    // Finish training and time the remaining updates. Steps run
-    // asynchronously, so wait for all submitted work before reading the
-    // clock.
+    // Time updates 102 through 200. Wait at both ends so earlier work
+    // is excluded and every timed step finishes before the clock stops.
+    session.synchronize()?;
     let start = Instant::now();
     let (model, _) =
         train(&session, &step, &mut checkpointer, training, saved + 1..200)?;
     session.synchronize()?;
-    eprintln!("updates {}..200 took {:?}", saved + 2, start.elapsed());
+    eprintln!("updates {}..=200 took {:?}", saved + 2, start.elapsed());
     // ANCHOR_END: timing
+
+    // Close the run after the final save and propagate any error.
+    checkpointer.close()?;
 
     // Check the predictions for the four XOR examples.
     let predictions = model.forward(&inputs)?.copy_to_host()?;
     let predictions = predictions.elements::<f32>()?;
     let targets = targets.copy_to_host()?.elements::<f32>()?;
     println!("predictions = {predictions:.3?}");
+    assert_eq!(predictions.len(), targets.len());
     for (prediction, target) in predictions.iter().zip(targets) {
         assert!((prediction - target).abs() < 0.1);
     }
 
-    // Check how often the dispatcher compiled the step and how often it
-    // reused it. The restored state needed a second compiled step.
+    // Count dispatch misses. The restored state has different input types,
+    // so its first update needs a second specialization.
     let statistics = dispatcher.statistics();
     println!(
-        "compiled {} times, reused {} times",
+        "dispatch misses = {}, hits = {}",
         statistics.dispatch_misses, statistics.dispatch_hits
     );
     assert_eq!(

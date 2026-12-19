@@ -32,17 +32,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for policy in [
         ProgramBatchingOutputAxesPolicy::Natural,
         ProgramBatchingOutputAxesPolicy::AlignAllTo(Axis::from(0)),
+        // Leave both axes as the loop produces them. A replicated entry
+        // in this policy lets a mapped output keep its axis.
+        ProgramBatchingOutputAxesPolicy::AlignEachTo(vec![
+            BatchAxis::replicated(),
+            BatchAxis::replicated(),
+        ]),
     ] {
+        println!("{policy:?}:");
         let batched = program.batched(
             3,
             ShardingDimension::Replicated,
             &[BatchAxis::replicated(), BatchAxis::new(0)],
-            policy.clone(),
+            policy,
         )?;
-        let axes = batched.output_axes().to_vec();
-        let (batched, _) = batched.into_parts();
+        let (batched, axes) = batched.into_parts();
         let outputs = batched.interpret(inputs.clone())?;
-        println!("{policy:?}:");
+
+        // Read the axis and shape of each output alongside its values.
         for (axis, output) in axes.iter().zip(&outputs) {
             let elements = output.elements::<f32>()?;
             println!("  {axis}, {}, {elements:?}", output.r#type());

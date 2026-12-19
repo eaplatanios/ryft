@@ -14,7 +14,12 @@ fn new_session(
         Platform::Cuda | Platform::Rocm => {
             builder.profile_guided_optimization(options).build()
         }
-        _ => builder.build(),
+        Platform::Auto
+        | Platform::Cpu
+        | Platform::Tpu
+        | Platform::Neuron
+        | Platform::Metal
+        | Platform::Mps => builder.build(),
     }
 }
 

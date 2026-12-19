@@ -57,7 +57,8 @@ they belong to. The stored array stays on the device, so `host` copies each snap
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends.
+Run `cargo run` on either backend. Look for the write error comparing `f32[3]` with `f32[2]`. Compare the last count
+after the rejected write with the last count in the frozen value.
 
 ```text
 {{#include ../../examples/references/basics_output.txt}}
@@ -90,20 +91,20 @@ handle, so the program keeps using `counts` after each update.
 
 `counts.at(&index![1..3]).view()?` derives a [view](../api/ryft/struct.Indexed.html#method.view), a handle that
 addresses elements 1 and 2 of the same storage. Deriving a view reads nothing. Each access through the view touches only
-the elements it addresses, and it still names the complete allocation:
+the elements it addresses. Here is the storage just after `middle.write` succeeds.
 
 ```text
                  ┌───────┬───────┬───────┬───────┐
   storage        │  1.0  │  5.0  │  6.0  │  0.0  │
                  └───────┴───────┴───────┴───────┘
-  counts, alias  ◀─────────── f32[4] ────────────▶
+  counts         ◀─────────── f32[4] ────────────▶
   middle                 ◀─── f32[2] ────▶
 ```
 
-Writing `[5, 6]` through `middle` is therefore visible through `counts`, whose next read returns `[1, 5, 6, 0]`. Cloning
-a handle also shares the storage rather than copying the stored array, so `alias` and `counts` are two names for one
-allocation. A view accepts host integers, unit-stride slices that go forward, an ellipsis and scalar integer arrays. It
-rejects new axes, masks, strided or reversed slices and out-of-bounds host integers.
+Writing `[5, 6]` through `middle` is visible through `counts`, whose next read returns `[1, 5, 6, 0]`. Cloning a handle
+also shares the storage, so the later clone `alias` names the same allocation as `counts`. A view accepts host integers,
+unit-stride slices that go forward, an ellipsis and scalar integer arrays. It rejects new axes, masks, strided or
+reversed slices and out-of-bounds host integers.
 
 ### Freezing
 
@@ -115,13 +116,14 @@ that the compiler cannot connect to the frozen one, so `alias.read()` compiles a
 
 ## A Write of the Wrong Shape
 
-A write must supply a value of exactly the referent type of the handle it goes through. The referent of `middle` is
-`f32[2]`, not the `f32[4]` of `counts`. Change the reference program so that it writes `vec![5.0f32, 6.0, 7.0]` through
-`middle`, and the program stops at that write and reports that "`reference_write` replacement type `f32[3]` must exactly
-match reference referent type `f32[2]`".
+A write must supply exactly the referent type of the handle it goes through. The allocation holds four elements, but
+`middle` expects `f32[2]`. The example tries to write `[5, 6, 7]`, catches the error and reads `counts` again. The last
+count is still 0.
 
-To replace more elements, derive a view that covers them. With `index![1..4]`, the same write sets the last three
-elements and the frozen value is `[1, 5, 6, 7]`. To replace every element, write a complete array through `counts`.
+To replace three elements, the example derives `tail` with `index![1..4]`. This view accepts the same `f32[3]`
+replacement, so freezing `counts` now returns `[1, 5, 6, 7]`. The program checks that the earlier snapshot `unchanged`
+still holds `[1, 5, 6, 0]` even after the successful write and the freeze. To replace every element, write a complete
+array through `counts`.
 
 ## Further Examples
 

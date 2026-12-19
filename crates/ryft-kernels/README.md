@@ -962,28 +962,55 @@ derivative rules or a pure fallback to a definition, use [`ryft::xla::KernelStag
 
 Use `for i in 0..N` to stage one body with a scalar `I64` index. If a runtime value determines when to stop, use a
 [bounded `while` loop][loop]. For instance, the [paged attention kernel][paged-kernels] processes only the pages needed
-by a group of queries. The following fragment belongs inside a `#[kernel]` body. Your application supplies `table`, a
-rank-3 page table indexed by row, split and page slot. The kernel computes `length`, the live token count for one split,
-and `page_size`, the number of tokens on each page. Both are scalar `U32` arrays. The macro recognizes `#[specialize]`
-and `#[bound(...)]`. The comment stands in for the page lookup and attention calculation.
+by a group of queries. This smaller host example counts how many pages it would visit for one split. Each page holds 16
+tokens. With 19 live tokens, the first page is full and the second holds the last three tokens.
 
 ```rust
-#[specialize]
-if table.shape()[2] > 0 {
+use ryft::{Array, kernel};
+
+#[kernel]
+fn pages_visited(
+    #[input(data_type = U32, rank = 1)] table: &Array,
+    #[input(data_type = U32, rank = 0)] length: &Array,
+    #[output(data_type = U32, shape = [])] count: &mut Array,
+) {
     let mut slot = 0u32;
 
-    #[bound(table.shape()[2])]
-    while slot * page_size < length {
-        // Look up this page and incorporate its live tokens.
-        slot += 1u32;
+    #[specialize]
+    if table.shape()[0] > 0 {
+        #[bound(table.shape()[0])]
+        while slot * 16u32 < length.load() {
+            slot += 1u32;
+        }
     }
+
+    count.store(slot);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Allow three page slots and vary the number of live tokens at runtime.
+    let table = Array::vector(vec![2u32, 0, 1])?;
+    assert_eq!(pages_visited(&table, &Array::scalar(19u32)?)?, Array::scalar(2u32)?);
+    assert_eq!(pages_visited(&table, &Array::scalar(0u32)?)?, Array::scalar(0u32)?);
+    assert_eq!(pages_visited(&table, &Array::scalar(49u32)?)?, Array::scalar(3u32)?);
+
+    // With an empty table the kernel omits the loop entirely.
+    let empty = Array::vector(Vec::<u32>::new())?;
+    assert_eq!(pages_visited(&empty, &Array::scalar(0u32)?)?, Array::scalar(0u32)?);
+
+    Ok(())
 }
 ```
 
-The last dimension of `table` gives the maximum number of pages in a split. The bound must be positive, so the static
-branch omits the loop for an empty table. A false initial predicate skips the body. Reaching the bound returns the
-current state without another predicate evaluation. Initialize any required outputs even when the body never runs. A
-copy started in a loop body must finish in that body.
+The number of slots sets the upper bound on the page count, so this kernel needs only the shape of the table. The
+attention kernel also reads the physical page number from each live slot. Its table has two more dimensions for the row
+and split, so its bound is `table.shape()[2]`. The bound must be positive. The `#[specialize]` branch omits the loop for
+an empty table.
+
+With zero tokens, the first predicate is false and the kernel stores zero. With 49 tokens, a fourth page would be
+needed, but the loop reaches its bound and returns three without testing the predicate again. Validate lengths against
+capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
+when the body never runs. A copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same

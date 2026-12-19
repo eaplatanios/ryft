@@ -11,8 +11,9 @@ for an array that is created from no input at all.
 ## Example
 
 A _backend_ is the implementation that carries out the array operations. Both programs below compute the energy of the
-samples $(-2, 0, 3)$, record the function as a program, differentiate it twice and create an array of zeros. Pick the
-backend you want to run. Each choice has its own dependency entries and a complete program for `src/main.rs`.
+samples $(-2, 0, 3)$, record the function as a program and create an array of zeros. They compute the gradient once with
+a context inferred from the samples and once with an explicit context. Each backend has its own dependency entries and a
+complete program for `src/main.rs`.
 
 <div class="tabs" data-tabs-key="backend">
 
@@ -73,6 +74,11 @@ immediately, a tracing context records an instruction and a transform context, s
 `differentiate_at`, applies the operation's rule and passes the rewritten work to its parent context. Every value knows
 its context, and the program above never chooses one except where it says so.
 
+A [`Domain`](../api/ryft/trait.Domain.html) specifies which types, values and operations a program can contain. A
+[`Context`](../api/ryft/trait.Context.html) gives those operations behavior. Compare the first two calls of `energy`.
+Both use the same multiplication and sum, but on the second call the tracing context records two instructions. You can
+then choose the context that runs those instructions.
+
 ### Eager Execution
 
 `energy(samples.clone())` passes an array, so each operation runs in the array's eager context. On the reference
@@ -90,8 +96,9 @@ a tracer carries only the type of the samples. The same program describes every 
 backends record it identically. [Transforms and Programs](transforms-and-programs.md#reading-a-program) reads it line by
 line.
 
-Tracing does not need a context instance. `trace` takes the context type from the Rust type of its input, so the samples
-only supply their type.
+You do not need to pass a context to `trace`. It infers the domain from the input, creates a tracing context and calls
+your Rust function with a tracer. Rust code in the function runs during tracing, even though replay is when the recorded
+operations act on the samples.
 
 ### Choosing the Context of a Replay
 

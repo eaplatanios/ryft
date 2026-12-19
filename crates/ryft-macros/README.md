@@ -117,12 +117,19 @@ The [parameter documentation][parameters] covers supported containers and their 
 
 ## Checkpoints
 
-Enable `ryft`'s `checkpoints` feature to use `#[derive(Checkpointable)]`. A model that implements `Parameterized` can
-share a checkpoint with a JSON counter. The following excerpt keeps the model under the standard `state` name so a
-separate inference program can load it on its own.
+Run `cargo add ryft --no-default-features --features checkpoints` to use `#[derive(Checkpointable)]`. A model that
+implements `Parameterized` can share a checkpoint with a JSON counter. This program checks which names a separate
+inference program would use to load the model or the counter on its own.
 
 ```rust
-use ryft::{Checkpointable, Parameter};
+use ryft::checkpoints::Context;
+use ryft::{Array, Checkpointable, Parameter, Parameterized, ProgramError};
+
+#[derive(Clone, Parameterized)]
+struct Model<P: Parameter> {
+    weight: P,
+    bias: P,
+}
 
 #[derive(Checkpointable)]
 struct TrainingState<P: Parameter> {
@@ -132,11 +139,26 @@ struct TrainingState<P: Parameter> {
     #[checkpoint(json)]
     step: u64,
 }
+
+fn main() -> Result<(), ProgramError> {
+    // Reuse the coefficients from the layer above and record the step separately.
+    let model = Model { weight: Array::scalar(2.0f32)?, bias: Array::scalar(1.0f32)? };
+    let training = TrainingState { model, step: 12 };
+
+    // Inspect the entries that the default host context would save, without writing any files.
+    let context = Context::default();
+    let entries = training.checkpointables(&context);
+    assert_eq!(entries.names().collect::<Vec<_>>(), ["state", "step"]);
+
+    Ok(())
+}
 ```
 
-The derivation generates `checkpointables` for borrowed saves, `into_checkpointables` for background saves and
-`checkpoint_loads` for restoring a `TrainingState`. See [deriving a mixed checkpoint][checkpoints] for a complete
-description of the restore inputs, including how to restore a data loader on each process.
+`#[checkpoint(name = "state")]` gives the model the standard name `state`. Remove that attribute and change the first
+expected name to `model` to use the field name instead. The `step` entry keeps its own name and stores the counter as
+JSON. The derive generates `checkpointables` for borrowed saves, `into_checkpointables` for background saves and
+`checkpoint_loads` for restoring a `TrainingState`. See [deriving a mixed checkpoint][checkpoints] for the restore
+inputs, including how to restore a data loader on each process.
 
 ## Operations
 

@@ -1,8 +1,8 @@
 # Differentiation
 
-A derivative tells you how a result changes when you move an input. Ryft computes derivatives from the same generic Rust
-function that computes the result. Below, one small function is differentiated in every way that Ryft offers for a
-single function, and each answer is checked by hand or against a finite difference.
+A derivative tells you how a result responds to a small change in an input. You can use the same generic Rust function
+to compute a value, its gradient or its derivative along a direction. This chapter checks the answers by hand and
+against a finite difference.
 
 This chapter assumes you have run the [Introduction](../index.md) and read [Training a Network on
 XOR](../training/xor.md), which call `differentiate_at`, `with_captures` and `value_and_gradient`. You will compare
@@ -22,7 +22,7 @@ For the samples $x = (-2, 0, 3)$ and the reference $r = (-1, 0, 1)$, the differe
 $E = 1 + 0 + 4 = 5$. The value is $\ln 6 \approx 1.7918$ and the gradient is $(-2, 0, 4) / 6 = (-1/3, 0, 2/3)$. Unlike
 the energy alone, $f$ is not quadratic, so a finite difference only approximates its derivative.
 
-The function reuses `energy` from the Introduction:
+The function reuses `energy` from the Introduction.
 
 ```rust
 {{#include ../../examples/differentiation/distance.rs:distance}}
@@ -82,16 +82,20 @@ reading it. The functions and the derivative calls are unchanged.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends:
+Run `cargo run` on either backend and compare the last two lines. Each estimate agrees with the corresponding gradient
+entry to four decimal places.
 
 ```text
 {{#include ../../examples/differentiation/output.txt}}
 ```
 
-The value is $\ln 6$ and the gradient is $(-1/3, 0, 2/3)$, as computed above. The program checks that the gradient is
-within $10^{-6}$ of these fractions and that each finite difference is within $10^{-3}$ of them. Moving the last sample
-changes the distance twice as fast as moving the first one, in the opposite direction, and moving the middle sample,
-which already equals its reference, does not change it at all.
+The value is $\ln 6$ and the gradient is $(-1/3, 0, 2/3)$. The program checks each gradient entry to within $10^{-6}$ of
+its exact value and each finite difference to within $10^{-3}$. The last sample has twice the slope of the first, with
+the opposite sign.
+
+Does the middle sample matter? Its derivative is zero here because the sample equals its reference. Moving it by $h$
+still adds $h^2$ to the energy, so the distance becomes $\ln(6 + h^2)$. The change is invisible to first order. For
+example, moving that sample from 0 to 1 increases the distance to $\ln 7$.
 
 ## How Differentiation Works
 
@@ -122,10 +126,10 @@ estimate for the last sample is 0.66666, which is within $7 \times 10^{-6}$ of $
 formula itself is off by a term that shrinks like $h^2$, and each evaluation is rounded to `F32`, which loses more of
 the difference as the two evaluations get closer.
 
-A smaller step is therefore not always better. Change `step` to `1e-6f32` and the estimates on the reference backend
-become −0.2980, 0 and 0.6557, and the assertion with a tolerance of $10^{-3}$ fails. The gradient from Ryft is
-unaffected by the step, because it applies the derivative rule of each operation rather than comparing two nearby
-values. A finite difference is a test of a derivative, not a replacement for one.
+A smaller step can make the estimate worse. Change `step` to `1e-6f32` and the estimates on the reference backend become
+−0.2980, 0 and 0.6557. The assertion with a tolerance of $10^{-3}$ fails. The gradient from Ryft is unaffected because
+it applies the derivative rule of each operation. Restore `step` to `1e-2f32` to check the gradient with a finite
+difference that is accurate enough here.
 
 ### Derivatives in One Direction
 
@@ -166,9 +170,10 @@ as in the XLA program, and print the same values once copied to the host.
 
 ### Choosing What Is Differentiated
 
-The program passes the reference as a _capture_. A capture is an input that the function reads but that is not
-differentiated, so Ryft returns no derivative for it. The following excerpt contrasts a capture with the two other ways
-to keep a value out of a gradient. It needs one more import, `use ryft::StopGradient;`. Replace `main` with:
+The program passes the reference as a _capture_. A capture is an input that the function reads but that is held fixed
+during differentiation, so Ryft returns no derivative for it. Compare that choice with stopping a gradient inside the
+function and returning an auxiliary output. In the reference program, add `use ryft::StopGradient;` and replace `main`
+with the following function.
 
 ```rust
 {{#include ../../examples/differentiation/captures.rs:main}}
@@ -195,11 +200,12 @@ second time. Rust cannot infer the type of the auxiliary output from the closure
 
 ### When the Output Is Not a Scalar
 
-The last call asks for the gradient of $x - r$, which has three elements. A gradient is defined only for a function with
-one output, so Ryft rejects the request with
-[`DifferentiationError::NonScalarGradientOutput`](../api/ryft/enum.DifferentiationError.html#variant.NonScalarGradientOutput)
-and the message printed on the last line. Summing the outputs first would produce a gradient, but of the sum, which is a
-different function.
+The last call asks for the gradient of $x - r$, which has shape `[3]`. `gradient` requires a rank-0 scalar output. Even
+a vector of shape `[1]` has rank 1 and fails this check. Ryft returns
+[`DifferentiationError::NonScalarGradientOutput`][non-scalar] with the message on the last line. Sum the elements first
+if you want the gradient of their sum.
+
+[non-scalar]: ../api/ryft/enum.DifferentiationError.html#variant.NonScalarGradientOutput
 
 For a function with several outputs, call `vjp` and apply the pullback to an array with the shape of the output, which
 weights each output element, or call `jvp` with a direction. To get every partial derivative of every output, see

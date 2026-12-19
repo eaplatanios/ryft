@@ -7,7 +7,7 @@ ordinary calls, so the code that calls the function does not change.
 
 This chapter configures a policy for that lifecycle, shows what happens on a platform that cannot profile and walks
 through the lifecycle on CUDA, including a profile that a second session reloads from disk. It applies to the XLA
-backend only and assumes the `jit` dispatcher of [Just-in-Time Compilation](../compilation/just-in-time-compilation.md).
+backend only and assumes the `jit` dispatcher of [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
 Only CUDA and ROCm can profile. This guide ran the CPU part on the CPU plugin and the CUDA part on a DGX Spark with one
 NVIDIA GB10 and the CUDA 13.4 runtime libraries, in one process.
 
@@ -25,7 +25,8 @@ The first program needs `ryft` with its `xla` feature and runs on any supported 
 {{#include ../../examples/profiling/targets.rs:main}}
 ```
 
-On a host whose session uses the CPU plugin, `cargo run` prints:
+Run `cargo run` and compare the last two lines. The first request fails because it requires profiling on the CPU. The
+second succeeds with no policy.
 
 ```text
 {{#include ../../examples/profiling/targets_output.txt}}
@@ -60,15 +61,16 @@ refuses the policy instead of ignoring it. Building the CPU session in the examp
 whose message names the platform that it found. `CompiledFunction::profile_guided` and compiling a function whose
 options carry a policy fail the same way.
 
-A program that also runs elsewhere supplies the policy only on a platform that can profile, as `new_session` does. Its
-CPU session has no policy, which `session.profile_guided_optimization()` confirms by returning `None`. The rest of the
-program then runs the baseline executable on every platform.
+The example's `new_session` supplies the policy only when you explicitly select CUDA or ROCm. It leaves profiling off
+for `Platform::Auto`, even if that choice would select a GPU. The program ends by checking that the CPU session built
+this way returns `None` from `session.profile_guided_optimization()`.
 
 ### The Phases
 
-The second program runs the lifecycle on CUDA. It compiles the `energy` function of the [introduction](../index.md) with
-`jit` in a session that has a policy and a disk cache, calls it five times and prints the phase after each call. A
-second session then compiles the same function again and calls it once. It needs `ryft` with its `cuda-13` feature:
+The second program uses `jit` to compile the `energy` function of the [Introduction](../index.md) in a CUDA session with
+a policy and a disk cache. It calls the function five times and prints the phase after each call. A second session then
+calls the same function once. This requires Linux, an NVIDIA GPU and the CUDA 13 PJRT plugin with its profiler
+extension. Enable the `cuda-13` feature of `ryft` and add `tempfile` for the shared cache directory.
 
 ```toml
 {{#include ../../generated/profiling-cuda.toml}}
@@ -82,30 +84,32 @@ second session then compiles the same function again and calls it once. It needs
 {{#include ../../examples/profiling/cuda.rs:main}}
 ```
 
-It needs Linux with an NVIDIA GPU and the CUDA 13 PJRT plugin, including its profiler extension. On the DGX Spark, the
-first session printed the phase `Profiling` after calls 0 and 1, with one profile collected after call 1, and
-`Optimized { profiles_collected: 2, profile_attempts: 2 }` after calls 2 to 4. Its statistics lines were
+On the DGX Spark, the first session printed the phase `Profiling` after calls 0 and 1, with one profile collected after
+call 1, and `Optimized { profiles_collected: 2, profile_attempts: 2 }` after calls 2 to 4. Its statistics lines were
 `baseline = 3, warmup = 1, profiled = 2, optimized = 2` and `persisted = 1, restored = 0`. The second session printed
 `Optimized { profiles_collected: 0, profile_attempts: 0 }` after its only call, then
-`baseline = 0, warmup = 0, profiled = 0, optimized = 1` and `persisted = 0, restored = 1`. The following explains those
-lines.
+`baseline = 0, warmup = 0, profiled = 0, optimized = 1` and `persisted = 0, restored = 1`.
 
-The phase is a
-[`ProfileGuidedOptimizationPhase`](../api/ryft_xla/compilation/profiling/enum.ProfileGuidedOptimizationPhase.html). The
-program calls `execute`, which is synchronous, and only synchronous executions take part in profiling. A call through
-`execute_async` runs the active executable without collecting a profile:
+Read the [phase](../api/ryft_xla/compilation/profiling/enum.ProfileGuidedOptimizationPhase.html) after each call to see
+which executable will run next.
 
 1. `Profiling` holds while the baseline executable stays active. The first call is the warmup, which runs without the
    profiler. The next calls run under the profiler and wait for their own completion.
-2. The call that collects the last required profile aggregates the profiles, compiles the program again with them and
-   moves to `Compiling` while it does. It returns only after the optimized executable is active.
+2. The call that collects the last required profile aggregates the profiles and moves to `Compiling` while it recompiles
+   the program. In this run, call 2 used the baseline and installed the optimized executable before returning.
 3. `Optimized` holds once the optimized executable runs every later call.
 4. `Failed` holds when profiling or the second compilation stops for good, for example when the attempts run out
    before enough profiles succeed. The baseline executable stays active, and the `reason` field says why.
 
-With the policy `new(2, 4)` and five calls, the run above ended in the `Optimized` phase with three baseline executions
-(the warmup and the two profiled ones) and two optimized executions. The CUDA test of the library asserts the same
-numbers and also one compilation with the profile, which the program does not print. This guide has not run that test.
+The dispatcher waits for the warmup and profiled calls to complete. After the switch, `compiled.execute((), input)?` can
+return a pending array. The example's `output.copy_to_host()?` waits for the energy before checking it. To measure the
+time to a ready result without copying it, call `output.block_until_ready()?` before stopping the clock.
+
+The array dispatcher that `jit` returns exposes `execute`. An `ExecutableFunction` also exposes
+[`execute_async`](../api/ryft_xla/compilation/functions/struct.ExecutableFunction.html#method.execute_async), which runs
+the active executable without claiming a warmup or collecting a profile. Use `execute` during warmup and profiling. See
+[Execution and Completion](../compilation/staging-and-ahead-of-time-compilation.md#execution-and-completion) for how to
+wait for a whole call.
 
 ### Statistics
 

@@ -1,9 +1,8 @@
 # Nested Differentiation and Other Transforms
 
-The derivative entry points of Ryft run ordinary Rust functions on values that stand in for arrays, and they accept
-those values as inputs too. A derivative can therefore be differentiated again, computed once per batch item, or
-compiled. Below, a third derivative is checked by hand, per-example gradients are computed in two orders, and an XLA
-program shows which transforms can reach across a compilation boundary.
+A derivative can itself be differentiated, computed once per batch item or compiled. You will check a third derivative
+by hand, compare two orders of batching and differentiation, and use the counters of two XLA dispatchers to see which
+program gets compiled.
 
 This chapter assumes you have read [Differentiation](differentiation.md) and know what
 [`batch`](../api/ryft/fn.batch.html) does from [Batching](../batching/batching.md) or the
@@ -105,8 +104,8 @@ it. The inner `differentiate_at` accepts that tracer as its active input like an
 becomes part of what the outer one differentiates. Each additional level differentiates everything inside it, including
 the work of the levels below.
 
-A closure passed to `gradient` returns its result with the error type `ProgramError`. The inner `gradient` returns a
-`DifferentiationError`, and `map_err(ProgramError::from)` converts one into the other.
+The outer `gradient` accepts a scalar or a `Result` with error type `ProgramError`. The inner `gradient` returns a
+`Result` with error type `DifferentiationError`, so the example uses `map_err(ProgramError::from)` to convert the error.
 
 Nesting `gradient` works for a scalar function of a scalar. For a function of several inputs, the second derivatives
 form a matrix, and [`hessian`](../api/ryft/struct.DifferentiationBuilder.html#method.hessian) computes all of them at
@@ -129,8 +128,10 @@ the per-example gradients with a named axis instead.
 
 ## Across an XLA Compilation Boundary
 
-[`jit`](../api/ryft_xla/compilation/functions/fn.jit.html) turns a function into a compiled function, and a transform
-can meet it on either side of that boundary. This program needs the XLA backend:
+[`jit`](../api/ryft_xla/compilation/functions/fn.jit.html) creates a _dispatcher_ for a function. The dispatcher can
+request compilation of the function for particular inputs or stage a call for a surrounding transform. This XLA program
+creates one dispatcher for the second derivative, `curvature`, and another for the original function, `primal`. Predict
+which one requests compilation.
 
 ```toml
 {{#include ../../generated/nested-compiled.toml}}
@@ -144,26 +145,34 @@ can meet it on either side of that boundary. This program needs the XLA backend:
 {{#include ../../examples/nested/compiled.rs:main}}
 ```
 
+The first line gives the two derivatives. The next two show each dispatcher's misses in its cache of staged programs and
+its compilation requests.
+
 ```text
 {{#include ../../examples/nested/compiled_output.txt}}
 ```
 
-Inside the boundary, `jit` traces its closure, and both gradients run during that trace, so the compiled program
-computes the second derivative directly. [Just-In-Time Compilation](../compilation/just-in-time-compilation.md) compiles
-a whole training step this way.
+`curvature.execute((), x)` takes a concrete array. On the first call the dispatcher traces its closure, including both
+calls to `gradient`. It lowers the resulting program and requests compilation once. The executable computes the second
+derivative directly. [Just-In-Time Compilation](../compilation/just-in-time-compilation.md) compiles a whole training
+step this way.
 
-Outside the boundary, the function must be called with
-[`call`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.call) rather than
-[`execute`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.execute). `execute`
-takes concrete arrays and runs the compiled code, so a tracer cannot pass through it. `call` records the compiled
-function as a single call operation in the program that surrounds it. Each XLA array is a view of an _array IR value_
-of the session, a value that can also be a dimension or a reference, and the call operation exists only for array IR
-values. [`differentiate_in_parent_at`](../api/ryft/fn.differentiate_in_parent_at.html) differentiates with those
-values while the closure still receives and returns arrays. It offers the same terminal functions as `differentiate_at`,
+`primal.call((), x)` takes a tracer from the surrounding `gradient`. The dispatcher misses once in its separate cache of
+staged programs, traces `log_energy` and binds a single call operation in the surrounding context. The transform
+differentiates that staged program. The dispatcher makes zero compilation requests. Other eager operations in the
+session can still trigger compilation.
+
+Use [`execute`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.execute) to run on
+concrete arrays and [`call`](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.call)
+to compose with a transform. XLA binds the call in the session's array IR context, whose values can represent dimensions
+and references as well as arrays. An XLA array is a view of one of those values.
+[`differentiate_in_parent_at`](../api/ryft/fn.differentiate_in_parent_at.html) differentiates in that parent context
+while the closure still receives and returns arrays. It offers the same terminal functions as `differentiate_at`,
 without captures or auxiliary output. [`batch_in_parent`](../api/ryft/fn.batch_in_parent.html) is its counterpart for
 batching.
 
-Starting from `differentiate_at` instead does not compile. Replace `main` with this excerpt and keep the rest:
+To reproduce a type error, replace the XLA program's `main` above with this excerpt and remove the unused
+`differentiate_in_parent_at` import.
 
 ```rust
 {{#include ../../examples/nested/through_call.rs:main}}
@@ -172,8 +181,9 @@ Starting from `differentiate_at` instead does not compile. Replace `main` with t
 The compiler rejects the call with
 `error[E0271]: type mismatch resolving <DifferentiationTracer<_, _> as Value>::Domain == ProjectedContext<_, _>` and
 points at `call` with expected `ProjectedContext<_, ArrayType>`, found `DifferentiationContext<_, _>`. The tracers of
-`differentiate_at` live in a differentiation context over XLA arrays, and `call` accepts only values whose context is a
-view of a richer one. Use `differentiate_in_parent_at` when the differentiated function calls a compiled function.
+`differentiate_at` live in a differentiation context over XLA arrays. `call` needs a context that projects the array
+member of a richer value. Restore the `differentiate_in_parent_at` import and use `differentiate_in_parent_at(x)` to
+construct the gradient.
 
 ## Further Examples
 

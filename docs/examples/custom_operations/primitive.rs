@@ -27,6 +27,8 @@ where
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Pair the sides of three triangles. Squaring the last pair of
+    // sides overflows `F32` even though their hypotenuse fits.
     let left = Array::vector(vec![3.0f32, 5.0, 1e20])?;
     let right = Array::vector(vec![4.0f32, 12.0, 1e20])?;
 

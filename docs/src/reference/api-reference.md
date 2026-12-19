@@ -17,12 +17,11 @@ that the guide displays pins the same commit, as [Installation](../getting-start
 [reference on this site](../api/index.html) is built from it. Its entry page repeats the commit, so compare the two
 when you arrive from a bookmark or a search engine.
 
-Start at the `ryft` crate, which is the one that the programs of this guide import. `ryft` re-exports whole crates
-under shorter names, and rustdoc documents a re-exported crate under its own name. The item that a program imports as
-`ryft::xla::Session` therefore has its page under `ryft_xla`, at
-[`ryft_xla::sessions::Session`](../api/ryft_xla/sessions/struct.Session.html), and the page of `ryft` lists
-`pub use ryft_xla as xla` among its re-exports. The search field of every page covers all the crates on the site, so
-searching for the name of an item finds it wherever it is documented.
+Start with the crate your program imports. If you use `ryft::xla::Session`, the page of `ryft` lists
+`pub use ryft_xla as xla` among its re-exports. Follow that link to find
+[`ryft_xla::sessions::Session`](../api/ryft_xla/sessions/struct.Session.html). If you import a crate directly, as
+[Models](../training/models.md) does with `ryft_models`, go straight to that crate. The search field of every page
+covers all the crates on the site.
 
 ## Coverage and Features
 
@@ -41,14 +40,14 @@ were built. Read that list before you conclude that an item does not exist.
 
 ## The Complete Reference
 
-The complete reference documents every public library of Ryft, `ryft-mlir` included, in one rustdoc tree with one
-search index. The entry page of the reference on the published site links to an archive of it for the documented
-commit, named `ryft-api-reference-<commit>.tar.gz`, with a checksum file beside it. Download both into one directory,
-verify the archive, and unpack it:
+The complete reference documents every public library of Ryft, `ryft-mlir` included, in one rustdoc tree with one search
+index. The entry page of the reference on the published site links to an archive of it for the documented commit, named
+`ryft-api-reference-<commit>.tar.gz`, with a checksum file beside it. Download both into an empty directory. In that
+directory, run the following commands to unpack the archive only if the checksum matches.
 
 ```sh
-shasum -a 256 -c ryft-api-reference-<commit>.tar.gz.sha256
-tar -xzf ryft-api-reference-<commit>.tar.gz
+shasum -a 256 -c ryft-api-reference-*.tar.gz.sha256 &&
+    tar -xzf ryft-api-reference-*.tar.gz
 ```
 
 On Linux, `sha256sum --check` reads the same checksum file. The archive unpacks into a directory of the same name.

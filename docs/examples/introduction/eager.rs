@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // as the function reaches it.
     let value = energy(samples.clone())?;
     println!("energy = {:?}", value.elements::<f32>()?);
+    assert_eq!(value.elements::<f32>()?, vec![13.0]);
 
     // Differentiate the same function with respect to every sample.
     let gradient = differentiate_at(samples).gradient(energy)?;
