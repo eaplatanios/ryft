@@ -148,20 +148,22 @@ impl ParameterizedCodeGenerator {
     ///     }
     ///
     ///     #[automatically_derived]
-    ///     pub enum CustomParameterIterator<'__p, P: '__p + Parameter, __P: '__p + Parameter> where ... {
-    ///         ...
+    ///     pub enum __ParameterIterator<I0, I1> {
+    ///         First(I0),
+    ///         Second(I1),
     ///     }
     ///
     ///     #[automatically_derived]
-    ///     impl<'__p, P: '__p + Parameter, __P: '__p + Parameter> Iterator for CustomParameterIterator<'__p, P, __P> {
-    ///         type Item = &'__p __P;
+    ///     impl<T, I0: Iterator<Item = T>, I1: Iterator<Item = T>> Iterator for __ParameterIterator<I0, I1> {
+    ///         type Item = T;
     ///
-    ///         fn next(&mut self) -> Option<Self::Item> {
-    ///             ...
+    ///         fn next(&mut self) -> Option<T> {
+    ///             match self {
+    ///                 Self::First(iterator) => iterator.next(),
+    ///                 Self::Second(iterator) => iterator.next(),
+    ///             }
     ///         }
     ///     }
-    ///
-    ///     ...
     /// };
     /// ```
     ///
@@ -184,6 +186,11 @@ impl ParameterizedCodeGenerator {
         generator.extract_generics(&input);
         generator.check_for_name_conflicts(&input);
 
+        // Collect all validation errors before generating any implementations.
+        if let Some(error) = generator.compile_error() {
+            return error.into();
+        }
+
         // Perform the actual code generation.
         let ryft = &generator.ryft_crate;
         let parameter_type = &generator.parameter_type;
@@ -201,7 +208,7 @@ impl ParameterizedCodeGenerator {
         let parameters_functions = generator.generate_parameters_functions();
         let paths = generator.generate_paths_function();
         let from_parameters_with_remainder = generator.generate_from_parameters_with_remainder();
-        let code = const_block(quote! {
+        const_block(quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::Parameterized<#parameter_type> for #ident #ty_generics #where_clause {
                 #assoc_types
@@ -213,17 +220,8 @@ impl ParameterizedCodeGenerator {
             }
 
             #additional_types_and_impls
-        });
-
-        // Make sure to raise a compile-time error if any errors were encountered along the way.
-        // This error will contain the information from all encountered errors combined. This is meant
-        // to make working with this macro easier by reducing the amount of trial and error required to
-        // get it working properly.
-        if let Some(error) = generator.compile_error() {
-            return error.into();
-        }
-
-        code.into()
+        })
+        .into()
     }
 
     /// Adds an error to this [`ParameterizedCodeGenerator`] with the specified message spanning the provided tokens.
@@ -280,35 +278,57 @@ impl ParameterizedCodeGenerator {
 
         // A derive sees the spelling of a bound before name resolution. Accept the unqualified trait or the
         // configured crate path, both inline and in a `where` clause.
-        let bounded_by = |name: &str, leaf: Option<&syn::Ident>| {
-            let matches = |bound: &syn::TypeParamBound| {
-                let syn::TypeParamBound::Trait(bound) = bound else { return false };
-                let mut path = bound.path.segments.iter();
-                let Some(segment) = path.next_back() else { return false };
-                if segment.ident != name || (path.len() != 0 && !path.eq(&self.ryft_crate.segments)) {
-                    return false;
-                }
-
-                match (&segment.arguments, leaf) {
-                    (syn::PathArguments::None, None) => true,
-                    (syn::PathArguments::AngleBracketed(arguments), Some(leaf)) => {
-                        matches!(arguments.args.first(), Some(syn::GenericArgument::Type(ty)) if ty.matches_ident(leaf))
+        let mut bounded_by = |name: &str, leaf: Option<&syn::Ident>| {
+            let mut parameters = Vec::new();
+            for parameter in generics.type_params() {
+                let predicates = generics.where_clause.iter().flat_map(|clause| &clause.predicates);
+                let bounds = predicates.filter_map(|predicate| match predicate {
+                    syn::WherePredicate::Type(predicate) if predicate.bounded_ty.matches_ident(&parameter.ident) => {
+                        Some(&predicate.bounds)
                     }
-                    _ => false,
-                }
-            };
+                    _ => None,
+                });
 
-            generics
-                .type_params()
-                .filter(|parameter| {
-                    parameter.bounds.iter().any(matches)
-                        || generics.where_clause.iter().flat_map(|clause| &clause.predicates).any(|predicate| {
-                            let syn::WherePredicate::Type(predicate) = predicate else { return false };
-                            predicate.bounded_ty.matches_ident(&parameter.ident) && predicate.bounds.iter().any(matches)
-                        })
-                })
-                .map(|parameter| parameter.ident.clone())
-                .collect::<Vec<_>>()
+                let mut matched = false;
+                for bound in parameter.bounds.iter().chain(bounds.flatten()) {
+                    let syn::TypeParamBound::Trait(bound) = bound else { continue };
+                    let mut path = bound.path.segments.iter();
+                    let Some(segment) = path.next_back() else { continue };
+                    if segment.ident != name || (path.len() != 0 && !path.eq(&self.ryft_crate.segments)) {
+                        continue;
+                    }
+
+                    if let Some(leaf) = leaf {
+                        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else { continue };
+                        let mut arguments = arguments.args.iter();
+                        if !matches!(arguments.next(), Some(syn::GenericArgument::Type(ty)) if ty.matches_ident(leaf)) {
+                            continue;
+                        }
+
+                        // The generated family needs to infer each nested family independently.
+                        for argument in arguments {
+                            if let syn::GenericArgument::AssocType(binding) = argument
+                                && binding.ident == "Family"
+                            {
+                                self.add_error(
+                                    binding,
+                                    "move the `Family` constraint to the `impl` or function that requires it",
+                                );
+                            }
+                        }
+                    } else if !segment.arguments.is_none() {
+                        continue;
+                    }
+
+                    matched = true;
+                }
+
+                if matched {
+                    parameters.push(parameter.ident.clone());
+                }
+            }
+
+            parameters
         };
 
         let parameter_types = bounded_by("Parameter", None);
@@ -609,17 +629,13 @@ impl ParameterizedCodeGenerator {
                 FieldKind::Metadata | FieldKind::Marker => None,
                 FieldKind::Parameter => {
                     let parameterized = field.parameterized(self);
-                    let assoc_ty = match &iter_type {
-                        IterType::Iter => quote!(ParameterIterator<#lifetime, #iter_parameter_type>),
-                        IterType::IterMut => quote!(ParameterIteratorMut<#lifetime, #iter_parameter_type>),
-                        IterType::IntoIter => quote!(ParameterIntoIterator<#iter_parameter_type>),
-                        IterType::NamedIter => quote!(NamedParameterIterator<#lifetime, #iter_parameter_type>),
-                        IterType::NamedIterMut => {
-                            quote!(NamedParameterIteratorMut<#lifetime, #iter_parameter_type>)
+                    let name = iter_type.parameters_assoc_type_name();
+                    Some(match iter_type {
+                        IterType::IntoIter | IterType::NamedIntoIter => {
+                            quote!(#parameterized::#name<#iter_parameter_type>)
                         }
-                        IterType::NamedIntoIter => quote!(NamedParameterIntoIterator<#iter_parameter_type>),
-                    };
-                    Some(quote!(#parameterized::#assoc_ty))
+                        _ => quote!(#parameterized::#name<#lifetime, #iter_parameter_type>),
+                    })
                 }
                 FieldKind::Tuple(fields) => {
                     Some(self.generate_assoc_iter_type_for_fields(fields, iter_type, iter_parameter_type))
@@ -632,42 +648,21 @@ impl ParameterizedCodeGenerator {
                         iter_parameter_type,
                     );
                     Some(match &iter_type {
-                        IterType::Iter => quote!(
+                        IterType::Iter | IterType::NamedIter => quote!(
                             std::iter::FlatMap<
                                 std::option::Iter<#lifetime, #inner_ty>,
                                 #inner_iterator_ty,
                                 fn(&#lifetime #inner_ty) -> #inner_iterator_ty,
                             >
                         ),
-                        IterType::IterMut => quote!(
+                        IterType::IterMut | IterType::NamedIterMut => quote!(
                             std::iter::FlatMap<
                                 std::option::IterMut<#lifetime, #inner_ty>,
                                 #inner_iterator_ty,
                                 fn(&#lifetime mut #inner_ty) -> #inner_iterator_ty,
                             >
                         ),
-                        IterType::IntoIter => quote!(
-                            std::iter::FlatMap<
-                                std::option::IntoIter<#inner_ty>,
-                                #inner_iterator_ty,
-                                fn(#inner_ty) -> #inner_iterator_ty,
-                            >
-                        ),
-                        IterType::NamedIter => quote!(
-                            std::iter::FlatMap<
-                                std::option::Iter<#lifetime, #inner_ty>,
-                                #inner_iterator_ty,
-                                fn(&#lifetime #inner_ty) -> #inner_iterator_ty,
-                            >
-                        ),
-                        IterType::NamedIterMut => quote!(
-                            std::iter::FlatMap<
-                                std::option::IterMut<#lifetime, #inner_ty>,
-                                #inner_iterator_ty,
-                                fn(&#lifetime mut #inner_ty) -> #inner_iterator_ty,
-                            >
-                        ),
-                        IterType::NamedIntoIter => quote!(
+                        IterType::IntoIter | IterType::NamedIntoIter => quote!(
                             std::iter::FlatMap<
                                 std::option::IntoIter<#inner_ty>,
                                 #inner_iterator_ty,
@@ -677,18 +672,7 @@ impl ParameterizedCodeGenerator {
                     })
                 }
             })
-            .map(|iterator_ty| match &iter_type {
-                IterType::Iter | IterType::IterMut | IterType::IntoIter => iterator_ty,
-                IterType::NamedIter => {
-                    quote!(#ryft::PathPrefixedParameterIterator<&#lifetime #iter_parameter_type, #iterator_ty>)
-                }
-                IterType::NamedIterMut => {
-                    quote!(#ryft::PathPrefixedParameterIterator<&#lifetime mut #iter_parameter_type, #iterator_ty>)
-                }
-                IterType::NamedIntoIter => {
-                    quote!(#ryft::PathPrefixedParameterIterator<#iter_parameter_type, #iterator_ty>)
-                }
-            })
+            .map(|iterator| iter_type.prefix_iterator(self, iter_parameter_type, iterator))
             .reduce(|chain_ty, ty| quote!(std::iter::Chain<#chain_ty, #ty>))
             .unwrap_or_else(|| {
                 let item_ty = match &iter_type {
@@ -809,188 +793,85 @@ impl ParameterizedCodeGenerator {
     ///      ```
     ///
     ///   2. The second [`TokenStream`] contains the [`ParameterizedFamily`](Self::generate_family) implementation
-    ///      and any necessary types declared alongside the `Parameterized` implementation. Enums use a separate
-    ///      iterator type for each traversal so dispatching on the active variant does not require boxing.
+    ///      and the enum iterator, if needed. These are declared alongside the `Parameterized` implementation.
     fn generate_assoc_types(&self, visibility: &syn::Visibility) -> (TokenStream, TokenStream) {
-        /// Helper that generates one associated parameter-iterator type declaration for the [`Data`]
-        /// owned by the provided [`ParameterizedCodeGenerator`]. This includes both unnamed iterators (i.e.,
-        /// `Parameterized::ParameterIterator`, `Parameterized::ParameterIteratorMut`,
-        /// and `Parameterized::ParameterIntoIterator`) and named iterators (i.e.,
-        /// `Parameterized::NamedParameterIterator`, `Parameterized::NamedParameterIteratorMut`,
-        /// and `Parameterized::NamedParameterIntoIterator`). Note that this function returns a [`TokenStream`] with
-        /// the complete type declaration but without the surrounding `impl` block. For example, the generated code may
-        /// look something like this (with `...` substituted for generated code, of course, and the `ryft` crate
-        /// possibly substituted as well):
-        ///
-        /// ```ignore
-        /// type ParameterIterator<'__p, __P: '__p + ryft::Parameter> = ... where Self: '__p;
-        /// type NamedParameterIterator<'__p, __P: '__p + ryft::Parameter> = ... where Self: '__p;
-        /// ```
-        ///
-        /// # Parameters
-        ///
-        ///   - `generator`: [`ParameterizedCodeGenerator`] from within which this function is being called.
-        ///   - `iter_type`: Selects the associated type to declare. See [`IterType::parameters_assoc_type_name`].
-        fn generate_assoc_iter_type(generator: &ParameterizedCodeGenerator, iter_type: &IterType) -> TokenStream {
-            let ryft = &generator.ryft_crate;
-            let macro_parameter_lifetime = &generator.macro_parameter_lifetime;
-            let macro_parameter_type = &generator.macro_parameter_type;
+        let ryft = &self.ryft_crate;
+        let lifetime = &self.macro_parameter_lifetime;
+        let leaf = &self.macro_parameter_type;
+        let (family, family_impl) = self.generate_family(visibility);
 
-            let body = match &generator.data {
-                Data::Struct(StructData { fields, .. }) => {
-                    generator.generate_assoc_iter_type_for_fields(fields, iter_type, macro_parameter_type)
+        // All six traversals dispatch on the same variants. Parameterize the enum by the concrete iterator
+        // for each variant so it needs neither boxing nor the container's metadata and lifetime bounds.
+        let iterator = match &self.data {
+            Data::Struct(_) => TokenStream::new(),
+            Data::Enum(EnumData { variants, .. }) => {
+                let names = variants.iter().map(|variant| &variant.ident).collect::<Vec<_>>();
+                let types = (0..variants.len()).map(|index| format_ident!("I{index}")).collect::<Vec<_>>();
+                quote! {
+                    #[automatically_derived]
+                    #visibility enum __ParameterIterator<#(#types),*> {
+                        #(#names(#types),)*
+                    }
+
+                    #[automatically_derived]
+                    impl<T, #(#types: ::std::iter::Iterator<Item = T>),*> ::std::iter::Iterator
+                        for __ParameterIterator<#(#types),*>
+                    {
+                        type Item = T;
+
+                        fn next(&mut self) -> ::std::option::Option<T> {
+                            match self {
+                                #(Self::#names(iterator) => iterator.next(),)*
+                            }
+                        }
+                    }
                 }
-                Data::Enum(EnumData { ident, variants }) => {
-                    let iterator_ident = format_ident!("{}{}", &ident, iter_type.parameters_assoc_type_name());
-                    let generics = generator.iterator_generics(variants, iter_type);
-                    let (_, ty_generics, _) = generics.split_for_impl();
-                    quote!(#iterator_ident #ty_generics)
+            }
+        };
+
+        let iterators = [
+            IterType::Iter,
+            IterType::IterMut,
+            IterType::IntoIter,
+            IterType::NamedIter,
+            IterType::NamedIterMut,
+            IterType::NamedIntoIter,
+        ]
+        .map(|iter_type| {
+            let name = iter_type.parameters_assoc_type_name();
+            let body = match &self.data {
+                Data::Struct(data) => self.generate_assoc_iter_type_for_fields(&data.fields, &iter_type, leaf),
+                Data::Enum(data) => {
+                    let types = data.variants.iter().map(|variant| {
+                        let iterator = self.generate_assoc_iter_type_for_fields(&variant.fields, &iter_type, leaf);
+                        iter_type.prefix_iterator(self, leaf, iterator)
+                    });
+                    quote!(__ParameterIterator<#(#types),*>)
                 }
             };
 
-            let name = iter_type.parameters_assoc_type_name();
             match iter_type {
                 IterType::IntoIter | IterType::NamedIntoIter => quote! {
-                    type #name<#macro_parameter_type: #ryft::Parameter> = #body;
+                    type #name<#leaf: #ryft::Parameter> = #body;
                 },
                 _ => quote! {
-                    type #name<
-                        #macro_parameter_lifetime,
-                        #macro_parameter_type: #macro_parameter_lifetime + #ryft::Parameter,
-                    > = #body where Self: #macro_parameter_lifetime;
+                    type #name<#lifetime, #leaf: #lifetime + #ryft::Parameter,> = #body where Self: #lifetime;
                 },
             }
-        }
+        });
 
-        /// Generates the iterator enum and its [`Iterator`] implementation for this traversal. Structs can
-        /// chain the field iterators directly. See [`ParameterizedCodeGenerator::generate_parameterized_impl`]
-        /// for an example of the generated code.
-        fn generate_iter_type_and_impl(
-            generator: &ParameterizedCodeGenerator,
-            iter_type: &IterType,
-        ) -> Option<TokenStream> {
-            match &generator.data {
-                Data::Struct(_) => None,
-                Data::Enum(EnumData { ident, variants }) => {
-                    let ryft = &generator.ryft_crate;
-                    let macro_parameter_lifetime = &generator.macro_parameter_lifetime;
-                    let parameter_type = &generator.macro_parameter_type;
-                    let iterator_ident = format_ident!("{}{}", &ident, iter_type.parameters_assoc_type_name());
-                    let item_ty = match &iter_type {
-                        IterType::Iter => quote!(&#macro_parameter_lifetime #parameter_type),
-                        IterType::IterMut => quote!(&#macro_parameter_lifetime mut #parameter_type),
-                        IterType::IntoIter => quote!(#parameter_type),
-                        IterType::NamedIter => {
-                            quote!((#ryft::ParameterPath, &#macro_parameter_lifetime #parameter_type))
-                        }
-                        IterType::NamedIterMut => {
-                            quote!((#ryft::ParameterPath, &#macro_parameter_lifetime mut #parameter_type))
-                        }
-                        IterType::NamedIntoIter => quote!((#ryft::ParameterPath, #parameter_type)),
-                    };
-
-                    let generics = generator.iterator_generics(variants, iter_type);
-                    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-
-                    let iterator_variants = variants.iter().map(|variant| {
-                        let variant_ident = &variant.ident;
-                        let iterator_type =
-                            generator.generate_assoc_iter_type_for_fields(&variant.fields, iter_type, parameter_type);
-                        let iterator_type = match &iter_type {
-                            IterType::Iter | IterType::IterMut | IterType::IntoIter => iterator_type,
-                            IterType::NamedIter => {
-                                quote!(#ryft::PathPrefixedParameterIterator<
-                                    &#macro_parameter_lifetime #parameter_type,
-                                    #iterator_type,
-                                >)
-                            }
-                            IterType::NamedIterMut => {
-                                quote!(#ryft::PathPrefixedParameterIterator<
-                                    &#macro_parameter_lifetime mut #parameter_type,
-                                    #iterator_type,
-                                >)
-                            }
-                            IterType::NamedIntoIter => {
-                                quote!(#ryft::PathPrefixedParameterIterator<#parameter_type, #iterator_type>)
-                            }
-                        };
-                        quote!(#variant_ident(#iterator_type))
-                    });
-
-                    let iterator_variant_impls = variants.iter().map(|variant| {
-                        let variant_ident = &variant.ident;
-                        quote!(#iterator_ident::#variant_ident(iterator) => iterator.next())
-                    });
-
-                    Some(quote! {
-                        #[automatically_derived]
-                        pub enum #iterator_ident #impl_generics #where_clause {
-                            #(#iterator_variants,)*
-                        }
-
-                        #[automatically_derived]
-                        impl #impl_generics ::std::iter::Iterator for #iterator_ident #ty_generics #where_clause {
-                            type Item = #item_ty;
-
-                            fn next(&mut self) -> ::std::option::Option<Self::Item> {
-                                match self {
-                                    #(#iterator_variant_impls,)*
-                                }
-                            }
-                        }
-                    })
-                }
-            }
-        }
-
-        let ryft = &self.ryft_crate;
-        let macro_parameter_type = &self.macro_parameter_type;
-        let to_assoc_parameter = quote!(#macro_parameter_type: #ryft::Parameter);
-        let (family_assoc_ty, family_impl) = self.generate_family(visibility);
-
-        let to_assoc_ty = quote!(
-            type To<#to_assoc_parameter>
-                = <Self::Family as #ryft::ParameterizedFamily<#macro_parameter_type>>::To
+        let associated_types = quote! {
+            #family
+            type To<#leaf: #ryft::Parameter>
+                = <Self::Family as #ryft::ParameterizedFamily<#leaf>>::To
             where
-                Self::Family: #ryft::ParameterizedFamily<#macro_parameter_type>;
-        );
-        let parameter_structure_assoc_type = quote!(type ParameterStructure = Self::To<#ryft::Placeholder>;);
+                Self::Family: #ryft::ParameterizedFamily<#leaf>;
 
-        let parameter_iterator_assoc_type = generate_assoc_iter_type(self, &IterType::Iter);
-        let parameter_iterator_mut_assoc_type = generate_assoc_iter_type(self, &IterType::IterMut);
-        let parameter_into_iterator_assoc_type = generate_assoc_iter_type(self, &IterType::IntoIter);
-        let named_parameter_iterator_assoc_type = generate_assoc_iter_type(self, &IterType::NamedIter);
-        let named_parameter_iterator_mut_assoc_type = generate_assoc_iter_type(self, &IterType::NamedIterMut);
-        let named_parameter_into_iterator_assoc_type = generate_assoc_iter_type(self, &IterType::NamedIntoIter);
-        let parameter_iterator_assoc_types = quote! {
-            #family_assoc_ty
-            #to_assoc_ty
-            #parameter_structure_assoc_type
-            #parameter_iterator_assoc_type
-            #parameter_iterator_mut_assoc_type
-            #parameter_into_iterator_assoc_type
-            #named_parameter_iterator_assoc_type
-            #named_parameter_iterator_mut_assoc_type
-            #named_parameter_into_iterator_assoc_type
+            type ParameterStructure = Self::To<#ryft::Placeholder>;
+            #(#iterators)*
         };
 
-        let parameter_iterator_type_and_impl = generate_iter_type_and_impl(self, &IterType::Iter);
-        let parameter_iterator_mut_type_and_impl = generate_iter_type_and_impl(self, &IterType::IterMut);
-        let parameter_into_iterator_type_and_impl = generate_iter_type_and_impl(self, &IterType::IntoIter);
-        let named_parameter_iterator_type_and_impl = generate_iter_type_and_impl(self, &IterType::NamedIter);
-        let named_parameter_iterator_mut_type_and_impl = generate_iter_type_and_impl(self, &IterType::NamedIterMut);
-        let named_parameter_into_iterator_type_and_impl = generate_iter_type_and_impl(self, &IterType::NamedIntoIter);
-        let parameter_iterator_types_and_impls = quote! {
-            #family_impl
-            #parameter_iterator_type_and_impl
-            #parameter_iterator_mut_type_and_impl
-            #parameter_into_iterator_type_and_impl
-            #named_parameter_iterator_type_and_impl
-            #named_parameter_iterator_mut_type_and_impl
-            #named_parameter_into_iterator_type_and_impl
-        };
-
-        (parameter_iterator_assoc_types, parameter_iterator_types_and_impls)
+        (associated_types, quote!(#family_impl #iterator))
     }
 
     /// Generates an implementation for the `Parameterized::parameter_count` for the [`Data`] owned by this
@@ -1192,23 +1073,21 @@ impl ParameterizedCodeGenerator {
                 }
                 Data::Enum(EnumData { ident, variants }) => {
                     let ryft = &generator.ryft_crate;
-                    let assoc_ty = iter_type.parameters_assoc_type_name();
                     let variant_parameters = variants.iter().map(|variant| {
                         let variant_ident = &variant.ident;
                         let variant_path = quote!(#ident::#variant_ident);
-                        let iterator_ident = format_ident!("{}{}", &ident, assoc_ty);
                         let fields = variant.fields.iter().map(Field::pattern);
                         let fields_body = generate_body_for_fields(generator, &variant.fields, None, iter_type);
                         let variant_body = if iter_type.is_named() {
                             let variant_name = variant.ident.to_string();
                             quote! {
-                                #iterator_ident::#variant_ident(#ryft::PathPrefixedParameterIterator::new(
+                                __ParameterIterator::#variant_ident(#ryft::PathPrefixedParameterIterator::new(
                                     #fields_body,
                                     #ryft::ParameterPathSegment::Variant(::std::borrow::Cow::Borrowed(#variant_name)),
                                 ))
                             }
                         } else {
-                            quote!(#iterator_ident::#variant_ident(#fields_body))
+                            quote!(__ParameterIterator::#variant_ident(#fields_body))
                         };
                         match &variant.kind {
                             Kind::Unit => quote!(#variant_path => #variant_body),
@@ -1596,44 +1475,6 @@ impl ParameterizedCodeGenerator {
         }
     }
 
-    /// Keeps the original leaf type for the fields' `Parameterized<P>` bounds and introduces a separate
-    /// type for the items yielded by the iterator. In particular, `S: Parameterized<P>` need not implement
-    /// `Parameterized<__P>` for arbitrary `__P`.
-    fn iterator_generics(&self, variants: &[Variant], iter_type: &IterType) -> syn::Generics {
-        let mut generics = self.generics_for_fields(variants.iter().flat_map(|variant| &variant.fields));
-        let item = &self.macro_parameter_type;
-        let ryft = &self.ryft_crate;
-        generics.params.push(syn::parse_quote!(#item: #ryft::Parameter));
-        match iter_type {
-            IterType::IntoIter | IterType::NamedIntoIter => generics,
-            _ => {
-                let lifetime = &self.macro_parameter_lifetime;
-                for parameter in generics.type_params_mut() {
-                    parameter.bounds.push(syn::TypeParamBound::Lifetime(lifetime.clone()));
-                }
-                generics.params.push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(lifetime.clone())));
-                generics
-            }
-        }
-    }
-
-    /// Returns a copy of the extracted [`syn::Generics`] containing only the [`syn::GenericParam`]s referenced
-    /// by parameter [`Field`]s in `fields`.
-    fn generics_for_fields<'s, I: IntoIterator<Item = &'s Field>>(&'s self, fields: I) -> syn::Generics {
-        let field_types = fields
-            .into_iter()
-            .filter(|field| !matches!(field.kind, FieldKind::Metadata | FieldKind::Marker))
-            .map(|f| &f.ty)
-            .collect::<Vec<_>>();
-        let parameters_to_remove =
-            self.generics.params.iter().flat_map(|parameter| parameter.ident()).filter(|ident| {
-                // A field of type `S` still refers to `P` through its `Parameterized<P>` bound.
-                !(*ident == &self.parameter_type && !self.structures.is_empty())
-                    && !field_types.iter().any(|ty| ty.matches_ident(ident) || ty.references_ident(ident))
-            });
-        self.generics.without_params(parameters_to_remove)
-    }
-
     /// Replaces leaves with placeholders and structures with their corresponding placeholder types. In the
     /// family implementation, the generic arguments denote families, so project through `ParameterizedFamily`.
     fn parameter_structure_type(&self, families: bool) -> syn::Type {
@@ -1834,6 +1675,25 @@ impl IterType {
         matches!(self, IterType::NamedIter | IterType::NamedIterMut | IterType::NamedIntoIter)
     }
 
+    /// Adds the field or variant path prefix to the iterator type for a named traversal.
+    fn prefix_iterator(
+        &self,
+        generator: &ParameterizedCodeGenerator,
+        leaf: &syn::Ident,
+        iterator: TokenStream,
+    ) -> TokenStream {
+        let ryft = &generator.ryft_crate;
+        let lifetime = &generator.macro_parameter_lifetime;
+        let item = match self {
+            IterType::NamedIter => quote!(&#lifetime #leaf),
+            IterType::NamedIterMut => quote!(&#lifetime mut #leaf),
+            IterType::NamedIntoIter => quote!(#leaf),
+            _ => return iterator,
+        };
+
+        quote!(#ryft::PathPrefixedParameterIterator<#item, #iterator>)
+    }
+
     /// Returns the associated type name emitted by the [`Parameterized`](crate::Parameterized) derive for this
     /// [`IterType`]. The six names are `ParameterIterator`, `ParameterIteratorMut`, `ParameterIntoIterator`,
     /// `NamedParameterIterator`, `NamedParameterIteratorMut`, and `NamedParameterIntoIterator`.
@@ -1932,6 +1792,13 @@ mod tests {
         assert_eq!(generator.parameter_type.to_string(), "P");
         assert_eq!(generator.structures, ["U"]);
         assert!(generator.errors.is_empty());
+
+        // A family equality on the declaration would constrain every replacement of the leaf type.
+        let input = syn::parse_quote! {
+            struct Pinned<P: Parameter, S: Parameterized<P, Family = F>, F>(P, S, PhantomData<F>);
+        };
+        generator.extract_parameter_type(&input);
+        assert!(generator.errors.pop().unwrap().to_string().contains("move the `Family` constraint"));
 
         // Test extracting the parameter type when there is none.
         let input = syn::parse2(quote! {
@@ -2548,37 +2415,6 @@ mod tests {
                 }\
             "},
         );
-    }
-
-    #[test]
-    fn test_code_generator_generics_for_fields() {
-        let generator = ParameterizedCodeGenerator {
-            generics: syn::parse2::<syn::DeriveInput>(quote!(
-                struct Dummy<P, U, V>
-                where
-                    P: Send,
-                    U: Clone,
-                    V: Default;
-            ))
-            .expect("failed to parse generics")
-            .generics,
-            ..ParameterizedCodeGenerator::default()
-        };
-        let generics = generator.generics_for_fields([&Field {
-            kind: FieldKind::Parameter,
-            index: 0,
-            ident: Some(syn::parse_quote!(value)),
-            ty: syn::parse_quote!(P),
-            use_receiver_directly: false,
-        }]);
-        let rendered_generics = generics.to_token_stream().to_string();
-        assert!(rendered_generics.starts_with("< P >"));
-        assert!(!rendered_generics.contains("U : Clone"));
-        assert!(!rendered_generics.contains("V : Default"));
-        if let Some(where_clause) = generics.where_clause.as_ref() {
-            assert!(where_clause.predicates.iter().all(|predicate| !predicate.references_ident(&syn::parse_quote!(U))));
-            assert!(where_clause.predicates.iter().all(|predicate| !predicate.references_ident(&syn::parse_quote!(V))));
-        }
     }
 
     #[test]

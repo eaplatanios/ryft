@@ -103,6 +103,8 @@ pub fn derive_parameter(input: TokenStream) -> TokenStream {
 ///
 /// To traverse a generic field of type `S`, declare `S: Parameterized<P>` inline or in a `where` clause. Mapping
 /// leaves to `T` then changes `S` to `S::To<T>`. The derive preserves fields independent of these types as metadata.
+/// Put any equality constraint on `S::Family` on the `impl` or function that needs it. The derive infers the family
+/// for each nested structure.
 #[proc_macro_derive(Parameterized, attributes(ryft))]
 pub fn derive_parameterized(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameterized_impl(input)

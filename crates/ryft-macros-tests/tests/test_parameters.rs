@@ -643,15 +643,17 @@ fn test_simple_enum() {
 #[test]
 fn test_enum_with_parameterized_generic() {
     #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
-    enum Choice<P: Parameter, S: Parameterized<P>> {
+    enum Choice<P: Parameter, S: Parameterized<P>, M> {
         Leaf(P),
-        Nested { parameters: (S,) },
+        Nested { parameters: ((S,), M) },
     }
 
-    let mut value = Choice::<i32, _>::Nested { parameters: (vec![1i32, 2],) };
+    // Only the nested structure contributes leaves. The iterator does not depend on the metadata type `M`.
+    let mut value = Choice::<i32, _, _>::Nested { parameters: ((vec![1i32, 2],), "tag") };
     *value.parameters_mut().next().unwrap() = 3;
-    assert_eq!(value.map_parameters(i64::from).unwrap(), Choice::<i64, _>::Nested { parameters: (vec![3i64, 2],) });
-    assert_eq!(Choice::<i32, Vec<i32>>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
+    let mapped = value.map_parameters(i64::from).unwrap();
+    assert_eq!(mapped, Choice::<i64, _, _>::Nested { parameters: ((vec![3i64, 2],), "tag") });
+    assert_eq!(Choice::<i32, Vec<i32>, ()>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
 }
 
 #[test]
