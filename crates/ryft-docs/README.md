@@ -69,9 +69,10 @@ to the selected group. Explicit selection skips doctests. The summary and JSON r
 checks, expected failures and skips separately from doctests. Add `--reject-pending` to fail on any pending inventory
 entry, including one outside the selected group.
 
-Each Cargo command has a 600-second limit, adjustable with `--timeout`. The deadline includes collecting output. On
-timeout the tool stops the Unix process group or Windows job and allows a short wait to reap the child. A Unix
-descendant that leaves the group can outlive the check.
+Each external command has a 600-second limit, adjustable with `--timeout`. The deadline includes collecting output and
+applies separately to setup commands such as `cargo metadata`, formatting checks and the build itself. On timeout the
+tool stops the Unix process group or Windows job and allows a short wait to reap the child. On Unix, Ctrl-C also stops
+the active group. A descendant that leaves the group can outlive the check.
 
 ### Check Examples With Extra Requirements
 
@@ -83,15 +84,19 @@ case explicitly. For example, on a Linux host with the CUDA 13 PJRT plugin and a
 cargo run --locked -p ryft-docs -- check xla-cpu --case memory-cuda --run-environment-required
 ```
 
-The tool prints the output and checks the exit status. A library still gets only a type check. Cases marked
-`manual = true` reject this option because the program needs additional inputs or a different invocation. For example,
+The tool prints standard output and standard error separately and checks the exit status. Look on standard error for
+timings such as the submission and completion times of `kernels-bundle`. A library still gets only a type check. Cases
+marked `manual = true` need additional setup and reject this option. For example,
 [the cuTile restore program](../../docs/src/kernels/cuda.md#loading-and-running-a-precompiled-kernel) reads two files
 from the compilation step. Run it in the same directory as that step. The tool creates a fresh directory per consumer.
 
-Three Cargo examples also require a manual launch. Use the commands in their source files.
+Four Cargo examples also require a manual launch. Use the commands in their source files.
 
 - [Hugging Face import](../ryft/examples/checkpoints/hugging_face.rs) takes a Safetensors file and an empty or missing
   run directory. A new directory keeps retention from deleting previous checkpoints.
+- [Multi-tier checkpointing](../ryft/examples/checkpoints/multi_tier.rs) uses `experiment-7` under `/mnt/node-a`,
+  `/mnt/node-b` and `/mnt/durable`. Start with fresh directories on all three mounts. Retention can delete older saves.
+  [The recovery example](../ryft/examples/checkpoints/recovery.rs) simulates the mounts in temporary directories.
 - [Inkling 2 import](../ryft/examples/models/inkling_2_import.rs) takes the release directory containing the index,
   configuration files and all indexed shards.
 - [cuTile](../ryft/examples/kernels/cutile.rs) needs `--features cutile,cuda-13` to run on the GPU. Set

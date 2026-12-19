@@ -113,7 +113,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         outputs.push(output);
     }
 
-    // Check that the first call agrees with the eager calls above.
+    // Check that both calls returned one loss per example and the first
+    // call agrees with the eager computation.
+    assert_eq!(losses.len(), FEATURES.len());
+    assert_eq!(outputs[0].len(), losses.len());
+    assert_eq!(outputs[1].len(), losses.len());
     for (output, loss) in outputs[0].iter().zip(&losses) {
         assert!((output - loss).abs() < 1e-5);
     }

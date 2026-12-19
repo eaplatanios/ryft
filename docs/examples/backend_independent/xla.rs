@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let predictions = model.forward(&inputs)?.copy_to_host()?;
     let predictions = predictions.elements::<f32>()?;
     println!("predictions = {predictions:.3?}");
+    assert_eq!(predictions.len(), 4);
     for (prediction, target) in
         predictions.iter().zip([-1.0f32, 1.0, 1.0, -1.0])
     {

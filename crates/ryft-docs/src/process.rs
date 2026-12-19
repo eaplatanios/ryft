@@ -3,24 +3,26 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 #[cfg(not(windows))]
 use std::process::Child;
-use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 #[cfg(windows)]
 use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
-use serde::Serialize;
 
 use crate::Error;
 
@@ -68,7 +70,7 @@ pub(crate) fn defer_interrupts(defer: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns the conventional shell status for an interrupted command once the command has been cleaned up.
+/// Returns the conventional shell status for a signal that interrupted this invocation.
 #[cfg(unix)]
 pub(crate) fn interrupted_status() -> Option<u8> {
     let signal = INTERRUPT.load(Ordering::Relaxed);
@@ -135,10 +137,10 @@ pub(crate) fn run(
     let (code, stdout, stderr) = match collect(&mut child, started, timeout, sample) {
         Ok(result) => result,
         Err(error) => {
-            let mut message = if error.kind() == io::ErrorKind::TimedOut {
-                format!("`{description}` exceeded its {timeout:?} timeout")
-            } else {
-                format!("could not collect the result of `{description}`: {error}")
+            let mut message = match error.kind() {
+                io::ErrorKind::TimedOut => format!("`{description}` exceeded its {timeout:?} timeout"),
+                io::ErrorKind::Interrupted => format!("`{description}` was interrupted"),
+                _ => format!("could not collect the result of `{description}`: {error}"),
             };
 
             // A different reaper may own the child now. Never signal a group after losing its identifier.
@@ -229,7 +231,9 @@ fn collect(
                 *text = reader.take().unwrap().join().map_err(|_| io::Error::other("output reader panicked"))??;
             }
         }
-        if readers.iter().all(Option::is_none) && let Some(status) = finish(child)? {
+        if readers.iter().all(Option::is_none)
+            && let Some(status) = finish(child)?
+        {
             let [stdout, stderr] = output;
             return Ok((status.code().unwrap_or(-1), stdout, stderr));
         }
@@ -255,7 +259,7 @@ fn collect(
 /// Reaps a command once it has exited and both pipes have closed. A background worker can close both pipes and keep
 /// running. On macOS and Linux, observe the exit without reaping the leader so the group is still ours to stop.
 /// On Windows the job wrapper checks all members in `try_wait`.
-fn finish(child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
+fn finish(child: &mut Child) -> io::Result<Option<ExitStatus>> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
@@ -269,7 +273,13 @@ fn finish(child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
         if unsafe { info.si_pid() } == 0 {
             return Ok(None);
         }
-        stop_group(child)?;
+        if let Err(error) = stop_group(child) {
+            // macOS reports EPERM when the unreaped leader is the only member left. At this point the leader has
+            // exited. A timeout with a live leader must still report a failed group signal.
+            if !cfg!(target_os = "macos") || error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+        }
     }
     child.try_wait()
 }
@@ -422,7 +432,7 @@ mod tests {
 
     /// A byte followed by end of file proves the descendant opened the extra pipe and stopped holding it.
     #[cfg(unix)]
-    fn assert_descendant_stopped(script: &str) {
+    fn assert_descendant_stopped(script: &str, expected_exit: Option<i32>) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("held");
         let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
@@ -433,10 +443,15 @@ mod tests {
         let mut command = Command::new("sh");
         command.current_dir(directory.path()).args(["-c", script]);
         let started = Instant::now();
-        assert!(matches!(
-            run(&mut command, Duration::from_millis(500), None),
-            Err(Error::Check { message }) if message == format!("`sh -c {script}` exceeded its 500ms timeout"),
-        ));
+        let result = run(&mut command, Duration::from_millis(500), None);
+        match expected_exit {
+            Some(code) => assert_eq!(result.unwrap(), (code, String::new(), String::new())),
+            None => assert!(matches!(
+                result,
+                Err(Error::Check { message }) if message == format!("`sh -c {script}` exceeded its 500ms timeout"),
+            )),
+        }
+
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");
@@ -448,6 +463,34 @@ mod tests {
                 result => panic!("unexpected pipe read: {result:?}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_defer_interrupts() {
+        // Install signal handlers only in a separate copy of this test. Other tests in the parent can run commands
+        // concurrently without observing the interruption.
+        const CHILD: &str = "RYFT_DOCS_TEST_INTERRUPT";
+        if std::env::var_os(CHILD).is_some() {
+            defer_interrupts(true).unwrap();
+            assert_eq!(interrupted_status(), None);
+            let script = "kill -INT \"$PPID\"; exec sleep 10";
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            assert!(matches!(
+                run(&mut command, Duration::from_secs(3), None),
+                Err(Error::Check { message }) if message == format!("`sh -c {script}` was interrupted"),
+            ));
+            assert_eq!(interrupted_status(), Some(130));
+            return;
+        }
+
+        let mut test = Command::new(std::env::current_exe().unwrap());
+        test.env(CHILD, "1").args(["--exact", "process::tests::test_defer_interrupts"]);
+        let (code, stdout, stderr) = run(&mut test, Duration::from_secs(5), None).unwrap();
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(interrupted_status(), None);
     }
 
     #[cfg(unix)]
@@ -489,21 +532,28 @@ mod tests {
     #[test]
     fn test_run_timeout_with_descendant() {
         // The shell is still waiting when the timeout expires.
-        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held & wait");
+        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held & wait", None);
     }
 
     #[cfg(unix)]
     #[test]
     fn test_run_timeout_after_pipes_close() {
         // Reaching the end of both pipes does not mean the shell or its descendant has exited.
-        assert_descendant_stopped("exec >/dev/null 2>&1; (printf x >&3; exec sleep 10) 3>held & wait");
+        assert_descendant_stopped("exec >/dev/null 2>&1; (printf x >&3; exec sleep 10) 3>held & wait", None);
     }
 
     #[cfg(unix)]
     #[test]
     fn test_run_timeout_after_child_exits() {
         // The shell exits successfully, but the descendant keeps only the standard error pipe open.
-        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held >/dev/null & exit 0");
+        assert_descendant_stopped("(printf x >&3; exec sleep 10) 3>held >/dev/null & exit 0", None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_run_stops_background_worker_after_exit() {
+        // The leader closes both output pipes and exits. The worker inherits only the additional descriptor.
+        assert_descendant_stopped("exec 3>held; sleep 10 >/dev/null 2>&1 & printf x >&3; exit 7", Some(7));
     }
 
     #[test]

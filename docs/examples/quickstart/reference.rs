@@ -67,8 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check the gradient against the formula 2 (w · x - y) x.
     let w = weights.elements::<f32>()?;
     let x = FEATURES[0];
+    let gradient = gradient.elements::<f32>()?;
+    assert_eq!(w.len(), x.len());
+    assert_eq!(gradient.len(), x.len());
     let error = w.iter().zip(x).map(|(w, x)| w * x).sum::<f32>() - TARGETS[0];
-    for (gradient, x) in gradient.elements::<f32>()?.iter().zip(x) {
+    for (gradient, x) in gradient.iter().zip(x) {
         assert!((gradient - 2.0 * error * x).abs() < 1e-5);
     }
 
@@ -86,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("losses = {losses:.4?}");
 
     // Compare with a loop that calls the function once per example.
+    assert_eq!(losses.len(), FEATURES.len());
     for (index, loss) in losses.iter().enumerate() {
         let features = Array::vector(FEATURES[index].to_vec())?;
         let example = (features, Array::scalar(TARGETS[index])?);
