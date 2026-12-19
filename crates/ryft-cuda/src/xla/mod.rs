@@ -1627,7 +1627,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         });
 
-        let mut name_spans = fields.iter().map(|(name, _)| XLA_FFI_ByteSpan::from(name)).collect::<Vec<_>>();
+        let mut name_spans = fields.iter().map(|(name, _)| XLA_FFI_ByteSpan::from(*name)).collect::<Vec<_>>();
         let mut value_spans = fields
             .iter()
             .map(|(_, value)| XLA_FFI_ByteSpan { ptr: value.as_ptr().cast(), len: value.len() })
