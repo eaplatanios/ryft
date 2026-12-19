@@ -258,7 +258,8 @@ impl XlaArrayHandler {
     /// Copies high-priority parameters to host memory before an asynchronous save. Pass a clone of the training state,
     /// then move the returned structure into [`Context::save_async`](crate::Context::save_async). The caller waits for
     /// each selected copy. Replacing that parameter drops the clone of its device buffers immediately, so the next
-    /// training step can donate them if no other aliases remain.
+    /// training step can donate them if no other aliases remain. For a managed save, stage inside the closure of
+    /// [`Checkpointer::save_async_with`](crate::Checkpointer::save_async_with) to avoid copies on skipped steps.
     ///
     /// Larger scores go first. Ties follow parameter order and a zero score skips staging. Each parameter keeps its
     /// sharding. Its local shards, including replicas, must fit in one [chunk](Self::chunk_byte_size) and in the
@@ -535,9 +536,13 @@ impl ParameterHandler for XlaArrayHandler {
 /// waits for the whole runtime. A checkpoint [exchange](ProcessBarrier::exchange) waits only for the
 /// [selected processes](MultiprocessingOptions::with_participants) and uses their original runtime indices.
 ///
-/// Each participant publishes its contribution in the coordination service and reads its peers' contributions. The
-/// last reader removes the entire exchange, including the reader count. A faster participant that reuses the same key
-/// waits for that cleanup before publishing again. A single participant needs no coordination.
+/// Each participant publishes its contribution in the coordination service. Two participants read each other's
+/// contributions directly. In larger groups the participant with the lowest index gathers the contributions once and
+/// publishes them in order for the others. This keeps the number of requests linear in the group size. Each reader
+/// still receives the full result. A single participant needs no coordination.
+///
+/// The last reader removes the entire exchange, including the reader count. A faster participant that reuses the same
+/// key waits for that cleanup before publishing again.
 ///
 /// Every participant must use each key the same number of times and in the same order. Different keys can run
 /// concurrently. The timeout covers both key reuse and waiting for peers. It defaults to 24 hours. A zero timeout
@@ -680,29 +685,66 @@ impl ProcessBarrier for XlaProcessBarrier {
             }
         }
 
-        // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
-        let mut values = Vec::with_capacity(processes.participant_count());
-        for peer_index in processes.participants() {
-            if peer_index == process_index {
-                values.push(value.to_vec());
-                continue;
+        // Use the same deadline for every lookup, including the wait for the gathered result.
+        let read = |path: String| {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                client.key_value_try_get(path)
+            } else {
+                client.blocking_key_value_get(path, remaining)
+            }
+        };
+
+        // A pair already needs just one lookup each. For larger groups, gather in participant order so every reader
+        // can recover the same indices even for a subset that excludes process zero.
+        let count = processes.participant_count();
+        let result = format!("{directory}/values");
+        let gathered = if count == 2 || processes.participant_index() == 0 {
+            // A comma cannot occur in hexadecimal. Adjacent separators preserve empty contributions.
+            let mut gathered = String::new();
+            for (position, peer) in processes.participants().enumerate() {
+                if position > 0 {
+                    gathered.push(',');
+                }
+                if peer == process_index {
+                    gathered.push_str(&encoded);
+                    continue;
+                }
+
+                let contribution = read(format!("{directory}/{peer}")).map_err(|error| CheckpointError::Barrier {
+                    key: key.to_string(),
+                    message: format!("process {peer} did not reach the barrier: {error}"),
+                })?;
+                gathered.push_str(&contribution);
             }
 
-            let peer = format!("{directory}/{peer_index}");
-            let remaining = timeout.saturating_sub(start.elapsed());
-            let encoded = if remaining.is_zero() {
-                client.key_value_try_get(peer)
-            } else {
-                client.blocking_key_value_get(peer, remaining)
+            if count > 2 {
+                client
+                    .key_value_set(result, &gathered)
+                    .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
             }
-            .map_err(|error| CheckpointError::Barrier {
+
+            gathered
+        } else {
+            read(result).map_err(|error| CheckpointError::Barrier {
                 key: key.to_string(),
-                message: format!("process {peer_index} did not reach the barrier: {error}"),
-            })?;
-            values.push(hex::decode(encoded).map_err(|error| CheckpointError::Barrier {
+                message: format!("failed to read the gathered contributions: {error}"),
+            })?
+        };
+
+        let mut values = Vec::with_capacity(count);
+        for contribution in gathered.split(',') {
+            values.push(hex::decode(contribution).map_err(|error| CheckpointError::Barrier {
                 key: key.to_string(),
-                message: format!("invalid contribution from process {peer_index}: {error}"),
+                message: format!("invalid contribution at index {}: {}", values.len(), error),
             })?);
+        }
+
+        if values.len() != count {
+            return Err(CheckpointError::Barrier {
+                key: key.to_string(),
+                message: format!("expected {} contributions, received {}", count, values.len()),
+            });
         }
 
         // Acknowledge only after copying every value. Never retry an ambiguous RPC. A second increment could
@@ -769,6 +811,11 @@ mod tests {
 
     /// Runs both participants of a distributed CPU job on separate threads.
     pub(super) fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
+        with_processes(2, test);
+    }
+
+    /// Runs one distributed CPU runtime per process on a shared loopback address.
+    fn with_processes(count: usize, test: impl Fn(usize, &DistributedRuntime) + Sync) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("distributed XLA tests require a local loopback port");
         let address = listener.local_addr().unwrap().to_string();
 
@@ -777,10 +824,10 @@ mod tests {
 
         let plugin = load_cpu_plugin().unwrap();
         thread::scope(|scope| {
-            for index in 0..2 {
+            for index in 0..count {
                 let (plugin, address, test) = (&plugin, &address, &test);
                 scope.spawn(move || {
-                    let runtime = DistributedRuntime::initialize(plugin, address, 2, index).unwrap();
+                    let runtime = DistributedRuntime::initialize(plugin, address, count, index).unwrap();
                     test(index, &runtime);
                     runtime.shutdown().unwrap();
                 });
@@ -1058,6 +1105,37 @@ mod tests {
         assert_eq!(restored.0.copy_to_host().unwrap(), first);
         assert_eq!(restored.1.copy_to_host().unwrap(), second);
         assert_eq!(restored.2.copy_to_host().unwrap(), scalar);
+    }
+
+    #[test]
+    fn test_xla_array_handler_stage_for_save_after_decision() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let host = HostArray::vector(vec![1i32, 2]).unwrap();
+        let state = handler.deserialize(&ParameterPath::root(), host.clone()).unwrap();
+        let limits = MemoryLimits::new().with_transfer_bytes(8);
+        let context = Context::new(ParameterizedHandler::new(handler.clone(), Arc::new(TestFormat)))
+            .with_memory_limits(limits.clone());
+        let temporary = tempfile::tempdir().unwrap();
+        let options = CheckpointerOptions::new().with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap());
+        let mut writer = Checkpointer::new(temporary.path(), context, options).unwrap();
+
+        // The transfer budget fits one copy. The worker must be able to reuse it once staging finishes.
+        let mut copies = 0;
+        let mut prepare = || {
+            handler.stage_for_save(state.clone(), &limits, |_, _| {
+                copies += 1;
+                1
+            })
+        };
+        assert_eq!(writer.save_async_with(1, SaveOptions::new(), &mut prepare), Ok(false));
+        assert_eq!(writer.save_async_with(2, SaveOptions::new(), prepare), Ok(true));
+        assert_eq!(copies, 1);
+
+        let restored = writer.load(None, state.parameter_types().unwrap()).unwrap();
+        assert_eq!(restored.sharding(), state.sharding());
+        assert_eq!(restored.copy_to_host().unwrap(), host);
     }
 
     #[test]
@@ -1845,6 +1923,80 @@ mod tests {
                     message: "process count 3 does not match XLA process count 2".to_string(),
                 }),
             );
+        });
+    }
+
+    #[test]
+    fn test_xla_process_barrier_exchange_subset() {
+        with_processes(4, |index, runtime| {
+            let barrier = XlaProcessBarrier::new(runtime.clone());
+            let timeout = Some(Duration::from_secs(10));
+            if index == 0 {
+                barrier.wait("finished", timeout).unwrap();
+                return;
+            }
+
+            let processes = MultiprocessingOptions::new(index, 4)
+                .unwrap()
+                .with_primary_process(Some(3))
+                .unwrap()
+                .with_participants([1, 2, 3])
+                .unwrap();
+
+            // The first participant gathers even when another participant manages the checkpoint.
+            for round in 0..8 {
+                let expected = vec![vec![], vec![round, 0, 255], vec![]];
+                let value = &expected[processes.participant_index()];
+                assert_eq!(barrier.exchange("tiles", &processes, value, timeout), Ok(expected));
+            }
+
+            // Wait for cleanup, including the last reader of the subset, before inspecting the service.
+            barrier.wait("finished", timeout).unwrap();
+            if index == 1 {
+                let directory = XlaProcessBarrier::exchange_directory("tiles", &processes);
+                let client = runtime.key_value_store().client();
+                for entry in ["1", "2", "3", "values", "readers"] {
+                    assert!(matches!(
+                        client.key_value_try_get(format!("{directory}/{entry}")),
+                        Err(PjrtError::NotFound { .. }),
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_xla_process_barrier_exchange_gathered_values() {
+        with_processes(3, |index, runtime| {
+            if index != 2 {
+                return;
+            }
+
+            let barrier = XlaProcessBarrier::new(runtime.clone());
+            let client = runtime.key_value_store().client();
+            let processes = MultiprocessingOptions::new(index, 3).unwrap();
+
+            // A follower reads only the gathered result. No peer entries exist in this simulated round.
+            let directory = XlaProcessBarrier::exchange_directory("ready", &processes);
+            client.key_value_set(format!("{directory}/values"), "01,,ff").unwrap();
+            assert_eq!(
+                barrier.exchange("ready", &processes, &[255], Some(Duration::ZERO)),
+                Ok(vec![vec![1], vec![], vec![255]]),
+            );
+            assert_eq!(client.key_value_try_get(format!("{directory}/readers")), Ok("1".to_string()));
+
+            // A malformed result must never count toward reclamation.
+            let invalid = XlaProcessBarrier::exchange_directory("invalid", &processes);
+            client.key_value_set(format!("{invalid}/values"), "01,ff").unwrap();
+            assert_eq!(
+                barrier.exchange("invalid", &processes, &[255], Some(Duration::ZERO)),
+                Err(CheckpointError::Barrier {
+                    key: "invalid".to_string(),
+                    message: "expected 3 contributions, received 2".to_string(),
+                }),
+            );
+            assert!(matches!(client.key_value_try_get(format!("{invalid}/readers")), Err(PjrtError::NotFound { .. }),));
+            assert_eq!(barrier.cleanup_attempt(""), Ok(()));
         });
     }
 

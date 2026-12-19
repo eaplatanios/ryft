@@ -619,32 +619,6 @@ impl CheckpointPath {
         })
     }
 
-    /// Count requests after any expansion so the report includes every gap fetched from storage.
-    fn read_exact_ranges_into(
-        &self,
-        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
-        buffer: &mut [u8],
-    ) -> Result<(), CheckpointError> {
-        let recorder = self.context.recorder();
-        if !recorder.enabled() {
-            return self.filesystem.read_ranges_into(&self.path, ranges, buffer, &self.context);
-        }
-
-        // Count adjacent ranges as a single transfer just as `read_ranges` does. The file system can consume the
-        // iterator on another thread, so keep the counters on the stack until it returns.
-        let mut requests = 0;
-        let mut end = None;
-        let mut counted = ranges.inspect(|range| {
-            if end != Some(range.start) {
-                requests += 1;
-            }
-            end = Some(range.end);
-        });
-        let result = self.filesystem.read_ranges_into(&self.path, &mut counted, buffer, &self.context);
-        recorder.record_read(requests, if result.is_ok() { buffer.len() } else { 0 });
-        result
-    }
-
     /// Opens a seekable [`FileReader`] at byte zero. Each call queries the file size and creates an independent cursor.
     /// The reader fetches bytes only when you read from it.
     ///
@@ -829,6 +803,32 @@ impl CheckpointPath {
     #[inline]
     pub fn remove(&self) -> Result<(), CheckpointError> {
         self.filesystem.remove(&self.path)
+    }
+
+    /// Count requests after any expansion so the report includes every gap fetched from storage.
+    fn read_exact_ranges_into(
+        &self,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
+        buffer: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let recorder = self.context.recorder();
+        if !recorder.enabled() {
+            return self.filesystem.read_ranges_into(&self.path, ranges, buffer, &self.context);
+        }
+
+        // Count adjacent ranges as a single transfer just as `read_ranges` does. The file system can consume the
+        // iterator on another thread, so keep the counters on the stack until it returns.
+        let mut requests = 0;
+        let mut end = None;
+        let mut counted = ranges.inspect(|range| {
+            if end != Some(range.start) {
+                requests += 1;
+            }
+            end = Some(range.end);
+        });
+        let result = self.filesystem.read_ranges_into(&self.path, &mut counted, buffer, &self.context);
+        recorder.record_read(requests, if result.is_ok() { buffer.len() } else { 0 });
+        result
     }
 
     /// Recognizes writes to an unpublished sibling directory or staged array shards.
@@ -1082,12 +1082,14 @@ pub(crate) fn read_ranges<'o>(
     })
 }
 
-/// Allocates a zeroed buffer for a range read. Reports the source and requested byte count if allocation fails.
+/// Allocates a zeroed buffer for a range read. Replication can skip a failed mount, so distinguish allocation
+/// failures from storage errors.
 pub(crate) fn read_buffer(source: impl Display, length: usize) -> Result<Vec<u8>, CheckpointError> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|error| CheckpointError::Io {
+    bytes.try_reserve_exact(length).map_err(|error| CheckpointError::Allocation {
         path: source.to_string(),
-        message: format!("cannot allocate {length} bytes for a range read: {error}"),
+        bytes: length,
+        source: error,
     })?;
     bytes.resize(length, 0);
     Ok(bytes)
@@ -1681,5 +1683,16 @@ mod tests {
         assert!(root.join("2.RYFT-CHECKPOINT-TMP/file").is_temporary());
         assert!(root.join("3/_shards/file").is_temporary());
         assert!(!root.join("4/not_shards/file").is_temporary());
+    }
+
+    #[test]
+    fn test_read_buffer() {
+        assert_eq!(read_buffer("weights", 3), Ok(vec![0; 3]));
+
+        // An impossible capacity fails deterministically without consuming any memory for the buffer.
+        let source = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let error = CheckpointError::Allocation { path: "weights".to_string(), bytes: usize::MAX, source };
+        assert_eq!(read_buffer("weights", usize::MAX), Err(error.clone()));
+        assert_eq!(CheckpointError::from_stream_error("replica", IoError::other(error.clone())), error);
     }
 }

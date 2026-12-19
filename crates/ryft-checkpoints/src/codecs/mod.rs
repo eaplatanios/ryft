@@ -23,9 +23,9 @@
 
 use std::sync::LazyLock;
 
-use ryft_core::f8e4m3fn;
-
 use thiserror::Error;
+
+use ryft_core::f8e4m3fn;
 
 pub mod mxfp8;
 pub mod nvfp4;

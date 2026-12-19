@@ -232,7 +232,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{Array, DataType, LogicalMesh, Sharding, Typed};
+    use ryft_core::{Array, DataType, LogicalMesh, Sharding};
 
     use crate::formats::tests::TestFormat;
     use crate::{
@@ -286,7 +286,7 @@ mod tests {
         staged.create_directory().unwrap();
         assert_eq!(parts.assemble(&staged), Ok(()));
         assert_eq!(ParameterizedMetadata::read(&staged), Ok(ParameterizedMetadata::read(&single).unwrap()));
-        let structure = state.clone().map_parameters(|array: Array| array.r#type().into_owned()).unwrap();
+        let structure = state.parameter_types().unwrap();
         assert_eq!(handler.load(&staged, structure), Ok(state));
     }
 

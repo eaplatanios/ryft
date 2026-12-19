@@ -4,6 +4,7 @@
 //! not match the stored arrays, or a failure in storage or synchronization.
 
 use std::any::Any;
+use std::collections::TryReserveError;
 use std::fmt::Display;
 use std::path::Path;
 
@@ -23,6 +24,9 @@ use crate::CodecError;
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
     Io { path: String, message: String },
+
+    #[error("cannot allocate {bytes} bytes to read `{path}`: {source}")]
+    Allocation { path: String, bytes: usize, source: TryReserveError },
 
     #[error("checkpoint file `{path}` changed before the conditional write")]
     Conflict { path: String },

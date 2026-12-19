@@ -1379,18 +1379,20 @@ mod tests {
                       %14 = stablehlo.and %iterArg_7, %13 : tensor<i1>
                       stablehlo.return %14 : tensor<i1>
                     } do {
-                      %13 = stablehlo.add %iterArg_5, %iterArg_6 : tensor<?xf64, #stablehlo.bounds<4>>
+                      %13 = stablehlo.get_dimension_size %iterArg_5, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> tensor<i32>
+                      %14 = stablehlo.set_dimension_size %iterArg_6, %13, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                      %15 = stablehlo.add %iterArg_5, %14 : tensor<?xf64, #stablehlo.bounds<4>>
                       %c_8 = stablehlo.constant dense<1> : tensor<i64>
-                      %14 = stablehlo.add %iterArg, %c_8 : tensor<i64>
+                      %16 = stablehlo.add %iterArg, %c_8 : tensor<i64>
                       %c_9 = stablehlo.constant dense<1> : tensor<i64>
-                      %15 = stablehlo.compare LT, %14, %c_9, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %16 = "stablehlo.if"(%15) ({
+                      %17 = stablehlo.compare LT, %16, %c_9, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                      %18 = "stablehlo.if"(%17) ({
                         %c_10 = stablehlo.constant dense<true> : tensor<i1>
                         stablehlo.return %c_10 : tensor<i1>
                       }, {
                         stablehlo.return %iterArg_7 : tensor<i1>
                       }) : (tensor<i1>) -> tensor<i1>
-                      stablehlo.return %14, %iterArg_5, %13, %16 : tensor<i64>, tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, #stablehlo.bounds<4>>, tensor<i1>
+                      stablehlo.return %16, %iterArg_5, %15, %18 : tensor<i64>, tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, #stablehlo.bounds<4>>, tensor<i1>
                     }
                     %c_3 = stablehlo.constant dense<4> : tensor<i32>
                     %9 = stablehlo.set_dimension_size %8#1, %c_3, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<4xf64>

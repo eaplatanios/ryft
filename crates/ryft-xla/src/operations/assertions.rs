@@ -2894,11 +2894,15 @@ mod tests {
                             tensor<f64>) -> tensor<4xf64>
                         %13 = stablehlo.set_dimension_size %12, %10, dim = 0 : (tensor<4xf64>, tensor<i32>) -> \
                             tensor<?xf64, #stablehlo.bounds<4>>
-                        %14 = stablehlo.add %9#0, %13 : tensor<?xf64, #stablehlo.bounds<4>>
-                        %15 = stablehlo.get_dimension_size %14, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                        %14 = stablehlo.get_dimension_size %9#0, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
                             tensor<i32>
-                        %16 = stablehlo.convert %15 : (tensor<i32>) -> tensor<i64>
-                        return %14, %16 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<i64>
+                        %15 = stablehlo.set_dimension_size %13, %14, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, \
+                            tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                        %16 = stablehlo.add %9#0, %15 : tensor<?xf64, #stablehlo.bounds<4>>
+                        %17 = stablehlo.get_dimension_size %16, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                            tensor<i32>
+                        %18 = stablehlo.convert %17 : (tensor<i32>) -> tensor<i64>
+                        return %16, %18 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<i64>
                       }
                     }
                 "},
@@ -3021,17 +3025,25 @@ mod tests {
                             tensor<f64>) -> tensor<4xf64>
                         %25 = stablehlo.set_dimension_size %24, %22, dim = 0 : (tensor<4xf64>, tensor<i32>) -> \
                             tensor<?xf64, #stablehlo.bounds<4>>
-                        %26 = stablehlo.add %11#0, %15 : tensor<?xf64, #stablehlo.bounds<4>>
-                        %27 = stablehlo.add %16#0, %25 : tensor<?xf64, #stablehlo.bounds<4>>
-                        %28:2 = stablehlo.optimization_barrier %26, %27 : tensor<?xf64, #stablehlo.bounds<4>>, \
+                        %26 = stablehlo.get_dimension_size %11#0, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                            tensor<i32>
+                        %27 = stablehlo.set_dimension_size %15, %26, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, \
+                            tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                        %28 = stablehlo.add %11#0, %27 : tensor<?xf64, #stablehlo.bounds<4>>
+                        %29 = stablehlo.get_dimension_size %16#0, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                            tensor<i32>
+                        %30 = stablehlo.set_dimension_size %25, %29, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, \
+                            tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                        %31 = stablehlo.add %16#0, %30 : tensor<?xf64, #stablehlo.bounds<4>>
+                        %32:2 = stablehlo.optimization_barrier %28, %31 : tensor<?xf64, #stablehlo.bounds<4>>, \
                             tensor<?xf64, #stablehlo.bounds<4>>
-                        %29 = stablehlo.get_dimension_size %26, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                        %33 = stablehlo.get_dimension_size %28, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
                             tensor<i32>
-                        %30 = stablehlo.convert %29 : (tensor<i32>) -> tensor<i64>
-                        %31 = stablehlo.get_dimension_size %27, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                        %34 = stablehlo.convert %33 : (tensor<i32>) -> tensor<i64>
+                        %35 = stablehlo.get_dimension_size %31, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
                             tensor<i32>
-                        %32 = stablehlo.convert %31 : (tensor<i32>) -> tensor<i64>
-                        return %28#0, %28#1, %30, %32 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, \
+                        %36 = stablehlo.convert %35 : (tensor<i32>) -> tensor<i64>
+                        return %32#0, %32#1, %34, %36 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, \
                             #stablehlo.bounds<4>>, tensor<i64>, tensor<i64>
                       }
                     }
@@ -3090,17 +3102,25 @@ mod tests {
                             tensor<f64>) -> tensor<4xf64>
                         %21 = stablehlo.set_dimension_size %20, %18, dim = 0 : (tensor<4xf64>, tensor<i32>) -> \
                             tensor<?xf64, #stablehlo.bounds<4>>
-                        %22 = stablehlo.add %11#0, %15 : tensor<?xf64, #stablehlo.bounds<4>>
-                        %23 = stablehlo.add %16#0, %21 : tensor<?xf64, #stablehlo.bounds<4>>
-                        %24:2 = stablehlo.optimization_barrier %22, %23 : tensor<?xf64, #stablehlo.bounds<4>>, \
+                        %22 = stablehlo.get_dimension_size %11#0, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                            tensor<i32>
+                        %23 = stablehlo.set_dimension_size %15, %22, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, \
+                            tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                        %24 = stablehlo.add %11#0, %23 : tensor<?xf64, #stablehlo.bounds<4>>
+                        %25 = stablehlo.get_dimension_size %16#0, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                            tensor<i32>
+                        %26 = stablehlo.set_dimension_size %21, %25, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>, \
+                            tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<4>>
+                        %27 = stablehlo.add %16#0, %26 : tensor<?xf64, #stablehlo.bounds<4>>
+                        %28:2 = stablehlo.optimization_barrier %24, %27 : tensor<?xf64, #stablehlo.bounds<4>>, \
                             tensor<?xf64, #stablehlo.bounds<4>>
-                        %25 = stablehlo.get_dimension_size %22, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                        %29 = stablehlo.get_dimension_size %24, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
                             tensor<i32>
-                        %26 = stablehlo.convert %25 : (tensor<i32>) -> tensor<i64>
-                        %27 = stablehlo.get_dimension_size %23, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
+                        %30 = stablehlo.convert %29 : (tensor<i32>) -> tensor<i64>
+                        %31 = stablehlo.get_dimension_size %27, dim = 0 : (tensor<?xf64, #stablehlo.bounds<4>>) -> \
                             tensor<i32>
-                        %28 = stablehlo.convert %27 : (tensor<i32>) -> tensor<i64>
-                        return %24#0, %24#1, %26, %28 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, \
+                        %32 = stablehlo.convert %31 : (tensor<i32>) -> tensor<i64>
+                        return %28#0, %28#1, %30, %32 : tensor<?xf64, #stablehlo.bounds<4>>, tensor<?xf64, \
                             #stablehlo.bounds<4>>, tensor<i64>, tensor<i64>
                       }
                     }

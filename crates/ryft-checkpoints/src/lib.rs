@@ -302,6 +302,8 @@ mod tests {
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
 
+    use crate::filesystems::read_buffer;
+
     use super::*;
 
     /// Records reads and simulates failures after writes and during deletion. It inherits the default rejection of
@@ -321,6 +323,9 @@ mod tests {
         /// Path suffix of a write that fails after creating a file or directory.
         failing_write: Option<&'static str>,
 
+        /// Path suffix whose range reads request an impossible buffer size.
+        failed_allocation: Option<&'static str>,
+
         /// Path suffix whose range reads simulate corruption without changing the size on disk.
         corrupt_read: Option<&'static str>,
 
@@ -335,18 +340,16 @@ mod tests {
             self
         }
 
+        /// Exercises allocation failure without exhausting host memory.
+        pub(crate) fn with_failed_allocation(mut self, suffix: &'static str) -> Self {
+            self.failed_allocation = Some(suffix);
+            self
+        }
+
         /// Flips the first bit returned from a matching file to exercise replica verification.
         pub(crate) fn with_corrupt_read(mut self, suffix: &'static str) -> Self {
             self.corrupt_read = Some(suffix);
             self
-        }
-
-        /// Reports a disk space error after the file or directory becomes visible.
-        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
-            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
-                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
-            }
-            Ok(())
         }
 
         /// Fails the first removal of a directory ending in `suffix` just after deleting its `state` subdirectory.
@@ -369,6 +372,14 @@ mod tests {
         #[cfg(feature = "zarr")]
         pub(crate) fn take_writes(&self) -> Vec<(PathBuf, ThreadId)> {
             std::mem::take(&mut *self.writes.lock().unwrap())
+        }
+
+        /// Reports a disk space error after the file or directory becomes visible.
+        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
+            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
+                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
+            }
+            Ok(())
         }
     }
 
@@ -428,6 +439,9 @@ mod tests {
 
         fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
             self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
+            if self.failed_allocation.is_some_and(|suffix| path.ends_with(suffix)) {
+                return read_buffer(path.display(), usize::MAX);
+            }
             let mut bytes = LocalFileSystem.read_range(path, range)?;
             if self.corrupt_read.is_some_and(|suffix| path.ends_with(suffix))
                 && let Some(first) = bytes.first_mut()

@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 
-use ryft::{Parameter, ParameterError, ParameterPath, Parameterized, Placeholder};
+use ryft::{DataType, Parameter, ParameterError, ParameterPath, Parameterized, Placeholder, Typed};
 
 /// Helper for asserting that a [`Parameterized`] type has a specific [`Parameterized::ParameterStructure`] type.
 fn assert_parameter_structure_type<P: Parameter, T: Parameterized<P, ParameterStructure = S>, S>() {}
@@ -1017,6 +1018,34 @@ fn test_scope_that_shadows_standard_library_names() {
         ::std::result::Result::Ok(Choice::Value(4i32)),
     );
     assert_eq!(Choice::Value(3i32).parameters().copied().collect::<::std::vec::Vec<_>>(), [3]);
+}
+
+#[test]
+fn test_parameter_types() {
+    // A derived structure can borrow leaves that have no Clone implementation.
+    #[derive(Parameter)]
+    struct Weight(DataType);
+
+    impl Typed for Weight {
+        type Type = DataType;
+
+        fn r#type(&self) -> Cow<'_, DataType> {
+            Cow::Borrowed(&self.0)
+        }
+    }
+
+    #[derive(Parameterized, Clone, Debug, PartialEq)]
+    struct Layer<P: Parameter> {
+        weights: Vec<P>,
+        name: String,
+    }
+
+    let layer = Layer { weights: vec![Weight(DataType::BF16), Weight(DataType::F32)], name: "input".to_string() };
+    assert_eq!(
+        layer.parameter_types(),
+        Ok(Layer { weights: vec![DataType::BF16, DataType::F32], name: "input".to_string() }),
+    );
+    assert_eq!(layer.weights[0].0, DataType::BF16);
 }
 
 #[test]

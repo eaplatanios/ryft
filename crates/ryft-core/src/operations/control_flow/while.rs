@@ -13383,9 +13383,9 @@ mod tests {
         let varying_stack = "f32[3, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
         let invariant_predicate = "bool[2][sharding={mesh<['x'=2:manual]>, [{}]}]";
         let varying_predicate = "bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]";
-        let varying_mask = "bool[2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}]";
-        let varying_mask_slice = "bool[1, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
-        let varying_mask_stack = "bool[3, 2, 3][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
+        let varying_mask = "bool[2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}]";
+        let varying_mask_slice = "bool[1, 2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
+        let varying_mask_stack = "bool[3, 2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}, {}], varying_manual={'x'}}]";
         let invariant_index = "i64[][sharding={mesh<['x'=2:manual]>, []}]";
         let varying_index = "i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]";
         assert_eq!(

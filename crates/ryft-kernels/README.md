@@ -40,10 +40,8 @@ use ryft::{Array, kernel};
 
 #[kernel]
 fn square_samples(
-    #[input(data_type = F32, rank = 1)]
-    samples: &Array,
-    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [2], boundary = masked)]
-    squares: &mut Array,
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [2], boundary = masked)] squares: &mut Array,
 ) {
     let [i] = squares.tile_index();
     let tiles = samples.tiles([2]).pad(0.0);
@@ -590,10 +588,8 @@ use ryft::{Array, ArrayElement, ProgramError, kernel};
 
 #[kernel(requires = samples.shape()[0] > 0)]
 fn contributions<T: ArrayElement, const WIDTH: usize>(
-    #[input(data_type = T, rank = 1)]
-    samples: &Array,
-    #[output(data_type = T, shape = [samples.shape()[0]], tile = [WIDTH], boundary = masked)]
-    output: &mut Array,
+    #[input(data_type = T, rank = 1)] samples: &Array,
+    #[output(data_type = T, shape = [samples.shape()[0]], tile = [WIDTH], boundary = masked)] output: &mut Array,
 ) {
     let [i] = output.tile_index();
     let tiles = samples.tiles([WIDTH]).pad(0);
@@ -635,10 +631,7 @@ fn double(values: &Array) -> Array {
 }
 
 #[kernel(grid(i = symbolic(count)))]
-fn double_prefix(
-    #[inout(data_type = F32, rank = 1, block = [1], index = [i])]
-    samples: &mut Array,
-) {
+fn double_prefix(#[inout(data_type = F32, rank = 1, block = [1], index = [i])] samples: &mut Array) {
     samples.store(double(samples.load()));
 }
 
@@ -813,8 +806,7 @@ use ryft::{ArrayType, DataType, kernel};
 fn tiled_add<const WIDTH: usize>(
     #[input(data_type = F32, rank = 1)] left: &Array,
     #[input(data_type = F32, rank = 1)] right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)]
-    output: &mut Array,
+    #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)] output: &mut Array,
 ) {
     let [i] = output.tile_index();
     let left_tiles = left.tiles([WIDTH]).pad(0.0);

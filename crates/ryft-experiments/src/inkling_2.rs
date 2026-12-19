@@ -502,10 +502,7 @@ impl<'o> Inkling2Trainer<'o> {
             .into());
         }
 
-        let structure = state
-            .clone()
-            .map_parameters(|array| ArrayType::new(array.data_type(), array.shape().into()))
-            .map_err(CheckpointError::from)?;
+        let structure = state.parameter_types().map_err(CheckpointError::from)?;
         self.state = Some(checkpointer.load(Some(step), structure)?);
         self.seed = seed;
         self.step_count = step as usize;

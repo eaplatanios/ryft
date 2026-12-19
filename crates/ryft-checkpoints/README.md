@@ -95,11 +95,11 @@ Use a separate directory for each run because retention also applies to previous
 `SaveOptions::with_force(true)`, the step must exceed the latest saved step. Forcing a save bypasses only the policy.
 
 This program changes the bias of the [example layer](#example) at each step. The default policy saves every new step.
-`LatestN` keeps the latest two. `map_parameters` builds the structure for loading from the layer itself.
+`LatestN` keeps the latest two. `layer.parameter_types()` keeps each array's layout and sharding.
 
 ```rust
 use ryft::checkpoints::{Checkpointer, CheckpointerOptions, Context, LatestN, SaveOptions};
-use ryft::{Array, Parameterized, Typed};
+use ryft::{Array, Parameterized};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let steps = checkpointer.checkpoints().iter().map(|entry| entry.step()).collect::<Vec<_>>();
     assert_eq!(steps, [2, 3]);
 
-    let structure = layer.clone().map_parameters(|array: Array| array.r#type().into_owned())?;
+    let structure = layer.parameter_types()?;
     assert_eq!(checkpointer.load(Some(2), structure.clone())?.1, Array::scalar(1.0f32)?);
     assert_eq!(checkpointer.load(None, structure)?, layer);
     Ok(())
@@ -179,8 +179,11 @@ mapping happens first. Changing shape is opt-in. Ryft requires a scalar in the d
 whose shape changes. If the saved table holds `BF16` values, also enable `with_data_type_conversion(true)`. The fill
 remains `F32`.
 
-For changes that require computation, use an `Importer`. For example, an importer can split a combined projection, read
-weights from two sources or initialize a layer that has no saved parameters.
+For a mixed-precision model, use `with_shape_adjustment_fn` to choose a scalar from the parameter path and requested
+array type. Return `None` for parameters that must keep their stored shape.
+
+For changes that require computation, use an `Importer`. For example, an importer can split a combined projection,
+read weights from two sources or initialize a layer that has no saved parameters.
 
 ## Saving and Loading in the Background
 
@@ -229,11 +232,23 @@ let mut response = context.save_async(&destination, snapshot, SaveOptions::new()
 response.result(None)?;
 ```
 
+For a managed save, pass a closure to `checkpointer.save_async_with` so that skipped steps avoid cloning and staging.
+The closure runs on the calling thread after the destination check. For example, with the same XLA context as above,
+offer the current training step as follows:
+
+```rust
+let arrays = context.handler().parameter_handler();
+let started = checkpointer.save_async_with(step, SaveOptions::new(), || {
+    arrays.stage_for_save(state.clone(), context.memory_limits(), |path, _| usize::from(will_donate(path)))
+})?;
+```
+
 Staging blocks the caller while it copies the selected parameters to host memory. Higher scores go first and zero skips
 the parameter. Each parameter's local shards must fit the handler's transfer size. Together, the staged copies must fit
-the configured write and transfer limits. They belong to the returned snapshot and stay live through the save.
-Parameters that do not fit or have no supported host placement keep sharing their device buffers. Staging happens before
-distributed assignment, so it can copy replicas that the save would otherwise skip.
+the configured write and transfer limits. Each copy releases its reservation when the snapshot takes ownership. Allow
+memory for the retained snapshot in addition to the worker's temporary buffers. Parameters that do not fit or have no
+supported host placement keep sharing their device buffers. Staging happens before distributed assignment, so it can
+copy replicas that the save would otherwise skip.
 
 `XlaArrayHandler::with_pinned_staging(true)` requests pinned host memory. During a streamed save, Ryft reuses one
 download buffer per tile and falls back to ordinary host memory if the device cannot register it for direct access. Even
@@ -703,12 +718,8 @@ use ryft::checkpoints::{
 };
 
 let signal = PreemptionSignal::new();
-let options = CheckpointerOptions::new()
-    .with_save_decision_policy(AnySavePolicy::new(vec![
-        Box::new(FixedIntervalPolicy::new(100)?),
-        Box::new(PreemptionCheckpointingPolicy),
-    ]))
-    .with_preemption_signal(signal.clone());
+let policy = AnySavePolicy::default().with(FixedIntervalPolicy::new(100)?).with(PreemptionCheckpointingPolicy);
+let options = CheckpointerOptions::new().with_save_decision_policy(policy).with_preemption_signal(signal.clone());
 ```
 
 Pass these options to `Checkpointer::new`. When the scheduler calls `signal.notify()`, the next new step can be saved
@@ -815,8 +826,8 @@ coverage, because the inventory now comes from storage.
 
 Ryft runs one worker at a time. The next accepted save waits for it before it can replace local copies. All processes
 must use the same form of save for each step. To overlap saves with training across processes, use a barrier that
-supports concurrent exchanges on different keys. Shared writers wait for a pending durable save before deciding whether
-to skip the next step.
+supports concurrent exchanges on different keys. Between local snapshots, the primary can decline an offer while its
+durable worker runs. A new local snapshot always waits for the previous worker.
 
 ### Overlapping Local Replication With Training
 

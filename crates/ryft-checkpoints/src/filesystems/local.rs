@@ -4,8 +4,9 @@
 //!
 //! To edit a published checkpoint, [`FileSystem::compare_and_swap`] locks the containing directory while it checks
 //! and replaces the metadata file. This requires a file system that supports exclusive directory locks and atomic
-//! file replacement. Readers can open the old or new file throughout the update. The writer reserves the sibling
-//! name ending in `.ryft-pending` and removes a partial staging file left there by an interrupted writer.
+//! file replacement. The platform must allow opening a directory for reading and locking that handle exclusively.
+//! Readers can open the old or new file throughout the update. The writer reserves the sibling name ending in
+//! `.ryft-pending` and removes a partial staging file left there by an interrupted writer.
 //!
 //! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
 //! separated by gaps. Each read goes directly into its part of the destination buffer.
@@ -18,11 +19,11 @@
 //! lose the rename.
 //!
 //! On Apple platforms Ryft uses `fsync` to hand data to the drive without waiting for the drive to empty its cache.
-//! This costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but a power failure can
-//! lose cached writes. Other platforms use [`File::sync_all`].
+//! This costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but a power failure
+//! can lose cached writes. Other platforms use [`File::sync_all`].
 
 use std::fs::{self, File};
-use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, absolute};
 
@@ -225,8 +226,8 @@ impl FileSystem for LocalFileSystem {
         // A lock on the file itself would stay with the old inode after replacement. The directory is stable even
         // when the first writer has yet to create the file.
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let directory = File::open(parent).map_err(|error| CheckpointError::from_io_error(parent, error))?;
-        directory.lock().map_err(|error| CheckpointError::from_io_error(parent, error))?;
+        let directory = File::open(parent).map_err(|error| directory_lock_error(parent, error))?;
+        directory.lock().map_err(|error| directory_lock_error(parent, error))?;
 
         let matches = match (fs::symlink_metadata(path), expected) {
             (Ok(metadata), Some(bytes)) => {
@@ -368,6 +369,18 @@ fn seek_range(path: &Path, file: &mut File, size: u64, range: Range<u64>) -> Res
     Ok(())
 }
 
+/// Identifies the directory lock required for conditional writes. A permission error alone does not establish
+/// whether the file system supports locking.
+fn directory_lock_error(parent: &Path, error: Error) -> CheckpointError {
+    let path = parent.display().to_string();
+    let message = format!("conditional writes require an exclusive directory lock: {error}");
+    if error.kind() == ErrorKind::Unsupported {
+        CheckpointError::Unsupported { path, message }
+    } else {
+        CheckpointError::Io { path, message }
+    }
+}
+
 /// Synchronizes file contents and metadata with [`File::sync_all`]. The [containing directory](self) can still lose a
 /// rename on power failure.
 #[cfg(not(target_vendor = "apple"))]
@@ -386,7 +399,7 @@ fn synchronize(file: &File) -> std::io::Result<()> {
             return Ok(());
         }
 
-        let error = std::io::Error::last_os_error();
+        let error = Error::last_os_error();
         if error.kind() != ErrorKind::Interrupted {
             return Err(error);
         }
@@ -747,5 +760,27 @@ mod tests {
         assert_eq!(second.finish(), Ok(()));
         assert_eq!(first.finish(), Ok(()));
         assert_eq!(path.read(), Ok(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn test_directory_lock_error() {
+        let parent = Path::new("run");
+        let error = Error::new(ErrorKind::Unsupported, "unsupported operation");
+        assert_eq!(
+            directory_lock_error(parent, error),
+            CheckpointError::Unsupported {
+                path: "run".to_string(),
+                message: "conditional writes require an exclusive directory lock: unsupported operation".to_string(),
+            },
+        );
+
+        let error = Error::new(ErrorKind::PermissionDenied, "access denied");
+        assert_eq!(
+            directory_lock_error(parent, error),
+            CheckpointError::Io {
+                path: "run".to_string(),
+                message: "conditional writes require an exclusive directory lock: access denied".to_string(),
+            },
+        );
     }
 }

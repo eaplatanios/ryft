@@ -231,6 +231,13 @@ impl OwnedCheckpointables {
     }
 }
 
+impl Debug for OwnedCheckpointables {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.borrow().fmt(formatter)
+    }
+}
+
 impl<H> Context<H> {
     /// Saves `state` at `path` under [`STATE_CHECKPOINTABLE_NAME`] with the [default handler](Self::handler). Restore
     /// it with [`Self::load`]. For a parameterized structure, saving includes all parameters even when the handler
@@ -860,6 +867,13 @@ mod tests {
         let json = JsonHandler::default();
         let entries = OwnedCheckpointables::new().with("second", json.clone(), json!(2)).with("first", json, json!(1));
         assert_eq!(entries.borrow().names().collect::<Vec<_>>(), ["second", "first"]);
+    }
+
+    #[test]
+    fn test_owned_checkpointables_debug() {
+        let handler = JsonHandler::default();
+        let entries = OwnedCheckpointables::new().with("state", handler.clone(), 1).with("state", handler, 2);
+        assert_eq!(format!("{entries:?}"), r#"{"state": "JsonHandler", "state": "JsonHandler"}"#);
     }
 
     #[test]

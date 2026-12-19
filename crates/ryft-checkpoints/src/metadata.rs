@@ -358,12 +358,6 @@ impl PersistedCheckpointMetadata {
         &self.custom_metadata
     }
 
-    /// Sets the digest after verifying the inventory. Exclude the digest when hashing the record itself.
-    #[inline]
-    pub(crate) fn set_snapshot_digest(&mut self, digest: Option<[u8; 32]>) {
-        self.snapshot_digest = digest;
-    }
-
     /// Resolves all entries in this record relative to the checkpoint root. Read the record once and reuse the
     /// resulting directory for every entry, even if another process publishes an edit while you are reading.
     ///
@@ -383,6 +377,12 @@ impl PersistedCheckpointMetadata {
         }
 
         Ok(path.join(GENERATIONS).join(id).join("data"))
+    }
+
+    /// Sets the digest after verifying the inventory. Exclude the digest when hashing the record itself.
+    #[inline]
+    pub(crate) fn set_snapshot_digest(&mut self, digest: Option<[u8; 32]>) {
+        self.snapshot_digest = digest;
     }
 
     /// Reads [`CHECKPOINT_METADATA_FILE_NAME`] from `directory` without checking whether the checkpoint is finalized.
