@@ -267,9 +267,9 @@ options:
                 "--report" => options.report = Some(PathBuf::from(value()?)),
                 "--artifact" => {
                     let name = value()?;
-                    let artifact = Artifact::parse(&name);
-                    options.artifact =
-                        Some(artifact.ok_or_else(|| format!("`--artifact` needs `pages` or `complete`, not `{name}`"))?);
+                    let artifact = Artifact::parse(&name)
+                        .ok_or_else(|| format!("`--artifact` needs `pages` or `complete`, not `{name}`"))?;
+                    options.artifact = Some(artifact);
                 }
                 "--skip-packages" => options.skip_packages = true,
                 "--api" => options.api = true,
@@ -466,6 +466,10 @@ pub(crate) fn remove_tree(path: &Path) -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = api::rustdoc_wrapper() {
+        return code;
+    }
+
     let mut options = match Options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {

@@ -15,10 +15,8 @@ fn main() -> Result<(), Error> {
     println!("platform = {}", target.platform_name());
     for device in target.devices() {
         let (id, kind) = (device.device().id(), device.kind());
-        println!(
-            "device {}: kind = {}, addressable = {}",
-            id, kind, device.is_addressable(),
-        );
+        let addressable = device.is_addressable();
+        println!("device {id}: kind = {kind}, addressable = {addressable}");
     }
 
     // Place an array and print where it landed. Without a default mesh,

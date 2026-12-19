@@ -77,7 +77,7 @@ cargo run --locked -p ryft-docs -- build          # build the guide
 cargo run --locked -p ryft-docs -- serve          # preview the guide locally
 ```
 
-See [`crates/ryft-docs/USAGE.md`](crates/ryft-docs/USAGE.md) for the details.
+See [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md) for the details.
 
 ## Conventions
 

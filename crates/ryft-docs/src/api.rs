@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::book::SITE_PREFIX;
 use crate::process::{Measurement, directory_bytes, run, tail};
-use crate::{Error, Options, Repository, copy_tree, remove_tree};
+use crate::{Error, Options, Repository, copy_tree, files_under, remove_tree};
 
 /// The packages of the host-only rustdoc subset.
 const SUBSET_PACKAGES: [&str; 5] = ["ryft", "ryft-core", "ryft-kernels", "ryft-macros", "ryft-optimizers"];
@@ -35,6 +36,14 @@ const LEGAL_FILES: [&str; 3] = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE"];
 
 /// The package that is a development tool and never part of the API reference.
 const TOOL_PACKAGE: &str = "ryft-docs";
+
+/// The environment variable that makes this tool act as the rustdoc of `check api`. It maps each documented crate to
+/// the documented crates that it depends on, as JSON.
+const RUSTDOC_ORDER: &str = "RYFT_DOCS_RUSTDOC_ORDER";
+
+/// How long the rustdoc wrapper waits for the documentation of a dependency to start. Past it, rustdoc runs anyway,
+/// and the links that it could not place make the check fail instead of hanging the build.
+const DEPENDENCY_WAIT: Duration = Duration::from_secs(120);
 
 /// The two rustdoc artifacts that `check api` builds from the same profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,11 +182,43 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(Error::check(format!("`check api` found {} problems:\n  {}", failures.len(), failures.join("\n  "))))
+        let count = if failures.len() == 1 { "1 problem".to_string() } else { format!("{} problems", failures.len()) };
+        Err(Error::check(format!("`check api` found {count}:\n  {}", failures.join("\n  "))))
     }
 }
 
 // TODO(eaplatanios): Copy the Pages artifact of `check api` into the site instead, once the site is deployed.
+/// Runs rustdoc on behalf of Cargo when `check api` names this tool as its rustdoc, and returns the exit code to end
+/// with. Returns `None` when this process is not such a wrapper.
+///
+/// Rustdoc links to the items of another crate only if the documentation directory of that crate exists when it starts
+/// rendering. Otherwise it leaves the item path as the link target. Cargo starts rustdoc for a crate once its
+/// dependencies have been checked, not documented, and it removes the directory of each crate that it documents. When
+/// the dependencies are already compiled, every crate starts at once, and the links between them depend on timing.
+/// The wrapper therefore waits until each documented dependency has started rendering, which keeps one Cargo
+/// invocation per artifact and makes its links deterministic.
+pub(crate) fn rustdoc_wrapper() -> Option<ExitCode> {
+    let order = std::env::var(RUSTDOC_ORDER).ok()?;
+    let order = serde_json::from_str::<BTreeMap<String, Vec<String>>>(&order).unwrap_or_default();
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let value = |flag: &str| arguments.windows(2).find(|pair| pair[0] == flag).map(|pair| PathBuf::from(&pair[1]));
+    if let (Some(name), Some(output)) = (value("--crate-name"), value("-o")) {
+        let started = Instant::now();
+        for dependency in order.get(&*name.to_string_lossy()).into_iter().flatten() {
+            while !output.join(dependency).is_dir() && started.elapsed() < DEPENDENCY_WAIT {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Some(match Command::new("rustdoc").args(&arguments).status() {
+        Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
+        Err(error) => {
+            eprintln!("error: `rustdoc` could not start: {error}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
 /// Builds rustdoc for the host-only crates under `api/` of the site.
 ///
 /// This is a prototype of the layout, not the Pages profile. It lets the link check resolve the guide's API links.
@@ -247,7 +288,8 @@ impl Profile {
                     problems.push(format!("package `{}` lists feature `{feature}` twice", package.name));
                 }
             }
-            for page in &package.gated_pages {
+            let texts = package.gated_text.iter().map(|text| &text.page);
+            for page in package.gated_pages.iter().chain(texts) {
                 if page.starts_with('/') || page.split('/').any(|part| part == ".." || part.is_empty()) {
                     problems.push(format!(
                         "package `{}` names the gated page `{page}`, which is not a relative path",
@@ -329,6 +371,25 @@ struct ProfilePackage {
     pages: bool,
     #[serde(default)]
     gated_pages: Vec<String>,
+    #[serde(default)]
+    gated_text: Vec<GatedText>,
+}
+
+impl ProfilePackage {
+    /// Returns the gated checks of this package as `(page, text)` pairs. A page without text only has to exist.
+    fn gated_checks(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        let pages = self.gated_pages.iter().map(|page| (page.as_str(), None));
+        pages.chain(self.gated_text.iter().map(|text| (text.page.as_str(), Some(text.text.as_str()))))
+    }
+}
+
+/// Text that a page of the output must contain only with the profile's features, such as the link that a
+/// feature-gated re-export adds to a crate's index.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatedText {
+    page: String,
+    text: String,
 }
 
 /// A warning that a build reported, or that the profile expects, identified without its line number.
@@ -379,15 +440,48 @@ impl Metadata {
         self.publishable().filter(|package| package.name != TOOL_PACKAGE && package.library().is_some())
     }
 
+    /// Maps the crate of each package in `names` to the crates of the other packages in `names` that it depends on,
+    /// directly or through other workspace packages. Development dependencies are not followed.
+    fn documented_dependencies(&self, names: &[&str]) -> BTreeMap<String, Vec<String>> {
+        let mut order = BTreeMap::new();
+        for name in names {
+            let mut reached = BTreeSet::new();
+            let mut pending = vec![*name];
+            while let Some(current) = pending.pop() {
+                let Some(package) = self.package(current) else { continue };
+                for dependency in package.dependencies.iter().filter(|dependency| !dependency.key().is_empty()) {
+                    if self.package(&dependency.name).is_some() && reached.insert(dependency.name.as_str()) {
+                        pending.push(&dependency.name);
+                    }
+                }
+            }
+            let crates = reached
+                .into_iter()
+                .filter(|dependency| names.contains(dependency) && dependency != name)
+                .filter_map(|dependency| self.package(dependency).and_then(MetadataPackage::library))
+                .collect();
+            if let Some(library) = self.package(name).and_then(MetadataPackage::library) {
+                order.insert(library, crates);
+            }
+        }
+        order
+    }
+
     /// Returns the excluded features and optional dependencies, as `(package, name)` pairs, that building `name` with
     /// its defaults and `features` enables in any workspace package.
     ///
     /// This follows Cargo's feature syntax through workspace dependencies. Dependencies from a registry have no
     /// excluded features, so their own features are not followed.
     fn excluded_features(&self, name: &str, features: &[String]) -> BTreeSet<(String, String)> {
+        /// A step of the feature walk.
         enum Item {
+            /// A package that the build uses, and whether its default features are enabled.
             Package(String, bool),
+
+            /// A feature of a package.
             Feature(String, String),
+
+            /// A dependency of a package, named as the package's features name it.
             Dependency(String, String),
         }
 
@@ -711,6 +805,15 @@ fn build_artifact(
     remove_tree(&documentation)?;
     std::fs::create_dir_all(&target).map_err(Error::io(&target))?;
 
+    let packages = profile.packages.iter().filter(|package| artifact.includes(package)).collect::<Vec<_>>();
+    let crates = packages
+        .iter()
+        .map(|package| metadata.package(&package.name).and_then(MetadataPackage::library).unwrap())
+        .collect::<BTreeSet<_>>();
+    let names = packages.iter().map(|package| package.name.as_str()).collect::<Vec<_>>();
+    let order = serde_json::to_string(&metadata.documented_dependencies(&names)).unwrap();
+    let wrapper = std::env::current_exe().map_err(Error::io(Path::new("ryft-docs")))?;
+
     let mut command = Command::new("cargo");
     command.args(profile.doc_arguments(artifact)).current_dir(repository.root());
     repository.toolchain_environment(&mut command)?;
@@ -719,7 +822,9 @@ fn build_artifact(
     command
         .env("CARGO_TARGET_DIR", &target)
         .env("RUSTDOCFLAGS", profile.rustdoc_flags())
-        .env("DOCS_RS", "1");
+        .env("DOCS_RS", "1")
+        .env("RUSTDOC", wrapper)
+        .env(RUSTDOC_ORDER, order);
     let label = format!("cargo doc ({})", artifact.name());
     let (code, stdout, stderr) = run(&mut command, options.timeout(), Some((measurements, &label)))?;
     let diagnostics = Diagnostics::parse(&stdout, &stderr, metadata);
@@ -734,17 +839,12 @@ fn build_artifact(
         return Err(Error::check(message));
     }
 
-    let packages = profile.packages.iter().filter(|package| artifact.includes(package)).collect::<Vec<_>>();
     let mut problems = compare_warnings(&profile.known_warnings, &diagnostics);
-    let crates = packages
+    let gated = packages
         .iter()
-        .map(|package| metadata.package(&package.name).and_then(MetadataPackage::library).unwrap())
-        .collect::<BTreeSet<_>>();
-    let pages = packages
-        .iter()
-        .flat_map(|package| package.gated_pages.iter().map(|page| (package.name.as_str(), page.as_str())))
+        .flat_map(|package| package.gated_checks().map(|(page, text)| (package.name.as_str(), page, text)))
         .collect::<Vec<_>>();
-    problems.extend(check_output(&documentation, &crates, &pages)?);
+    problems.extend(check_output(&documentation, &crates, &gated)?);
     let (bytes, _) = directory_bytes(&documentation)?;
     let manifest = Manifest {
         artifact: artifact.name(),
@@ -772,7 +872,7 @@ fn build_artifact(
 fn print_artifact(manifest: &Manifest, directory: &Path, problems: &[String]) {
     let status = if problems.is_empty() { "ok" } else { "FAILED" };
     println!(
-        "  {status}  {} artifact: {} crates, {} bytes, {} known warnings, at {}",
+        "  {status}  {} artifact: {} crates, {} bytes, {} distinct warnings, at {}",
         manifest.artifact,
         manifest.crates.len(),
         grouped(manifest.bytes),
@@ -810,7 +910,13 @@ fn compare_warnings(known: &[Warning], diagnostics: &Diagnostics) -> Vec<String>
 
 /// Checks a rustdoc output directory: one documentation directory per expected crate and no other, every gated page,
 /// and a search index that names every expected crate.
-fn check_output(documentation: &Path, crates: &BTreeSet<String>, pages: &[(&str, &str)]) -> Result<Vec<String>, Error> {
+///
+/// Each gated check is a `(package, page, text)` triple. The page must exist and, when `text` is given, contain it.
+fn check_output(
+    documentation: &Path,
+    crates: &BTreeSet<String>,
+    gated: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<String>, Error> {
     let mut problems = Vec::new();
     if !documentation.is_dir() {
         return Ok(vec![format!("rustdoc wrote no output to {}", documentation.display())]);
@@ -836,9 +942,14 @@ fn check_output(documentation: &Path, crates: &BTreeSet<String>, pages: &[(&str,
             problems.push(format!("crate `{name}` has no `index.html`"));
         }
     }
-    for (package, page) in pages {
-        if !documentation.join(page).is_file() {
+    for (package, page, text) in gated {
+        let path = documentation.join(page);
+        if !path.is_file() {
             problems.push(format!("the gated page `{page}` of `{package}` is missing"));
+        } else if let Some(text) = text
+            && !std::fs::read_to_string(&path).map_err(Error::io(&path))?.contains(text)
+        {
+            problems.push(format!("the gated page `{page}` of `{package}` does not contain `{text}`"));
         }
     }
 
@@ -846,10 +957,10 @@ fn check_output(documentation: &Path, crates: &BTreeSet<String>, pages: &[(&str,
     let path = documentation.join("crates.js");
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let listed = text
-                .find('[')
-                .zip(text.rfind(']'))
-                .and_then(|(start, end)| serde_json::from_str::<BTreeSet<String>>(&text[start..=end]).ok());
+            // The list is followed by a comment that rustdoc uses to update it, so only the first value is read.
+            let listed = text.find('[').and_then(|start| {
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<BTreeSet<String>>().next()?.ok()
+            });
             match listed {
                 Some(listed) if &listed == crates => {}
                 Some(listed) => problems.push(format!(
@@ -878,6 +989,27 @@ fn check_output(documentation: &Path, crates: &BTreeSet<String>, pages: &[(&str,
         if !names.contains(name.as_str()) {
             problems.push(format!("the search index does not name crate `{name}`"));
         }
+    }
+
+    // When rustdoc resolves an item but cannot locate the documentation of its crate, it writes the item's path as the
+    // link target, which no browser can follow. No valid link of rustdoc's output contains `::`.
+    let mut unlocated = Vec::new();
+    for page in files_under(documentation, "html")? {
+        let text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
+        for link in text.split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()) {
+            // A fragment names an implementation by its signature, which may contain `::`.
+            if link.split('#').next().is_some_and(|target| target.contains("::")) {
+                let relative = page.strip_prefix(documentation).unwrap().display().to_string();
+                unlocated.push(format!("`{link}` in {relative}"));
+            }
+        }
+    }
+    if !unlocated.is_empty() {
+        problems.push(format!(
+            "{} links name an item path instead of a page, for example {}",
+            unlocated.len(),
+            unlocated.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+        ));
     }
     Ok(problems)
 }
@@ -1056,4 +1188,489 @@ fn grouped(number: u64) -> String {
         grouped.push(digit);
     }
     grouped
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    use super::*;
+
+    const PROFILE: &str = r#"
+        budget-bytes = 1_000
+        denied-lints = [
+          "rustdoc::broken_intra_doc_links",
+          "rustdoc::private_intra_doc_links",
+          "rustdoc::redundant_explicit_links",
+        ]
+
+        [[packages]]
+        name = "alpha"
+        features = ["extra"]
+        pages = true
+        gated-pages = ["alpha/extra/index.html"]
+        gated-text = [{ page = "alpha/index.html", text = "beta_link" }]
+
+        [[packages]]
+        name = "beta"
+        pages = false
+
+        [[known-warnings]]
+        package = "beta"
+        file = "src/generated.rs"
+        lint = "rustdoc::invalid_html_tags"
+        message = "unclosed HTML tag `Name`"
+    "#;
+
+    fn package(name: &str, features: serde_json::Value, dependencies: serde_json::Value) -> serde_json::Value {
+        json!({
+            "name": name,
+            "version": "0.1.0",
+            "id": format!("path+file:///repository/{name}#0.1.0"),
+            "publish": null,
+            "targets": [{ "name": name, "kind": ["lib"] }],
+            "features": features,
+            "dependencies": dependencies,
+            "manifest_path": format!("/repository/{name}/Cargo.toml"),
+            "readme": "README.md",
+        })
+    }
+
+    fn dependency(name: &str, optional: bool) -> serde_json::Value {
+        json!({
+            "name": name,
+            "rename": null,
+            "kind": null,
+            "optional": optional,
+            "uses_default_features": true,
+            "features": [],
+        })
+    }
+
+    fn metadata(packages: Vec<serde_json::Value>) -> Metadata {
+        Metadata::parse(&json!({ "packages": packages }).to_string()).unwrap()
+    }
+
+    /// Returns a workspace with the two profile packages, this tool, an unpublished library and a package without a
+    /// library. Enabling `alpha/generate` enables the excluded `beta/generate-bindings` and its `bindgen` dependency.
+    fn workspace() -> Vec<serde_json::Value> {
+        let mut tool = package(TOOL_PACKAGE, json!({}), json!([]));
+        tool["targets"] = json!([{ "name": TOOL_PACKAGE, "kind": ["bin"] }]);
+        let mut unpublished = package("internal", json!({}), json!([]));
+        unpublished["publish"] = json!([]);
+        let mut binary = package("binary", json!({}), json!([]));
+        binary["targets"] = json!([{ "name": "binary", "kind": ["bin"] }]);
+        vec![
+            package(
+                "alpha",
+                json!({ "default": [], "extra": [], "generate": ["beta/generate-bindings"] }),
+                json!([dependency("beta", false)]),
+            ),
+            package(
+                "beta",
+                json!({ "default": [], "generate-bindings": ["dep:bindgen"], "bindgen": ["dep:bindgen"] }),
+                json!([dependency("bindgen", true)]),
+            ),
+            tool,
+            unpublished,
+            binary,
+        ]
+    }
+
+    fn warning(message: &str) -> Warning {
+        Warning {
+            package: "beta".to_string(),
+            file: "src/generated.rs".to_string(),
+            lint: "rustdoc::invalid_html_tags".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    fn diagnostics(warnings: &[Warning]) -> Diagnostics {
+        let warnings = warnings.iter().map(|warning| (warning.clone(), format!("rendered {}", warning.message)));
+        Diagnostics { warnings: warnings.collect(), ..Diagnostics::default() }
+    }
+
+    #[test]
+    fn test_artifact_parse() {
+        assert_eq!(Artifact::parse("pages"), Some(Artifact::Pages));
+        assert_eq!(Artifact::parse("complete"), Some(Artifact::Complete));
+        assert_eq!(Artifact::parse("all"), None);
+    }
+
+    #[test]
+    fn test_profile_parse() {
+        let profile = Profile::parse(PROFILE).unwrap();
+        assert_eq!(profile.budget_bytes, 1_000);
+        assert_eq!(profile.packages.len(), 2);
+        assert_eq!(
+            profile.packages[0].gated_checks().collect::<Vec<_>>(),
+            [("alpha/extra/index.html", None), ("alpha/index.html", Some("beta_link"))],
+        );
+        assert_eq!(profile.packages[1].gated_checks().collect::<Vec<_>>(), []);
+        assert_eq!(profile.known_warnings, [warning("unclosed HTML tag `Name`")]);
+    }
+
+    #[test]
+    fn test_profile_parse_errors() {
+        let invalid = PROFILE
+            .replace("  \"rustdoc::redundant_explicit_links\",\n", "")
+            .replace("name = \"beta\"", "name = \"alpha\"")
+            .replace("features = [\"extra\"]", "features = [\"extra\", \"extra\"]")
+            .replace("alpha/extra/index.html", "../outside.html");
+        assert!(matches!(
+            Profile::parse(&invalid),
+            Err(Error::Check { message }) if message == "docs/api.toml is not a valid profile:\n  \
+                `denied-lints` must contain `rustdoc::redundant_explicit_links`\n  \
+                package `alpha` lists feature `extra` twice\n  \
+                package `alpha` names the gated page `../outside.html`, which is not a relative path\n  \
+                package `alpha` is listed twice",
+        ));
+
+        // The message of an unknown key comes from the TOML parser, so only its stable part is compared.
+        let unknown = PROFILE.replace("pages = false", "pages = false\nall-features = true");
+        assert!(matches!(
+            Profile::parse(&unknown),
+            Err(Error::Check { message }) if message.contains("unknown field `all-features`"),
+        ));
+    }
+
+    #[test]
+    fn test_profile_compare() {
+        let profile = Profile::parse(PROFILE).unwrap();
+        assert_eq!(profile.compare(&metadata(workspace())), Vec::<String>::new());
+
+        // A public library that the profile does not list, a listed package that left the workspace and a feature
+        // that does not exist.
+        let mut packages = workspace();
+        packages[1]["name"] = json!("gamma");
+        packages.push(package("delta", json!({}), json!([])));
+        let profile = Profile::parse(&PROFILE.replace("features = [\"extra\"]", "features = [\"missing\"]")).unwrap();
+        assert_eq!(
+            profile.compare(&metadata(packages)),
+            [
+                "`delta` is a public library of the workspace, and docs/api.toml does not list it",
+                "`gamma` is a public library of the workspace, and docs/api.toml does not list it",
+                "`beta` is listed in docs/api.toml, and it is not a public library of the workspace",
+                "`alpha` has no feature `missing`",
+            ],
+        );
+
+        // A feature that enables an excluded feature and an excluded dependency of a workspace dependency.
+        let profile = Profile::parse(&PROFILE.replace("features = [\"extra\"]", "features = [\"generate\"]")).unwrap();
+        assert_eq!(
+            profile.compare(&metadata(workspace())),
+            [
+                "`alpha` with its profile features enables `beta/bindgen`, which the API reference excludes",
+                "`alpha` with its profile features enables `beta/generate-bindings`, which the API reference excludes",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_profile_doc_arguments() {
+        let profile = Profile::parse(PROFILE).unwrap();
+        let prefix = ["doc", "--locked", "--lib", "--no-deps", "--message-format=json"];
+        assert_eq!(
+            profile.doc_arguments(Artifact::Pages),
+            [&prefix[..], &["-p", "alpha", "--features", "alpha/extra"]].concat(),
+        );
+        assert_eq!(
+            profile.doc_arguments(Artifact::Complete),
+            [&prefix[..], &["-p", "alpha", "-p", "beta", "--features", "alpha/extra"]].concat(),
+        );
+    }
+
+    #[test]
+    fn test_profile_rustdoc_flags() {
+        assert_eq!(
+            Profile::parse(PROFILE).unwrap().rustdoc_flags(),
+            "-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links \
+             -D rustdoc::redundant_explicit_links",
+        );
+    }
+
+    #[test]
+    fn test_warning_display() {
+        assert_eq!(
+            warning("unclosed HTML tag `Name`").to_string(),
+            "`beta` in src/generated.rs: unclosed HTML tag `Name` [rustdoc::invalid_html_tags]",
+        );
+        let cargo = Warning {
+            package: "cargo".to_string(),
+            file: String::new(),
+            lint: String::new(),
+            message: "unused manifest key".to_string(),
+        };
+        assert_eq!(cargo.to_string(), "`cargo`: unused manifest key");
+    }
+
+    #[test]
+    fn test_metadata_documented_dependencies() {
+        // `alpha` reaches `gamma` through `beta`, which is not documented. A development dependency is not followed.
+        let mut development = dependency("delta", false);
+        development["kind"] = json!("dev");
+        let metadata = metadata(vec![
+            package("alpha", json!({}), json!([dependency("beta", true), development])),
+            package("beta", json!({}), json!([dependency("gamma", false), dependency("serde", false)])),
+            package("gamma", json!({}), json!([])),
+            package("delta", json!({}), json!([])),
+        ]);
+        assert_eq!(
+            metadata.documented_dependencies(&["alpha", "gamma", "delta"]),
+            BTreeMap::from([
+                ("alpha".to_string(), vec!["gamma".to_string()]),
+                ("delta".to_string(), Vec::new()),
+                ("gamma".to_string(), Vec::new()),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_metadata_excluded_features() {
+        // A weak feature applies only once something else enables the optional dependency.
+        let metadata = metadata(vec![
+            package(
+                "alpha",
+                json!({ "default": [], "weak": ["beta?/generate-bindings"], "strong": ["dep:beta"] }),
+                json!([dependency("beta", true)]),
+            ),
+            package("beta", json!({ "default": [], "generate-bindings": [] }), json!([])),
+        ]);
+        assert_eq!(metadata.excluded_features("alpha", &["weak".to_string()]), BTreeSet::new());
+        assert_eq!(
+            metadata.excluded_features("alpha", &["weak".to_string(), "strong".to_string()]),
+            BTreeSet::from([("beta".to_string(), "generate-bindings".to_string())]),
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_parse() {
+        let stdout = [
+            json!({
+                "reason": "compiler-message",
+                "package_id": "path+file:///repository/beta#0.1.0",
+                "message": {
+                    "rendered": "warning: unclosed HTML tag `Name`",
+                    "message": "unclosed HTML tag `Name`",
+                    "level": "warning",
+                    "code": { "code": "rustdoc::invalid_html_tags", "explanation": null },
+                    "spans": [
+                        { "file_name": "src/other.rs", "is_primary": false },
+                        { "file_name": "src/generated.rs", "is_primary": true },
+                    ],
+                },
+            }),
+            json!({
+                "reason": "compiler-message",
+                "package_id": "path+file:///repository/alpha#0.1.0",
+                "message": { "rendered": "error: unresolved link", "message": "unresolved link", "level": "error" },
+            }),
+            json!({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///repository/alpha#0.1.0",
+                "target": { "kind": ["lib"] },
+                "features": ["default", "extra"],
+            }),
+        ]
+        .map(|message| message.to_string())
+        .join("\n");
+
+        // Cargo's per-crate totals repeat the diagnostics above. Its own warnings count.
+        let stderr = "warning: `beta` (lib doc) generated 1 warning\n\
+                      warning: `beta` (lib doc) generated 2 warnings (1 duplicate)\n\
+                      warning: unused manifest key: package.bogus\n \
+                      Documenting alpha v0.1.0";
+        let diagnostics = Diagnostics::parse(&format!("{stdout}\nnot json"), stderr, &metadata(workspace()));
+        let cargo = Warning {
+            package: "cargo".to_string(),
+            file: String::new(),
+            lint: String::new(),
+            message: "unused manifest key: package.bogus".to_string(),
+        };
+        assert_eq!(diagnostics.seen(), BTreeSet::from([warning("unclosed HTML tag `Name`"), cargo]));
+        assert_eq!(diagnostics.errors, ["error: unresolved link"]);
+        assert_eq!(
+            diagnostics.features,
+            BTreeMap::from([("alpha".to_string(), vec!["default".to_string(), "extra".to_string()])]),
+        );
+    }
+
+    #[test]
+    fn test_compare_warnings() {
+        let known = [warning("unclosed HTML tag `Name`"), warning("unclosed HTML tag `ValueRange`")];
+        assert_eq!(compare_warnings(&known, &diagnostics(&known)), Vec::<String>::new());
+
+        // An unknown warning is reported once however often it occurs, and a known warning that is gone is reported.
+        let seen = [
+            warning("unclosed HTML tag `Name`"),
+            warning("unclosed HTML tag `Other`"),
+            warning("unclosed HTML tag `Other`"),
+        ];
+        assert_eq!(
+            compare_warnings(&known, &diagnostics(&seen)),
+            [
+                "unexpected warning `beta` in src/generated.rs: unclosed HTML tag `Other` \
+                 [rustdoc::invalid_html_tags]\nrendered unclosed HTML tag `Other`",
+                "known warning `beta` in src/generated.rs: unclosed HTML tag `ValueRange` [rustdoc::invalid_html_tags] \
+                 no longer appears. Remove it from `known-warnings` in docs/api.toml",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_check_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let documentation = directory.path();
+        for name in ["alpha/extra", "stale", "src/alpha", "static.files", "search.index/crateNames"] {
+            std::fs::create_dir_all(documentation.join(name)).unwrap();
+        }
+        std::fs::write(documentation.join("alpha/index.html"), "<a href=\"../beta/index.html\">beta</a>").unwrap();
+        std::fs::write(documentation.join("alpha/extra/index.html"), "<a href=\"../index.html#method.a\">a</a>")
+            .unwrap();
+        std::fs::write(documentation.join("stale/index.html"), "<a href=\"alpha::Item\">Item</a>").unwrap();
+        std::fs::write(documentation.join("search.index/root.js"), "").unwrap();
+        std::fs::write(documentation.join("search.index/crateNames/0.js"), "rd_(\"ealpha\")").unwrap();
+        std::fs::write(
+            documentation.join("crates.js"),
+            "window.ALL_CRATES = [\"alpha\"];\n//{\"start\":21,\"fragment_lengths\":[7]}\n",
+        )
+        .unwrap();
+
+        // Rustdoc's own directories are not crates. A directory that no expected crate explains is reported, and so is
+        // a link that names an item path.
+        let crates = BTreeSet::from(["alpha".to_string()]);
+        let gated =
+            [("alpha", "alpha/extra/index.html", None), ("alpha", "alpha/index.html", Some("../beta/index.html"))];
+        assert_eq!(
+            check_output(documentation, &crates, &gated).unwrap(),
+            [
+                "unexpected documentation directory `stale`",
+                "1 links name an item path instead of a page, for example `alpha::Item` in stale/index.html",
+            ],
+        );
+
+        // Missing crates, gated pages, gated text and search entries.
+        let crates = BTreeSet::from(["alpha".to_string(), "beta".to_string(), "stale".to_string()]);
+        let gated = [("alpha", "alpha/missing.html", None), ("alpha", "alpha/index.html", Some("gamma"))];
+        assert_eq!(
+            check_output(documentation, &crates, &gated).unwrap(),
+            [
+                "no documentation directory for crate `beta`",
+                "the gated page `alpha/missing.html` of `alpha` is missing",
+                "the gated page `alpha/index.html` of `alpha` does not contain `gamma`",
+                "`crates.js` lists alpha and the artifact documents alpha, beta, stale",
+                "the search index does not name crate `beta`",
+                "the search index does not name crate `stale`",
+                "1 links name an item path instead of a page, for example `alpha::Item` in stale/index.html",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_book_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("api")).unwrap();
+        std::fs::write(directory.path().join("index.html"), "abc").unwrap();
+        std::fs::write(directory.path().join("api").join("index.html"), "defgh").unwrap();
+        assert_eq!(book_bytes(directory.path()).unwrap(), 3);
+    }
+
+    #[test]
+    fn test_budget_problem() {
+        assert_eq!(budget_problem(600, Some(400), 1_000), None);
+        assert_eq!(budget_problem(1_000, None, 1_000), None);
+        assert_eq!(
+            budget_problem(900, Some(1_200), 1_000),
+            Some(
+                "the Pages artifact (900 bytes) and 1,200 bytes of book exceed the budget of 1,000 bytes by 1,100 bytes"
+                    .to_string(),
+            ),
+        );
+        assert_eq!(
+            budget_problem(1_500, None, 1_000),
+            Some(
+                "the Pages artifact (1,500 bytes) and a book that was not measured exceed the budget of 1,000 bytes by \
+                 500 bytes"
+                    .to_string(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_read_archive() {
+        let entries: [(&str, &[u8]); 2] = [("alpha-0.1.0/Cargo.toml", b"[package]\n"), ("alpha-0.1.0/src/lib.rs", b"")];
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        for (path, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, bytes).unwrap();
+        }
+        let compressed = builder.into_inner().unwrap().finish().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("alpha-0.1.0.crate");
+        std::fs::File::create(&path).unwrap().write_all(&compressed).unwrap();
+        assert_eq!(
+            read_archive(&path).unwrap(),
+            BTreeMap::from([
+                ("alpha-0.1.0/Cargo.toml".to_string(), b"[package]\n".to_vec()),
+                ("alpha-0.1.0/src/lib.rs".to_string(), Vec::new()),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_check_archive() {
+        let originals =
+            [("LICENSE-APACHE", b"apache".to_vec()), ("LICENSE-MIT", b"mit".to_vec()), ("NOTICE", b"notice".to_vec())];
+        let files = BTreeMap::from([
+            ("alpha-0.1.0/Cargo.toml".to_string(), b"[package]\nname = \"alpha\"\nreadme = \"README.md\"\n".to_vec()),
+            ("alpha-0.1.0/README.md".to_string(), b"# Alpha\n".to_vec()),
+            ("alpha-0.1.0/LICENSE-APACHE".to_string(), b"apache".to_vec()),
+            ("alpha-0.1.0/LICENSE-MIT".to_string(), b"mit".to_vec()),
+            ("alpha-0.1.0/NOTICE".to_string(), b"notice".to_vec()),
+        ]);
+        assert_eq!(check_archive("alpha-0.1.0", &files, b"# Alpha\n", &originals), Vec::<String>::new());
+
+        // A README outside the normalized path, a README and a license that differ, and a missing notice.
+        let mut changed = files.clone();
+        changed.remove("alpha-0.1.0/NOTICE");
+        changed.insert("alpha-0.1.0/LICENSE-MIT".to_string(), b"changed".to_vec());
+        changed.insert(
+            "alpha-0.1.0/Cargo.toml".to_string(),
+            b"[package]\nname = \"alpha\"\nreadme = \"../../README.md\"\n".to_vec(),
+        );
+        assert_eq!(
+            check_archive("alpha-0.1.0", &changed, b"# Other\n", &originals),
+            [
+                "the packaged `Cargo.toml` names the README `../../README.md` instead of `README.md`",
+                "the packaged `README.md` differs from its source",
+                "the packaged `LICENSE-MIT` differs from the repository's `LICENSE-MIT`",
+                "the archive has no `NOTICE`",
+            ],
+        );
+
+        // A manifest without a README and an archive without the other files.
+        let files = BTreeMap::from([("alpha-0.1.0/Cargo.toml".to_string(), b"[package]\nname = \"alpha\"\n".to_vec())]);
+        assert_eq!(
+            check_archive("alpha-0.1.0", &files, b"", &originals[..1]),
+            [
+                "the packaged `Cargo.toml` names no `package.readme`",
+                "the archive has no `README.md`",
+                "the archive has no `LICENSE-APACHE`",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_grouped() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(632_369_465), "632,369,465");
+    }
 }

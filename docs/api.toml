@@ -1,0 +1,137 @@
+# The reviewed feature profile of the API reference. `cargo run --locked -p ryft-docs -- check api` reads this file,
+# compares it with the public library set that `cargo metadata` reports and builds two rustdoc artifacts from it.
+#
+# - The Pages artifact documents the packages with `pages = true` and is published at `/ryft/api/` beside the book.
+# - The complete artifact documents every package listed here and is offered as a download.
+#
+# Each artifact is built by one `DOCS_RS=1 cargo doc --locked --lib --no-deps` invocation with an explicit `-p` per
+# package and package-qualified features, so that rustdoc writes one coherent search and implementor index. Never
+# replace this profile with `--all-features`. See section 8 of `plan-documentation.md` for the contract.
+
+# The most bytes that Pages may serve: the Pages artifact plus the built book, summed over file sizes. GitHub Pages
+# allows 1 GB, and this budget leaves room for assets, redirects and downloads. Exceeding it fails the check. Never
+# delete a crate or trim an index to fit.
+budget-bytes = 900_000_000
+
+# The rustdoc lints that both builds deny, passed through `RUSTDOCFLAGS`. The tool requires the three below.
+denied-lints = [
+  "rustdoc::broken_intra_doc_links",
+  "rustdoc::private_intra_doc_links",
+  "rustdoc::redundant_explicit_links",
+]
+
+# One entry per public library: each publishable package with a library or procedural macro target, except
+# `ryft-docs`. The check fails when this list and the workspace disagree.
+#
+# - `name`: the package name.
+# - `features`: features added to the package's defaults. Each must exist in the package, and none may enable
+#   `generate-bindings` or `bindgen`, directly or through a workspace dependency.
+# - `pages`: whether the Pages artifact documents the package's own target. Its features still apply to the
+#   dependencies of the other packages.
+# - `gated-pages`: pages under the rustdoc output directory that exist only with the profile's features. The check
+#   fails when one is missing, which shows that a feature did not reach the build.
+# - `gated-text`: pairs of `page` and `text` for gated items that have no page of their own. The page must contain
+#   the text.
+#
+# TODO(eaplatanios): Add the plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`)
+#  as step 3 of "Documentation mode and native code" in section 8 of `plan-documentation.md` lists them, once a real
+#  plugin build has been checked on a supported runner.
+
+# The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
+# `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
+[[packages]]
+name = "ryft"
+features = ["cutile"]
+pages = true
+gated-text = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
+
+[[packages]]
+name = "ryft-checkpoints"
+features = ["xla", "object-store", "zarr"]
+pages = true
+gated-pages = [
+  "ryft_checkpoints/xla/index.html",
+  "ryft_checkpoints/zarr/index.html",
+  "ryft_checkpoints/filesystems/objects/index.html",
+]
+
+[[packages]]
+name = "ryft-core"
+pages = true
+
+[[packages]]
+name = "ryft-cuda"
+features = ["xla", "cutile"]
+pages = true
+gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
+
+[[packages]]
+name = "ryft-kernels"
+pages = true
+
+[[packages]]
+name = "ryft-macros"
+pages = true
+
+# The standalone MLIR target is the largest part of the complete artifact and would not fit the Pages budget. Its
+# features still reach the facade and the XLA crates, so only its own pages are left out.
+[[packages]]
+name = "ryft-mlir"
+pages = false
+
+[[packages]]
+name = "ryft-models"
+pages = true
+
+[[packages]]
+name = "ryft-mosaic"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_mosaic/xla/index.html"]
+
+[[packages]]
+name = "ryft-optimizers"
+pages = true
+
+[[packages]]
+name = "ryft-pjrt"
+pages = true
+
+[[packages]]
+name = "ryft-rocm"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_rocm/xla/index.html"]
+
+[[packages]]
+name = "ryft-triton"
+features = ["xla"]
+pages = true
+gated-pages = ["ryft_triton/xla/index.html"]
+
+[[packages]]
+name = "ryft-xla"
+pages = true
+
+# `triton` changes only the native archive that a real build selects, so it gates no page.
+[[packages]]
+name = "ryft-xla-sys"
+features = ["triton"]
+pages = true
+
+# Warnings that both builds may report, each identified by package, file, lint and message, without the line number.
+# The check fails on any other warning and on a listed warning that no longer appears.
+#
+# The two below come from upstream C API comments in the generated bindings, which must not be edited by hand.
+
+[[known-warnings]]
+package = "ryft-xla-sys"
+file = "crates/ryft-xla-sys/src/bindings.rs"
+lint = "rustdoc::invalid_html_tags"
+message = "unclosed HTML tag `Name`"
+
+[[known-warnings]]
+package = "ryft-xla-sys"
+file = "crates/ryft-xla-sys/src/bindings.rs"
+lint = "rustdoc::invalid_html_tags"
+message = "unclosed HTML tag `ValueRange`"

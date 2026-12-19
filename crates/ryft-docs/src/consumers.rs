@@ -4,6 +4,7 @@
 //! pointed at this checkout by path. Cargo unifies features within one build, so only such a project shows that the
 //! advertised entries suffice.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -123,17 +124,27 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
             println!("  ok  {} (excerpt of {of})", case.id());
         }
     }
+
+    // The counts cover every group, so that a reader sees how much of the inventory each kind of check establishes.
+    let mut counts = BTreeMap::new();
+    for case in inventory.cases() {
+        *counts.entry(case.check().name()).or_insert(0) += 1;
+    }
+    let counts = counts.into_iter().map(|(check, count)| format!("{count} {check}")).collect::<Vec<_>>();
+    println!("  --  {} cases by check: {}", inventory.cases().len(), counts.join(", "));
     let pending = inventory.pending();
     if !pending.is_empty() {
         let identifiers = pending.iter().map(|case| case.id()).collect::<Vec<_>>().join(", ");
         if options.reject_pending() {
             return Err(Error::check(format!(
-                "{} cases are pending and must be checked: {identifiers}",
-                pending.len()
+                "{} cases are pending and must be checked: {}",
+                pending.len(),
+                identifiers,
             )));
         }
-        println!("  --  {} cases are pending: {identifiers}", pending.len());
+        println!("  --  {} cases are pending: {}", pending.len(), identifiers);
     }
+
     Ok(())
 }
 
@@ -185,7 +196,15 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
     command.arg(project.join("src").join(source_file(case)));
     repository.toolchain_environment(&mut command)?;
     let (code, stdout, stderr) = run(&mut command, std::time::Duration::from_secs(600), None)?;
-    if code != 0 {
+    if let Some(reason) = case.rustfmt_exemption() {
+        if code == 0 {
+            return Err(Error::check(format!(
+                "case `{}`: the program is formatted now, so remove its `rustfmt-exemption`",
+                case.id(),
+            )));
+        }
+        println!("  --  {} is not checked with rustfmt: {reason}", case.id());
+    } else if code != 0 {
         return Err(Error::check(format!(
             "case `{}`: the assembled program is not formatted with the workspace settings at {width} columns. Format \
              its sources with `--config {settings}`:\n{stdout}{stderr}",
@@ -264,14 +283,15 @@ fn check_consumer(
             tail(&stderr),
         )));
     }
-    let location = format!("--> src/{}", source_file(case));
-    if stderr.lines().any(|line| line.trim_start().starts_with(&location)) {
+    let diagnostics = program_diagnostics(&stderr, source_file(case), case.library());
+    if !diagnostics.is_empty() {
         return Err(Error::check(format!(
-            "case `{identifier}`: the compiler reported a diagnostic in the example itself:\n{}",
-            tail(&stderr),
+            "case `{}`: the compiler reported a diagnostic in the example itself:\n{}",
+            identifier,
+            diagnostics.join("\n"),
         )));
     }
-    compare_output(repository, case, &stdout)?;
+    validate_output(repository, case, &stdout)?;
     match case.check() {
         Check::EnvironmentRequired { environment, .. } => {
             println!("  --  {identifier} untested: needs {environment} (type-checked)");
@@ -281,8 +301,8 @@ fn check_consumer(
     Ok(())
 }
 
-/// Compares the output of a `run` case with the text that its `expected-output` file or `expected-output-text` states.
-fn compare_output(repository: &Repository, case: &Case, stdout: &str) -> Result<(), Error> {
+/// Requires that a `run` case printed the text that its `expected-output` file or `expected-output-text` states.
+fn validate_output(repository: &Repository, case: &Case, stdout: &str) -> Result<(), Error> {
     if !matches!(case.check(), Check::Run) {
         return Ok(());
     }
@@ -341,7 +361,7 @@ fn check_example(
         let native = native_packages(&tree);
         if !native.is_empty() {
             return Err(Error::check(format!(
-                "case `{identifier}`: a `host` example target must not depend on {}. Use group `xla-cpu`.",
+                "case `{identifier}`: a `host` example target must not depend on {}, so it belongs to group `xla-cpu`",
                 native.join(", "),
             )));
         }
@@ -356,7 +376,7 @@ fn check_example(
             tail(&stderr),
         )));
     }
-    compare_output(repository, case, &stdout)?;
+    validate_output(repository, case, &stdout)?;
     match case.check() {
         Check::EnvironmentRequired { environment, .. } => {
             println!("  --  {identifier} untested: needs {environment} (type-checked example {example})");
@@ -364,6 +384,28 @@ fn check_example(
         _ => println!("  ok  {identifier} ({action} example {example})"),
     }
     Ok(())
+}
+
+/// Returns the compiler diagnostics in `stderr` that point into `src/<file>`, each with its following lines.
+///
+/// A library has no caller in its own project, so the `dead_code` warning about a private function is left out for
+/// it. The reader calls that function from their own code.
+fn program_diagnostics(stderr: &str, file: &str, library: bool) -> Vec<String> {
+    let location = format!("--> src/{file}");
+    let mut diagnostics: Vec<Vec<&str>> = Vec::new();
+    for line in stderr.lines() {
+        if line.starts_with("error") || line.starts_with("warning") {
+            diagnostics.push(vec![line]);
+        } else if let Some(diagnostic) = diagnostics.last_mut() {
+            diagnostic.push(line);
+        }
+    }
+    diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.iter().any(|line| line.trim_start().starts_with(&location)))
+        .filter(|diagnostic| !(library && diagnostic.iter().any(|line| line.contains("`#[warn(dead_code)]`"))))
+        .map(|diagnostic| diagnostic.join("\n"))
+        .collect()
 }
 
 /// Returns the native packages that the output of `cargo tree --prefix none` lists.
@@ -419,6 +461,8 @@ fn match_expected_failure(code: i32, stderr: &str, expected: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
+    use crate::inventory::tests::repository;
 
     use super::*;
 
@@ -487,5 +531,80 @@ error[E0308]: mismatched types
                     ryft-xla-sys v0.0.4 (/c)\nryft-xla-sys v0.0.4 (/c)\nserde v1.0.230\n";
         assert_eq!(native_packages(tree), ["ryft-xla-sys", "ryft-xla"]);
         assert_eq!(native_packages("ryft v0.0.4\nryft-core v0.0.4\n"), Vec::<&str>::new());
+    }
+
+    const README: &str =
+        "# Crate\n\n## Program\n\n```rust\nfn main() {}\n```\n\n## Library\n\n```rust\npub fn one() {}\n```\n";
+
+    const CASES: &str = "\
+[dependency-sets.reference]
+ryft = { default-features = false }
+
+[[cases]]
+id = \"program\"
+markdown = { path = \"README.md\", heading = \"Program\", index = 1 }
+dependencies = \"reference\"
+group = \"host\"
+check = \"run\"
+expected-output-text = \"Kernel: add_one\\n\"
+
+[[cases]]
+id = \"library\"
+markdown = { path = \"README.md\", heading = \"Library\", index = 1 }
+dependencies = \"reference\"
+group = \"host\"
+check = \"check-only\"
+library = true
+";
+
+    #[test]
+    fn test_program_diagnostics() {
+        let dead_code = "warning: function `add_vectors` is never used\n  --> src/lib.rs:16:11\n   |\n\
+                         16 | unsafe fn add_vectors(\n\
+                         = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n";
+        let dependency = "warning: unused import\n --> /checkout/crates/ryft-core/src/lib.rs:3:5\n";
+        assert_eq!(
+            program_diagnostics(&format!("{MISSING_IMPORT}{SUMMARY}"), "main.rs", false),
+            [MISSING_IMPORT.trim_end()]
+        );
+        assert_eq!(program_diagnostics(dependency, "main.rs", false), Vec::<String>::new());
+
+        // Only a library may leave a private function uncalled, because the reader calls it from their own code.
+        assert_eq!(program_diagnostics(dead_code, "lib.rs", true), Vec::<String>::new());
+        assert_eq!(program_diagnostics(dead_code, "lib.rs", false), [dead_code.trim_end()]);
+        assert_eq!(program_diagnostics(MISSING_IMPORT, "lib.rs", true), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_source_file() {
+        let (_directory, repository) = repository(&[("docs/examples/cases.toml", CASES), ("README.md", README)]);
+        let inventory = Inventory::load(&repository).unwrap();
+        assert_eq!(source_file(&inventory.cases()[0]), "main.rs");
+        assert_eq!(source_file(&inventory.cases()[1]), "lib.rs");
+    }
+
+    #[test]
+    fn test_workspace_target() {
+        let work = Path::new("/work");
+        assert_eq!(workspace_target(work, Group::Host), PathBuf::from("/work/target/workspace-host"));
+        assert_eq!(workspace_target(work, Group::XlaCpu), PathBuf::from("/work/target/workspace-xla-cpu"));
+    }
+
+    #[test]
+    fn test_validate_output() {
+        let (_directory, repository) = repository(&[("docs/examples/cases.toml", CASES), ("README.md", README)]);
+        let inventory = Inventory::load(&repository).unwrap();
+        let [program, library] = inventory.cases() else { panic!("expected two cases") };
+
+        // Line endings and final newlines may differ. Anything else fails and names the stated text.
+        validate_output(&repository, program, "Kernel: add_one\r\n").unwrap();
+        assert!(matches!(
+            validate_output(&repository, program, "Kernel: add_two\n"),
+            Err(Error::Check { message }) if message.starts_with("case `program`: output differs from \
+                `expected-output-text`."),
+        ));
+
+        // A case that only type-checks has no output to compare.
+        validate_output(&repository, library, "anything").unwrap();
     }
 }

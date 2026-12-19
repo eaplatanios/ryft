@@ -11,6 +11,9 @@
 #   - `shown-in`: chapters under `docs/src` that must show the complete program and its dependency entries.
 #   - `excerpted-in`: chapters that show only the last source region as an excerpt, along with the expected output.
 
+# Every `[[example]]` target of `ryft` needs a case with `example = "<target>"`.
+require-example-targets = true
+
 [dependency-sets.reference]
 ryft = { default-features = false }
 
@@ -24,6 +27,44 @@ ryft-optimizers = {}
 [dependency-sets.xla-training]
 ryft = { default-features = false, features = ["xla"] }
 ryft-optimizers = {}
+
+[dependency-sets.ryft-defaults]
+ryft = {}
+
+[dependency-sets.reference-optimizers]
+ryft = { default-features = false, features = ["optimizers"] }
+
+[dependency-sets.reference-checkpoints]
+ryft = { default-features = false, features = ["checkpoints"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.models]
+ryft-core = { default-features = false }
+ryft-models = { default-features = false }
+
+[dependency-sets.reference-cuda]
+ryft = { default-features = false, features = ["cuda"] }
+
+[dependency-sets.reference-rocm]
+ryft = { default-features = false, features = ["rocm"] }
+
+[dependency-sets.reference-mosaic]
+ryft = { default-features = false, features = ["mosaic"] }
+
+[dependency-sets.mosaic]
+ryft = { features = ["mosaic"] }
+
+[dependency-sets.mosaic-cuda-13]
+ryft = { features = ["mosaic", "cuda-13"] }
+
+[dependency-sets.cutile]
+ryft = { features = ["cutile"] }
+
+[dependency-sets.triton-cuda-13]
+ryft = { features = ["triton", "cuda-13"] }
+
+[dependency-sets.triton-rocm-10]
+ryft = { features = ["triton", "rocm-10"] }
 
 [[cases]]
 id = "xor-reference"
@@ -114,3 +155,805 @@ group = "xla-cpu"
 check = "run"
 expected-output = "sessions/platform_output.txt"
 shown-in = ["xla/sessions-and-platforms.md"]
+
+[[cases]]
+id = "root-example"
+owner = "ryft"
+markdown = { path = "README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "core-example"
+owner = "ryft-core"
+markdown = { path = "crates/ryft-core/README.md", heading = "Example", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "core-tracing-a-batched-function"
+owner = "ryft-core"
+markdown = { path = "crates/ryft-core/README.md", heading = "Tracing a Batched Function", index = 1 }
+check = "pending"
+reason = "Lines to insert before the final assertion of `core-example`, and the tool assembles a case from one Markdown block, so no variant that contains this insertion is registered. The printed program is shown as text below the block."
+
+[[cases]]
+id = "macros-parameters"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Parameters", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-operation-families"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Operation Families", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-capabilities"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Capabilities", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-kernels"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Kernels", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "macros-packing-inputs"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Packing Inputs for One Transfer", index = 1 }
+check = "pending"
+reason = "One statement that uses `binder`, `group` and `packed` from a `#[kernel(batch(samples, offsets))]` kernel that the README describes but never defines."
+
+[[cases]]
+id = "macros-calling-a-rust-helper"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Calling a Rust Helper", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = "The README puts each kernel parameter attribute on its own line, and rustfmt keeps it beside the parameter."
+
+[[cases]]
+id = "macros-writing-an-inline-helper"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Writing an Inline Helper", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = "The README puts each kernel parameter attribute on its own line, and rustfmt keeps it beside the parameter."
+
+[[cases]]
+id = "macros-generic-helper-in-a-runtime-loop"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Using a Generic Helper in a Runtime Loop", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+rustfmt-exemption = "The README puts each kernel parameter attribute on its own line, and rustfmt keeps it beside the parameter."
+
+[[cases]]
+id = "macros-documentation"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Documentation", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "check-only"
+library = true
+
+[[cases]]
+id = "macros-sources"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Sources", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-example"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Example", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-compiling-the-same-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Compiling the Same Kernel", index = 1 }
+check = "pending"
+reason = "Lines to insert before `Ok(())` in `kernels-example` with the `mosaic` feature, and the tool assembles a case from one Markdown block, so no variant that contains this insertion is registered."
+
+[[cases]]
+id = "kernels-reusing-a-specialization"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing a Specialization", index = 1 }
+check = "pending"
+reason = "Lines to insert before `Ok(())` in `kernels-example`, and the tool assembles a case from one Markdown block, so no variant that contains this insertion is registered."
+
+[[cases]]
+id = "kernels-checking-alternative-implementations"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Checking Alternative Implementations", index = 1 }
+check = "pending"
+reason = "Continues the insertion of `kernels-reusing-a-specialization` (`binder`, `definition`, `next`, `result`), and the tool assembles a case from one Markdown block, so no variant that contains this insertion is registered."
+
+[[cases]]
+id = "kernels-sending-changing-inputs-together"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Sending Changing Inputs Together", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines."
+
+[[cases]]
+id = "kernels-reusing-host-buffers-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing Host Buffers", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines."
+
+[[cases]]
+id = "kernels-reusing-host-buffers-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Reusing Host Buffers", index = 2 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines."
+
+[[cases]]
+id = "kernels-waiting-for-a-short-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Waiting for a Short Kernel", index = 1 }
+check = "pending"
+reason = "A fragment that replaces `pending.r#await()?` in an application whose `pending` readback the README never defines."
+
+[[cases]]
+id = "kernels-overlapping-independent-requests"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Overlapping Independent Requests", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines, and the application's `arrived` requests and `enqueue` function."
+
+[[cases]]
+id = "kernels-dispatching-from-host-workers"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Dispatching from Host Workers", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines, and the application's `arrived` requests and `enqueue` function."
+
+[[cases]]
+id = "kernels-submitting-requests-together-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Submitting Requests Together", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines."
+
+[[cases]]
+id = "kernels-submitting-requests-together-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Submitting Requests Together", index = 2 }
+check = "pending"
+reason = "A fragment that uses the `attend` kernel and its host arrays, which the README describes but never defines, and a device page pool, `selection`, `upload`, `publish`, `launch` and `weights` from the application."
+
+[[cases]]
+id = "kernels-publishing-independent-pages"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Publishing Independent Pages", index = 1 }
+check = "pending"
+reason = "One statement that uses a device page pool, `selection`, `accesses`, `packet`, `weights` and `launch` from the application."
+
+[[cases]]
+id = "kernels-specializing-a-kernel"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Specializing a Kernel", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-specializing-a-grid"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Specializing a Grid", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-gathering-inputs-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Gathering Inputs Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-summing-inputs-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Summing Inputs Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-sharing-an-output-across-devices"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Sharing an Output Across Devices", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-choosing-a-schedule"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Choosing a Schedule", index = 1 }
+dependencies = "reference-mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "kernels-customizing-a-call"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Customizing a Call", index = 1 }
+check = "pending"
+reason = "Lines to insert after the assertion in `kernels-example`, and the tool assembles a case from one Markdown block, so no variant that contains this insertion is registered."
+
+[[cases]]
+id = "kernels-choosing-a-loop"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Choosing a Loop", index = 1 }
+check = "pending"
+reason = "Statements inside a `#[kernel]` body that the README never completes into a kernel."
+
+[[cases]]
+id = "kernels-accumulating-matrix-products"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Accumulating Matrix Products", index = 1 }
+check = "pending"
+reason = "A `rust,ignore` fragment of a kernel body that the README never completes into a kernel."
+
+[[cases]]
+id = "kernels-pipelining-a-few-tiles"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Pipelining a Few Tiles", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "kernels-pipelining-a-few-tiles-serial"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Pipelining a Few Tiles", index = 2 }
+check = "pending"
+reason = "A loop that replaces the loop of `kernels-pipelining-a-few-tiles`, and the tool assembles a case from one Markdown block, so no variant with the replacement is registered."
+
+[[cases]]
+id = "kernels-coordinating-multiple-inputs"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Coordinating Multiple Inputs", index = 1 }
+check = "pending"
+reason = "Statements inside a `#[kernel]` body that the README never completes into a kernel."
+
+[[cases]]
+id = "kernels-carrying-state-across-tile-windows-1"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Carrying State Across Tile Windows", index = 1 }
+check = "pending"
+reason = "Statements inside a `#[kernel]` body that the README never completes into a kernel."
+
+[[cases]]
+id = "kernels-carrying-state-across-tile-windows-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Carrying State Across Tile Windows", index = 2 }
+check = "pending"
+reason = "Statements inside a `#[kernel]` body that the README never completes into a kernel."
+
+[[cases]]
+id = "xla-example"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "xla-kernel-rules"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Kernel Rules", index = 1 }
+check = "pending"
+reason = "The README calls it an excerpt of the `kernels_rules` example, but its lines do not occur there: the example imports differently and its JVP calls `square_jvp(&x, dx)`."
+
+[[cases]]
+id = "xla-choosing-a-rule-vjp"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Choosing a Rule", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `square` kernel of the `kernels_rules` example, which differs from it."
+
+[[cases]]
+id = "xla-choosing-a-rule-batching"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Choosing a Rule", index = 2 }
+check = "pending"
+reason = "A fragment that uses the `square` kernel of the `kernels_rules` example, which differs from it."
+
+[[cases]]
+id = "xla-tracing-a-rule-immediately"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Tracing a Rule Immediately", index = 1 }
+check = "pending"
+reason = "A fragment that uses the `square` kernel of the `kernels_rules` example and appears in no checked program."
+
+[[cases]]
+id = "xla-uploading-inputs-1"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Uploading Inputs for a Prepared Kernel", index = 1 }
+check = "pending"
+reason = "The README presents it as a snippet of the CPU example `kernels_selection`, but its lines do not occur there: the example reads the output through `let [Value::Array(output)] = ...` instead of `as_array()`."
+
+[[cases]]
+id = "xla-uploading-inputs-2"
+owner = "ryft-xla"
+markdown = { path = "crates/ryft-xla/README.md", heading = "Uploading Inputs for a Prepared Kernel", index = 2 }
+check = "pending"
+reason = "The README presents it as a snippet of the CPU example `kernels_selection`, but its lines do not occur there: the example never calls `program.upload`."
+
+[[cases]]
+id = "mlir-example"
+owner = "ryft-mlir"
+markdown = { path = "crates/ryft-mlir/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+expected-output-text = "module {\n  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {\n    %0 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>\n    return %0 : tensor<3xf32>\n  }\n}\n"
+
+[[cases]]
+id = "pjrt-example"
+owner = "ryft-pjrt"
+markdown = { path = "crates/ryft-pjrt/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "xla-sys-example"
+owner = "ryft-xla-sys"
+markdown = { path = "crates/ryft-xla-sys/README.md", heading = "Example", index = 1 }
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
+expected-output-text = "MLIR dialect = stablehlo\nPJRT platform = cpu\n"
+
+[[cases]]
+id = "optimizers-example"
+owner = "ryft-optimizers"
+markdown = { path = "crates/ryft-optimizers/README.md", heading = "Example", index = 1 }
+dependencies = "reference-optimizers"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-example"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-saving-by-step"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving by Step", index = 1 }
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-changing-shapes-and-placement"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Changing Shapes and Placement", index = 1 }
+check = "pending"
+reason = "An excerpt that needs the `xla` feature and uses `session`, `mesh`, `sharding` and `path` from the application."
+
+[[cases]]
+id = "checkpoints-saving-in-the-background"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving and Loading in the Background", index = 1 }
+check = "pending"
+reason = "A fragment that uses `checkpointer`, `step`, `state` and `will_donate` from the application and the XLA handler."
+
+[[cases]]
+id = "checkpoints-saving-named-values"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving and Loading Named Values", index = 1 }
+check = "pending"
+reason = "Lines that replace part of `checkpoints-example` along with edited imports and `serde_json`, and the tool assembles a case from one Markdown block, so no such variant is registered."
+
+[[cases]]
+id = "checkpoints-saving-in-stages"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving in Stages and Editing a Checkpoint", index = 1 }
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-writing-indexed-safetensors"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Writing Indexed Safetensors", index = 1 }
+check = "pending"
+reason = "Statements without a `main` that build a context, and no checked program contains them."
+
+[[cases]]
+id = "checkpoints-choosing-a-zarr-layout"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing a Zarr Layout", index = 1 }
+check = "pending"
+reason = "Statements without a `main` that need the `zstd` feature, and no checked program contains them."
+
+[[cases]]
+id = "checkpoints-limiting-and-measuring-transfers"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Limiting and Measuring Transfers", index = 1 }
+check = "pending"
+reason = "Statements without a `main` that build a context, and no checked program contains them."
+
+[[cases]]
+id = "checkpoints-sharing-reads-across-processes"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 1 }
+check = "pending"
+reason = "One statement that uses the shared context of `checkpoints-saving-sharded-arrays` and needs several processes with a distributed XLA runtime."
+
+[[cases]]
+id = "checkpoints-saving-sharded-arrays"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving Sharded Arrays", index = 1 }
+check = "pending"
+reason = "A fragment that uses `runtime`, `session`, `mesh`, `state` and `path` and needs several processes with a distributed XLA runtime and shared storage."
+
+[[cases]]
+id = "checkpoints-preemption-and-restart"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Preemption and Restart", index = 1 }
+check = "pending"
+reason = "Statements without a `main` that build checkpointer options, and no checked program contains them."
+
+[[cases]]
+id = "checkpoints-choosing-the-two-schedules"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing the Two Schedules", index = 1 }
+check = "pending"
+reason = "Statements without a `main` that write under `/mnt/node-a`, `/mnt/node-b` and `/mnt/durable`."
+
+[[cases]]
+id = "checkpoints-saving-owned-state-in-the-background"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving Owned State in the Background", index = 1 }
+check = "pending"
+reason = "A fragment that continues `checkpoints-choosing-the-two-schedules` (`writer`) and uses `state` from the application."
+
+[[cases]]
+id = "models-scoring-with-gemma-4"
+owner = "ryft-models"
+markdown = { path = "crates/ryft-models/README.md", heading = "Scoring a Document with Gemma 4", index = 1 }
+dependencies = "models"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "models-decoding-with-inkling-2"
+owner = "ryft-models"
+markdown = { path = "crates/ryft-models/README.md", heading = "Decoding a Batch with Inkling 2", index = 1 }
+dependencies = "models"
+group = "host"
+check = "run"
+expected-output-text = "[1, 0]\n"
+
+[[cases]]
+id = "cuda-introduction"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Introduction", index = 1 }
+dependencies = "reference-cuda"
+group = "host"
+check = "run"
+expected-output-text = "Kernel: add_one\n"
+rustfmt-exemption = "The README wraps the `ryft::cuda` import narrower than rustfmt at 120 columns."
+
+[[cases]]
+id = "cuda-two-gpu-collectives"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Two-GPU Collectives", index = 1 }
+dependencies = "reference-cuda"
+group = "host"
+check = "environment-required"
+environment = "64-bit Linux with two GPUs of compute capability 8.0 or newer with peer access, CUDA 13, cuBLAS 13 and NCCL 2.10.3 or newer"
+
+[[cases]]
+id = "cuda-cutile-compilation"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "cuTile Compilation", index = 1 }
+dependencies = "cutile"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux or 64-bit Windows with `tileiras` from CUDA 13.3 or newer at `RYFT_CUTILE_TILEIRAS`"
+rustfmt-exemption = "The README wraps the `kernel.compile` call over several lines, and rustfmt at 120 columns joins it."
+
+[[cases]]
+id = "mosaic-running-a-kernel-on-cuda"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Running a Kernel on CUDA", index = 1 }
+dependencies = "mosaic-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with a Hopper or Blackwell GPU and the CUDA 13 PJRT plugin"
+type-check = false
+
+[[cases]]
+id = "mosaic-staging-gpu-operations"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Staging GPU Operations", index = 1 }
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "mosaic-reusing-tensor-memory-kernel"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Reusing Tensor Memory", index = 1 }
+check = "pending"
+reason = "Imports and a kernel that replace part of `mosaic-staging-gpu-operations`, and the tool assembles a case from one Markdown block, so no such variant is registered."
+
+[[cases]]
+id = "mosaic-reusing-tensor-memory-helper"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Reusing Tensor Memory", index = 2 }
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "check-only"
+library = true
+
+[[cases]]
+id = "rocm-launching-a-kernel"
+owner = "ryft-rocm"
+markdown = { path = "crates/ryft-rocm/README.md", heading = "Launching a Kernel", index = 1 }
+dependencies = "reference-rocm"
+group = "host"
+check = "environment-required"
+library = true
+environment = "a HIP runtime with a `gfx942` GPU and the packaged vector addition code object"
+rustfmt-exemption = "The README wraps the `ryft::rocm` import narrower than rustfmt at 120 columns."
+
+[[cases]]
+id = "rocm-xla-integration"
+owner = "ryft-rocm"
+markdown = { path = "crates/ryft-rocm/README.md", heading = "XLA Integration", index = 1 }
+dependencies = "triton-rocm-10"
+group = "xla-cpu"
+check = "environment-required"
+library = true
+environment = "Linux x86_64 with the ROCm 10 PJRT plugin and HIP 7.17"
+type-check = false
+
+[[cases]]
+id = "triton-compiling-a-kernel"
+owner = "ryft-triton"
+markdown = { path = "crates/ryft-triton/README.md", heading = "Compiling a Kernel", index = 1 }
+dependencies = "triton-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with a supported NVIDIA GPU, the CUDA 13 native archive and the CUDA 13 PJRT plugin"
+type-check = false
+
+[[cases]]
+id = "triton-compiling-without-a-gpu"
+owner = "ryft-triton"
+markdown = { path = "crates/ryft-triton/README.md", heading = "Compiling Without a GPU", index = 1 }
+dependencies = "triton-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+environment = "Linux with the CUDA 13 native archive"
+type-check = false
+
+[[cases]]
+id = "example-checkpoints-hugging-face"
+owner = "ryft"
+example = "checkpoints_hugging_face"
+group = "host"
+check = "environment-required"
+environment = "a downloaded Safetensors file such as GPT-2 `model.safetensors` and a run directory, passed as two arguments"
+
+[[cases]]
+id = "example-checkpoints-recovery"
+owner = "ryft"
+example = "checkpoints_recovery"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-checkpoints-timing"
+owner = "ryft"
+example = "checkpoints_timing"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-cutile"
+owner = "ryft"
+example = "kernels_cutile"
+group = "xla-cpu"
+check = "environment-required"
+environment = "an NVIDIA GPU, the CUDA 13 PJRT plugin and `tileiras` from CUDA 13.3 or newer at `RYFT_CUTILE_TILEIRAS`"
+
+[[cases]]
+id = "example-kernels-paged-decode"
+owner = "ryft"
+example = "kernels_paged_decode"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-rules"
+owner = "ryft"
+example = "kernels_rules"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-selection"
+owner = "ryft"
+example = "kernels_selection"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-mlir-stable-hlo-matmul"
+owner = "ryft"
+example = "mlir_stable_hlo_matmul"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-models-inkling-2-import"
+owner = "ryft"
+example = "models_inkling_2_import"
+group = "host"
+check = "environment-required"
+environment = "a downloaded Inkling 2 Mini or Small release directory with all indexed shards"
+
+[[cases]]
+id = "example-models-mlp"
+owner = "ryft"
+example = "models_mlp"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-models-transformer-benchmark"
+owner = "ryft"
+example = "models_transformer_benchmark"
+group = "xla-cpu"
+check = "check-only"
+
+[[cases]]
+id = "example-optimizers-composition"
+owner = "ryft"
+example = "optimizers_composition"
+group = "host"
+check = "run"
+
+[[readmes]]
+path = "README.md"
+
+[[readmes]]
+path = "crates/ryft-checkpoints/README.md"
+
+[[readmes]]
+path = "crates/ryft-core/README.md"
+
+[[readmes]]
+path = "crates/ryft-cuda/README.md"
+
+[[readmes]]
+path = "crates/ryft-kernels/README.md"
+
+[[readmes]]
+path = "crates/ryft-macros/README.md"
+
+[[readmes]]
+path = "crates/ryft-mlir/README.md"
+
+[[readmes]]
+path = "crates/ryft-models/README.md"
+
+[[readmes]]
+path = "crates/ryft-mosaic/README.md"
+
+[[readmes]]
+path = "crates/ryft-optimizers/README.md"
+
+[[readmes]]
+path = "crates/ryft-pjrt/README.md"
+
+[[readmes]]
+path = "crates/ryft-rocm/README.md"
+
+[[readmes]]
+path = "crates/ryft-triton/README.md"
+
+[[readmes]]
+path = "crates/ryft-xla/README.md"
+
+[[readmes]]
+path = "crates/ryft-xla-sys/README.md"
+
+[[doctests]]
+package = "ryft-core"
+group = "host"
+
+[[doctests]]
+package = "ryft-macros"
+group = "host"
+
+[[doctests]]
+package = "ryft-kernels"
+group = "host"
+
+[[doctests]]
+package = "ryft-optimizers"
+group = "host"
+
+[[doctests]]
+package = "ryft-checkpoints"
+group = "host"
+
+[[doctests]]
+package = "ryft-models"
+group = "host"
+
+[[doctests]]
+package = "ryft-cuda"
+group = "host"
+
+[[doctests]]
+package = "ryft-rocm"
+group = "host"
+
+[[doctests]]
+package = "ryft"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-xla"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-mlir"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-pjrt"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-xla-sys"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-triton"
+group = "xla-cpu"
+
+[[doctests]]
+package = "ryft-mosaic"
+group = "xla-cpu"

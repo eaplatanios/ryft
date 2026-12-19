@@ -451,6 +451,8 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
 
     use pretty_assertions::assert_eq;
 
@@ -802,6 +804,34 @@ mod tests {
         assert_eq!(lock.is_directory(), Ok(true));
         assert_eq!(record.read(), Ok(b"old".to_vec()));
         assert_eq!(pending.read(), Ok(b"partial".to_vec()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_local_file_system_compare_and_swap_sharing_violation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let lock = root.join("record.ryft-lock");
+        record.compare_and_swap(None, b"old").unwrap();
+
+        // Deny other opens of the lock. A writer must report the failure before staging any bytes.
+        let handle = File::options().read(true).share_mode(0).open(lock.path()).unwrap();
+        assert!(matches!(
+            record.compare_and_swap(Some(b"old"), b"new"),
+            Err(CheckpointError::Io { path, message })
+                if path == lock.to_string() && message.starts_with(
+                    "conditional writes require an exclusive file lock: ",
+                ),
+        ));
+        assert_eq!(record.read(), Ok(b"old".to_vec()));
+        assert_eq!(root.join("record.ryft-pending").exists(), Ok(false));
+
+        // Closing the handle allows the writer to reopen the same lock and retry.
+        drop(handle);
+        assert_eq!(record.compare_and_swap(Some(b"old"), b"new"), Ok(()));
+        assert_eq!(record.read(), Ok(b"new".to_vec()));
+        assert_eq!(lock.size(), Ok(0));
     }
 
     #[cfg(unix)]

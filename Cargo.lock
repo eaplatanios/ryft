@@ -1965,9 +1965,11 @@ dependencies = [
 name = "ryft-docs"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "pretty_assertions",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

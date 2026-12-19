@@ -19,7 +19,7 @@ Ryft crate and no native library, so building it takes a few seconds. It always 
 |---|---|
 | `check host` | Validates the inventory and runs the examples that need no native code. |
 | `check xla-cpu` | Runs the examples that enable `xla` on the CPU. |
-| `check api` | Builds and checks the API reference. It is not implemented yet and fails. |
+| `check api` | Builds both API reference artifacts from `docs/api.toml` and checks them and the package archives. |
 | `build` | Builds the book and checks what it delivers. |
 | `serve` | Builds the book and previews it under `/ryft/`. |
 | `sync` | Rewrites the static README copies from the assembled programs. |
@@ -97,6 +97,55 @@ are listed as unverified.
 
 `--report <file>` writes the timings, peak memory and site size of `build`, `check host` or `check xla-cpu` as JSON.
 
+## Check the API Reference
+
+```sh
+cargo run --locked -p ryft-docs -- check api
+```
+
+The API reference is built from the reviewed feature profile in `docs/api.toml`. The profile lists every public library,
+which is each publishable package with a library or procedural macro target except this tool, with the features added to
+its defaults and the pages that only those features produce. It also holds the size budget, the denied rustdoc lints and
+the known warnings. The check first compares the profile with `cargo metadata`. It fails if a public library is missing
+from the profile or a listed package is no longer one, if a listed feature does not exist, or if a profile package would
+enable `generate-bindings` or `bindgen`, directly or through a workspace dependency.
+
+It then builds two artifacts, each with one `cargo doc --locked --lib --no-deps` invocation that names every package
+with `-p` and every feature with its package, so that rustdoc writes one search and implementor index. The Pages
+artifact documents the packages marked `pages = true` and leaves out the standalone `ryft-mlir` target, whose features
+still reach the other crates. The complete artifact documents every public library and is offered as a download. Both
+builds set `DOCS_RS=1`, which selects the documentation mode of the native build script, so nothing is downloaded,
+linked or built with Bazel. They use the pinned toolchain and their own target directories under `api/` in the work
+directory. Cargo's build cache stays there between runs, and the documentation output is removed before every build.
+A build takes about a minute from a cold target directory and under half a minute after that. Its target directory grows
+to about 3 GB, and the complete documentation alone is about 1.5 GB.
+
+Rustdoc links to the items of another crate only if the documentation of that crate has started when it renders.
+Otherwise it writes the item path as the link target. Cargo documents every crate as soon as its dependencies have been
+checked, so when they are already compiled the links between the documented crates would depend on timing. The tool
+therefore names itself as Cargo's rustdoc, and before running rustdoc for a crate it waits until the documentation of
+each documented dependency has started. The check also fails on any link that names an item path instead of a page.
+
+Each artifact must document exactly the expected crates, list them in its search index and contain the gated pages that
+the profile names. Any warning fails the check unless `known-warnings` lists it by package, file, lint and message, and
+a listed warning that no longer appears fails as well, so the list only shrinks. The two listed warnings come from
+upstream comments in the generated `ryft-xla-sys` bindings, which are corrected through the generator and never by hand.
+A `manifest.json` beside each target directory records the commit, whether the working tree differed from it, the
+toolchain, the target, the profile and resolved features of each package, the crates, the size and the warnings.
+
+The size of an artifact is the sum of its file sizes. The Pages artifact and the book together must stay within the
+budget of the profile, which leaves room under the 1 GB limit of GitHub Pages. The book is measured when a site that
+`build` produced is in the same work directory, and is otherwise reported as not measured. A build that exceeds the
+budget fails. Never delete a crate or trim an index to fit.
+
+Finally the check runs `cargo package --locked --no-verify` for every publishable package together, so that Cargo
+resolves their unpublished workspace dependencies, and adds `--allow-dirty` when the working tree differs from `HEAD`.
+Each archive must hold its normalized `Cargo.toml`, a `README.md` that equals its source (the root `README.md` for the
+facade), and `LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE` files that equal the repository originals.
+
+Pass `--artifact pages` or `--artifact complete` to build one artifact, and `--skip-packages` to skip the package check.
+`--report <file>` writes the timings, peak memory, manifests, book size and package results as JSON.
+
 ## Preview the Site
 
 ```sh
@@ -146,16 +195,30 @@ shown.
   Rust blocks under that heading from 1, including those of its subsections. A missing heading, a heading that occurs
   twice or a missing block fails.
 - `dependencies`: the name of a `[dependency-sets.<name>]` table. The guide displays the same entries with a pinned
-  revision.
+  revision. A workspace package takes `default-features` and `features`. A package from crates.io, such as `tempfile`,
+  also takes a `version` requirement.
 - `group`: `host` for cases that must not pull in the native XLA stack, or `xla-cpu`.
 - `backend`, `owner`: the backend the case uses and the package (or `guide`) that owns it. Both are optional.
 - `expected-output`: text that a `run` case must print exactly, also shown in the chapter.
+- `expected-output-text`: instead of `expected-output`, the exact output that a README states in its prose or in a
+  `text` block, written inline.
+- `library = true`: the program is a library without `main`, assembled as `src/lib.rs`. It applies to `check-only` and
+  `environment-required` cases. The check ignores the `dead_code` warning for a private function of a library, because
+  the reader calls that function from their own code. Any other diagnostic in the program fails the case.
+- `rustfmt-exemption`: why a README program differs from rustfmt at 120 columns. The check skips rustfmt for that case
+  and fails once the program is formatted, so that the exemption does not outlive the defect. Line widths are still
+  checked.
 - `shown-in`: chapters under `docs/src` that must show the complete program and its dependency entries.
 - `excerpted-in`: chapters that show only the last source region as an excerpt, along with the expected output.
 - `copies`: static README copies of the assembled program, each written like `markdown`. `check host` compares them
   with the assembled text, allowing different line endings and a final newline. `sync` rewrites the copies that
   differ and leaves the rest of each README as it is.
-- `example`: the `[[example]]` target of `ryft` that this case covers.
+- `example`: the `[[example]]` target of `ryft` that this case covers. A case with `example` and neither `sources` nor
+  `markdown` checks the target itself. It takes a `group` and no `dependencies`, and its program for an excerpt is the
+  file that the target's `path` names. The check runs `cargo check` (or `cargo run` for a `run` case) with
+  `--locked -p ryft --no-default-features --example <target>` and the target's `required-features`, in a target
+  directory under the work directory that the doctests of the same group share. A `host` target must have no native
+  package in its graph, including its development dependencies.
 
 Something must show every case: a chapter, a README through `markdown` or `copies`, an example target, or an
 `expected-failure` case that names it in `passes-with`. The `check` key says what the check establishes.
@@ -172,12 +235,12 @@ Something must show every case: a chapter, a README through `markdown` or `copie
 An `expected-failure` case fails its check when an unrelated error, such as a missing import, appears beside the
 expected one. An `excerpt` or `pending` case needs no `dependencies` or `group`.
 
-The inventory takes three other tables. A `[[readmes]]` entry such as `path = "crates/ryft-kernels/README.md"`
-requires that exactly one case claims each fenced `rust` block of that README, through `markdown` or `copies`. A
-`[[doctests]]` entry with `package`, `features`, optionally `default-features = false`, and `group` makes that group's
-check run `cargo test --doc` for the package in its own target directory. A top-level
-`require-example-targets = true` requires a case with `example = "<target>"` for every `[[example]]` target of
-`ryft`, as `cargo metadata` lists them.
+The inventory takes three other tables. A `[[readmes]]` entry such as `path = "crates/ryft-kernels/README.md"` requires
+that exactly one case claims each fenced `rust` block of that README, through `markdown` or `copies`. A `[[doctests]]`
+entry with `package`, `features`, optionally `default-features = false`, and `group` makes that group's check run
+`cargo test --doc` for the package in the target directory that the group's example targets share, apart from the
+consumer projects. A top-level `require-example-targets = true` requires a case with `example = "<target>"` for every
+`[[example]]` target of `ryft`, as `cargo metadata` lists them.
 
 ## Planned Chapters
 

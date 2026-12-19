@@ -1,0 +1,135 @@
+name: Check Documentation
+
+# Checks the guide, the examples that the guide and the package READMEs show, the API reference and the package
+# contents. It publishes nothing. Deployment is a separate step that this workflow does not contain.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Every job builds in a fresh Cargo target directory, so incremental compilation only writes caches that no later build
+# reads.
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  host:
+    name: Check Examples Without Native Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: &install_rust_toolchain |
+          # `rustup` installs the version in `rust-toolchain.toml`. The example checks also need `rustfmt`.
+          rustup toolchain install
+          rustup component add rustfmt
+          cargo --version
+          rustc --version
+
+      - name: Check Host Examples
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check host --work-dir "$RUNNER_TEMP/ryft-docs"
+
+  xla-cpu:
+    name: Check Examples with XLA on the CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Without a published archive the native build script falls back to a source build with Bazel, which takes hours.
+      # Stop here with a clear message instead.
+      - name: Verify Published Native Archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_NAME: ryft-xla-sys-linux-amd64-cpu.tar.gz
+        run: |
+          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
+          RELEASE_TAG="ryft-xla-sys-$XLA_COMMIT_ID"
+          if ! gh release view "$RELEASE_TAG" --repo eaplatanios/ryft --json assets --jq '.assets[].name' \
+            | grep -Fxq "$ARCHIVE_NAME"; then
+            echo "::error::$RELEASE_TAG has no $ARCHIVE_NAME. Publish the native archives for this XLA pin first."
+            exit 1
+          fi
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      - name: Check XLA CPU Examples
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check xla-cpu --work-dir "$RUNNER_TEMP/ryft-docs"
+
+  book:
+    name: Build the Guide
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      - name: Restore Pinned mdBook Tools
+        id: tools
+        uses: actions/cache@v4
+        with:
+          path: docs/target/tools
+          key: mdbook-tools-${{ runner.os }}-${{ runner.arch }}-mdbook-0.5.4-mdbook-katex-0.10.0
+
+      - name: Install Pinned mdBook Tools
+        if: ${{ steps.tools.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: cargo install --locked --root docs/target/tools mdbook@0.5.4 mdbook-katex@0.10.0
+
+      - name: Build and Check the Guide
+        shell: bash
+        run: |
+          cargo run --locked -p ryft-docs -- tools
+          cargo run --locked -p ryft-docs -- build --work-dir "$RUNNER_TEMP/ryft-docs"
+
+      - name: Upload the Guide Preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: guide-preview
+          path: ${{ runner.temp }}/ryft-docs/site
+          retention-days: 7
+          if-no-files-found: error
+
+  api:
+    name: Check the API Reference and Packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: *install_rust_toolchain
+
+      - name: Check the API Reference and Packages
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check api --work-dir "$RUNNER_TEMP/ryft-docs"

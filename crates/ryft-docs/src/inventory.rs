@@ -210,6 +210,7 @@ pub(crate) struct Case {
     expected_output: Option<String>,
     expected_output_text: Option<String>,
     library: bool,
+    rustfmt_exemption: Option<String>,
     shown_in: Vec<String>,
     excerpted_in: Vec<String>,
     copies: Vec<MarkdownBlock>,
@@ -374,6 +375,17 @@ impl Case {
             copy.read(repository, &context)?;
         }
 
+        // Only a README program may differ from rustfmt, because its text lives in a README that the check reports
+        // instead of rewriting. A guide program is formatted at its source.
+        if let Some(reason) = &record.rustfmt_exemption {
+            if !matches!(source, ProgramSource::Markdown(_)) {
+                return fail("`rustfmt-exemption` applies only to a `markdown` program".to_string());
+            }
+            if reason.trim().is_empty() {
+                return fail("`rustfmt-exemption` must state why the README block is not formatted".to_string());
+            }
+        }
+
         Ok(Self {
             id,
             owner: record.owner,
@@ -385,6 +397,7 @@ impl Case {
             expected_output: record.expected_output,
             expected_output_text: record.expected_output_text,
             library,
+            rustfmt_exemption: record.rustfmt_exemption,
             shown_in: record.shown_in,
             excerpted_in: record.excerpted_in,
             copies: record.copies,
@@ -424,7 +437,8 @@ impl Case {
         self.expected_output.as_deref()
     }
 
-    /// Returns the text that a `run` case must print exactly when its README states the output in prose, if any.
+    /// Returns the text that a `run` case must print exactly when the README states it inline instead of in a file
+    /// under `docs/examples`, if any.
     pub(crate) fn expected_output_text(&self) -> Option<&str> {
         self.expected_output_text.as_deref()
     }
@@ -432,6 +446,11 @@ impl Case {
     /// Returns whether the program is a library, assembled as `src/lib.rs` instead of `src/main.rs`.
     pub(crate) fn library(&self) -> bool {
         self.library
+    }
+
+    /// Returns why the README program is exempt from the rustfmt check, if it is. Its line width is still checked.
+    pub(crate) fn rustfmt_exemption(&self) -> Option<&str> {
+        self.rustfmt_exemption.as_deref()
     }
 
     /// Returns the `[[example]]` target that this case builds in the workspace, if it takes its program from one.
@@ -964,6 +983,7 @@ struct CaseRecord {
     expected_output: Option<String>,
     expected_output_text: Option<String>,
     library: Option<bool>,
+    rustfmt_exemption: Option<String>,
     expected_error: Option<String>,
     passes_with: Option<String>,
     environment: Option<String>,
@@ -1245,6 +1265,15 @@ shown-in = [\"chapter.md\"]
         ]
     }
 
+    /// Returns the files of a small valid guide with a `ryft` manifest that declares the example target `demo`.
+    fn guide_with_example(cases: &str) -> Vec<(&'static str, String)> {
+        let mut files = guide(cases);
+        let manifest = "[package]\nname = \"ryft\"\n\n[[example]]\nname = \"demo\"\npath = \"examples/demo.rs\"\n";
+        files.push(("crates/ryft/Cargo.toml", manifest.to_string()));
+        files.push(("crates/ryft/examples/demo.rs", "//! Demo.\n\nfn main() {\n    demo();\n}\n".to_string()));
+        files
+    }
+
     /// Loads the inventory of `files`, keeping the directory alive alongside it.
     fn load(files: &[(&str, String)]) -> (TempDir, Repository, Result<Inventory, Error>) {
         let files = files.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>();
@@ -1428,6 +1457,139 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
+    fn test_inventory_load_example_target() {
+        let target = "[[cases]]\nid = \"example-demo\"\nexample = \"demo\"\ngroup = \"host\"\ncheck = \"run\"\n";
+        let (_directory, _repository, inventory) = load(&guide_with_example(target));
+        let inventory = inventory.unwrap();
+        let case = &inventory.cases()[1];
+        assert_eq!(case.example_target(), Some("demo"));
+        assert_eq!(case.program(), "//! Demo.\n\nfn main() {\n    demo();\n}\n");
+        assert_eq!(case.dependencies(), None);
+        assert_eq!(inventory.cases()[0].example_target(), None);
+
+        // An excerpt may come from the source of an example target.
+        let excerpt = "[[cases]]\nid = \"part\"\nmarkdown = { path = \"README.md\", heading = \"Demo\", index = 1 }\n\
+                       check = \"excerpt\"\nof = \"example-demo\"\n";
+        let mut files = guide_with_example(&format!("{target}{excerpt}"));
+        files.push(("README.md", "# Demo\n\n```rust\nfn main() {\n    demo();\n```\n".to_string()));
+        let (_directory, _repository, inventory) = load(&files);
+        assert_eq!(inventory.unwrap().cases()[2].check(), &Check::Excerpt { of: "example-demo".to_string() });
+
+        let cases = [
+            (
+                target.replace("check", "dependencies = \"reference\"\ncheck"),
+                "case `example-demo`: `dependencies` does not apply to an example target, which builds with the \
+                 manifest of `ryft`",
+            ),
+            (
+                target.replace("\"run\"", "\"check-only\"\nlibrary = true"),
+                "case `example-demo`: `library` does not apply to an example target",
+            ),
+            (
+                target
+                    .replace("\"run\"", "\"expected-failure\"\nexpected-error = \"E0308\"\npasses-with = \"example\""),
+                "case `example-demo`: an example target cannot be an expected failure",
+            ),
+            (
+                target.replace("\"demo\"", "\"gone\""),
+                "case `example-demo`: `ryft` declares no example target `gone` with a `path`",
+            ),
+            (
+                target.replace("example = \"demo\"\n", "dependencies = \"reference\"\n"),
+                "case `example-demo`: missing `sources`, `markdown` or `example`",
+            ),
+        ];
+        for (record, expected) in cases {
+            assert_eq!(message(load(&guide_with_example(&record)).2), expected);
+        }
+    }
+
+    #[test]
+    fn test_inventory_load_library() {
+        let readme = "# Crate\n\n## Library\n\n```rust\npub fn one() -> u32 {\n    1\n}\n```\n\n## Program\n\n\
+                      ```rust\nfn main() {}\n```\n";
+        let record = |heading: &str, check: &str| {
+            format!(
+                "[[cases]]\nid = \"library\"\n\
+                 markdown = {{ path = \"README.md\", heading = \"{heading}\", index = 1 }}\n\
+                 dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"{check}\"\nlibrary = true\n",
+            )
+        };
+        let load_record = |record: String| {
+            let mut files = guide(&record);
+            files.push(("README.md", readme.to_string()));
+            load(&files)
+        };
+        let (_directory, _repository, inventory) = load_record(record("Library", "check-only"));
+        assert!(inventory.unwrap().cases()[1].library());
+        assert_eq!(
+            message(load_record(record("Program", "check-only")).2),
+            "case `library`: the library has 1 `main` functions and needs none",
+        );
+        assert_eq!(
+            message(load_record(record("Library", "run")).2),
+            "case `library`: `library` applies only to `check-only` and `environment-required`",
+        );
+    }
+
+    #[test]
+    fn test_inventory_load_expected_output_text() {
+        let readme = "# Crate\n\n## Example\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let record = |extra: &str| {
+            format!(
+                "[[cases]]\nid = \"readme\"\nmarkdown = {{ path = \"README.md\", heading = \"Example\", index = 1 }}\n\
+                 dependencies = \"reference\"\ngroup = \"host\"\n{extra}",
+            )
+        };
+        let load_record = |extra: &str| {
+            let mut files = guide(&record(extra));
+            files.push(("README.md", readme.to_string()));
+            files.push(("docs/examples/example/output.txt", "hi\n".to_string()));
+            load(&files)
+        };
+        let (_directory, _repository, inventory) = load_record("check = \"run\"\nexpected-output-text = \"hi\\n\"\n");
+        assert_eq!(inventory.unwrap().cases()[1].expected_output_text(), Some("hi\n"));
+        assert_eq!(
+            message(load_record("check = \"check-only\"\nexpected-output-text = \"hi\"\n").2),
+            "case `readme`: `expected-output-text` applies only to `check = \"run\"`",
+        );
+        assert_eq!(
+            message(
+                load_record(
+                    "check = \"run\"\nexpected-output = \"example/output.txt\"\nexpected-output-text = \"hi\"\n"
+                )
+                .2
+            ),
+            "case `readme`: has both `expected-output` and `expected-output-text`, and may have one of them",
+        );
+    }
+
+    #[test]
+    fn test_inventory_load_rustfmt_exemption() {
+        let readme = "# Crate\n\n## Example\n\n```rust\nfn main() {}\n```\n";
+        let markdown = "[[cases]]\nid = \"readme\"\n\
+                        markdown = { path = \"README.md\", heading = \"Example\", index = 1 }\n\
+                        dependencies = \"reference\"\ngroup = \"host\"\ncheck = \"run\"\n";
+        let load_record = |record: String| {
+            let mut files = guide(&record);
+            files.push(("README.md", readme.to_string()));
+            load(&files)
+        };
+        let (_directory, _repository, inventory) =
+            load_record(format!("{markdown}rustfmt-exemption = \"wrapped by hand\"\n"));
+        assert_eq!(inventory.unwrap().cases()[1].rustfmt_exemption(), Some("wrapped by hand"));
+        assert_eq!(
+            message(load_record(format!("{markdown}rustfmt-exemption = \" \"\n")).2),
+            "case `readme`: `rustfmt-exemption` must state why the README block is not formatted",
+        );
+
+        // A guide program is formatted at its source, so it cannot be exempt.
+        let mut files = guide("");
+        files[0].1.push_str("rustfmt-exemption = \"wrapped by hand\"\n");
+        assert_eq!(message(load(&files).2), "case `example`: `rustfmt-exemption` applies only to a `markdown` program");
+    }
+
+    #[test]
     fn test_inventory_pending() {
         let pending = "[[cases]]\nid = \"later\"\n\
             markdown = { path = \"README.md\", heading = \"Example\", index = 1 }\n\
@@ -1469,10 +1631,26 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
+    fn test_inventory_dependency_entries_version() {
+        let mut files = guide("");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "tempfile = { version = \"3.27.0\" }");
+        let (_directory, _repository, inventory) = load(&files);
+        let inventory = inventory.unwrap();
+        let source = |package: &str| Ok(vec![format!("path = \"/checkout/{package}\"")]);
+        assert_eq!(
+            inventory.dependency_entries(&inventory.cases()[0], source).unwrap(),
+            "[dependencies.ryft]\npath = \"/checkout/ryft\"\ndefault-features = false\n\n\
+             [dependencies.tempfile]\nversion = \"3.27.0\"\n",
+        );
+        files[0].1 = files[0].1.replace("\"3.27.0\"", "3");
+        assert_eq!(message(load(&files).2), "dependency set `reference`: `tempfile`: `version` must be a string");
+    }
+
+    #[test]
     fn test_inventory_dependency_set_errors() {
         let mut files = guide("");
-        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { version = \"1\" }");
-        assert_eq!(message(load(&files).2), "dependency set `reference`: `ryft-optimizers`: unsupported keys version");
+        files[0].1 = files[0].1.replace("ryft-optimizers = {}", "ryft-optimizers = { path = \"../optimizers\" }");
+        assert_eq!(message(load(&files).2), "dependency set `reference`: `ryft-optimizers`: unsupported keys path");
     }
 
     #[test]
@@ -1668,14 +1846,14 @@ shown-in = [\"chapter.md\"]
         let metadata = r#"{"packages": [
             {"name": "ryft", "targets": [
                 {"name": "ryft", "kind": ["lib"]},
-                {"name": "kernels_cutile", "kind": ["example"]},
+                {"name": "kernels_cutile", "kind": ["example"], "required-features": ["cutile"]},
                 {"name": "models_import", "kind": ["example"]}
             ]},
             {"name": "other", "targets": [{"name": "elsewhere", "kind": ["example"]}]}
         ]}"#;
         assert_eq!(
             example_targets(metadata, "ryft").unwrap().into_iter().collect::<Vec<_>>(),
-            ["kernels_cutile", "models_import"],
+            [("kernels_cutile".to_string(), vec!["cutile".to_string()]), ("models_import".to_string(), vec![])],
         );
 
         let mut files = guide("");
@@ -1697,6 +1875,20 @@ shown-in = [\"chapter.md\"]
         assert_eq!(
             message(inventory.validate_example_targets(metadata)),
             "case `example`: `ryft` has no example target `gone`",
+        );
+    }
+
+    #[test]
+    fn test_example_required_features() {
+        let metadata = r#"{"packages": [{"name": "ryft", "targets": [
+            {"name": "kernels_cutile", "kind": ["example"], "required-features": ["cutile"]},
+            {"name": "models_mlp", "kind": ["example"]}
+        ]}]}"#;
+        assert_eq!(example_required_features(metadata, "kernels_cutile").unwrap(), ["cutile"]);
+        assert_eq!(example_required_features(metadata, "models_mlp").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            message(example_required_features(metadata, "elsewhere")),
+            "`ryft` has no example target `elsewhere`"
         );
     }
 
