@@ -15,7 +15,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{DataType, Parameter, ParameterError, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::optimizers::adam::{AdamW, AdamWState};
 use crate::{
     AddDecayedWeights, ClipByGlobalNorm, MuonDimensionNumbers, Optimizer, OptimizerError, OptimizerValue,
@@ -25,26 +24,28 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// State for the groups of parameters that [`Muon`] updates. Each non-empty group has one entry in its state
-    /// vectors. An empty group has none, so a model with only matrices stores no [`AdamW`] state.
-    ///
-    /// Both groups keep their statistics in [`SelectedLeaves`] keyed by the original paths in `S`. For example, the
-    /// momentum of `$.weights` has the path `$.muon[0].first_moments.weights`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct MuonState<P, S> with family MuonStateFamily and marker leaf {
-        /// Momentum, step count and coefficients for the matrices handled by [`ScaleByMuon`].
-        muon: Vec<ScaleByMuonState<P, SelectedLeaves<P>>>,
+/// State for the groups of parameters that [`Muon`] updates. Each non-empty group has one entry in its state
+/// vectors. An empty group has none, so a model with only matrices stores no [`AdamW`] state.
+///
+/// Both groups keep their statistics in [`SelectedLeaves`] keyed by the original paths in `S`. For example, the
+/// momentum of `$.weights` has the path `$.muon[0].first_moments.weights`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct MuonState<P: Parameter, S: Parameterized<P>> {
+    /// Momentum, step count and coefficients for the matrices handled by [`ScaleByMuon`].
+    muon: Vec<ScaleByMuonState<P, SelectedLeaves<P>>>,
 
-        /// Step count for the matrix learning rate applied by [`ScaleBySchedule`].
-        learning_rate: Vec<ScaleByScheduleState<P>>,
+    /// Step count for the matrix learning rate applied by [`ScaleBySchedule`].
+    learning_rate: Vec<ScaleByScheduleState<P>>,
 
-        /// Moments and schedule state for the leaves handled by [`AdamW`].
-        adam: Vec<AdamWState<P, SelectedLeaves<P>>>,
-    }
+    /// Moments and schedule state for the leaves handled by [`AdamW`].
+    adam: Vec<AdamWState<P, SelectedLeaves<P>>>,
+
+    /// Associates the state with its parameter structure without storing it.
+    leaf: PhantomData<fn() -> S>,
 }
 
-impl<P: Parameter, S> MuonState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> MuonState<P, S> {
     /// Returns the [`ScaleByMuon`] state, or [`None`] if there are no matrix leaves.
     #[inline]
     pub fn muon(&self) -> Option<&ScaleByMuonState<P, SelectedLeaves<P>>> {
@@ -419,20 +420,19 @@ impl<P: OptimizerValue, LearningRate: Schedule, AdamSchedule: Schedule> Optimize
     }
 }
 
-parameterized_state! {
-    /// Carries the [`ScaleByDimuon`] momentum for the leaves of `S` and the learning rate step count between [`Dimuon`]
-    /// updates. Global gradient clipping needs no state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct DimuonState<P, S> with family DimuonStateFamily {
-        /// Momentum for each matrix handled by [`ScaleByDimuon`].
-        dimuon: ScaleByDimuonState<P, S>,
+/// Carries the [`ScaleByDimuon`] momentum for the leaves of `S` and the learning rate step count between [`Dimuon`]
+/// updates. Global gradient clipping needs no state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct DimuonState<P: Parameter, S: Parameterized<P>> {
+    /// Momentum for each matrix handled by [`ScaleByDimuon`].
+    dimuon: ScaleByDimuonState<P, S>,
 
-        /// Step count used by [`ScaleBySchedule`] to evaluate the learning rate.
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count used by [`ScaleBySchedule`] to evaluate the learning rate.
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> DimuonState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> DimuonState<P, S> {
     /// Returns the [`ScaleByDimuon`] state containing the momentum for each leaf.
     #[inline]
     pub fn dimuon(&self) -> &ScaleByDimuonState<P, S> {

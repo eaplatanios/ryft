@@ -11,7 +11,6 @@
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, ScaleByAdadelta, ScaleByAdadeltaState,
     ScaleByNovoGrad, ScaleByNovoGradState, ScaleByRms, ScaleByRmsState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
@@ -21,29 +20,28 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// [`RmsProp`] keeps a step count for the learning rate schedule and one set of statistics for the gradients.
-    /// Centered RMSProp tracks the mean and variance. The default tracks only the mean square.
-    ///
-    /// Enabling momentum adds a trace of previous updates. When restoring state, the centering and momentum settings
-    /// must agree with the saved state or [`Optimizer::update`] returns [`OptimizerError::StructureMismatch`].
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct RmsPropState<P, S> with family RmsPropStateFamily {
-        /// One [`ScaleByRms`] state for uncentered RMSProp or an empty vector for centered RMSProp.
-        rms: Vec<ScaleByRmsState<P, S>>,
+/// [`RmsProp`] keeps a step count for the learning rate schedule and one set of statistics for the gradients.
+/// Centered RMSProp tracks the mean and variance. The default tracks only the mean square.
+///
+/// Enabling momentum adds a trace of previous updates. When restoring state, the centering and momentum settings
+/// must agree with the saved state or [`Optimizer::update`] returns [`OptimizerError::StructureMismatch`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct RmsPropState<P: Parameter, S: Parameterized<P>> {
+    /// One [`ScaleByRms`] state for uncentered RMSProp or an empty vector for centered RMSProp.
+    rms: Vec<ScaleByRmsState<P, S>>,
 
-        /// One [`ScaleByStddev`] state for centered RMSProp or an empty vector for uncentered RMSProp.
-        stddev: Vec<ScaleByStddevState<P, S>>,
+    /// One [`ScaleByStddev`] state for centered RMSProp or an empty vector for uncentered RMSProp.
+    stddev: Vec<ScaleByStddevState<P, S>>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 
-        /// One [`Trace`] state when momentum is enabled or an empty vector otherwise.
-        momentum: Vec<TraceState<P, S>>,
-    }
+    /// One [`Trace`] state when momentum is enabled or an empty vector otherwise.
+    momentum: Vec<TraceState<P, S>>,
 }
 
-impl<P: Parameter, S> RmsPropState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> RmsPropState<P, S> {
     /// Returns the mean squares tracked by [`ScaleByRms`], or [`None`] for centered RMSProp.
     #[inline]
     pub fn rms(&self) -> Option<&ScaleByRmsState<P, S>> {
@@ -300,20 +298,19 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for RmsProp<Learnin
     }
 }
 
-parameterized_state! {
-    /// [`Adagrad`] stores a running sum of squares per parameter element and a step count for the learning rate
-    /// schedule.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct AdagradState<P, S> with family AdagradStateFamily {
-        /// Sums of squared gradients for [`ScaleByRss`].
-        rss: ScaleByRssState<P, S>,
+/// [`Adagrad`] stores a running sum of squares per parameter element and a step count for the learning rate
+/// schedule.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct AdagradState<P: Parameter, S: Parameterized<P>> {
+    /// Sums of squared gradients for [`ScaleByRss`].
+    rss: ScaleByRssState<P, S>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> AdagradState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> AdagradState<P, S> {
     /// Returns the sums of squared gradients tracked by [`ScaleByRss`].
     #[inline]
     pub fn rss(&self) -> &ScaleByRssState<P, S> {
@@ -421,20 +418,19 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adagrad<Learnin
     }
 }
 
-parameterized_state! {
-    /// [`NovoGrad`] stores one momentum value per parameter element, one average squared gradient norm per leaf, and
-    /// the step counts for normalization and scheduling.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct NovoGradState<P, S> with family NovoGradStateFamily {
-        /// Momentum, squared norm averages, and step count for [`ScaleByNovoGrad`].
-        novo_grad: ScaleByNovoGradState<P, S>,
+/// [`NovoGrad`] stores one momentum value per parameter element, one average squared gradient norm per leaf, and
+/// the step counts for normalization and scheduling.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct NovoGradState<P: Parameter, S: Parameterized<P>> {
+    /// Momentum, squared norm averages, and step count for [`ScaleByNovoGrad`].
+    novo_grad: ScaleByNovoGradState<P, S>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> NovoGradState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> NovoGradState<P, S> {
     /// Returns the momentum, squared norm averages, and step count tracked by [`ScaleByNovoGrad`].
     #[inline]
     pub fn novo_grad(&self) -> &ScaleByNovoGradState<P, S> {
@@ -585,20 +581,19 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for NovoGrad<Learni
     }
 }
 
-parameterized_state! {
-    /// [`Adadelta`] stores moving averages for each parameter element and a step count for the learning rate schedule.
-    /// Weight decay needs no additional state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct AdadeltaState<P, S> with family AdadeltaStateFamily {
-        /// Averages of squared gradients and squared rescaled updates for [`ScaleByAdadelta`].
-        adadelta: ScaleByAdadeltaState<P, S>,
+/// [`Adadelta`] stores moving averages for each parameter element and a step count for the learning rate schedule.
+/// Weight decay needs no additional state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct AdadeltaState<P: Parameter, S: Parameterized<P>> {
+    /// Averages of squared gradients and squared rescaled updates for [`ScaleByAdadelta`].
+    adadelta: ScaleByAdadeltaState<P, S>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> AdadeltaState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> AdadeltaState<P, S> {
     /// Returns the averages of squared gradients and squared rescaled updates tracked by [`ScaleByAdadelta`].
     #[inline]
     pub fn adadelta(&self) -> &ScaleByAdadeltaState<P, S> {

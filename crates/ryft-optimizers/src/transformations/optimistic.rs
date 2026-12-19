@@ -4,7 +4,6 @@
 
 use ryft_core::{Add, Mul, Parameter, Parameterized, Sub};
 
-use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
     filled_statistics, statistic_data_type, validate_finite, validate_flag, validate_parameters, validate_statistics,
@@ -12,19 +11,18 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Keeps the latest input to [`ScaleByOptimisticGradient`] and records whether a previous gradient is available.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByOptimisticGradientState<P, S> with family ScaleByOptimisticGradientStateFamily {
-        /// Rank-0 Boolean flag that is `true` until the first update completes.
-        initial_step: P,
+/// Keeps the latest input to [`ScaleByOptimisticGradient`] and records whether a previous gradient is available.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByOptimisticGradientState<P: Parameter, S: Parameterized<P>> {
+    /// Rank-0 Boolean flag that is `true` until the first update completes.
+    initial_step: P,
 
-        /// Most recent input gradients, with the same nesting and shapes as the parameters.
-        previous_gradients: S,
-    }
+    /// Most recent input gradients, with the same nesting and shapes as the parameters.
+    previous_gradients: S,
 }
 
-impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByOptimisticGradientState<P, S> {
     /// Returns a rank-0 Boolean that is `true` only while the first update is pending.
     #[inline]
     pub fn initial_step(&self) -> &P {

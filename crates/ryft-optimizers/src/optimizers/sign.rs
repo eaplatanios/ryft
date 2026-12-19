@@ -9,7 +9,6 @@
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Ema, EmaState, LionMode, Optimizer, OptimizerError, OptimizerValue, Scale, ScaleByLion,
     ScaleByLionState, ScaleByRprop, ScaleByRpropState, ScaleBySchedule, ScaleByScheduleState, ScaleBySign, Schedule,
@@ -18,22 +17,21 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// [`SignSgd`] tracks the learning rate schedule and, for Signum, a moving average of the gradients.
-    ///
-    /// Keep the momentum setting consistent when restoring state. Switching between sign SGD and Signum changes which
-    /// leaves the optimizer expects in the state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct SignSgdState<P, S> with family SignSgdStateFamily {
-        /// One [`Ema`] state for Signum or an empty vector for sign SGD.
-        momentum: Vec<EmaState<P, S>>,
+/// [`SignSgd`] tracks the learning rate schedule and, for Signum, a moving average of the gradients.
+///
+/// Keep the momentum setting consistent when restoring state. Switching between sign SGD and Signum changes which
+/// leaves the optimizer expects in the state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct SignSgdState<P: Parameter, S: Parameterized<P>> {
+    /// One [`Ema`] state for Signum or an empty vector for sign SGD.
+    momentum: Vec<EmaState<P, S>>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> SignSgdState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> SignSgdState<P, S> {
     /// Returns the [`Ema`] state for Signum or [`None`] for sign SGD.
     #[inline]
     pub fn momentum(&self) -> Option<&EmaState<P, S>> {
@@ -178,20 +176,19 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for SignSgd<Learnin
     }
 }
 
-parameterized_state! {
-    /// [`Lion`] tracks momentum for each parameter element and a step count for the learning rate schedule. Weight
-    /// decay needs no additional state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LionState<P, S> with family LionStateFamily {
-        /// Momentum and step count for [`ScaleByLion`].
-        lion: ScaleByLionState<P, S>,
+/// [`Lion`] tracks momentum for each parameter element and a step count for the learning rate schedule. Weight
+/// decay needs no additional state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LionState<P: Parameter, S: Parameterized<P>> {
+    /// Momentum and step count for [`ScaleByLion`].
+    lion: ScaleByLionState<P, S>,
 
-        /// Step count for the learning rate [`Schedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for the learning rate [`Schedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> LionState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> LionState<P, S> {
     /// Returns the momentum and step count tracked by [`ScaleByLion`].
     #[inline]
     pub fn lion(&self) -> &ScaleByLionState<P, S> {
@@ -361,16 +358,15 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lion<LearningRa
     }
 }
 
-parameterized_state! {
-    /// The step sizes and pending signed steps that [`Rprop`] keeps for each parameter element.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct RpropState<P, S> with family RpropStateFamily {
-        /// Per-element state of [`ScaleByRprop`].
-        rprop: ScaleByRpropState<P, S>,
-    }
+/// The step sizes and pending signed steps that [`Rprop`] keeps for each parameter element.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct RpropState<P: Parameter, S: Parameterized<P>> {
+    /// Per-element state of [`ScaleByRprop`].
+    rprop: ScaleByRpropState<P, S>,
 }
 
-impl<P: Parameter, S> RpropState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> RpropState<P, S> {
     /// Returns the step sizes and pending signed steps tracked by [`ScaleByRprop`].
     #[inline]
     pub fn rprop(&self) -> &ScaleByRpropState<P, S> {

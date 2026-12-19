@@ -103,6 +103,10 @@ In a model with a `layers: Vec<Layer<P>>` field, the path to the first weight is
 the whole model. Use `named_parameters()` to visit paths and values together. `parameter_structure()` keeps metadata
 such as a layer name and replaces each leaf with a placeholder. For an enum it preserves the active variant.
 
+For a generic field such as `layers: S`, declare `S: Parameterized<P>` to visit the leaves inside `S`. The derive
+recognizes this bound on the type parameter or in a `where` clause. When you map the leaves from `P` to `T`, the field
+changes to `S::To<T>`. Without the bound, the derive treats `layers` as metadata.
+
 The derive requires exactly one type parameter with the `Parameter` bound. The container must own its parameters, and
 the structure with placeholders must implement `Clone`. If you rename the `ryft` dependency to `my_ryft`, put
 `#[ryft(crate = "my_ryft")]` on the struct or enum to change the path used by the generated code.

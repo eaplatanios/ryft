@@ -34,7 +34,6 @@ use ryft_core::{
     ValueDomainDispatch, While, WhileOptions,
 };
 
-use crate::macros::parameterized_state;
 use crate::{
     Objective, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
     apply_update, filled_statistics, initial_count, inner_product, maximum_finite, statistic_data_type,
@@ -737,29 +736,28 @@ impl<P: Parameter> ZoomLineSearchInfo<P> {
     }
 }
 
-parameterized_state! {
-    /// Result of [`ScaleByZoomLineSearch`]. The step size, objective value, and errors are rank-0 arrays that use `f64`
-    /// if any parameter uses `f64` and `f32` otherwise. The rank-0 trial count uses `i32`.
-    ///
-    /// The stored gradients have the same structure `S` as the parameters. Each gradient uses `f64` for an `f64`
-    /// parameter and `f32` otherwise.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByZoomLineSearchState<P, S> with family ScaleByZoomLineSearchStateFamily {
-        /// Step size applied to the incoming direction, initially `1`.
-        learning_rate: P,
+/// Result of [`ScaleByZoomLineSearch`]. The step size, objective value, and errors are rank-0 arrays that use `f64`
+/// if any parameter uses `f64` and `f32` otherwise. The rank-0 trial count uses `i32`.
+///
+/// The stored gradients have the same structure `S` as the parameters. Each gradient uses `f64` for an `f64`
+/// parameter and `f32` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByZoomLineSearchState<P: Parameter, S: Parameterized<P>> {
+    /// Step size applied to the incoming direction, initially `1`.
+    learning_rate: P,
 
-        /// Objective value at the selected point, initially positive infinity.
-        value: P,
+    /// Objective value at the selected point, initially positive infinity.
+    value: P,
 
-        /// Gradients at the selected point, initially zero.
-        gradients: S,
+    /// Gradients at the selected point, initially zero.
+    gradients: S,
 
-        /// Trial count and errors for the last search.
-        info: ZoomLineSearchInfo<P>,
-    }
+    /// Trial count and errors for the last search.
+    info: ZoomLineSearchInfo<P>,
 }
 
-impl<P: Parameter, S> ScaleByZoomLineSearchState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByZoomLineSearchState<P, S> {
     /// Returns the step size that multiplied the incoming direction. A zero step leaves the parameters unchanged.
     #[inline]
     pub fn learning_rate(&self) -> &P {

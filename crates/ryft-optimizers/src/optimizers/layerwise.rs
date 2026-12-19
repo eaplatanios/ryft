@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
-use crate::macros::{adam_builders, parameterized_state};
+use crate::macros::adam_builders;
 use crate::optimizers::apply_weight_decay;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Scale, ScaleByAdam, ScaleByAdamState,
@@ -25,20 +25,19 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Adam moments and step counts for [`Lamb`] for parameters of type `S`. Weight decay and the trust ratio need no
-    /// state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LambState<P, S> with family LambStateFamily {
-        /// Moments and bias correction count for [`ScaleByAdam`].
-        adam: ScaleByAdamState<P, S>,
+/// Adam moments and step counts for [`Lamb`] for parameters of type `S`. Weight decay and the trust ratio need no
+/// state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LambState<P: Parameter, S: Parameterized<P>> {
+    /// Moments and bias correction count for [`ScaleByAdam`].
+    adam: ScaleByAdamState<P, S>,
 
-        /// Step count for [`ScaleBySchedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for [`ScaleBySchedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> LambState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> LambState<P, S> {
     /// Returns the moments and step count tracked by [`ScaleByAdam`].
     #[inline]
     pub fn adam(&self) -> &ScaleByAdamState<P, S> {
@@ -182,19 +181,18 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lamb<LearningRa
     }
 }
 
-parameterized_state! {
-    /// Step count and momentum for [`Lars`] for parameters of type `S`. Weight decay and the trust ratio need no state.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LarsState<P, S> with family LarsStateFamily {
-        /// Step count for [`ScaleBySchedule`].
-        learning_rate: ScaleByScheduleState<P>,
+/// Step count and momentum for [`Lars`] for parameters of type `S`. Weight decay and the trust ratio need no state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LarsState<P: Parameter, S: Parameterized<P>> {
+    /// Step count for [`ScaleBySchedule`].
+    learning_rate: ScaleByScheduleState<P>,
 
-        /// The [`Trace`] of directions after applying the trust ratio and learning rate.
-        momentum: TraceState<P, S>,
-    }
+    /// The [`Trace`] of directions after applying the trust ratio and learning rate.
+    momentum: TraceState<P, S>,
 }
 
-impl<P: Parameter, S> LarsState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> LarsState<P, S> {
     /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {

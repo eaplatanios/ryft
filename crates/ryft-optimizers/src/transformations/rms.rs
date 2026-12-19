@@ -16,7 +16,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, ReductionKind, Sub};
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
@@ -27,20 +26,19 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Step count and moving averages of squared gradients for [`ScaleByRms`]. The averages have the same structure `S`
-    /// and leaf shapes as the parameters. The count advances even when bias correction is disabled.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByRmsState<P, S> with family ScaleByRmsStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count and moving averages of squared gradients for [`ScaleByRms`]. The averages have the same structure `S`
+/// and leaf shapes as the parameters. The count advances even when bias correction is disabled.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByRmsState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Exponential moving averages of the squared gradients before bias correction.
-        second_moments: S,
-    }
+    /// Exponential moving averages of the squared gradients before bias correction.
+    second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByRmsState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByRmsState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -251,24 +249,23 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
     }
 }
 
-parameterized_state! {
-    /// Step count, means and centered second moments for [`ScaleByStddev`]. Both sets of statistics have the same
-    /// structure `S` and leaf shapes as the parameters. With bias correction enabled, the state stores the corrected
-    /// mean and keeps the centered second moment before correction.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByStddevState<P, S> with family ScaleByStddevStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count, means and centered second moments for [`ScaleByStddev`]. Both sets of statistics have the same
+/// structure `S` and leaf shapes as the parameters. With bias correction enabled, the state stores the corrected
+/// mean and keeps the centered second moment before correction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByStddevState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Running gradient means, including bias correction when enabled.
-        first_moments: S,
+    /// Running gradient means, including bias correction when enabled.
+    first_moments: S,
 
-        /// Centered second moments before bias correction.
-        second_moments: S,
-    }
+    /// Centered second moments before bias correction.
+    second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByStddevState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByStddevState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -489,17 +486,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
     }
 }
 
-parameterized_state! {
-    /// Cumulative sums of squared gradients for [`ScaleByRss`], with the same structure `S` and leaf shapes as the
-    /// parameters. Each sum includes its initial accumulator value.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByRssState<P, S> with family ScaleByRssStateFamily and marker leaf {
-        /// One running sum of squared gradients per element.
-        sum_of_squares: S,
-    }
+/// Cumulative sums of squared gradients for [`ScaleByRss`], with the same structure `S` and leaf shapes as the
+/// parameters. Each sum includes its initial accumulator value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByRssState<P: Parameter, S: Parameterized<P>> {
+    /// One running sum of squared gradients per element.
+    sum_of_squares: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ScaleByRssState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByRssState<P, S> {
     /// Returns the sums of squared gradients, including the initial accumulator value.
     #[inline]
     pub fn sum_of_squares(&self) -> &S {
@@ -619,20 +618,22 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
     }
 }
 
-parameterized_state! {
-    /// Moving averages of squared gradients and squared updates for [`ScaleByAdadelta`]. Both start at zero and have
-    /// the same structure `S` and leaf shapes as the parameters.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByAdadeltaState<P, S> with family ScaleByAdadeltaStateFamily and marker leaf {
-        /// Moving averages of the squared gradients.
-        squared_gradient_averages: S,
+/// Moving averages of squared gradients and squared updates for [`ScaleByAdadelta`]. Both start at zero and have
+/// the same structure `S` and leaf shapes as the parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByAdadeltaState<P: Parameter, S: Parameterized<P>> {
+    /// Moving averages of the squared gradients.
+    squared_gradient_averages: S,
 
-        /// Moving averages of the squared updates before any later transformations.
-        squared_update_averages: S,
-    }
+    /// Moving averages of the squared updates before any later transformations.
+    squared_update_averages: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ScaleByAdadeltaState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByAdadeltaState<P, S> {
     /// Returns the exponential moving averages of the squared gradients.
     #[inline]
     pub fn squared_gradient_averages(&self) -> &S {
@@ -795,24 +796,23 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
     }
 }
 
-parameterized_state! {
-    /// Step count, momentum and squared norm estimates for [`ScaleByNovoGrad`]. Both sets of statistics have the same
-    /// structure `S` as the parameters. Momentum keeps the full shape of each leaf, while each squared norm estimate is
-    /// a rank-0 array.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByNovoGradState<P, S> with family ScaleByNovoGradStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count, momentum and squared norm estimates for [`ScaleByNovoGrad`]. Both sets of statistics have the same
+/// structure `S` as the parameters. Momentum keeps the full shape of each leaf, while each squared norm estimate is
+/// a rank-0 array.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByNovoGradState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Momentum of the normalized gradients, including any weight decay.
-        first_moments: S,
+    /// Momentum of the normalized gradients, including any weight decay.
+    first_moments: S,
 
-        /// One moving average of the squared gradient norm per leaf.
-        second_moments: S,
-    }
+    /// One moving average of the squared gradient norm per leaf.
+    second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByNovoGradState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByNovoGradState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {

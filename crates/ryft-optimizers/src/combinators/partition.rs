@@ -13,24 +13,25 @@ use ryft_core::{Parameter, ParameterPath, Parameterized};
 
 use crate::combinators::masking::SelectedLeaves;
 use crate::combinators::masking::routing::Selection;
-use crate::macros::parameterized_state;
 use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// State for each optimizer in a [`Partition`], in registration order. With one label, paths begin with
-    /// `$.inner_states`. With two labels, they begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third
-    /// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The
-    /// paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
-        /// Group states in registration order.
-        inner_states: S,
-    }
+/// State for each optimizer in a [`Partition`], in registration order. With one label, paths begin with
+/// `$.inner_states`. With two labels, they begin with `$.inner_states.0` and `$.inner_states.1`. Adding a third
+/// label nests the previous pair under `$.inner_states.0`, so the first prefix becomes `$.inner_states.0.0`. The
+/// paths omit the labels. Keep the group order and labeling function fixed when restoring a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct PartitionState<P: Parameter, S: Parameterized<P>> {
+    /// Group states in registration order.
+    inner_states: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> PartitionState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> PartitionState<P, S> {
     /// Returns the group states in the nested pairs described by [`PartitionState`].
     #[inline]
     pub fn inner_states(&self) -> &S {

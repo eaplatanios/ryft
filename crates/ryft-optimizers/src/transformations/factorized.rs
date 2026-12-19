@@ -15,7 +15,6 @@ use ryft_core::{
     ReduceOperation, ReductionKind, Shape, Sharding, Sub,
 };
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::rms::safe_divide_by_root;
 use crate::transformations::static_dimensions;
@@ -28,28 +27,27 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Step count and second moments for [`ScaleByFactoredRms`]. Each of the three sets of statistics has the same
-    /// structure `S` as the parameters. A factored leaf uses the row and column statistics, while every other leaf uses
-    /// the full second moments. Unused entries contain a vector with a single zero so the paths stay the same in all
-    /// three structures.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByFactoredRmsState<P, S> with family ScaleByFactoredRmsStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count and second moments for [`ScaleByFactoredRms`]. Each of the three sets of statistics has the same
+/// structure `S` as the parameters. A factored leaf uses the row and column statistics, while every other leaf uses
+/// the full second moments. Unused entries contain a vector with a single zero so the paths stay the same in all
+/// three structures.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByFactoredRmsState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Row statistics for factored leaves, with the largest dimension removed.
-        row_second_moments: S,
+    /// Row statistics for factored leaves, with the largest dimension removed.
+    row_second_moments: S,
 
-        /// Column statistics for factored leaves, with the second largest dimension removed.
-        column_second_moments: S,
+    /// Column statistics for factored leaves, with the second largest dimension removed.
+    column_second_moments: S,
 
-        /// Full second moments for leaves that do not use factoring.
-        second_moments: S,
-    }
+    /// Full second moments for leaves that do not use factoring.
+    second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByFactoredRmsState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -410,21 +408,23 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
     }
 }
 
-parameterized_state! {
-    /// Accumulators and momentum for [`ScaleBySm3`], both with the same structure `S` as the parameters. Each leaf
-    /// stores its accumulators in a vector whose length is the sum of its extents. The momentum keeps the full shape of
-    /// the leaf.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleBySm3State<P, S> with family ScaleBySm3StateFamily and marker leaf {
-        /// One vector per leaf, containing the accumulators in axis order.
-        accumulators: S,
+/// Accumulators and momentum for [`ScaleBySm3`], both with the same structure `S` as the parameters. Each leaf
+/// stores its accumulators in a vector whose length is the sum of its extents. The momentum keeps the full shape of
+/// the leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleBySm3State<P: Parameter, S: Parameterized<P>> {
+    /// One vector per leaf, containing the accumulators in axis order.
+    accumulators: S,
 
-        /// Moving averages of the rescaled gradients, one value per element.
-        momenta: S,
-    }
+    /// Moving averages of the rescaled gradients, one value per element.
+    momenta: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ScaleBySm3State<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleBySm3State<P, S> {
     /// Returns the accumulators of each leaf concatenated in axis order. For an `m × n` matrix, the first `m` values
     /// are row maxima and the next `n` are column maxima.
     #[inline]

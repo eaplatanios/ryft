@@ -19,7 +19,6 @@ use indexmap::IndexMap;
 use indexmap::map::{Entry, IntoIter, IntoValues, Iter, IterMut, Values, ValuesMut};
 use ryft_core::{Parameter, ParameterError, ParameterPath, Parameterized, ParameterizedFamily, Placeholder};
 
-use crate::macros::parameterized_state;
 use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 
 use self::routing::Selection;
@@ -235,18 +234,20 @@ impl<P: Parameter> Parameterized<P> for SelectedLeaves<P> {
     }
 }
 
-parameterized_state! {
-    /// State of the optimizer inside [`Masked`], initialized from the [`SelectedLeaves`] map. The prefix
-    /// `$.inner_state` identifies the wrapped state. For example, `$.inner_state.trace.weights` holds the trace for
-    /// `$.weights`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct MaskedState<P, S> with family MaskedStateFamily and marker leaf {
-        /// State of the wrapped optimizer for the selected leaves.
-        inner_state: S,
-    }
+/// State of the optimizer inside [`Masked`], initialized from the [`SelectedLeaves`] map. The prefix
+/// `$.inner_state` identifies the wrapped state. For example, `$.inner_state.trace.weights` holds the trace for
+/// `$.weights`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct MaskedState<P: Parameter, S: Parameterized<P>> {
+    /// State of the wrapped optimizer for the selected leaves.
+    inner_state: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> MaskedState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> MaskedState<P, S> {
     /// Returns the state of the wrapped optimizer for the selected leaves.
     #[inline]
     pub fn inner_state(&self) -> &S {

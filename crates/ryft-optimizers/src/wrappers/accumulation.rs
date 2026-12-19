@@ -10,7 +10,6 @@
 
 use ryft_core::{Add, ComparisonDirection, DataType, Not, Parameter, Parameterized, ReductionKind};
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::global_squared_norm;
 use crate::wrappers::conditional_update;
 use crate::{
@@ -38,42 +37,41 @@ pub enum UpdateSkipCriterion {
     },
 }
 
-parameterized_state! {
-    /// Tracks the current accumulation window and the number of gradient steps completed by [`MultiSteps`]. The
-    /// accumulated gradients have the same structure `S` as the parameters. Paths in the inner optimizer state `I`
-    /// start with `$.inner_state`.
-    ///
-    /// The fields for the [`UpdateSkipCriterion`] each contain one array if the criterion supplies that statistic and
-    /// are empty otherwise. They describe the most recent mini-step, even if it was rejected. Before the first
-    /// mini-step they describe zero gradients.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct MultiStepsState<P, S, I> with family MultiStepsStateFamily {
-        /// Number of accepted mini-steps in the current window as a rank-0 `i32` array.
-        mini_step: P,
+/// Tracks the current accumulation window and the number of gradient steps completed by [`MultiSteps`]. The
+/// accumulated gradients have the same structure `S` as the parameters. Paths in the inner optimizer state `I`
+/// start with `$.inner_state`.
+///
+/// The fields for the [`UpdateSkipCriterion`] each contain one array if the criterion supplies that statistic and
+/// are empty otherwise. They describe the most recent mini-step, even if it was rejected. Before the first
+/// mini-step they describe zero gradients.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct MultiStepsState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
+    /// Number of accepted mini-steps in the current window as a rank-0 `i32` array.
+    mini_step: P,
 
-        /// Number of completed gradient steps as a rank-0 `i32` array.
-        gradient_step: P,
+    /// Number of completed gradient steps as a rank-0 `i32` array.
+    gradient_step: P,
 
-        /// Inner optimizer state after the last completed gradient step.
-        inner_state: I,
+    /// Inner optimizer state after the last completed gradient step.
+    inner_state: I,
 
-        /// Running mean or sum of the accepted gradients in the current window.
-        accumulated_gradients: S,
+    /// Running mean or sum of the accepted gradients in the current window.
+    accumulated_gradients: S,
 
-        /// Rank-0 Boolean indicating whether the criterion rejected the last mini-step.
-        should_skip: Vec<P>,
+    /// Rank-0 Boolean indicating whether the criterion rejected the last mini-step.
+    should_skip: Vec<P>,
 
-        /// Number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array for
-        /// [`UpdateSkipCriterion::NotFinite`].
-        not_finite_count: Vec<P>,
+    /// Number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array for
+    /// [`UpdateSkipCriterion::NotFinite`].
+    not_finite_count: Vec<P>,
 
-        /// Squared global gradient norm on the last mini-step as a rank-0 array for
-        /// [`UpdateSkipCriterion::LargeUpdates`].
-        squared_norm: Vec<P>,
-    }
+    /// Squared global gradient norm on the last mini-step as a rank-0 array for
+    /// [`UpdateSkipCriterion::LargeUpdates`].
+    squared_norm: Vec<P>,
 }
 
-impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
+impl<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> MultiStepsState<P, S, I> {
     /// Returns the number of accepted mini-steps in the current window as a rank-0 `i32` array. Completing a gradient
     /// step resets this count to zero.
     #[inline]
@@ -122,7 +120,7 @@ impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
     }
 }
 
-impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
+impl<P: OptimizerValue, S: Parameterized<P>, I: Parameterized<P>> MultiStepsState<P, S, I> {
     /// Returns a rank-0 Boolean indicating whether the last mini-step completed a gradient step. The result is false
     /// before the first update, while the window is incomplete and after any rejection. This distinguishes a rejection
     /// just after a completed window from the step that closed it.
@@ -461,21 +459,20 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
     }
 }
 
-parameterized_state! {
-    /// Tracks the update count and running sum for [`ApplyEvery`]. When the count returns to zero, the sum still
-    /// contains the update just emitted. The next call starts a fresh sum with the same structure `S` as the
-    /// parameters.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ApplyEveryState<P, S> with family ApplyEveryStateFamily {
-        /// Number of updates since the last emission as a rank-0 `i32` array.
-        count: P,
+/// Tracks the update count and running sum for [`ApplyEvery`]. When the count returns to zero, the sum still
+/// contains the update just emitted. The next call starts a fresh sum with the same structure `S` as the
+/// parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ApplyEveryState<P: Parameter, S: Parameterized<P>> {
+    /// Number of updates since the last emission as a rank-0 `i32` array.
+    count: P,
 
-        /// Sum of the updates in the current window, including the latest update.
-        accumulated_updates: S,
-    }
+    /// Sum of the updates in the current window, including the latest update.
+    accumulated_updates: S,
 }
 
-impl<P: Parameter, S> ApplyEveryState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ApplyEveryState<P, S> {
     /// Returns the number of updates since the last emission as a rank-0 `i32` array.
     #[inline]
     pub fn count(&self) -> &P {

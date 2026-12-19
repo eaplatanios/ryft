@@ -11,7 +11,6 @@
 
 use ryft_core::{Add, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
-use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Chain, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, ScaleByRms,
     ScaleBySchedule, Schedule, Sgd, UpdateArguments, ValidationSource, apply_update, initial_count, maximum_finite,
@@ -21,36 +20,35 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Keeps the current base iterate `z` and the statistics needed to recover its weighted average from the training
-    /// parameters. [`ScheduleFree`] stores `z` with the same structure `S` as the parameters. Paths in the base
-    /// optimizer state `I` start with `$.base_optimizer_state`.
-    ///
-    /// The interpolation coefficient, weight sum and maximum learning rate use `f64` if any parameter uses `f64` and
-    /// `f32` otherwise. Restored states retain their stored precision and coefficient.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
-        /// Weight `β₁` of the average in the training parameters as a rank-0 array.
-        beta1: P,
+/// Keeps the current base iterate `z` and the statistics needed to recover its weighted average from the training
+/// parameters. [`ScheduleFree`] stores `z` with the same structure `S` as the parameters. Paths in the base
+/// optimizer state `I` start with `$.base_optimizer_state`.
+///
+/// The interpolation coefficient, weight sum and maximum learning rate use `f64` if any parameter uses `f64` and
+/// `f32` otherwise. Restored states retain their stored precision and coefficient.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScheduleFreeState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
+    /// Weight `β₁` of the average in the training parameters as a rank-0 array.
+    beta1: P,
 
-        /// Sum of the weights of all base iterates so far as a rank-0 array.
-        weight_sum: P,
+    /// Sum of the weights of all base iterates so far as a rank-0 array.
+    weight_sum: P,
 
-        /// Index of the next update, starting at one, as a rank-0 `i32` array.
-        step_count: P,
+    /// Index of the next update, starting at one, as a rank-0 `i32` array.
+    step_count: P,
 
-        /// Running maximum of the learning rates used for weighting as a rank-0 array, initially zero.
-        maximum_learning_rate: P,
+    /// Running maximum of the learning rates used for weighting as a rank-0 array, initially zero.
+    maximum_learning_rate: P,
 
-        /// State of the base optimizer.
-        base_optimizer_state: I,
+    /// State of the base optimizer.
+    base_optimizer_state: I,
 
-        /// Current base iterate `z` with the same structure as the training parameters.
-        z: S,
-    }
+    /// Current base iterate `z` with the same structure as the training parameters.
+    z: S,
 }
 
-impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
+impl<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> ScheduleFreeState<P, S, I> {
     /// Returns the weight `β₁` of the average in the training parameters as a rank-0 array.
     #[inline]
     pub fn beta1(&self) -> &P {
@@ -90,7 +88,7 @@ impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
     }
 }
 
-impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
+impl<P: OptimizerValue, S: Parameterized<P>, I: Parameterized<P>> ScheduleFreeState<P, S, I> {
     /// Returns the weighted average `x` for evaluating a model trained with [`ScheduleFree`]. Pass the training
     /// parameters `y` from the same step as this state. For a newly returned state, first apply the corresponding
     /// updates to `y`.

@@ -6,7 +6,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{Add, Neg, Parameter, Parameterized, ReductionKind};
 
-use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
     promote_pair, validate_flag, validate_leaf_count, validate_parameters, validate_path, validate_structure,
@@ -14,17 +13,19 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Records which leaves [`ZeroNans`] changed on the most recent step. Each parameter leaf has one rank-0 Boolean
-    /// flag, regardless of its shape.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ZeroNansState<P, S> with family ZeroNansStateFamily and marker leaf {
-        /// Flags with the same nesting as the parameters, initially all `false`.
-        found_nan: S,
-    }
+/// Records which leaves [`ZeroNans`] changed on the most recent step. Each parameter leaf has one rank-0 Boolean
+/// flag, regardless of its shape.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ZeroNansState<P: Parameter, S: Parameterized<P>> {
+    /// Flags with the same nesting as the parameters, initially all `false`.
+    found_nan: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ZeroNansState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ZeroNansState<P, S> {
     /// Returns one rank-0 Boolean per leaf. A flag is `true` if the last incoming update for that leaf contained at
     /// least one NaN. Each step replaces all flags, so a clean update clears a previous `true`.
     #[inline]

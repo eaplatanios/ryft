@@ -55,6 +55,45 @@ fn test_simple_struct_with_i_and_p_generics() {
 }
 
 #[test]
+fn test_struct_with_parameterized_generics() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct State<P: Parameter, S: Parameterized<P>, I, M>
+    where
+        I: ryft::Parameterized<P>,
+    {
+        count: P,
+        moments: Vec<S>,
+        inner: I,
+        metadata: M,
+    }
+
+    // The metadata has the same type as a leaf but no `Parameterized<P>` bound.
+    let state = State { count: 1i32, moments: vec![(2i32, 3i32)], inner: [4i32], metadata: 5i32 };
+    let structure = state.parameter_structure();
+    assert_eq!(
+        structure,
+        State { count: Placeholder, moments: vec![(Placeholder, Placeholder)], inner: [Placeholder], metadata: 5i32 },
+    );
+    let mapped = state.map_parameters(i64::from).unwrap();
+    assert_eq!(mapped, State { count: 1i64, moments: vec![(2i64, 3i64)], inner: [4i64], metadata: 5i32 });
+    assert_eq!(mapped.parameter_structure(), structure);
+}
+
+#[test]
+fn test_struct_with_parameterized_marker() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct Trace<P: Parameter, S: Parameterized<P>> {
+        trace: S,
+        leaf: PhantomData<fn() -> P>,
+    }
+
+    let value = Trace::<i32, _> { trace: vec![1i32], leaf: PhantomData };
+    let trace = ParameterPath::root().field("trace");
+    assert_eq!(value.paths(), [ParameterPath::root(), trace.clone(), trace.index(0)]);
+    assert_eq!(value.map_parameters(i64::from).unwrap(), Trace::<i64, _> { trace: vec![1i64], leaf: PhantomData });
+}
+
+#[test]
 fn test_tuple_struct() {
     #[derive(Parameterized, Debug, Clone, PartialEq, Eq)]
     #[ryft(crate = "ryft")]
@@ -572,6 +611,20 @@ fn test_simple_enum() {
         Ok(Enum::NonParameter(4usize, 2usize)),
     );
     assert_eq!(Enum::from_parameters(structure.clone(), Vec::new()), Ok(structure));
+}
+
+#[test]
+fn test_enum_with_parameterized_generic() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    enum Choice<P: Parameter, S: Parameterized<P>> {
+        Leaf(P),
+        Nested(S),
+    }
+
+    let mut value = Choice::<i32, _>::Nested(vec![1i32, 2]);
+    *value.parameters_mut().next().unwrap() = 3;
+    assert_eq!(value.map_parameters(i64::from).unwrap(), Choice::<i64, _>::Nested(vec![3i64, 2]));
+    assert_eq!(Choice::<i32, Vec<i32>>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
 }
 
 #[test]

@@ -8,7 +8,6 @@ use std::fmt::Display;
 
 use ryft_core::{Add, Concatenate, DataType, Dimension, Div, Mul, Neg, Parameter, Parameterized, Sub};
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::scaled_global_norm;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, filled_statistics,
@@ -18,39 +17,38 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// History used by [`ScaleByLbfgs`] to precondition the next update.
-    ///
-    /// The previous parameters, incoming updates, and their differences have the same structure `S`. For a parameter of
-    /// shape `[d₁, …, dₙ]`, each difference history has shape `[m, d₁, …, dₙ]`, where `m` is the memory size. Entries
-    /// run from oldest to newest. Unused entries contain zeros.
-    ///
-    /// Each parameter determines the precision of its history, including the incoming updates. An `f64` parameter uses
-    /// `f64`, and all other parameters use `f32`. The shared weights use `f64` if any parameter uses `f64` and `f32`
-    /// otherwise.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByLbfgsState<P, S> with family ScaleByLbfgsStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// History used by [`ScaleByLbfgs`] to precondition the next update.
+///
+/// The previous parameters, incoming updates, and their differences have the same structure `S`. For a parameter of
+/// shape `[d₁, …, dₙ]`, each difference history has shape `[m, d₁, …, dₙ]`, where `m` is the memory size. Entries
+/// run from oldest to newest. Unused entries contain zeros.
+///
+/// Each parameter determines the precision of its history, including the incoming updates. An `f64` parameter uses
+/// `f64`, and all other parameters use `f32`. The shared weights use `f64` if any parameter uses `f64` and `f32`
+/// otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByLbfgsState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Parameters supplied to the last update, or zeros before the first update.
-        parameters: S,
+    /// Parameters supplied to the last update, or zeros before the first update.
+    parameters: S,
 
-        /// Incoming updates before preconditioning, or zeros before the first update.
-        updates: S,
+    /// Incoming updates before preconditioning, or zeros before the first update.
+    updates: S,
 
-        /// Differences between successive parameters, stacked along a leading history dimension.
-        parameter_difference_memory: S,
+    /// Differences between successive parameters, stacked along a leading history dimension.
+    parameter_difference_memory: S,
 
-        /// Differences between successive incoming updates, stacked along a leading history dimension.
-        update_difference_memory: S,
+    /// Differences between successive incoming updates, stacked along a leading history dimension.
+    update_difference_memory: S,
 
-        /// One weight `ρ = 1 / ⟨δu, δw⟩` per retained pair of differences. Unused entries have weight zero.
-        weight_memory: P,
-    }
+    /// One weight `ρ = 1 / ⟨δu, δw⟩` per retained pair of differences. Unused entries have weight zero.
+    weight_memory: P,
 }
 
-impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByLbfgsState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {

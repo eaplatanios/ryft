@@ -11,7 +11,6 @@
 
 use ryft_core::{ComparisonDirection, Parameter, Parameterized, ReductionKind};
 
-use crate::macros::parameterized_state;
 use crate::wrappers::conditional_update;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, ValidationSource,
@@ -20,27 +19,26 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Tracks consecutive and total steps with non-finite gradients for [`ApplyIfFinite`]. Both counts include steps
-    /// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `I` start with
-    /// `$.inner_state`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ApplyIfFiniteState<P, I> with family ApplyIfFiniteStateFamily {
-        /// Number of consecutive steps with non-finite gradients as a rank-0 `i32` array.
-        not_finite_count: P,
+/// Tracks consecutive and total steps with non-finite gradients for [`ApplyIfFinite`]. Both counts include steps
+/// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `I` start with
+/// `$.inner_state`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ApplyIfFiniteState<P: Parameter, I: Parameterized<P>> {
+    /// Number of consecutive steps with non-finite gradients as a rank-0 `i32` array.
+    not_finite_count: P,
 
-        /// Rank-0 Boolean indicating whether all gradient elements were finite on the last step. Initially `true`.
-        last_finite: P,
+    /// Rank-0 Boolean indicating whether all gradient elements were finite on the last step. Initially `true`.
+    last_finite: P,
 
-        /// Total number of steps with non-finite gradients as a rank-0 `i32` array.
-        total_not_finite_count: P,
+    /// Total number of steps with non-finite gradients as a rank-0 `i32` array.
+    total_not_finite_count: P,
 
-        /// State of the wrapped optimizer.
-        inner_state: I,
-    }
+    /// State of the wrapped optimizer.
+    inner_state: I,
 }
 
-impl<P: Parameter, I> ApplyIfFiniteState<P, I> {
+impl<P: Parameter, I: Parameterized<P>> ApplyIfFiniteState<P, I> {
     /// Returns the number of consecutive steps with non-finite gradients as a rank-0 `i32` array. A step with finite
     /// gradients resets this count to zero.
     #[inline]
@@ -220,20 +218,19 @@ impl<C: StepCondition> StepCondition for &C {
     }
 }
 
-parameterized_state! {
-    /// Tracks the step count for [`Conditional`] alongside its inner optimizer state, whose paths start with
-    /// `$.inner_state`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ConditionalState<P, I> with family ConditionalStateFamily {
-        /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
-        step: P,
+/// Tracks the step count for [`Conditional`] alongside its inner optimizer state, whose paths start with
+/// `$.inner_state`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ConditionalState<P: Parameter, I: Parameterized<P>> {
+    /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
+    step: P,
 
-        /// Inner state after the last step selected by the condition.
-        inner_state: I,
-    }
+    /// Inner state after the last step selected by the condition.
+    inner_state: I,
 }
 
-impl<P: Parameter, I> ConditionalState<P, I> {
+impl<P: Parameter, I: Parameterized<P>> ConditionalState<P, I> {
     /// Returns the number of completed steps as a rank-0 `i32` array. Skipped steps count toward the next condition
     /// check.
     #[inline]

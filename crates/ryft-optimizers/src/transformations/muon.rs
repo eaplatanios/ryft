@@ -22,7 +22,6 @@ use ryft_core::{
     ParameterPath, Parameterized, ProgramError, ReductionKind, Shape, ShardingDimension, TypeError,
 };
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::transformations::static_dimensions;
 use crate::{
@@ -166,25 +165,24 @@ pub enum MuonPreconditioning {
     Schatten,
 }
 
-parameterized_state! {
-    /// Carries momentum and a step count between [`ScaleByMuon`] updates. The momentum follows the parameterized
-    /// structure `S`. Initialization stores the Newton–Schulz coefficients in `f32` with shape `[3]` for a shared
-    /// triple or `[n, 3]` for `n` iterations with separate triples. When restoring a checkpoint, the saved values take
-    /// precedence over the configured coefficients. Their data type and shape must match the current configuration.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByMuonState<P, S> with family ScaleByMuonStateFamily {
-        /// Rank-0 `i32` count of completed updates used for bias correction.
-        count: P,
+/// Carries momentum and a step count between [`ScaleByMuon`] updates. The momentum follows the parameterized
+/// structure `S`. Initialization stores the Newton–Schulz coefficients in `f32` with shape `[3]` for a shared
+/// triple or `[n, 3]` for `n` iterations with separate triples. When restoring a checkpoint, the saved values take
+/// precedence over the configured coefficients. Their data type and shape must match the current configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByMuonState<P: Parameter, S: Parameterized<P>> {
+    /// Rank-0 `i32` count of completed updates used for bias correction.
+    count: P,
 
-        /// Exponential moving average of the gradients at each leaf, before bias correction.
-        first_moments: S,
+    /// Exponential moving average of the gradients at each leaf, before bias correction.
+    first_moments: S,
 
-        /// Coefficient triples shared by all matrix leaves.
-        newton_schulz_coefficients: P,
-    }
+    /// Coefficient triples shared by all matrix leaves.
+    newton_schulz_coefficients: P,
 }
 
-impl<P: Parameter, S> ScaleByMuonState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByMuonState<P, S> {
     /// Returns the rank-0 `i32` count of completed updates. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -775,17 +773,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByMuon {
     }
 }
 
-parameterized_state! {
-    /// Carries the unconditioned momentum of [`ScaleByDimuon`] in the same structure `S` as the parameters. The
-    /// direction depends on the previous momentum and the current gradient, so this transformation needs no step count.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByDimuonState<P, S> with family ScaleByDimuonStateFamily and marker leaf {
-        /// Exponential moving averages of the gradients, initialized to zero.
-        first_moments: S,
-    }
+/// Carries the unconditioned momentum of [`ScaleByDimuon`] in the same structure `S` as the parameters. The
+/// direction depends on the previous momentum and the current gradient, so this transformation needs no step count.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByDimuonState<P: Parameter, S: Parameterized<P>> {
+    /// Exponential moving averages of the gradients, initialized to zero.
+    first_moments: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ScaleByDimuonState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByDimuonState<P, S> {
     /// Returns the momentum used to compute row and column energies on the next update.
     #[inline]
     pub fn first_moments(&self) -> &S {

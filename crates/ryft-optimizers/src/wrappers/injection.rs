@@ -6,7 +6,6 @@
 
 use ryft_core::{Neg, Parameter, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::transformations::scaling::scale_updates;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments, ValidationSource,
@@ -15,24 +14,23 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `I`. Paths in `I`
-    /// start with `$.inner_state`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct InjectLearningRateState<P, I> with family InjectLearningRateStateFamily {
-        /// Number of completed updates as a rank-0 `i32` array.
-        count: P,
+/// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `I`. Paths in `I`
+/// start with `$.inner_state`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct InjectLearningRateState<P: Parameter, I: Parameterized<P>> {
+    /// Number of completed updates as a rank-0 `i32` array.
+    count: P,
 
-        /// Rank-0 learning rate, initially the value at step zero. Each scheduled update replaces it with the rate used
-        /// for that step.
-        learning_rate: P,
+    /// Rank-0 learning rate, initially the value at step zero. Each scheduled update replaces it with the rate used
+    /// for that step.
+    learning_rate: P,
 
-        /// State of the wrapped optimizer.
-        inner_state: I,
-    }
+    /// State of the wrapped optimizer.
+    inner_state: I,
 }
 
-impl<P: Parameter, I> InjectLearningRateState<P, I> {
+impl<P: Parameter, I: Parameterized<P>> InjectLearningRateState<P, I> {
     /// Returns the state with a new `learning_rate`, preserving the step count and inner state. [`InjectLearningRate`]
     /// uses this rate from the next update onward unless a schedule overrides it.
     ///

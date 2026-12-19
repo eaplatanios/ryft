@@ -11,7 +11,6 @@
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::optimizers::OptionalWeightDecay;
 use crate::{
     AddDecayedWeights, ClipByBlockRms, Ema, EmaState, Optimizer, OptimizerError, OptimizerValue, Scale,
@@ -22,23 +21,22 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Second moments and step count for [`Adafactor`] on parameters of structure `S`. Enabling a learning rate
-    /// schedule or momentum adds state for that choice. Keep those settings consistent when restoring a checkpoint.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct AdafactorState<P, S> with family AdafactorStateFamily {
-        /// Step count and per-leaf second moments for [`ScaleByFactoredRms`].
-        factored_rms: ScaleByFactoredRmsState<P, S>,
+/// Second moments and step count for [`Adafactor`] on parameters of structure `S`. Enabling a learning rate
+/// schedule or momentum adds state for that choice. Keep those settings consistent when restoring a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct AdafactorState<P: Parameter, S: Parameterized<P>> {
+    /// Step count and per-leaf second moments for [`ScaleByFactoredRms`].
+    factored_rms: ScaleByFactoredRmsState<P, S>,
 
-        /// One [`ScaleBySchedule`] state when a learning rate is set, otherwise empty.
-        learning_rate: Vec<ScaleByScheduleState<P>>,
+    /// One [`ScaleBySchedule`] state when a learning rate is set, otherwise empty.
+    learning_rate: Vec<ScaleByScheduleState<P>>,
 
-        /// One [`Ema`] state when momentum is enabled, otherwise empty.
-        momentum: Vec<EmaState<P, S>>,
-    }
+    /// One [`Ema`] state when momentum is enabled, otherwise empty.
+    momentum: Vec<EmaState<P, S>>,
 }
 
-impl<P: Parameter, S> AdafactorState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> AdafactorState<P, S> {
     /// Returns the step count and second moments used by [`ScaleByFactoredRms`].
     #[inline]
     pub fn factored_rms(&self) -> &ScaleByFactoredRmsState<P, S> {
@@ -352,16 +350,15 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Adafactor<Learn
     }
 }
 
-parameterized_state! {
-    /// State of [`Sm3`] for parameters of type `S`. The constant learning rate needs no step count.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct Sm3State<P, S> with family Sm3StateFamily {
-        /// Per-axis accumulators and per-element momentum for [`ScaleBySm3`].
-        sm3: ScaleBySm3State<P, S>,
-    }
+/// State of [`Sm3`] for parameters of type `S`. The constant learning rate needs no step count.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct Sm3State<P: Parameter, S: Parameterized<P>> {
+    /// Per-axis accumulators and per-element momentum for [`ScaleBySm3`].
+    sm3: ScaleBySm3State<P, S>,
 }
 
-impl<P: Parameter, S> Sm3State<P, S> {
+impl<P: Parameter, S: Parameterized<P>> Sm3State<P, S> {
     /// Returns the accumulators and momentum tracked by [`ScaleBySm3`].
     #[inline]
     pub fn sm3(&self) -> &ScaleBySm3State<P, S> {

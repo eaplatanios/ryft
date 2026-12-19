@@ -6,7 +6,6 @@
 
 use ryft_core::{Parameter, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::{
     InitialGuessStrategy, Optimizer, OptimizerError, OptimizerValue, ScaleByLbfgs, ScaleByLbfgsState, ScaleBySchedule,
     ScaleByScheduleState, ScaleByZoomLineSearch, Schedule, UpdateArguments, promote_gradients, restore_precision,
@@ -14,26 +13,25 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// History, schedule count, and optional line search state for [`Lbfgs`]. The preconditioner tracks parameters and
-    /// gradients with structure `S`. A configured line search contributes one state of type `I`.
-    ///
-    /// Initialize a new state if you enable or disable the line search. [`Optimizer::update`] returns
-    /// [`OptimizerError::StructureMismatch`] if the presence of line search state disagrees with the configuration.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LbfgsState<P, S, I> with family LbfgsStateFamily {
-        /// Parameter and gradient history used by [`ScaleByLbfgs`].
-        lbfgs: ScaleByLbfgsState<P, S>,
+/// History, schedule count, and optional line search state for [`Lbfgs`]. The preconditioner tracks parameters and
+/// gradients with structure `S`. A configured line search contributes one state of type `I`.
+///
+/// Initialize a new state if you enable or disable the line search. [`Optimizer::update`] returns
+/// [`OptimizerError::StructureMismatch`] if the presence of line search state disagrees with the configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LbfgsState<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> {
+    /// Parameter and gradient history used by [`ScaleByLbfgs`].
+    lbfgs: ScaleByLbfgsState<P, S>,
 
-        /// Step count used by [`ScaleBySchedule`], even for a constant learning rate.
-        learning_rate: ScaleByScheduleState<P>,
+    /// Step count used by [`ScaleBySchedule`], even for a constant learning rate.
+    learning_rate: ScaleByScheduleState<P>,
 
-        /// One entry for the configured line search, or an empty vector when the optimizer skips the search.
-        line_search: Vec<I>,
-    }
+    /// One entry for the configured line search, or an empty vector when the optimizer skips the search.
+    line_search: Vec<I>,
 }
 
-impl<P: Parameter, S, I> LbfgsState<P, S, I> {
+impl<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> LbfgsState<P, S, I> {
     /// Returns the parameter and gradient history used to precondition the next gradient.
     #[inline]
     pub fn lbfgs(&self) -> &ScaleByLbfgsState<P, S> {

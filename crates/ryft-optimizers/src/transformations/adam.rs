@@ -18,7 +18,6 @@
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
-use crate::macros::parameterized_state;
 use crate::transformations::rms::root_denominator;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, bias_corrected,
@@ -29,29 +28,28 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Step count and per-element statistics for [`ScaleByAdam`], [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByAdamax`]
-    /// and [`ScaleByBelief`]. The statistics share the parameter structure `S` and leaf shapes. For example, the first
-    /// moment of `$.weights` has the path `$.first_moments.weights`.
-    ///
-    /// The state stores `f64` statistics for `f64` parameters and `f32` statistics otherwise.
-    /// [`ScaleByAdam::with_first_moment_data_type`] overrides this choice for the first moments. Adamax uses the second
-    /// moment field for its exponentially weighted infinity norms. AdaBelief stores its squared prediction error
-    /// averages, including the offset added at each step.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByAdamState<P, S> with family ScaleByAdamStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count and per-element statistics for [`ScaleByAdam`], [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByAdamax`]
+/// and [`ScaleByBelief`]. The statistics share the parameter structure `S` and leaf shapes. For example, the first
+/// moment of `$.weights` has the path `$.first_moments.weights`.
+///
+/// The state stores `f64` statistics for `f64` parameters and `f32` statistics otherwise.
+/// [`ScaleByAdam::with_first_moment_data_type`] overrides this choice for the first moments. Adamax uses the second
+/// moment field for its exponentially weighted infinity norms. AdaBelief stores its squared prediction error
+/// averages, including the offset added at each step.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByAdamState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Moving average of each gradient before bias correction.
-        first_moments: S,
+    /// Moving average of each gradient before bias correction.
+    first_moments: S,
 
-        /// Second moments, Adamax infinity norms or AdaBelief prediction error averages, as stored between steps.
-        second_moments: S,
-    }
+    /// Second moments, Adamax infinity norms or AdaBelief prediction error averages, as stored between steps.
+    second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByAdamState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByAdamState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -330,27 +328,26 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
     }
 }
 
-parameterized_state! {
-    /// Step count, moving averages and running maxima for [`ScaleByAmsgrad`]. The two averages follow the same
-    /// recurrences as in [`ScaleByAdam`]. The maxima track the second moment estimates after any bias correction. All
-    /// three have the same structure `S` and leaf shapes as the parameters.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByAmsgradState<P, S> with family ScaleByAmsgradStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count, moving averages and running maxima for [`ScaleByAmsgrad`]. The two averages follow the same
+/// recurrences as in [`ScaleByAdam`]. The maxima track the second moment estimates after any bias correction. All
+/// three have the same structure `S` and leaf shapes as the parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByAmsgradState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Moving average of each gradient before bias correction.
-        first_moments: S,
+    /// Moving average of each gradient before bias correction.
+    first_moments: S,
 
-        /// Moving average of each squared gradient before bias correction.
-        second_moments: S,
+    /// Moving average of each squared gradient before bias correction.
+    second_moments: S,
 
-        /// Largest second moment estimate seen at each element, after any bias correction.
-        maximum_second_moments: S,
-    }
+    /// Largest second moment estimate seen at each element, after any bias correction.
+    maximum_second_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByAmsgradState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByAmsgradState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -1334,30 +1331,29 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
     }
 }
 
-parameterized_state! {
-    /// Step count, three moving averages and the last gradients for [`ScaleByAdan`]. Each average and the saved
-    /// gradients have the same structure `S` and leaf shapes as the parameters. Saving the gradients lets the next step
-    /// measure how much each one changed.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByAdanState<P, S> with family ScaleByAdanStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count, three moving averages and the last gradients for [`ScaleByAdan`]. Each average and the saved
+/// gradients have the same structure `S` and leaf shapes as the parameters. Saving the gradients lets the next step
+/// measure how much each one changed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByAdanState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Moving average of each gradient before bias correction.
-        first_moments: S,
+    /// Moving average of each gradient before bias correction.
+    first_moments: S,
 
-        /// Exponential moving averages of the changes between consecutive gradients.
-        difference_moments: S,
+    /// Exponential moving averages of the changes between consecutive gradients.
+    difference_moments: S,
 
-        /// Exponential moving averages of the squared gradients after Nesterov correction.
-        second_moments: S,
+    /// Exponential moving averages of the squared gradients after Nesterov correction.
+    second_moments: S,
 
-        /// Gradients from the most recent step, initially zero.
-        previous_gradients: S,
-    }
+    /// Gradients from the most recent step, initially zero.
+    previous_gradients: S,
 }
 
-impl<P: Parameter, S> ScaleByAdanState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByAdanState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -1716,7 +1712,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, Typed, bf16, differentiate_at};
+    use ryft_core::{Array, ArrayType, FillLike, Typed, bf16, differentiate_at};
 
     use crate::macros::check_optimizer_builders;
     use crate::tests::{
@@ -1724,6 +1720,60 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_scale_by_adam_state_parameters() {
+        // Adam stores a scalar count alongside two nested structures of moments, so this exercises both kinds of
+        // fields.
+        let parameters = BTreeMap::from([
+            ("bias", Array::scalar(1.0f32).unwrap()),
+            ("weights", Array::vector(vec![2.0f32, 3.0]).unwrap()),
+        ]);
+        let mut state = ScaleByAdam::new().initialize(&parameters).unwrap();
+        assert_eq!(
+            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+        assert_eq!(
+            state.paths().iter().map(|path| path.to_string()).collect::<Vec<_>>(),
+            vec![
+                "$",
+                "$.count",
+                "$.first_moments",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+        assert_eq!(state.parameter_count(), 5);
+
+        // Give each leaf a distinct value so swapping first and second moments of the same shape changes the state.
+        for (index, parameter) in state.parameters_mut().enumerate() {
+            *parameter = parameter.fill_like(index as i32).unwrap();
+        }
+        let named = state.named_parameters().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>();
+        assert_eq!(state.named_parameters_mut().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>(), named);
+        assert_eq!(state.clone().into_named_parameters().collect::<Vec<_>>(), named);
+
+        let rebuilt = ScaleByAdamState::from_parameters(state.parameter_structure(), state.clone().into_parameters());
+        assert_eq!(rebuilt, Ok(state.clone()));
+
+        // Checkpoint readers can return the leaves in a different order from the generated field iterators.
+        let rebuilt = ScaleByAdamState::from_named_parameters(state.parameter_structure(), named.into_iter().rev());
+        assert_eq!(rebuilt, Ok(state.clone()));
+
+        let types = state.map_parameters(|leaf| leaf.r#type().into_owned()).unwrap();
+        assert_eq!(types.count(), &ArrayType::scalar(DataType::I32));
+        assert_eq!(types.first_moments()["weights"], ArrayType::new_static(DataType::F32, [2]));
+    }
 
     #[test]
     fn test_scale_by_adam_new() {

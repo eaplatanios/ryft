@@ -10,7 +10,6 @@
 
 use ryft_core::{Add, DataType, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
 
-use crate::macros::parameterized_state;
 use crate::transformations::normalization::safe_sqrt;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, Schedule, UpdateArguments,
@@ -21,38 +20,37 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// State of [`Prodigy`] for parameters of structure `S`.
-    ///
-    /// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `f64` for
-    /// an `f64` parameter and `f32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
-    /// widest statistic type across all parameters. Initialization needs at least one leaf for the counter.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ProdigyState<P, S> with family ProdigyStateFamily {
-        /// Rank-0 `i32` count of completed updates.
-        count: P,
+/// State of [`Prodigy`] for parameters of structure `S`.
+///
+/// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `f64` for
+/// an `f64` parameter and `f32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
+/// widest statistic type across all parameters. Initialization needs at least one leaf for the counter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ProdigyState<P: Parameter, S: Parameterized<P>> {
+    /// Rank-0 `i32` count of completed updates.
+    count: P,
 
-        /// First moments `mₜ` of the scaled gradients `dₜ₋₁ · gₜ`.
-        first_moments: S,
+    /// First moments `mₜ` of the scaled gradients `dₜ₋₁ · gₜ`.
+    first_moments: S,
 
-        /// Second moments `vₜ` of the same scaled gradients.
-        second_moments: S,
+    /// Second moments `vₜ` of the same scaled gradients.
+    second_moments: S,
 
-        /// Decaying sums `sₜ` whose absolute values form the denominator of the distance estimate.
-        gradient_sums: S,
+    /// Decaying sums `sₜ` whose absolute values form the denominator of the distance estimate.
+    gradient_sums: S,
 
-        /// Starting parameters `θ₀` used to measure displacement on every step.
-        initial_parameters: S,
+    /// Starting parameters `θ₀` used to measure displacement on every step.
+    initial_parameters: S,
 
-        /// Rank-0 distance estimate `dₜ` shared by all leaves.
-        learning_rate_estimate: P,
+    /// Rank-0 distance estimate `dₜ` shared by all leaves.
+    learning_rate_estimate: P,
 
-        /// Rank-0 weighted sum `ρₜ` of inner products between gradients and displacement.
-        weighted_numerator: P,
-    }
+    /// Rank-0 weighted sum `ρₜ` of inner products between gradients and displacement.
+    weighted_numerator: P,
 }
 
-impl<P: Parameter, S> ProdigyState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ProdigyState<P, S> {
     /// Returns the rank-0 `i32` count used to evaluate the schedule for the next update.
     #[inline]
     pub fn count(&self) -> &P {

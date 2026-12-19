@@ -9,7 +9,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{ComparisonDirection, DataType, Mul, Parameter, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, filled_statistics,
     initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_finite, validate_floating_point,
@@ -75,20 +74,19 @@ pub enum LionMode {
     Refined,
 }
 
-parameterized_state! {
-    /// Step count and momentum for [`ScaleByLion`]. The momentum has the same structure `S` and leaf shapes as the
-    /// parameters. It starts at zero and uses the decay rate `β₂` regardless of the mode used for the update.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByLionState<P, S> with family ScaleByLionStateFamily {
-        /// Number of completed updates, stored as a rank-0 `i32` array.
-        count: P,
+/// Step count and momentum for [`ScaleByLion`]. The momentum has the same structure `S` and leaf shapes as the
+/// parameters. It starts at zero and uses the decay rate `β₂` regardless of the mode used for the update.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByLionState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates, stored as a rank-0 `i32` array.
+    count: P,
 
-        /// Exponential moving averages of the gradients, one per element.
-        first_moments: S,
-    }
+    /// Exponential moving averages of the gradients, one per element.
+    first_moments: S,
 }
 
-impl<P: Parameter, S> ScaleByLionState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByLionState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
@@ -274,20 +272,22 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
     }
 }
 
-parameterized_state! {
-    /// Step sizes and pending signed steps for [`ScaleByRprop`]. Both have the same structure `S` and leaf shapes as
-    /// the parameters. The state stores `f64` values for `f64` parameters and `f32` values otherwise.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByRpropState<P, S> with family ScaleByRpropStateFamily and marker leaf {
-        /// Current step size for each parameter element.
-        step_sizes: S,
+/// Step sizes and pending signed steps for [`ScaleByRprop`]. Both have the same structure `S` and leaf shapes as
+/// the parameters. The state stores `f64` values for `f64` parameters and `f32` values otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct ScaleByRpropState<P: Parameter, S: Parameterized<P>> {
+    /// Current step size for each parameter element.
+    step_sizes: S,
 
-        /// Signed steps awaiting the next gradient, initially zero.
-        previous_updates: S,
-    }
+    /// Signed steps awaiting the next gradient, initially zero.
+    previous_updates: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> ScaleByRpropState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> ScaleByRpropState<P, S> {
     /// Returns the current step sizes after clipping to the configured bounds.
     #[inline]
     pub fn step_sizes(&self) -> &S {

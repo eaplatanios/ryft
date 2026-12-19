@@ -602,7 +602,7 @@ pub trait ParameterizedFamily<P: Parameter>: Sized {
 /// Concretely, the derived implementations:
 ///
 ///   - Preserve the container shape and non-parameter data.
-///   - Treat every field or nested field that references the parameter type as part of the types parameters.
+///   - Traverse fields that reference the leaf type `P` or a type parameter explicitly bounded by `Parameterized<P>`.
 ///   - Recursively delegate traversal to nested [`Parameterized`] field types.
 ///   - Preserve the variant information when traversing and rebuilding enums.
 ///
@@ -624,7 +624,11 @@ pub trait ParameterizedFamily<P: Parameter>: Sized {
 ///
 /// Furthermore, it makes the following assumptions:
 ///
-///   - All fields that reference or depend on the parameter type are treated as parameter fields.
+///   - A bound such as `S: Parameterized<P>` can appear on the type parameter or in a `where` clause. For example,
+///     if `State<P, S>` stores a count of type `P` and moments of type `S`, replacing `P` with `T` produces
+///     `State<T, S::To<T>>`. Without the bound, a field of type `S` is metadata.
+///   - A non-owning marker of type `PhantomData<fn() -> P>` or `PhantomData<fn() -> S>` is rebuilt at the new type
+///     without adding a path. A `PhantomData<P>` field retains its own path and has no leaves.
 ///   - Non-parameter fields are carried through unchanged and may induce additional trait bounds in the generated
 ///     implementations (e.g., a [`Clone`] bound is required for implementing [`Self::parameter_structure`]).
 ///   - Generic parameters and their attributes are otherwise carried through as they are.

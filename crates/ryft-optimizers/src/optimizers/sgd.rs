@@ -12,7 +12,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{DataType, Parameter, Parameterized, Random};
 
-use crate::macros::parameterized_state;
 use crate::{
     AddNoise, AddNoiseState, Optimizer, OptimizerError, OptimizerValue, PolyakVariant, ScaleByOptimisticGradient,
     ScaleByOptimisticGradientState, ScaleByPolyak, ScaleBySchedule, ScaleByScheduleState, Schedule, Trace, TraceState,
@@ -21,20 +20,19 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// State of [`Sgd`] for parameters of type `S`. The schedule always has a step count. Only optimizers with momentum
-    /// keep a trace of past gradients.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct SgdState<P, S> with family SgdStateFamily {
-        /// One [`Trace`] state when momentum is enabled, otherwise empty.
-        momentum: Vec<TraceState<P, S>>,
+/// State of [`Sgd`] for parameters of type `S`. The schedule always has a step count. Only optimizers with momentum
+/// keep a trace of past gradients.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct SgdState<P: Parameter, S: Parameterized<P>> {
+    /// One [`Trace`] state when momentum is enabled, otherwise empty.
+    momentum: Vec<TraceState<P, S>>,
 
-        /// Step count for [`ScaleBySchedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for [`ScaleBySchedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> SgdState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> SgdState<P, S> {
     /// Returns the [`Trace`] state, or [`None`] when momentum is disabled.
     #[inline]
     pub fn momentum(&self) -> Option<&TraceState<P, S>> {
@@ -200,20 +198,22 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Sgd<LearningRat
     }
 }
 
-parameterized_state! {
-    /// State of [`NoisySgd`] for parameters of type `S`. To resume the noise sequence, restore the generator state as
-    /// well as both step counts.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct NoisySgdState<P, S> with family NoisySgdStateFamily and marker leaf {
-        /// Generator state and step count used by [`AddNoise`].
-        noise: AddNoiseState<P>,
+/// State of [`NoisySgd`] for parameters of type `S`. To resume the noise sequence, restore the generator state as
+/// well as both step counts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct NoisySgdState<P: Parameter, S: Parameterized<P>> {
+    /// Generator state and step count used by [`AddNoise`].
+    noise: AddNoiseState<P>,
 
-        /// Step count for [`ScaleBySchedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for [`ScaleBySchedule`].
+    learning_rate: ScaleByScheduleState<P>,
+
+    /// Associates the state with its parameter structure without storing it.
+    leaf: PhantomData<fn() -> S>,
 }
 
-impl<P: Parameter, S> NoisySgdState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> NoisySgdState<P, S> {
     /// Returns the [`AddNoise`] state used to draw and scale the next noise sample.
     #[inline]
     pub fn noise(&self) -> &AddNoiseState<P> {
@@ -309,20 +309,19 @@ impl<P: OptimizerValue + Random, LearningRate: Schedule> Optimizer<P> for NoisyS
     }
 }
 
-parameterized_state! {
-    /// State of [`OptimisticGradientDescent`] for parameters of type `S`. The first step has no previous gradient, so
-    /// it needs a separate flag.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct OptimisticGradientDescentState<P, S> with family OptimisticGradientDescentStateFamily {
-        /// First-step flag and previous gradients for [`ScaleByOptimisticGradient`].
-        optimistic: ScaleByOptimisticGradientState<P, S>,
+/// State of [`OptimisticGradientDescent`] for parameters of type `S`. The first step has no previous gradient, so
+/// it needs a separate flag.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct OptimisticGradientDescentState<P: Parameter, S: Parameterized<P>> {
+    /// First-step flag and previous gradients for [`ScaleByOptimisticGradient`].
+    optimistic: ScaleByOptimisticGradientState<P, S>,
 
-        /// Step count for [`ScaleBySchedule`].
-        learning_rate: ScaleByScheduleState<P>,
-    }
+    /// Step count for [`ScaleBySchedule`].
+    learning_rate: ScaleByScheduleState<P>,
 }
 
-impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> OptimisticGradientDescentState<P, S> {
     /// Returns the [`ScaleByOptimisticGradient`] state used to extrapolate the next direction.
     #[inline]
     pub fn optimistic(&self) -> &ScaleByOptimisticGradientState<P, S> {
@@ -435,17 +434,19 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for OptimisticGradi
     }
 }
 
-parameterized_state! {
-    /// State of [`PolyakSgd`] for parameters of type `S`. Only the scaling schedule needs a step count. Each update
-    /// recomputes the Polyak step size from the objective and gradients.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct PolyakSgdState<P, S> with family PolyakSgdStateFamily and marker leaf {
-        /// Step count for the [`ScaleBySchedule`] transformation applied before the Polyak calculation.
-        scaling: ScaleByScheduleState<P>,
-    }
+/// State of [`PolyakSgd`] for parameters of type `S`. Only the scaling schedule needs a step count. Each update
+/// recomputes the Polyak step size from the objective and gradients.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct PolyakSgdState<P: Parameter, S: Parameterized<P>> {
+    /// Step count for the [`ScaleBySchedule`] transformation applied before the Polyak calculation.
+    scaling: ScaleByScheduleState<P>,
+
+    /// Associates the state with its parameter structure without storing it.
+    leaf: PhantomData<fn() -> S>,
 }
 
-impl<P: Parameter, S> PolyakSgdState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> PolyakSgdState<P, S> {
     /// Returns the [`ScaleBySchedule`] state used to select the next gradient scale.
     #[inline]
     pub fn scaling(&self) -> &ScaleByScheduleState<P> {

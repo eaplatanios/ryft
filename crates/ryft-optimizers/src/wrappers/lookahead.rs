@@ -13,7 +13,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{Add, ComparisonDirection, DataType, Mul, Parameter, Parameterized, Sub};
 
-use crate::macros::parameterized_state;
 use crate::wrappers::select_structure;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, apply_update, initial_count,
@@ -22,21 +21,23 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Fast and slow parameters with the same structure `S` and paths rooted at `$.fast` and `$.slow`. Compute
-    /// gradients at the fast parameters and use the slow parameters for evaluation. [`Lookahead::update`] returns a
-    /// pair of updates so [`apply_updates`](crate::Optimizable::apply_updates) can update both sets together.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LookaheadParameters<P, S> with family LookaheadParametersFamily and marker leaf {
-        /// Fast parameters, at which gradients are computed.
-        fast: S,
+/// Fast and slow parameters with the same structure `S` and paths rooted at `$.fast` and `$.slow`. Compute
+/// gradients at the fast parameters and use the slow parameters for evaluation. [`Lookahead::update`] returns a
+/// pair of updates so [`apply_updates`](crate::Optimizable::apply_updates) can update both sets together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LookaheadParameters<P: Parameter, S: Parameterized<P>> {
+    /// Fast parameters, at which gradients are computed.
+    fast: S,
 
-        /// Slow parameters, which are used for evaluation and inference.
-        slow: S,
-    }
+    /// Slow parameters, which are used for evaluation and inference.
+    slow: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> LookaheadParameters<P, S> {
+impl<P: Parameter, S: Parameterized<P>> LookaheadParameters<P, S> {
     /// Pairs the supplied `fast` and `slow` parameters. Use [`Self::synchronized`] to start both sets from the same
     /// values.
     #[inline]
@@ -72,20 +73,19 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
     }
 }
 
-parameterized_state! {
-    /// Tracks the fast optimizer state `I` and the number of steps since [`Lookahead`] last synchronized the
-    /// parameters. Paths in `I` start with `$.fast_state`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct LookaheadState<P, I> with family LookaheadStateFamily {
-        /// State of the fast optimizer.
-        fast_state: I,
+/// Tracks the fast optimizer state `I` and the number of steps since [`Lookahead`] last synchronized the
+/// parameters. Paths in `I` start with `$.fast_state`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct LookaheadState<P: Parameter, I: Parameterized<P>> {
+    /// State of the fast optimizer.
+    fast_state: I,
 
-        /// Number of fast steps since the last synchronization as a rank-0 `i32` array.
-        steps_since_synchronization: P,
-    }
+    /// Number of fast steps since the last synchronization as a rank-0 `i32` array.
+    steps_since_synchronization: P,
 }
 
-impl<P: Parameter, I> LookaheadState<P, I> {
+impl<P: Parameter, I: Parameterized<P>> LookaheadState<P, I> {
     /// Returns the state of the fast optimizer.
     #[inline]
     pub fn fast_state(&self) -> &I {

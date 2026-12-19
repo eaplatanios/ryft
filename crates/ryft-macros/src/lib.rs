@@ -99,7 +99,10 @@ pub fn derive_parameter(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameter_impl(input)
 }
 
-/// Generates a [`Parameterized`] implementation for the container this macro is applied on.
+/// Implements `Parameterized<P>` for a struct or enum with one leaf type `P: Parameter`.
+///
+/// To traverse a generic field of type `S`, declare `S: Parameterized<P>` inline or in a `where` clause. Mapping
+/// leaves to `T` then changes `S` to `S::To<T>`. The derive preserves fields independent of these types as metadata.
 #[proc_macro_derive(Parameterized, attributes(ryft))]
 pub fn derive_parameterized(input: TokenStream) -> TokenStream {
     ParameterizedCodeGenerator::generate_parameterized_impl(input)

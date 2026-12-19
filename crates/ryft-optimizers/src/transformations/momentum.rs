@@ -7,7 +7,6 @@ use std::marker::PhantomData;
 
 use ryft_core::{Add, DataType, Mul, Parameter, Parameterized};
 
-use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, OptimizerValueExtension, UpdateArguments, bias_corrected,
     bias_correction, filled_statistics, initial_count, statistic_data_type, statistic_type_for, update_moment,
@@ -16,17 +15,19 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-parameterized_state! {
-    /// Stores one running sum per parameter for [`Trace`]. For example, the accumulator for `$.weights` appears at
-    /// `$.trace.weights`.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct TraceState<P, S> with family TraceStateFamily and marker leaf {
-        /// Decaying sums with the same nesting and shapes as the parameters.
-        trace: S,
-    }
+/// Stores one running sum per parameter for [`Trace`]. For example, the accumulator for `$.weights` appears at
+/// `$.trace.weights`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct TraceState<P: Parameter, S: Parameterized<P>> {
+    /// Decaying sums with the same nesting and shapes as the parameters.
+    trace: S,
+
+    /// Associates the state with its leaf type without storing it.
+    leaf: PhantomData<fn() -> P>,
 }
 
-impl<P: Parameter, S> TraceState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> TraceState<P, S> {
     /// Returns the running sums, initially zero. With Nesterov momentum these sums differ from the updates sent to the
     /// next stage.
     #[inline]
@@ -152,20 +153,19 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
     }
 }
 
-parameterized_state! {
-    /// Stores the uncorrected moving averages for [`Ema`] and the number of updates used to compute the bias
-    /// correction.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct EmaState<P, S> with family EmaStateFamily {
-        /// Number of completed updates as a rank-0 `i32` array.
-        count: P,
+/// Stores the uncorrected moving averages for [`Ema`] and the number of updates used to compute the bias
+/// correction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
+#[ryft(crate = "ryft_core")]
+pub struct EmaState<P: Parameter, S: Parameterized<P>> {
+    /// Number of completed updates as a rank-0 `i32` array.
+    count: P,
 
-        /// Moving averages with the same nesting and shapes as the parameters.
-        ema: S,
-    }
+    /// Moving averages with the same nesting and shapes as the parameters.
+    ema: S,
 }
 
-impl<P: Parameter, S> EmaState<P, S> {
+impl<P: Parameter, S: Parameterized<P>> EmaState<P, S> {
     /// Returns the number of completed updates as a rank-0 `i32` array. The count starts at zero and saturates at
     /// `i32::MAX`.
     #[inline]
