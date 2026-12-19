@@ -66,6 +66,9 @@ pub use local::LocalFileSystem;
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
+/// Suffix reserved for the stable lock file of a local conditional write.
+pub(crate) const LOCK_SUFFIX: &str = ".ryft-lock";
+
 /// Suffix reserved for the file a local conditional write stages next to the published record.
 pub(crate) const PENDING_SUFFIX: &str = ".ryft-pending";
 
@@ -290,8 +293,9 @@ pub trait FileSystem: Debug + Send + Sync {
 
     /// Atomically publishes a small metadata file if its current bytes equal `expected`. Pass [`None`] to require
     /// that the file does not exist. Competing writers must all use this function to publish a new generation.
-    /// [`LocalFileSystem`] reserves the sibling path formed by appending `.ryft-pending` to the file name. The next
-    /// writer can remove a regular file left at that path after an interruption.
+    /// [`LocalFileSystem`] reserves sibling names ending in `.ryft-lock` and `.ryft-pending`. Each writer locks
+    /// the same empty, writable file and can reclaim an interrupted staging file. Leave the lock file in place
+    /// for the lifetime of the record, including between updates.
     ///
     /// # Errors
     ///

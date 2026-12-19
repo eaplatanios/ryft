@@ -408,12 +408,20 @@ unique name for the storage root, excluding any key prefix. Include the endpoint
 compares identifiers literally. Without a shared handle or matching identifiers, it cannot detect a destination nested
 inside the source across clients.
 
-Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local lock or with a
-conditional object-store update. Local replacement reserves names ending in `.ryft-pending`. A later writer removes any
-leftover staging file under the same lock. If another editor publishes first, the stale edit fails. One grouped read
-uses one generation throughout. Separate calls can see different generations. Use Ryft's loading functions or
-`PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original `state` directory
-under the checkpoint root can still hold the previous values.
+Sessions need conditional writes. In-place edits switch `_CHECKPOINT_METADATA` under an exclusive local file lock or
+with a conditional object-store update. If another editor publishes first, the stale edit fails.
+
+On local and shared mounts, each writer needs permission to create and reopen a writable sibling ending in
+`.ryft-lock`. The mount must support atomic replacement and honor exclusive file locks across all writers. Stop
+writers using the older directory-lock protocol before upgrading. The two protocols cannot coordinate with each other.
+
+Closing the handle or exiting the process releases the lock. Leave the empty lock file in place between writes so
+all writers lock the same file. A later writer can reclaim a partial `.ryft-pending` file under that lock. Ryft
+reserves both suffixes for checkpoint storage. Removing the checkpoint also removes its lock files.
+
+One grouped read uses one generation throughout. Separate calls can see different generations. Use Ryft's loading
+functions or `PersistedCheckpointMetadata::entry_directory` to locate the active files. After an edit, the original
+`state` directory under the checkpoint root can still hold the previous values.
 
 Old generations and failed edits can occupy as much space as a full checkpoint each. Stop editors and wait for
 independent readers before calling `context.cleanup_generations(&path)?`. For a managed step, call

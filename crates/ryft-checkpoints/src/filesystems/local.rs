@@ -2,11 +2,14 @@
 //! into a temporary directory and publishes the completed checkpoint with one atomic rename. Other processes can fill
 //! disjoint regions of the same file through [`FileSystem::shared_writer`].
 //!
-//! To edit a published checkpoint, [`FileSystem::compare_and_swap`] locks the containing directory while it checks
-//! and replaces the metadata file. This requires a file system that supports exclusive directory locks and atomic
-//! file replacement. The platform must allow opening a directory for reading and locking that handle exclusively.
-//! Readers can open the old or new file throughout the update. The writer reserves the sibling name ending in
-//! `.ryft-pending` and removes a partial staging file left there by an interrupted writer.
+//! To edit a published checkpoint, [`FileSystem::compare_and_swap`] opens a writable sibling with the suffix
+//! `.ryft-lock` and holds an exclusive file lock across comparison and atomic replacement. Readers can open the old
+//! or new file throughout the update. All writers must use this protocol on a file system that honors exclusive
+//! locks across writers and supports atomic file replacement.
+//!
+//! Closing the handle releases the lock, including on process exit. The empty file stays in place so waiting writers
+//! and newcomers always lock the same file. A writer can remove a partial staging file left by an interrupted writer
+//! at the sibling name ending in `.ryft-pending`.
 //!
 //! [`FileSystem::read_ranges_into`] opens the file once and checks its size once, even when the requested rows are
 //! separated by gaps. Each read goes directly into its part of the destination buffer.
@@ -31,8 +34,8 @@ use std::path::{Path, absolute};
 use std::os::fd::AsRawFd;
 
 use crate::filesystems::{
-    DirectoryEntry, FileSystem, FileWriter, LOCAL_FILE_SYSTEM, ListingMode, PENDING_SUFFIX, SeekableFileWriter,
-    StorageLocation, buffer_range, read_buffer, read_ranges, validate_range,
+    DirectoryEntry, FileSystem, FileWriter, LOCAL_FILE_SYSTEM, LOCK_SUFFIX, ListingMode, PENDING_SUFFIX,
+    SeekableFileWriter, StorageLocation, buffer_range, read_buffer, read_ranges, validate_range,
 };
 use crate::memory::Budget;
 use crate::statistics::StatisticsReservation;
@@ -223,11 +226,16 @@ impl FileSystem for LocalFileSystem {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<(), CheckpointError> {
-        // A lock on the file itself would stay with the old inode after replacement. The directory is stable even
-        // when the first writer has yet to create the file.
-        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let directory = File::open(parent).map_err(|error| directory_lock_error(parent, error))?;
-        directory.lock().map_err(|error| directory_lock_error(parent, error))?;
+        if let Some(name) = path.file_name()
+            && is_reserved_sibling(&name.to_string_lossy())
+        {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("`{}` is reserved for local conditional writes", path.display()),
+            });
+        }
+
+        // Keep the handle open through comparison, replacement and any cleanup on failure.
+        let _lock = lock_record(path)?;
 
         let matches = match (fs::symlink_metadata(path), expected) {
             (Ok(metadata), Some(bytes)) => {
@@ -369,11 +377,39 @@ fn seek_range(path: &Path, file: &mut File, size: u64, range: Range<u64>) -> Res
     Ok(())
 }
 
-/// Identifies the directory lock required for conditional writes. A permission error alone does not establish
-/// whether the file system supports locking.
-fn directory_lock_error(parent: &Path, error: Error) -> CheckpointError {
-    let path = parent.display().to_string();
-    let message = format!("conditional writes require an exclusive directory lock: {error}");
+/// Rejects colliding names even on file systems that ignore ASCII case.
+pub(crate) fn is_reserved_sibling(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(LOCK_SUFFIX) || name.ends_with(PENDING_SUFFIX)
+}
+
+/// Locks a stable sibling because replacing the record would leave an existing lock on the old file.
+/// Some shared mounts require write access for an exclusive lock.
+fn lock_record(path: &Path) -> Result<File, CheckpointError> {
+    let mut sibling = path.to_path_buf();
+    sibling.as_mut_os_string().push(LOCK_SUFFIX);
+    let file = match File::create_new(&sibling) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&sibling).map_err(|error| lock_error(&sibling, error))?;
+            if !metadata.is_file() || metadata.len() != 0 {
+                return Err(CheckpointError::InvalidFile {
+                    path: sibling.display().to_string(),
+                    message: "a conditional write lock must be an empty regular file".to_string(),
+                });
+            }
+            File::options().write(true).open(&sibling).map_err(|error| lock_error(&sibling, error))?
+        }
+        Err(error) => return Err(lock_error(&sibling, error)),
+    };
+    file.lock().map_err(|error| lock_error(&sibling, error))?;
+    Ok(file)
+}
+
+/// Distinguishes unavailable locking from permission and other storage errors.
+fn lock_error(sibling: &Path, error: Error) -> CheckpointError {
+    let path = sibling.display().to_string();
+    let message = format!("conditional writes require an exclusive file lock: {error}");
     if error.kind() == ErrorKind::Unsupported {
         CheckpointError::Unsupported { path, message }
     } else {
@@ -408,6 +444,11 @@ fn synchronize(file: &File) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::TryLockError;
+    use std::process::{self, Command};
+    use std::sync::Barrier;
+    use std::{env, thread};
+
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -670,7 +711,7 @@ mod tests {
         let root = CheckpointPath::local(directory.path());
         let record = root.join("record");
         check_file_system_compare_and_swap(&record);
-        assert_eq!(root.list(), Ok(vec!["record".to_string()]));
+        assert_eq!(root.list(), Ok(vec!["record".to_string(), "record.ryft-lock".to_string()]));
 
         // The staging name belongs to an unrelated entry. Neither a failed update nor cleanup may touch it.
         let sibling = root.join("record.ryft-pending");
@@ -684,6 +725,106 @@ mod tests {
         assert_eq!(record.read(), Ok(current));
         assert_eq!(sibling.list(), Ok(vec!["data".to_string()]));
         assert_eq!(sibling.join("data").read(), Ok(b"untouched".to_vec()));
+    }
+
+    #[test]
+    fn test_local_file_system_compare_and_swap_first_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let ready = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let writers = [b"first", b"other"].map(|bytes| {
+                let ready = &ready;
+                let record = &record;
+                scope.spawn(move || {
+                    ready.wait();
+                    record.compare_and_swap(None, bytes)
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+
+        let conflict = Err(CheckpointError::Conflict { path: record.to_string() });
+        match record.read().unwrap().as_slice() {
+            b"first" => assert_eq!(results, [Ok(()), conflict]),
+            b"other" => assert_eq!(results, [conflict, Ok(())]),
+            bytes => panic!("unexpected published bytes {bytes:?}"),
+        }
+        assert_eq!(root.join("record.ryft-lock").size(), Ok(0));
+        assert_eq!(root.join("record.ryft-pending").exists(), Ok(false));
+    }
+
+    #[test]
+    fn test_local_file_system_compare_and_swap_reserved_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        for name in ["record.ryft-lock", "record.RYFT-LOCK", "record.ryft-pending"] {
+            let path = root.join(name);
+            assert_eq!(
+                path.compare_and_swap(None, b"other"),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!("`{path}` is reserved for local conditional writes"),
+                })
+            );
+        }
+        assert_eq!(root.list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_local_file_system_compare_and_swap_lock_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let lock = root.join("record.ryft-lock");
+        let pending = root.join("record.ryft-pending");
+        record.write(b"old").unwrap();
+        pending.write(b"partial").unwrap();
+        lock.write(b"unrelated").unwrap();
+        assert_eq!(
+            record.compare_and_swap(Some(b"old"), b"new"),
+            Err(CheckpointError::InvalidFile {
+                path: lock.to_string(),
+                message: "a conditional write lock must be an empty regular file".to_string(),
+            })
+        );
+        assert_eq!(lock.read(), Ok(b"unrelated".to_vec()));
+        assert_eq!(record.read(), Ok(b"old".to_vec()));
+        assert_eq!(pending.read(), Ok(b"partial".to_vec()));
+
+        lock.remove().unwrap();
+        lock.create_directory().unwrap();
+        assert!(matches!(
+            record.compare_and_swap(Some(b"old"), b"new"),
+            Err(CheckpointError::InvalidFile { path, .. } | CheckpointError::Io { path, .. })
+                if path == lock.to_string(),
+        ));
+        assert_eq!(lock.is_directory(), Ok(true));
+        assert_eq!(record.read(), Ok(b"old".to_vec()));
+        assert_eq!(pending.read(), Ok(b"partial".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_compare_and_swap_lock_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let lock = root.join("record.ryft-lock");
+        let other = root.join("other");
+        other.write(&[]).unwrap();
+        symlink(other.path(), lock.path()).unwrap();
+
+        assert_eq!(
+            record.compare_and_swap(None, b"first"),
+            Err(CheckpointError::InvalidFile {
+                path: lock.to_string(),
+                message: "a conditional write lock must be an empty regular file".to_string(),
+            })
+        );
+        assert_eq!(record.exists(), Ok(false));
+        assert_eq!(fs::read_link(lock.path()).unwrap(), other.path());
+        assert_eq!(other.read(), Ok(Vec::new()));
     }
 
     #[test]
@@ -763,23 +904,63 @@ mod tests {
     }
 
     #[test]
-    fn test_directory_lock_error() {
-        let parent = Path::new("run");
+    fn test_lock_record_process_exit() {
+        const CHILD_ROOT: &str = "RYFT_CHECKPOINT_TEST_LOCK_ROOT";
+        if let Some(path) = env::var_os(CHILD_ROOT) {
+            let root = CheckpointPath::local(path);
+            let sibling = File::options().write(true).open(root.join("record.ryft-lock").path()).unwrap();
+            assert!(matches!(sibling.try_lock(), Err(TryLockError::WouldBlock)));
+
+            // Exit without dropping the second lock or publishing the partial write.
+            let _lock = lock_record(root.join("other").path()).unwrap();
+            root.join("other.ryft-pending").write(b"partial").unwrap();
+            process::exit(0);
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::local(directory.path());
+        let record = root.join("record");
+        let other = root.join("other");
+        // Keep a handle to the original lock across both publication and replacement.
+        let lock = lock_record(record.path()).unwrap();
+        lock.unlock().unwrap();
+        assert_eq!(record.compare_and_swap(None, b"one"), Ok(()));
+        assert_eq!(record.compare_and_swap(Some(b"one"), b"two"), Ok(()));
+        lock.try_lock().unwrap();
+
+        // The child opens the current sibling name and must contend with the original handle.
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "filesystems::local::tests::test_lock_record_process_exit"])
+            .env(CHILD_ROOT, directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(root.join("other.ryft-pending").read(), Ok(b"partial".to_vec()));
+        assert_eq!(other.compare_and_swap(None, b"first"), Ok(()));
+        assert_eq!(root.join("other.ryft-pending").exists(), Ok(false));
+
+        assert_eq!(record.read(), Ok(b"two".to_vec()));
+        assert_eq!(other.read(), Ok(b"first".to_vec()));
+    }
+
+    #[test]
+    fn test_lock_error() {
+        let sibling = Path::new("run.ryft-lock");
         let error = Error::new(ErrorKind::Unsupported, "unsupported operation");
         assert_eq!(
-            directory_lock_error(parent, error),
+            lock_error(sibling, error),
             CheckpointError::Unsupported {
-                path: "run".to_string(),
-                message: "conditional writes require an exclusive directory lock: unsupported operation".to_string(),
+                path: "run.ryft-lock".to_string(),
+                message: "conditional writes require an exclusive file lock: unsupported operation".to_string(),
             },
         );
 
         let error = Error::new(ErrorKind::PermissionDenied, "access denied");
         assert_eq!(
-            directory_lock_error(parent, error),
+            lock_error(sibling, error),
             CheckpointError::Io {
-                path: "run".to_string(),
-                message: "conditional writes require an exclusive directory lock: access denied".to_string(),
+                path: "run.ryft-lock".to_string(),
+                message: "conditional writes require an exclusive file lock: access denied".to_string(),
             },
         );
     }

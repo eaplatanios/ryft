@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{ParameterPath, Parameterized};
 
-use crate::filesystems::PENDING_SUFFIX;
+use crate::filesystems::{LOCK_SUFFIX, PENDING_SUFFIX};
 use crate::generations::{cleanup, publish};
 use crate::manifests::sha256_hex;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
@@ -76,7 +76,8 @@ impl<H> Context<H> {
 
     /// Removes only the staging files for `attempt_id`. Stop that attempt's writers first. Other attempts at
     /// `path` may remain active. If setup stopped before the attempt marker was published, cleanup accepts only
-    /// an empty staging directory or the unfinished marker for this attempt.
+    /// an empty staging directory, an empty claim lock file and an optional unfinished marker for this attempt.
+    /// An unfinished marker without a lock is also valid for attempts started by older writers.
     ///
     /// # Errors
     ///
@@ -748,7 +749,7 @@ fn session_path(destination: &CheckpointPath, attempt_id: &str) -> Result<(Strin
     Ok((id, staging))
 }
 
-/// Removes a stopped attempt. Until the claim completes, only the unfinished marker can belong to this attempt.
+/// Removes a stopped attempt. Before the claim completes, only the lock and unfinished marker can exist.
 fn remove_staging(staging: &CheckpointPath, id: &str) -> Result<(), CheckpointError> {
     let filesystem = staging.filesystem();
     if !staging.exists()? {
@@ -762,11 +763,24 @@ fn remove_staging(staging: &CheckpointPath, id: &str) -> Result<(), CheckpointEr
     } else if marker.exists()? {
         !filesystem.is_symlink(marker.path())? && marker.read()? == id.as_bytes()
     } else {
-        match staging.entries()?.as_slice() {
+        // Listings are sorted. The optional lock sorts before the pending marker.
+        let entries = staging.entries()?;
+        let remaining = match entries.as_slice() {
+            [lock, rest @ ..]
+                if lock.name() == format!("attempt{LOCK_SUFFIX}")
+                    && lock.size() == Some(0)
+                    && !filesystem.is_symlink(staging.join(lock.name()).path())? =>
+            {
+                rest
+            }
+            entries => entries,
+        };
+        match remaining {
             [] => true,
             [entry] if entry.name() == format!("attempt{PENDING_SUFFIX}") => {
                 let pending = staging.join(entry.name());
                 !filesystem.is_symlink(pending.path())?
+                    && !pending.is_directory()?
                     && pending.size()? <= id.len() as u64
                     && id.as_bytes().starts_with(&pending.read()?)
             }
@@ -1110,6 +1124,68 @@ mod tests {
     }
 
     #[test]
+    fn test_context_cleanup_session_claim_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(root.path().join("1"));
+        let context = Context::without_handler();
+        let (id, staging) = session_path(&path, "first").unwrap();
+        let lock = staging.join("attempt.ryft-lock");
+        let pending = staging.join("attempt.ryft-pending");
+        let invalid = Err(CheckpointError::InvalidArgument {
+            message: format!("the directory `{staging}` does not belong to this attempt"),
+        });
+
+        // A stopped writer can leave only its lock, or the lock and part of the claim.
+        staging.create_directory().unwrap();
+        lock.write(&[]).unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), Ok(()));
+        assert_eq!(staging.exists(), Ok(false));
+
+        staging.create_directory().unwrap();
+        lock.write(&[]).unwrap();
+        pending.write(&id.as_bytes()[..8]).unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), Ok(()));
+        assert_eq!(staging.exists(), Ok(false));
+
+        // The lock alone cannot establish ownership of arbitrary staging data.
+        staging.create_directory().unwrap();
+        lock.write(&[]).unwrap();
+        pending.write(b"wrong").unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), invalid);
+        assert_eq!(pending.read(), Ok(b"wrong".to_vec()));
+        pending.remove().unwrap();
+        lock.write(b"keep").unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), invalid);
+        assert_eq!(lock.read(), Ok(b"keep".to_vec()));
+        lock.remove().unwrap();
+        lock.create_directory().unwrap();
+        assert_eq!(context.cleanup_session(&path, "first"), invalid);
+        assert_eq!(lock.is_directory(), Ok(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_context_cleanup_session_claim_lock_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(root.path().join("1"));
+        let context = Context::without_handler();
+        let (_, staging) = session_path(&path, "first").unwrap();
+        staging.create_directory().unwrap();
+        let lock = staging.join("attempt.ryft-lock");
+        let other = CheckpointPath::local(root.path().join("other"));
+        other.write(&[]).unwrap();
+        symlink(other.path(), lock.path()).unwrap();
+        assert_eq!(
+            context.cleanup_session(&path, "first"),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("the directory `{staging}` does not belong to this attempt"),
+            })
+        );
+        assert_eq!(lock.exists(), Ok(true));
+        assert_eq!(other.exists(), Ok(true));
+    }
+
+    #[test]
     fn test_context_cleanup_session_interrupted_removal() {
         let root = tempfile::tempdir().unwrap();
         let path = CheckpointPath::local(root.path().join("1"));
@@ -1122,6 +1198,7 @@ mod tests {
 
         // Stop all writers before interrupting cleanup partway through removing the data directory.
         drop(session);
+
         let filesystem = Arc::new(RecordingFileSystem::default().with_interrupted_removal("data"));
         let interrupted = CheckpointPath::new(filesystem, path.path());
         assert_eq!(

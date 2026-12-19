@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::filesystems::PENDING_SUFFIX;
+use crate::filesystems::local::is_reserved_sibling;
 use crate::generations::GENERATIONS;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, is_child_name};
@@ -133,9 +133,9 @@ impl SaveOptions {
 ///
 /// [`Context::save_checkpointables`] validates names before writing. Each name must be one non-empty path component
 /// other than `.` or `..`. Slashes, backslashes, NUL and the reserved names [`CHECKPOINT_METADATA_FILE_NAME`],
-/// [`COMMIT_SUCCESS_FILE_NAME`], `_ryft_generations` and names ending in `.ryft-pending` are invalid. Reserved names
-/// ignore ASCII case. Names must also be unique after lowercasing, so `Config` and `config` cannot collide when moving
-/// a checkpoint between file systems.
+/// [`COMMIT_SUCCESS_FILE_NAME`], `_ryft_generations` and names ending in `.ryft-lock` or `.ryft-pending` are invalid.
+/// Reserved names ignore ASCII case. Names must also be unique after lowercasing, so `Config` and `config` cannot
+/// collide when moving a checkpoint between file systems.
 #[derive(Default)]
 pub struct Checkpointables<'o> {
     /// Names paired with their values and savers in the order in which handlers run.
@@ -715,7 +715,7 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
         });
     }
 
-    if name.to_ascii_lowercase().ends_with(PENDING_SUFFIX)
+    if is_reserved_sibling(name)
         || [CHECKPOINT_METADATA_FILE_NAME, COMMIT_SUCCESS_FILE_NAME, GENERATIONS]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -1583,12 +1583,16 @@ mod tests {
     #[test]
     fn test_validate_checkpointable_name() {
         assert_eq!(validate_checkpointable_name("weights.pending"), Ok(()));
-        let name = "_checkpoint_metadata.RYFT-PENDING";
-        assert_eq!(
-            validate_checkpointable_name(name),
-            Err(CheckpointError::InvalidArgument {
-                message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
-            }),
-        );
+        assert_eq!(validate_checkpointable_name("weights.lock"), Ok(()));
+        for name in ["_checkpoint_metadata.RYFT-PENDING", "state.ryft-lock", "_checkpoint_metadata.Ryft-Lock"] {
+            assert_eq!(
+                validate_checkpointable_name(name),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "`{name}` is a reserved file name of checkpoints and cannot name a checkpointable",
+                    ),
+                }),
+            );
+        }
     }
 }
