@@ -48,8 +48,8 @@ where
     session.compile_staged_function(staged)
 }
 
-/// Returns whether the program that XLA optimized contains an all-reduce,
-/// the collective that sums the values of several devices.
+/// Looks for the name `all-reduce` in the optimized program's bytes. This
+/// quick check neither parses the program nor counts its collectives.
 fn has_all_reduce(function: &Compiled) -> Result<bool, Error> {
     let optimized = function.executable().compiled_program().optimized()?;
     let opcode = b"all-reduce";

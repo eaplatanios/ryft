@@ -3,11 +3,15 @@ built-in rules:
   abs = [2.0, 0.0, 3.0]
   StableHLO operations: ["multiply", "constant", "reduce"]
   energy = [13.0]
+  StableHLO operations: ["multiply", "constant", "reduce", "constant", "divide"]
+  mean square = [4.3333335]
 custom rules:
   StableHLO operations: ["negate", "maximum"]
   abs = [2.0, 0.0, 3.0]
   StableHLO operations: ["dot_general"]
   energy = [13.0]
+  StableHLO operations: ["multiply", "constant", "reduce", "constant", "divide"]
+  mean square = [4.3333335]
 custom rules, rank-2 input:
   StableHLO operations: ["multiply", "constant", "reduce"]
   energies = [5.0, 4.0, 13.0]

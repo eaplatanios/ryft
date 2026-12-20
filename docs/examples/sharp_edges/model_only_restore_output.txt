@@ -1,0 +1,2 @@
+point only:    point = [0.5823, 1.5641]
+uninterrupted: point = [0.5803, 1.5610]

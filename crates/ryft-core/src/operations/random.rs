@@ -871,6 +871,7 @@ pub enum CategoricalSamplingMode {
 /// array operations, so the distributions inherit their transform rules from those operations. The recipes are:
 ///
 ///   - [`split_rng_key`](Self::split_rng_key) draws one `u64` key per fresh state and pairs it with a zero counter.
+///   - [`fold_in_rng_key`](Self::fold_in_rng_key) splits one fresh state after adding its data to the counter.
 ///   - [`random_uniform`](Self::random_uniform) draws 32-bit words for `f32` samples and 64-bit words for `f64`
 ///     samples, keeps their top 24 or 53 bits, and scales them by `2⁻²⁴` or `2⁻⁵³`. Narrower floating-point samples
 ///     use 32-bit words and an exactly representable grid computed in `f32` before conversion. Every grid excludes
@@ -925,6 +926,24 @@ pub trait Random<T = <Self as Capability>::Universe>: Capability + Sized {
     /// Returns a [`ProgramError`] if this value is not a generator state or if the context of the value fails to bind
     /// an operation.
     fn split_rng_key(&self, count: usize) -> Result<(Self, Vec<Self>), ProgramError>;
+
+    /// Derives a fresh state of the same algorithm from this generator state and `data` without advancing this state.
+    /// The result is the fresh state that [`Self::split_rng_key`] splits from a copy of this state whose counter is
+    /// advanced by `data` invocations, so distinct `data` values derive their keys from distinct invocations and the
+    /// resulting states are statistically independent of each other. The advanced counter wraps around within its low
+    /// `u64` word.
+    ///
+    /// The derived keys come from the invocations that draws from this state would otherwise use (e.g., for a ThreeFry
+    /// state, folding in `data` gives the state at index `data` of `split_rng_key(data + 1)`). Folding therefore
+    /// aliases with advancing, because folding `data` into a state whose counter is advanced by `n` invocations gives
+    /// the state that folding `data + n` into the original state gives. A state should thus either be folded or drawn
+    /// from (where splitting counts as drawing), as with a fresh state that is reserved for derivations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if this value is not a generator state or if the context of the value fails to bind
+    /// an operation.
+    fn fold_in_rng_key(&self, data: u32) -> Result<Self, ProgramError>;
 
     /// Draws uniformly distributed samples in `[0, 1)` of type `r#type`, returning the advanced state together with
     /// the samples. The samples have the shape, element data type, and memory space of `r#type`.
@@ -1013,6 +1032,25 @@ impl<
             .map(|index| Concatenate::concatenate([&keys.slice(&[index], &[index + 1], &[1])?, &zero_counter], 0))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((state, fresh_states))
+    }
+
+    fn fold_in_rng_key(&self, data: u32) -> Result<Self, ProgramError> {
+        let state_type = self.r#type();
+        RandomAlgorithm::from_state_type(&state_type)?;
+
+        // Both algorithms store the low word of the counter right after the key, so only that word changes.
+        let state_width = state_type.dimension(0).value().unwrap();
+        let counter = self.slice(&[1], &[2], &[1])?;
+        let counter = counter.add(&self.domain().fill(&counter.r#type(), f64::from(data))?)?;
+        let key = self.slice(&[0], &[1], &[1])?;
+        let state = if state_width > 2 {
+            Concatenate::concatenate([&key, &counter, &self.slice(&[2], &[state_width], &[1])?], 0)?
+        } else {
+            Concatenate::concatenate([&key, &counter], 0)?
+        };
+
+        let (_, mut fresh_states) = state.split_rng_key(1)?;
+        Ok(fresh_states.pop().unwrap())
     }
 
     fn random_uniform(&self, r#type: &ArrayType) -> Result<(Self, Self), ProgramError> {
@@ -2955,6 +2993,33 @@ mod tests {
     }
 
     #[test]
+    fn test_fold_in_rng_key() {
+        // Folding in data splits one fresh state at the counter advanced by that data, which is the fresh state at the
+        // same index of a larger split, and distinct data give distinct states.
+        let state = threefry_state(42, 7);
+        let (keys, _) = threefry_u64_words(42, 10, 1);
+        assert_eq!(state.fold_in_rng_key(3), Ok(threefry_state(keys[0], 0)));
+        assert_eq!(state.fold_in_rng_key(2).unwrap(), state.split_rng_key(3).unwrap().1[2]);
+        assert_ne!(state.fold_in_rng_key(0).unwrap(), state.fold_in_rng_key(1).unwrap());
+
+        // Philox counters wrap around within their low word and keep their high word, and folded states keep the memory
+        // space of the parent.
+        let (keys, _) = philox_u64_words(5, 7 << 64, 1);
+        assert_eq!(philox_state(5, (7 << 64) | u128::from(u64::MAX)).fold_in_rng_key(1), Ok(philox_state(keys[0], 0)));
+        let state_type = RandomAlgorithm::ThreeFry.state_type().with_memory(Memory::Host { pinned: true });
+        let parent = Array::from_elements(state_type.clone(), &[42u64, 7]).unwrap();
+        assert_eq!(parent.fold_in_rng_key(1).unwrap().r#type().memory(), state_type.memory());
+
+        // Values that are not states are rejected.
+        assert!(matches!(
+            Array::vector(vec![42u32, 7]).unwrap().fold_in_rng_key(1),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "random generator states must have type `u64[2]` (i.e., for `three_fry`) or \
+                               `u64[3]` (i.e., for `philox`) but got `u32[2]`",
+        ));
+    }
+
+    #[test]
     fn test_random_array_ir() {
         // Concrete array IR values generate bits and sample through their array members.
         let state = threefry_state(42, 7);
@@ -2970,6 +3035,7 @@ mod tests {
             array_ir.split_rng_key(2),
             Ok((ArrayIrValue::Array(next_state), keys.into_iter().map(ArrayIrValue::Array).collect())),
         );
+        assert_eq!(array_ir.fold_in_rng_key(3), Ok(ArrayIrValue::Array(state.fold_in_rng_key(3).unwrap())));
         let sample_type = ArrayType::new_static(DataType::F32, [3]);
         let (next_state, samples) = state.random_uniform(&sample_type).unwrap();
         assert_eq!(

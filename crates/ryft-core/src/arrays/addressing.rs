@@ -21,12 +21,16 @@ use crate::programs::{ProgramError, TypeError};
 /// [XLA's tiled layout semantics](https://openxla.org/xla/tiled_layout), including minor-to-major ordering, nested
 /// tiling, dimension combination, and tile padding semantics.
 ///
-/// The [`ArrayType`] is the sole stored source of truth. Construction validates its static shape, layout structure,
-/// non-aliasing storage, and checked storage span without caching parallel shape or layout metadata.
+/// Construction validates the [`ArrayType`]'s static shape, layout structure, non-aliasing storage, and storage span.
+/// It records whether the layout is dense row-major so that flat indexing can use the logical index directly.
 #[derive(Clone, Debug)]
 pub struct ArrayAddressing {
     /// Static [`ArrayType`] whose storage is addressed by this [`ArrayAddressing`].
     r#type: ArrayType,
+
+    /// Whether the logical row-major order coincides with dense physical storage. This is just caching this information
+    /// in order to improve performance for the most common case.
+    dense_row_major: bool,
 }
 
 impl ArrayAddressing {
@@ -57,14 +61,14 @@ impl ArrayAddressing {
             .into());
         }
 
-        let addressing = Self { r#type };
+        let mut addressing = Self { r#type, dense_row_major: false };
+        let logical_byte_len = addressing.logical_byte_len_checked()?;
 
-        // Validate the logical size.
-        addressing.logical_byte_len_checked()?;
-
-        // Validate the layout.
-        match addressing.r#type.layout() {
-            None => {}
+        // The descending permutation with no tiles already establishes the rank and validity of every axis.
+        // Other layouts require structural validation even when there are no payload bytes.
+        addressing.dense_row_major = match addressing.r#type.layout() {
+            None => true,
+            Some(Layout::Tiled(_)) if addressing.r#type.has_contiguous_row_major_layout() => true,
             Some(Layout::Tiled(layout)) => {
                 let rank = addressing.r#type.rank();
                 if layout.rank() != rank {
@@ -120,6 +124,8 @@ impl ArrayAddressing {
                     }
                     dimension_count = dimension_count - tile.dimensions().len() + 2 * sized_count;
                 }
+
+                logical_byte_len == 0
             }
             Some(Layout::Strided(layout)) => {
                 let rank = addressing.r#type.rank();
@@ -132,7 +138,17 @@ impl ArrayAddressing {
                     .into());
                 }
 
-                if addressing.element_count() != 0 && addressing.element_byte_width() != 0 {
+                // Exact row-major strides prove that elements cannot alias. For a non-empty payload, every stride
+                // product fits in the checked logical byte length.
+                let mut dense_stride = addressing.element_byte_width();
+                let dense_row_major = logical_byte_len == 0
+                    || layout.strides().iter().enumerate().rev().all(|(axis, &stride)| {
+                        let matches = stride >= 0 && stride.unsigned_abs() == dense_stride;
+                        dense_stride *= addressing.dimension(axis);
+                        matches
+                    });
+
+                if !dense_row_major {
                     let mut axes = layout
                         .strides()
                         .iter()
@@ -165,11 +181,15 @@ impl ArrayAddressing {
                             })?;
                     }
                 }
-            }
-        }
 
-        // Validate the physical size.
-        addressing.storage_byte_len_checked()?;
+                dense_row_major
+            }
+        };
+
+        // Only layouts with holes or padding can require more storage than the checked logical byte length.
+        if !addressing.is_dense_row_major() {
+            addressing.storage_byte_len_checked()?;
+        }
 
         Ok(addressing)
     }
@@ -178,6 +198,16 @@ impl ArrayAddressing {
     #[inline]
     pub fn r#type(&self) -> &ArrayType {
         &self.r#type
+    }
+
+    /// Returns `true` when the flat logical row-major element order coincides with dense, gap-free physical storage for
+    /// this [`ArrayAddressing`] instance. This holds for arrays without an explicit [`Layout`], for [`Layout::Strided`]
+    /// layouts whose strides equal the dense row-major byte strides, for [`Layout::Tiled`] layouts with a descending
+    /// minor-to-major permutation and no tiles, and trivially for arrays without payload bytes. Callers can use this
+    /// function to replace per-element addressing with bulk byte ranges and copies.
+    #[inline]
+    pub fn is_dense_row_major(&self) -> bool {
+        self.dense_row_major
     }
 
     /// Returns the number of bytes used by each logical element. Every [`DataType`] occupies a whole number of bytes:
@@ -267,13 +297,20 @@ impl ArrayAddressing {
     }
 
     /// Maps a prevalidated flat logical row-major index to its physical byte range.
+    #[inline]
     pub fn byte_range_for_flat_index(&self, index: usize) -> Range<usize> {
         debug_assert!(index < self.element_count());
-        let start = self.byte_offset_unchecked(|axis| {
+
+        if self.is_dense_row_major() {
+            let width = self.element_byte_width();
+            let start = index * width;
+            return start..start + width;
+        }
+
+        self.byte_range_with_coordinates(|axis| {
             let inner = (axis + 1..self.r#type.rank()).fold(1usize, |stride, axis| stride * self.dimension(axis));
             (index / inner) % self.dimension(axis)
-        });
-        start..start + self.element_byte_width()
+        })
     }
 
     /// Maps a contiguous flat logical element index range to its corresponding physical byte range. This operation
@@ -399,36 +436,6 @@ impl ArrayAddressing {
             pending: None,
             exhausted: false,
         })
-    }
-
-    /// Returns `true` when the flat logical row-major element order coincides with dense, gap-free physical storage for
-    /// this [`ArrayAddressing`] instance. This holds for arrays without an explicit [`Layout`], for [`Layout::Strided`]
-    /// layouts whose strides equal the dense row-major byte strides, for [`Layout::Tiled`] layouts with a descending
-    /// minor-to-major permutation and no tiles, and trivially for arrays without payload bytes. Callers can use this
-    /// function to replace per-element addressing with bulk byte ranges and copies.
-    pub fn is_dense_row_major(&self) -> bool {
-        if self.element_count() == 0 || self.element_byte_width() == 0 {
-            return true;
-        }
-        match self.r#type.layout() {
-            None => true,
-            Some(Layout::Strided(layout)) => {
-                // Every dimension is positive here, so the accumulated dense stride stays within the validated
-                // logical byte length and cannot overflow.
-                let mut dense_stride = self.element_byte_width();
-                for axis in (0..self.r#type.rank()).rev() {
-                    let stride = layout.strides()[axis];
-                    if stride < 0 || stride.unsigned_abs() != dense_stride {
-                        return false;
-                    }
-                    dense_stride *= self.dimension(axis);
-                }
-                true
-            }
-            Some(Layout::Tiled(layout)) => {
-                layout.tiles().is_empty() && layout.minor_to_major().iter().rev().copied().eq(0..self.r#type.rank())
-            }
-        }
     }
 
     /// Validates that `bytes` is a complete physical storage buffer for this [`ArrayAddressing`] instance's
@@ -602,11 +609,7 @@ impl ArrayAddressing {
     /// Returns the checked physical storage byte length.
     fn storage_byte_len_checked(&self) -> Result<usize, ProgramError> {
         let element_byte_width = self.element_byte_width();
-        if self.element_count() == 0 || element_byte_width == 0 {
-            return Ok(0);
-        }
-        match self.r#type.layout() {
-            None => self.logical_byte_len_checked(),
+        match self.r#type.layout().filter(|_| !self.is_dense_row_major()) {
             Some(Layout::Strided(layout)) => {
                 let span = layout.strides().iter().enumerate().try_fold(0usize, |span, (axis, stride)| {
                     (self.dimension(axis) - 1)
@@ -627,7 +630,7 @@ impl ArrayAddressing {
                     .into()
                 })
             }
-            Some(Layout::Tiled(layout)) => {
+            Some(Layout::Tiled(layout)) if !layout.tiles().is_empty() => {
                 let level = layout.tiles().len();
                 let dimension_count = self.tiled_dimension_count(layout, level);
                 let padded_element_count = (0..dimension_count).try_fold(1usize, |count, position| {
@@ -640,6 +643,10 @@ impl ArrayAddressing {
                     ))
                     .into()
                 })
+            }
+            _ => {
+                // A permutation without tiles changes the element order but leaves the storage size unchanged.
+                self.logical_byte_len_checked()
             }
         }
     }
@@ -1249,6 +1256,7 @@ mod tests {
         assert_eq!(negative.byte_range(&[0, 2]), Ok(24..28));
         assert_eq!(negative.byte_range(&[1, 0]), Ok(0..4));
         assert_eq!(negative.byte_range(&[1, 2]), Ok(8..12));
+        assert_eq!(negative.byte_range_for_flat_index(3), 0..4);
 
         // Permuted byte strides make the first logical axis physically minor.
         let permuted =
@@ -1261,10 +1269,18 @@ mod tests {
         let dense =
             ArrayAddressing::new(r#type.clone().with_layout(Layout::Strided(StridedLayout::new(vec![12, 4])))).unwrap();
         assert!(dense.is_dense_row_major());
+        assert_eq!(dense.byte_range_for_flat_index(3), 12..16);
         assert_eq!(dense.range(0..6), Ok(ArrayIndexRange { elements: 0..6, bytes: 0..24 }));
         assert!(!positive.is_dense_row_major());
         assert!(!negative.is_dense_row_major());
         assert!(!permuted.is_dense_row_major());
+
+        // Empty arrays are dense even when the strides for a non-empty suffix would overflow.
+        let empty = ArrayType::new_static(DataType::F32, [0, usize::MAX])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![0, 4])));
+        let empty = ArrayAddressing::new(empty).unwrap();
+        assert!(empty.is_dense_row_major());
+        assert_eq!(empty.storage_byte_len(), 0);
 
         // Storage validation covers the physical span, so the hole between rows must be present and zero,
         // while element bytes may hold any valid encoding.
@@ -1327,12 +1343,15 @@ mod tests {
         assert_eq!(permuted.byte_range(&[0, 1]), Ok(12..16));
         assert_eq!(permuted.byte_range(&[1, 0]), Ok(4..8));
         assert_eq!(permuted.byte_range(&[2, 4]), Ok(56..60));
+        assert_eq!(permuted.byte_range_for_flat_index(5), 4..8);
         assert!(!permuted.is_dense_row_major());
+
         let row_major = ArrayAddressing::new(
             matrix_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], Vec::new()))),
         )
         .unwrap();
         assert!(row_major.is_dense_row_major());
+        assert_eq!(row_major.byte_range_for_flat_index(5), 20..24);
         assert_eq!(row_major.range(0..15), Ok(ArrayIndexRange { elements: 0..15, bytes: 0..60 }));
 
         // A 2-by-2 tile pads the physical shape to 4-by-6 and follows XLA's tile-major, then within-tile order.
@@ -1343,11 +1362,13 @@ mod tests {
         .unwrap();
         assert_eq!(tiled.logical_byte_len(), 60);
         assert_eq!(tiled.storage_byte_len(), 96);
+        assert!(!tiled.is_dense_row_major());
         assert_eq!(tiled.byte_range(&[0, 0]), Ok(0..4));
         assert_eq!(tiled.byte_range(&[1, 0]), Ok(8..12));
         assert_eq!(tiled.byte_range(&[0, 2]), Ok(16..20));
         assert_eq!(tiled.byte_range(&[2, 3]), Ok(68..72));
         assert_eq!(tiled.byte_range(&[2, 4]), Ok(80..84));
+        assert_eq!(tiled.byte_range_for_flat_index(13), 68..72);
 
         // Tile padding is part of the physical span and must be zero, while the padded logical elements may hold any
         // valid encoding.
@@ -1407,6 +1428,19 @@ mod tests {
         assert_eq!(combined.storage_byte_len(), 12_432);
         assert_eq!(combined.byte_range(&[1, 0, 0, 0, 0]), Ok(6216..6217));
 
+        // Zero-width elements occupy no physical bytes, but the layout must still be well-formed.
+        let zero = matrix_type.clone().with_data_type(DataType::Zero);
+        let addressing =
+            ArrayAddressing::new(zero.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new()))))
+                .unwrap();
+        assert!(addressing.is_dense_row_major());
+        assert_eq!(addressing.byte_range_for_flat_index(5), 0..0);
+        assert!(matches!(
+            ArrayAddressing::new(zero.with_layout(Layout::Tiled(TiledLayout::new(vec![0, 0], Vec::new())))),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "tiled layout minor-to-major dimensions must be a permutation of 0..2",
+        ));
+
         // Invalid permutations, tile dimensions, and padded storage spans fail during descriptor construction.
         assert!(matches!(
             ArrayAddressing::new(
@@ -1414,13 +1448,6 @@ mod tests {
             ),
             Err(ProgramError::Type(TypeError::Invalid { message }))
                 if message == "tiled layout rank 1 does not match array rank 2",
-        ));
-        assert!(matches!(
-            ArrayAddressing::new(
-                matrix_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 0], Vec::new()))),
-            ),
-            Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "tiled layout minor-to-major dimensions must be a permutation of 0..2",
         ));
         assert!(matches!(
             ArrayAddressing::new(matrix_type.clone().with_layout(Layout::Tiled(TiledLayout::new(
@@ -1507,6 +1534,7 @@ mod tests {
             assert_eq!(addressing.element_byte_width(), byte_width);
             assert_eq!(addressing.logical_byte_len(), 2 * byte_width);
             assert_eq!(addressing.storage_byte_len(), 2 * byte_width);
+            assert_eq!(addressing.byte_range_for_flat_index(1), byte_width..2 * byte_width);
             assert_eq!(addressing.validate_storage_bytes(&vec![0; 2 * byte_width]), Ok(()));
         }
     }

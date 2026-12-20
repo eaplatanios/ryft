@@ -31,21 +31,21 @@ fn main() -> Result<(), Error> {
     let session = Session::new()?;
     let options = CompilationOptions::new(session.mesh([])?);
 
-    // Compile `power` for the exact extent of each signal.
+    // Create a dispatcher that compiles `power` once per distinct extent.
     let exact = jit::<_, ArrayType, ArrayType, _>(
         |(), samples| Ok(power(samples)?),
         &session,
         options.clone(),
     );
 
-    // Compile `masked_power` for inputs that this program pads itself.
+    // Let a second dispatcher see only the extents after manual padding.
     let padded = jit::<_, (ArrayType, ArrayType), ArrayType, _>(
         |(), (samples, mask)| Ok(masked_power(samples, mask)?),
         &session,
         options.clone(),
     );
 
-    // Compile `masked_power` for inputs that Ryft pads. Axis 0 of input 0
+    // Let Ryft pad the inputs to a third dispatcher. Axis 0 of input 0
     // and axis 0 of input 1 form one dimension, whose extents are bucketed
     // by powers of two.
     let bucketing = InputExtentBucketing::new()

@@ -78,7 +78,7 @@ use crate::operations::control_flow::select::Select;
 use crate::operations::dimensions::dimension_pow::DimensionPow;
 use crate::operations::exponential::Log;
 use crate::operations::rounding::Floor;
-use crate::operations::{Accuracy, Capability};
+use crate::operations::{Accuracy, Capability, ElementwiseOperation};
 use crate::programs::{
     MaybeZero, Operation, OperationFoldOutput, OperationProjection, OperationProvider, ProgramError, RegionInterface,
     Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
@@ -174,7 +174,7 @@ define_elementwise_capability!(
 
 impl Sign for Array {
     fn sign(&self) -> Result<Self, ProgramError> {
-        SignOperation::<ArrayType>::new().infer_output_types(&[self.r#type().into_owned()], &[])?;
+        ElementwiseOperation::infer_output_types(&SignOperation::new(), &[self.r#type().into_owned()])?;
         dispatch_on_array_element_type!(@numeric self.r#type().data_type(), |Element| {
             self.map_elements::<Element, Element>(self.r#type().into_owned(), NumericArrayElement::sign)
         })
@@ -273,7 +273,7 @@ define_elementwise_capability!(
 
 impl Neg for Array {
     fn neg(&self) -> Result<Self, ProgramError> {
-        NegOperation::<ArrayType>::new().infer_output_types(&[self.r#type().into_owned()], &[])?;
+        ElementwiseOperation::infer_output_types(&NegOperation::new(), &[self.r#type().into_owned()])?;
         if Self::element_count(self.r#type().as_ref())? == 0 {
             let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
             return Ok(Self::new_unchecked(
@@ -463,7 +463,7 @@ define_elementwise_capability!(
 impl Abs for Array {
     fn abs(&self) -> Result<Self, ProgramError> {
         let output_type =
-            AbsOperation::<ArrayType>::new().infer_output_types(&[self.r#type().into_owned()], &[])?.remove(0);
+            ElementwiseOperation::infer_output_types(&AbsOperation::new(), &[self.r#type().into_owned()])?.remove(0);
         if Self::element_count(&output_type)? == 0 {
             let addressing = ArrayAddressing::new(output_type.clone())?;
             return Ok(Self::new_unchecked(output_type, Arc::new(vec![0; addressing.storage_byte_len()])));
@@ -932,20 +932,24 @@ define_elementwise_operation!(
     Mul,
     mul,
     infer_array_types = |input_types: &[ArrayType]| {
-        // Multiplication is bilinear, so its output sharding combines the inputs' unreduced/reduced state by the
-        // bilinear rule rather than the congruent rule used by generic elementwise broadcasting. The reduction state
-        // is combined independently of per-dimension placement, so the placement is broadcast with that state stripped
-        // and the recomputed state is reattached afterward.
+        Ok(vec![MulOperation::new().infer_output_type(&input_types[0], &input_types[1])?])
+    },
+    check_data_types = [@numeric],
+);
 
+impl MulOperation<ArrayType> {
+    /// Infers the product type for two numeric inputs. Bilinearity lets multiplication combine reduction states
+    /// independently of per-dimension placement. Broadcast the placement first and then attach the reduction state.
+    fn infer_output_type(&self, left: &ArrayType, right: &ArrayType) -> Result<ArrayType, TypeError> {
         // Only partial sums distribute over a product, so unreduced inputs of any other kind are rejected.
-        check_types!(@sum_unreduced, MUL_OPERATION_NAME, input_types);
+        check_types!(@sum_unreduced, MUL_OPERATION_NAME, [left, right]);
 
-        let stripped = [input_types[0].without_reduction_axes(), input_types[1].without_reduction_axes()];
-        let output = MulOperation::<ArrayType>::new().infer_elementwise_broadcast_type(&stripped)?;
-        let left_unreduced = input_types[0].unreduced_axes();
-        let left_reduced = input_types[0].reduced_axes();
-        let right_unreduced = input_types[1].unreduced_axes();
-        let right_reduced = input_types[1].reduced_axes();
+        let stripped = [left.without_reduction_axes(), right.without_reduction_axes()];
+        let output = self.infer_elementwise_broadcast_type(&stripped)?;
+        let left_unreduced = left.unreduced_axes();
+        let left_reduced = left.reduced_axes();
+        let right_unreduced = right.unreduced_axes();
+        let right_reduced = right.reduced_axes();
 
         // Partial sums can be multiplied along independent axes, provided each peer is reduced over the other's
         // unreduced axes. Two partial sums along the same axis would omit cross terms, so that case is rejected.
@@ -981,8 +985,9 @@ define_elementwise_operation!(
         // reduction axes) carries a sharding onto which the recomputed state is reattached. Otherwise, it is already
         // correct as is.
         if output_unreduced.is_empty() && output_reduced.is_empty() {
-            return Ok(vec![output]);
+            return Ok(output);
         }
+
         let sharding = output.sharding().unwrap();
         let rebuilt = sharding
             .clone()
@@ -990,10 +995,9 @@ define_elementwise_operation!(
             .map_err(|error| TypeError::invalid(error.to_string()))?
             .with_reduced_axes(output_reduced)
             .map_err(|error| TypeError::invalid(error.to_string()))?;
-        Ok(vec![output.with_sharding(rebuilt).map_err(|error| TypeError::invalid(error.to_string()))?])
-    },
-    check_data_types = [@numeric],
-);
+        output.with_sharding(rebuilt).map_err(|error| TypeError::invalid(error.to_string()))
+    }
+}
 
 impl_differentiable_operation! {
     <T> MulOperation<T>,
@@ -1126,15 +1130,16 @@ define_elementwise_capability!(
 
 impl Mul for Array {
     fn mul(&self, right: &Self) -> Result<Self, ProgramError> {
-        // Multiplication combines reduction states bilinearly rather than requiring congruent input metadata. Use the
-        // operation's inference before evaluating elements so empty inputs obey the same contract.
-        let output_type = MulOperation::<ArrayType>::new()
-            .infer_output_types(&[self.r#type().into_owned(), right.r#type().into_owned()], &[])?
-            .remove(0);
+        // Validate the inputs before evaluating any elements so empty products obey the same rules.
+        let left_type = self.r#type();
+        let right_type = right.r#type();
+        check_types!(@numeric, MUL_OPERATION_NAME, [left_type.data_type(), right_type.data_type()]);
+        let output_type = MulOperation::new().infer_output_type(&left_type, &right_type)?;
         if Self::element_count(&output_type)? == 0 {
             let addressing = ArrayAddressing::new(output_type.clone())?;
             return Ok(Self::new_unchecked(output_type, Arc::new(vec![0; addressing.storage_byte_len()])));
         }
+
         let data_type = output_type.data_type();
         let left = self.promoted_to(data_type)?;
         let right = right.promoted_to(data_type)?;
@@ -1204,8 +1209,14 @@ define_elementwise_operation!(
     Div,
     div,
     infer_array_types = |input_types: &[ArrayType]| {
-        let numerator = &input_types[0];
-        let denominator = &input_types[1];
+        Ok(vec![DivOperation::new().infer_output_type(&input_types[0], &input_types[1])?])
+    },
+    check_data_types = [@numeric],
+);
+
+impl DivOperation<ArrayType> {
+    /// Infers the output type for two numeric inputs and preserves the numerator's compatible reduction axes.
+    fn infer_output_type(&self, numerator: &ArrayType, denominator: &ArrayType) -> Result<ArrayType, TypeError> {
         if !denominator.unreduced_axes().is_empty() {
             return Err(TypeError::invalid(format!("`{DIV_OPERATION_NAME}` denominator must not be unreduced")));
         }
@@ -1237,21 +1248,23 @@ define_elementwise_operation!(
         }
 
         let stripped = [numerator.without_reduction_axes(), denominator.without_reduction_axes()];
-        let output = DivOperation::<ArrayType>::new().infer_elementwise_broadcast_type(&stripped)?;
+        let output = self.infer_elementwise_broadcast_type(&stripped)?;
         if unreduced.is_empty() && reduced.is_empty() {
-            return Ok(vec![output]);
+            return Ok(output);
         }
 
         // Non-empty reduction state guarantees that broadcasting retained a mesh.
-        let sharding = output.sharding().unwrap().clone()
-            .with_unreduced_axes(unreduced.clone())
+        let sharding = output
+            .sharding()
+            .unwrap()
+            .clone()
+            .with_unreduced_axes(unreduced)
             .map_err(|error| TypeError::invalid(error.to_string()))?
-            .with_reduced_axes(reduced.clone())
+            .with_reduced_axes(reduced)
             .map_err(|error| TypeError::invalid(error.to_string()))?;
-        Ok(vec![output.with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))?])
-    },
-    check_data_types = [@numeric],
-);
+        output.with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))
+    }
+}
 
 impl_differentiable_operation! {
     <T> DivOperation<T>,
@@ -1377,13 +1390,15 @@ define_elementwise_capability!(
 
 impl Div for Array {
     fn div(&self, right: &Self) -> Result<Self, ProgramError> {
-        let output_type = DivOperation::<ArrayType>::new()
-            .infer_output_types(&[self.r#type().into_owned(), right.r#type().into_owned()], &[])?
-            .remove(0);
+        let left_type = self.r#type();
+        let right_type = right.r#type();
+        check_types!(@numeric, DIV_OPERATION_NAME, [left_type.data_type(), right_type.data_type()]);
+        let output_type = DivOperation::new().infer_output_type(&left_type, &right_type)?;
         if Self::element_count(&output_type)? == 0 {
             let addressing = ArrayAddressing::new(output_type.clone())?;
             return Ok(Self::new_unchecked(output_type, Arc::new(vec![0; addressing.storage_byte_len()])));
         }
+
         let data_type = output_type.data_type();
         let left = self.promoted_to(data_type)?;
         let right = right.promoted_to(data_type)?;
@@ -1658,9 +1673,8 @@ define_elementwise_capability!(
 
 impl Pow for Array {
     fn pow(&self, exponent: &Self) -> Result<Self, ProgramError> {
-        let output_type = PowOperation::<ArrayType>::new()
-            .infer_output_types(&[self.r#type().into_owned(), exponent.r#type().into_owned()], &[])?
-            .remove(0);
+        let inputs = [self.r#type().into_owned(), exponent.r#type().into_owned()];
+        let output_type = ElementwiseOperation::infer_output_types(&PowOperation::new(), &inputs)?.remove(0);
 
         if Self::element_count(&output_type)? == 0 {
             let addressing = ArrayAddressing::new(output_type.clone())?;
@@ -4189,9 +4203,8 @@ mod tests {
 
         // Unreduced over `x` times reduced over `x` is the partial-sum-times-replicated case: the product stays
         // unreduced over `x`, and the reduced marker is cleared.
-        let output = MulOperation::<ArrayType>::new()
-            .infer_output_types(&[unreduced_x.clone(), reduced_x.clone()], &[])
-            .unwrap();
+        let operation = MulOperation::<ArrayType>::new();
+        let output = Operation::infer_output_types(&operation, &[unreduced_x.clone(), reduced_x.clone()], &[]).unwrap();
         assert_eq!(output[0].sharding().unwrap().unreduced_axes(), &BTreeSet::from(["x".to_string()]));
         assert_eq!(output[0].sharding().unwrap().reduced_axes(), &BTreeSet::new());
 
@@ -4217,9 +4230,7 @@ mod tests {
         );
 
         // Two inputs reduced over the same axis multiply to a value reduced over that axis.
-        let output = MulOperation::<ArrayType>::new()
-            .infer_output_types(&[reduced_x.clone(), reduced_x.clone()], &[])
-            .unwrap();
+        let output = Operation::infer_output_types(&operation, &[reduced_x.clone(), reduced_x.clone()], &[]).unwrap();
         assert_eq!(output[0].sharding().unwrap().reduced_axes(), &BTreeSet::from(["x".to_string()]));
         assert_eq!(output[0].sharding().unwrap().unreduced_axes(), &BTreeSet::new());
 
@@ -4580,9 +4591,18 @@ mod tests {
     fn test_array_mul() {
         let vector = Array::vector(vec![1.0, 2.0, 3.0]).unwrap();
         assert_eq!(Mul::mul(&vector, &vector).unwrap(), Array::vector(vec![1.0, 4.0, 9.0]).unwrap());
+
         // Scaling by an `f64` preserves the array's element data type.
         let scaled = Array::vector(vec![1.0f32, 2.0]).unwrap() * 2.0;
         assert_eq!(scaled, Array::vector(vec![2.0f32, 4.0]).unwrap());
+
+        // An empty product still requires numeric inputs.
+        let empty = Array::vector(Vec::<bool>::new()).unwrap();
+        assert!(matches!(
+            empty.mul(&Array::scalar(1f32).unwrap()),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == format!("`{MUL_OPERATION_NAME}` does not support input data type `bool`"),
+        ));
     }
 
     #[test]
@@ -5345,6 +5365,14 @@ mod tests {
             Div::div(&vector, &Array::scalar(2.0).unwrap()).unwrap(),
             Array::vector(vec![0.5, 1.0, 1.5]).unwrap(),
         );
+
+        // An empty quotient still requires a numeric denominator.
+        let empty = Array::vector(Vec::<bool>::new()).unwrap();
+        assert!(matches!(
+            Array::scalar(1f32).unwrap().div(&empty),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == format!("`{DIV_OPERATION_NAME}` does not support input data type `bool`"),
+        ));
     }
 
     #[test]

@@ -31,8 +31,8 @@ its `xla` feature:
 {{#include ../../examples/processes/collective.rs:main}}
 ```
 
-`cargo run` prints the following. The last line of each process is the error that the collective returns on the CPU
-plugin:
+Compare the two `addressable` lines in the output of `cargo run`. Each process holds one device shard. The last line of
+each process names the other device, which its CPU client cannot use to compile the collective.
 
 ```text
 {{#include ../../examples/processes/collective_output.txt}}
@@ -92,12 +92,12 @@ PJRT topology, and the launcher reports `process 0 exit status: 1`.
 
 ### Running a Collective
 
-A _collective_ is an operation in which the devices of a mesh exchange values, as in
-[Manual Parallelism with `shard_map`](manual-parallelism-with-shard-map.md), except that here each device belongs to
-another process. [`shard_map`](../api/ryft/fn.shard_map.html) runs the closure once per device on the local shard,
-which the device sums on its own, and [`parallel_reduce`](../api/ryft/trait.ParallelReduce.html) adds the two local
-sums along the axis `x`. The total of the four samples is 10 on both devices. The axis has the type
-`MeshAxisType::Manual`, because `shard_map` runs its closure only along manual axes.
+A _collective_ exchanges values between devices, as in [Manual Parallelism with
+`shard_map`](manual-parallelism-with-shard-map.md). Here the devices belong to different processes. In each process,
+[`shard_map`](../api/ryft/fn.shard_map.html) traces the Rust closure once for the type of a local shard. The manual axis
+`x` spans the two devices. If compilation succeeds, each device runs the traced program on its own shard, computes its
+local sum and calls [`parallel_reduce`](../api/ryft/trait.ParallelReduce.html) along `x`. This collective adds the local
+sums, 3 and 7, and gives both devices the total of 10.
 
 On the CPU plugin, each process must compile the program for both devices, but its client knows only its own device.
 Compilation fails in both processes before anything runs, with the error at the end of the output. The CPU plugin is
@@ -119,15 +119,16 @@ time, and the coordinator still stops its service.
 
 ### Failures and Recovery
 
-The launcher is what bounds the job. It stops every process as soon as one fails or the deadline of 60 seconds passes,
-and `Processes` kills any process that is still running when the launcher returns. To see this, make process 1 sleep for
-30 seconds before it calls `connect`. Process 0 then gives up after its initialization timeout with `DeadlineExceeded`
-from the coordination service, the launcher stops process 1, and the run ends after about 15 seconds with
-`process 0 exit status: 1` and no process left behind. The service itself waits an hour for every process to register
-(i.e., the default `cluster_register_timeout` of its options), so the client timeouts are what bound the wait.
+The launcher returns an error if a process fails or the job takes longer than 60 seconds. As it returns, the `Processes`
+guard asks the operating system to stop each worker and waits to collect its exit status. If stopping a worker fails,
+the guard reports the failure on standard error and moves on to the next worker. This keeps the original error visible.
+Check for surviving workers if cleanup fails or a signal kills the launcher before the guard can run.
 
-The guard in `Processes` runs only when the launcher returns or panics. If the launcher itself is killed by a signal,
-its processes are not stopped with it, and you need to stop them yourself.
+Try making process 1 sleep for 30 seconds before `connect`. Process 0 gives up after its initialization timeout with
+`DeadlineExceeded` from the coordination service. In the guide run the launcher stopped process 1 and reported
+`process 0 exit status: 1` after about 15 seconds. The service itself waits an hour for every process to register (i.e.,
+the default `cluster_register_timeout`), so the client timeout ends the wait here. Remove the sleep to run the
+collective again.
 
 A process that failed does not rejoin a running job in this example. Recover by starting the whole job again. The
 coordinator publishes a new launch identity at every start, so a service that outlives a launch never serves records of
@@ -135,23 +136,33 @@ that launch to the next one.
 
 ## Running the Collective on GPUs
 
-The following `run_process` replaces the CPU version. Each process uses one GPU of the host through `visible_devices`.
-A CUDA client lists a device of every process, according to the comments in the
-[source of the distributed runtime](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/distributed.rs),
-so the session keeps its value comparison and the collective can be compiled for both devices. The other functions of
-the program stay as they are, and the dependency becomes:
+To try the collective on Linux with two NVIDIA GPUs and the CUDA 13 PJRT plugin, replace the dependency entry and
+`src/main.rs` with the versions below. The GPU program imports `ryft::pjrt::GpuClientOptions` in place of
+`CpuClientOptions`. Its `run_process` selects one GPU for each process through `visible_devices`. The [distributed
+runtime](../api/ryft_xla/distributed/index.html) expects each CUDA client to see the devices of both processes, so the
+session keeps its placement comparison enabled.
 
 ```toml
 {{#include ../../generated/processes-cuda.toml}}
 ```
 
+<details>
+<summary>Complete Two-Process CUDA Program</summary>
+
 ```rust
+{{#include ../../examples/processes/cuda.rs:imports}}
+
+{{#include ../../examples/processes/collective.rs:connect}}
+
+{{#include ../../examples/processes/collective.rs:main}}
+
 {{#include ../../examples/processes/cuda.rs:process}}
 ```
 
-This guide has not run this version. It needs Linux with two NVIDIA GPUs and the CUDA 13 PJRT plugin. It type-checked
-against `ryft` with only the `xla` feature, but it was not built with the `cuda-13` feature. Its assertion expects each
-process to print `total = [10.0]`.
+</details>
+
+Each process should print `total = [10.0]`. The local sums are 3 and 7, so their sum is 10 on both GPUs. The GPU example
+type-checked with `xla` alone. A build with `cuda-13` and a run on two GPUs remain unverified.
 
 ## Further Examples
 

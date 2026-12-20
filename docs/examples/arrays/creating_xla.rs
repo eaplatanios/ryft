@@ -46,6 +46,13 @@ fn main() -> Result<(), Error> {
     let host = shifted.copy_to_host()?;
     println!("counts + 0.7: {} = {}", shifted.r#type(), host);
 
+    // Place a rank-0 `F32` array on the same device as the counts.
+    // Adding two arrays promotes the counts to `F32` before addition.
+    let offset = place(Array::scalar(0.7f32)?)?;
+    let promoted = counts.add(&offset)?;
+    let host = promoted.copy_to_host()?;
+    println!("counts + f32 0.7: {} = {host}", promoted.r#type());
+
     // Convert the same values to an integer data type, to two 16-bit
     // floating-point data types and to an 8-bit one.
     let values = Array::vector(vec![2.5f32, -2.7, 0.1, 257.0, 70000.0])?;

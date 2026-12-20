@@ -216,22 +216,21 @@ files, or cover tuning and profiling records. A peer cannot provide an executabl
 
 Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
-The ordinary forward pass still runs the kernel.
+The ordinary forward pass still needs a [kernel compiler binding](#native-kernels) for the target XLA device.
 
 Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
 [native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
 
-The [example][example] defines a scalar kernel called `square`. This excerpt supplies a Jacobian-vector product (JVP)
-rule that returns both the value `x²` and the directional derivative `2 × x × dx`.
+The [example][example] defines a scalar kernel called `square` and a helper called `square_jvp`. For an input `x` and
+a direction `dx`, the helper returns both the value `x²` and the directional derivative `2 × x × dx`. This excerpt
+registers the helper as the Jacobian-vector product (JVP) rule for a call to the kernel.
 
 ```rust
 use ryft::xla::{ArrayTracer, trace_with_context};
 use ryft::{ArrayType, DataType, composite};
 
-let function = composite(|x: ArrayTracer| square(&x))
-    .with_jvp(|x, dx| Ok((&x * &x, 2.0f32 * &x * dx)));
+let function = composite(|x: ArrayTracer| square(&x)).with_jvp(|x, dx| square_jvp(&x, dx));
 let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
-
 println!("{}", program.into_flat_program().jvp()?);
 ```
 
@@ -245,14 +244,51 @@ directly, supply a forward and a backward function. The forward function returns
 function needs, called _residuals_. Here the only residual is `x`. The backward function multiplies the incoming
 cotangent by `2 × x`. A VJP alone supports reverse mode only.
 
+This complete program uses the default `xla` feature. It compares the forward rule's value on an XLA CPU device with the
+result of interpreting the kernel on the host, then checks the gradient for an output cotangent of 1.
+
 ```rust
-let function = composite(|x: ArrayTracer| square(&x))
-    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok(2.0f32 * x * dy));
+use ryft::xla::{ArrayTracer, PlacementOptions, Platform, Session};
+use ryft::{Array, composite, differentiate_in_parent_at, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 0)] input: &Array,
+    #[output(data_type = F32, shape = [])] output: &mut Array,
+) {
+    output.store(input.load() * input.load());
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Save x as the residual for the backward rule. Both rules use ordinary array operations.
+    let function = composite(|x: ArrayTracer| square(&x)).with_vjp(|x| Ok((&x * &x, x)), |x, dy| Ok(2.0f32 * x * dy));
+
+    // Run the kernel on the host and place the same input on the CPU device.
+    let samples = Array::scalar(3.0f32)?;
+    let expected = square(&samples)?;
+    let session = Session::builder().platform(Platform::Cpu).build()?;
+    let input = session.place(samples, PlacementOptions::default())?;
+
+    // Differentiate in the enclosing XLA context, which knows how to represent the kernel call.
+    let (value, gradient) = differentiate_in_parent_at(input).value_and_gradient(|x| function.call(x))?;
+    assert_eq!(value.copy_to_host()?, expected);
+    assert_eq!(gradient.copy_to_host()?, Array::scalar(6.0f32)?);
+
+    Ok(())
+}
 ```
 
+Only the host interpreter runs `square` here. The XLA CPU device evaluates both rules using ordinary array operations.
+Computing `&x * &x` in the forward rule keeps the primal value available to reverse mode without a kernel compiler. If
+you call `square(&x)` inside the forward rule, partial evaluation defers the kernel call even when it knows `x`. Reverse
+mode then fails because it needs the primal result at that point.
+
+To see why the backward rule needs `x`, change the input to `-3.0f32` and the expected gradient to `-6.0f32`. The square
+stays at 9 even though the gradient changes sign.
+
 Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
-outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication. The example
-batches this composite over three samples and prints the program.
+outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication. The
+`kernels_rules` example batches this composite over three samples and prints the program.
 
 ```rust
 let function = composite(|x: ArrayTracer| square(&x))

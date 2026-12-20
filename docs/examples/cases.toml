@@ -1,6 +1,6 @@
-# One record per executable variant. `ryft-docs` assembles each case, compares it with what the built book and the
-# README copies show, and runs it as a downstream consumer with exactly the dependency entries below. See "Describe a
-# Case" in `crates/ryft-docs/README.md` for the keys.
+# Each record names a program or excerpt and the check to perform. `ryft-docs` compares the book and README copies with
+# their sources. It builds consumer projects with the listed dependencies and Cargo examples in the workspace. See
+# "Describe a Case" in `crates/ryft-docs/README.md` for the keys.
 #
 # A case of a README block is named `<package>-<heading>`, where `<package>` is the crate without its `ryft-` prefix
 # (`root` for the repository README) and `<heading>` is the slug of the heading above the block. Several blocks under
@@ -16,12 +16,38 @@ ryft = { default-features = false }
 [dependency-sets.xla]
 ryft = { default-features = false, features = ["xla"] }
 
+[dependency-sets.xla-tempfile]
+ryft = { default-features = false, features = ["xla"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.reference-training]
+ryft = { default-features = false }
+ryft-optimizers = {}
+
+[dependency-sets.xla-training]
+ryft = { default-features = false, features = ["xla"] }
+ryft-optimizers = {}
+
 [dependency-sets.ryft-defaults]
 ryft = {}
 
+[dependency-sets.reference-optimizers]
+ryft = { default-features = false, features = ["optimizers"] }
+
 [dependency-sets.reference-checkpoints]
 ryft = { default-features = false, features = ["checkpoints"] }
+
+[dependency-sets.reference-checkpoints-tempfile]
+ryft = { default-features = false, features = ["checkpoints"] }
 tempfile = { version = "3.27.0" }
+
+[dependency-sets.xla-checkpoints]
+ryft = { default-features = false, features = ["checkpoints", "xla"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.reference-checkpoints-s3]
+ryft = { default-features = false, features = ["checkpoints", "object-store"] }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
@@ -47,8 +73,9 @@ ryft = { features = ["triton", "cuda-13"] }
 [dependency-sets.triton-rocm-10]
 ryft = { features = ["triton", "rocm-10"] }
 
-[dependency-sets.xla-checkpoints]
+[dependency-sets.xla-training-checkpoints]
 ryft = { default-features = false, features = ["xla", "checkpoints"] }
+ryft-optimizers = {}
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.cutile-cuda-13]
@@ -57,8 +84,17 @@ ryft = { features = ["cutile", "cuda-13"] }
 [dependency-sets.triton-cuda]
 ryft = { features = ["triton", "cuda"] }
 
+[dependency-sets.reference-training-checkpoints]
+ryft = { default-features = false, features = ["checkpoints"] }
+ryft-optimizers = {}
+tempfile = { version = "3.27.0" }
+
 [dependency-sets.xla-cuda-13]
 ryft = { default-features = false, features = ["cuda-13"] }
+
+[dependency-sets.xla-cuda-13-tempfile]
+ryft = { default-features = false, features = ["cuda-13"] }
+tempfile = { version = "3.27.0" }
 
 # The guide cases follow, grouped by the part of `docs/src/SUMMARY.md` that shows them.
 
@@ -109,6 +145,39 @@ expected-output = "quickstart/xla_output.txt"
 shown-in = ["getting-started/quickstart.md"]
 
 [[cases]]
+id = "xor-reference"
+owner = "guide"
+backend = "reference"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/reference.rs:main"]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "xor-xla"
+owner = "guide"
+backend = "xla"
+sources = ["xor/xla.rs:imports", "xor/model.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
+dependencies = "xla-training"
+group = "xla-cpu"
+check = "run"
+expected-output = "xor/output.txt"
+shown-in = ["training/xor.md"]
+
+[[cases]]
+id = "xor-first-update"
+owner = "guide"
+backend = "reference"
+sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/first_update.rs:main"]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "xor/first_update_output.txt"
+excerpted-in = ["training/xor.md"]
+
+[[cases]]
 id = "installation-reference"
 owner = "guide"
 backend = "reference"
@@ -139,7 +208,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "jax/scalars_output.txt"
-excerpted-in = ["getting-started/ryft-for-jax-users.md", "reference/sharp-edges.md"]
+shown-in = ["getting-started/ryft-for-jax-users.md", "reference/sharp-edges.md"]
 
 # Guide cases for Core Concepts.
 
@@ -163,7 +232,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "parameters/update_output.txt"
-excerpted-in = ["concepts/parameter-structures.md"]
+shown-in = ["concepts/parameter-structures.md"]
 
 [[cases]]
 id = "contexts-reference"
@@ -230,7 +299,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "programs/jvp_output.txt"
-excerpted-in = ["concepts/transforms-and-programs.md"]
+shown-in = ["concepts/transforms-and-programs.md"]
 
 [[cases]]
 id = "backend-independent-reference"
@@ -453,7 +522,7 @@ group = "host"
 check = "expected-failure"
 expected-error = "the trait bound `HypotenuseOperation: "
 passes-with = "operations-hypotenuse-rules"
-excerpted-in = ["operations/adding-a-new-operation.md"]
+shown-in = ["operations/adding-a-new-operation.md"]
 
 [[cases]]
 id = "dot-products-reference"
@@ -631,7 +700,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "custom_operations/transforms_output.txt"
-excerpted-in = ["operations/customizing-operation-transforms.md"]
+shown-in = ["operations/customizing-operation-transforms.md"]
 
 [[cases]]
 id = "random-reference"
@@ -720,7 +789,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "differentiation/captures_output.txt"
-excerpted-in = ["differentiation/differentiation.md"]
+shown-in = ["differentiation/differentiation.md"]
 
 [[cases]]
 id = "jacobians-reference"
@@ -767,7 +836,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "jacobians/directions_output.txt"
-excerpted-in = ["differentiation/jacobians-and-hessians.md"]
+shown-in = ["differentiation/jacobians-and-hessians.md"]
 
 [[cases]]
 id = "nested-reference"
@@ -832,7 +901,7 @@ group = "xla-cpu"
 check = "expected-failure"
 expected-error = "type mismatch resolving"
 passes-with = "nested-compiled"
-excerpted-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
+shown-in = ["differentiation/nested-differentiation-and-other-transforms.md"]
 
 [[cases]]
 id = "custom-derivatives-reference"
@@ -879,7 +948,7 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "custom_derivatives/symbolic_zeros_output.txt"
-excerpted-in = ["differentiation/custom-derivatives.md"]
+shown-in = ["differentiation/custom-derivatives.md"]
 
 [[cases]]
 id = "rematerialization-reference"
@@ -1045,7 +1114,7 @@ sources = [
   "jit/xor_step.rs:functions",
   "jit/xor_step.rs:main",
 ]
-dependencies = "xla"
+dependencies = "xla-training"
 group = "xla-cpu"
 check = "run"
 expected-output = "jit/xor_step_output.txt"
@@ -1063,7 +1132,7 @@ sources = [
   "jit/xor_step.rs:main",
   "jit/unhashable.rs:model",
 ]
-dependencies = "xla"
+dependencies = "xla-training"
 group = "xla-cpu"
 check = "expected-failure"
 expected-error = "Mlp<Placeholder>"
@@ -1122,7 +1191,7 @@ sources = [
   "compilation_cache/processes.rs:run",
   "compilation_cache/processes.rs:main",
 ]
-dependencies = "xla"
+dependencies = "xla-tempfile"
 group = "xla-cpu"
 check = "run"
 expected-output = "compilation_cache/processes_output.txt"
@@ -1137,7 +1206,7 @@ sources = [
   "introduction/energy.rs:energy",
   "export/round_trip.rs:main",
 ]
-dependencies = "xla"
+dependencies = "xla-tempfile"
 group = "xla-cpu"
 check = "run"
 expected-output = "export/round_trip_output.txt"
@@ -1278,42 +1347,140 @@ group = "xla-cpu"
 check = "environment-required"
 environment = "Linux with two NVIDIA GPUs and the CUDA 13 PJRT plugin, running two processes"
 type-check = false
-excerpted-in = ["sharding/multiple-processes.md"]
+shown-in = ["sharding/multiple-processes.md"]
 
 # Guide cases for Training.
 
 [[cases]]
-id = "xor-reference"
+id = "optimizers-point-reference"
 owner = "guide"
 backend = "reference"
-sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/reference.rs:main"]
-dependencies = "reference"
+sources = [
+  "optimizers/problem.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "optimizers/reference.rs:main",
+]
+dependencies = "reference-training"
 group = "host"
 check = "run"
-expected-output = "xor/output.txt"
-shown-in = ["training/xor.md"]
+expected-output = "optimizers/output.txt"
+shown-in = ["training/optimizers.md"]
 
 [[cases]]
-id = "xor-xla"
+id = "optimizers-point-xla"
 owner = "guide"
 backend = "xla"
-sources = ["xor/xla.rs:imports", "xor/model.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
+sources = [
+  "optimizers/xla.rs:imports",
+  "optimizers/problem.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/xla.rs:coordinates",
+  "optimizers/xla.rs:main",
+]
+dependencies = "xla-training"
+group = "xla-cpu"
+check = "run"
+expected-output = "optimizers/output.txt"
+shown-in = ["training/optimizers.md"]
+
+[[cases]]
+id = "optimizers-point-two-updates"
+owner = "guide"
+backend = "reference"
+sources = [
+  "optimizers/two_updates.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "optimizers/two_updates.rs:main",
+]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "optimizers/two_updates_output.txt"
+shown-in = ["training/optimizers.md"]
+
+[[cases]]
+id = "optimizers-point-chain"
+owner = "guide"
+backend = "reference"
+sources = [
+  "optimizers/chaining.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "optimizers/chaining.rs:main",
+]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "optimizers/chaining_output.txt"
+shown-in = ["training/optimizers.md"]
+
+[[cases]]
+id = "optimizers-point-mask"
+owner = "guide"
+backend = "reference"
+sources = [
+  "optimizers/masking.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "optimizers/masking.rs:main",
+]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "optimizers/masking_output.txt"
+shown-in = ["training/optimizers.md"]
+
+[[cases]]
+id = "optimizers-point-accumulation"
+owner = "guide"
+backend = "reference"
+sources = [
+  "optimizers/accumulation.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "optimizers/accumulation.rs:main",
+]
+dependencies = "reference-training"
+group = "host"
+check = "run"
+expected-output = "optimizers/accumulation_output.txt"
+shown-in = ["training/optimizers.md"]
+
+[[cases]]
+id = "training-loop-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "training_loop/xla.rs:imports",
+  "xor/model.rs:imports",
+  "jit/xor_step.rs:model",
+  "xor/model.rs:forward",
+  "jit/xor_step.rs:functions",
+  "training_loop/xla.rs:step",
+  "training_loop/xla.rs:main",
+]
+dependencies = "xla-training-checkpoints"
+group = "xla-cpu"
+check = "run"
+expected-output = "training_loop/xla_output.txt"
+shown-in = ["training/complete-training-loop.md"]
+
+[[cases]]
+id = "training-loop-masked-loss"
+owner = "guide"
+backend = "xla"
+sources = [
+  "training_loop/masked_loss.rs:imports",
+  "training_loop/masked_loss.rs:loss",
+  "training_loop/masked_loss.rs:main",
+]
 dependencies = "xla"
 group = "xla-cpu"
 check = "run"
-expected-output = "xor/output.txt"
-shown-in = ["training/xor.md"]
-
-[[cases]]
-id = "xor-first-update"
-owner = "guide"
-backend = "reference"
-sources = ["xor/model.rs:imports", "xor/model.rs:model", "xor/first_update.rs:main"]
-dependencies = "reference"
-group = "host"
-check = "run"
-expected-output = "xor/first_update_output.txt"
-excerpted-in = ["training/xor.md"]
+expected-output = "training_loop/masked_loss_output.txt"
+shown-in = ["training/complete-training-loop.md"]
 
 [[cases]]
 id = "checkpointing-resume-reference"
@@ -1321,13 +1488,13 @@ owner = "guide"
 backend = "reference"
 sources = [
   "checkpointing/reference.rs:imports",
-  "checkpointing/model.rs:point",
-  "checkpointing/model.rs:coordinates",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
   "checkpointing/model.rs:state",
   "checkpointing/reference.rs:step",
   "checkpointing/reference.rs:main",
 ]
-dependencies = "reference-checkpoints"
+dependencies = "reference-training-checkpoints"
 group = "host"
 check = "run"
 expected-output = "checkpointing/output.txt"
@@ -1339,13 +1506,13 @@ owner = "guide"
 backend = "xla"
 sources = [
   "checkpointing/xla.rs:imports",
-  "checkpointing/model.rs:point",
-  "checkpointing/model.rs:xla-coordinates",
+  "optimizers/problem.rs:point",
+  "optimizers/xla.rs:coordinates",
   "checkpointing/model.rs:state",
   "checkpointing/xla.rs:step",
   "checkpointing/xla.rs:main",
 ]
-dependencies = "xla-checkpoints"
+dependencies = "xla-training-checkpoints"
 group = "xla-cpu"
 check = "run"
 expected-output = "checkpointing/output.txt"
@@ -1357,17 +1524,17 @@ owner = "guide"
 backend = "reference"
 sources = [
   "checkpointing/round_trip.rs:imports",
-  "checkpointing/model.rs:point",
-  "checkpointing/model.rs:coordinates",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
   "checkpointing/model.rs:state",
   "checkpointing/reference.rs:step",
   "checkpointing/round_trip.rs:main",
 ]
-dependencies = "reference-checkpoints"
+dependencies = "reference-training-checkpoints"
 group = "host"
 check = "run"
 expected-output = "checkpointing/round_trip_output.txt"
-excerpted-in = ["training/checkpointing.md"]
+shown-in = ["training/checkpointing.md"]
 
 # Guide cases for Kernels.
 
@@ -1513,8 +1680,8 @@ group = "xla-cpu"
 check = "environment-required"
 environment = """\
   Linux with an NVIDIA GPU that cuTile supports, the CUDA 13 PJRT plugin, and `tileiras` from CUDA 13.3 or newer with \
-  its matching `ptxas` and `libnvvm` at `RYFT_CUTILE_TILEIRAS`. The program writes `square_samples.kernel` in the \
-  working directory."""
+  its matching `ptxas` and `libnvvm` at `RYFT_CUTILE_TILEIRAS`. The program writes `square_samples.kernel` and \
+  `square_samples.config` in the working directory."""
 type-check = false
 shown-in = ["kernels/tuning-and-ahead-of-time-bundles.md"]
 
@@ -1550,6 +1717,7 @@ sources = ["cuda/restore.rs:imports", "kernels/square_samples.rs:kernel", "cuda/
 dependencies = "cutile-cuda-13"
 group = "xla-cpu"
 check = "environment-required"
+manual = true
 environment = """\
   Linux with a GPU of compute capability 12.1, the CUDA 13 PJRT plugin, and the `square_samples.json` and \
   `square_samples.cubin` files written by `cuda-cutile-compile` in the working directory"""
@@ -1643,7 +1811,7 @@ id = "flags-dumps"
 owner = "guide"
 backend = "xla"
 sources = ["flags/dumps.rs:imports", "introduction/energy.rs:energy", "flags/dumps.rs:main"]
-dependencies = "xla"
+dependencies = "xla-tempfile"
 group = "xla-cpu"
 check = "run"
 expected-output = "flags/dumps_output.txt"
@@ -1669,7 +1837,7 @@ dependencies = "xla"
 group = "xla-cpu"
 check = "run"
 expected-output = "debugging/programs_output.txt"
-excerpted-in = ["xla/debugging.md"]
+shown-in = ["xla/debugging.md"]
 
 [[cases]]
 id = "profiling-targets"
@@ -1691,7 +1859,7 @@ sources = [
   "introduction/energy.rs:energy",
   "profiling/cuda.rs:main",
 ]
-dependencies = "xla-cuda-13"
+dependencies = "xla-cuda-13-tempfile"
 group = "xla-cpu"
 check = "environment-required"
 environment = "Linux with an NVIDIA GPU and the CUDA 13 PJRT plugin with its profiler extension"
@@ -1845,7 +2013,25 @@ dependencies = "reference"
 group = "host"
 check = "run"
 expected-output = "sharp_edges/misspelled_name_output.txt"
-excerpted-in = ["reference/sharp-edges.md"]
+shown-in = ["reference/sharp-edges.md"]
+
+[[cases]]
+id = "sharp-edges-model-only-restore"
+owner = "guide"
+backend = "reference"
+sources = [
+  "sharp_edges/model_only_restore.rs:imports",
+  "optimizers/problem.rs:point",
+  "optimizers/problem.rs:coordinates",
+  "checkpointing/model.rs:state",
+  "checkpointing/reference.rs:step",
+  "sharp_edges/model_only_restore.rs:main",
+]
+dependencies = "reference-training-checkpoints"
+group = "host"
+check = "run"
+expected-output = "sharp_edges/model_only_restore_output.txt"
+shown-in = ["reference/sharp-edges.md"]
 
 [[cases]]
 id = "sharp-edges-dispatcher-in-loop"
@@ -1891,10 +2077,9 @@ of = "example-core-batched-tracing"
 id = "macros-checkpoints"
 owner = "ryft-macros"
 markdown = { path = "crates/ryft-macros/README.md", heading = "Checkpoints", index = 1 }
-check = "pending"
-reason = """\
-  A derived structure that uses `Model<P>` from the application. The owner added this section while the README work \
-  was under way, and no checked program derives `Checkpointable` yet."""
+dependencies = "reference-checkpoints"
+group = "host"
+check = "run"
 
 [[cases]]
 id = "macros-parameters"
@@ -2133,11 +2318,9 @@ of = "example-kernels-square-samples"
 id = "kernels-choosing-a-loop"
 owner = "ryft-kernels"
 markdown = { path = "crates/ryft-kernels/README.md", heading = "Choosing a Loop", index = 1 }
-check = "pending"
-reason = """\
-  An abbreviated form of the bounded page loop of `paged_decode` in `crates/ryft/examples/kernels/paged_decode/\
-  kernels.rs`, whose condition also tests `BOUNDED == 1` and whose body a comment replaces, so no program contains \
-  these lines."""
+dependencies = "reference"
+group = "host"
+check = "run"
 
 [[cases]]
 id = "kernels-accumulating-matrix-products"
@@ -2194,24 +2377,16 @@ check = "run"
 id = "xla-kernel-rules"
 owner = "ryft-xla"
 markdown = { path = "crates/ryft-xla/README.md", heading = "Kernel Rules", index = 1 }
-check = "pending"
-reason = """\
-  The README calls it an excerpt of the `kernels_rules` example, but the example's JVP calls `square_jvp(&x, dx)` on \
-  the line of `composite`, which rustfmt does not wrap, and has no blank line before `println!`. The README fragment \
-  inlines `Ok((&x * &x, 2.0f32 * &x * dx))` after a break before `.with_jvp`, which rustfmt would also join at 120 \
-  columns. Closing it needs the owner to choose the README or the example form. Only the example form is what the \
-  example checks on the host."""
+check = "excerpt"
+of = "example-kernels-rules"
 
 [[cases]]
 id = "xla-choosing-a-rule-1"
 owner = "ryft-xla"
 markdown = { path = "crates/ryft-xla/README.md", heading = "Choosing a Rule", index = 1 }
-check = "pending"
-reason = """\
-  A fragment that no checked program contains. Adding it to the `kernels_rules` example fails in reverse mode: \
-  `differentiate_in_parent_at(x).gradient(|x| function.call(x))` inside `trace_with_context` returns \
-  `MalformedProgram(\"linearization produced an unknown primal output but primal work depends only on the known \
-  primal inputs\")` when the forward rule calls the kernel, and succeeds when it computes `&x * &x`."""
+dependencies = "ryft-defaults"
+group = "xla-cpu"
+check = "run"
 
 [[cases]]
 id = "xla-choosing-a-rule-2"
@@ -2275,10 +2450,18 @@ check = "run"
 expected-output-text = "MLIR dialect = stablehlo\nPJRT platform = cpu\n"
 
 [[cases]]
+id = "optimizers-example"
+owner = "ryft-optimizers"
+markdown = { path = "crates/ryft-optimizers/README.md", heading = "Example", index = 1 }
+dependencies = "reference-optimizers"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "checkpoints-example"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2286,27 +2469,31 @@ check = "run"
 id = "checkpoints-saving-by-step"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving by Step", index = 1 }
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
+check = "run"
+
+[[cases]]
+id = "checkpoints-resize-and-stage"
+owner = "ryft-checkpoints"
+sources = ["readmes/checkpoints_xla.rs:program"]
+dependencies = "xla-checkpoints"
+group = "xla-cpu"
 check = "run"
 
 [[cases]]
 id = "checkpoints-changing-shapes-and-placement"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Changing Shapes and Placement", index = 1 }
-check = "pending"
-reason = """\
-  Statements that need the `xla` feature and use `session`, `mesh`, `sharding` and `path` from the application. No \
-  checked program builds an `XlaArrayHandler` on a session and device mesh."""
+check = "excerpt"
+of = "checkpoints-resize-and-stage"
 
 [[cases]]
 id = "checkpoints-saving-and-loading-in-the-background"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving and Loading in the Background", index = 1 }
-check = "pending"
-reason = """\
-  Statements that use `checkpointer`, `step`, `state` and `will_donate` from the application and need the XLA handler \
-  on a device. No checked program calls `save_staged_async`."""
+check = "excerpt"
+of = "checkpoints-resize-and-stage"
 
 [[cases]]
 id = "checkpoints-saving-and-loading-named-values"
@@ -2316,31 +2503,35 @@ check = "excerpt"
 of = "example-checkpoints-named-values"
 
 [[cases]]
+id = "checkpoints-mixed-state"
+owner = "ryft-checkpoints"
+sources = ["readmes/checkpoints.rs:imports", "readmes/checkpoints.rs:state", "readmes/checkpoints.rs:main"]
+dependencies = "reference-checkpoints-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "checkpoints-deriving-a-mixed-checkpoint-1"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Deriving a Mixed Checkpoint", index = 1 }
-check = "pending"
-reason = """\
-  A derived structure that uses `Model<P>`, `Optimizer<P>` and `Loader` from the application. The owner added this \
-  section while the README work was under way, and no checked program derives `Checkpointable` yet."""
+check = "excerpt"
+of = "checkpoints-mixed-state"
 
 [[cases]]
 id = "checkpoints-deriving-a-mixed-checkpoint-2"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Deriving a Mixed Checkpoint", index = 2 }
-check = "pending"
-reason = """\
-  Statements that use `state`, `context`, `path` and `loader` from the application and the structure of the block \
-  above. No checked program derives `Checkpointable` yet."""
+check = "excerpt"
+of = "checkpoints-mixed-state"
 
 [[cases]]
 id = "checkpoints-choosing-storage-and-placement"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Choosing Storage and Placement", index = 1 }
-check = "pending"
-reason = """\
-  Statements that configure directory synchronization for a local path. The owner added this block while the README \
-  work was under way, and no checked program calls `LocalFileSystem::with_synchronization` yet."""
+dependencies = "reference-checkpoints"
+group = "host"
+check = "check-only"
+library = true
 
 [[cases]]
 id = "checkpoints-saving-in-stages-and-editing-a-checkpoint"
@@ -2348,7 +2539,7 @@ owner = "ryft-checkpoints"
 markdown.path = "crates/ryft-checkpoints/README.md"
 markdown.heading = "Saving in Stages and Editing a Checkpoint"
 markdown.index = 1
-dependencies = "reference-checkpoints"
+dependencies = "reference-checkpoints-tempfile"
 group = "host"
 check = "run"
 
@@ -2374,49 +2565,55 @@ check = "excerpt"
 of = "example-checkpoints-configuration"
 
 [[cases]]
+id = "checkpoints-distributed"
+owner = "ryft-checkpoints"
+sources = [
+    "readmes/checkpoints_distributed.rs:imports",
+    "readmes/checkpoints.rs:state",
+    "readmes/checkpoints_distributed.rs:save",
+]
+dependencies = "xla-checkpoints"
+group = "xla-cpu"
+check = "environment-required"
+environment = "a distributed XLA runtime with a session, a mesh of devices and shared storage on all processes"
+library = true
+
+[[cases]]
 id = "checkpoints-sharing-reads-across-processes"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 1 }
-check = "pending"
-reason = """\
-  One statement that uses the shared context of `checkpoints-saving-sharded-arrays` and needs several processes with a \
-  distributed XLA runtime. No checked program loads with `load_and_broadcast`."""
+check = "excerpt"
+of = "checkpoints-distributed"
 
 [[cases]]
 id = "checkpoints-sharing-reads-across-processes-2"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 2 }
-check = "pending"
-reason = """\
-  Statements that restore a derived training state on every process. The owner added this block while the README \
-  work was under way, and no checked program calls `load_checkpointables_and_broadcast` yet."""
+check = "excerpt"
+of = "checkpoints-distributed"
 
 [[cases]]
 id = "checkpoints-sharing-reads-across-processes-3"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Sharing Reads Across Processes", index = 3 }
-check = "pending"
-reason = """\
-  Statements that restore two named entries on every process. The owner added this block while the README work was \
-  under way, and no checked program calls `load_checkpointables_and_broadcast` yet."""
+check = "excerpt"
+of = "checkpoints-distributed"
 
 [[cases]]
 id = "checkpoints-replicating-across-node-local-disks"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Replicating Across Node-Local Disks", index = 1 }
-check = "pending"
-reason = """\
-  Statements that replicate a checkpoint across node-local disks. The owner added this block while the README work \
-  was under way, and no checked program covers it yet."""
+dependencies = "reference-checkpoints-s3"
+group = "host"
+check = "check-only"
+library = true
 
 [[cases]]
 id = "checkpoints-saving-sharded-arrays"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Saving Sharded Arrays", index = 1 }
-check = "pending"
-reason = """\
-  Statements that use `runtime`, `session`, `mesh`, `state` and `path` and need several processes with a distributed \
-  XLA runtime and shared storage. No checked program builds an `XlaProcessBarrier`."""
+check = "excerpt"
+of = "checkpoints-distributed"
 
 [[cases]]
 id = "checkpoints-preemption-and-restart"
@@ -2493,14 +2690,9 @@ check = "run"
 id = "mosaic-reusing-tensor-memory-1"
 owner = "ryft-mosaic"
 markdown = { path = "crates/ryft-mosaic/README.md", heading = "Reusing Tensor Memory", index = 1 }
-check = "pending"
-reason = """\
-  Imports and a kernel that replace the `ryft::kernel` and `ryft::mosaic` imports, both kernels and the \
-  `definition` call of `mosaic-staging-gpu-operations`. A `markdown` case reads exactly one block, and an `excerpt` \
-  needs a case whose program holds these lines, but no chapter, README block or example target shows that variant, \
-  so it cannot be registered. Closing this needs a `markdown` key that applies a replacement block to another case's \
-  program, or a variant case that is shown only through the excerpts that name it. The variant assembled by hand \
-  passed `check xla-cpu` as a run on 2026-12-18."""
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "run"
 
 [[cases]]
 id = "mosaic-reusing-tensor-memory-2"
@@ -2577,6 +2769,7 @@ owner = "ryft"
 example = "checkpoints_hugging_face"
 group = "host"
 check = "environment-required"
+manual = true
 environment = """\
   a downloaded Safetensors file such as GPT-2 `model.safetensors` and a run directory, passed as two arguments"""
 
@@ -2586,7 +2779,10 @@ owner = "ryft"
 example = "checkpoints_multi_tier"
 group = "host"
 check = "environment-required"
-environment = "writable mounts at `/mnt/node-a` and `/mnt/node-b` and a durable root at `/mnt/durable`"
+manual = true
+environment = """\
+  writable roots at `/mnt/node-a`, `/mnt/node-b` and `/mnt/durable` with a fresh `experiment-7` run directory under \
+  each root because retention can delete older checkpoints"""
 
 [[cases]]
 id = "example-checkpoints-named-values"
@@ -2628,7 +2824,10 @@ owner = "ryft"
 example = "kernels_cutile"
 group = "xla-cpu"
 check = "environment-required"
-environment = "an NVIDIA GPU, the CUDA 13 PJRT plugin and `tileiras` from CUDA 13.3 or newer at `RYFT_CUTILE_TILEIRAS`"
+manual = true
+environment = """\
+  an NVIDIA GPU, the `cuda-13` feature in addition to `cutile`, and `tileiras` from CUDA 13.3 or newer at \
+  `RYFT_CUTILE_TILEIRAS`"""
 
 [[cases]]
 id = "example-kernels-loops"
@@ -2707,6 +2906,13 @@ example = "models_transformer_benchmark"
 group = "xla-cpu"
 check = "check-only"
 
+[[cases]]
+id = "example-optimizers-composition"
+owner = "ryft"
+example = "optimizers_composition"
+group = "host"
+check = "run"
+
 [[readmes]]
 path = "README.md"
 
@@ -2730,6 +2936,9 @@ path = "crates/ryft-mlir/README.md"
 
 [[readmes]]
 path = "crates/ryft-mosaic/README.md"
+
+[[readmes]]
+path = "crates/ryft-optimizers/README.md"
 
 [[readmes]]
 path = "crates/ryft-pjrt/README.md"
@@ -2756,6 +2965,10 @@ group = "host"
 
 [[doctests]]
 package = "ryft-kernels"
+group = "host"
+
+[[doctests]]
+package = "ryft-optimizers"
 group = "host"
 
 [[doctests]]

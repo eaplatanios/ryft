@@ -9,38 +9,39 @@ fn families<A: ArrayOperations>(
     samples: &A,
     matrix: &A,
 ) -> Result<Vec<(&'static str, A)>, ProgramError> {
+    // Construct constants with the shape and data type of the samples.
     let zero = samples.zero_like()?;
     let one = samples.one_like()?;
     let half = samples.fill_like(0.5f32)?;
 
-    // Elementwise arithmetic, math functions, rounding and extrema.
+    // Apply arithmetic, rounding and clipping to each element.
     let arithmetic = samples.sub(&one)?.abs()?;
     let tanh = samples.tanh()?;
     let rounded = samples.sub(&half)?.round()?;
     let clamped = samples.clamp(&samples.fill_like(-1.0f32)?, &one)?;
 
-    // Comparison, logical operations and elementwise selection.
+    // Compare with zero and use the Boolean arrays as masks.
     let positive = samples.greater_than(&zero)?;
     let negative = samples.less_than(&zero)?;
     let nonzero = positive.or(&negative)?;
     let relu = positive.select(samples, &zero)?;
 
-    // Reductions, scans along an axis, sorting and normalization.
+    // Reduce each matrix row. Scan, sort and normalize the samples.
     let row_sums = matrix.sum(&[1])?;
     let row_argmax = matrix.argmax(1)?;
     let running = samples.cumulative_sum(0)?;
     let sorted = A::sort(&[samples.clone()], 0, SortDirection::Descending)?;
     let softmax = samples.softmax(0)?;
 
-    // Linear algebra.
+    // Contract the columns of the matrix with the sample vector.
     let product = A::einsum("ij,j->i", [matrix, samples])?;
 
-    // Shape manipulation.
+    // Rearrange axes, join vectors and take a slice of the matrix.
     let transposed = matrix.transpose([1, 0])?;
     let stacked = A::concatenate([samples, &relu], 0)?;
     let first_row = A::slice(matrix, &[0, 0], &[1, 3], &[1, 1])?;
 
-    // Constants and data type conversions.
+    // Compare integer positions with the samples converted to integers.
     let positions = samples.iota_like(0, DataType::I32)?;
     let integers = samples.convert_element_type(DataType::I32)?;
 

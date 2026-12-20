@@ -14,11 +14,13 @@ fn composed_hypotenuse<A: Mul + Add + Sqrt>(
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Pair the sides of three triangles. Squaring the last pair of
+    // sides overflows `F32` even though their hypotenuse fits.
     let left = Array::vector(vec![3.0f32, 5.0, 1e20])?;
     let right = Array::vector(vec![4.0f32, 12.0, 1e20])?;
 
-    // Evaluate the composition, and the standard library function that
-    // scales its inputs before it squares them.
+    // Compare the composition with the standard library function, which
+    // avoids overflowing the intermediate squares.
     let output = composed_hypotenuse(&left, &right)?;
     println!("composed = {:?}", output.elements::<f32>()?);
     println!("f32::hypot = {:?}", 1e20f32.hypot(1e20));

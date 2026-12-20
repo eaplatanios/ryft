@@ -4,6 +4,7 @@ use ryft::StopGradient;
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create the two signals. Only the middle samples agree.
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
     let reference = Array::vector(vec![-1.0f32, 0.0, 1.0])?;
 

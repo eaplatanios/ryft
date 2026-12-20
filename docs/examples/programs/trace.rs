@@ -4,6 +4,7 @@ use ryft::{Array, Mul, ProgramError, Reduce, trace};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Supply a signal whose type fixes the input type of the program.
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
 
     // Trace `energy` into a program. Only the type of `samples` matters,

@@ -11,6 +11,7 @@ members = [
     "crates/ryft-macros-tests",
     "crates/ryft-mlir",
     "crates/ryft-mosaic",
+    "crates/ryft-optimizers",
     "crates/ryft-pjrt",
     "crates/ryft-rocm",
     "crates/ryft-triton",
@@ -44,6 +45,7 @@ ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-featur
 ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features = false }
 ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
 ryft-mosaic = { path = "crates/ryft-mosaic", version = "0.0.1", default-features = false }
+ryft-optimizers = { path = "crates/ryft-optimizers", version = "0.0.1", default-features = false }
 ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
 ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = false }
 ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
@@ -64,6 +66,7 @@ getrandom = "0.4.1"
 half = "2.7.1"
 hex = "0.4.3"
 hmac = "0.13.0"
+indexmap = "2.13.0"
 indoc = "2.0.8"
 libc = "0.2.191"
 libloading = "0.9.1"

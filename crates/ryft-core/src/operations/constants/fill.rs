@@ -1,6 +1,6 @@
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayElement, ArrayIrContext, ArrayIrType, ArrayType,
-    Dimension, DimensionValue,
+    DataType, Dimension, DimensionValue, dispatch_on_array_element_type,
 };
 use crate::batching::{BatchAxis, BatchingContext, BatchingTracer};
 use crate::contexts::{Context, EagerContext, ProjectedContext, StagingContext};
@@ -19,17 +19,18 @@ use crate::partial::{PartialEvaluationContext, PartialTracer};
 use crate::programs::{Operation, OperationProjection, ProgramError, Type, TypeError, Typed, Value, ValueProjection};
 use crate::tracing::Tracer;
 
-/// Represents the ability to synthesize a value filled with one typed host literal. [`ArrayType`] implementations
-/// encode the literal as a rank-zero array, convert it to the requested element [`DataType`](crate::DataType) and
-/// [`Memory`](crate::Memory), and use ordinary broadcasting for every rank-positive result. This keeps the fill value
-/// explicit in Static Single Assignment (SSA) data flow and avoids the need for a separate array fill operation type.
+/// Represents the ability to synthesize a value filled with one typed host literal. Eager [`Array`] fills write the
+/// converted literal directly into unsharded arrays with the default layout. Staged fills encode the literal as a
+/// rank-0 array, convert it to the requested [`DataType`] and [`Memory`](crate::Memory), and broadcast it to the
+/// requested shape. This keeps the fill value explicit in Static Single Assignment (SSA) data flow and avoids the need
+/// for a separate array fill operation type.
 ///
-/// The rank-zero literal carries the rank-zero form of the requested [`Sharding`](crate::Sharding) (i.e., its mesh,
-/// reduced axes, and varying manual axes), so a fill of a type that varies over manual mesh axes (e.g., inside
-/// `shard_map`) is itself varying and combines with other varying values without further alignment. This is sound
-/// because a fill is a nondifferentiable constant, so no tangent flows through the `parallel_vary` that it skips.
-/// A fill holds the same value on every device, which is a valid value along reduced axes but not a partial sum, so
-/// types that are unreduced over any mesh axis are rejected. Use [`Zero`](crate::Zero) to create zero partial sums.
+/// The rank-0 literal carries the rank-0 form of the requested [`Sharding`](crate::Sharding) (i.e., its mesh, reduced
+/// axes, and varying manual axes), so a fill of a type that varies over manual mesh axes (e.g., inside `shard_map`) is
+/// itself varying and combines with other varying values without further alignment. This is sound because a fill is a
+/// non-differentiable constant, so no tangent flows through the `parallel_vary` that it skips. A fill holds the same
+/// value on every device, which is a valid value along reduced axes but not a partial sum, so types that are unreduced
+/// over any mesh axis are rejected. Use [`Zero`](crate::Zero) to create zero partial sums.
 ///
 /// For a fill value that is already an array or a tracer, compose [`ConvertElementType::convert_element_type`] with
 /// [`Broadcast::broadcast`] or [`Broadcast::broadcast_to`]. A scalar fills the whole result; array inputs follow the
@@ -62,15 +63,40 @@ pub trait Fill<L, V: Typed> {
 
 impl<L: ArrayElement, O: Operation<Type = ArrayType>> Fill<L, Array> for EagerContext<Array, O> {
     fn fill(&self, r#type: &ArrayType, value: L) -> Result<Array, ProgramError> {
-        if r#type.static_shape().is_none() {
+        fn fill_dense<T: ArrayElement>(r#type: &ArrayType, value: T) -> Result<Array, ProgramError> {
+            let mut output = Array::uninitialized(r#type.clone())?;
+            let width = ArrayAddressing::element_byte_width_for_data_type(T::data_type());
+            for element in output.storage_bytes_mut().chunks_exact_mut(width) {
+                value.encode(element);
+            }
+            Ok(output)
+        }
+
+        if r#type.identities().next().is_some() {
             return Err(TypeError::invalid(format!(
                 "cannot materialize a value of dynamically sized type `{}`; stage a rank-zero fill \
-                 and expand it with a dynamic `{BROADCAST_OPERATION_NAME}` operation instead",
-                r#type,
+                 and expand it with a dynamic `{}` operation instead",
+                r#type, BROADCAST_OPERATION_NAME,
             ))
             .into());
         }
-        fill_literal_array(r#type, value)?.broadcast(r#type.clone(), &[])
+
+        // Keep the placement checks and the conversion errors for types without elements on the broadcast path.
+        if r#type.layout().is_some()
+            || r#type.sharding().is_some()
+            || matches!(r#type.data_type(), DataType::Token | DataType::Zero)
+        {
+            return fill_literal_array(r#type, value)?.broadcast(r#type.clone(), &[]);
+        }
+
+        // Keep the exact encoding of a matching literal. Otherwise, convert once, even for an empty result.
+        if L::data_type() == r#type.data_type() {
+            return fill_dense(r#type, value);
+        }
+
+        dispatch_on_array_element_type!(r#type.data_type(), |Element| {
+            fill_dense(r#type, value.convert_to::<Element>()?)
+        })
     }
 }
 
@@ -295,14 +321,14 @@ where
 }
 
 /// Returns the rank-zero [`Array`] literal that a fill of `type` broadcasts, holding `value` converted to the element
-/// [`DataType`](crate::DataType) and placed in the [`Memory`](crate::Memory) of `type`. The literal carries the
-/// rank-zero form of the [`Sharding`](crate::Sharding) of `type` (i.e., the same mesh, reduced axes, and varying manual
-/// axes, but no dimension placements), so that broadcasting it to `type` changes neither its manual variation nor its
-/// manual reduction state. A fill holds the same value on every device, which is a valid value along reduced axes
-/// (they are computationally indistinguishable from replicated ones) but not a partial sum that still needs a
-/// cross-device reduction. Fills of types that are unreduced over any mesh axis are therefore rejected; use
-/// [`Zero`](crate::Zero) to create zero partial sums.
-pub(super) fn fill_literal_array<L: ArrayElement>(r#type: &ArrayType, value: L) -> Result<Array, ProgramError> {
+/// [`DataType`] and placed in the [`Memory`](crate::Memory) of `type`. The literal carries the rank-zero form of the
+/// [`Sharding`](crate::Sharding) of `type` (i.e., the same mesh, reduced axes, and varying manual axes, but no
+/// dimension placements), so that broadcasting it to `type` changes neither its manual variation nor its manual
+/// reduction state. A fill holds the same value on every device, which is a valid value along reduced axes (they are
+/// computationally indistinguishable from replicated ones) but not a partial sum that still needs a cross-device
+/// reduction. Fills of types that are unreduced over any mesh axis are therefore rejected; use [`Zero`](crate::Zero)
+/// to create zero partial sums.
+fn fill_literal_array<L: ArrayElement>(r#type: &ArrayType, value: L) -> Result<Array, ProgramError> {
     let literal = Array::scalar(value)?
         .convert_element_type(r#type.data_type())?
         .transfer_to_memory(r#type.memory())?;

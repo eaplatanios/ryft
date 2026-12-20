@@ -4,8 +4,8 @@ A matrix product, a batch of matrix-vector products and the scores of an attenti
 pairs some dimensions of two arrays, multiplies the paired elements and sums over some of those dimensions. This page
 writes the same contractions twice, once with `dot`, which names dimensions by their positions, and once with `einsum`,
 which names them with letters. It then computes attention for three queries whose weights you can work out by hand, and
-asks for a lower precision to see the result change. It assumes you have read
-[Creating Arrays](../arrays/creating-arrays.md) and [Built-In Operations](built-in-operations.md).
+asks for a lower precision to see the result change. It assumes you have read [Creating
+Arrays](../arrays/creating-arrays.md) and [Built-In Operations](built-in-operations.md).
 
 ## Example
 
@@ -51,7 +51,8 @@ The XLA program copies every input to a device and copies each result back to th
 
 </div>
 
-Both programs print the same lines:
+Compare the rows of `weights`. The first query gives equal weight to both keys. The other two each favor a different key
+by a factor of three. Both programs print the same results.
 
 ```text
 {{#include ../../examples/dot_products/output.txt}}
@@ -64,11 +65,14 @@ On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, the XLA
 ### Contracting and Batching Dimensions
 
 [`dot`](../api/ryft/trait.Dot.html#method.dot) takes the right-hand side input and a
-[`DotDimensionNumbers`](../api/ryft/struct.DotDimensionNumbers.html), which holds four lists of dimension indices. The
-first two pair the _contracting_ dimensions of the left-hand side and right-hand side inputs, whose products are summed.
-The last two pair the _batching_ dimensions, which are aligned item by item and kept. Every other dimension is a
-_result_ dimension and is kept as well. The output shape is the batching dimensions, followed by the result dimensions
-of the left-hand side and then those of the right-hand side, each in their original order.
+[`DotDimensionNumbers`](../api/ryft/struct.DotDimensionNumbers.html) with four lists of dimension indices. The first two
+lists pair the _contracting_ dimensions of the left-hand side and right-hand side inputs. Ryft sums the products over
+those dimensions. The last two lists pair the _batching_ dimensions, which Ryft aligns item by item. Every other
+dimension is a _result_ dimension.
+
+To predict the output shape, start with the batching dimensions in the order listed. Append the result dimensions of the
+left-hand side input, then those of the right-hand side input. Within each input, keep the result dimensions in their
+original order.
 
 | Product | Contracting | Batching | Shapes | Einsum |
 |---|---|---|---|---|
@@ -97,13 +101,14 @@ dimension. A letter that appears in two inputs pairs those dimensions. A letter 
 letters. In `"bij,bj->bi"` the letter `b` is a batching dimension, `j` is a contracting dimension and `i` is a result
 dimension. A letter repeated within one input selects its diagonal, and an einsum may take more than two inputs.
 
-`einsum` is not a separate operation. Ryft breaks it down into pairwise `dot` contractions, sums, diagonals and
-transposes, so every transform and backend that supports those operations supports it. The `einsum_with` call plans that
-decomposition every time it runs. The [`einsum`](../api/ryft/fn.einsum.html) function instead creates an
-[`EinsumComposite`](../api/ryft/struct.EinsumComposite.html). A _composite_ is a function that a program calls by name
-with a body of ordinary operations, and this one plans the decomposition once for each set of input types.
-[`EinsumOptions`](../api/ryft/struct.EinsumOptions.html) selects the order of the pairwise contractions and passes a
-precision and an accumulation data type to each of them.
+Ryft decomposes an einsum into operations such as pairwise `dot` contractions, sums, diagonals and transposes. The
+`einsum_with` call plans that decomposition every time it runs. [`EinsumOptions`](../api/ryft/struct.EinsumOptions.html)
+selects a contraction order and passes a precision and an accumulation data type to each contraction.
+
+If you repeat the same contraction, create an [`EinsumComposite`](../api/ryft/struct.EinsumComposite.html) once with
+[`einsum`](../api/ryft/fn.einsum.html) and reuse it. Ryft plans once per set of input types. A simple matrix product
+such as `"ij,jk->ik"` still stages inline. For a longer plan such as `"ij,jk,kl->il"`, Ryft can record a single call to
+a named composite whose body contains both contractions. This lets eager XLA dispatch the whole calculation at once.
 
 ### A Small Attention Calculation
 
@@ -127,23 +132,32 @@ $(4, 0)$ and $(0, 4)$.
 - The third query mirrors the second one and gives the weights $0.25$ and $0.75$ and the output $(1, 3)$.
 
 The program compares each weight with the value computed by hand to within $10^{-6}$ and each output to within
-$10^{-5}$, because `3.0f32.ln()` and the exponential round. Change `scale` to 1 and the scores of the second query
-double to $2 \ln 3$. Its weights become $9/10$ and $1/10$ and the program prints `[0.9000, 0.1000]` and
-`[3.6000, 0.4000]` before the first assertion fails. Without the scale, the scores grow with $d$, and the softmax
-concentrates its weight on fewer keys.
+$10^{-5}$, because `3.0f32.ln()` and the exponential round.
+
+What happens if you omit the scaling? In either program, change `0.5f32` in the definition of `scale` to `1.0f32`. The
+second query now has scores $2 \ln 3$ and 0. Its weights become $9/10$ and $1/10$, so the second row of `outputs`
+becomes `[3.6000, 0.4000]`. Doubling the scores concentrates more weight on the better match.
+
+The original assertions now fail. To check all three queries, change the expected arrays and run the program again. The
+first row stays the same because both keys still receive equal scores.
+
+| Binding | Value with the new scale |
+|---|---|
+| `expected_weights` | `[0.5f32, 0.5, 0.9, 0.1, 0.1, 0.9]` |
+| `expected_outputs` | `[2.0f32, 2.0, 3.6, 0.4, 0.4, 3.6]` |
 
 ## Varying the Precision
 
-Every contraction above ran at the default precision. A [`DotPrecision`](../api/ryft/enum.DotPrecision.html) passed to
-[`dot_with_precision`](../api/ryft/trait.Dot.html#method.dot_with_precision) changes how a contraction is computed and
-never changes its output type. It takes one of three forms.
+Every contraction above ran at the default precision. Pass a [`DotPrecision`](../api/ryft/enum.DotPrecision.html) to
+[`dot_with_precision`](../api/ryft/trait.Dot.html#method.dot_with_precision) to request a different calculation at the
+same output type. There are three ways to specify the precision.
 
-- A [`DotInputPrecision`](../api/ryft/enum.DotInputPrecision.html) for each input (`Default`, `High` or `Highest`) is a
-  hint. According to its documentation, it affects only `F32` contractions on accelerators, and CPU backends and the
-  reference backend use one implementation for every hint. This page checks only the `Highest` hint, on the CPU.
-- A [`DotAlgorithmPreset`](../api/ryft/enum.DotAlgorithmPreset.html), named `LHS_RHS_ACCUMULATION`, fixes the data types
-  that the contraction computes with. The inputs are rounded to the first two and the result to the third, before it is
-  converted to the output type.
+- A [`DotInputPrecision`](../api/ryft/enum.DotInputPrecision.html) for each input gives the backend a hint. Choose
+  `Default`, `High` or `Highest`. Hints affect `F32` contractions on accelerators. The CPU and reference backends use
+  the same implementation for every hint.
+- A [`DotAlgorithmPreset`](../api/ryft/enum.DotAlgorithmPreset.html) named `LHS_RHS_ACCUMULATION` requests types for the
+  left-hand side input, the right-hand side input and the accumulation. The backend determines how it implements the
+  request.
 - A [`DotAlgorithm`](../api/ryft/struct.DotAlgorithm.html) spells out the same choice field by field.
 
 The next program computes one inner product with four precisions. Its exact value is $3 + 2^{-10}$. The XLA version
@@ -163,7 +177,7 @@ selects the CPU explicitly, because the results of algorithms depend on the plat
 {{#include ../../examples/dot_products/precision_reference.rs:main}}
 ```
 
-The reference backend prints:
+Only the third line changes the value on the reference backend. Look for the contribution of $2^{-10}$ in each result.
 
 ```text
 {{#include ../../examples/dot_products/precision_reference_output.txt}}
@@ -181,7 +195,8 @@ The reference backend prints:
 {{#include ../../examples/dot_products/precision_xla.rs:main}}
 ```
 
-XLA on the CPU prints:
+Look at the last line. On the CPU the XLA backend rejects `tf32_tf32_f32` during lowering, before executing the dot
+product. The program expects the fourth call to fail.
 
 ```text
 {{#include ../../examples/dot_products/precision_xla_output.txt}}
@@ -189,33 +204,40 @@ XLA on the CPU prints:
 
 </div>
 
-The default precision and the `Highest` hint leave the result exact on both backends. The `BF16_BF16_F32` preset rounds
-both inputs to `BF16`, which keeps 7 mantissa bits. The first element, $1 + 2^{-10}$, needs 10 of them, so it becomes 1
-and the product becomes $1 + 2 = 3$. Both backends print that value.
+For these vectors the default precision and the `Highest` hint give the exact result on both backends. The
+`BF16_BF16_F32` preset gives 3, the result of rounding the inputs to `BF16`. The first element, $1 + 2^{-10}$, needs 10
+fraction bits. With only 7 it becomes 1, so the inner product becomes $1 + 2 = 3$.
 
-The `TF32_TF32_F32` preset is where the backends differ. The reference backend keeps `F32` inputs as they are for this
-preset, so it prints the exact result. XLA on the CPU rejects the algorithm, and the error names it. According to the
-source of the XLA lowering, the CPU accepts only the `F16_F16_F16`, `F32_F32_F32`, `F64_F64_F64` and `BF16_BF16_F32`
-presets and the `X3` and `X6` variants of the last one. This page ran only the two presets above. To run such a program
-on the CPU, choose one of those presets or keep the default precision. The `TensorFloat-32` presets are meant for GPUs.
-On the GB10, the program with `Platform::Cuda` in place of `Platform::Cpu` printed the same first three lines and
-`tf32_tf32_f32: 3.0009766`, so XLA accepted the preset there and the final assertion, which checks the CPU, failed.
-This page has not run the other `TensorFloat-32` presets.
+The [reference implementation](../api/ryft/struct.DotOperation.html) rounds `F32` inputs to `BF16` for this preset, and
+so does the XLA backend. XLA's own CPU compiler rounds them only for small contractions like this one, so for a CPU
+session Ryft converts the inputs to `BF16` before the contraction. To store the inputs as `BF16` as well, convert the
+arrays explicitly and [request an `F32` result](low-precision-arithmetic.md#accumulating-at-a-wider-type).
 
-According to the API documentation, which this page has not checked on a GPU, the default precision of an `F32`
-contraction may also use `TensorFloat-32` on GPUs. With XLA,
-[`with_default_f32_dot_precision`](../api/ryft_xla/compilation/options/struct.SessionCompilationOptions.html#method.with_default_f32_dot_precision)
-sets the precision of the `F32` contractions in a session that request the default precision. To keep the result of
-narrow inputs from losing precision, accumulate it at a wider data type, which
-[Low Precision Arithmetic](low-precision-arithmetic.md) shows.
+For `TF32_TF32_F32` the reference backend keeps the original `F32` inputs, so it prints the exact result. XLA rejects
+that preset on the CPU. Its CPU lowering accepts `F16_F16_F16`, `F32_F32_F32`, `F64_F64_F64`, `BF16_BF16_F32` and the
+`X3` and `X6` variants of the last one. Choose a supported preset or keep the default precision on the CPU. This example
+exercises only the two presets in the output.
+
+`TensorFloat-32` targets GPUs. On the GB10 the program printed the same first three lines and `tf32_tf32_f32:
+3.0009766`. To reproduce that run, enable `features = ["cuda-13"]` on `ryft` as described in [Accelerator
+Plugins](../getting-started/installation.md#accelerator-plugins). Then replace `Platform::Cpu` with `Platform::Cuda` and
+the final `None` in the assertion with `Some(exact)`. Other GPU configurations can give different results.
+
+The default precision of an `F32` contraction may itself use `TensorFloat-32` on GPUs. This example cannot distinguish
+that case because $1 + 2^{-10}$ fits in the 10 fraction bits of `TensorFloat-32`. With XLA,
+[`with_default_f32_dot_precision`][precision] sets the precision of the `F32` contractions in a session that request the
+default precision.
+
+[precision]:
+  ../api/ryft_xla/compilation/options/struct.SessionCompilationOptions.html#method.with_default_f32_dot_precision
 
 ## Further Examples
 
 - [Training a Network on XOR](../training/xor.md) builds each layer on `DotDimensionNumbers::matmul()` and
   differentiates through it.
 - [`dot_product_attention`](../api/ryft/fn.dot_product_attention.html) stages attention as a named function that
-  backends may replace with their own kernels. According to its documentation, the XLA backend uses the fused
-  attention kernels of cuDNN when the configuration and the input types are eligible. This page has not run it.
+  backends may replace with their own kernels. According to its documentation, the XLA backend uses the fused attention
+  kernels of cuDNN when the configuration and the input types are eligible. This page has not run it.
 - [Low Precision Arithmetic](low-precision-arithmetic.md) measures the error of narrow data types and of block scaling.
 - The API reference for [`DotDimensionNumbers`](../api/ryft/struct.DotDimensionNumbers.html) and
   [`Einsum`](../api/ryft/trait.Einsum.html) defines the contracts this page relies on.

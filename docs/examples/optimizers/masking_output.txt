@@ -1,0 +1,6 @@
+masked:      update = [0.1000, -4.0000]
+  state leaf $.inner_state.adam.count
+  state leaf $.inner_state.adam.first_moments.x
+  state leaf $.inner_state.adam.second_moments.x
+  state leaf $.inner_state.learning_rate.count
+partitioned: update = [0.1000, 0.0000]

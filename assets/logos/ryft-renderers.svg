@@ -1,0 +1,62 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>ryft-renderers</title>
+  <desc>Two folded curly braces.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+      [stop-color="#00BCEA"] { stop-color: #00D6FA; }
+      [stop-color="#00C4E6"] { stop-color: #00F0F5; }
+      [stop-color="#FF966F"] { stop-color: #FFB689; }
+    }
+  </style>
+  <g transform="translate(3.04768 3.04768) scale(0.476190 0.476190)">
+    <defs>
+      <linearGradient id="RyftRenderers1" gradientUnits="userSpaceOnUse" x1="87" y1="76" x2="50" y2="174">
+        <stop offset="0" stop-color="#571ABF"/>
+        <stop offset="0.28" stop-color="#9B2BB7"/>
+        <stop offset="0.72" stop-color="#F75C9F"/>
+        <stop offset="1" stop-color="#FF9E83"/>
+      </linearGradient>
+      <linearGradient id="RyftRenderers2" gradientUnits="userSpaceOnUse" x1="23" y1="98" x2="85" y2="14">
+        <stop offset="0" stop-color="#FF8CC3"/>
+        <stop offset="0.37" stop-color="#B655F9"/>
+        <stop offset="0.81" stop-color="#7438FA"/>
+        <stop offset="1" stop-color="#5A46FD"/>
+      </linearGradient>
+      <linearGradient id="RyftRenderers3" gradientUnits="userSpaceOnUse" x1="38" y1="157" x2="105" y2="238">
+        <stop offset="0" stop-color="#E66DB6"/>
+        <stop offset="0.31" stop-color="#9444EE"/>
+        <stop offset="0.52" stop-color="#6537EF"/>
+        <stop offset="0.74" stop-color="#2274FF"/>
+        <stop offset="1" stop-color="#00CFEB"/>
+      </linearGradient>
+      <linearGradient id="RyftRenderers4" gradientUnits="userSpaceOnUse" x1="87" y1="76" x2="50" y2="174">
+        <stop offset="0" stop-color="#1755DD"/>
+        <stop offset="0.4" stop-color="#5026E6"/>
+        <stop offset="0.8" stop-color="#953AF3"/>
+        <stop offset="1" stop-color="#F563C3"/>
+      </linearGradient>
+      <linearGradient id="RyftRenderers5" gradientUnits="userSpaceOnUse" x1="23" y1="98" x2="85" y2="14">
+        <stop offset="0" stop-color="#7954FA"/>
+        <stop offset="0.39" stop-color="#1C91FF"/>
+        <stop offset="0.76" stop-color="#00BCEA"/>
+        <stop offset="1" stop-color="#00C4E6"/>
+      </linearGradient>
+      <linearGradient id="RyftRenderers6" gradientUnits="userSpaceOnUse" x1="38" y1="157" x2="105" y2="238">
+        <stop offset="0" stop-color="#C25BEE"/>
+        <stop offset="0.49" stop-color="#FF758F"/>
+        <stop offset="1" stop-color="#FF966F"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(0 0) scale(1)">
+      <path fill="url(#RyftRenderers1)" d="M2 128C2 114 10 105 22 101C33 97 33 92 33 75C33 35 53 14 90 14C92 14 94 14 96 14C125 14 125 56 96 56C95 56 94 56 93 56C80 56 79 61 79 77C79 106 74 117 58 128C74 139 79 150 79 179C79 195 80 200 93 200C94 200 95 200 96 200C125 200 125 242 96 242C94 242 92 242 90 242C53 242 33 221 33 181C33 164 33 159 22 155C10 151 2 142 2 128Z"/>
+      <path fill="url(#RyftRenderers2)" d="M2 128C2 114 10 105 22 101C33 97 33 92 33 75C33 35 53 14 90 14C92 14 94 14 96 14C125 14 125 56 96 56C62 51 72 92 38 108C19 116 2 111 2 128Z"/>
+      <path fill="url(#RyftRenderers3)" d="M2 128C2 145 19 140 38 148C72 164 62 205 96 200C125 200 125 242 96 242C94 242 92 242 90 242C53 242 33 221 33 181C33 164 33 159 22 155C10 151 2 142 2 128Z"/>
+    </g>
+    <g transform="translate(256 0) scale(-1 1)">
+      <path fill="url(#RyftRenderers4)" d="M2 128C2 114 10 105 22 101C33 97 33 92 33 75C33 35 53 14 90 14C92 14 94 14 96 14C125 14 125 56 96 56C95 56 94 56 93 56C80 56 79 61 79 77C79 106 74 117 58 128C74 139 79 150 79 179C79 195 80 200 93 200C94 200 95 200 96 200C125 200 125 242 96 242C94 242 92 242 90 242C53 242 33 221 33 181C33 164 33 159 22 155C10 151 2 142 2 128Z"/>
+      <path fill="url(#RyftRenderers5)" d="M2 128C2 114 10 105 22 101C33 97 33 92 33 75C33 35 53 14 90 14C92 14 94 14 96 14C125 14 125 56 96 56C62 51 72 92 38 108C19 116 2 111 2 128Z"/>
+      <path fill="url(#RyftRenderers6)" d="M2 128C2 145 19 140 38 148C72 164 62 205 96 200C125 200 125 242 96 242C94 242 92 242 90 242C53 242 33 221 33 181C33 164 33 159 22 155C10 151 2 142 2 128Z"/>
+    </g>
+  </g>
+</svg>

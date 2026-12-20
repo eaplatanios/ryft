@@ -96,8 +96,8 @@ element type on the same device can [reuse the compiled code][xla-example].
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA and checkpointing by default. You can also depend directly on the published
-crates below.
+transformations, and macros. It enables XLA, checkpointing, and optimizers by default. You can also depend directly on
+the published crates below.
 
 ### Transform a Function
 
@@ -110,11 +110,14 @@ computation into a reusable program.
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-macros`][ryft-macros]
 
-### Save and Restore Training State
+### Train and Run Models
 
-Import pretrained weights from a [safetensors file][hugging-face]. Save model parameters and other training state
-together so you can [resume training from a checkpoint][checkpoint-recovery].
+Import pretrained weights from a [safetensors file][hugging-face]. To train a model, use an optimizer such as
+[AdamW][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
+can [resume training from a checkpoint][checkpoint-recovery].
 
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-checkpoints`][ryft-checkpoints]
 
@@ -158,13 +161,15 @@ checks the examples in the guide and the crate READMEs.
 ## Feature Flags
 
 The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports the core
-APIs and macros at the crate root. By default, Ryft enables `xla` and `checkpoints`. Set `default-features = false` if
-you only need the built-in arrays and transformations. The [core example][core-example] runs `energy` this way.
+APIs and macros at the crate root. By default, Ryft enables `xla`, `checkpoints`, and `optimizers`. Set
+`default-features = false` if you only need the built-in arrays and transformations. The [core example][core-example]
+runs `energy` this way.
 
 - **`xla`** adds [`ryft::xla`][ryft-xla] for placement and compilation, [`ryft::mlir`][ryft-mlir] for building and
   transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt] for device access and execution.
 - **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can save
   device arrays and restore them with a different sharding.
+- **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
 - **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
   **`zstd`** enables `zarr` and adds optional Zstandard compression for individual chunks.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
@@ -186,9 +191,11 @@ rules][xla-accelerators].
 
 ## Extending Ryft
 
-- **Define a Model** by deriving [`Parameterized`][macros-parameters] on a Rust struct that holds the weights and
-  biases. Gradients have the same structure as the model, and you can [save and restore][ryft-checkpoints] its
-  parameters directly.
+- **Define a Model** by deriving [`Parameterized`][macros-parameters] on your Rust structs so Ryft can find their
+  weights and biases. Gradients have the same structure as the model, and [optimizers][ryft-optimizers] and
+  [checkpoints][ryft-checkpoints] can work with those parameters directly.
+- **Add an Optimizer** by implementing [`Optimizer`][optimizers-lib] to turn gradients and optimizer state into
+  parameter updates and the next state.
 - **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
   translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
 - **Write a Kernel:** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles. Share
@@ -203,6 +210,9 @@ rules][xla-accelerators].
 - The [batched tracing example][core-batched-tracing] traces `energy` inside `batch` and prints the program that the
   batching rule records.
 - The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
+- The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
+- The [optimizer composition example][optimizer-composition] averages two batches of gradients, clips their global norm
+  and decays only the weight. It needs only host arrays.
 - The [Hugging Face example][hugging-face] imports a safetensors file, saves three steps with `Checkpointer`, keeps the
   latest two checkpoints and restores the newest one.
 - The [checkpoint recovery example][checkpoint-recovery] measures how much training a job repeats after losing one local
@@ -247,6 +257,9 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
+[optimizer-composition]: https://docs.rs/crate/ryft/latest/source/examples/optimizers/composition.rs
+[optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
+[optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
@@ -256,6 +269,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-macros]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
 [ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
 [ryft-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
+[ryft-optimizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md
 [ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
 [ryft-rocm]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md

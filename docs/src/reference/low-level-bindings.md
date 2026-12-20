@@ -7,15 +7,15 @@ and you can call them yourself when you need a program that Ryft does not trace 
 on your behalf.
 
 This page follows one matrix product through both layers. A StableHLO function multiplies a $2 \times 3$ matrix by a
-$3 \times 2$ matrix, the CPU plugin compiles and runs it, and the program checks the four entries on the host. Along
-the way it lists which object must stay alive for which call. You need to know Rust lifetimes and matrix
-multiplication, but not MLIR or PJRT. For the managed path, where a session owns all of these objects, see
-[Sessions and Platforms](../xla/sessions-and-platforms.md).
+$3 \times 2$ matrix, the CPU plugin compiles and runs it, and the program checks the four entries on the host. Along the
+way it lists which object must stay alive for which call. You need to know Rust lifetimes and matrix multiplication, but
+not MLIR or PJRT. To let Ryft lower the program and manage compilation and execution for you, see [Sessions and
+Platforms](../xla/sessions-and-platforms.md).
 
 ## Example
 
-The only dependency is `ryft` with its `xla` feature, which also exposes `ryft::mlir` and `ryft::pjrt`. The first
-build downloads a native library of about 160 MB unless a copy is already cached. The program needs no accelerator:
+The only dependency is `ryft` with its `xla` feature, which also exposes `ryft::mlir` and `ryft::pjrt`. The first build
+downloads a native library of about 160 MB unless a copy is already cached. The program runs on the CPU.
 
 ```toml
 {{#include ../../generated/low-level-bindings-stable-hlo-matmul.toml}}
@@ -27,7 +27,8 @@ build downloads a native library of about 160 MB unless a copy is already cached
 {{#include ../../examples/low_level_bindings/stable_hlo_matmul.rs:main}}
 ```
 
-`cargo run` prints the module the program built and the entries of the product in row-major order:
+`cargo run` prints the module and the product in row-major order. Look for `contracting_dims = [1] x [0]` on the
+`stablehlo.dot_general` line. Those dimensions tell you which entries contribute to the first result, 58.
 
 ```text
 {{#include ../../examples/low_level_bindings/stable_hlo_matmul_output.txt}}
@@ -67,8 +68,9 @@ dimension 0 of the right matrix computes
 $$ (AB)_{ij} = \sum_{k=0}^{2} A_{ik} B_{kj} , $$
 
 where $A$ is the left matrix, $B$ the right matrix and $i$ and $j$ index the rows and columns of the $2 \times 2$
-result. Both lists of batch dimensions are empty, which is why the printed operation shows only
-`contracting_dims = [1] x [0]`.
+result. For the first entry, multiply the first row of $A$ by the first column of $B$ and sum the products,
+$1 \cdot 7 + 2 \cdot 9 + 3 \cdot 11 = 58$. Both lists of batch dimensions are empty, which is why the printed operation
+shows only `contracting_dims = [1] x [0]`.
 
 ### Serializing the Module
 
@@ -76,7 +78,7 @@ result. Both lists of batch dimensions are empty, which is why the printed opera
 them. `bytecode()` writes the module into a new `Vec<u8>`, and `Program::Mlir` owns those bytes. Nothing in PJRT
 refers back to MLIR, so the program drops the module and the context before it compiles anything.
 
-The order of the two `drop` calls matters. The module borrows the context, so swapping them fails to compile:
+The module borrows the context, so swapping the two `drop` calls produces this compiler error.
 
 ```text
 error[E0505]: cannot move out of `context` because it is borrowed
@@ -115,9 +117,10 @@ inputs unchanged. `ExecutionDeviceInputs` holds the inputs for one device in the
 launch identifier, an execution context, a call location, incarnation identifiers, a single device to run on and
 custom options, and this program uses none of them.
 
-`execute` only borrows the input list. With `drop(inputs)` right after the call, the program prints the same product.
-A small CPU program has usually finished by the time `execute` returns, so that run does not show what happens when
-an input is released while a device still reads it. The example keeps its inputs until the end of `main`.
+`execute` takes ownership of the `device_inputs` vector. Each entry borrows a slice of `inputs` for the call. With
+`drop(inputs)` right after the call, the program prints the same product. A small CPU program has usually finished by
+the time `execute` returns, so that run does not show what happens when an input is released while a device still reads
+it. The example keeps its inputs until the end of `main`.
 
 `execute` returns an `Execution`, which pairs the output buffers with a fence for the whole launch. Dispatch is
 asynchronous. `execution.block_until_ready()?` waits until every device finishes and returns the first error of the
@@ -133,10 +136,10 @@ the 16 bytes. If you drop the event before that, Ryft keeps the vector alive unt
 
 ## What Must Outlive Each Call
 
-The table lists each object of the example, what it borrows and the last call that needs it. The borrow checker
-enforces every row whose object borrows another. For the host bytes and the copy event, the guarantee comes from the
-documentation of [`Client::buffer`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/src/buffers.rs)
-and of [`Event`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/src/events.rs).
+The table lists each object of the example, what it borrows and the last call that needs it. The borrow checker enforces
+every row whose object borrows another. For the host bytes and the copy event, the guarantee comes from the
+documentation of [`Client::buffer`](../api/ryft_pjrt/clients/struct.Client.html#method.buffer) and
+[`Event`](../api/ryft_pjrt/events/struct.Event.html).
 
 | Object | Created by | Borrows | Needed until |
 |---|---|---|---|
@@ -155,8 +158,8 @@ For the input and output buffers, the table states only what the types require. 
 read the product, and the runs on this page do not establish that releasing a buffer earlier is safe while a device
 still uses it.
 
-The `client` row is the one that shapes code around these bindings. A helper function that creates its own client and
-returns `client.compile(program, options)?` does not compile, because the executable would outlive the client:
+The `client` row shapes how to write a helper that returns a loaded executable. If the helper creates a local client,
+the executable would outlive it. Returning `client.compile(&program, &options)` then produces a compiler error.
 
 ```text
 error[E0515]: cannot return value referencing local variable `client`
@@ -174,5 +177,7 @@ its compilation cache.
   distinguishes the readiness of one buffer, the completion of a launch and the copy event.
 - The [native library README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md) traces
   both bindings into the static library and explains how plugins for accelerators are found.
-- The [`dot_general` tests](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/src/dialects/stable_hlo/operations/linear_algebra.rs)
-  build a batched matrix product and inspect its batch and contracting dimensions.
+- The [`dot_general` tests][dot-tests] build a batched matrix product and inspect its batch and contracting dimensions.
+
+[dot-tests]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/src/dialects/stable_hlo/operations/linear_algebra.rs

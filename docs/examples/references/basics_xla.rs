@@ -41,6 +41,19 @@ fn main() -> Result<(), Error> {
     println!("view read: {}", host(&middle.read()?)?);
     println!("counts read: {}", host(&counts.read()?)?);
 
+    // Try writing three elements through the two-element view. Check
+    // that the rejected write leaves the last count unchanged.
+    let replacement = device(vec![5.0f32, 6.0, 7.0])?;
+    let error = middle.write(&replacement).expect_err("wrong view length");
+    println!("write error: {error}");
+    let unchanged = counts.read()?;
+    println!("after rejected write: {}", host(&unchanged)?);
+
+    // Widen the view to include the last count and retry the same write.
+    let tail = counts.at(&index![1..4]).view()?;
+    tail.write(&replacement)?;
+    println!("wider view: {}", host(&tail.read()?)?);
+
     // Freeze the reference to take its final contents. A clone of the
     // handle names the same allocation, so it cannot be read afterward.
     let alias = counts.clone();
@@ -53,7 +66,11 @@ fn main() -> Result<(), Error> {
     // stored value and leave this array unchanged.
     println!("zeros: {}", host(&zeros)?);
 
-    assert_eq!(last, Array::vector(vec![1.0f32, 5.0, 6.0, 0.0])?);
+    // Read the earlier snapshot back from the device after the freeze.
+    // Only the successful write changed the last count.
+    let unchanged = host(&unchanged)?;
+    assert_eq!(unchanged, Array::vector(vec![1.0f32, 5.0, 6.0, 0.0])?);
+    assert_eq!(last, Array::vector(vec![1.0f32, 5.0, 6.0, 7.0])?);
 
     Ok(())
 }

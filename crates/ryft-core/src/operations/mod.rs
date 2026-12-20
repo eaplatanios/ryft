@@ -390,7 +390,7 @@ pub trait ElementwiseOperation: Operation<Type = ArrayType> {
     /// Broadcasts input shapes and placement after validating matching manual variation. Operations with specialized
     /// reduction-state rules may normalize those states before calling this function and restore their output state.
     fn infer_elementwise_broadcast_type(&self, input_types: &[ArrayType]) -> Result<ArrayType, TypeError> {
-        ArrayType::check_matching_manual_variation(self.name(), &input_types.iter().collect::<Vec<_>>())?;
+        ArrayType::validate_matching_manual_variation(self.name(), input_types.iter())?;
         ArrayType::broadcasted(input_types)
             .map_err(|_| TypeError::invalid(format!("`{}` input types are not broadcast-compatible", self.name())))
     }

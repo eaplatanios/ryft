@@ -1,4 +1,97 @@
-/* Styles for the Ryft guide on top of mdBook's themes. Colors come from the theme variables, so every theme works. */
+/* Styles for the Ryft guide on top of mdBook's themes. */
+
+/* Keep links, selected tabs and the current chapter legible against the reading column and the darker sidebar. */
+html.navy,
+html.coal {
+    --links: #80c9f5;
+    --sidebar-active: var(--links);
+    --icons: #99a3b3;
+}
+
+html.rust {
+    --links: #16547a;
+    --inline-code-color: #514d40;
+}
+
+html.ayu {
+    --links: #55bce5;
+}
+
+#mdbook-searchresults-header {
+    color: var(--fg);
+}
+
+.content main a:not(.header) {
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+    text-underline-offset: 0.16em;
+}
+
+.content main a:hover {
+    text-decoration-color: currentColor;
+}
+
+/* A link in the outline can wrap onto several lines. Mark the current section even without the theme's accent color. */
+#mdbook-sidebar .current-header {
+    font-weight: bold;
+}
+
+#mdbook-sidebar-toggle:focus-visible,
+.content :focus-visible {
+    outline: 2px solid var(--links);
+    outline-offset: 2px;
+}
+
+.content main summary {
+    cursor: pointer;
+    color: var(--links);
+    font-weight: 600;
+    line-height: 1.45;
+    padding-block: 0.4em;
+}
+
+.content main summary:hover {
+    text-decoration: underline;
+}
+
+/* Keep an identifier beside the first line of its explanation. Give the text the space that mdBook normally reserves
+   for 20 pixels of padding on each side of every cell. */
+.content main :is(th, td) {
+    padding: 0.4em 0.55em;
+    text-align: start;
+    vertical-align: top;
+    line-height: 1.4;
+}
+
+/* Keep the row label visible as the reader scrolls across the results. */
+.table-wrapper.pinned :is(th, td):first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    background: var(--bg);
+    box-shadow: 1px 0 var(--table-border-color);
+}
+
+.table-wrapper.pinned th:first-child {
+    background: var(--table-header-bg);
+}
+
+.table-wrapper.pinned tbody tr:nth-child(even) td:first-child {
+    background: var(--table-alternate-bg);
+}
+
+@media (max-width: 619px) {
+    .content main :is(ul, ol) {
+        padding-inline-start: 1.4em;
+    }
+
+    .content main :is(h1, h2, h3, h4):target::before {
+        display: none;
+    }
+
+    .katex-display {
+        font-size: 0.875em;
+    }
+}
 
 /* Display math scrolls inside its own box on a narrow screen. Without this rule the page clips the end of an
    equation that is wider than the column. */
@@ -6,6 +99,93 @@
     overflow-x: auto;
     overflow-y: hidden;
     padding-block: 0.25em;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Examples
+
+   Keep mdBook's copy control in its own row. A floating control covers the first line of a long import and a
+   hover-only control is out of reach on a touch screen or with the keyboard.
+   ------------------------------------------------------------------------------------------------------------------ */
+
+@media screen {
+    .content pre > .buttons {
+        position: static;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.5em;
+        padding: 0.15rem 0.4rem 0.15rem 1rem;
+        background: var(--table-alternate-bg);
+        border-bottom: 1px solid var(--table-border-color);
+        color: var(--fg);
+        font: 1.35rem var(--mono-font);
+        visibility: visible;
+        opacity: 1;
+        cursor: auto;
+    }
+
+    .content pre > .buttons span {
+        margin-inline-end: auto;
+    }
+
+    .content pre > .buttons label:not([hidden]) {
+        display: flex;
+        align-items: center;
+        gap: 0.35em;
+        min-height: 3.2rem;
+        font: 1.35rem "Open Sans", sans-serif;
+        cursor: pointer;
+    }
+
+    .content pre > .buttons input {
+        margin: 0;
+        accent-color: var(--links);
+        cursor: pointer;
+    }
+
+    .content pre > .buttons :hover {
+        color: inherit;
+        background-color: transparent;
+    }
+
+    .content pre > .buttons button.clip-button {
+        position: relative;
+        margin: 0;
+        padding: 0.45em 0.7em;
+        border: 0;
+        color: var(--links);
+        background: transparent;
+        font: 600 1.4rem "Open Sans", sans-serif;
+        cursor: pointer;
+    }
+
+    .content pre > .buttons button.clip-button::before {
+        content: none;
+    }
+
+    .content pre > .buttons button.clip-button:hover {
+        text-decoration: underline;
+    }
+
+    .content .clip-button .tooltiptext {
+        left: auto;
+        right: 0;
+        transform: none;
+        font-size: 1.3rem;
+    }
+
+    /* Preserve indentation, diagrams and aligned output until the reader asks to wrap a particular block. */
+    .content pre:has(> .buttons input:checked) > code {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+}
+
+@media print {
+    pre > .buttons {
+        display: none;
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -132,6 +312,10 @@
 .coal .hljs-meta,
 .navy .hljs-meta {
     color: #de935f;
+}
+
+.ayu .hljs-comment {
+    color: #98a3ad;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------

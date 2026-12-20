@@ -6,12 +6,14 @@ use ryft::xla::{
 // ANCHOR_END: imports
 
 // ANCHOR: model
+/// A linear layer whose parameter structure is part of the dispatch key.
 #[derive(Clone, PartialEq, Eq, Hash, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,
     bias: P,
 }
 
+/// A two-layer network with a `tanh` activation between layers.
 #[derive(Clone, PartialEq, Eq, Hash, Parameterized)]
 struct Mlp<P: Parameter> {
     hidden: Linear<P>,
@@ -44,8 +46,7 @@ fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
     )?;
     let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
 
-    // Create a model with fixed initial weights, so that every run prints
-    // the same numbers.
+    // Fix the initial weights to compare runs from the same starting point.
     let model = Mlp {
         hidden: Linear {
             weights: Array::matrix(
@@ -66,67 +67,79 @@ fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
 // ANCHOR_END: functions
 
 // ANCHOR: main
-/// The model, the inputs, the targets and the learning rate of one step.
-type StepInputs<P> = (Mlp<P>, P, P, P);
+/// The Adam state of a model whose leaves have type `P`.
+type State<P> = ryft_optimizers::AdamState<P, Mlp<P>>;
 
-/// The next model and the loss before the update.
-type StepOutputs<P> = (Mlp<P>, P);
+/// The model, the Adam state, the inputs and the targets of one step.
+type StepInputs<P> = (Mlp<P>, State<P>, P, P);
+
+/// The next model, the next Adam state and the loss of one step.
+type StepOutputs<P> = (Mlp<P>, State<P>, P);
 
 /// Performs one training step on the tracers of a compiled function.
 fn train_step(
-    (model, inputs, targets, learning_rate): StepInputs<ArrayCompilationTracer>,
+    optimizer: &Adam<f64>,
+    (model, state, inputs, targets): StepInputs<ArrayCompilationTracer>,
 ) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
-    // Compute the loss function and its gradients.
+    // Differentiate the loss with respect to the model. The mini-batch
+    // is captured data and receives no gradients.
     let (loss, gradients) = differentiate_at(model.clone())
         .with_captures((inputs, targets))
         .value_and_gradient(|model, (inputs, targets)| {
             loss(&model, &inputs, &targets)
         })?;
 
-    // Move each parameter against its gradient.
-    let next = Parameterwise::from(model)
-        - Parameterwise::from(gradients) * learning_rate;
+    // Apply Adam's update and return the running statistics for reuse.
+    let (update, state) = optimizer.update(&model, gradients, state)?;
+    let model = model.apply_update(update)?;
 
-    Ok((next.into_inner(), loss))
+    Ok((model, state, loss))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Start with the same model, inputs and targets as the eager XOR loop.
     let (model, inputs, targets) = xor_problem()?;
-    let learning_rate = Array::scalar(0.2f32)?;
 
     // Create a session and copy the model and the data to a device.
     let session = Session::new()?;
-    let (mut model, inputs, targets, learning_rate) = session.place(
-        (model, inputs, targets, learning_rate),
-        PlacementOptions::default(),
-    )?;
+    let (mut model, inputs, targets) =
+        session.place((model, inputs, targets), PlacementOptions::default())?;
 
-    // Compile the whole step for one device. Donating the model lets XLA
-    // reuse its buffers for the next model.
+    // Create the optimizer and its initial state for this model.
+    let optimizer = Adam::new(0.05);
+    let mut state = optimizer.initialize(&model)?;
+
+    // Create a dispatcher for the whole step on one device. Donating the
+    // model and state lets XLA reuse their buffers for the next step.
     let mesh = session.mesh([])?;
     let options = CompilationOptions::new(mesh.clone()).with_donation_flags((
         vec![true; model.parameter_count()],
-        false,
+        vec![true; state.parameter_count()],
         false,
         false,
     ));
     let step = jit::<_, StepInputs<ArrayType>, StepOutputs<ArrayType>, _>(
-        |(), inputs| Ok(train_step(inputs)?),
+        |(), inputs| Ok(train_step(&optimizer, inputs)?),
         &session,
         options,
     );
 
     for index in 0..200 {
-        // Pass the model by value and keep the data for the next step.
-        let arguments =
-            (model, inputs.clone(), targets.clone(), learning_rate.clone());
-        let (next, loss) = step.execute((), arguments)?;
-        model = next;
+        // Run one step. The first call traces it and asks the session for
+        // an executable. Later calls reuse the same specialization.
+        let arguments = (model, state, inputs.clone(), targets.clone());
+        let (next_model, next_state, loss) = step.execute((), arguments)?;
+        model = next_model;
+        state = next_state;
 
-        // Copy the loss to the host only when we want to print it.
+        // Copy only the loss to the host every 50 steps. The next step
+        // uses the updated model and Adam state on the device.
         if index % 50 == 0 {
-            let loss = loss.copy_to_host()?.elements::<f32>()?[0];
-            println!("step {index:>3}: loss = {loss:.4}");
+            println!(
+                "step {:>3}: loss = {:.4}",
+                index,
+                loss.copy_to_host()?.elements::<f32>()?[0],
+            );
         }
     }
 
@@ -148,10 +161,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!((prediction - target).abs() < 0.01);
     }
 
-    // Check that the dispatcher compiled the step once and reused it.
+    // Check that only the first call needed a new specialization.
     let statistics = step.statistics();
     println!(
-        "compiled {} time, reused {} times",
+        "dispatch misses = {}, hits = {}",
         statistics.dispatch_misses, statistics.dispatch_hits,
     );
     assert_eq!(

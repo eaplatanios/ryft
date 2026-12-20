@@ -4,6 +4,7 @@ use ryft::xla::{PlacementOptions, Session};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create the model and the four labeled examples from the XOR tutorial.
     let (model, inputs, targets) = xor_problem()?;
 
     // Create a session, which connects this program to the devices that

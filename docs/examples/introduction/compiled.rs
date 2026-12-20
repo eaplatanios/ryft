@@ -6,8 +6,7 @@ use ryft::{Array, ArrayType, Mul, ProgramError, Reduce};
 // ANCHOR: main
 fn main() -> Result<(), Error> {
     // Create a session, which connects this program to the devices that
-    // XLA can run on. It picks the platform, compiles functions for it and
-    // owns the arrays placed there.
+    // XLA can run on. Each placed array retains its session.
     let session = Session::new()?;
 
     // Compile for one device. A mesh names the devices a function may use,
@@ -22,7 +21,9 @@ fn main() -> Result<(), Error> {
         options,
     );
 
-    for samples in [vec![-2.0f32, 0.0, 3.0], vec![1.0f32, 2.0, 2.0]] {
+    // Change the samples while keeping the input type fixed.
+    let signals = [vec![-2.0f32, 0.0, 3.0], vec![1.0f32, 2.0, 2.0]];
+    for (samples, expected) in signals.into_iter().zip([13.0, 9.0]) {
         // Copy the samples to the device and run the compiled function.
         let input = Array::vector(samples)?;
         let input = session.place(input, PlacementOptions::default())?;
@@ -32,13 +33,14 @@ fn main() -> Result<(), Error> {
         // which waits for the device to finish computing it.
         let output = output.copy_to_host()?.elements::<f32>()?;
         println!("energy = {output:?}");
+        assert_eq!(output, vec![expected]);
     }
 
-    // Check how often the dispatcher compiled. Both signals have three
-    // samples, so the second call reuses the code compiled for the first.
+    // Check that the dispatcher missed once and reused the executable
+    // on the second call.
     let statistics = compiled.statistics();
     println!(
-        "compiled {} time, reused {} time",
+        "dispatch misses = {}, hits = {}",
         statistics.dispatch_misses, statistics.dispatch_hits
     );
     assert_eq!((statistics.dispatch_misses, statistics.dispatch_hits), (1, 1));

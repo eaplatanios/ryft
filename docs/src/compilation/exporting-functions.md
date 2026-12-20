@@ -13,7 +13,7 @@ dimension that the example declares. The chapter applies to the XLA backend only
 
 ## Example
 
-The only dependency is `ryft` with its `xla` feature:
+The example uses `ryft` with its `xla` feature and `tempfile` to give the export a fresh directory.
 
 ```toml
 {{#include ../../generated/export-round-trip.toml}}
@@ -27,7 +27,9 @@ The only dependency is `ryft` with its `xla` feature:
 {{#include ../../examples/export/round_trip.rs:main}}
 ```
 
-On a host without an accelerator feature, `cargo run` prints the following:
+Run `cargo run` on the CPU. Look for the two inputs of `@main`, the buffer and its runtime extent. Follow them through
+`stablehlo.set_dimension_size` to see where the vector acquires its dynamic shape. The last three lines show the two
+energies and the platform check.
 
 ```text
 {{#include ../../examples/export/round_trip_output.txt}}
@@ -126,15 +128,17 @@ A [disk cache](compilation-cache.md) also stores compiled functions on disk, but
 |---|---|---|
 | Contents | StableHLO module and its calling contract | Compiled native executable and its metadata |
 | Created by | An explicit `export_staged_function` call | The session, after it compiles a program |
-| Loaded by | Any process whose platform is among the exported ones | Only the same Ryft, OpenXLA and JAX build, platform version, device kinds and `XLA_FLAGS` |
+| Loaded by | A compatible consumer on a supported mesh and platform | A session that verifies the key and signature |
 | Cost of use | A full compilation when loaded | Deserialization, with no compilation |
 | Purpose | Ship a function to another program, machine or release | Skip recompilation when the same program runs again |
 
-A cache entry is only valid for the exact compiler that produced it, so an upgrade or a new flag makes it unusable,
-and the session compiles again. An export survives those changes, as long as the reading build supports its StableHLO
-version, but every load pays for a compilation. In this version loading compiles outside the session's compilation
-cache, in memory and on disk, so the cache statistics do not count it and loading the same export again compiles it
-again.
+The [persistent key](compilation-cache.md#compatibility-checks) records the `ryft-xla` version, the OpenXLA and JAX
+revisions and the compiler flags that affect generated code. A new dump directory can leave the key unchanged. A new
+OpenXLA revision changes it.
+
+An export can survive such an upgrade if the consumer still supports the format, module and calling contract. Loading an
+export compiles outside both levels of the session's compilation cache. Loading the same export twice pays for two
+compilations and neither appears in the cache statistics. Keep the returned `ExecutableFunction` to run it again.
 
 ## Further Examples
 

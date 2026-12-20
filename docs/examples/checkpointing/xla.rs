@@ -8,35 +8,33 @@ use ryft::checkpoints::{
 use ryft::xla::{self, PlacementOptions, Session};
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
-    Parameterized, Parameterwise, ProgramError, Random, RandomAlgorithm,
-    differentiate_at,
+    Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
 };
+use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: step
-/// Draws a target between 2 and 4 and moves halfway toward it.
+/// Draws a target between 2 and 4 and takes one Adam step toward it.
 fn train_step(
+    optimizer: &Adam<f64>,
     state: TrainingState<xla::Array>,
 ) -> Result<TrainingState<xla::Array>, ProgramError> {
-    // Draw a sample and keep the generator state for the next draw.
+    // Draw a sample from the generator state, which also returns
+    // the advanced state for the next draw.
     let sample_type = ArrayType::scalar(DataType::F32);
     let (random, sample) = state.random.random_uniform(&sample_type)?;
     let two = sample.fill_like(2f32)?;
     let target = sample * two.clone() + two;
 
-    // Compute the gradients of the squared distance to the target.
+    // Compute the gradients and take one Adam step.
     let (_, gradients) = differentiate_at(state.point.clone())
         .with_captures(target)
         .value_and_gradient(|point, target| loss(&point, &target))?;
+    let (update, optimizer_state) =
+        optimizer.update(&state.point, gradients, state.optimizer)?;
+    let point = state.point.apply_update(update)?;
 
-    // Apply gradient descent to both coordinates. A learning rate of 0.25
-    // halves the distance because the gradient is twice the displacement.
-    let learning_rate = state.point.x.fill_like(0.25f32)?;
-    let point = Parameterwise::from(state.point)
-        - Parameterwise::from(gradients) * learning_rate;
-    let point = point.into_inner();
-
-    Ok(TrainingState { point, random })
+    Ok(TrainingState { point, optimizer: optimizer_state, random })
 }
 // ANCHOR_END: step
 
@@ -52,12 +50,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let random = Array::from_elements(random_type, &[42u64, 0])?;
     let (point, random) =
         session.place((point, random), PlacementOptions::default())?;
-    let initial = TrainingState { point, random };
+
+    // Create the initial state on the same device.
+    let optimizer = Adam::new(0.1);
+    let initial = TrainingState {
+        optimizer: optimizer.initialize(&point)?,
+        point,
+        random,
+    };
 
     // Train for six steps without interruption, for comparison.
     let mut expected = initial.clone();
     for _ in 0..6 {
-        expected = train_step(expected)?;
+        expected = train_step(&optimizer, expected)?;
     }
 
     // Open a run directory with a checkpointer, which saves the state under
@@ -80,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut checkpointer = open()?;
     let mut state = initial.clone();
     for step in 1..=4 {
-        state = train_step(state)?;
+        state = train_step(&optimizer, state)?;
         checkpointer.save(step, &state, &SaveOptions::new())?;
     }
     checkpointer.close()?;
@@ -92,22 +97,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpointer.checkpoints().iter().map(StepMetadata::step).collect();
     let latest = checkpointer.latest().ok_or("no saved step")?.step();
     println!("saved steps = {steps:?}, resuming after step {latest}");
+    assert_eq!(steps, [3, 4]);
+    assert_eq!(latest, 4);
     let mut state =
         checkpointer.load(Some(latest), initial.parameter_types()?)?;
 
-    // Take the remaining steps and compare with the uninterrupted run.
+    // Take the remaining steps. Each save replaces the oldest checkpoint.
     for step in latest + 1..=6 {
-        state = train_step(state)?;
+        state = train_step(&optimizer, state)?;
         checkpointer.save(step, &state, &SaveOptions::new())?;
     }
+    let steps: Vec<u64> =
+        checkpointer.checkpoints().iter().map(StepMetadata::step).collect();
+    assert_eq!(steps, [5, 6]);
+    checkpointer.close()?;
 
+    // Compare both coordinates at full precision with the uninterrupted run.
     let resumed = state.point.coordinates()?;
     let uninterrupted = expected.point.coordinates()?;
     println!("resumed:       point = {resumed:.4?}");
     println!("uninterrupted: point = {uninterrupted:.4?}");
     assert_eq!(resumed, uninterrupted);
-
-    checkpointer.close()?;
 
     Ok(())
 }

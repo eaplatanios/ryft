@@ -145,9 +145,11 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   final argument.
 - For canonical conversion helpers in `ryft`, prefer `from_*` naming even when the conversion is fallible and returns
   `Result<_, Error>`; reserve `try_from_*` for trait-based conversions or when an infallible `from_*` already exists.
-- Name functions that enforce a precondition by returning an error (e.g., `Result<(), Error>`, or a validated input)
-  `validate_*`, not `check_*`. Reserve `check_*` for assertion-style macros and test oracles (e.g., `check_count!`,
-  `check_gradient!`, and `check_operation_*!`).
+- Use `require_*` for accessors that return an input or an error if it is absent. For example, `value()` returns an
+  `Option` and `require_value(...)` returns a `Result`.
+- Use `validate_*` for functions that check semantic or structural constraints and return an error on failure. On
+  success, they can return `()` or the validated input. Reserve `check_*` for assertion-style macros and test oracles
+  (e.g., `check_count!`, `check_gradient!`, and `check_operation_*!`).
 - Always name the formatter argument `formatter` in `Display` and `Debug` implementations; do not use `f` or any other
   shorthand.
 - When writing indentation into `std::fmt::Formatter`, prefer inline width-based formatting like
@@ -164,8 +166,11 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 
 ## Imports
 
-Group imports in this order, with a blank line between groups. Use `std`, third-party crates, `crate::...`, then
-`super::...`. The first segment after `crate` identifies the top-level module that owns an item. When
+Import items with `use` at the top of the module that uses them and refer to them by name in code, including in derives
+and tests. Use an alias when names collide. Keep the sealing and macro hygiene exceptions below.
+
+Group imports in the following order, with a blank line between groups. Use `std`, third-party crates, `crate::...`,
+then `super::...`. The first segment after `crate` identifies the top-level module that owns an item. When
 two facades have the same shortest path length, use the owning module (e.g., `Tag` from `crate::operations`).
 
 - **Same Top-Level Module:** Use the full accessible defining path, even if a shorter facade exists. For example,

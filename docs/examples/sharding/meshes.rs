@@ -9,6 +9,8 @@ use ryft::{
 // ANCHOR: print_shards
 /// Prints the placement of `array` and the shard that each device holds.
 fn print_shards(array: &xla::Array) -> Result<(), Error> {
+    // Compare the sharding in the type with the actual placement, then
+    // read each local shard as a dense array of `F32` values.
     println!("  type = {}", array.r#type());
     println!("  sharding = {}", array.sharding());
     for shard in array.addressable_shards() {
@@ -23,6 +25,7 @@ fn print_shards(array: &xla::Array) -> Result<(), Error> {
             shard.shape(),
         );
     }
+
     Ok(())
 }
 // ANCHOR_END: print_shards

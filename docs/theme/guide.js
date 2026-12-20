@@ -1,5 +1,4 @@
-// Enhancements for the Ryft guide. Every page is complete without this script. It turns backend sections into tabs,
-// colors the Rust tokens that mdBook's bundled highlighter leaves plain, and adds the logo to the sidebar.
+// Enhancements for the Ryft guide. The chapters, examples and backend alternatives remain readable without this script.
 (function () {
     "use strict";
 
@@ -24,10 +23,9 @@
                 "using plain code that is easy to check and not tuned for speed. It needs no native library and " +
                 "has no accelerator support. Use it for tests, small examples and checking results.",
             XLA:
-                "Runs your code through XLA, an optimizing compiler for array programs. Expect optimized code on " +
-                "the CPU, and on NVIDIA, AMD and Apple GPUs and other accelerators once you enable the Cargo " +
-                "feature for the platform. The first build downloads a native library of about 160 MB, and a " +
-                "function is compiled the first time it is called. Use it for real workloads.",
+                "Use XLA to compile array programs for a CPU or an accelerator. The first build downloads a native " +
+                "library of about 160 MB unless it is cached. You can run these examples on a CPU. An accelerator " +
+                "also needs a compatible plugin and runtime.",
         },
     };
     const NOTE_DELAY = 350;
@@ -73,6 +71,12 @@
         }
         if (remember && group.key) {
             store(group.key, label);
+        }
+        // Keep an explicit backend link in sync with the visible panel. Otherwise choosing Reference at #xla
+        // leaves #xla in the address bar and following the same link again fires no hashchange event.
+        if (remember && group.entries.some(({ heading }) => window.location.hash === "#" + heading.id)) {
+            const chosen = group.entries.find((entry) => entry.label === label);
+            history.replaceState(history.state, "", "#" + chosen.heading.id);
         }
         window.scrollBy(0, group.list.getBoundingClientRect().top - top);
     }
@@ -249,12 +253,6 @@
         }
     }
 
-    Array.from(document.querySelectorAll("div.tabs")).forEach(build);
-    if (groups.length > 0) {
-        openFragment();
-        window.addEventListener("hashchange", openFragment);
-    }
-
     // ---------------------------------------------------------------------------------------------------------------
     // Rust highlighting
     //
@@ -315,10 +313,131 @@
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // Sidebar logo
+    // Examples
+    //
+    // Leave the code element intact. mdBook copies its inner text and the guide checks it against the program.
+    // A replacement for just `main` is an excerpt even though it has an entry point.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    function blockLabel(code) {
+        if (code.classList.contains("language-rust")) {
+            const source = code.textContent;
+            return /^use /m.test(source) && /^fn main\(/m.test(source) ? "src/main.rs" : "Rust excerpt";
+        }
+        if (code.classList.contains("language-toml")) {
+            return "Cargo.toml";
+        }
+        if (code.classList.contains("language-sh")) {
+            return "Shell";
+        }
+        if (code.classList.contains("language-python")) {
+            return "Python";
+        }
+        return "Text";
+    }
+
+    for (const button of document.querySelectorAll("main pre .clip-button")) {
+        const code = button.closest("pre").querySelector("code");
+        const label = document.createElement("span");
+        label.textContent = blockLabel(code);
+        const wrap = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        wrap.append(checkbox, "Wrap lines");
+        wrap.hidden = true;
+        button.before(label, wrap);
+
+        // mdBook writes the result into the button's first child. Keep that node in place.
+        button.firstElementChild.setAttribute("role", "status");
+        button.append("Copy");
+        button.setAttribute("aria-label", `Copy ${label.textContent} to clipboard`);
+    }
+
+    // Finish laying out the examples before following an incoming link to a tab.
+    Array.from(document.querySelectorAll("div.tabs")).forEach(build);
+    if (groups.length > 0) {
+        openFragment();
+        window.addEventListener("hashchange", openFragment);
+    }
+
+    // Give wide tables, code and equations a keyboard stop only while they overflow. Opening a tab, expanding
+    // a program or resizing the sidebar changes the available width without necessarily resizing the window.
+    const scrollables = new ResizeObserver((entries) => {
+        for (const { target } of entries) {
+            const overflow = target.scrollWidth > target.clientWidth;
+            if (overflow) {
+                target.tabIndex = 0;
+            } else {
+                target.removeAttribute("tabindex");
+            }
+            if (target.classList.contains("table-wrapper")) {
+                // Leave at least half the width for the remaining cells and keep focused links clear of the label.
+                const width = target.querySelector("th")?.offsetWidth || 0;
+                const pin = overflow && width > 0 && width <= target.clientWidth / 2;
+                target.classList.toggle("pinned", pin);
+                target.style.scrollPaddingInlineStart = pin ? `${width}px` : "";
+            } else if (target.tagName === "CODE") {
+                // Keep the option to undo wrapping even when all the lines now fit.
+                const wrap = target.parentElement.querySelector(".buttons label");
+                if (wrap) {
+                    wrap.hidden = !overflow && !wrap.control.checked;
+                }
+            }
+        }
+    });
+    for (const block of document.querySelectorAll("main .table-wrapper, main .katex-display, main pre > code")) {
+        scrollables.observe(block);
+        // Keep mdBook's chapter shortcuts from taking over horizontal scrolling.
+        block.addEventListener("keydown", (event) => {
+            if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && block.scrollWidth > block.clientWidth) {
+                event.stopPropagation();
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Sidebar
     // ---------------------------------------------------------------------------------------------------------------
 
     const sidebar = document.querySelector("#mdbook-sidebar .sidebar-scrollbox");
+    const toggle = document.getElementById("mdbook-sidebar-toggle");
+    if (sidebar && toggle) {
+        // mdBook uses a label for a hidden checkbox. Keep its click handler in charge of the visibility and ARIA
+        // state, and let keyboard users reach the current chapter directly when they open the sidebar.
+        toggle.setAttribute("role", "button");
+        toggle.tabIndex = 0;
+        toggle.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                toggle.click();
+                if (toggle.getAttribute("aria-expanded") === "true") {
+                    sidebar.querySelector("a.active")?.focus();
+                }
+            }
+        });
+        sidebar.addEventListener("keydown", (event) => {
+            if (event.key === "Escape") {
+                toggle.focus();
+                toggle.click();
+            }
+        });
+
+        // Below mdBook's 620px breakpoint the open sidebar pushes the chapter off screen. Links within the
+        // chapter do not reload the page, so the usual initialization that closes the sidebar never runs.
+        const narrow = window.matchMedia("(max-width: 619px)");
+        function closeOverlay() {
+            if (narrow.matches && toggle.getAttribute("aria-expanded") === "true") {
+                toggle.click();
+            }
+        }
+        narrow.addEventListener("change", closeOverlay);
+        sidebar.addEventListener("click", (event) => {
+            if (event.target.closest("a.header-in-summary") && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+                closeOverlay();
+            }
+        });
+    }
+
     const guideScript = document.currentScript;
     if (sidebar && guideScript) {
         // The logo sits beside this script in `theme/`, which gives the right address on a page at any depth.

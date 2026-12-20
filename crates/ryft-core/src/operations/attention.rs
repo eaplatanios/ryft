@@ -1771,7 +1771,7 @@ fn validate_attention_boundary(
     types: &AttentionInputs<ArrayType>,
     input_types: &[ArrayType],
 ) -> Result<AttentionDimensions, TypeError> {
-    ArrayType::check_matching_manual_variation(operation_name, &input_types.iter().collect::<Vec<_>>())?;
+    ArrayType::validate_matching_manual_variation(operation_name, input_types.iter())?;
     let dimensions = validate_attention_inputs(
         operation_name,
         &types.query,

@@ -3,6 +3,9 @@ initial read: [0.0, 0.0, 0.0, 0.0]
 after add_update: [1.0, 0.0, 2.0, 0.0]
 view read: [5.0, 6.0]
 counts read: [1.0, 5.0, 6.0, 0.0]
-frozen value: [1.0, 5.0, 6.0, 0.0]
+write error: `reference_write` replacement type `f32[3]` must exactly match reference referent type `f32[2]`
+after rejected write: [1.0, 5.0, 6.0, 0.0]
+wider view: [5.0, 6.0, 7.0]
+frozen value: [1.0, 5.0, 6.0, 7.0]
 read after freeze: reference is frozen
 zeros: [0.0, 0.0, 0.0, 0.0]

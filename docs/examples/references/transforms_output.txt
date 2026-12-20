@@ -1,4 +1,6 @@
-value = 36.0, gradient = 24.0
-state after differentiation = 6.0
+first: value = 36.0, gradient = 24.0
+state after first call = 6.0
+second: value = 144.0, gradient = 48.0
+state after second call = 12.0
 running sums = [1.0, 3.0, 6.0]
 total after scan = 6.0

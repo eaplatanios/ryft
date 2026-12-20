@@ -66,15 +66,18 @@ the array, copies its value into a host array and leaves the device array as it 
 array and the same 1024 bytes after the readback as before it. Reading a value back to print it or check it therefore
 frees no device memory.
 
-The device buffer is released when the last handle of the array is dropped. After `drop(samples)`, the session has no
-live array and no bytes on any device, while the host copy stays usable. In a loop, keep only the arrays that the next
-step needs, and drop or overwrite the others. To let a compiled function reuse the buffers of its inputs for its
-outputs instead, donate the inputs with
+After `drop(samples)`, the session counts no live arrays and no bytes held by them. The host copy stays usable. Dropping
+the last handle ends the lifetime of a logical array. A device buffer can stay in use longer if another array shares it
+or a pending computation still needs it. Even after the last use, the allocator can keep the memory in its pool.
+
+In a loop, keep only the arrays that the next step needs, and drop or overwrite the others. To let a compiled function
+reuse the buffers of its inputs for its outputs, donate the inputs with
 [`with_donation_flags`](../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_donation_flags).
 A donation is skipped when the array has another handle.
 
-To see a clone at work, add `let _copy = samples.clone();` before the `drop`. The last line then still reports one live
-array and 1024 bytes, because `_copy` keeps the storage alive.
+To see a clone at work, add `let copy = samples.clone();` before the comment above `drop(samples)`. The last line then
+still reports one live array and 1024 bytes. After the last call to `print_live_arrays`, add
+`assert_eq!(copy.copy_to_host()?, host);` to check that the clone still holds the original samples.
 
 ## Configuring a GPU Allocator
 
@@ -156,5 +159,5 @@ array lowered the bytes in use but not the pool bytes. This guide has not run `C
   temporary bytes of a compiled program before it runs.
 - [`Session::live_arrays`](../api/ryft_xla/sessions/struct.Session.html#method.live_arrays) describes the type and
   placement of each live array, which helps find the arrays behind a growing count.
-- [Donating the Model](../compilation/just-in-time-compilation.md#donating-the-model) lets a compiled training step
-  reuse the buffers of its inputs.
+- [Donating the Model and the State](../compilation/just-in-time-compilation.md#donating-the-model-and-the-state) lets a
+  compiled training step reuse the buffers of its inputs.

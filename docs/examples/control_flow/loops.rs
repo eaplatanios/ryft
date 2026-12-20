@@ -1,19 +1,23 @@
 // ANCHOR: newton
-/// Computes the square root of `a` with Newton's method. Each iteration
-/// replaces the estimate `y` with `(y + a / y) / 2`, and the loop stops once
-/// `y * y` is within `1e-5` of `a`.
+/// Relative tolerance for the squared estimate.
+const TOLERANCE: f32 = 1e-5;
+
+/// Estimates the square root of an `F32` scalar between 1 and 100. Check
+/// the residual after the loop because the iteration bound can stop it
+/// before the estimate converges.
 fn newton_sqrt<V>(a: V, options: WhileOptions) -> Result<V, ProgramError>
 where
     V: Value<Domain: While>,
     Tracer<NestedTracingContext<V::Domain>>: ArrayOperations,
 {
-    // The loop state holds the input and the estimate, which starts at the
-    // input. The condition returns one Boolean, and the body returns the
-    // next state.
+    // Carry the input and the estimate, starting with the input itself.
+    // Scale the allowed error by the input so larger squares can still
+    // pass the test after rounding.
     let (_, root) = r#while(
         |(a, y)| {
             let error = y.mul(&y)?.sub(&a)?.abs()?;
-            error.greater_than(&error.fill_like(1e-5f32)?)
+            let tolerance = a.mul(&a.fill_like(TOLERANCE)?)?;
+            error.greater_than(&tolerance)
         },
         |(a, y)| {
             let next = y.add(&a.div(&y)?)?.mul(&y.fill_like(0.5f32)?)?;
@@ -35,9 +39,8 @@ where
     V: Value<Domain: Scan>,
     Tracer<NestedTracingContext<V::Domain>>: ArrayOperations,
 {
-    // The body receives the iteration index, the balance it carries and the
-    // rate of this step. It returns the next balance twice, once to carry
-    // and once to stack into the output.
+    // Visit the rates in order. Return the updated balance twice so the
+    // scan carries it into the next step and stacks it into the output.
     scan(
         |_, balance, rate| {
             let next = balance.mul(&rate.add(&rate.one_like()?)?)?;

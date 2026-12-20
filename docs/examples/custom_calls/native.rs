@@ -20,8 +20,8 @@ use ryft::{Array, ArrayType, CustomCall, CustomCallOperation, DataType};
 /// Name under which the handler is registered and which custom calls target.
 const ENERGY_TARGET: &str = "guide.energy";
 
-/// Native entry point of [`ENERGY_TARGET`]. XLA calls it once to read its
-/// metadata and then once for every execution stage of every call.
+/// Answers metadata queries for [`ENERGY_TARGET`] and dispatches executions
+/// of the custom call.
 unsafe extern "C" fn energy_handler(
     frame: *mut XLA_FFI_CallFrame,
 ) -> *mut XLA_FFI_Error {
@@ -154,8 +154,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .runtime_extensions(extensions)
         .build()?;
 
-    // Describe the custom call: its target, its output type, and the runtime
-    // contract that it requires.
+    // Declare the target and its scalar output. The runtime requirement
+    // tells the session to initialize the provider before the call.
     let requirement = RuntimeRequirement::new(ENERGY_RUNTIME, 1)?;
     let call = CustomCallOperation::new(
         ENERGY_TARGET,
@@ -172,23 +172,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("energy = {energy:?}");
     assert_eq!(energy, vec![13.0]);
 
-    // Call the handler on a sample that is not finite. The handler returns
-    // an error, and the call reports it.
+    // Trigger an error in the handler. If submission succeeds, wait for
+    // the output to observe any error reported during execution.
     let samples = Array::vector(vec![-2.0f32, f32::NAN, 3.0])?;
     let samples = session.place(samples, PlacementOptions::default())?;
-    match CustomCall::custom_call(&call, [&samples]) {
-        Err(error) => println!("error: {error}"),
-        Ok(_) => panic!("the handler accepted a sample that is not finite"),
-    }
+    let failure = match CustomCall::custom_call(&call, [&samples]) {
+        Err(error) => error.to_string(),
+        Ok(outputs) => match outputs[0].block_until_ready() {
+            Err(error) => error.to_string(),
+            Ok(()) => return Err("the handler accepted a NaN".into()),
+        },
+    };
+    assert!(failure.contains("sample 1 is not finite"), "{failure}");
+    println!("error: {failure}");
 
-    // Call the handler in a session without the provider.
+    // Require the same runtime in a session without the provider. The
+    // session rejects the call before submitting it to the device.
     let plain = Session::builder().platform(Platform::Cpu).build()?;
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
     let samples = plain.place(samples, PlacementOptions::default())?;
-    match CustomCall::custom_call(&call, [&samples]) {
-        Err(error) => println!("error: {error}"),
-        Ok(_) => panic!("the session ran a call without its runtime"),
-    }
+    let failure = match CustomCall::custom_call(&call, [&samples]) {
+        Err(error) => error.to_string(),
+        Ok(_) => {
+            return Err("the session ran a call without its runtime".into());
+        }
+    };
+    assert!(failure.contains("no provider is configured"), "{failure}");
+    assert!(failure.contains(ENERGY_RUNTIME), "{failure}");
+    println!("error: {failure}");
 
     Ok(())
 }

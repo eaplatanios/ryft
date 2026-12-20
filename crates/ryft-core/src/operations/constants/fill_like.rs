@@ -12,7 +12,7 @@ use crate::contexts::{Context, Domain};
 use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_elementwise_operation};
 use crate::operations::constants::constant::ConstantOperation;
-use crate::operations::constants::fill::{FillLiteral, fill_literal_array};
+use crate::operations::constants::fill::{Fill, FillLiteral};
 use crate::operations::manipulation::broadcasting::Broadcast;
 use crate::operations::manipulation::conversions::ConvertElementType;
 use crate::operations::{Capability, ElementwiseOperation};
@@ -26,10 +26,9 @@ use crate::programs::{
 pub const FILL_LIKE_OPERATION_NAME: &str = "fill_like";
 
 /// [`Operation`] that has one exemplar input and that produces a single output with the [`Type`] of that input whose
-/// elements all hold the value that this operation stores. It is the counterpart of [`Fill`](super::Fill) for outputs
-/// whose shape is only known when the program runs. The exemplar stays an input, so the extents of its dynamic
-/// dimensions are read at execution time, while its element values never affect the result. Refer to [`FillLike`]
-/// for the value-level contract.
+/// elements all hold the value that this operation stores. It is the counterpart of [`Fill`] for outputs whose shape is
+/// only known when the program runs. The exemplar stays an input, so the extents of its dynamic dimensions are read at
+/// execution time. Its element values never affect the result. Refer to [`FillLike`] for the value-level contract.
 #[derive(Clone, Debug)]
 pub struct FillLikeOperation<T: Type> {
     /// Rank-0 host [`Array`] that holds the fill value at the element data type of the exemplar.
@@ -183,19 +182,19 @@ impl<A: Value<Type = ArrayType>> From<FillLikeOperation<ArrayIrType>> for ArrayI
     }
 }
 
-/// Represents the ability to construct a value with the same type as an exemplar whose elements all hold
-/// one typed host literal. [`FillLike`] is the value-driven counterpart to [`Fill`](super::Fill) and supplies
-/// [`FillLikeOperation`]'s interpretation capability. For arrays, the result preserves the exemplar's element data
-/// type, runtime shape, memory placement, layout, and sharding, and the literal is converted to that element data
-/// type. The exemplar's element values have no effect on the result, so differentiation returns zero for its tangent
-/// or cotangent. Empty arrays remain empty. A fill holds the same value on every device, which is not a partial sum,
-/// so exemplars that are unreduced over a mesh axis are rejected.
+/// Represents the ability to construct a value with the same type as an exemplar whose elements all hold one
+/// typed host literal. [`FillLike`] is the value-driven counterpart to [`Fill`] and supplies [`FillLikeOperation`]'s
+/// interpretation capability. For arrays, the result preserves the exemplar's element data type, runtime shape, memory
+/// placement, layout, and sharding, and the literal is converted to that element data type. The exemplar's element
+/// values have no effect on the result, so differentiation returns zero for its tangent or cotangent. Empty arrays
+/// remain empty. A fill holds the same value on every device, which is not a partial sum, so exemplars that are
+/// unreduced over a mesh axis are rejected.
 ///
 /// A staged call binds a rank-0 [`ConstantOperation`] and broadcasts it to the exemplar's type when that type names no
-/// runtime extents, exactly like [`Fill`](super::Fill), which has no data dependence on the exemplar. Otherwise, a
-/// staged call binds [`FillLikeOperation`], which retains the exemplar as an input so that dynamic extents are read
-/// at execution time rather than replaced by their allocation bounds. Eager calls always use the exemplar, whose
-/// runtime placement may be more specific than its type.
+/// runtime extents, exactly like `Fill`, which has no data dependence on the exemplar. Otherwise, a staged call binds
+/// [`FillLikeOperation`], which retains the exemplar as an input so that dynamic extents are read at execution time
+/// rather than replaced by their allocation bounds. Eager calls always use the exemplar, whose runtime placement
+/// may be more specific than its type.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this capability for [`ArrayType`] and array IR values implement it for [`ArrayIrType`].
@@ -220,9 +219,9 @@ pub trait FillLike<T = <Self as Capability>::Universe>: Capability + Sized {
 }
 
 impl FillLike for Array {
+    #[inline]
     fn fill_like<L: ArrayElement>(&self, value: L) -> Result<Self, ProgramError> {
-        let r#type = self.r#type();
-        fill_literal_array(&r#type, value)?.broadcast(r#type.into_owned(), &[])
+        self.domain().fill(&self.r#type(), value)
     }
 }
 
@@ -394,8 +393,11 @@ mod tests {
             Ok(Array::vector(vec![7i32; 3]).unwrap())
         );
         assert_eq!(Array::scalar(false).unwrap().fill_like(true), Ok(Array::scalar(true).unwrap()));
-        let output = Array::vector(vec![1.0f64, 2.0]).unwrap().fill_like(f64::NAN).unwrap();
-        assert!(output.elements::<f64>().unwrap().iter().all(|element| element.is_nan()));
+
+        // Converting a signaling NaN through a wider type could change its encoding.
+        let literal = f32::from_bits(0x7f80_0123);
+        let output = Array::vector(vec![1.0f32, 2.0]).unwrap().fill_like(literal).unwrap();
+        assert_eq!(output.storage_bytes(), Array::vector(vec![literal; 2]).unwrap().storage_bytes());
 
         // The result preserves the physical layout, memory, and sharding of the exemplar, and empty arrays stay empty.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -408,6 +410,13 @@ mod tests {
         assert_eq!(exemplar.fill_like(-1.0f32), Ok(Array::from_elements(r#type, &[-1.0f32, -1.0]).unwrap()));
         let empty = Array::from_elements::<f32>(ArrayType::new_static(DataType::F32, [0, 3]), &[]).unwrap();
         assert_eq!(empty.fill_like(1.0f32), Ok(empty.clone()));
+
+        // An empty output still requires a valid element conversion.
+        let empty = Array::new(ArrayType::new_static(DataType::Zero, [0]), Vec::new()).unwrap();
+        assert_eq!(
+            empty.fill_like(1f32),
+            Err(ProgramError::Type(TypeError::invalid("cannot convert values to or from the `zero` data type"))),
+        );
     }
 
     #[test]

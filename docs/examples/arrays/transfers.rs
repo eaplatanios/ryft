@@ -15,18 +15,22 @@ fn main() -> Result<(), Error> {
     let session = Session::builder().live_array_tracking(true).build()?;
     println!("platform = {}", session.target()?.platform_name());
 
+    // Inspect placement through the mesh, which lists the devices of
+    // each array, and the commitment to those devices.
     let describe = |name: &str, array: &xla::Array| {
         let devices = array.mesh().devices();
         let committed = array.is_committed();
         println!("{name}: devices = {devices:?}, committed = {committed}");
     };
 
+    // Count live arrays and their payload bytes per device.
     let report = |when: &str| -> Result<(), Error> {
         let statistics = session.array_statistics();
         let live = statistics.live_arrays;
         let bytes = session.live_array_bytes_by_device()?.unwrap_or_default();
         let bytes = bytes.into_iter().collect::<BTreeMap<_, _>>();
         println!("{when}: live arrays = {live}, bytes by device = {bytes:?}");
+
         Ok(())
     };
 
@@ -61,13 +65,12 @@ fn main() -> Result<(), Error> {
     describe("product", &product);
     report("after placement")?;
 
-    // Drop the arrays that the rest of the program does not use, which
-    // releases their device buffers.
+    // Release these handles to measure only the arrays needed below.
     drop((uploaded, moved, product));
     report("after drop")?;
 
-    // Compile a step that halves its input, and let it donate the buffer
-    // of its input to its output. Run it twice.
+    // Create a dispatcher on one device for a step that halves its input.
+    // Donation lets the runtime reuse the input buffer for the output.
     let options =
         CompilationOptions::new(session.mesh([])?).with_donation_flags(true);
     let step = jit::<_, ArrayType, ArrayType, _>(
@@ -75,13 +78,16 @@ fn main() -> Result<(), Error> {
         &session,
         options,
     );
+
+    // Run the step twice with the same input type. The second call can
+    // reuse the specialization that the dispatcher found on the first.
     let mut state = weights;
     for _ in 0..2 {
         state = step.execute((), state)?;
     }
     let statistics = step.statistics();
     let (misses, hits) = (statistics.dispatch_misses, statistics.dispatch_hits);
-    println!("step: compiled {misses} time, reused {hits} time");
+    println!("step: dispatch misses = {misses}, hits = {hits}");
 
     // Wait until the device has computed the state, without copying it.
     state.block_until_ready()?;

@@ -30,7 +30,8 @@ choice has its own dependency entries, a complete program for `src/main.rs` and 
 {{#include ../../examples/operations/reference.rs:main}}
 ```
 
-The program prints:
+Find the line for `matrix + x`. Each row gets the same vector. After `matrix + 1`, look for the error that names two
+incompatible shapes, then see how reshaping the vector fixes the addition.
 
 ```text
 {{#include ../../examples/operations/reference_output.txt}}
@@ -54,7 +55,8 @@ and copies every result back to the host to print it.
 {{#include ../../examples/operations/xla.rs:main}}
 ```
 
-The program prints:
+Find the `add` error after `matrix + 1`. XLA reports that the input types cannot broadcast. The next line shows the
+result after reshaping the vector into a column.
 
 ```text
 {{#include ../../examples/operations/xla_output.txt}}
@@ -125,10 +127,13 @@ types and `reduce_precision`.
 
 ## Broadcasting
 
-An operation with several inputs first broadcasts their shapes to a common shape, following the [NumPy broadcasting
-rules](https://numpy.org/doc/stable/user/basics.broadcasting.html). Ryft compares the shapes from the last dimension.
-Two extents match when they are equal or when one of them is 1, and a missing leading dimension counts as extent 1. The
-program shows three cases:
+Elementwise operations such as `add` and `mul` broadcast their inputs to a common shape, following the [NumPy
+broadcasting rules](https://numpy.org/doc/stable/user/basics.broadcasting.html). Ryft compares the shapes from the last
+dimension. Two extents match when they are equal or one is 1. A missing leading dimension counts as extent 1.
+
+Other operations have their own shape rules. [Concatenation](../arrays/indexing-and-manipulation.md#concatenation) joins
+arrays along one axis. A [dot product](dot-products-and-einsum.md) pairs the axes you specify and sums over the
+contracting axes. The three expressions below all use elementwise broadcasting.
 
 | Expression | Shapes | Result |
 |---|---|---|
@@ -155,10 +160,11 @@ Many operations accept only some data types. `sqrt` is defined for floating-poin
 of `I32` counts fails with ``"`sqrt` does not support input data type `i32`"``. Convert the counts to `F32` first, as
 the program does before it checks the roots $[1, 2, 3]$. The rustdoc of each operation lists the data types it accepts.
 
-The `ArrayOperations` bound covers many operations, but not all of them. `top_k`, the random number functions and the
-control flow functions are separate capabilities. A generic function with only the bound `A: ArrayOperations` that calls
-`samples.top_k(2, 0)` fails to compile with ``no method named `top_k` found``. Add [`TopK`](../api/ryft/trait.TopK.html)
-to the bound, or call the function on a concrete array type.
+The `ArrayOperations` bound covers many operations, but `top_k`, sampling functions such as `random_uniform` and control
+flow have separate capabilities. Try adding `let (largest, indices) = samples.top_k(2, 0)?;` inside `families`. Rust
+reports that it cannot find `top_k` on `&A`. Add [`ryft::TopK`](../api/ryft/trait.TopK.html) to the bound so it reads
+`A: ArrayOperations + ryft::TopK`. For these samples the two largest values are `[3, 0]` at indices `[2, 1]`. To see
+both, include `("largest", largest)` and `("indices", indices)` in the vector that `families` returns.
 
 ## Where Each Family Lives
 

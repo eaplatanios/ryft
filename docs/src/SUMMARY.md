@@ -6,6 +6,7 @@
 
 - [Installation](getting-started/installation.md)
 - [Quickstart](getting-started/quickstart.md)
+- [Training a Network on XOR](training/xor.md)
 - [Ryft for JAX Users](getting-started/ryft-for-jax-users.md)
 
 # Core Concepts
@@ -68,8 +69,9 @@
 
 # Training
 
-- [Training a Network on XOR](training/xor.md)
+- [Optimizers](training/optimizers.md)
 - [Checkpointing](training/checkpointing.md)
+- [A Complete Training Loop](training/complete-training-loop.md)
 
 # Kernels
 

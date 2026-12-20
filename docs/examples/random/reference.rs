@@ -54,7 +54,7 @@ fn main() -> Result<(), ProgramError> {
 
     // Drop each element of a matrix of ones with probability 0.5 and scale
     // the kept elements by 2, so that the expected value of every element
-    // stays 1. The returned state draws a different mask.
+    // stays 1. Pass the advanced state to draw the next mask.
     let activations = Array::matrix(2, 4, vec![1.0f32; 8])?;
     let (dropped, next) = activations.dropout(0.5, Some(dropout_key))?;
     println!("dropout = {dropped}");

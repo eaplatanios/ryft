@@ -54,14 +54,15 @@ function adds to `jit`.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends.
+Run `cargo run` on either backend. The two calls differentiate the same function. Predict the second gradient from the
+contents of `state` after the first call.
 
 ```text
 {{#include ../../examples/references/transforms_output.txt}}
 ```
 
-Differentiation and the scan both keep their mutations. The state holds 6 after differentiation, and the total holds 6
-after the running sum.
+The two calls update `state` from 3 to 6 and then to 12. The running sum uses a separate reference, `total`, that starts
+at 0 and ends at 6.
 
 ## How Transforms Treat References
 
@@ -72,27 +73,29 @@ the reference holds $r_1 = 2 r_0$, and it returns
 
 $$ f(r_0) = r_1^2 = 4 r_0^2 , \qquad f'(r_0) = 8 r_0 . $$
 
-At $r_0 = 3$ the value is $36$ and the derivative is $24$, which is what the program prints. The gradient of an input of
-type `ref<T>` has the type of the gradient of an input of type `T`. It is the derivative with respect to the contents
-that the reference held when the call started. Here it is the scalar `24.0`, not a reference.
+The first call starts at $r_0 = 3$, so $f(3) = 36$ and $f'(3) = 24$. The gradient of an input of type `ref<T>` has the
+type of the gradient of an input of type `T`. Here it is the scalar `24.0`, the derivative with respect to the contents
+the reference held when the call started.
 
-The function runs exactly once and keeps its mutation, so the reference holds 6 afterward. A second call therefore
-starts from different contents. Repeat the call to `differentiate_at` right after the first one, and the program prints
-`value = 144.0, gradient = 48.0` and a state of 12, because $f(6) = 144$ and $f'(6) = 48$. The [differentiation
-module](../api/ryft/differentiation/index.html#gradients-of-reference-inputs) states this contract and how to seed a
-nonzero cotangent for the final contents.
+Each call applies the mutation once. Cloning the handle keeps the same storage, so the second call starts at $r_0 = 6$,
+returns $f(6) = 144$ and $f'(6) = 48$, and leaves 12 in `state`. The program checks both gradients. The [differentiation
+module](../api/ryft/differentiation/index.html#gradients-of-reference-inputs) states this contract and explains how to
+seed a nonzero cotangent for the final contents.
 
 ### Carrying a Reference Through `scan`
 
 [`scan`](../api/ryft/fn.scan.html) calls its body with the iteration index, the carry and one slice of each stacked
-input, and it stacks the second output of the body into an output array. Here the carry is the reference `total` and the
-stacked input is `values`. The body adds the current element into the reference and returns the reference itself as the
-next carry. A body must return each reference carry as the same reference that it received. Return a new reference
-instead, such as `sum.reference_new()?`, and the scan fails with "`scan` body does not return carry 0 as the reference
-it entered with, so the loop state has no fixed point".
+input. It stacks the second output of the body into an output array. Here the carry is the reference `total` and the
+stacked input is `values`. The body adds the current element to `total` and returns the same reference as the next
+carry.
 
-The running sums `[1, 3, 6]` are the stacked output. The final total is not an output at all. It is the new contents of
-`total`, which the program reads after the scan.
+Why return the same handle? Try replacing `Ok((total, sum))` with `Ok((sum.reference_new()?, sum))`. The stored number
+is the same, but the new reference names a different allocation. Ryft rejects the change because it can no longer
+identify carry 0 with the reference that entered the loop. Look for "the loop state has no fixed point" in the error.
+
+The running sums `[1, 3, 6]` are the stacked output. The example discards the handle that `scan` returns as its final
+carry. It can still read the final total through `total` because that handle names the same allocation. If you tried
+allocating a new reference in the body, restore `Ok((total, sum))` to keep the original carry.
 
 ## How State Becomes Inputs and Outputs
 
@@ -110,16 +113,17 @@ the same dependency entries as the [reference example](#reference):
 {{#include ../../examples/references/discharge.rs:main}}
 ```
 
-It prints the traced program, the discharged program, what the discharge recorded about the reference, and the outputs
-of the discharged program:
+Compare the first input `%0` and the outer `in` line in the two programs. Discharging the reference changes `%0` from
+`ref<f32[]>` to `f32[]` and adds `%2` to the outputs. The last two lines show what those outputs hold when the initial
+total is 10.
 
 ```text
 {{#include ../../examples/references/discharge_output.txt}}
 ```
 
-The first program takes the reference as input `%0` of type `ref<f32[]>`. Its scan carries `%0`, and the body updates
-and reads it with `reference_add_update` and `reference_read` and returns it unchanged. The traced program returns only
-the sums, because the total lives in the reference.
+The first program takes the reference as input `%0` of type `ref<f32[]>`. Its scan carries that reference, and the body
+updates and reads it with `reference_add_update` and `reference_read`. The body returns the same handle with changed
+contents. The traced program returns only the sums, because the total lives in the reference.
 
 The discharged program has no reference left. Input `%0` is now an `f32[]` holding the initial contents. The update
 became an `add` whose result the body returns as its next carry, so the state flows through the loop as data. The scan
@@ -130,8 +134,16 @@ Interpreting the discharged program with an initial total of 10 returns the sums
 
 [`discharge_references`](../api/ryft/struct.Program.html#method.discharge_references) works on a program whose inputs
 and outputs are flat lists, which is why the program calls `into_flat_program` first. Its argument counts the leading
-inputs that came from captures, and this program has none. A reference that a program allocates for itself disappears in
-the discharge, and only references that the caller passes in become inputs and outputs.
+inputs that came from captures, and this program has none.
+
+A local allocation needs no state at the program boundary. Each external reference supplies an input with its initial
+contents. Only a reference that the program can mutate needs a hidden output for the caller to write back. A read-only
+reference has [`output_index`](../api/ryft/struct.ExternalReferenceBinding.html#method.output_index) equal to `None`.
+
+Try making `total` read-only in the discharge example. Remove `total.add_update(&value)?;` and the `ReferenceAddUpdate`
+import. Change the scan body parameters to `|_, total, _|` and replace the last assertion with
+`assert_eq!(outputs.len(), 1);`. Every iteration now reads 10. Look for `output_index: None` in the binding and a single
+output, `[10.0, 10.0, 10.0]`. Restore the original program to see the final state return as a second output.
 
 ### Compiling a Function That Updates a Reference
 

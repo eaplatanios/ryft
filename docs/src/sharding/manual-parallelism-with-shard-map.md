@@ -7,9 +7,9 @@ operation in which every device along an axis takes part.
 
 This chapter normalizes eight samples split over the four CPU devices. Each device sums its own samples, one collective
 adds the four partial sums and each device divides its samples by the total. You will compare the local and global
-shapes, check the result against the host, and see the error for an output that differs across devices. You should
-know how meshes and shardings work, as [Meshes and Sharded Arrays](meshes-and-sharded-arrays.md) explains. The
-chapter applies to the XLA backend only.
+shapes, check the result against the host, and see why Ryft rejects a local sum declared replicated. You should know how
+meshes and shardings work, as [Meshes and Sharded Arrays](meshes-and-sharded-arrays.md) explains. The chapter applies to
+the XLA backend only.
 
 ## Example
 
@@ -27,7 +27,9 @@ The only dependency is `ryft` with its `xla` feature. `print_shards` is the func
 {{#include ../../examples/sharding/shard_map.rs:main}}
 ```
 
-The program prints the following:
+Compare the first two lines. The global input holds eight samples and the local input holds two. Look for
+`varying_manual={'x'}` on the local sum and see where it disappears. The last line reports the error for both attempts
+to return the local sum as a replicated output.
 
 ```text
 {{#include ../../examples/sharding/shard_map_output.txt}}
@@ -66,29 +68,37 @@ placement, so the type of the global input records no variation, as the first li
 devices along `x`. Every device receives the same total, 36, and its type no longer varies along `x`. Dividing the
 varying samples by the invariant total gives a value that varies again, which the split output sharding requires.
 
-Change `ReductionKind::Sum` to `ReductionKind::Mean` in the call of `parallel_reduce`, and every device receives 9,
-the mean of the four local sums. The normalized samples then sum to 4 rather than 1, and the first assertion fails.
+Change `ReductionKind::Sum` to `ReductionKind::Mean` in the call of `parallel_reduce`, and every device receives 9, the
+mean of the four local sums. The normalized samples then sum to 4, so the first assertion fails. Restore
+`ReductionKind::Sum` to normalize the samples by their global sum.
 
 ## An Output That Differs Across Devices
 
-The last call returns the local sum without the collective and declares a replicated output. A replicated output has
-one global value, but the four devices hold four different sums, and the varying type proves it. `shard_map` rejects
-the call before anything runs, with
+The program tries to return the local sum as a replicated output twice. The original samples would produce sums of 3, 7,
+11 and 15. With eight ones, every device would get 2. In both cases `varying_manual={'x'}` means that the sums **may**
+differ. Ryft checks replication while tracing, before the devices compute any sums. The program checks that both calls
+fail with
 [`ShardMapError::OutputVaryingAlongUntiledManualAxis`](../api/ryft/enum.ShardMapError.html#variant.OutputVaryingAlongUntiledManualAxis).
-The last line of the output is its message. It says that body output #0 varies along the active manual axis `x`,
-which its output sharding does not tile.
+The diagnostic names body output #0 and the active manual axis `x`, which its output sharding does not tile.
 
-There are two remedies, depending on what the output means. If it is one value for the whole mesh, reduce it with a
-collective, as the first call does. If each device's value is a piece of a larger array, declare an output sharding
-that splits a dimension over `x`, so that the pieces are concatenated rather than collapsed. The opposite mistake,
-returning an invariant value through an output sharding that splits over `x`, is rejected with
-`ShardMapError::OutputNotVaryingAlongTiledManualAxis`, whose message suggests `parallel_vary`.
+Choose the output sharding according to the result you want. For one total, use a collective and replicate its result,
+as the first call does. To keep all four sums, follow the second call. A scalar has no dimension to split, so each
+device reshapes its sum from `f32[]` to `f32[1]`. The output sharding `split` then joins these four pieces in mesh order
+into the vector `[3, 7, 11, 15]`, which the program checks on the host.
 
-These checks need the variation that the types record.
-[`ShardMapOptions::with_check_manual_variation(false)`](../api/ryft/struct.ShardMapOptions.html#method.with_check_manual_variation)
-turns the tracking off. Inputs and collectives then add no variation, the output checks are skipped, and you promise
-that every replicated output is the same on every device. A compiled program trusts that promise. This chapter does
-not run that option.
+Ryft also rejects the opposite mistake of returning an invariant value through an output sharding that splits over `x`.
+The error is `ShardMapError::OutputNotVaryingAlongTiledManualAxis`, whose message suggests `parallel_vary`.
+
+If you can guarantee equal copies for every allowed input but the output type cannot establish that,
+[`with_check_output_replication(false)`](../api/ryft/struct.ShardMapOptions.html#method.with_check_output_replication)
+lets the compiler trust that promise while keeping variation tracking inside the body. The promise must also hold for
+all differentiated computations. The Reference backend checks the resulting copies at run time. The promise would be
+wrong for the local sum of arbitrary samples.
+
+[`with_check_manual_variation(false)`](../api/ryft/struct.ShardMapOptions.html#method.with_check_manual_variation) goes
+further. It also disables variation tracking for active manual axes inside the body. You then have to guarantee that
+replicated outputs, final states of replicated references and scalars used as dimensions agree across devices. This
+example keeps both checks enabled.
 
 Every device runs the same traced function, so every device reaches the collectives of the body in the same order.
 Control flow keeps that order only if the devices agree on it. The reference backend, which emulates the devices in

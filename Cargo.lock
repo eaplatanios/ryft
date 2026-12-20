@@ -1856,6 +1856,7 @@ dependencies = [
  "ryft-macros",
  "ryft-mlir",
  "ryft-mosaic",
+ "ryft-optimizers",
  "ryft-pjrt",
  "ryft-rocm",
  "ryft-triton",
@@ -1939,7 +1940,9 @@ name = "ryft-docs"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "libc",
  "pretty_assertions",
+ "process-wrap",
  "serde",
  "serde_json",
  "tar",
@@ -2015,6 +2018,17 @@ dependencies = [
  "ryft-xla",
  "ryft-xla-sys",
  "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ryft-optimizers"
+version = "0.0.1"
+dependencies = [
+ "indexmap",
+ "pretty_assertions",
+ "ryft-core",
+ "ryft-macros",
  "thiserror 2.0.21",
 ]
 

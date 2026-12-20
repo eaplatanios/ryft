@@ -529,15 +529,20 @@ impl ArrayType {
     /// # Errors
     ///
     /// Returns a [`TypeError`] naming the operation and the remedy if two inputs vary over different manual axes.
+    #[inline]
     pub fn check_matching_manual_variation(operation_name: &str, inputs: &[&Self]) -> Result<(), TypeError> {
-        let Some(first) = inputs.first() else { return Ok(()) };
+        Self::validate_matching_manual_variation(operation_name, inputs.iter().copied())
+    }
+
+    /// Checks that all inputs vary over the same manual axes without collecting their types into a separate slice.
+    pub(crate) fn validate_matching_manual_variation<'o>(
+        operation_name: &str,
+        mut inputs: impl Iterator<Item = &'o Self>,
+    ) -> Result<(), TypeError> {
+        let Some(first) = inputs.next() else { return Ok(()) };
         let empty = BTreeSet::new();
         let expected = first.sharding().map(Sharding::varying_manual_axes).unwrap_or(&empty);
-        if inputs
-            .iter()
-            .skip(1)
-            .any(|input| input.sharding().map(Sharding::varying_manual_axes).unwrap_or(&empty) != expected)
-        {
+        if inputs.any(|input| input.sharding().map(Sharding::varying_manual_axes).unwrap_or(&empty) != expected) {
             return Err(TypeError::invalid(format!(
                 "`{operation_name}` inputs must have matching varying manual axes; insert \
                  `{PARALLEL_VARY_OPERATION_NAME}` on the inputs that lack an axis, as `align_manual_variation` does",

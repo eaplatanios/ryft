@@ -4,3 +4,6 @@ Natural:
 AlignAllTo(Axis(0)):
   axis 0, f32[3], [0.0, 0.0, 0.0]
   axis 0, f32[3], [4.0, 8.0, 12.0]
+AlignEachTo([BatchAxis(None), BatchAxis(None)]):
+  replicated, f32[], [0.0]
+  axis 0, f32[3], [4.0, 8.0, 12.0]

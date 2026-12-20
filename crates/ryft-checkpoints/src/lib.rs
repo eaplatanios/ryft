@@ -249,8 +249,8 @@
 //! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
 //! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to
 //! its checkpoint name and [`import_arrays`] to check the decoded arrays as it reads them. The [`codecs`] module
-//! handles packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors` or
-//! `stream_safetensors`.
+//! handles packed `NVFP4`, `MXFP8`, and `MXFP4` weights. To write a standalone safetensors file,
+//! use `write_safetensors` or `stream_safetensors`.
 
 pub mod arrays;
 pub mod codecs;

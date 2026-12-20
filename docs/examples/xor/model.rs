@@ -1,17 +1,21 @@
 // ANCHOR: imports
 use ryft::{
     Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized,
-    Parameterwise, ProgramError, ReductionKind, differentiate_at,
+    ProgramError, ReductionKind, differentiate_at,
 };
+use ryft_optimizers::{Adam, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: model
+/// A layer with one weight for each input and output pair and one bias
+/// per output. Ryft visits both arrays when differentiating the model.
 #[derive(Clone, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,
     bias: P,
 }
 
+/// Two layers whose four arrays are the leaves of the model.
 #[derive(Clone, Parameterized)]
 struct Mlp<P: Parameter> {
     hidden: Linear<P>,
@@ -20,6 +24,7 @@ struct Mlp<P: Parameter> {
 
 // ANCHOR: forward
 impl<A: ArrayOperations> Linear<A> {
+    /// Multiplies each row by the weights and adds the same bias to each row.
     fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
         Ok(inputs.dot(&self.weights, &DotDimensionNumbers::matmul())?
             + self.bias.clone())
@@ -27,6 +32,7 @@ impl<A: ArrayOperations> Linear<A> {
 }
 
 impl<A: ArrayOperations> Mlp<A> {
+    /// Applies `tanh` between the two layers so the model can learn XOR.
     fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
         self.output.forward(&self.hidden.forward(inputs)?.tanh()?)
     }
@@ -57,8 +63,7 @@ fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
     )?;
     let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
 
-    // Create a model with fixed initial weights, so that every run prints
-    // the same numbers.
+    // Fix the initial weights to compare runs from the same starting point.
     let model = Mlp {
         hidden: Linear {
             weights: Array::matrix(

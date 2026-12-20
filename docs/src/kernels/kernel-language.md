@@ -83,8 +83,8 @@ steps one at a time. Keep the kernel and replace the import and `main`.
 {{#include ../../examples/kernels/definition.rs:main}}
 ```
 
-The definition needs only the type of the input, a vector of five `F32` values. Printing its call operation shows
-what Ryft derived from the annotations:
+The definition needs only the type of the input, a vector of five `F32` values. In the printed call operation, look for
+the grid size and compare the two parameter mappings with the tiles in the table.
 
 ```text
 {{#include ../../examples/kernels/definition_output.txt}}
@@ -117,8 +117,9 @@ instead. The interpreter is the reference its results are compared against.
 
 ## Breaking a Mapping
 
-Change one word in the output annotation, from `boundary = masked` to `boundary = in_bounds`. That policy promises
-that every window lies inside its array. Predict what happens for five samples before you run it.
+The next program changes the output annotation from `boundary = masked` to `boundary = in_bounds`. That policy promises
+that every window lies inside its array. Predict what happens for five and six samples, then replace `src/main.rs` with
+the whole program. Its `main` checks both cases.
 
 ```rust
 {{#include ../../examples/kernels/square_samples.rs:imports}}
@@ -128,6 +129,8 @@ that every window lies inside its array. Predict what happens for five samples b
 {{#include ../../examples/kernels/in_bounds.rs:main}}
 ```
 
+The program prints the error for five samples and checks the six squares silently.
+
 ```text
 {{#include ../../examples/kernels/in_bounds_output.txt}}
 ```
@@ -136,8 +139,9 @@ The verifier found that the last grid point's output window is $[4, 6)$, as the 
 position past an array of extent 5. The call returns this error instead of an array. Six samples fill three whole tiles
 and the same kernel runs.
 
-Two fixes are available, and they mean different things. `boundary = masked` accepts any length and drops writes
-past the end. Keeping `in_bounds` and passing only even lengths states that a partial tile is a caller error.
+Keep `in_bounds` if callers must supply whole tiles of two. To accept an odd length, return to the [first
+program](#example), including its `main`. The masked boundary drops the extra write, so the call for five samples
+succeeds and the assertion checks its result.
 
 ## Further Examples
 

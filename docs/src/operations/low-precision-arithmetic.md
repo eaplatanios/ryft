@@ -1,12 +1,13 @@
 # Low Precision Arithmetic
 
-Narrow floating-point data types store an array in a half, a quarter or an eighth of the memory that `F32` needs, and
-the matrix units of many accelerators multiply them natively. Each of them keeps fewer mantissa bits than `F32`, and
-some keep fewer exponent bits as well, so values change when you narrow them. This page measures that change in one
-program. It narrows samples to four data types, simulates a format with `reduce_precision`, stores values as
-block-scaled 4-bit elements, accumulates a `BF16` product at `F32` and requests an accuracy for an exponential. It
-assumes you have read [Rounding to a Narrower Data Type](../arrays/creating-arrays.md#rounding-to-a-narrower-data-type)
-and [Dot Products and Einsum](dot-products-and-einsum.md).
+Narrow floating-point types can reduce storage and let accelerators use specialized matrix units. How much accuracy do
+you give up? Compare the errors from narrowing the same samples to four data types. Then simulate a format with
+`reduce_precision`, store 4-bit elements with a shared scale, return a `BF16` dot product as `F32` and request an
+accuracy for an exponential.
+
+This chapter assumes you have read [Rounding to a Narrower Data
+Type](../arrays/creating-arrays.md#rounding-to-a-narrower-data-type) and [Dot Products and
+Einsum](dot-products-and-einsum.md).
 
 ## Example
 
@@ -51,7 +52,9 @@ The XLA program copies every input to a device and copies each result back to th
 
 </div>
 
-The reference backend and XLA on the CPU print the same lines, digit for digit:
+On both backends six values of `narrowed` become zeros, the four of the second block and the first two of the third.
+Find those same positions in `dequantized`. Sharing a scale brings the second block back exactly and cuts the largest
+relative error from 1 to 0.0625.
 
 ```text
 {{#include ../../examples/low_precision/output.txt}}
@@ -63,17 +66,19 @@ On a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries, the XLA
 
 ### Narrowing and Widening
 
-A data type with $m$ mantissa bits holds the values between $2^e$ and $2^{e+1}$ at a spacing of $2^{e-m}$. Rounding to
-the nearest of them moves a value $x$ in that range by at most half the spacing, so the relative error is at most
+For normal values between $2^e$ and $2^{e+1}$, a format with $m$ fraction bits has spacing $2^{e-m}$. Rounding to the
+nearest value moves a number $x$ in that range by at most half the spacing. For values within the finite range this
+gives a bound on the relative error.
 
 $$ \frac{2^{e-m-1}}{|x|} \le \frac{2^{e-m-1}}{2^e} = 2^{-(m+1)} . $$
 
 The program checks this bound for `F16` ($m = 10$), `BF16` ($m = 7$), `F8E4M3FN` ($m = 3$) and `F8E5M2` ($m = 2$).
-Converting back to `F32` adds no error, because `F32` holds every value of those types, so each printed error is the
-error of narrowing alone. The bound holds only in the range of normal values. Below it the spacing stops shrinking and
-small values lose relative precision, and above the largest finite value `F16` overflows to infinity while `F8E4M3FN`
-turns the value into NaN. The samples lie between 0.1 and 300.7, which every one of the four types holds as normal
-values.
+Converting back to `F32` adds no error because `F32` holds every finite value of those types. Each printed error
+therefore measures narrowing alone.
+
+The samples lie between 0.1 and 300.7, within the normal range of all four types. Below that range the spacing stops
+shrinking and small values lose relative precision. At the other end, a value such as 70000 overflows to infinity in
+`F16` and becomes NaN in `F8E4M3FN`.
 
 ### Simulating a Format with `reduce_precision`
 
@@ -83,12 +88,11 @@ bits, the format of `BF16`, the samples become `[0.100097656, 0.33398438, 2.7187
 these samples the result equals the round trip through `BF16`, which the program asserts. Rounding inside `F32` lets a
 program measure what a narrower format would do without changing the data types of its other operations.
 
-The two differ at the edges of the range. `reduce_precision` flushes every value at or below the smallest exponent of
-the reduced format to zero, instead of rounding it to a subnormal value. `F16` holds $10^{-5}$ as the subnormal value
-$168 \cdot 2^{-24} \approx 1.001358 \cdot 10^{-5}$, but `reduce_precision(5, 10)` returns zero. Values past the largest
-finite exponent overflow to infinity, and NaN inputs stay NaN. Differentiation treats `reduce_precision` as linear, so
-derivatives carry the same reduced precision as the values. The reference backend reduces `F16`, `BF16`, `F32` and `F64`
-elements.
+Try a value near zero. `F16` holds $10^{-5}$ as the subnormal value $168 \cdot 2^{-24} \approx 1.001358 \cdot 10^{-5}$.
+When reducing the exponent width, `reduce_precision` checks the exponent after rounding. It flushes results below the
+reduced normal range to zero, so `reduce_precision(5, 10)` returns zero here. Values past the largest finite exponent
+overflow to infinity, and NaN inputs stay NaN. Differentiation treats `reduce_precision` as linear, so derivatives carry
+the same reduced precision as the values. The reference backend reduces `F16`, `BF16`, `F32` and `F64` elements.
 
 ### Block Scaling
 
@@ -100,11 +104,14 @@ its scale before narrowing it and multiplies by the scale to recover it.
 [`BlockQuantizedValue`](../api/ryft/struct.BlockQuantizedValue.html) with the narrow elements and the scales, and
 [`block_dequantize`](../api/ryft/trait.BlockDequantize.html) multiplies them back together at the data type you name.
 
-The data type of the scales selects the recipe. With `F8E4M3FN` scales, the scale of a block is its largest magnitude
-divided by the largest element, which is 6 for `F4E2M1FN`. This is the recipe of `NVFP4`. With `F8E8M0FNU` scales, which
-hold only powers of two, the scale is the power of two that puts the largest magnitude in the top binade of the element
-type, which is the recipe of the Open Compute Project microscaling formats such as `MXFP8`. The program uses `F8E4M3FN`
-scales, and this page has not run the `F8E8M0FNU` recipe.
+With `F8E4M3FN` scales, the `NVFP4` recipe divides the largest magnitude in a block by the largest finite element of the
+narrow type, here 6. Ryft clamps the scale to $[2^{-9}, 448]$ and rounds it to `F8E4M3FN` before dividing the elements
+by it. Even a block of zeros gets a positive scale, $2^{-9}$, so the division is defined. Ryft also clamps the quotients
+to the finite range of the narrow type before rounding them.
+
+With `F8E8M0FNU` scales the standard recipe uses a power of two to bring the largest magnitude into the highest exponent
+range of the narrow type. It clamps the scale to $[2^{-126}, 2^{127}]$. This is the Open Compute Project microscaling
+recipe used by formats such as `MXFP8`. The program uses `F8E4M3FN` scales throughout.
 
 | Block | Largest magnitude | Scale | Elements | Dequantized |
 |---|---|---|---|---|
@@ -117,30 +124,43 @@ $1.42$, $2.84$, $4.27$ and $5.69$ then round to elements, and the largest relati
 back as 0.28125, an error of $0.0625$. Every quotient in the block is at least 1, where a 1-bit mantissa bounds the
 relative error by $2^{-2}$, and the program asserts that bound.
 
-The element type can be `F4E2M1FN`, `F8E4M3FN` or `F8E5M2`, and the input must be `F32` or `F64` with a last extent that
-the block size, at least 2, divides. Quantization rounds to piecewise constant values, so its gradients are zero. To
-train through block-scaled products, use [`block_scaled_dot`](../api/ryft/fn.block_scaled_dot.html), whose rules define
-their own gradients. [`ScaledDot`](../api/ryft/trait.ScaledDot.html) contracts quantized values directly.
+For `block_quantize`, choose `F4E2M1FN`, `F8E4M3FN` or `F8E5M2` elements. The input must have data type `F32` or `F64`
+and the last extent must be a positive multiple of the block size, which must be at least 2. Avoid NaN inputs because
+the results are unspecified.
+
+Quantization rounds to piecewise constant values, so its gradients are zero. To train through block-scaled products, use
+[`block_scaled_dot`](../api/ryft/fn.block_scaled_dot.html), whose rules define their own gradients.
+[`ScaledDot`](../api/ryft/trait.ScaledDot.html) contracts quantized values directly.
+
+### Counting the Bytes
+
+Twelve `F32` elements take 48 bytes. The [encoding width](../api/ryft/enum.DataType.html#method.bit_width) of `F4E2M1FN`
+is four bits, but a host `Array` stores each element in its own byte. The three blocks therefore take 12 bytes for their
+elements plus 3 bytes for the `F8E4M3FN` scales, or 15 bytes. A device that packs two elements per byte needs 6 bytes
+plus the same 3 bytes for scales, or 9 bytes. These are payload sizes. Alignment and allocator overhead can increase the
+actual memory cost.
 
 ### Accumulating at a Wider Type
 
-The product of two `BF16` vectors is `BF16` by default. Its exact value here is $256 + 1 = 257$, which lies halfway
-between the `BF16` values 256 and 258, so the result rounds to 256.
-[`dot_with_accumulation_type`](../api/ryft/trait.Dot.html#method.dot_with_accumulation_type) with `F32` accumulates at
-`F32` and returns the result with that data type, so it prints `257.0` with the type `f32[]`. The accumulation type of
-floating-point inputs can be any floating-point type. Integer inputs accept integer accumulation types that have the
-same signedness and are at least as wide.
+With `BF16` inputs, `dot` returns a `BF16` array by default. The reference backend already accumulates these products in
+`F32`. The precision loss here occurs when it rounds the sum to the output type. The exact sum $256 + 1 = 257$ lies
+halfway between 256 and 258 in `BF16`, so it rounds to 256.
+
+[`dot_with_accumulation_type`](../api/ryft/trait.Dot.html#method.dot_with_accumulation_type) with `F32` keeps the result
+in `F32`, so it prints `257.0` with the type `f32[]`. For an ordinary dot, floating-point inputs allow any
+floating-point accumulation type. Integer inputs accept integer accumulation types with the same signedness that are at
+least as wide.
 
 ### Accuracy Modes
 
-Eleven elementwise operations accept an [`Accuracy`](../api/ryft/enum.Accuracy.html): `sin`, `cos`, `tan`, `tanh`,
-`exp`, `exp_m1`, `log`, `ln_1p`, `logistic`, `sqrt` and `rsqrt`, each through a function such as
+Eleven elementwise operations accept an [`Accuracy`](../api/ryft/enum.Accuracy.html). They are `sin`, `cos`, `tan`,
+`tanh`, `exp`, `exp_m1`, `log`, `ln_1p`, `logistic`, `sqrt` and `rsqrt`. Set the accuracy through a function such as
 [`exp_with_accuracy`](../api/ryft/trait.Exp.html#method.exp_with_accuracy). `Accuracy::Default` lets the backend choose,
 `Accuracy::Highest` asks for its most accurate implementation and `Accuracy::Tolerance` asks for one whose error stays
 within a [`Tolerance`](../api/ryft/struct.Tolerance.html). An accuracy never changes the data type of the result or the
 function it computes. The reference backend has one implementation of each operation and uses it for every accuracy.
-According to the documentation of `Accuracy`, a compiler that cannot satisfy a requested tolerance reports an error.
-The program requests only `Accuracy::Highest`, so this page has not checked that error.
+According to the documentation of `Accuracy`, a compiler that cannot satisfy a requested tolerance reports an error. The
+program requests only `Accuracy::Highest`, so this page has not checked that error.
 
 ## Data Types and Targets
 
