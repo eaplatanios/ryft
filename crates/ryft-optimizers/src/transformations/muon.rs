@@ -749,14 +749,23 @@ impl ScaleByMuon {
         scales: &P,
         minimum_scale: f64,
     ) -> Result<P, OptimizerError> {
-        let epsilon = Div::div(&scales.fill_like(self.epsilon)?, scales)?;
+        let data_type = scales.r#type().data_type();
+        let minimum = smallest_normal(data_type);
+        let epsilon = if self.epsilon > 0.0 && self.epsilon < minimum {
+            // Some backends flush subnormal stabilizers to zero. Divide a normal value by the scale first.
+            let epsilon = if data_type == DataType::F32 { f64::from(self.epsilon as f32) } else { self.epsilon };
+            let ratio = Div::div(&scales.fill_like(minimum)?, scales)?;
+            Mul::mul(&ratio, &scales.fill_like(epsilon / minimum)?)?
+        } else {
+            Div::div(&scales.fill_like(self.epsilon)?, scales)?
+        };
+
         let mut denominators = Add::add(norms, &epsilon)?;
 
         // When `ε ≥ minimum_scale`, either `ε / scale` is one or the norm is at least one because a scaled entry has
         // magnitude one. Only smaller stabilizers need a floor to keep products of two reciprocals finite.
         if self.epsilon < minimum_scale {
-            let minimum = smallest_normal(denominators.r#type().data_type()).sqrt();
-            denominators = denominators.maximum(&denominators.fill_like(minimum)?)?;
+            denominators = denominators.maximum(&denominators.fill_like(minimum.sqrt())?)?;
         }
 
         Ok(Div::div(&denominators.fill_like(1.0)?, &denominators)?)
@@ -1869,7 +1878,8 @@ pub(crate) mod tests {
             .unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [2, 2, 2]);
         let parameters = Array::from_elements(r#type.clone(), &[0.0f32; 8]).unwrap();
-        let gradients = Array::from_elements(r#type, &[1e20f32, 1e20, 1e20, 1e20, 1.0, 0.0, 0.0, 0.0]).unwrap();
+        let gradients = Array::from_elements(r#type.clone(), &[1e20f32, 1e20, 1e20, 1e20, 1.0, 0.0, 0.0, 0.0]).unwrap();
+        let small = Array::from_elements(r#type, &[2f32.powi(-123), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
 
         for preconditioning in [
             MuonPreconditioning::Schatten { gram_iterations: 0 },
@@ -1882,12 +1892,13 @@ pub(crate) mod tests {
             let (updates, _) = muon.update(&parameters, gradients.clone(), state).unwrap();
             assert_close(&updates, &[0.5, 0.5, 0.5, 0.5, 0.2, 0.0, 0.0, 0.0]);
 
-            // Zero matrices must stay finite when the stabilizer is zero or rounds to zero in `f32`.
-            for epsilon in [0.0, f64::MIN_POSITIVE] {
+            // The subnormal stabilizer `2⁻¹²⁷` is one sixteenth of the only nonzero entry. A smaller stabilizer can
+            // round to zero in `f32`. The second matrix must stay zero in every case.
+            for (epsilon, expected) in [(0.0, 1.0), (f64::MIN_POSITIVE, 1.0), (2f64.powi(-127), 16.0 / 17.0)] {
                 let muon = muon.clone().with_epsilon(epsilon).unwrap();
                 let state = muon.initialize(&parameters).unwrap();
-                let (updates, _) = muon.update(&parameters, parameters.clone(), state).unwrap();
-                assert_eq!(updates, parameters);
+                let (updates, _) = muon.update(&parameters, small.clone(), state).unwrap();
+                assert_eq!(updates.elements::<f32>().unwrap(), vec![expected, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
             }
         }
 
