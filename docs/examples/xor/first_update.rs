@@ -1,6 +1,11 @@
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Start from the same four examples and the same weight of 0.5.
     let (model, inputs, targets) = xor_problem()?;
+
+    // Create the optimizer and its initial state for this model.
+    let optimizer = Adam::new(0.05);
+    let state = optimizer.initialize(&model)?;
 
     // Compute the gradients of the loss and read the one for the first
     // weight of the hidden layer.
@@ -11,18 +16,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     let gradient = gradients.hidden.weights.elements::<f32>()?[0];
 
-    // Scale each gradient by the learning rate. The update subtracts
-    // this amount from the corresponding weight.
-    let learning_rate = Array::scalar(0.2f32)?;
-    let scaled = Parameterwise::from(gradients) * learning_rate;
-    let update = -scaled.as_inner().hidden.weights.elements::<f32>()?[0];
+    // Compute the first update and read its entry for the same weight.
+    let (update, _) = optimizer.update(&model, gradients, state)?;
+    let weight_update = update.hidden.weights.elements::<f32>()?[0];
 
-    // Apply the update and check the new value of the first weight.
-    let model = (Parameterwise::from(model) - scaled).into_inner();
+    // Apply the update to the model and read the new value of that weight.
+    let model = model.apply_update(update)?;
     let next = model.hidden.weights.elements::<f32>()?[0];
-    print!("gradient = {gradient:.4}, update = {update:.4}, ");
+
+    // Compare the update with the learning rate. This gradient is large
+    // enough that the stability term barely affects the update.
+    print!("gradient = {gradient:.4}, update = {weight_update:.4}, ");
     println!("weight = 0.5000 -> {next:.4}");
-    assert!((next - (0.5 - 0.2 * gradient)).abs() < 1e-6);
+    assert!((gradient - 0.2016).abs() < 1e-4);
+    assert!((weight_update + 0.05).abs() < 1e-6);
+    assert!((next - 0.45).abs() < 1e-6);
 
     Ok(())
 }

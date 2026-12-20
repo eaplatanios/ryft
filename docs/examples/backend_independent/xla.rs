@@ -12,6 +12,7 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Build the XOR model, data and learning rate before placing them.
     let (model, inputs, targets) = xor_problem()?;
     let learning_rate = Array::scalar(0.1f32)?;
 
@@ -40,9 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Check all four predictions against the XOR targets.
     let predictions = model.forward(&inputs)?.copy_to_host()?;
     let predictions = predictions.elements::<f32>()?;
     println!("predictions = {predictions:.3?}");
+    assert_eq!(predictions.len(), 4);
     for (prediction, target) in
         predictions.iter().zip([-1.0f32, 1.0, 1.0, -1.0])
     {

@@ -25,6 +25,7 @@ fn run_process(
     process_index: usize,
     address: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Join the job before asking the CUDA plugin to create a client.
     let runtime = connect(Platform::Cuda, process_index, address)?;
 
     // Create a session that takes part in the job. Each process uses one

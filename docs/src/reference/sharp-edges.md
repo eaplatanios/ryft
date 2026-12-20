@@ -19,11 +19,20 @@ Operators](../concepts/errors-and-operators.md#where-an-invalid-operator-fails) 
 ### A Rust Number Takes the Data Type of the Array
 
 Adding `0.7` to an `I32` array leaves it unchanged. A Rust number in arithmetic is converted to the data type of the
-array first, so 0.7 becomes the integer 0, and nothing is promoted:
+array first, so 0.7 becomes the integer 0. Compare adding the Rust number with adding a rank-0 `F32` array in this
+reference program.
+
+```toml
+{{#include ../../generated/jax-scalars.toml}}
+```
 
 ```rust
+{{#include ../../examples/jax/scalars.rs:imports}}
+
 {{#include ../../examples/jax/scalars.rs:main}}
 ```
+
+Compare the `i32` and `f32` results on the last two lines.
 
 ```text
 {{#include ../../examples/jax/scalars_output.txt}}
@@ -45,19 +54,19 @@ Arrays](../arrays/creating-arrays.md#data-types-that-do-not-promote) shows both 
 
 ### A Reused State Repeats Its Samples
 
-Two layers initialized from the same state receive the same weights, `[0.5521919, 1.7816848]`, and nothing fails. A draw
-borrows its state and returns the advanced state with the samples, and Ryft does not track which states a program has
-used. A discarded state, `let (_, samples) = ...`, followed by another draw from the same value is the sign of it.
-Unless you mean to repeat its numbers, use every state for exactly one draw or one split. Pass the returned state to the
-next draw, or split a fresh state once per consumer with `split_rng_key`, and do not split a state that a draw has
-already used, because the split starts from the same key and counter as that draw. [Random
+Two layers initialized by the same draw from the same state receive identical weights, `[0.5521919, 1.7816848]`. A draw
+borrows its state and returns the advanced state with the samples. Ryft does not track which states a program has used.
+Look for a discarded state, `let (_, samples) = ...`, followed by another draw from the same value. Unless you mean to
+repeat its numbers, use every state for exactly one draw or one split. Pass the returned state to the next draw, or
+split a fresh state once per consumer with `split_rng_key`, and do not split a state that a draw has already used,
+because the split starts from the same key and counter as that draw. [Random
 Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake) shows the repeated weights and the fix.
 
 ### Dropout Without a State Repeats Its Mask
 
-On the backends that Ryft provides, `dropout` called with `None` instead of a state draws its mask from a fixed state,
-so it drops the same elements in every call and at every training step. Pass a state, and the advanced state that
-`dropout` returns, whenever each call needs a fresh mask. [Random
+On the backends that Ryft provides, `dropout` called with `None` instead of a state draws its mask from a fixed state.
+Repeated calls with the same shape, data type and probability therefore drop the same elements. Pass a state and use the
+advanced state that `dropout` returns for the next draw. A fresh draw can still repeat a mask by chance. [Random
 Numbers](../operations/random-numbers.md#building-a-dropout-mask) checks that two calls without a state agree.
 
 ## Differentiation
@@ -72,21 +81,22 @@ operation, here by replacing every $x \le 1$ with 1 before the square root, and 
 Derivatives](../differentiation/custom-derivatives.md) shows the same NaN in `softplus` at 100 and a custom rule that
 avoids it.
 
-### A `condition` Branch That Ignores Its Input Fails to Differentiate
+### A Constant Branch Can Fail to Differentiate on the Reference Backend
 
-The same function written with `condition` differentiates correctly, but not when one branch returns a value that does
-not depend on its input. With `x.zero_like()` as the false branch, the eager gradient on the reference backend fails
-with a `MalformedProgram` error which says that linearization produced a known tangent output. The XLA backend has not
-been checked for it, and no workaround has been checked. [Control
-Flow](../operations/control-flow.md#one-branch-with-condition) describes the failure.
+Replacing the false branch of `extended_sqrt` with `|x| ryft::ZeroLike::zero_like(&x)` makes the output constant where
+$x \le 1$. On the reference backend, the eager gradient at $-4$ fails with a `MalformedProgram` error saying that
+linearization produced a known tangent output. XLA CPU returns the expected derivative of 0 there and the batched
+gradient `[0.0, 0.25]` at `[-4, 4]`. [Control Flow](../operations/control-flow.md#one-branch-with-condition) shows how
+to run the same change on each backend.
 
-### Reverse Mode Does Not Pass Through a Traced `while`
+### Reverse Mode Does Not Pass Through an Unbounded Traced `while`
 
-The gradient of a function that runs `r#while` fails inside `trace` or `jit` with `` `while` does not support
-transposition ``, although the same function differentiates eagerly. A traced loop has no iteration count to run
-backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)`, which stages it as a `scan` that reverse
-mode can pass through, and choose a bound that the expected inputs never reach, because the loop stops there even if its
-condition still holds. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows both.
+Differentiating the unbounded `r#while` in the square root example fails inside `trace` or `jit` with
+`` `while` does not support transposition ``, although the same function differentiates eagerly. The tracer does not
+know how many iterations to run backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)` to stage it
+as a `scan` that reverse mode can pass through. The loop stops at the bound even if its condition still holds. Check for
+convergence before using it. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows both
+versions.
 
 ### A Gradient Needs a Rank-0 Output
 
@@ -115,14 +125,30 @@ the failing call and the fix.
 
 ### A Misspelled Name in a Policy Saves Nothing Extra
 
-A rematerialization policy that names a tag that does not exist is not an error. The policy then saves only the inputs,
-the gradient stays correct, and the only symptom is more recomputation. The following program lists what
-`SaveOnlyTheseNames` saves for the tag `hidden` of the layer in
-[Rematerialization](../differentiation/rematerialization.md) and for the misspelling `hiden`:
+A rematerialization policy silently ignores a tag that does not exist. If `hiden` is the only name you give
+`SaveOnlyTheseNames`, differentiation of `layer` saves only its inputs and recomputes the value tagged `hidden`.
+
+Run `saved_residuals` twice on the same [layer](../differentiation/rematerialization.md#reference), changing only the
+spelling of the name in the policy.
+
+<details>
+<summary>Complete Reference Program for Comparing Tag Names</summary>
+
+```toml
+{{#include ../../generated/sharp-edges-misspelled-name.toml}}
+```
 
 ```rust
+{{#include ../../examples/sharp_edges/misspelled_name.rs:imports}}
+
+{{#include ../../examples/rematerialization/layer.rs:layer}}
+
 {{#include ../../examples/sharp_edges/misspelled_name.rs:main}}
 ```
+
+</details>
+
+Only the correctly spelled name saves the `f32[3]` value.
 
 ```text
 {{#include ../../examples/sharp_edges/misspelled_name_output.txt}}
@@ -131,13 +157,13 @@ the gradient stays correct, and the only symptom is more recomputation. The foll
 The misspelled policy saves exactly what `NothingSavable` saves, which the assertion checks. Check a policy with
 `saved_residuals` whenever you change the names in a model or in a policy.
 
-### A Pure Fallback Never Runs the Kernel
+### A Correct Derivative Can Hide an Incorrect Kernel
 
-A derivative of a kernel call that has a pure fallback prints the right values, yet contains no `kernel_call` at all.
-Ryft differentiates the fallback, an ordinary program with the same inputs and outputs, in place of the kernel. A test
-that differentiates such a call therefore says nothing about the compiled kernel, so check the kernel with an ordinary
-call as well. [Using Kernels in Programs](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks)
-shows the derivative program.
+The derivative of the square kernel with a pure fallback prints the right values, yet contains no `kernel_call` at all.
+Ryft differentiates the fallback, an ordinary program with the same inputs and outputs, in place of the kernel. Changing
+the kernel from `tile * tile` to `tile + tile` leaves that derivative unchanged. Check the kernel separately with the
+host interpreter and run the compiled kernel on its target device. [Using Kernels in
+Programs](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks) shows the comparison.
 
 ## Batching
 
@@ -151,15 +177,20 @@ Limits](../batching/batching-rules-and-limits.md#rejected-effects) shows the err
 
 ## Compilation
 
-### A Dispatcher Created in a Loop Never Reuses Its Versions
+### Recreating a Dispatcher Loses Its Specializations
 
-`jit` returns a dispatcher that keeps the versions it compiled. A dispatcher created inside a loop starts empty at every
-iteration, so every call traces and lowers the function again. The session's compilation cache still finds the
-executable, which hides the cost from the XLA compilation count:
+`jit` returns a dispatcher that keeps specializations for reuse. Creating one in each iteration of a loop means the
+first call of every iteration traces and lowers the function again. The session's compilation cache can still find the
+executable, which hides the cost from the XLA compilation count.
+
+Start from the [XLA program in the Introduction](../index.md#xla). Keep its dependencies, imports and `energy`. Replace
+`main` with this excerpt.
 
 ```rust
 {{#include ../../examples/sharp_edges/dispatcher_in_loop.rs:main}}
 ```
+
+The first loop traces three times. The session compiles once and finds the executable in memory twice.
 
 ```text
 {{#include ../../examples/sharp_edges/dispatcher_in_loop_output.txt}}
@@ -177,40 +208,92 @@ that you pass to `jit`. [Just-In-Time
 Compilation](../compilation/just-in-time-compilation.md#when-a-structure-cannot-be-a-key) shows the error and the
 derives.
 
-### An Eager Call on a Model Trained by a Compiled Step Fails
+### An Eager Call Can Mix Two Meshes
 
 After the compiled XOR training step of Just-In-Time Compilation, calling `model.forward(&inputs)` eagerly on the
 trained model fails with a `mesh mismatch` error that names two meshes, one with a `device` axis and one without axes.
 Compiling the forward pass for the mesh of the step, as the program's `predict` function does, runs. [Just-In-Time
 Compilation](../compilation/just-in-time-compilation.md#logging-outside-the-compiled-function) describes the failure.
 
-### A Compiled Function Accepts Only Its Shapes
+### A Fixed Input Shape Rejects a Different Length
 
-An executable compiled ahead of time for three samples fails on four with ``runtime input type `f32[4]` does not refine
-declared type `f32[3]` ``. A traced program replayed with four samples fails as well, with `encountered input type
-f32[4] which is incompatible with the region's declared type f32[3]`. A program records the types of its inputs. Compile
-one function per shape, use `jit`, which compiles a version per input type, or pad the inputs. [Staging and
-Ahead-of-Time Compilation](../compilation/staging-and-ahead-of-time-compilation.md#calling-with-another-shape) and
-[Transforms and Programs](../concepts/transforms-and-programs.md#replaying-a-program) show the two errors, and [Dynamic
-Shapes and Padding](../compilation/dynamic-shapes-and-padding.md) shows padding and bucketing.
+An executable compiled ahead of time for three samples fails on four with
+``runtime input type `f32[4]` does not refine declared type `f32[3]` ``. A traced program replayed with four samples
+fails as well, with `encountered input type f32[4] which is incompatible with the region's declared type f32[3]`. A
+program records the types of its inputs. Compile one function per shape, use `jit` to specialize on demand, or pad the
+inputs. [Staging and Ahead-of-Time
+Compilation](../compilation/staging-and-ahead-of-time-compilation.md#calling-with-another-shape) and [Transforms and
+Programs](../concepts/transforms-and-programs.md#replaying-a-program) show the two errors, and [Dynamic Shapes and
+Padding](../compilation/dynamic-shapes-and-padding.md) shows padding and bucketing.
+
+### Restored Arrays Can Cause a Dispatch Miss
+
+The training loop reports `dispatch misses = 2, hits = 199`. The restored arrays carry their placement on the mesh in
+their types. The arrays that the program placed itself and the outputs of the compiled step do not. The first step after
+the restore therefore needs a different specialization. The result still agrees with the uninterrupted run. To count XLA
+compilations, compare `session.compilation_cache().statistics().compilations` before and after that step. [A Complete
+Training Loop](../training/complete-training-loop.md#a-second-dispatch-miss-after-restoring) shows the miss.
 
 ## Training
 
+### `Masked` Passes Unselected Updates Through Unchanged
+
+`Masked` around Adam with a mask that selects only `x` gives the update `[0.1000, -4.0000]`. Adam transforms only the
+update for `x`. The raw gradient for `y` passes through unchanged. Applying that gradient moves `y` away from the
+target, and nothing reports an error. To train only some parameters, use `Partition::selective` or put `Masked::freeze`
+last in the chain. [Optimizers](../training/optimizers.md#train-only-some-parameters) shows both updates.
+
 ### Restoring Only the Model Changes the Next Steps
 
-A resumed run can load the right parameters and still draw the wrong samples. Seeding the random number generator again
-repeats the targets from the beginning of the run. Save its state alongside the parameters and restore both before the
-next step. The [checkpointing example](../training/checkpointing.md#everything-the-next-step-reads) compares the resumed
-run with uninterrupted training.
+Training resumed from a checkpoint that holds only the model runs without an error but ends at a different point.
+Resetting Adam discards its accumulated moments and step count. Resetting the random state repeats targets that the run
+already drew.
+
+Run the [training step from Checkpointing](../training/checkpointing.md#reference) six times. Repeat the run, saving
+only the point after step four and loading it before step five.
+
+<details>
+<summary>Complete Reference Program for Restoring Only the Model</summary>
+
+```toml
+{{#include ../../generated/sharp-edges-model-only-restore.toml}}
+```
+
+```rust
+{{#include ../../examples/sharp_edges/model_only_restore.rs:imports}}
+
+{{#include ../../examples/optimizers/problem.rs:point}}
+
+{{#include ../../examples/optimizers/problem.rs:coordinates}}
+
+{{#include ../../examples/checkpointing/model.rs:state}}
+
+{{#include ../../examples/checkpointing/reference.rs:step}}
+
+{{#include ../../examples/sharp_edges/model_only_restore.rs:main}}
+```
+
+</details>
+
+Compare the points after six steps. The first line shows the run that resets both states after step four.
+
+```text
+{{#include ../../examples/sharp_edges/model_only_restore_output.txt}}
+```
+
+Save the model, optimizer state and random state together so that the next step can read all three.
+[Checkpointing](../training/checkpointing.md#everything-the-next-step-reads) does that and resumes to the same point as
+the uninterrupted run.
 
 ## Sharding
 
-### A Replicated Output Differs Across Devices
+### A Varying Output Fails the Replication Check
 
-A `shard_map` that returns a value computed from local data through a replicated output sharding fails before anything
-runs with ``ShardMapError::OutputVaryingAlongUntiledManualAxis`` and the message ``body output #0 varies along active
-manual axis `x`, which its output sharding does not tile``. A replicated output must be the same on every device. Reduce
-the value with a collective such as `parallel_reduce` if it is one value for the whole mesh, or declare an output
-sharding that splits a dimension over the axis if each device holds a piece. [Manual Parallelism with
+A `shard_map` that promises replication along `x` but returns a local sum whose type varies along `x` fails the default
+variation check with `ShardMapError::OutputVaryingAlongUntiledManualAxis`. The message reads
+``body output #0 varies along active manual axis `x`, which its output sharding does not tile``. Ryft checks the type
+before execution, so even inputs that would give equal local sums fail the check. Reduce the value with a collective
+such as `parallel_reduce` if it is one value for the whole mesh, or declare an output sharding that splits a dimension
+over the axis if each device holds a piece. [Manual Parallelism with
 `shard_map`](../sharding/manual-parallelism-with-shard-map.md#an-output-that-differs-across-devices) shows the error and
 describes both fixes.

@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ryft_core::{
-    Add, Array, ArrayIrType, ArrayType, DataType, Dimension, DimensionType, EagerContext, Fill, Iota, RandomAlgorithm,
-    RngBitGenerator, Shape, Sin, Type,
+    Add, Array, ArrayIrType, ArrayType, Broadcastable, DataType, Dimension, DimensionType, Div, EagerContext, Fill,
+    FillLike, Iota, Mul, RandomAlgorithm, RngBitGenerator, Select, Shape, Sin, Type,
 };
 
 /// Allocator that counts the allocations made by this integration test binary.
@@ -103,6 +103,15 @@ fn measure_allocations<S, T>(setup: impl FnOnce() -> S, operation: impl FnOnce(S
 }
 
 #[test]
+fn test_array_type_broadcast_does_not_allocate_for_matching_types() {
+    let statistics = measure_allocations(
+        || (ArrayType::new_static(DataType::F32, [2, 3]), ArrayType::new_static(DataType::F32, [2, 3])),
+        |(left, right)| left.broadcast(&right).unwrap(),
+    );
+    assert_eq!(statistics, AllocationStatistics::default());
+}
+
+#[test]
 fn test_array_sin_allocates_one_payload_buffer() {
     // Growing the input from 1 to 4096 elements adds no allocation and exactly the extra output payload bytes.
     let small = measure_allocations(|| Array::vector(vec![1.0f32]).unwrap(), |array| array.sin().unwrap());
@@ -116,8 +125,9 @@ fn test_array_sin_allocates_one_payload_buffer() {
 
 #[test]
 fn test_array_add_allocates_one_payload_buffer() {
+    // Adding equal shapes needs no stride vectors, so only the output payload grows from scalars to vectors.
     let small = measure_allocations(
-        || (Array::vector(vec![1.0f32]).unwrap(), Array::vector(vec![2.0f32]).unwrap()),
+        || (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap()),
         |(left, right)| left.add(&right).unwrap(),
     );
     let large = measure_allocations(
@@ -131,6 +141,58 @@ fn test_array_add_allocates_one_payload_buffer() {
     );
     assert_eq!(large.allocation_count, small.allocation_count);
     assert_eq!(large.allocated_byte_count - small.allocated_byte_count, (4096 - 1) * size_of::<f32>());
+}
+
+#[test]
+fn test_array_scalar_broadcast_allocates_only_output_storage() {
+    let matrix = Array::matrix(2, 3, vec![1f32, 2., 3., 4., 5., 6.]).unwrap();
+    let scalar = Array::scalar(2f32).unwrap();
+    let storage = measure_allocations(
+        || ArrayType::new_static(DataType::F32, [2, 3]),
+        |r#type| Array::uninitialized(r#type).unwrap(),
+    );
+
+    // Exercise both input orders and the specialized type inference of multiplication and division.
+    let product = measure_allocations(|| (&scalar, &matrix), |(left, right)| left.mul(right).unwrap());
+    let quotient = measure_allocations(|| (&matrix, &scalar), |(left, right)| left.div(right).unwrap());
+    assert_eq!(product, storage);
+    assert_eq!(quotient, storage);
+}
+
+#[test]
+fn test_array_fill_like_allocates_only_output_storage() {
+    let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
+    let storage = measure_allocations(|| r#type.clone(), |r#type| Array::uninitialized(r#type).unwrap());
+    let fill = measure_allocations(|| Array::uninitialized(r#type).unwrap(), |array| array.fill_like(2.5f64).unwrap());
+    assert_eq!(fill, storage);
+}
+
+#[test]
+fn test_array_select_allocates_one_payload_buffer() {
+    // Equal shapes need no broadcast strides, regardless of rank.
+    let scalar = measure_allocations(
+        || (Array::scalar(true).unwrap(), Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap()),
+        |(condition, left, right)| condition.select(&left, &right).unwrap(),
+    );
+    let vector = measure_allocations(
+        || {
+            (
+                Array::vector(vec![true, false]).unwrap(),
+                Array::vector(vec![1f32, 2.0]).unwrap(),
+                Array::vector(vec![3f32, 4.0]).unwrap(),
+            )
+        },
+        |(condition, left, right)| condition.select(&left, &right).unwrap(),
+    );
+    assert_eq!(vector.allocation_count, scalar.allocation_count);
+    assert_eq!(vector.allocated_byte_count - scalar.allocated_byte_count, size_of::<f32>());
+
+    // Inference can allocate one descriptor to give the condition the branch data type during broadcasting.
+    let storage = measure_allocations(
+        || ArrayType::new_static(DataType::F32, [2]),
+        |r#type| Array::uninitialized(r#type).unwrap(),
+    );
+    assert!(vector.allocation_count <= storage.allocation_count + 1);
 }
 
 #[test]
@@ -164,17 +226,12 @@ fn test_array_rng_bit_generator_allocates_no_narrowing_buffer() {
 
 #[test]
 fn test_eager_context_fill_allocates_one_payload_buffer() {
-    // Filling broadcasts a scalar, and the first scalar shape of a process allocates the dimensions that every scalar
-    // shape then shares, so one is created before the first measurement to keep that allocation out of both counts.
     let small = measure_allocations(
-        || {
-            black_box(ArrayType::scalar(DataType::F32));
-            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(1)]))
-        },
+        || ArrayType::new_static(DataType::F32, [1]),
         |r#type| EagerContext::<Array>::new().fill(&r#type, 2.5f32).unwrap(),
     );
     let large = measure_allocations(
-        || ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4096)])),
+        || ArrayType::new_static(DataType::F32, [4096]),
         |r#type| EagerContext::<Array>::new().fill(&r#type, 2.5f32).unwrap(),
     );
     assert_eq!(large.allocation_count, small.allocation_count);

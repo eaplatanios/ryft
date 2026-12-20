@@ -1,21 +1,23 @@
 # Lowering Rules and Runtime Extensions
 
-Before XLA compiles a program, the XLA backend translates it into StableHLO, the operation set that XLA compiles. This
-step is called _lowering_, and every operation and composite has a built-in lowering. A _lowering rule_ replaces the
-lowering of one operation, or of one named composite, in one session. Use one when XLA can already express what you
-want, but you want a different StableHLO sequence than the built-in one, for example a fused operation that a platform
-compiles better.
+The energy of $(-2, 0, 3)$ is 13 whether you sum the squared samples or take their dot product. How do you get XLA to
+compile the dot product for this signal while leaving the mean square, $13 / 3$, alone?
 
-This chapter overrides the `abs` operation and a named composite in one session, prints the StableHLO operations of
-the lowered programs, and compares the results with a second session that has no rules. It then shows a rule that
-declines a call and a rule that fails, and ends with the cases that need native code instead of a rule. It assumes
-[Sessions and Platforms](../xla/sessions-and-platforms.md) and the composites of
-[Custom Derivatives](../differentiation/custom-derivatives.md). It applies to the XLA backend only.
+Before XLA compiles a program, the XLA backend translates it into StableHLO. This step is called _lowering_. A _lowering
+rule_ replaces the lowering of one operation or one named composite in one session. Use one when XLA can already express
+the computation and you want a different sequence of StableHLO operations, for example one that a platform compiles
+better.
+
+This chapter overrides the `abs` operation and a named composite in one session, prints the StableHLO operations of the
+lowered programs and compares the results with a second session that uses the built-in rules. You will see when a rule
+can decline a call, when it fails and when you need native code. This chapter assumes [Sessions and
+Platforms](../xla/sessions-and-platforms.md) and the composites of [Custom
+Derivatives](../differentiation/custom-derivatives.md). It applies to the XLA backend only.
 
 ## Example
 
 The only dependency is `ryft` with its `xla` feature. The program uses the `energy` function of the
-[Introduction](../index.md), which sums the squares of its samples:
+[Introduction](../index.md), which sums the squares of its samples.
 
 ```toml
 {{#include ../../generated/lowering-rules.toml}}
@@ -35,7 +37,8 @@ The only dependency is `ryft` with its `xla` feature. The program uses the `ener
 {{#include ../../examples/lowering/rules.rs:main}}
 ```
 
-On the CPU, `cargo run` prints the following:
+In the CPU output of `cargo run`, look for `dot_general` just above the energy in the custom session and `divide` just
+above the mean square in both sessions.
 
 ```text
 {{#include ../../examples/lowering/rules_output.txt}}
@@ -45,25 +48,26 @@ On the CPU, `cargo run` prints the following:
 
 ### Seeing the Lowered Program
 
-`jit` and `compile` stage, lower and compile a function in one call and do not return the lowered program. The
-`lower_and_run` helper performs the same steps one at a time through
-[`StagedFunction`](../api/ryft/struct.StagedFunction.html). `StagedFunction::stage` traces the function for one input
-type into a _program_, the recorded sequence of operations. `CompilationOptions::new(session.mesh([])?)` places it on
-one device. `staged.lower(session)` lowers it with the rules of that session, and
-[`lowered_program()`](../api/ryft/struct.LoweredFunction.html#method.lowered_program) returns the
-[`LoweredProgram`](../api/ryft_xla/compilation/programs/struct.LoweredProgram.html), whose `stable_hlo()` method
-returns the module as text. The helper prints only the names of its StableHLO operations. Print the whole string to
-see the types and the sharding of every value as well.
+`compile` prepares an executable for the input types you supply. `jit` creates a dispatcher that waits until `execute`
+needs a version for its inputs. To inspect the program before compilation, `lower_and_run` takes the steps one at a time
+through [`StagedFunction`](../api/ryft/struct.StagedFunction.html).
+
+`StagedFunction::stage` traces the function for one input type into a _program_, the recorded sequence of operations.
+`CompilationOptions::new(session.mesh([])?)` selects one device. `staged.lower(session)` lowers the program with the
+rules of that session, and [`lowered_program()`](../api/ryft/struct.LoweredFunction.html#method.lowered_program) returns
+the [`LoweredProgram`](../api/ryft_xla/compilation/programs/struct.LoweredProgram.html). Its `stable_hlo()` function
+returns the module as text. The helper extracts operation names from the printed lines. Add `println!("{module}");` just
+after `let module = ...;` to see the types, attributes and any sharding annotations as well.
 
 The same function lowered in two sessions can produce two different modules, so inspect the module of the session
 that will run it. [Debugging](../xla/debugging.md) shows other ways to look at the programs that XLA receives.
 
 ### Overriding an Operation
 
-[`SessionBuilder::lowering_rule`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.lowering_rule) registers
-a [`LoweringRule`](../api/ryft_xla/lowering/rules/trait.LoweringRule.html) under an operation name. Each built-in
-operation exports its name as a constant, such as `ABS_OPERATION_NAME`. When the session lowers an instruction with
-that name, it calls the `lower` method of the rule instead of the built-in lowering.
+[`SessionBuilder::lowering_rule`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.lowering_rule) registers a
+[`LoweringRule`](../api/ryft_xla/lowering/rules/trait.LoweringRule.html) under an operation name. Each built-in
+operation exports its name as a constant, such as `ABS_OPERATION_NAME`. When the session lowers an instruction with that
+name, it calls the rule's `lower` function.
 
 The [`LoweringRuleContext`](../api/ryft_xla/lowering/contexts/trait.LoweringRuleContext.html) of that call describes
 one instruction. It provides the StableHLO values of the inputs, the Ryft types of the inputs and outputs, the block to
@@ -78,23 +82,27 @@ session and received the same error as the compiled call, while the built-in ses
 analyses that decide what an instruction reads and where it runs do not consult operation rules, so they treat the
 instruction like any other `abs`, even if a rule ignores one of its inputs.
 
-Ryft does not check that a rule computes what the operation means. Here, the comparison covers three inputs, which is
-a test and not a proof. Values such as `NaN` and negative zero are worth testing for `abs`, and this guide did not test
-them.
+Ryft does not check that a rule computes what the operation means. The example checks three finite values. When testing
+`abs` on negative zero, compare the sign bits using `to_bits()` because `0.0 == -0.0`. For a `NaN` input, check
+`is_nan()` because a `NaN` compares unequal to itself. This guide did not run those two checks.
 
 ### Replacing a Named Composite
 
-A _named composite_ is a composite whose [`CompositeKey`](../api/ryft/struct.CompositeKey.html) names the computation
-that its body performs. The key has a name and a version, here `guide.energy` version 1. `with_named_composite`
-attaches the key and a rule for the output type, which drops the first dimension. Without a lowering rule, the call
-lowers its body, so the built-in session emits the `multiply`, `constant` and `reduce` of `energy`.
+A _named composite_ has a [`CompositeKey`](../api/ryft/struct.CompositeKey.html) that identifies its computation and
+transform rules. The key contains a name, a version and any attributes. Equal keys promise the same computation and the
+same rules. The sum of squares and the mean square both use `guide.energy` version 1, so the mean square adds the
+attribute `mean = true` to distinguish the two.
 
-[`SessionBuilder::named_composite_lowering_rule`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.named_composite_lowering_rule)
-registers a rule under a composite name, in place of any rule that the session held for it, including a built-in one.
-For each call, the session first asks the rule's
-[`replacement`](../api/ryft_xla/lowering/rules/trait.LoweringRule.html#method.replacement) method for a
-[`CompositeReplacement`](../api/ryft_xla/lowering/rules/enum.CompositeReplacement.html). The method sees the key,
-the input and output types and the target platform, so a rule can accept only the versions and shapes it implements.
+`with_named_composite` attaches the key and a rule for the output type. Both bodies reduce axis 0, so the same rule
+drops the first dimension for both. Without a lowering rule the session lowers the body. The built-in session emits
+`multiply`, `constant` and `reduce` for the energy. For the mean square it also emits the divisor 3 and a `divide`.
+
+[`SessionBuilder::named_composite_lowering_rule`][composite-rule] registers a rule under a composite name, in place of
+any rule that the session held for it, including a built-in one. For each call, the session first asks the rule's
+[`replacement`](../api/ryft_xla/lowering/rules/trait.LoweringRule.html#method.replacement) function for a
+[`CompositeReplacement`](../api/ryft_xla/lowering/rules/enum.CompositeReplacement.html). The answer must depend only on
+the key, the input and output types and the target platform. Ryft can ask once during analysis to decide whether to
+visit the body and again during lowering. A different answer on the second call could invalidate that analysis.
 
 | `replacement` returns | Lowering |
 |---|---|
@@ -103,8 +111,10 @@ the input and output types and the target platform, so a rule can accept only th
 | `Ok(CompositeReplacement::Required)` | The rule's `lower`. The body must not replace it. |
 | `Err(error)` | None. The lowering fails with `error`. |
 
-`EnergyAsDot` returns `Optional` for rank-1 inputs, and its `lower` method emits a single `dot_general` of the samples
-with themselves. The custom session prints `dot_general` and the same energy as the body.
+By default `replacement` returns `Optional` for every call registered under the name. Override it when the rule supports
+only some calls. `EnergyAsDot` checks the whole key against `guide.energy` version 1 without attributes and the whole
+signature against one `f32[3]` input and one `f32[]` output. Only then does it return `Optional`. Its `lower` function
+emits a single `dot_general` of the samples with themselves. Both sessions return 13 for this input.
 
 The difference between `Optional` and `Required` matters in eager execution. According to the source, eager execution
 can replay the body of a call whose inputs have more specific types than the types at which the call was staged. It
@@ -113,9 +123,15 @@ program instead. This guide did not run that case.
 
 ### Declining and Failing
 
-`EnergyAsDot` declines rank-2 inputs by returning `None`. The `2x3` input holds three signals of two samples, one in
-each column, and `energy` sums over the first dimension, so it returns one energy for each column, $(-2)^2 + 1^2 = 5$
-for the first. These energies come from the body, and the output shows its `multiply`, `constant` and `reduce`.
+Try replacing `key == &energy` with `key.version() == energy.version()` in `replacement`. Registration already checks
+the name. Ignoring the attributes lets the mean square match too. Look for `dot_general` above the custom mean square.
+It drops the division, so the program prints `[13.0]` and fails the assertion on `mean`. Restore the whole key
+comparison. The rule now returns `None` for that call, the `divide` stays in the module and both sessions return
+`4.3333335`.
+
+The rank-2 input gives the opposite test. The key matches, but the types differ. The `2x3` matrix holds three signals of
+two samples, one in each column. The rule declines the call and the body sums over the first dimension, so it returns
+one energy for each column, $(-2)^2 + 1^2 = 5$ for the first.
 
 An operation rule cannot decline. When `lower` returns an error, the lowering fails with that error and does not fall
 back to the built-in lowering, as the integer input shows. A rule that wants the built-in lowering for some inputs
@@ -157,11 +173,12 @@ of this fits in StableHLO.
 
 ## Further Examples
 
-- The tests of
-  [`ryft-xla/src/sessions/mod.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/mod.rs)
-  register operation and named composite rules and check the lowered modules, including rules that require their
-  replacement.
-- [`ryft-xla/src/lowering/rules.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/lowering/rules.rs)
-  describes the rule contract and `CompositeReplacement`.
+- The tests of [`ryft-xla/src/sessions/mod.rs`][session-tests] register operation and named composite rules and check
+  the lowered modules, including rules that require their replacement.
+- [`ryft-xla/src/lowering/rules.rs`][rules] describes the rule contract and `CompositeReplacement`.
 - [Custom Calls and Native Code](custom-calls-and-native-code.md) writes a native handler and the provider that
   registers it.
+
+[composite-rule]: ../api/ryft_xla/sessions/struct.SessionBuilder.html#method.named_composite_lowering_rule
+[session-tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/mod.rs
+[rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/lowering/rules.rs

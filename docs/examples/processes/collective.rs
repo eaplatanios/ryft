@@ -23,9 +23,10 @@ use ryft::{
 /// Number of processes of the job.
 const PROCESS_COUNT: usize = 2;
 
-/// Environment variables through which the launcher tells each process its
-/// index and the address of the coordinator.
+/// Environment variable that names this process within the job.
 const PROCESS_INDEX: &str = "PROCESS_INDEX";
+
+/// Environment variable that gives every process the same coordinator.
 const COORDINATOR_ADDRESS: &str = "COORDINATOR_ADDRESS";
 
 /// Connects this process to the coordination service of the job, which
@@ -35,6 +36,8 @@ fn connect(
     process_index: usize,
     address: &str,
 ) -> Result<DistributedRuntime, Error> {
+    // Tell the service how many processes must join. Give the client a
+    // deadline for each wait and let the launcher handle process failure.
     let timeout = Duration::from_secs(10);
     let service_options = DistributedRuntimeServiceOptions {
         num_nodes: PROCESS_COUNT as u32,
@@ -64,6 +67,7 @@ fn run_process(
     process_index: usize,
     address: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Join the job before asking the CPU plugin to create a client.
     let runtime = connect(Platform::Cpu, process_index, address)?;
 
     // Create a session that takes part in the job, with one CPU device in
@@ -128,15 +132,21 @@ fn run_process(
 // ANCHOR_END: process
 
 // ANCHOR: main
-/// Processes of the job, which are stopped when this value is dropped, so
-/// that no process outlives the launcher.
+/// Stops and reaps the workers on early return or unwinding.
 struct Processes(Vec<Child>);
 
 impl Drop for Processes {
     fn drop(&mut self) {
-        for process in &mut self.0 {
-            let _ = process.kill();
-            let _ = process.wait();
+        // Report cleanup errors separately so the launcher still returns
+        // the original failure. Never wait on a worker we could not stop.
+        for (index, process) in self.0.iter_mut().enumerate() {
+            if let Err(error) = process.kill() {
+                eprintln!("could not stop process {index}: {error}");
+                continue;
+            }
+            if let Err(error) = process.wait() {
+                eprintln!("could not reap process {index}: {error}");
+            }
         }
     }
 }
@@ -151,6 +161,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Pick a free port on the loopback interface for the coordinator and
     // start every process of the job with the same address.
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+
+    // Keep the child handles until the launcher exits so a failure during
+    // startup also stops workers that are already waiting for their peers.
     let mut processes = Processes(Vec::new());
     for index in 0..PROCESS_COUNT {
         let process = Command::new(env::current_exe()?)

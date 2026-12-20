@@ -40,6 +40,14 @@ pub(crate) fn serve(repository: &Repository, options: &Options) -> Result<(), Er
             site.join(SITE_PREFIX).display(),
         )));
     }
+    // All build commands have finished. Let Ctrl-C stop the server even while it blocks on an idle listener.
+    #[cfg(unix)]
+    {
+        crate::process::defer_interrupts(false)?;
+        if crate::process::interrupted_status().is_some() {
+            return Ok(());
+        }
+    }
     let listener = TcpListener::bind((ADDRESS, options.port()))
         .map_err(|error| Error::check(format!("cannot listen on port {}: {error}", options.port())))?;
     println!("serving http://{ADDRESS}:{}/{SITE_PREFIX}/ (Ctrl-C to stop)", options.port());

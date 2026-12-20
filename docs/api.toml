@@ -93,6 +93,10 @@ pages = true
 gated-pages = ["ryft_mosaic/xla/index.html"]
 
 [[packages]]
+name = "ryft-optimizers"
+pages = true
+
+[[packages]]
 name = "ryft-pjrt"
 pages = true
 
@@ -141,7 +145,7 @@ message = "unclosed HTML tag `ValueRange`"
 # fails on any other such link and on a listed link that no longer appears in each artifact that its record names.
 #
 # The links below to `ryft_mlir::Context` appear only in the Pages artifact, which leaves out the standalone `ryft-mlir`
-# target.
+# target. The links on `SelectedParameters` come from the documentation of `indexmap`.
 
 [[known-broken-links]]
 artifact = "pages"
@@ -214,6 +218,51 @@ reason = """
   The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
   `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
   stops linking to it."""
+
+[[known-broken-links]]
+artifact = "both"
+page = "ryft_optimizers/combinators/masking/struct.SelectedParameters.html"
+href = "IndexMap::retain"
+reason = """
+  `SelectedParameters` dereferences to `IndexMap`, whose documentation includes this link. With `--no-deps`, rustdoc \
+  omits `indexmap` and cannot resolve the link. Remove this record when `SelectedParameters` stops dereferencing to \
+  `IndexMap` or `indexmap` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "both"
+page = "ryft_optimizers/combinators/masking/struct.SelectedParameters.html"
+href = "Self::insert_before"
+reason = """
+  `SelectedParameters` dereferences to `IndexMap`, whose documentation includes this link. With `--no-deps`, rustdoc \
+  omits `indexmap` and cannot resolve the link. Remove this record when `SelectedParameters` stops dereferencing to \
+  `IndexMap` or `indexmap` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "both"
+page = "ryft_optimizers/combinators/masking/struct.SelectedParameters.html"
+href = "Self::shift_insert"
+reason = """
+  `SelectedParameters` dereferences to `IndexMap`, whose documentation includes this link. With `--no-deps`, rustdoc \
+  omits `indexmap` and cannot resolve the link. Remove this record when `SelectedParameters` stops dereferencing to \
+  `IndexMap` or `indexmap` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "both"
+page = "ryft_optimizers/combinators/masking/struct.SelectedParameters.html"
+href = "Self::sort_by"
+reason = """
+  `SelectedParameters` dereferences to `IndexMap`, whose documentation includes this link. With `--no-deps`, rustdoc \
+  omits `indexmap` and cannot resolve the link. Remove this record when `SelectedParameters` stops dereferencing to \
+  `IndexMap` or `indexmap` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "both"
+page = "ryft_optimizers/combinators/masking/struct.SelectedParameters.html"
+href = "Self::sort_unstable_by"
+reason = """
+  `SelectedParameters` dereferences to `IndexMap`, whose documentation includes this link. With `--no-deps`, rustdoc \
+  omits `indexmap` and cannot resolve the link. Remove this record when `SelectedParameters` stops dereferencing to \
+  `IndexMap` or `indexmap` stops linking to this item."""
 
 [[known-broken-links]]
 artifact = "pages"

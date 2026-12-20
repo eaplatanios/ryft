@@ -347,7 +347,7 @@ impl Operation for SortOperation {
             }
         }
 
-        ArrayType::check_matching_manual_variation(SORT_OPERATION_NAME, &input_types.iter().collect::<Vec<_>>())?;
+        ArrayType::validate_matching_manual_variation(SORT_OPERATION_NAME, input_types.iter())?;
         Ok(input_types.to_vec())
     }
 
@@ -435,27 +435,21 @@ impl_differentiable_operation! {
     {
         |operation, context, _driver, inputs| {
             // Live tangents ride a sort of the primal keys as passengers, so they are permuted exactly like their
-            // primals. When primal and tangent work share one context, a single sort permutes the primal inputs and
-            // the tangents together. Otherwise, the primal sort runs in the primal context and the tangent sort
-            // receives only the transferred keys, because the keys alone determine the permutation. Structural-zero
-            // tangents remain symbolic because every permutation of zeros is zero.
+            // primals. The tangent sort receives only the transferred keys, because the keys alone determine the
+            // permutation, and it stays separate from the primal sort even when primal and tangent work share one
+            // context. The primal outputs therefore depend on primal work alone, so partitioning a staged forward mode
+            // program keeps them known (e.g., when `rematerialize` partitions the forward mode program of its body).
+            // Structural-zero tangents remain symbolic because every permutation of zeros is zero.
             let key_count = operation.key_count().get();
             let primal_inputs = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
+            let outputs = context.primal().bind(*operation, Vec::new(), primal_inputs.as_slice())?;
             let live_tangents = inputs
                 .iter()
                 .enumerate()
                 .filter_map(|(index, input)| input.tangent().as_value().map(|tangent| (index, tangent.clone())))
                 .collect::<Vec<_>>();
-            let (outputs, sorted_tangents) = if live_tangents.is_empty() {
-                (context.primal().bind(*operation, Vec::new(), primal_inputs.as_slice())?, Vec::new())
-            } else if std::ptr::eq(context.primal(), context.tangent()) {
-                let mut sort_inputs = primal_inputs;
-                sort_inputs.extend(live_tangents.iter().map(|(_, tangent)| tangent.clone()));
-                let mut outputs = context.primal().bind(*operation, Vec::new(), sort_inputs.as_slice())?;
-                let sorted_tangents = outputs.split_off(inputs.len());
-                (outputs, sorted_tangents)
-            } else {
-                let outputs = context.primal().bind(*operation, Vec::new(), primal_inputs.as_slice())?;
+            let mut tangents = vec![None; inputs.len()];
+            if !live_tangents.is_empty() {
                 let mut sort_inputs = primal_inputs
                     .into_iter()
                     .take(key_count)
@@ -463,12 +457,9 @@ impl_differentiable_operation! {
                     .collect::<Result<Vec<_>, _>>()?;
                 sort_inputs.extend(live_tangents.iter().map(|(_, tangent)| tangent.clone()));
                 let mut sorted_tangents = context.tangent().bind(*operation, Vec::new(), sort_inputs.as_slice())?;
-                (outputs, sorted_tangents.split_off(key_count))
-            };
-
-            let mut tangents = vec![None; inputs.len()];
-            for ((index, _), tangent) in live_tangents.iter().zip(sorted_tangents) {
-                tangents[*index] = Some(tangent);
+                for ((index, _), tangent) in live_tangents.iter().zip(sorted_tangents.split_off(key_count)) {
+                    tangents[*index] = Some(tangent);
+                }
             }
 
             outputs
@@ -947,7 +938,7 @@ mod tests {
     };
     use crate::axes::NamedAxis;
     use crate::contexts::EagerContext;
-    use crate::differentiation::{DifferentiationError, TransposableOperation, TranspositionContext};
+    use crate::differentiation::{DifferentiationError, TransposableOperation, TranspositionContext, rematerialize};
     use crate::macros::{
         check_gradient, check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
         check_operation_transposition, check_operation_type_inference,
@@ -1515,7 +1506,8 @@ mod tests {
 
     #[test]
     fn test_sort_differentiation() {
-        // The tangent rides the sort as a passenger, so it is co-permuted by the order of its primal key.
+        // The tangent rides a separate sort of its primal key as a passenger, so it is co-permuted by the order of that
+        // key while the primal sort depends on primal work alone.
         check_operation_differentiation!(
             @approx(step = 1e-3, epsilon = 1e-6),
             operation = SortOperation::new(0, SortDirection::Ascending),
@@ -1526,13 +1518,14 @@ mod tests {
                 tangent_outputs = [Array::vector(vec![10.0, 20.0, 30.0]).unwrap()],
                 jvp = indoc! {"
                     lambda %0:f64[3], %1:f64[3] .
-                    let %2:f64[3], %3:f64[3] = sort [axis=0, direction=ascending] %0 %1
-                    in (%2, %3)
+                    let %2:f64[3] = sort [axis=0, direction=ascending] %0
+                        %3:f64[3], %4:f64[3] = sort [axis=0, direction=ascending] %0 %1
+                    in (%2, %4)
                 "},
             }],
         );
 
-        // A multi-key sort keeps its key count on the jvp sort, so the tangents (appended after every primal input)
+        // A multi-key sort keeps its key count on the tangent sort, so the tangents (appended after the primal keys)
         // ride as passengers permuted by the lexicographic order: the key-0 tie between elements 0 and 2 is resolved
         // by key 1. The tied key-0 elements carry equal tangents so that the tie survives the finite-difference
         // perturbation.
@@ -1562,9 +1555,10 @@ mod tests {
                 ],
                 jvp = indoc! {"
                     lambda %0:f64[3], %1:f64[3], %2:f64[3], %3:f64[3], %4:f64[3], %5:f64[3] .
-                    let %6:f64[3], %7:f64[3], %8:f64[3], %9:f64[3], %10:f64[3], %11:f64[3] = \
-                        sort [axis=0, key_count=2, direction=ascending] %0 %1 %2 %3 %4 %5
-                    in (%6, %7, %8, %9, %10, %11)
+                    let %6:f64[3], %7:f64[3], %8:f64[3] = sort [axis=0, key_count=2, direction=ascending] %0 %1 %2
+                        %9:f64[3], %10:f64[3], %11:f64[3], %12:f64[3], %13:f64[3] = \
+                            sort [axis=0, key_count=2, direction=ascending] %0 %1 %3 %4 %5
+                    in (%6, %7, %8, %11, %12, %13)
                 "},
             }],
         );
@@ -1633,6 +1627,24 @@ mod tests {
             .remove(2)
             .slice(&[0], &[2], &[1])?
             .reduce_sum(&[0], None),
+            at = Array::vector(vec![3.0, 1.0, 2.0]).unwrap(),
+            step = 1e-3,
+            tolerance = 1e-6,
+        );
+    }
+
+    #[test]
+    fn test_sort_differentiation_rematerialization() {
+        // A rematerialized body must compute its primal outputs from primal work alone, so the sort must not bind the
+        // primal key together with its tangent, even though the forward mode program of the body shares one context.
+        let function = rematerialize(|input: Tracer<TracingContext<Array, ArrayOperation<Array>>>| {
+            Sort::sort(std::slice::from_ref(&input), 0, SortDirection::Ascending)?
+                .remove(0)
+                .slice(&[0], &[2], &[1])?
+                .reduce_sum(&[0], None)
+        });
+        check_gradient!(
+            |input| function.call(input),
             at = Array::vector(vec![3.0, 1.0, 2.0]).unwrap(),
             step = 1e-3,
             tolerance = 1e-6,

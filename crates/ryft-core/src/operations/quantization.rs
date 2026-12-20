@@ -151,34 +151,70 @@ pub enum BlockScaleRule {
     /// `MXFP8` weights of models that are released in that format. It requires `f8e8m0fnu` scales.
     RoundUp,
 
-    /// The four-over-six rule of `NVFP4`. Every block also tries the scale `max_abs(block) / 4`, which maps its largest
-    /// magnitude to the element `4` rather than to the largest finite element `6`, and thus spends the finer part of
-    /// the element grid on the whole block. The block keeps that scale only when it reconstructs the block with a
-    /// strictly smaller sum of absolute errors than the [standard](Self::Standard) scale does, both with rounding to
-    /// the nearest element. It requires `f8e4m3fn` scales and `f4e2m1fn` elements.
+    /// The four-over-six rule of `NVFP4`. Every block also tries the scale that maps its largest magnitude to the
+    /// element `4` rather than to the largest finite element `6`, and thus spends the finer part of the element grid on
+    /// the whole block. The block keeps that scale only when it reconstructs the block with a strictly smaller sum of
+    /// absolute errors than the scale for `6` does, both with rounding to the nearest element.
+    ///
+    /// This rule follows the activation quantization of the reference kernels of the `NVFP4` checkpoints that use it,
+    /// including its global scales. Every group of values that share their indices along the axes other than the block
+    /// axes (e.g., every row for a single block axis) gets the global scale `g = amax · (1 / 1536)`, where `amax` is
+    /// the largest magnitude of the group and `1536 = 6 · 256` keeps the largest scales of both targets (i.e., `256`
+    /// and `384`) within the range of `f8e4m3fn`. With the encoder `e = 1536 / amax` and the decoder `d = 1 / e`, the
+    /// scale of a block for the target element `t` is `max_abs(block) · (e · (1 / t))` clamped to `448` and rounded to
+    /// `f8e4m3fn`, and its values are multiplied by `1 / (scale · d)`. Every quotient is a division at the input
+    /// precision that saturates at its largest finite value. A group of zeros thus has a zero global scale and finite
+    /// factors, and a block whose scale rounds to zero dequantizes to zero, because its nonzero values saturate to the
+    /// largest finite element. The reconstruction error of a value `x` with the element `q` is `|(q · scale) · g - x|`,
+    /// and the errors of a block are summed in adjacent pairs (i.e., as a balanced binary tree in row-major order).
+    /// Inputs must be finite. A group with an infinite or NaN value gets a non-finite global scale, NaN block scales,
+    /// and saturated elements. A backend that flushes subnormal values to zero (e.g., XLA's CPU backend) gives
+    /// different results for subnormal inputs and for groups whose largest magnitude is below `1536 · 2^-126`,
+    /// whose global scales and decoders are subnormal.
+    ///
+    /// The rule thus owns the global scales, which [`BlockQuantize`] returns with the quantized value. Their groups
+    /// always span the axes other than the block axes, and their denominator is fixed, because the required scale and
+    /// element types determine it. The rule therefore does not apply with a global scale that the caller provides
+    /// (e.g., one per array or one per expert). It requires `f8e4m3fn` scales, `f4e2m1fn` elements, a block size that
+    /// is a power of two, and no provided global scale.
     FourOverSix,
 }
 
 impl BlockScaleRule {
-    /// Validates that this rule applies to the recipe that `scale_type` selects for elements of `element_type`.
-    fn validate(self, name: &str, element_type: DataType, scale_type: DataType) -> Result<(), TypeError> {
+    /// Validates that this rule applies to the recipe that `scale_type` selects for blocks of `block_size` elements
+    /// of `element_type`.
+    fn validate(
+        self,
+        name: &str,
+        block_size: usize,
+        element_type: DataType,
+        scale_type: DataType,
+    ) -> Result<(), TypeError> {
         match self {
             Self::Standard => Ok(()),
             Self::RoundUp if scale_type == DataType::F8E8M0FNU => Ok(()),
             Self::RoundUp => Err(TypeError::invalid(format!(
                 "`{name}` round up scales require `f8e8m0fnu` scales but got `{scale_type}` scales",
             ))),
-            Self::FourOverSix if scale_type == DataType::F8E4M3FN && element_type == DataType::F4E2M1FN => Ok(()),
-            Self::FourOverSix => Err(TypeError::invalid(format!(
-                "`{name}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but got \
-                 `{scale_type}` scales and `{element_type}` elements",
+            Self::FourOverSix if scale_type != DataType::F8E4M3FN || element_type != DataType::F4E2M1FN => {
+                Err(TypeError::invalid(format!(
+                    "`{name}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but got \
+                     `{scale_type}` scales and `{element_type}` elements",
+                )))
+            }
+            Self::FourOverSix if !block_size.is_power_of_two() => Err(TypeError::invalid(format!(
+                "`{name}` four-over-six scales require a block size that is a power of two but got {block_size}",
             ))),
+            Self::FourOverSix => Ok(()),
         }
     }
 }
 
 /// Name used in diagnostics for [`BlockQuantize`].
 const BLOCK_QUANTIZE_NAME: &str = "block_quantize";
+
+/// Denominator of the global scales of [`BlockScaleRule::FourOverSix`] (refer to its documentation).
+const FOUR_OVER_SIX_GLOBAL_SCALE_DENOMINATOR: f64 = 6.0 * 256.0;
 
 /// Value-level block quantization capability. [`BlockQuantize::block_quantize`] splits an `f32` or `f64` array into an
 /// array of narrow elements and an array of scales with one scale per block of consecutive values along the last
@@ -219,7 +255,8 @@ const BLOCK_QUANTIZE_NAME: &str = "block_quantize";
 /// The power of two `2^floor(log2(max_abs(block)))` of the MX recipe keeps only the exponent bits of the block maximum,
 /// so it is exact for every block maximum, including those just below a power of two. The `quantize` helper of JAX
 /// instead rounds `max_abs(block) / element_max` up to a power of two, which [`BlockScaleRule::RoundUp`] selects.
-/// [`BlockScaleRule::FourOverSix`] likewise selects a variant of the `NVFP4` recipe.
+/// [`BlockScaleRule::FourOverSix`] likewise selects a variant of the `NVFP4` recipe, which computes its own global
+/// scales, multiplies by reciprocal factors instead of dividing, and allows zero scales (refer to its documentation).
 ///
 /// Both recipes round their scales and elements to the grids of the narrow types arithmetically (i.e., with exact
 /// power of two spacings derived from exponent bits) before converting them, so that every conversion is exact. This
@@ -265,14 +302,15 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     ///
     /// A `global_scale` divides `self` before the block scales are computed, as in the `NVFP4` recipe, which scales
     /// tensors both globally and per block, and as with the `global_scale` of the JAX `quantize` helper, so the
-    /// dequantized value of an element is `element * scale * global_scale`. The returned representation retains this
-    /// global scale so that [`BlockDequantize`] reconstructs the original magnitude. Uniform `rounding_noise` samples
-    /// in `[0, 1)` (e.g., drawn with [`Random::random_uniform`]) replace rounding to the nearest value (with ties to
-    /// even) by stochastic rounding. Each scaled value `x` rounds to `floor(x / ulp + noise) · ulp`, where `ulp` is the
-    /// spacing of the element type grid at `x`, so that it rounds up with probability equal to its distance from the
-    /// grid value below it, in units of `ulp`, and quantization is unbiased within the finite range of the element type
-    /// up to the rounding of the noise addition at the computation type. Results past the largest finite magnitude of
-    /// the element type saturate to it. The spacing is computed exactly from the exponent bits of `x`.
+    /// dequantized value of an element is `element * scale * global_scale`. [`BlockScaleRule::FourOverSix`] computes
+    /// grouped global scales instead. The returned representation retains the global scale so that [`BlockDequantize`]
+    /// reconstructs the original magnitude. Uniform `rounding_noise` samples in `[0, 1)` (e.g., drawn with
+    /// [`Random::random_uniform`]) replace rounding to the nearest value (with ties to even) by stochastic rounding.
+    /// Each scaled value `x` rounds to `floor(x / ulp + noise) · ulp`, where `ulp` is the spacing of the element type
+    /// grid at `x`, so that it rounds up with probability equal to its distance from the grid value below it, in units
+    /// of `ulp`, and quantization is unbiased within the finite range of the element type up to the rounding of the
+    /// noise addition at the computation type. Results past the largest finite magnitude of the element type saturate
+    /// to it. The spacing is computed exactly from the exponent bits of `x`.
     ///
     /// `self` must be an `f32` or `f64` array of rank at least one, `block_size` must be at least two, `block_axes`
     /// must name at least one distinct axis, and the extent of every block axis must be a positive multiple of
@@ -283,10 +321,10 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     /// element types (JAX likewise rejects global scales for MX formats). A `rounding_noise` array must have the data
     /// type and shape of `self`. Returns a [`ProgramError`] if these requirements are not met, if `element_type` is
     /// not one of `f4e2m1fn`, `f8e4m3fn`, and `f8e5m2`, if `scale_type` is not one of `f8e4m3fn` and `f8e8m0fnu`, if
-    /// `scale_rule` does not apply to these types (refer to [`BlockScaleRule`]), or if a composed operation fails.
-    /// Homogeneous arrays require static shapes. Array IR values assert unknown block extents at runtime before
-    /// reshaping, and preserve dynamic non-block extents, including empty ones. Known violations are rejected before
-    /// composing operations.
+    /// `scale_rule` does not apply to these types, block size, and global scale (refer to [`BlockScaleRule`]), or if a
+    /// composed operation fails. Homogeneous arrays require static shapes. Array IR values assert unknown block extents
+    /// at runtime before reshaping, and preserve dynamic non-block extents, including empty ones. Known violations are
+    /// rejected before composing operations.
     ///
     /// # Parameters
     ///
@@ -411,12 +449,11 @@ where
         let block_shape = Shape::new(block_dimensions);
         let fill = |r#type: &ArrayType, value: f64| domain.fill(r#type, value);
         let block_max = input.reshape(block_shape.clone())?.abs()?.reduce(&reduction_axes, ReductionKind::Max)?;
-        let stored_scales =
-            quantize_block_scales(&block_max, element_format, scale_type, scale_rule, &scale_value_type, &fill)?;
 
         // The elements are divided by the stored scales, which are exactly the values that `ScaledDotOperation`
-        // dequantizes with. The scales derive from the input, so the expanded scales keep its memory space, placement,
-        // and manual variation and only add replicated block dimensions, because broadcasting cannot change variation.
+        // dequantizes with, or multiplied by their reciprocals under the four-over-six rule. The scales derive from the
+        // input, so the expanded scales keep its memory space, placement, and manual variation and only add replicated
+        // block dimensions, because broadcasting cannot change variation.
         let expand = |scales: &V| -> Result<V, ProgramError> {
             let mut expanded_type = scales.r#type().into_owned();
             for &axis in &reduction_axes {
@@ -424,28 +461,69 @@ where
             }
             scales.broadcast(expanded_type, scale_axes.as_slice())?.reshape(input_type.shape().clone())
         };
-        let stored_scales = match scale_rule {
-            BlockScaleRule::FourOverSix => select_four_over_six_scales(
-                &input,
-                &block_max,
-                stored_scales,
-                element_format,
-                &scale_value_type,
-                &fill,
-                &fill,
-                &expand,
-                &|errors: &V| errors.reshape(block_shape.clone())?.reduce(&reduction_axes, ReductionKind::Sum),
-            )?,
-            BlockScaleRule::Standard | BlockScaleRule::RoundUp => stored_scales,
+
+        let (scales, quotients, global_scale) = match scale_rule {
+            BlockScaleRule::FourOverSix => {
+                // Every group of scales shares one global scale, which has extents of one along the block axes.
+                let mut group_dimensions = scale_value_type.shape().dimensions().to_vec();
+                block_axes.iter().for_each(|&axis| group_dimensions[axis] = Dimension::Static(1));
+                let group_max =
+                    block_max.reduce(&block_axes, ReductionKind::Max)?.reshape(Shape::new(group_dimensions))?;
+                let expand_group = |values: &V| values.broadcast_to(scale_value_type.shape().clone());
+
+                // Every halving of a block size dimension sums adjacent pairs of errors, starting with the last one.
+                let block_sum = |errors: &V| {
+                    let mut dimensions = block_shape.dimensions().to_vec();
+                    let mut sums = errors.reshape(block_shape.clone())?;
+
+                    for &axis in reduction_axes.iter().rev() {
+                        let mut width = block_size;
+                        while width > 2 {
+                            width /= 2;
+                            dimensions[axis] = Dimension::Static(width);
+                            dimensions.insert(axis + 1, Dimension::Static(2));
+                            sums = sums
+                                .reshape(Shape::new(dimensions.clone()))?
+                                .reduce(&[axis + 1], ReductionKind::Sum)?;
+                            dimensions.remove(axis + 1);
+                        }
+                        sums = sums.reduce(&[axis], ReductionKind::Sum)?;
+                        dimensions.remove(axis);
+                    }
+
+                    Ok::<_, ProgramError>(sums)
+                };
+
+                let (scales, reciprocals, global_scale) = select_four_over_six_scales(
+                    &input,
+                    &block_max,
+                    &group_max,
+                    element_format,
+                    &scale_value_type,
+                    &fill,
+                    &fill,
+                    &expand,
+                    &expand_group,
+                    &block_sum,
+                )?;
+
+                (scales.convert_element_type(scale_type)?, input.mul(&expand(&reciprocals)?)?, Some(global_scale))
+            }
+            BlockScaleRule::Standard | BlockScaleRule::RoundUp => {
+                let scales = quantize_block_scales(
+                    &block_max,
+                    element_format,
+                    scale_type,
+                    scale_rule,
+                    &scale_value_type,
+                    &fill,
+                )?;
+                (scales.convert_element_type(scale_type)?, input.div(&expand(&scales)?)?, global_scale.cloned())
+            }
         };
-        let scales = stored_scales.convert_element_type(scale_type)?;
-        let quotients = input.div(&expand(&stored_scales)?)?;
+
         let elements = quantize_block_elements(&quotients, element_format, rounding_noise, &fill)?;
-        Ok(BlockQuantizedValue {
-            elements: elements.convert_element_type(element_type)?,
-            scales,
-            global_scale: global_scale.cloned(),
-        })
+        Ok(BlockQuantizedValue { elements: elements.convert_element_type(element_type)?, scales, global_scale })
     }
 }
 
@@ -631,8 +709,6 @@ where
             let scales = context.dynamic_fill(r#type, value, &scale_dynamic_dimensions)?;
             Ok(ValueProjection::<ArrayType>::into_projected(scales)?)
         };
-        let stored_scales =
-            quantize_block_scales(&block_max, element_format, scale_type, scale_rule, &scale_value_type, &fill_scales)?;
 
         // The shared recipe saturates and rounds the quotients, filling arrays with the input shape.
         let input_dynamic_dimensions = input_dimensions
@@ -651,8 +727,9 @@ where
         };
 
         // The elements are divided by the stored scales, which are exactly the values that dequantization multiplies
-        // them by. Each scale is repeated over its block size dimensions and the blocked shape is merged back into the
-        // input shape, keeping the placement and manual variation of the scales.
+        // them by, or multiplied by their reciprocals under the four-over-six rule. Each scale is repeated over its
+        // block size dimensions and the blocked shape is merged back into the input shape, keeping the placement and
+        // manual variation of the scales.
         let expand = |scales: &<V as ValueProjection<ArrayType>>::Projected| {
             let expanded = <V as ValueProjection<ArrayType>>::from_projected(scales.clone())
                 .dynamic_broadcast(&block_dimensions, &scale_axes)?
@@ -660,34 +737,105 @@ where
             Ok::<_, ProgramError>(ValueProjection::<ArrayType>::into_projected(expanded)?)
         };
         let input = ValueProjection::<ArrayType>::into_projected(input)?;
-        let stored_scales = match scale_rule {
-            BlockScaleRule::FourOverSix => select_four_over_six_scales(
-                &input,
-                &block_max,
-                stored_scales,
-                element_format,
-                &scale_value_type,
-                &fill_scales,
-                &fill_elements,
-                &expand,
-                &|errors: &<V as ValueProjection<ArrayType>>::Projected| {
-                    let blocked = <V as ValueProjection<ArrayType>>::from_projected(errors.clone())
-                        .dynamic_reshape(&block_dimensions)?;
-                    ValueProjection::<ArrayType>::into_projected(blocked)?.reduce(&reduction_axes, ReductionKind::Sum)
-                },
-            )?,
-            BlockScaleRule::Standard | BlockScaleRule::RoundUp => stored_scales,
+        let (scales, quotients, global_scale) = match scale_rule {
+            BlockScaleRule::FourOverSix => {
+                // Every group of scales shares one global scale, which has extents of one along the block axes.
+                let mut group_dimensions = scale_dimensions.clone();
+                for &axis in &block_axes {
+                    group_dimensions[axis] = context.dimension_constant(1)?;
+                }
+                let group_max = ValueProjection::<ArrayType>::into_projected(
+                    <V as ValueProjection<ArrayType>>::from_projected(
+                        block_max.reduce(&block_axes, ReductionKind::Max)?,
+                    )
+                    .dynamic_reshape(&group_dimensions)?,
+                )?;
+                let group_type = group_max.r#type().into_owned();
+                let group_dynamic_dimensions = group_dimensions
+                    .iter()
+                    .zip(group_type.shape().dimensions())
+                    .filter(|(_, dimension)| dimension.value().is_none())
+                    .map(|(value, _)| value.clone())
+                    .collect::<Vec<_>>();
+                let fill_factors = |r#type: &ArrayType, value: f64| {
+                    if r#type.rank() == 0 || r#type.shape() != group_type.shape() {
+                        return fill_scales(r#type, value);
+                    }
+                    let factors = context.dynamic_fill(r#type, value, &group_dynamic_dimensions)?;
+                    Ok(ValueProjection::<ArrayType>::into_projected(factors)?)
+                };
+                let scale_rank_axes = (0..input_type.rank()).collect::<Vec<_>>();
+                let expand_group = |values: &<V as ValueProjection<ArrayType>>::Projected| {
+                    let expanded = <V as ValueProjection<ArrayType>>::from_projected(values.clone())
+                        .dynamic_broadcast(&scale_dimensions, &scale_rank_axes)?;
+                    Ok::<_, ProgramError>(ValueProjection::<ArrayType>::into_projected(expanded)?)
+                };
+
+                // Every halving of a block size dimension sums adjacent pairs of errors, starting with the last one.
+                let block_sum = |errors: &<V as ValueProjection<ArrayType>>::Projected| {
+                    let mut dimensions = block_dimensions.clone();
+                    let mut sums = ValueProjection::<ArrayType>::into_projected(
+                        <V as ValueProjection<ArrayType>>::from_projected(errors.clone())
+                            .dynamic_reshape(&dimensions)?,
+                    )?;
+
+                    for &axis in reduction_axes.iter().rev() {
+                        let mut width = block_size;
+                        while width > 2 {
+                            width /= 2;
+                            dimensions[axis] = context.dimension_constant(width)?;
+                            dimensions.insert(axis + 1, context.dimension_constant(2)?);
+                            let pairs =
+                                <V as ValueProjection<ArrayType>>::from_projected(sums).dynamic_reshape(&dimensions)?;
+                            sums = ValueProjection::<ArrayType>::into_projected(pairs)?
+                                .reduce(&[axis + 1], ReductionKind::Sum)?;
+                            dimensions.remove(axis + 1);
+                        }
+                        sums = sums.reduce(&[axis], ReductionKind::Sum)?;
+                        dimensions.remove(axis);
+                    }
+
+                    Ok::<_, ProgramError>(sums)
+                };
+
+                let (scales, reciprocals, global_scale) = select_four_over_six_scales(
+                    &input,
+                    &block_max,
+                    &group_max,
+                    element_format,
+                    &scale_value_type,
+                    &fill_factors,
+                    &fill_elements,
+                    &expand,
+                    &expand_group,
+                    &block_sum,
+                )?;
+
+                let global_scale = <V as ValueProjection<ArrayType>>::from_projected(global_scale);
+                (scales.convert_element_type(scale_type)?, input.mul(&expand(&reciprocals)?)?, Some(global_scale))
+            }
+            BlockScaleRule::Standard | BlockScaleRule::RoundUp => {
+                let scales = quantize_block_scales(
+                    &block_max,
+                    element_format,
+                    scale_type,
+                    scale_rule,
+                    &scale_value_type,
+                    &fill_scales,
+                )?;
+                (scales.convert_element_type(scale_type)?, input.div(&expand(&scales)?)?, global_scale.cloned())
+            }
         };
-        let scales = stored_scales.convert_element_type(scale_type)?;
-        let quotients = input.div(&expand(&stored_scales)?)?;
+
         let rounding_noise = rounding_noise
             .map(|value| ValueProjection::<ArrayType>::into_projected(value.clone()))
             .transpose()?;
+
         let elements = quantize_block_elements(&quotients, element_format, rounding_noise.as_ref(), &fill_elements)?;
         Ok(BlockQuantizedValue {
             elements: <V as ValueProjection<ArrayType>>::from_projected(elements.convert_element_type(element_type)?),
             scales: <V as ValueProjection<ArrayType>>::from_projected(scales),
-            global_scale: global_scale.cloned(),
+            global_scale,
         })
     }
 }
@@ -710,7 +858,7 @@ fn validate_block_quantize_inputs(
         ))
         .into());
     }
-    scale_rule.validate(BLOCK_QUANTIZE_NAME, element_type, scale_type)?;
+    scale_rule.validate(BLOCK_QUANTIZE_NAME, block_size, element_type, scale_type)?;
 
     let computation_type = input_type.data_type();
     if !matches!(computation_type, DataType::F32 | DataType::F64) {
@@ -749,6 +897,14 @@ fn validate_block_quantize_inputs(
     }
 
     if let Some(global_scale_type) = global_scale {
+        if scale_rule == BlockScaleRule::FourOverSix {
+            return Err(TypeError::invalid(format!(
+                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to four-over-six scales, which compute their own \
+                 global scales",
+            ))
+            .into());
+        }
+
         if scale_type != DataType::F8E4M3FN {
             return Err(TypeError::invalid(format!(
                 "`{BLOCK_QUANTIZE_NAME}` global scales require `f8e4m3fn` scales but got `{scale_type}` scales",
@@ -847,34 +1003,37 @@ where
     Ok(stored_scales)
 }
 
-/// Returns the block scales of [`BlockScaleRule::FourOverSix`], which are, for every block, the `f8e4m3fn` scale that
-/// maps the block maximum to the element `4` when it reconstructs the block with a strictly smaller sum of absolute
-/// errors than the provided standard scale, and the standard scale otherwise. Both candidates round their elements
-/// to the nearest value, so that the choice does not depend on rounding noise.
+/// Returns the block scales of [`BlockScaleRule::FourOverSix`] together with their reciprocal factors, which multiply
+/// the values of every block in place of a division by its scale, and the global scale of every group. For every block,
+/// the scale maps the block maximum to the element `4` when it reconstructs the block with a strictly smaller sum of
+/// absolute errors than the scale that maps it to the largest finite element, and to that element otherwise. Both
+/// candidates round their elements to the nearest value, so that the choice does not depend on rounding noise.
 ///
 /// # Parameters
 ///
-///   - `input`: Globally scaled input, whose element type is the computation type.
+///   - `input`: Input whose element type is the computation type.
 ///   - `block_max`: Largest magnitude of every block of `input`.
-///   - `six_scales`: Stored standard scales, which map every block maximum to the largest finite element.
+///   - `group_max`: Largest magnitude of every group of `input`, with extents of one along the block axes.
 ///   - `element_format`: Grid parameters of the element type.
 ///   - `scale_value_type`: Type of the scales at the computation type.
-///   - `fill_scales`: Function that fills scalars and values of `scale_value_type`.
+///   - `fill_scales`: Function that fills scalars and values with the shape of the scales or of `group_max`.
 ///   - `fill_elements`: Function that fills scalars and values with the type of `input`.
 ///   - `expand`: Function that repeats every scale over its block, returning a value with the shape of `input`.
-///   - `block_sum`: Function that sums a value with the shape of `input` over every block.
+///   - `expand_group`: Function that repeats the value of every group over its scales.
+///   - `block_sum`: Function that sums a value with the shape of `input` over every block in adjacent pairs.
 #[allow(clippy::too_many_arguments)]
-fn select_four_over_six_scales<V, F, G, E, S>(
+fn select_four_over_six_scales<V, F, G, E, X, S>(
     input: &V,
     block_max: &V,
-    six_scales: V,
+    group_max: &V,
     element_format: BlockElementFormat,
     scale_value_type: &ArrayType,
     fill_scales: &F,
     fill_elements: &G,
     expand: &E,
+    expand_group: &X,
     block_sum: &S,
-) -> Result<V, ProgramError>
+) -> Result<(V, V, V), ProgramError>
 where
     V: Value<Type = ArrayType>
         + Abs
@@ -892,23 +1051,61 @@ where
     F: Fn(&ArrayType, f64) -> Result<V, ProgramError>,
     G: Fn(&ArrayType, f64) -> Result<V, ProgramError>,
     E: Fn(&V) -> Result<V, ProgramError>,
+    X: Fn(&V) -> Result<V, ProgramError>,
     S: Fn(&V) -> Result<V, ProgramError>,
 {
+    // The global scale, the encoder, and the decoder of every group round separately, as in the reference kernels.
     let computation_type = block_max.r#type().data_type();
-    let four_scales = block_max.div(&fill_scales(scale_value_type, 4.0)?)?.clamp(
-        &fill_scales(&ArrayType::scalar(computation_type), (-9.0f64).exp2())?,
-        &fill_scales(&ArrayType::scalar(computation_type), 448.0)?,
-    )?;
-    let four_scales =
-        round_to_floating_point_grid(&four_scales, -6, 3, None, &|value| fill_scales(scale_value_type, value))?;
-    let error = |scales: &V| {
-        let expanded_scales = expand(scales)?;
-        let elements = quantize_block_elements(&input.div(&expanded_scales)?, element_format, None, fill_elements)?;
-        block_sum(&input.sub(&elements.mul(&expanded_scales)?)?.abs()?)
+    let group_type = group_max.r#type().into_owned();
+    let denominator = FOUR_OVER_SIX_GLOBAL_SCALE_DENOMINATOR;
+    let global_scales = group_max.mul(&fill_scales(&group_type, 1.0 / denominator)?)?;
+    let encoders = divide(denominator, group_max, fill_scales)?;
+    let decoders = expand_group(&divide(1.0, &encoders, fill_scales)?)?;
+    let expanded_global_scales = expand(&expand_group(&global_scales)?)?;
+    let magnitudes = input.abs()?;
+    let candidate = |target: f64| -> Result<(V, V, V), ProgramError> {
+        let factors = expand_group(&encoders.mul(&fill_scales(&group_type, 1.0 / target)?)?)?;
+        let scales = block_max.mul(&factors)?.clamp(
+            &fill_scales(&ArrayType::scalar(computation_type), 0.0)?,
+            &fill_scales(&ArrayType::scalar(computation_type), 448.0)?,
+        )?;
+        let scales = round_to_floating_point_grid(&scales, -6, 3, None, &|value| fill_scales(scale_value_type, value))?;
+        let reciprocals = divide(1.0, &scales.mul(&decoders)?, fill_scales)?;
+
+        // The reconstruction has the sign of the input, so comparing magnitudes gives the absolute error. The absolute
+        // value between the product and the subtraction keeps a compiler from fusing them, which would change the
+        // rounding of near ties.
+        let elements =
+            quantize_block_elements(&input.mul(&expand(&reciprocals)?)?, element_format, None, fill_elements)?;
+        let reconstruction = elements.mul(&expand(&scales)?)?.mul(&expanded_global_scales)?;
+        let errors = block_sum(&reconstruction.abs()?.sub(&magnitudes)?.abs()?)?;
+        Ok((scales, reciprocals, errors))
     };
-    error(&four_scales)?
-        .compare(&error(&six_scales)?, ComparisonDirection::LessThan)?
-        .select(&four_scales, &six_scales)
+
+    let (six_scales, six_reciprocals, six_errors) = candidate(element_format.max)?;
+    let (four_scales, four_reciprocals, four_errors) = candidate(4.0)?;
+    let four = four_errors.compare(&six_errors, ComparisonDirection::LessThan)?;
+    Ok((four.select(&four_scales, &six_scales)?, four.select(&four_reciprocals, &six_reciprocals)?, global_scales))
+}
+
+/// Returns `numerator / value` at the computation type, saturated at its largest finite value.
+///
+/// # Parameters
+///
+///   - `numerator`: Positive numerator, which is exact at the computation type.
+///   - `value`: Nonnegative value whose element type is the computation type.
+///   - `fill`: Function that fills scalars and values with the shape of `value`.
+fn divide<V, F>(numerator: f64, value: &V, fill: &F) -> Result<V, ProgramError>
+where
+    V: Value<Type = ArrayType> + Clamp + Div,
+    F: Fn(&ArrayType, f64) -> Result<V, ProgramError>,
+{
+    let r#type = value.r#type();
+    let maximum = if r#type.data_type() == DataType::F64 { f64::MAX } else { f64::from(f32::MAX) };
+    let scalar_type = ArrayType::scalar(r#type.data_type());
+    fill(&r#type, numerator)?
+        .div(value)?
+        .clamp(&fill(&scalar_type, 0.0)?, &fill(&scalar_type, maximum)?)
 }
 
 /// Saturates and rounds the scaled elements using the same arithmetic for static and runtime shapes.
@@ -1456,7 +1653,7 @@ impl Operation for ScaledDotOperation {
         _region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
         let (lhs, rhs, lhs_scale, rhs_scale) = self.split_inputs(input_types)?;
-        ArrayType::check_matching_manual_variation(SCALED_DOT_OPERATION_NAME, &input_types.iter().collect::<Vec<_>>())?;
+        ArrayType::validate_matching_manual_variation(SCALED_DOT_OPERATION_NAME, input_types.iter())?;
 
         let rank = lhs.rank();
         if std::iter::once(rhs).chain(lhs_scale).chain(rhs_scale).any(|input_type| input_type.rank() != rank) {
@@ -2190,7 +2387,8 @@ const BLOCK_SCALED_DOT_NAME: &str = "block_scaled_dot";
 /// assigns to the left-hand side input, the right-hand side input, and/or the gradients. The scale data type selects
 /// the [`BlockQuantize`] recipe and the [`BlockScaleRule`] selects a variant of it. Formats with
 /// [`F8E4M3FN`](DataType::F8E4M3FN) scales (e.g., `NVFP4`) use a global scale in addition to their block scales.
-/// [`BlockScaledDot::call`] accepts or computes this global scale.
+/// [`BlockScaledDot::call`] accepts or computes this global scale, except for formats with
+/// [four-over-six](BlockScaleRule::FourOverSix) scales, which compute their own.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockScaleFormat {
     /// Number of consecutive values along the contracting dimension that share one scale.
@@ -2306,20 +2504,20 @@ pub enum BlockScaledGlobalScaling {
 /// Selects which representation of the forward inputs a [`BlockScaledDot`] saves for its backward pass.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlockScaledDotResidualPolicy {
-    /// The original inputs are kept at their own precision. Each backward contraction quantizes the input that it
-    /// contracts again, in the format of that input, along the dimension that it contracts, and rounds it to the
-    /// nearest value.
+    /// Keep the original inputs at their own precision. Unquantized backward contractions use these inputs directly.
+    /// Quantized backward contractions quantize each input again in its own format along the dimension that the
+    /// contraction reduces, rounding to the nearest value.
     #[default]
     Inputs,
 
-    /// The quantized forward inputs (i.e., their elements, block scales, and global scales) are kept instead of the
-    /// original inputs, which the backward pass never reads, so that the values that a program holds between its
-    /// forward and backward passes have the size of the narrow formats. Each backward contraction dequantizes the
-    /// quantized input that it contracts and quantizes it again in the gradient format along the dimension that it
-    /// contracts, with stochastic rounding when stochastic gradient rounding is enabled, and with the current global
-    /// scale of its dequantized values (refer to [`BlockScaledGlobalScaling::Current`]) when the gradient format uses
-    /// global scales. The gradients are thus those of the quantized forward computation. This requires quantized
-    /// backward contractions.
+    /// Keep only the quantized forward inputs (i.e., their elements, block scales, and global scales). The backward
+    /// pass reconstructs the values used by the forward contraction from this compact representation.
+    ///
+    /// Unquantized backward contractions round the reconstructed inputs and the output cotangent to `bf16`. Quantized
+    /// backward contractions quantize the reconstructed inputs again in the gradient format along the dimension that
+    /// each contraction reduces. They use stochastic rounding when stochastic gradient rounding is enabled and the
+    /// current global scale of the reconstructed values (refer to [`BlockScaledGlobalScaling::Current`]) when the
+    /// gradient format uses global scales.
     Quantized,
 }
 
@@ -2464,7 +2662,6 @@ impl BlockScaledDotConfiguration {
     }
 
     /// Selects which representation of the forward inputs to save for the backward pass.
-    /// [`BlockScaledDotResidualPolicy::Quantized`] requires quantized backward contractions.
     #[inline]
     pub fn with_residual_policy(mut self, residual_policy: BlockScaledDotResidualPolicy) -> Self {
         self.residual_policy = residual_policy;
@@ -2603,7 +2800,12 @@ impl BlockScaledDotConfiguration {
                 .into());
             }
 
-            format.scale_rule.validate(BLOCK_SCALED_DOT_NAME, format.element_type, format.scale_type)?;
+            format.scale_rule.validate(
+                BLOCK_SCALED_DOT_NAME,
+                format.block_size,
+                format.element_type,
+                format.scale_type,
+            )?;
         }
 
         if !matches!(self.accumulation_type, DataType::BF16 | DataType::F16 | DataType::F32 | DataType::F64) {
@@ -2620,13 +2822,6 @@ impl BlockScaledDotConfiguration {
             return Err(TypeError::invalid(format!(
                 "`{BLOCK_SCALED_DOT_NAME}` stochastic gradient rounding, Hadamard transforms, and tiled right scales \
                  require quantized backward contractions",
-            ))
-            .into());
-        }
-
-        if !self.quantized_backward() && self.residual_policy == BlockScaledDotResidualPolicy::Quantized {
-            return Err(TypeError::invalid(format!(
-                "`{BLOCK_SCALED_DOT_NAME}` quantized residuals require quantized backward contractions",
             ))
             .into());
         }
@@ -2725,14 +2920,14 @@ where
     /// requires each of them to be a multiple of the gradient format's block size and, unless the residuals are
     /// [quantized](BlockScaledDotResidualPolicy::Quantized), of its input format's block size (and of `16` for
     /// Hadamard transforms of the left free extents). Global scales must be real floating-point arrays that are only
-    /// present for formats with global scales under [`BlockScaledGlobalScaling::Provided`]. The left and right global
-    /// scales have rank 0 or are grouped global scales of their inputs (refer to [`BlockQuantizedValue`]) with the
-    /// extent one along the contracting dimensions, which give every group of values its own scale (e.g., one scale
-    /// per row of the left input). Differentiating a call with grouped global scales and quantized backward
-    /// contractions requires quantized residuals. A gradient global scale must have rank 0 and additionally requires
-    /// quantized backward contractions. A random generator state must be present exactly when stochastic gradient
-    /// rounding is enabled and must have a generator state type. Refer to [`RandomAlgorithm::from_state_type`] for
-    /// more information.
+    /// present for formats with global scales under [`BlockScaledGlobalScaling::Provided`], except for four-over-six
+    /// scales, which compute their own (refer to [`BlockScaleRule::FourOverSix`]). The left and right global scales
+    /// have rank 0 or are grouped global scales of their inputs (refer to [`BlockQuantizedValue`]) with the extent one
+    /// along the contracting dimensions, which give every group of values its own scale (e.g., one scale per row of the
+    /// left input). Differentiating a call with grouped global scales and quantized backward contractions requires
+    /// quantized residuals. A gradient global scale must have rank 0 and additionally requires quantized backward
+    /// contractions. A random generator state must be present exactly when stochastic gradient rounding is enabled and
+    /// must have a generator state type. Refer to [`RandomAlgorithm::from_state_type`] for more information.
     ///
     /// Note that this function is differentiable only with respect to `lhs` and `rhs`. The global scales and random
     /// state receive structural zero cotangents.
@@ -2741,8 +2936,8 @@ where
     ///
     ///   - `lhs`: Left-hand side input of the generalized dot product.
     ///   - `rhs`: Right-hand side input of the generalized dot product.
-    ///   - `lhs_global_scale`: Optional rank-0 global scale of the left-hand side input.
-    ///   - `rhs_global_scale`: Optional rank-0 global scale of the right-hand side input.
+    ///   - `lhs_global_scale`: Optional scalar or grouped global scale of the left-hand side input.
+    ///   - `rhs_global_scale`: Optional scalar or grouped global scale of the right-hand side input.
     ///   - `gradient_global_scale`: Optional rank-0 global scale of the output cotangents in quantized backward
     ///     contractions.
     ///   - `random_state`: Optional random generator state (refer to [`Random`] for more information) that seeds
@@ -2799,6 +2994,14 @@ where
         ];
         for (name, global_scale, format, input) in global_scales {
             let Some(global_scale) = global_scale else { continue };
+            if format.scale_rule == BlockScaleRule::FourOverSix {
+                return Err(TypeError::invalid(format!(
+                    "`{BLOCK_SCALED_DOT_NAME}` {name} global scale does not apply to four-over-six scales, which \
+                     compute their own global scales",
+                ))
+                .into());
+            }
+
             if configuration.global_scaling != BlockScaledGlobalScaling::Provided || !format.has_global_scale() {
                 return Err(TypeError::invalid(format!(
                     "`{BLOCK_SCALED_DOT_NAME}` {name} global scale requires provided global scaling and a format \
@@ -2884,10 +3087,12 @@ where
 /// [`BlockScaledDotResidualPolicy::Quantized`], and computes the input gradients
 /// with one of two policies:
 ///
-///   - **Unquantized Backward Contractions:** Contract the output cotangent with the other input at `f32` (or `f64`),
-///     so that quantization acts as a straight-through estimator. When the gradient format uses global scales,
-///     gradients of values of inputs whose formats use global scales and that the forward quantization clipped
-///     (i.e., whose magnitudes exceed `global_scale · element_max · 448`) are zero.
+///   - **Unquantized Backward Contractions:** With original inputs, contract the output cotangent with the other
+///     input at `f32` (or `f64`), so that quantization acts as a straight-through estimator. When the gradient format
+///     uses global scales, gradients of values of inputs whose formats use global scales and that the forward
+///     quantization clipped (i.e., whose magnitudes exceed `global_scale · element_max · 448`) are zero. With quantized
+///     residuals, dequantize the other input and contract it with the output cotangent, rounding both to `bf16`.
+///     These gradients are those of the saved values, with no clipping mask.
 ///   - **Quantized Backward Contractions:** Quantize the output cotangent with the gradient format and the other input
 ///     with its own format along the contracting dimension of each gradient contraction, and contract them with
 ///     [`ScaledDot`]. The configuration can add stochastic gradient rounding, Hadamard transforms of the weight
@@ -2985,10 +3190,7 @@ where
     )
     .with_symbolic_zero_vjp(
         move |(lhs, rhs, optional_inputs)| {
-            // Keep either the original inputs or their quantized representations as residuals alongside the primal
-            // output, together with the optional scales and random state. The backward rule needs the original inputs
-            // for unquantized contractions and clipping masks, and can contract the quantized representations
-            // otherwise.
+            // Keep only the selected representation of the inputs alongside the optional scales and random state.
             let lhs_type = lhs.r#type().into_owned();
             let rhs_type = rhs.r#type().into_owned();
             let rules = BlockScaledDotRules::new(&forward_configuration, &lhs_type, &rhs_type)?;
@@ -3493,15 +3695,23 @@ impl<'o> BlockScaledDotRules<'o> {
         }
 
         self.validate_extents(true)?;
+
         let configuration = self.configuration;
         let [batch, m, k] = self.lhs_canonical_shape;
         let [_, n, _] = self.rhs_canonical_shape;
-        let seed = seed.convert_element_type(self.computation_type)?.reshape(Shape::new(vec![
-            Dimension::Static(batch),
-            Dimension::Static(m),
-            Dimension::Static(n),
-        ]))?;
+
+        let normalize_seed = |data_type| {
+            seed.convert_element_type(data_type)?.reshape(Shape::new(vec![
+                Dimension::Static(batch),
+                Dimension::Static(m),
+                Dimension::Static(n),
+            ]))
+        };
+
+        let lhs_dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
+        let rhs_dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]);
         let (lhs_cotangent, rhs_cotangent) = if configuration.quantized_backward() {
+            let seed = normalize_seed(self.computation_type)?;
             let gradient_format = configuration.gradient_format();
             let gradient_global_scale = self.global_scale(gradient_format, gradient_global_scale)?;
             let noise_type = |shape: [usize; 3]| ArrayType::new_static(self.computation_type, shape);
@@ -3588,8 +3798,7 @@ impl<'o> BlockScaledDotRules<'o> {
                 self.quantize(&seed, gradient_format, 2, false, gradient_global_scale.clone(), noise.as_ref())?;
             let rhs_along_n =
                 self.quantize(&rhs.value, rhs.format, 1, rhs.tiled, rhs.global_scale, rhs.noise.as_ref())?;
-            let dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
-            let lhs_cotangent = self.contract(&seed_along_n, &rhs_along_n, &dimensions, self.computation_type)?;
+            let lhs_cotangent = self.contract(&seed_along_n, &rhs_along_n, &lhs_dimensions, self.computation_type)?;
 
             // The weight gradient contracts the seed `[B, M, N]` with the left input `[B, M, K]` along `M`,
             // after the optional Hadamard transform of both along `M`.
@@ -3602,49 +3811,56 @@ impl<'o> BlockScaledDotRules<'o> {
                 self.quantize(&seed, gradient_format, 1, false, gradient_global_scale, weight_gradient_noise.as_ref())?;
             let lhs_along_m =
                 self.quantize(&lhs_value, lhs.format, 1, lhs.tiled, lhs.global_scale, lhs.noise.as_ref())?;
-            let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]);
-            let rhs_cotangent = self.contract(&seed_along_m, &lhs_along_m, &dimensions, self.computation_type)?;
+            let rhs_cotangent = self.contract(&seed_along_m, &lhs_along_m, &rhs_dimensions, self.computation_type)?;
             (lhs_cotangent, rhs_cotangent)
         } else {
-            // Unquantized contractions read the original inputs, which the configuration guarantees to be kept.
-            let BlockScaledDotBackwardInputs::Inputs { lhs, rhs, lhs_global_scale, rhs_global_scale } = inputs else {
-                return Err(TypeError::invalid(format!(
-                    "`{BLOCK_SCALED_DOT_NAME}` quantized residuals require quantized backward contractions",
-                ))
-                .into());
-            };
-            let (lhs_global_scale, rhs_global_scale) =
-                self.normalize_global_scales(lhs_global_scale, rhs_global_scale)?;
-            let lhs = self.normalize(lhs, &self.lhs_permutation, self.lhs_canonical_shape)?;
-            let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
-            let lhs_global_scale = self.global_scale(configuration.lhs_format, lhs_global_scale.as_ref())?;
-            let rhs_global_scale = self.global_scale(configuration.rhs_format, rhs_global_scale.as_ref())?;
-            let lhs_cotangent = seed.dot(&rhs, &DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]))?;
-            let rhs_cotangent = seed.dot(&lhs, &DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]))?;
+            match inputs {
+                BlockScaledDotBackwardInputs::Inputs { lhs, rhs, lhs_global_scale, rhs_global_scale } => {
+                    let seed = normalize_seed(self.computation_type)?;
+                    let (lhs_global_scale, rhs_global_scale) =
+                        self.normalize_global_scales(lhs_global_scale, rhs_global_scale)?;
+                    let lhs = self.normalize(lhs, &self.lhs_permutation, self.lhs_canonical_shape)?;
+                    let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
+                    let lhs_global_scale = self.global_scale(configuration.lhs_format, lhs_global_scale.as_ref())?;
+                    let rhs_global_scale = self.global_scale(configuration.rhs_format, rhs_global_scale.as_ref())?;
+                    let lhs_cotangent = seed.dot(&rhs, &lhs_dimensions)?;
+                    let rhs_cotangent = seed.dot(&lhs, &rhs_dimensions)?;
 
-            // Straight-through estimation zeroes the gradients of values that the forward quantization clipped.
-            let mask = |cotangent: V, value: &V, format: BlockScaleFormat, global_scale: GlobalScale<V>| {
-                let threshold = match global_scale {
-                    GlobalScale::Provided(global_scale) if configuration.gradient_format().has_global_scale() => self
-                        .broadcast_global_scale(
-                        &global_scale,
-                        [batch, value.r#type().dimension(1).value().unwrap(), k],
-                    )?,
-                    GlobalScale::None
-                        if configuration.gradient_format().has_global_scale() && format.has_global_scale() =>
-                    {
-                        self.fill(value, 1.0)?
-                    }
-                    _ => return Ok::<_, ProgramError>(cotangent),
-                };
-                let threshold = threshold.mul(&self.fill(value, format.largest_unclipped_value()?)?)?;
-                let kept = value.abs()?.compare(&threshold, ComparisonDirection::LessThanOrEqual)?;
-                kept.select(&cotangent, &self.fill(value, 0.0)?)
-            };
-            let lhs_cotangent = mask(lhs_cotangent, &lhs, configuration.lhs_format, lhs_global_scale)?;
-            let rhs_cotangent = mask(rhs_cotangent, &rhs, configuration.rhs_format, rhs_global_scale)?;
-            (lhs_cotangent, rhs_cotangent)
+                    // Straight-through estimation zeroes the gradients of values that the forward quantization clipped.
+                    let mask = |cotangent: V, value: &V, format: BlockScaleFormat, global_scale: GlobalScale<V>| {
+                        if !configuration.gradient_format().has_global_scale() || !format.has_global_scale() {
+                            return Ok::<_, ProgramError>(cotangent);
+                        }
+                        let threshold = match global_scale {
+                            GlobalScale::None => self.fill(value, 1.0)?,
+                            GlobalScale::Provided(global_scale) => self.broadcast_global_scale(
+                                &global_scale,
+                                [batch, value.r#type().dimension(1).value().unwrap(), k],
+                            )?,
+                            GlobalScale::Current => return Ok(cotangent),
+                        };
+                        let threshold = threshold.mul(&self.fill(value, format.largest_unclipped_value()?)?)?;
+                        let kept = value.abs()?.compare(&threshold, ComparisonDirection::LessThanOrEqual)?;
+                        kept.select(&cotangent, &self.fill(value, 0.0)?)
+                    };
+                    let lhs_cotangent = mask(lhs_cotangent, &lhs, configuration.lhs_format, lhs_global_scale)?;
+                    let rhs_cotangent = mask(rhs_cotangent, &rhs, configuration.rhs_format, rhs_global_scale)?;
+                    (lhs_cotangent, rhs_cotangent)
+                }
+                BlockScaledDotBackwardInputs::Quantized { lhs, rhs } => {
+                    // Apply the saved scales at the computation type before rounding each operand to `bf16`.
+                    let seed = normalize_seed(DataType::BF16)?;
+                    let rhs = rhs.block_dequantize([2], self.computation_type)?.convert_element_type(DataType::BF16)?;
+                    let lhs_cotangent =
+                        seed.dot_with_accumulation_type(&rhs, &lhs_dimensions, self.computation_type)?;
+                    let lhs = lhs.block_dequantize([2], self.computation_type)?.convert_element_type(DataType::BF16)?;
+                    let rhs_cotangent =
+                        seed.dot_with_accumulation_type(&lhs, &rhs_dimensions, self.computation_type)?;
+                    (lhs_cotangent, rhs_cotangent)
+                }
+            }
         };
+
         Ok((
             self.denormalize(&lhs_cotangent, &self.lhs_permutation, &self.lhs_shape, self.lhs_cotangent_type)?,
             self.denormalize(&rhs_cotangent, &self.rhs_permutation, &self.rhs_shape, self.rhs_cotangent_type)?,
@@ -3740,7 +3956,9 @@ impl<'o> BlockScaledDotRules<'o> {
         V: Value<Type = ArrayType> + Abs + Broadcast + BlockQuantize + Clamp + Div + Mul + Reduce + Reshape,
         V::Domain: Fill<f64, V>,
     {
+        // Four-over-six scales compute their own global scales, whatever the source of the other global scales.
         let global_scale = match global_scale {
+            _ if format.scale_rule == BlockScaleRule::FourOverSix => None,
             GlobalScale::None => None,
             GlobalScale::Provided(global_scale) => Some(global_scale),
             GlobalScale::Current => {
@@ -5571,9 +5789,10 @@ mod tests {
         assert_eq!(quantized.block_dequantize([-1], DataType::F32), Ok(input));
 
         // The standard `NVFP4` scale of the first block maps its maximum `4` to the element `6`, which leaves every
-        // other value off the element grid, while the scale `1` of the four-over-six rule reproduces the block. The
-        // second block is exact only with its standard scale, and the third block is exact with both scales, so both
-        // keep the standard scale, which the rule replaces only for a strictly smaller error.
+        // other value off the element grid, while the four-over-six rule maps it to the element `4` and reproduces the
+        // block. The second block is exact only with its standard scale, and the third block is exact with both scales,
+        // so both keep the standard scale, which the rule replaces only for a strictly smaller error. With the global
+        // scale `6 · (1 / 1536)` of the vector, every block scale is `256`.
         let input = Array::vector(vec![4.0f32, 3.0, 2.0, 1.0, 6.0, 3.0, 1.5, 0.5, 6.0, 3.0, 0.0, 0.0]).unwrap();
         let BlockQuantizedValue { elements, scales, .. } =
             input.block_quantize(4, DataType::F4E2M1FN, DataType::F8E4M3FN).unwrap();
@@ -5590,7 +5809,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(quantized.scales.to_f64s(), vec![1.0, 1.0, 1.0]);
+        assert_eq!(quantized.scales.to_f64s(), vec![256.0, 256.0, 256.0]);
         assert_eq!(quantized.elements.to_f64s(), vec![4.0, 3.0, 2.0, 1.0, 6.0, 3.0, 1.5, 0.5, 6.0, 3.0, 0.0, 0.0]);
         assert_eq!(quantized.block_dequantize([-1], DataType::F32), Ok(input.clone()));
 
@@ -5609,6 +5828,63 @@ mod tests {
             ),
             Ok(quantized),
         );
+    }
+
+    #[test]
+    fn test_block_quantize_with_options_scale_rules_codec_parity() {
+        // The four-over-six rule matches the `NVFP4` checkpoint codec of the reference kernels byte for byte, with the
+        // global scale `amax · (1 / 1536)` of every row. The first block ties with adjacent pairs but favors four with
+        // a left fold. The next row favors four with adjacent pairs but ties with a left fold. The first row also has
+        // a subnormal scale. The third row changes if its values are multiplied by `encoder / scale` rather than
+        // `1 / (scale · decoder)`, and the fourth row has a zero global scale. In the remaining rows, an encoder
+        // derived from the rounded global scale (e.g., `1 / (1456 · (1 / 1536))` rather than `1536 / 1456`)
+        // changes an element, or in the sixth row the scale of the second block.
+        let mut values = [0f32; 224];
+        values[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
+        values[16] = -0.000_1;
+        values[32..40].copy_from_slice(&[10.0, 2.0, 2.0, 5.0, 6.0, 1.0, 8.0, 1.0]);
+        values[64..69].copy_from_slice(&[3.25, 0.40625, 1.125, 1.125, 1.125]);
+        [(128, -1456.0), (133, 182.0), (140, 912.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        [(165, -14336.0), (179, -592.0), (181, -8512.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        [(215, -1792.0), (219, 10240.0), (220, -1280.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        let global_scales = values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|row| row.iter().copied().map(f32::abs).fold(0.0, f32::max) * (1.0f32 / 1536.0))
+            .collect::<Vec<_>>();
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [7, 32]), &values).unwrap();
+        let quantized = input
+            .block_quantize_with_options(
+                16,
+                DataType::F4E2M1FN,
+                DataType::F8E4M3FN,
+                BlockScaleRule::FourOverSix,
+                -1,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            quantized.global_scale,
+            Some(Array::from_elements(ArrayType::new_static(DataType::F32, [7, 1]), &global_scales).unwrap()),
+        );
+        assert_eq!(quantized.scales.logical_bytes(), vec![120, 2, 124, 0, 120, 0, 0, 0, 120, 0, 120, 118, 0, 120],);
+        let mut codes = vec![0u8; 224];
+        codes[..8].copy_from_slice(&[7, 6, 6, 7, 2, 3, 6, 4]);
+        codes[16] = 14;
+        codes[32..40].copy_from_slice(&[6, 2, 2, 4, 4, 1, 5, 1]);
+        codes[64..69].copy_from_slice(&[7, 1, 4, 4, 4]);
+        [(128, 15), (133, 2), (140, 6)].into_iter().for_each(|(index, code)| codes[index] = code);
+        [(165, 15), (179, 9), (181, 14)].into_iter().for_each(|(index, code)| codes[index] = code);
+        [(215, 10), (219, 7), (220, 10)].into_iter().for_each(|(index, code)| codes[index] = code);
+        assert_eq!(quantized.elements.logical_bytes(), codes);
     }
 
     #[test]
@@ -5646,158 +5922,217 @@ mod tests {
                     %5:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %0 %2 %4 %1
                     %6:f32[rows, 1, 4] = abs %5
                     %7:f32[rows, 1] = reduce [kind=max, axes=[2]] %6
-                    %8:f32[] = constant [value=6.0]
-                    %9:dimension<1> = constant [value=1]
-                    %10:f32[rows, 1] = broadcast [output_axes=[]] %8 %2 %9
-                    %11:f32[rows, 1] = div %7 %10
-                    %12:f32[] = constant [value=0.001953125]
-                    %13:f32[] = constant [value=448.0]
-                    %14:f32[rows, 1] = clamp %12 %11 %13
-                    %15:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %14
-                    %16:f32[] = constant [value=inf]
-                    %17:dimension<1> = constant [value=1]
-                    %18:f32[rows, 1] = broadcast [output_axes=[]] %16 %2 %17
-                    %19:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %18
-                    %20:u32[rows, 1] = and %15 %19
-                    %21:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %20
-                    %22:f32[] = constant [value=0.015625]
+                    %8:dimension<1> = constant [value=1]
+                    %9:f32[rows] = reduce [kind=max, axes=[1]] %7
+                    %10:f32[rows, 1] = reshape [requires_runtime_assertion=false] %9 %2 %8
+                    %11:f32[] = constant [value=0.0006510417]
+                    %12:dimension<1> = constant [value=1]
+                    %13:f32[rows, 1] = broadcast [output_axes=[]] %11 %2 %12
+                    %14:f32[rows, 1] = mul %10 %13
+                    %15:f32[] = constant [value=1536.0]
+                    %16:dimension<1> = constant [value=1]
+                    %17:f32[rows, 1] = broadcast [output_axes=[]] %15 %2 %16
+                    %18:f32[rows, 1] = div %17 %10
+                    %19:f32[] = constant [value=0.0]
+                    %20:f32[] = constant [value=3.4028235e38]
+                    %21:f32[rows, 1] = clamp %19 %18 %20
+                    %22:f32[] = constant [value=1.0]
                     %23:dimension<1> = constant [value=1]
                     %24:f32[rows, 1] = broadcast [output_axes=[]] %22 %2 %23
-                    %25:f32[] = constant [value=inf]
-                    %26:dimension<1> = constant [value=1]
-                    %27:f32[rows, 1] = broadcast [output_axes=[]] %25 %2 %26
-                    %28:f32[rows, 1] = clamp %24 %21 %27
-                    %29:f32[] = constant [value=0.125]
-                    %30:dimension<1> = constant [value=1]
-                    %31:f32[rows, 1] = broadcast [output_axes=[]] %29 %2 %30
-                    %32:f32[rows, 1] = mul %28 %31
-                    %33:f32[rows, 1] = div %14 %32
-                    %34:f32[rows, 1] = round %33
-                    %35:f32[rows, 1] = mul %34 %32
-                    %36:f32[] = constant [value=4.0]
-                    %37:dimension<1> = constant [value=1]
-                    %38:f32[rows, 1] = broadcast [output_axes=[]] %36 %2 %37
-                    %39:f32[rows, 1] = div %7 %38
-                    %40:f32[] = constant [value=0.001953125]
-                    %41:f32[] = constant [value=448.0]
-                    %42:f32[rows, 1] = clamp %40 %39 %41
-                    %43:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %42
-                    %44:f32[] = constant [value=inf]
-                    %45:dimension<1> = constant [value=1]
-                    %46:f32[rows, 1] = broadcast [output_axes=[]] %44 %2 %45
-                    %47:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %46
-                    %48:u32[rows, 1] = and %43 %47
-                    %49:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %48
-                    %50:f32[] = constant [value=0.015625]
+                    %25:f32[rows, 1] = div %24 %21
+                    %26:f32[] = constant [value=0.0]
+                    %27:f32[] = constant [value=3.4028235e38]
+                    %28:f32[rows, 1] = clamp %26 %25 %27
+                    %29:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %14 %2 %4 %1
+                    %30:f32[rows, 4] = reshape [requires_runtime_assertion=false] %29 %2 %3
+                    %31:f32[rows, 4] = abs %0
+                    %32:f32[] = constant [value=0.16666667]
+                    %33:dimension<1> = constant [value=1]
+                    %34:f32[rows, 1] = broadcast [output_axes=[]] %32 %2 %33
+                    %35:f32[rows, 1] = mul %21 %34
+                    %36:f32[rows, 1] = mul %7 %35
+                    %37:f32[] = constant [value=0.0]
+                    %38:f32[] = constant [value=448.0]
+                    %39:f32[rows, 1] = clamp %37 %36 %38
+                    %40:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %39
+                    %41:f32[] = constant [value=inf]
+                    %42:dimension<1> = constant [value=1]
+                    %43:f32[rows, 1] = broadcast [output_axes=[]] %41 %2 %42
+                    %44:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %43
+                    %45:u32[rows, 1] = and %40 %44
+                    %46:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %45
+                    %47:f32[] = constant [value=0.015625]
+                    %48:dimension<1> = constant [value=1]
+                    %49:f32[rows, 1] = broadcast [output_axes=[]] %47 %2 %48
+                    %50:f32[] = constant [value=inf]
                     %51:dimension<1> = constant [value=1]
                     %52:f32[rows, 1] = broadcast [output_axes=[]] %50 %2 %51
-                    %53:f32[] = constant [value=inf]
-                    %54:dimension<1> = constant [value=1]
-                    %55:f32[rows, 1] = broadcast [output_axes=[]] %53 %2 %54
-                    %56:f32[rows, 1] = clamp %52 %49 %55
-                    %57:f32[] = constant [value=0.125]
-                    %58:dimension<1> = constant [value=1]
-                    %59:f32[rows, 1] = broadcast [output_axes=[]] %57 %2 %58
-                    %60:f32[rows, 1] = mul %56 %59
-                    %61:f32[rows, 1] = div %42 %60
-                    %62:f32[rows, 1] = round %61
-                    %63:f32[rows, 1] = mul %62 %60
-                    %64:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %63 %2 %4 %1
-                    %65:f32[rows, 4] = reshape [requires_runtime_assertion=false] %64 %2 %3
-                    %66:f32[rows, 4] = div %0 %65
-                    %67:f32[] = constant [value=-6.0]
-                    %68:f32[] = constant [value=6.0]
-                    %69:f32[rows, 4] = clamp %67 %66 %68
-                    %70:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %69
-                    %71:f32[] = constant [value=inf]
-                    %72:dimension<4> = constant [value=4]
-                    %73:f32[rows, 4] = broadcast [output_axes=[]] %71 %2 %72
-                    %74:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %73
-                    %75:u32[rows, 4] = and %70 %74
-                    %76:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %75
-                    %77:f32[] = constant [value=1.0]
-                    %78:dimension<4> = constant [value=4]
-                    %79:f32[rows, 4] = broadcast [output_axes=[]] %77 %2 %78
-                    %80:f32[] = constant [value=inf]
-                    %81:dimension<4> = constant [value=4]
-                    %82:f32[rows, 4] = broadcast [output_axes=[]] %80 %2 %81
-                    %83:f32[rows, 4] = clamp %79 %76 %82
-                    %84:f32[] = constant [value=0.5]
-                    %85:dimension<4> = constant [value=4]
-                    %86:f32[rows, 4] = broadcast [output_axes=[]] %84 %2 %85
-                    %87:f32[rows, 4] = mul %83 %86
-                    %88:f32[rows, 4] = div %69 %87
-                    %89:f32[rows, 4] = round %88
-                    %90:f32[rows, 4] = mul %89 %87
-                    %91:f32[rows, 4] = mul %90 %65
-                    %92:f32[rows, 4] = sub %0 %91
-                    %93:f32[rows, 4] = abs %92
-                    %94:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %93 %2 %4 %1
-                    %95:f32[rows, 1] = reduce [kind=sum, axes=[2]] %94
-                    %96:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %35 %2 %4 %1
+                    %53:f32[rows, 1] = clamp %49 %46 %52
+                    %54:f32[] = constant [value=0.125]
+                    %55:dimension<1> = constant [value=1]
+                    %56:f32[rows, 1] = broadcast [output_axes=[]] %54 %2 %55
+                    %57:f32[rows, 1] = mul %53 %56
+                    %58:f32[rows, 1] = div %39 %57
+                    %59:f32[rows, 1] = round %58
+                    %60:f32[rows, 1] = mul %59 %57
+                    %61:f32[rows, 1] = mul %60 %28
+                    %62:f32[] = constant [value=1.0]
+                    %63:dimension<1> = constant [value=1]
+                    %64:f32[rows, 1] = broadcast [output_axes=[]] %62 %2 %63
+                    %65:f32[rows, 1] = div %64 %61
+                    %66:f32[] = constant [value=0.0]
+                    %67:f32[] = constant [value=3.4028235e38]
+                    %68:f32[rows, 1] = clamp %66 %65 %67
+                    %69:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %68 %2 %4 %1
+                    %70:f32[rows, 4] = reshape [requires_runtime_assertion=false] %69 %2 %3
+                    %71:f32[rows, 4] = mul %0 %70
+                    %72:f32[] = constant [value=-6.0]
+                    %73:f32[] = constant [value=6.0]
+                    %74:f32[rows, 4] = clamp %72 %71 %73
+                    %75:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %74
+                    %76:f32[] = constant [value=inf]
+                    %77:dimension<4> = constant [value=4]
+                    %78:f32[rows, 4] = broadcast [output_axes=[]] %76 %2 %77
+                    %79:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %78
+                    %80:u32[rows, 4] = and %75 %79
+                    %81:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %80
+                    %82:f32[] = constant [value=1.0]
+                    %83:dimension<4> = constant [value=4]
+                    %84:f32[rows, 4] = broadcast [output_axes=[]] %82 %2 %83
+                    %85:f32[] = constant [value=inf]
+                    %86:dimension<4> = constant [value=4]
+                    %87:f32[rows, 4] = broadcast [output_axes=[]] %85 %2 %86
+                    %88:f32[rows, 4] = clamp %84 %81 %87
+                    %89:f32[] = constant [value=0.5]
+                    %90:dimension<4> = constant [value=4]
+                    %91:f32[rows, 4] = broadcast [output_axes=[]] %89 %2 %90
+                    %92:f32[rows, 4] = mul %88 %91
+                    %93:f32[rows, 4] = div %74 %92
+                    %94:f32[rows, 4] = round %93
+                    %95:f32[rows, 4] = mul %94 %92
+                    %96:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %60 %2 %4 %1
                     %97:f32[rows, 4] = reshape [requires_runtime_assertion=false] %96 %2 %3
-                    %98:f32[rows, 4] = div %0 %97
-                    %99:f32[] = constant [value=-6.0]
-                    %100:f32[] = constant [value=6.0]
-                    %101:f32[rows, 4] = clamp %99 %98 %100
-                    %102:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %101
-                    %103:f32[] = constant [value=inf]
-                    %104:dimension<4> = constant [value=4]
-                    %105:f32[rows, 4] = broadcast [output_axes=[]] %103 %2 %104
-                    %106:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %105
-                    %107:u32[rows, 4] = and %102 %106
-                    %108:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %107
-                    %109:f32[] = constant [value=1.0]
-                    %110:dimension<4> = constant [value=4]
-                    %111:f32[rows, 4] = broadcast [output_axes=[]] %109 %2 %110
-                    %112:f32[] = constant [value=inf]
-                    %113:dimension<4> = constant [value=4]
-                    %114:f32[rows, 4] = broadcast [output_axes=[]] %112 %2 %113
-                    %115:f32[rows, 4] = clamp %111 %108 %114
-                    %116:f32[] = constant [value=0.5]
-                    %117:dimension<4> = constant [value=4]
-                    %118:f32[rows, 4] = broadcast [output_axes=[]] %116 %2 %117
-                    %119:f32[rows, 4] = mul %115 %118
-                    %120:f32[rows, 4] = div %101 %119
-                    %121:f32[rows, 4] = round %120
-                    %122:f32[rows, 4] = mul %121 %119
-                    %123:f32[rows, 4] = mul %122 %97
-                    %124:f32[rows, 4] = sub %0 %123
-                    %125:f32[rows, 4] = abs %124
-                    %126:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %125 %2 %4 %1
-                    %127:f32[rows, 1] = reduce [kind=sum, axes=[2]] %126
-                    %128:bool[rows, 1] = compare [direction=LessThan] %95 %127
-                    %129:f32[rows, 1] = select %128 %63 %35
-                    %130:f8e4m3fn[rows, 1] = convert_element_type [data_type=f8e4m3fn] %129
-                    %131:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %129 %2 %4 %1
-                    %132:f32[rows, 4] = reshape [requires_runtime_assertion=false] %131 %2 %3
-                    %133:f32[rows, 4] = div %0 %132
-                    %134:f32[] = constant [value=-6.0]
-                    %135:f32[] = constant [value=6.0]
-                    %136:f32[rows, 4] = clamp %134 %133 %135
-                    %137:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %136
-                    %138:f32[] = constant [value=inf]
-                    %139:dimension<4> = constant [value=4]
-                    %140:f32[rows, 4] = broadcast [output_axes=[]] %138 %2 %139
-                    %141:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %140
-                    %142:u32[rows, 4] = and %137 %141
-                    %143:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %142
-                    %144:f32[] = constant [value=1.0]
-                    %145:dimension<4> = constant [value=4]
-                    %146:f32[rows, 4] = broadcast [output_axes=[]] %144 %2 %145
-                    %147:f32[] = constant [value=inf]
-                    %148:dimension<4> = constant [value=4]
-                    %149:f32[rows, 4] = broadcast [output_axes=[]] %147 %2 %148
-                    %150:f32[rows, 4] = clamp %146 %143 %149
-                    %151:f32[] = constant [value=0.5]
-                    %152:dimension<4> = constant [value=4]
-                    %153:f32[rows, 4] = broadcast [output_axes=[]] %151 %2 %152
-                    %154:f32[rows, 4] = mul %150 %153
-                    %155:f32[rows, 4] = div %136 %154
-                    %156:f32[rows, 4] = round %155
-                    %157:f32[rows, 4] = mul %156 %154
-                    %158:f4e2m1fn[rows, 4] = convert_element_type [data_type=f4e2m1fn] %157
-                in (%158, %130)
+                    %98:f32[rows, 4] = mul %95 %97
+                    %99:f32[rows, 4] = mul %98 %30
+                    %100:f32[rows, 4] = abs %99
+                    %101:f32[rows, 4] = sub %100 %31
+                    %102:f32[rows, 4] = abs %101
+                    %103:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %102 %2 %4 %1
+                    %104:dimension<2> = constant [value=2]
+                    %105:dimension<2> = constant [value=2]
+                    %106:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %103 %2 %4 %104 %105
+                    %107:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %106
+                    %108:f32[rows, 1] = reduce [kind=sum, axes=[2]] %107
+                    %109:f32[] = constant [value=0.25]
+                    %110:dimension<1> = constant [value=1]
+                    %111:f32[rows, 1] = broadcast [output_axes=[]] %109 %2 %110
+                    %112:f32[rows, 1] = mul %21 %111
+                    %113:f32[rows, 1] = mul %7 %112
+                    %114:f32[] = constant [value=0.0]
+                    %115:f32[] = constant [value=448.0]
+                    %116:f32[rows, 1] = clamp %114 %113 %115
+                    %117:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %116
+                    %118:f32[] = constant [value=inf]
+                    %119:dimension<1> = constant [value=1]
+                    %120:f32[rows, 1] = broadcast [output_axes=[]] %118 %2 %119
+                    %121:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %120
+                    %122:u32[rows, 1] = and %117 %121
+                    %123:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %122
+                    %124:f32[] = constant [value=0.015625]
+                    %125:dimension<1> = constant [value=1]
+                    %126:f32[rows, 1] = broadcast [output_axes=[]] %124 %2 %125
+                    %127:f32[] = constant [value=inf]
+                    %128:dimension<1> = constant [value=1]
+                    %129:f32[rows, 1] = broadcast [output_axes=[]] %127 %2 %128
+                    %130:f32[rows, 1] = clamp %126 %123 %129
+                    %131:f32[] = constant [value=0.125]
+                    %132:dimension<1> = constant [value=1]
+                    %133:f32[rows, 1] = broadcast [output_axes=[]] %131 %2 %132
+                    %134:f32[rows, 1] = mul %130 %133
+                    %135:f32[rows, 1] = div %116 %134
+                    %136:f32[rows, 1] = round %135
+                    %137:f32[rows, 1] = mul %136 %134
+                    %138:f32[rows, 1] = mul %137 %28
+                    %139:f32[] = constant [value=1.0]
+                    %140:dimension<1> = constant [value=1]
+                    %141:f32[rows, 1] = broadcast [output_axes=[]] %139 %2 %140
+                    %142:f32[rows, 1] = div %141 %138
+                    %143:f32[] = constant [value=0.0]
+                    %144:f32[] = constant [value=3.4028235e38]
+                    %145:f32[rows, 1] = clamp %143 %142 %144
+                    %146:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %145 %2 %4 %1
+                    %147:f32[rows, 4] = reshape [requires_runtime_assertion=false] %146 %2 %3
+                    %148:f32[rows, 4] = mul %0 %147
+                    %149:f32[] = constant [value=-6.0]
+                    %150:f32[] = constant [value=6.0]
+                    %151:f32[rows, 4] = clamp %149 %148 %150
+                    %152:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %151
+                    %153:f32[] = constant [value=inf]
+                    %154:dimension<4> = constant [value=4]
+                    %155:f32[rows, 4] = broadcast [output_axes=[]] %153 %2 %154
+                    %156:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %155
+                    %157:u32[rows, 4] = and %152 %156
+                    %158:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %157
+                    %159:f32[] = constant [value=1.0]
+                    %160:dimension<4> = constant [value=4]
+                    %161:f32[rows, 4] = broadcast [output_axes=[]] %159 %2 %160
+                    %162:f32[] = constant [value=inf]
+                    %163:dimension<4> = constant [value=4]
+                    %164:f32[rows, 4] = broadcast [output_axes=[]] %162 %2 %163
+                    %165:f32[rows, 4] = clamp %161 %158 %164
+                    %166:f32[] = constant [value=0.5]
+                    %167:dimension<4> = constant [value=4]
+                    %168:f32[rows, 4] = broadcast [output_axes=[]] %166 %2 %167
+                    %169:f32[rows, 4] = mul %165 %168
+                    %170:f32[rows, 4] = div %151 %169
+                    %171:f32[rows, 4] = round %170
+                    %172:f32[rows, 4] = mul %171 %169
+                    %173:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %137 %2 %4 %1
+                    %174:f32[rows, 4] = reshape [requires_runtime_assertion=false] %173 %2 %3
+                    %175:f32[rows, 4] = mul %172 %174
+                    %176:f32[rows, 4] = mul %175 %30
+                    %177:f32[rows, 4] = abs %176
+                    %178:f32[rows, 4] = sub %177 %31
+                    %179:f32[rows, 4] = abs %178
+                    %180:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %179 %2 %4 %1
+                    %181:dimension<2> = constant [value=2]
+                    %182:dimension<2> = constant [value=2]
+                    %183:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %180 %2 %4 %181 %182
+                    %184:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %183
+                    %185:f32[rows, 1] = reduce [kind=sum, axes=[2]] %184
+                    %186:bool[rows, 1] = compare [direction=LessThan] %185 %108
+                    %187:f32[rows, 1] = select %186 %137 %60
+                    %188:f32[rows, 1] = select %186 %145 %68
+                    %189:f8e4m3fn[rows, 1] = convert_element_type [data_type=f8e4m3fn] %187
+                    %190:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %188 %2 %4 %1
+                    %191:f32[rows, 4] = reshape [requires_runtime_assertion=false] %190 %2 %3
+                    %192:f32[rows, 4] = mul %0 %191
+                    %193:f32[] = constant [value=-6.0]
+                    %194:f32[] = constant [value=6.0]
+                    %195:f32[rows, 4] = clamp %193 %192 %194
+                    %196:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %195
+                    %197:f32[] = constant [value=inf]
+                    %198:dimension<4> = constant [value=4]
+                    %199:f32[rows, 4] = broadcast [output_axes=[]] %197 %2 %198
+                    %200:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %199
+                    %201:u32[rows, 4] = and %196 %200
+                    %202:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %201
+                    %203:f32[] = constant [value=1.0]
+                    %204:dimension<4> = constant [value=4]
+                    %205:f32[rows, 4] = broadcast [output_axes=[]] %203 %2 %204
+                    %206:f32[] = constant [value=inf]
+                    %207:dimension<4> = constant [value=4]
+                    %208:f32[rows, 4] = broadcast [output_axes=[]] %206 %2 %207
+                    %209:f32[rows, 4] = clamp %205 %202 %208
+                    %210:f32[] = constant [value=0.5]
+                    %211:dimension<4> = constant [value=4]
+                    %212:f32[rows, 4] = broadcast [output_axes=[]] %210 %2 %211
+                    %213:f32[rows, 4] = mul %209 %212
+                    %214:f32[rows, 4] = div %195 %213
+                    %215:f32[rows, 4] = round %214
+                    %216:f32[rows, 4] = mul %215 %213
+                    %217:f4e2m1fn[rows, 4] = convert_element_type [data_type=f4e2m1fn] %216
+                in (%217, %189)
             "}
             .trim_end(),
         );
@@ -5813,7 +6148,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(scales.to_f64s(), vec![1.0, 1.0, 1.0]);
+        assert_eq!(scales.to_f64s(), vec![384.0, 256.0, 256.0]);
         assert_eq!(elements.to_f64s(), vec![4.0, 3.0, 2.0, 1.0, 6.0, 3.0, 1.5, 0.5, 6.0, 3.0, 0.0, 0.0]);
         assert_eq!(
             program.interpret(ArrayIrValue::Array(input)),
@@ -5984,6 +6319,37 @@ mod tests {
             Err(ProgramError::from(TypeError::invalid(format!(
                 "`{BLOCK_QUANTIZE_NAME}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but \
                  got `f8e4m3fn` scales and `f8e4m3fn` elements",
+            )))),
+        );
+
+        // The four-over-six rule sums the errors of every block in adjacent pairs and computes its own global scales.
+        assert_eq!(
+            Array::matrix(2, 6, vec![1.0f32; 12]).unwrap().block_quantize_with_options(
+                6,
+                DataType::F4E2M1FN,
+                DataType::F8E4M3FN,
+                BlockScaleRule::FourOverSix,
+                -1,
+                None,
+                None,
+            ),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_QUANTIZE_NAME}` four-over-six scales require a block size that is a power of two but got 6",
+            )))),
+        );
+        assert_eq!(
+            input.block_quantize_with_options(
+                4,
+                DataType::F4E2M1FN,
+                DataType::F8E4M3FN,
+                BlockScaleRule::FourOverSix,
+                -1,
+                Some(&Array::scalar(1.0f32).unwrap()),
+                None,
+            ),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to four-over-six scales, which compute their own \
+                 global scales",
             )))),
         );
     }
@@ -8742,13 +9108,6 @@ mod tests {
                 "`{BLOCK_SCALED_DOT_NAME}` round up scales require `f8e8m0fnu` scales but got `f8e4m3fn` scales",
             ))),
         ));
-        let quantized_residuals = configuration.clone().with_residual_policy(BlockScaledDotResidualPolicy::Quantized);
-        assert!(matches!(
-            block_scaled_dot::<EagerArrayContext>(quantized_residuals),
-            Err(error) if error == ProgramError::from(TypeError::invalid(format!(
-                "`{BLOCK_SCALED_DOT_NAME}` quantized residuals require quantized backward contractions",
-            ))),
-        ));
 
         // Grouped global scales follow the groups of an input, which the cotangent does not have. The quantized
         // backward contractions of the original inputs would contract the dimensions along which they vary, which
@@ -8833,6 +9192,18 @@ mod tests {
             Err(ProgramError::from(TypeError::invalid(format!(
                 "`{BLOCK_SCALED_DOT_NAME}` right global scale requires provided global scaling and a format with \
                  `f8e4m3fn` scales",
+            )))),
+        );
+        let four_over_six = block_scaled_dot::<EagerArrayContext>(BlockScaledDotConfiguration::new(
+            DotDimensionNumbers::matmul(),
+            nvfp4.with_scale_rule(BlockScaleRule::FourOverSix),
+        ))
+        .unwrap();
+        assert_eq!(
+            four_over_six.call(lhs.clone(), rhs.clone(), Some(Array::scalar(1.0f32).unwrap()), None, None, None),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` left global scale does not apply to four-over-six scales, which compute \
+                 their own global scales",
             )))),
         );
 
@@ -9126,6 +9497,37 @@ mod tests {
     }
 
     #[test]
+    fn test_block_scaled_dot_differentiation_dequantized_backward() {
+        // The free dimensions need no blocking. A global scale of `1.013` in the first row and column makes rounding
+        // to `bf16` observable, and `1 / 896` clips the last row and column at `3` without masking their gradients.
+        let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
+        let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4)
+            .with_residual_policy(BlockScaledDotResidualPolicy::Quantized);
+        let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
+        let lhs = Array::matrix(2, 4, vec![6.1f32, 1.1, 0.0, 3.0, 4.0, 0.0, 1.51, 0.25]).unwrap();
+        let rhs = Array::matrix(4, 2, vec![0.0f32, 0.25, 6.1, 1.51, -1.1, 0.0, 3.0, 4.0]).unwrap();
+        let lhs_global_scale = Array::matrix(2, 1, vec![1.013f32, 1.0 / 896.0]).unwrap();
+        let rhs_global_scale = Array::matrix(1, 2, vec![1.013f32, 1.0 / 896.0]).unwrap();
+        let seed = Array::matrix(2, 2, vec![1.001f32, -2.002, 0.51, 3.001]).unwrap();
+        let (_, pullback) = differentiate_at((lhs, rhs))
+            .with_captures((lhs_global_scale, rhs_global_scale))
+            .vjp(|(lhs, rhs), (lhs_global_scale, rhs_global_scale)| {
+                function.call(lhs, rhs, Some(lhs_global_scale), Some(rhs_global_scale), None, None)
+            })
+            .unwrap();
+
+        // The first blocks have unit block scales. Reconstruct their values with the global scale before rounding
+        // them and the seed to `bf16`. The plain `f32` dot product of these rounded operands accumulates at `f32`.
+        let lhs = Array::matrix(2, 4, vec![6.0625f32, 1.015625, 0.0, 3.03125, 3.0, 0.0, 1.5, 0.25]).unwrap();
+        let rhs = Array::matrix(4, 2, vec![0.0f32, 0.25, 6.0625, 1.5, -1.015625, 0.0, 3.03125, 3.0]).unwrap();
+        let rounded_seed = Array::matrix(2, 2, vec![1.0f32, -2.0, 0.51171875, 3.0]).unwrap();
+        let (_, expected) = differentiate_at((lhs, rhs))
+            .vjp(|(lhs, rhs)| lhs.dot(&rhs, &DotDimensionNumbers::matmul()))
+            .unwrap();
+        assert_eq!(pullback.apply_materialized(seed).unwrap(), expected.apply_materialized(rounded_seed).unwrap());
+    }
+
+    #[test]
     fn test_block_scaled_dot_differentiation_quantized_residuals() {
         // With quantized residuals, both gradient contractions read the quantized forward inputs rather than the
         // original ones, and quantize them again in the gradient format along the dimension that they contract.
@@ -9269,31 +9671,85 @@ mod tests {
     }
 
     #[test]
+    fn test_block_scaled_dot_differentiation_four_over_six_input_residuals() {
+        // Under four-over-six scales, the backward contractions quantize the original inputs again along the dimension
+        // that they contract, with new grouped global scales. Every row and every column of every array holds the
+        // values `6`, `4.5`, `3`, and `1.5`, which the scale for the element `4` represents exactly with the global
+        // scale `6 · (1 / 1536) = 2^-8`, while the standard scale for the element `6` cannot represent `4.5`. The
+        // gradients therefore equal those of the plain dot product only if every quantization uses four-over-six
+        // scales.
+        let format = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN)
+            .with_scale_rule(BlockScaleRule::FourOverSix);
+        let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), format)
+            .with_quantized_backward(true)
+            .with_residual_policy(BlockScaledDotResidualPolicy::Inputs);
+        let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
+        let latin_square = |shift: usize| {
+            let values = [6.0f32, 4.5, 3.0, 1.5];
+            Array::matrix(4, 4, (0..16).map(|index| values[(index / 4 + index % 4 + shift) % 4]).collect()).unwrap()
+        };
+        let (lhs, rhs, seed) = (latin_square(0), latin_square(1), latin_square(2));
+        assert_ne!(
+            lhs.block_quantize(4, DataType::F4E2M1FN, DataType::F8E4M3FN)
+                .unwrap()
+                .block_dequantize([1], DataType::F32),
+            Ok(lhs.clone()),
+        );
+        let (output, pullback) = differentiate_at((lhs.clone(), rhs.clone()))
+            .vjp(|(lhs, rhs)| function.call(lhs, rhs, None, None, None, None))
+            .unwrap();
+        let (expected_output, expected_pullback) = differentiate_at((lhs, rhs))
+            .vjp(|(lhs, rhs)| lhs.dot(&rhs, &DotDimensionNumbers::matmul()))
+            .unwrap();
+        assert_eq!(output, expected_output);
+        assert_eq!(pullback.apply_materialized(seed.clone()), expected_pullback.apply_materialized(seed));
+    }
+
+    #[test]
     fn test_block_scaled_dot_batching() {
         // Batching a mapped left input against a replicated right input calls the function once per batch item.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
-        let function = block_scaled_dot::<EagerArrayContext>(BlockScaledDotConfiguration::new(
-            DotDimensionNumbers::matmul(),
-            nvfp4,
-        ))
-        .unwrap();
+        let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4)
+            .with_residual_policy(BlockScaledDotResidualPolicy::Quantized);
+        let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
         let lhs = cyclic_matrix(2, 8, &[6.0, 1.0, 0.5, 2.0, 3.0, 4.0, 1.5]);
         let rhs = cyclic_matrix(8, 3, &[1.0, 6.0, 2.0, 0.5, 3.0]);
         let expected = function.call(lhs.clone(), rhs.clone(), None, None, None, None).unwrap();
-        let stacked = |value: &Array| {
+        let stacked = |value: &Array, factor: f32| {
             let r#type = value.r#type().into_owned().with_inserted_dimension(0, Dimension::Static(2)).unwrap();
-            value.broadcast(r#type, &[1, 2]).unwrap()
+            let factors = Array::vector(vec![1.0, factor]).unwrap().broadcast(r#type.clone(), &[0]).unwrap();
+            value.broadcast(r#type, &[1, 2]).unwrap().mul(&factors).unwrap()
         };
         assert_eq!(
             batch(
                 |(lhs, rhs)| function.call(lhs, rhs, None, None, None, None),
-                (stacked(&lhs), rhs),
+                (stacked(&lhs, 2.0), rhs.clone()),
                 (BatchAxis::new(0), BatchAxis::replicated()),
                 BatchAxis::new(0),
                 2,
             ),
-            Ok(stacked(&expected)),
+            Ok(stacked(&expected, 2.0)),
         );
+
+        // Doubling the left input doubles the gradient of the right input. The gradient of the left input uses
+        // only the replicated right input and seed and must be the same in both batch items.
+        let seed = cyclic_matrix(2, 3, &[1.0, -2.0, 0.5]);
+        let (_, pullback) = differentiate_at((lhs.clone(), rhs.clone()))
+            .vjp(|(lhs, rhs)| function.call(lhs, rhs, None, None, None, None))
+            .unwrap();
+        let (lhs_cotangent, rhs_cotangent) = pullback.apply_materialized(seed.clone()).unwrap();
+        let gradients = batch(
+            |(lhs, rhs, seed)| {
+                let (_, pullback) =
+                    differentiate_at((lhs, rhs)).vjp(|(lhs, rhs)| function.call(lhs, rhs, None, None, None, None))?;
+                pullback.apply_materialized(seed)
+            },
+            (stacked(&lhs, 2.0), rhs, seed),
+            (BatchAxis::new(0), BatchAxis::replicated(), BatchAxis::replicated()),
+            (BatchAxis::new(0), BatchAxis::new(0)),
+            2,
+        );
+        assert_eq!(gradients.unwrap(), (stacked(&lhs_cotangent, 1.0), stacked(&rhs_cotangent, 2.0)));
     }
 
     #[test]

@@ -1,10 +1,9 @@
 # Dynamic Shapes and Padding
 
-A compiled function is prepared for the shapes of its inputs. As
-[One Version per Specialization](just-in-time-compilation.md#one-version-per-specialization) shows, a `jit` dispatcher
-compiles a new specialization for every input type that it has not seen, and a call that needs one is a miss. Signals,
-sentences and other sequences of variable length turn every new length into a miss, so a program that sees many
-lengths spends its time compiling.
+By default a `jit` dispatcher specializes a function for the exact shapes of its inputs, as [One Version per
+Specialization](just-in-time-compilation.md#one-version-per-specialization) shows. For signals, sentences and other
+sequences of variable length, each new length causes a dispatch miss. Preparing all those specializations can cost more
+time than running them.
 
 This chapter computes the mean power of signals with six different lengths in three ways. The first compiles one
 version per length. The other two pad each signal to the bound of a _bucket_, a range of lengths that shares one
@@ -61,10 +60,10 @@ zero for every padding position, so `masked_power` computes
 
 $$ P(x) = \frac{\sum_i m_i x_i^2}{\sum_i m_i} , $$
 
-which equals the unpadded result. To see why the mask matters, change the `padded` closure to
+which equals the unpadded result for a nonempty signal. To see why the mask matters, change the `padded` closure to
 `|(), (samples, _mask)| Ok(power(samples)?)` and remove the assertion on `padded_power`. The first signal then reports
 `3.2500`, which is $13 / 4$, and the signal of length 7 reports `8.7500` instead of `10.0000`. Only the signals whose
-length is already a power of two keep their results.
+length is already a power of two keep their results. Restore the closure and the assertion before continuing.
 
 ### Bucketing Input Extents
 
@@ -77,8 +76,9 @@ into one dimension. Its axes must have the same extent at every call, and they s
 extent that is known only when the program runs. Every axis that the policy does not select keeps its exact extent.
 
 [`ExtentBucketing`](../api/ryft_xla/compilation/options/enum.ExtentBucketing.html) chooses the bound of each bucket.
-`PowerOfTwo` keeps the padding below twice the extent with few versions, `MultipleOf(n)` rounds up to a multiple of
-`n`, and `Boundaries` takes a list of bounds. An extent above every boundary has no bucket, so a call with it fails.
+`PowerOfTwo` keeps the bound below twice the extent for nonempty inputs. `MultipleOf(n)` rounds up to a multiple of `n`,
+a `NonZeroUsize`. Use `Boundaries` to supply a list of bounds. An extent above every boundary has no bucket, so a call
+with it fails.
 
 On a miss, the dispatcher stages the selected axes as one dynamic dimension whose bound is the largest extent of the
 bucket, and compiles that version once. On every call, the session pads each input below its bound with zeros and
@@ -88,18 +88,23 @@ columns. Bucketing therefore misses as often as manual padding, but the caller n
 
 ### Where the Padding Happens
 
-An input whose storage at its bound is at most 1 MiB is read back, padded on the host and uploaded again, which
-compiles nothing. A larger input is padded on its device by a small compiled program, one for each input shape that
-the session has not padded before.
-[`SessionBuilder::host_padding_byte_limit`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.host_padding_byte_limit)
-moves that limit. Lower it for inputs whose shapes recur, and raise it for inputs whose shapes rarely do. A signal here
-takes at most 32 bytes at its bound, so the session pads every one of them on the host.
+Only the signals of lengths 3, 5, 6 and 7 need padding. The signals of lengths 4 and 8 already fill their buckets. Each
+signal and its mask take at most 32 bytes apiece at the bound, below the default limit of 1 MiB per input for padding on
+the host. If the session can read an input back as one host array and the plugin supports background uploads, Ryft reads
+it back, pads it and uploads it again in the background. This path compiles nothing.
+
+Larger inputs and inputs that cannot use this path are padded on the device. The session caches a padding program for
+each combination of input type and padding amounts. Those compilations do not count as misses of `bucketed`. The session
+builder's
+[`host_padding_byte_limit`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.host_padding_byte_limit) lets you
+adjust the limit. Lower it to avoid repeated transfers for shapes that recur. Raise it to avoid compiling padding
+programs for shapes that rarely recur.
 
 ## Declaring a Bounded Dimension
 
-Bucketing creates dimension variables for you. You can also declare one yourself and compile a function once for every
-extent that its bounds admit. The following program compiles the shared `energy` function for vectors whose extent is a
-variable named `length`, then runs it on four signals:
+Bucketing creates dimension variables for you. You can also declare one yourself. This program uses a variable named
+`length` to compile a single version of `energy` for signals of lengths 1 through 8. It tries four lengths, including
+one outside the bounds.
 
 ```toml
 {{#include ../../generated/dynamic-shapes-bounded.toml}}
@@ -113,7 +118,7 @@ variable named `length`, then runs it on four signals:
 {{#include ../../examples/dynamic_shapes/bounded.rs:main}}
 ```
 
-It prints the following:
+Compare the energies for lengths 3, 5 and 8 with the error for length 9.
 
 ```text
 {{#include ../../examples/dynamic_shapes/bounded_output.txt}}
@@ -138,16 +143,17 @@ is padded to it on every call.
 A bucketed or bounded dimension is dynamic inside the compiled function, which limits what the function can compute
 and where it can run:
 
-- **Means over a dynamic dimension.** Pass `power` instead of `masked_power` to the `bucketed` dispatcher. Its first
-  call then fails while Ryft lowers the function, and the program exits with a `Lowering(UnsupportedOperation { .. })`
-  error whose reason is ``"`reduce` mean over dynamically sized axis 0"``. A mean divides by the runtime extent, which
-  the reduction does not receive. Sum over the dimension and divide by the sum of a mask, as `masked_power` does.
+- **Means over a dynamic dimension.** Change the `bucketed` closure to `|(), (samples, _mask)| Ok(power(samples)?)`. Its
+  first call fails while Ryft lowers the function, and the program exits with a `Lowering(UnsupportedOperation { .. })`
+  error whose reason is ``"`reduce` mean over dynamically sized axis 0"``. Ryft currently computes the divisor for
+  `mean` during lowering, when the number of samples is still unknown. Restore `masked_power`, which computes that
+  divisor at run time by summing the mask.
 - **Axes bucketed separately.** Replace the single `with_axes` call with one call for `(0, 0)` and another for `(1, 0)`.
-  The first call of the `bucketed` dispatcher then fails while Ryft traces the function, with a type error whose
-  message is ``"`mul` input types are not broadcast-compatible"``. Two separate dimensions can have different extents,
-  so Ryft cannot multiply the samples by the mask.
-  [`InputExtentBucketing::every_axis`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.every_axis)
-  also buckets every axis on its own.
+  The first call of the `bucketed` dispatcher then fails while Ryft traces the function, with a type error whose message
+  is ``"`mul` input types are not broadcast-compatible"``. Two separate dimensions can have different extents, so Ryft
+  cannot multiply the samples by the mask. The
+  [`every_axis`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.every_axis) policy also
+  buckets every axis on its own. Group the axes again with one `with_axes` call to restore the shared extent.
 - **One device, array inputs.** Bucketing accepts only array inputs, on a mesh with a single device. A dynamic shape
   needs the Shardy partitioner to be disabled, and Ryft does not do that implicitly for several devices.
 - **Extents computed from data.** Bucketing applies to the extents of inputs that the host sees before the call. An

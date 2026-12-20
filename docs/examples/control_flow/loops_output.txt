@@ -1,6 +1,6 @@
 newton_sqrt(2) = 1.4142157
 gradient = 0.35356596
-batched roots = [1.0, 1.4142157, 3.0]
+batched roots = [1.00000, 1.41422, 8.54401]
 `while` does not support transposition
 bounded gradient = 0.35357
 balances = [110.0, 132.0, 118.799995], final balance = 118.799995

@@ -160,6 +160,12 @@ Each entry names the JAX tool, the Ryft function or type that does its job, what
 
 ### Libraries
 
+- Use `ryft-optimizers` for the role Optax plays in JAX. [`Optimizer`](../api/ryft_optimizers/trait.Optimizer.html)
+  provides `initialize` and `update`. Import [`Optimizable`](../api/ryft_optimizers/trait.Optimizable.html) to call
+  `model.apply_update(update)` and get the next model. Combinators such as
+  [`Chain`](../api/ryft_optimizers/combinators/chain/struct.Chain.html) and
+  [`Masked`](../api/ryft_optimizers/combinators/masking/struct.Masked.html) build an update rule. See
+  [Optimizers](../training/optimizers.md).
 - Orbax is the `checkpoints` feature of `ryft`. [`Context`](../api/ryft_checkpoints/contexts/struct.Context.html) saves
   and loads one structure, and a [`Checkpointer`](../api/ryft_checkpoints/management/struct.Checkpointer.html) adds step
   numbers and retention. A load takes the parameter types of the structure to restore. See
@@ -208,14 +214,21 @@ shows the repeated draw and the fix.
 ### Data Types Follow Rust Types
 
 Ryft needs no counterpart of `jax.config.update("jax_enable_x64", True)`. An array takes its data type from the Rust
-type of its elements, so `f64` elements give `F64`. A Rust number in arithmetic is converted to the data type of the
-array rather than promoted, where JAX would promote an integer array and a Python float to a floating point type:
+type of its elements, so `f64` elements give `F64`. JAX promotes an integer array and a Python float to a floating point
+type. In Ryft, arithmetic with a Rust number first converts the number to the data type of the array. Compare the two
+additions in this reference program.
+
+```toml
+{{#include ../../generated/jax-scalars.toml}}
+```
 
 ```rust
+{{#include ../../examples/jax/scalars.rs:imports}}
+
 {{#include ../../examples/jax/scalars.rs:main}}
 ```
 
-The program prints the following:
+Look at the data type and the first element of each sum.
 
 ```text
 {{#include ../../examples/jax/scalars_output.txt}}
@@ -241,6 +254,6 @@ Programs](../concepts/transforms-and-programs.md#reading-a-program) explains why
 ## Where to Go Next
 
 - [Sharp Edges](../reference/sharp-edges.md) lists the mistakes above and others, each with its symptom and its fix.
-- [Training a Network on XOR](../training/xor.md) uses automatic differentiation to update a model with gradient
-  descent.
+- [Training a Network on XOR](../training/xor.md) puts the differentiation and the optimizer together in one training
+  loop.
 - [Glossary](../reference/glossary.md) defines the terms that this page uses, such as leaf, capture and dispatcher.

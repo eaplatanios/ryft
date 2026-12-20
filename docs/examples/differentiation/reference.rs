@@ -47,6 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Compare both with the exact values, ln(6) and (-1/3, 0, 2/3).
     assert!((value - 6.0f32.ln()).abs() < 1e-6);
     let exact = [-1.0f32 / 3.0, 0.0, 2.0 / 3.0];
+    assert_eq!(gradient.len(), exact.len());
+    assert_eq!(estimate.len(), exact.len());
     for ((gradient, estimate), exact) in
         gradient.iter().zip(&estimate).zip(exact)
     {

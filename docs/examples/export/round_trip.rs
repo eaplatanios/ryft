@@ -40,11 +40,11 @@ fn main() -> Result<(), Error> {
     println!("{}", exported.to_stable_hlo()?);
 
     // Serialize the export to a file outside the project and read it back.
-    let path = std::env::temp_dir()
-        .join(format!("ryft-energy-{}.export", std::process::id()));
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("energy.export");
     std::fs::write(&path, exported.serialize()?)?;
     let bytes = std::fs::read(&path)?;
-    std::fs::remove_file(&path)?;
+    directory.close()?;
     let restored = ExportedFunction::deserialize(&bytes)?;
 
     // Load the restored function, which compiles its module for the mesh.

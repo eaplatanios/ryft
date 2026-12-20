@@ -44,6 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(ProgramError::Type(error)) => println!("rejected: {error}"),
         result => panic!("expected a type error but got {result:?}"),
     }
+
+    // Give the model a single feature. Broadcasting pairs that feature
+    // with every weight, so this call succeeds.
+    let single = (Array::vector(vec![1.0f32])?, Array::scalar(1.0f32)?);
+    let broadcast = squared_error(weights.clone(), single)?;
+    println!("broadcast loss = {:.4?}", broadcast.elements::<f32>()?);
     // ANCHOR_END: error
 
     // ANCHOR: gradient
@@ -61,8 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check the gradient against the formula 2 (w · x - y) x.
     let w = weights.elements::<f32>()?;
     let x = FEATURES[0];
+    let gradient = gradient.elements::<f32>()?;
+    assert_eq!(w.len(), x.len());
+    assert_eq!(gradient.len(), x.len());
     let error = w.iter().zip(x).map(|(w, x)| w * x).sum::<f32>() - TARGETS[0];
-    for (gradient, x) in gradient.elements::<f32>()?.iter().zip(x) {
+    for (gradient, x) in gradient.iter().zip(x) {
         assert!((gradient - 2.0 * error * x).abs() < 1e-5);
     }
 
@@ -80,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("losses = {losses:.4?}");
 
     // Compare with a loop that calls the function once per example.
+    assert_eq!(losses.len(), FEATURES.len());
     for (index, loss) in losses.iter().enumerate() {
         let features = Array::vector(FEATURES[index].to_vec())?;
         let example = (features, Array::scalar(TARGETS[index])?);

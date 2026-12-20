@@ -1,6 +1,7 @@
 // ANCHOR: imports
-use std::fs;
 use std::path::Path;
+use std::process::Command;
+use std::{env, fs};
 
 use ryft::pjrt::protos::OptionValue;
 use ryft::xla::{
@@ -12,14 +13,21 @@ use ryft::{Array, ArrayType, Mul, ProgramError, Reduce};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Set `XLA_FLAGS` before anything initializes XLA. The flag asks XLA to
-    // write every module it compiles to a directory.
-    let root =
-        std::env::temp_dir().join(format!("ryft-{}", std::process::id()));
-    let flags = format!("--xla_dump_to={}", root.join("process").display());
-    // SAFETY: No other thread is running yet, so none reads the environment
-    // while it changes.
-    unsafe { std::env::set_var("XLA_FLAGS", flags) };
+    // Run the example in a child process so XLA sees the dump directory
+    // when it first reads its flags. Keep the directory until the child exits.
+    let Some(root) = env::args_os().nth(1) else {
+        let directory = tempfile::tempdir()?;
+        let dumps = directory.path().join("process");
+        let status = Command::new(env::current_exe()?)
+            .arg(directory.path())
+            .env("XLA_FLAGS", format!("--xla_dump_to={}", dumps.display()))
+            .status()?;
+        directory.close()?;
+        assert!(status.success());
+
+        return Ok(());
+    };
+    let root = Path::new(&root);
 
     // Create a session, which connects this program to the devices that XLA
     // can run on, and compile the function with the defaults of the session.
@@ -51,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         overridden.execute((), samples.clone())?;
     }
+    session.synchronize()?;
     let statistics = session.compilation_cache().statistics();
     println!(
         "compilations = {}, memory hits = {}",
@@ -75,7 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let count = optimized_modules(&root.join(name))?;
         println!("{name}: optimized modules = {count}");
     }
-    fs::remove_dir_all(&root)?;
 
     Ok(())
 }

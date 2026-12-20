@@ -7,10 +7,12 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
-//! Ryft enables `xla` and `checkpoints` by default. Use `ryft::checkpoints` to save and restore training state with
-//! safetensors. With `xla`, you can save and restore device arrays directly. The `object-store` and `zarr` features
-//! enable `checkpoints` and add object storage and Zarr support, respectively. Enable `zstd` to compress Zarr chunks
-//! with Zstandard.
+//! Ryft enables `xla`, `checkpoints` and `optimizers` by default. The `ryft::optimizers` module provides gradient
+//! transformations and optimizers.
+//!
+//! Use `ryft::checkpoints` to save and restore training state with safetensors. With `xla`, you can save and restore
+//! device arrays directly. The `object-store` and `zarr` features enable `checkpoints` and add object storage and Zarr
+//! support, respectively. Enable `zstd` to compress Zarr chunks with Zstandard.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
@@ -33,6 +35,9 @@ pub use ryft_macros::*;
 
 #[cfg(feature = "checkpoints")]
 pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
+
+#[cfg(feature = "optimizers")]
+pub use ryft_optimizers as optimizers;
 
 #[cfg(feature = "ryft-mlir")]
 pub use ryft_mlir as mlir;

@@ -53,37 +53,6 @@ pub trait CheckpointableLoads: private::Loads<Self::Output> {
     type Output;
 }
 
-/// Builds the typed request emitted by [`Checkpointable`](derive@crate::Checkpointable). Resolve all names against
-/// the same generation before the generated code invokes any field handler, just as for tuple requests.
-#[doc(hidden)]
-pub fn derived_loads<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>>(
-    names: &'static [&'static str],
-    load: F,
-) -> impl CheckpointableLoads<Output = T> {
-    /// The inputs captured by a generated restore request.
-    struct Requests<F> {
-        /// Storage keys checked before the first field loads.
-        names: &'static [&'static str],
-
-        /// Reconstructs the fields from the validated checkpoint directory.
-        load: F,
-    }
-
-    impl<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>> CheckpointableLoads for Requests<F> {
-        type Output = T;
-    }
-
-    impl<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>> private::Loads<T> for Requests<F> {
-        fn load_entries(self, path: &CheckpointPath) -> Result<T, CheckpointError> {
-            let directory = load_directory(path, self.names)?;
-            directory.context().validate_not_canceled()?;
-            (self.load)(&directory)
-        }
-    }
-
-    Requests { names, load }
-}
-
 /// A tuple of zero to twelve `(name, inspector)` pairs for [`Context::inspect_checkpointables`]. Each
 /// [`CheckpointableInspector`] chooses the metadata type at its position in the result. Pass `()` to read only the
 /// checkpoint's timestamps, metrics and custom metadata.
@@ -456,6 +425,37 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
     }
 }
 
+/// Builds the typed request emitted by [`Checkpointable`](derive@crate::Checkpointable). Resolve all names against
+/// the same generation before the generated code invokes any field handler, just as for tuple requests.
+#[doc(hidden)]
+pub fn derived_loads<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>>(
+    names: &'static [&'static str],
+    load: F,
+) -> impl CheckpointableLoads<Output = T> {
+    /// The inputs captured by a generated restore request.
+    struct Requests<F> {
+        /// Storage keys checked before the first field loads.
+        names: &'static [&'static str],
+
+        /// Reconstructs the fields from the validated checkpoint directory.
+        load: F,
+    }
+
+    impl<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>> CheckpointableLoads for Requests<F> {
+        type Output = T;
+    }
+
+    impl<T, F: FnOnce(&CheckpointPath) -> Result<T, CheckpointError>> private::Loads<T> for Requests<F> {
+        fn load_entries(self, path: &CheckpointPath) -> Result<T, CheckpointError> {
+            let directory = load_directory(path, self.names)?;
+            directory.context().validate_not_canceled()?;
+            (self.load)(&directory)
+        }
+    }
+
+    Requests { names, load }
+}
+
 /// Restores only `name` from the finalized checkpoint at `path`.
 ///
 /// Choose a [`CheckpointableLoader`] that can read the saved value. The checkpoint metadata must contain the exact
@@ -621,29 +621,6 @@ mod tests {
     };
 
     use super::*;
-
-    #[test]
-    fn test_derived_loads() {
-        let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(root.path().join("step"));
-        let context = Context::new(JsonHandler::default());
-        context.save(&path, &7, &SaveOptions::new()).unwrap();
-
-        // The generated reader must see the selected generation even after an in-place edit.
-        let mut edit = context.begin_edit(&path, &path, "next").unwrap();
-        edit.save("state", context.handler(), &42).unwrap();
-        edit.finalize().unwrap();
-        let request = derived_loads(&["state"], |directory| context.handler().load(&directory.join("state"), ()));
-        assert_eq!(context.load_checkpointables(&path, request), Ok(json!(42)));
-
-        let request = derived_loads::<(), _>(&["state", "missing"], |_| unreachable!());
-        assert!(matches!(context.load_checkpointables(&path, request), Err(CheckpointError::MissingCheckpoint { .. })));
-
-        let request = derived_loads::<(), _>(&["state"], |_| unreachable!());
-        let path = path.with_context(&Default::default());
-        assert_eq!(path.context().cancel(), Cancellation::Requested);
-        assert_eq!(private::Loads::load_entries(request, &path), Err(CheckpointError::Canceled));
-    }
 
     #[test]
     fn test_context_load() {
@@ -1157,6 +1134,29 @@ mod tests {
             }),
         );
         assert_eq!(filesystem.take_reads(), Vec::new());
+    }
+
+    #[test]
+    fn test_derived_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(root.path().join("step"));
+        let context = Context::new(JsonHandler::default());
+        context.save(&path, &7, &SaveOptions::new()).unwrap();
+
+        // The generated reader must see the selected generation even after an in-place edit.
+        let mut edit = context.begin_edit(&path, &path, "next").unwrap();
+        edit.save("state", context.handler(), &42).unwrap();
+        edit.finalize().unwrap();
+        let request = derived_loads(&["state"], |directory| context.handler().load(&directory.join("state"), ()));
+        assert_eq!(context.load_checkpointables(&path, request), Ok(json!(42)));
+
+        let request = derived_loads::<(), _>(&["state", "missing"], |_| unreachable!());
+        assert!(matches!(context.load_checkpointables(&path, request), Err(CheckpointError::MissingCheckpoint { .. })));
+
+        let request = derived_loads::<(), _>(&["state"], |_| unreachable!());
+        let path = path.with_context(&Default::default());
+        assert_eq!(path.context().cancel(), Cancellation::Requested);
+        assert_eq!(private::Loads::load_entries(request, &path), Err(CheckpointError::Canceled));
     }
 
     #[test]

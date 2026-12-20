@@ -889,9 +889,9 @@ pub const DOT_OPERATION_NAME: &str = "dot";
 /// applies both roundings but still accumulates at `f32` or `f64`, whereas a backend may round intermediate sums at the
 /// accumulation type, decompose the inputs, or use `TensorFloat-32`. The `BF16_BF16_BF16` and `BF16_BF16_F32` presets
 /// also round the inputs that are stored as `f32` to `bf16`, which the eager kernel does like XLA does on GPUs. XLA's
-/// CPU backend ignores the algorithm of every contraction over more than one pair of elements, so it keeps such inputs
-/// as they are stored. The eager kernel keeps the `f32` inputs of the presets that decompose them or use
-/// `TensorFloat-32` as they are.
+/// CPU compiler rounds them only for small contractions (e.g., not for a product of two `8 × 8` matrices), so the XLA
+/// backend converts them explicitly for a CPU target. The eager kernel keeps the `f32` inputs of the presets that
+/// decompose them or use `TensorFloat-32` as they are.
 ///
 /// A dot is bilinear, so for `y = dot(a, b)`, forward mode differentiation computes `ẏ = dot(ȧ, b) + dot(a, ḃ)`.
 /// Transposition accepts exactly one linear input and contracts the output cotangent `ȳ` with the other, known input

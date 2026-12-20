@@ -5,8 +5,8 @@ _cuTile_, Ryft's compiler from a verified kernel to a CUDA binary (a _cubin_). I
 without the compiler, runs it and compares the result with the host interpreter. It assumes you have read The Kernel
 Language and know what a verified definition is.
 
-The three programs need different machines. For this guide, the first one ran on an Apple silicon Mac and the other two
-ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1).
+The three programs have different prerequisites. For this guide, the first one ran on an Apple silicon Mac and the other
+two ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1).
 
 | Program                        | What it needs                                           | Checked for this guide |
 |--------------------------------|---------------------------------------------------------|------------------------|
@@ -122,13 +122,14 @@ the key invalidates saved manifests when the toolkit or Ryft's lowering changes.
 
 ## Loading and Running a Precompiled Kernel
 
-The third program runs on a machine with the GPU but without the compiler. It reads the two files that the second
-program wrote, restores the kernel and launches it. It needs Linux, a GPU of compute capability 12.1 and the CUDA 13
-PJRT plugin, which the `cuda-13` feature selects. Both programs use paths relative to the working directory, so run the
-third program in the directory where the second one wrote `square_samples.json` and `square_samples.cubin`, or copy
-the two files there. For this guide it ran by hand on the DGX Spark with the CUDA 13 PJRT plugin and the CUDA 13.4
-runtime libraries, in the directory of the second program. The automated check of this guide runs every program in a
-directory of its own, where the files are missing, so it cannot run this one.
+The third program restores and launches the kernel without invoking a compiler. It needs Linux, a GPU of compute
+capability 12.1 and the CUDA 13 PJRT plugin, which the `cuda-13` feature selects. Run it manually. The guide checker
+creates a separate directory for each program, so the files from the compilation step would be missing.
+
+After the second program succeeds, keep `square_samples.json` and `square_samples.cubin` together. Replace the
+dependency entry and `src/main.rs` with the versions below. Use `cargo run` in the directory containing the two files.
+On another machine, copy both files from your trusted build into the new project directory first. The guide run used the
+same directory on the DGX Spark with the CUDA 13 PJRT plugin and the CUDA 13.4 runtime libraries.
 
 ```toml
 {{#include ../../generated/cuda-cutile-restore.toml}}
@@ -161,19 +162,21 @@ a trustworthy producer, because a digest detects corruption but authenticates no
 
 [`CuTileBinding`](../api/ryft_cuda/kernels/cutile/execution/struct.CuTileBinding.html) loads the cubin with the CUDA
 driver and launches it on device buffers that it borrows from XLA. Ryft cannot inspect the native code, so
-`CuTileBinding::new` is `unsafe`, and the `SAFETY` comment in the program states why each obligation holds:
+`CuTileBinding::new` is `unsafe`. Check each assumption in the program's `SAFETY` comment before adapting the example.
 
-- The image implements the verified kernel, including its argument order and alignment. The program compiled the cubin
-  itself and `from_manifest` matched it against the same definition.
+- The image implements the verified kernel, including its argument order and alignment. You compiled the cubin from this
+  definition with the preceding program. `from_manifest` checked it against the same definition.
 - Every access stays in bounds and every output element is written. The verifier proved both for this definition.
 - The CUDA PJRT client uses the device's primary context, and nothing resets that context or captures its streams while
   the binding exists. This program runs nothing else on the device.
-- No code deletes, donates or changes the input buffer while it is bound. The program gives the input to the binding and
-  never touches it again.
+- The program moves the input into the binding. No other code deletes, donates or mutates the buffer or changes its
+  external reference count while the binding holds it.
 
 `new` checks what it can before loading the cubin. It requires a dense, unsharded input on one CUDA device and compares
 the cubin's architecture with the device's compute capability. `submit` launches the kernel on a private stream and
-`r#await` waits for it. `shutdown` releases the binding and reports cleanup errors that dropping it would hide.
+`r#await` waits for it. The output retains its own storage, so you can release the binding before copying the squares to
+the host. Calling `shutdown` returns cleanup errors directly. If you let the binding drop, the destructor records any
+failures for [`Error::take_cleanup_errors`](../api/ryft_cuda/errors/enum.Error.html#method.take_cleanup_errors).
 
 `CuTileBinding` runs one standalone kernel between XLA programs. To use a cuTile kernel inside a traced program, bind
 the compiler to the compilation with `KernelCompilerBinding` and `CuTileCustomCallAdapter`, as
@@ -184,10 +187,19 @@ artifact from another producer in an XLA program, see the
 
 ## Further Examples
 
+To compare the interpreter and cuTile on a different kernel, run the following command from the root of a Ryft checkout
+with the CUDA 13 plugin prerequisites and `RYFT_CUTILE_TILEIRAS` set as above. This is a manual step because the Cargo
+target requires only `cutile` to build, while execution also needs the plugin feature. The example computes `2 * x + y`
+for eight pairs and checks every element on the GPU against the host result.
+
+```sh
+cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
+```
+
 - The [`ryft-cuda` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) packages a PTX
   kernel as a `CudaKernelArtifact` on any host and explains the launcher, CUDA graphs and the cuTile portable subset.
-- The [cuTile example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/cutile.rs) runs a
-  kernel in the host interpreter and with cuTile on an NVIDIA GPU and compares the results.
+- The [cuTile example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/cutile.rs) shows how
+  to stage the kernel call in an XLA program.
 - [Triton](triton.md) and [Mosaic GPU](mosaic-gpu.md) compile the same kernel with the other two GPU compilers.
 - [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) measures cuTile schedules and saves the
   compiled kernel as a bundle that a later process loads through XLA.

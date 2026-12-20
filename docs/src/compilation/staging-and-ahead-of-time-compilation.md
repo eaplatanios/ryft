@@ -1,10 +1,10 @@
 # Staging and Ahead-of-Time Compilation
 
 [Just-In-Time Compilation](just-in-time-compilation.md) lets the dispatcher of `jit` decide when to trace, lower and
-compile a function. This chapter makes each of those phases a call of its own. You will stage a function into a
-program and read it, compile it before any input array exists, execute it and wait for the whole call to complete,
-and then see a `jit` dispatcher reuse the executable that was compiled ahead of time. The chapter assumes that you
-have read the previous one. It applies to the XLA backend only.
+compile a function. Here you will trace a function and read the resulting program, then lower and compile it in one call
+before any input array exists. You will execute it, wait for the whole call to complete and see a `jit` dispatcher reuse
+the executable that you compiled ahead of time. This chapter assumes that you have read the previous one. It applies to
+the XLA backend only.
 
 ## Example
 
@@ -33,13 +33,12 @@ a signal:
 
 ## How the Entry Points Divide the Work
 
-Every compiled function goes through the four phases of
-[What Happens on a Miss](just-in-time-compilation.md#what-happens-on-a-miss): tracing the Rust function into a
-program, lowering the program to StableHLO, compilation into an executable, which the session first looks for in its
-compilation cache, and execution of that executable on arrays. The entry points differ in which of these phases each
-call performs:
+Follow the four phases of [What Happens on a Miss](just-in-time-compilation.md#what-happens-on-a-miss) through the
+example. Tracing turns the Rust function into a program. Lowering translates it to StableHLO. A compilation request asks
+the session for an executable, which it first looks for in its cache. Execution runs that executable on arrays. Choose
+where to do each part by choosing the entry point.
 
-| Call | Tracing | Lowering | Compilation | Execution |
+| Call | Tracing | Lowering | Compilation request | Execution |
 |---|---|---|---|---|
 | `StagedFunction::stage` and `stage` | yes | | | |
 | `session.compile_staged_function` | | yes | yes | |
@@ -87,11 +86,16 @@ it can still be called inside other functions and transformed. Its
 
 ### Execution and Completion
 
-[`execute_async`](../api/ryft_xla/compilation/functions/struct.ExecutableFunction.html#method.execute_async) submits
-the call and returns an [`Execution`](../api/ryft/struct.Execution.html) right away, while the device may still be
-computing. `execution.r#await()` waits until every device of the call has finished and every input it read was ready,
-and reports a failure of the call before it returns the outputs. The `r#` prefix is needed because `await` is a Rust
-keyword. Dropping an `Execution` does not cancel the call.
+[`execute_async`](../api/ryft_xla/compilation/functions/struct.ExecutableFunction.html#method.execute_async) submits the
+call and returns an [`Execution`](../api/ryft/struct.Execution.html) while the device may still be computing. It can
+still wait for transfers of bounded dynamic arrays. If the function reads a `DataType::Zero` input whose buffer Ryft
+omitted from the executable, Ryft waits for its producer before submission. There is no buffer through which PJRT could
+enforce that dependency.
+
+`execution.r#await()` waits for every device in the call and for the producers of the inputs the executable reads. It
+reports any failure before returning the outputs. To check the work that produced an unused input, call
+`block_until_ready()` on that array directly. The `r#` prefix is needed because `await` is a Rust keyword. Dropping an
+`Execution` does not cancel the call.
 
 `execute` returns the output arrays without such a handle, and their values may still be pending. Use
 `execute_async` when you need to know that the whole call completed (e.g., before reusing storage that the call
@@ -116,8 +120,9 @@ lowering for the same input type and device found the executable that `compile_s
 Reuse depends on the lowered program and the compilation options, not on which entry point or which Rust closure
 produced them, as [Reuse in One Process](compilation-cache.md#reuse-in-one-process) explains.
 
-To check this, change the dispatcher's input to `vec![1.0f32, 2.0, 2.0, 0.0]`. Its lowering is now for `f32[4]`,
-XLA compiles a second executable and the assertion fails with `left: 2` and `right: 1`.
+To check this, change the dispatcher's input to `vec![1.0f32, 2.0, 2.0, 0.0]`. Its lowering is now for `f32[4]`, XLA
+compiles a second executable and the assertion fails with `left: 2` and `right: 1`. Remove the last zero to reuse the
+executable for three samples again.
 
 ## Choosing an Entry Point
 

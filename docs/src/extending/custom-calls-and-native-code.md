@@ -12,8 +12,8 @@ only.
 
 ## Example
 
-The only dependency is `ryft` with its `xla` feature. The handler is an `unsafe extern "C"` Rust function, so the
-program needs no C compiler and no other crate:
+The only dependency is `ryft` with its `xla` feature. The handler is an `unsafe extern "C"` Rust function, so you can
+write the whole example in `src/main.rs`.
 
 ```toml
 {{#include ../../generated/custom-calls-native-handler.toml}}
@@ -29,7 +29,8 @@ program needs no C compiler and no other crate:
 {{#include ../../examples/custom_calls/native.rs:main}}
 ```
 
-On the CPU, `cargo run` prints the following:
+The CPU output of `cargo run` shows three outcomes. The first call returns 13. The handler rejects the second input, and
+the last call fails before reaching the handler because the new session lacks the provider.
 
 ```text
 {{#include ../../examples/custom_calls/native_output.txt}}
@@ -57,11 +58,11 @@ XLA calls a handler with a pointer to a call frame, which describes the inputs, 
 execution stage. The handler returns a null pointer on success and an XLA error otherwise. The
 [XLA FFI documentation](https://openxla.org/xla/custom_call) defines this contract.
 [`FfiHandler::dispatch`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiHandler.html#method.dispatch) handles its
-mechanics. It answers the metadata query that XLA sends when the handler is registered, where `FfiTypeId::UNKNOWN`
-declares that the handler keeps no state. For every other invocation, it calls the closure with a safe
-[`FfiCallFrame`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiCallFrame.html), turns an `FfiError` into an
-error that XLA owns, and turns a panic into `FfiError::Internal` so that it does not unwind into XLA. The closure
-selects the stages it handles. `energy_handler` computes in the execution stage only.
+mechanics. It answers metadata queries, where `FfiTypeId::UNKNOWN` declares that the handler keeps no state. For a
+regular invocation with a valid frame and error API, it calls the closure with a safe
+[`FfiCallFrame`](../api/ryft_pjrt/extensions/ffi/handlers/struct.FfiCallFrame.html). It turns an `FfiError` into an
+error that XLA owns and catches a panic unwinding out of the closure as `FfiError::Internal`. The closure selects the
+stages it handles. `energy_handler` computes in the execution stage only.
 
 ### Trust and Memory Safety
 
@@ -83,11 +84,19 @@ A handler that finishes its work later, such as a GPU kernel on a stream, must t
 keep everything it uses alive until then. [`FfiFuture`](../api/ryft_pjrt/extensions/ffi/futures/struct.FfiFuture.html)
 represents such work. The CUDA integration below launches on the stream of the invocation instead.
 
-Registration is global to the process.
-[`Client::register_ffi_handler`](../api/ryft_pjrt/clients/struct.Client.html#method.register_ffi_handler) adds the
-handler to the registry of the PJRT plugin, and every program in every session of that process that names the target
-reaches it. A temporary variation of the example confirmed this with a custom call that had no runtime requirement,
-in a session without the provider. Before the provider ran, the call failed with the following message:
+Keep the handler independent of the session that launched it. An opaque registered handler must never reenter Ryft
+dispatch or wait on a barrier. For example, calling `session.synchronize()` inside `native_energy` could wait for the
+very call that needs the handler to return. Compute from the buffers in the handler, return to XLA and wait in the
+caller. See [Effects and Completion](../api/ryft_xla/sessions/struct.Session.html#effects-and-completion).
+
+### Which Programs Can Call a Handler
+
+[`Client::register_ffi_handler`](../api/ryft_pjrt/clients/struct.Client.html#method.register_ffi_handler) registers the
+target name for a platform in the PJRT plugin. Other sessions in the same process using that plugin and platform can
+reach the handler. Registering `guide.energy` for the CPU does not register it for CUDA.
+
+In a variation of the example, a second CPU session had no provider and called `guide.energy` with no runtime
+requirement. Before the first session ran the provider, the second session reported the missing handler.
 
 ```text
 No FFI handler registered for guide.energy on a platform Host (canonical host)
@@ -100,12 +109,17 @@ process runs.
 
 ### Errors from the Handler
 
-A handler error fails the call. `native_energy` returns `FfiError::invalid_argument` for a sample that is not finite,
-and `custom_call` returns an error with the same message, `sample 1 is not finite`. The descriptor checks report a
-call declared with the wrong types in the same way. In a variation that declared an `f64` output,
-`validate_type_and_shape` failed the call with `output buffer differs from its declared element type or shape`. A
-panic in the closure becomes an error that starts with `FFI handler panicked`, according to the source of `dispatch`.
-This guide did not run that case.
+The second signal has a `NaN` at index 1. The handler returns `FfiError::invalid_argument` with the message
+`sample 1 is not finite`. In the CPU run, `custom_call` returned that error directly. The call can also return a
+pending output. In that case, [`block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready)
+waits for execution and reports the failure. The program checks for the same message in either case. The first call
+already waits for its output when it copies the energy to the host.
+
+To try a different error, change the declared output in `CustomCallOperation::new` from `DataType::F32` to
+`DataType::F64`. Now even the first call fails. In our run `validate_type_and_shape` reported
+`output buffer differs from its declared element type or shape`. Restore `DataType::F32` to run the rest of the
+example. An unwinding panic in the closure would produce an error starting with `FFI handler panicked`, according to
+the source of `dispatch`. This guide did not run that case.
 
 ### The Runtime Provider
 
@@ -121,9 +135,10 @@ checks the ABI version and the platform before it registers the handler. A varia
 with ``runtime extension `guide.energy` does not support ABI version 2``. A failed initialization may be retried, so
 registration must be safe to repeat. XLA accepts a second registration of the same handler.
 
-A session without a provider for the requirement fails the call before any native code runs, as the last line of the
-output shows. The returned extension can also check the devices of each execution in `validate` and attach data for
-the handler in `prepare`. `EnergyRuntime` keeps no state and uses both defaults.
+A session without a provider for the requirement rejects the call before it can submit the work to the device. The
+last line of the output shows this failure even though the first session has already registered the handler. The
+returned extension can also check the devices of each execution in `validate` and attach data for the handler in
+`prepare`. `EnergyRuntime` keeps no state and uses both defaults.
 
 ### Following the CUDA Integration
 
@@ -166,13 +181,13 @@ runs during a launch or that cleanup.
 
 ## Further Examples
 
-- The tests of
-  [`ryft-xla/src/sessions/runtimes.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs)
-  write providers whose extensions pass state to a handler through `prepare` and user data.
-- The tests of
-  [`ryft-xla/src/operations/custom_call.rs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/operations/custom_call.rs)
-  read attributes in a handler.
+- The tests of [`ryft-xla/src/sessions/runtimes.rs`][runtime-tests] write providers whose extensions pass state to a
+  handler through `prepare` and user data.
+- The tests of [`ryft-xla/src/operations/custom_call.rs`][call-tests] read attributes in a handler.
 - [Lowering Rules and Runtime Extensions](lowering-rules-and-runtime-extensions.md) changes the StableHLO of an
   operation when no native code is needed.
 - [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) calls compiled kernels, whose bindings supply
   their runtime providers.
+
+[runtime-tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs
+[call-tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/operations/custom_call.rs

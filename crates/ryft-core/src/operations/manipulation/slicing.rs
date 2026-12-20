@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::iter::once;
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
@@ -4471,9 +4472,7 @@ fn infer_dynamic_slice_output_type(
         }
     }
 
-    let mut input_types = vec![&output_type];
-    input_types.extend(indices);
-    ArrayType::check_matching_manual_variation(operation_name, &input_types)?;
+    ArrayType::validate_matching_manual_variation(operation_name, once(&output_type).chain(indices))?;
     Ok(output_type)
 }
 

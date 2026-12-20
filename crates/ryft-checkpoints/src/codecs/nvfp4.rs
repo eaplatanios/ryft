@@ -27,11 +27,9 @@
 //! # }
 //! ```
 
-use std::sync::LazyLock;
-
 use ryft_core::{f4e2m1fn, f8e4m3fn};
 
-use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
+use crate::codecs::{CodecError, E2M1_VALUES, E4M3_MAXIMUM, E4M3_VALUES};
 
 /// Number of values that share one block scale in the `NVFP4` format.
 pub const NVFP4_BLOCK_SIZE: usize = 16;
@@ -261,10 +259,6 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
 
     Ok(values)
 }
-
-/// Maps all 16 `F4E2M1FN` codes to their `f32` values, including both signs of zero.
-static E2M1_VALUES: LazyLock<[f32; 16]> =
-    LazyLock::new(|| std::array::from_fn(|code| f4e2m1fn::from_bits(code as u8).unwrap().to_f32()));
 
 #[cfg(test)]
 mod tests {

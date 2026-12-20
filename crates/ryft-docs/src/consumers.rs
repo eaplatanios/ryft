@@ -1,15 +1,16 @@
-//! Running cases as downstream consumers, and the `check host`, `check xla-cpu`, `check install`, `assemble` and
-//! `sync` commands.
+//! Checks programs that readers copy from the guide and package READMEs, and example targets in the workspace.
 //!
-//! Each built case becomes a fresh binary project with an empty `[workspace]` and only the advertised dependencies,
-//! pointed at this checkout by path. Cargo unifies features within one build, so only such a project shows that the
-//! advertised entries suffice.
+//! Cargo unifies features within a build. To check that the advertised dependencies suffice, `check host` and
+//! `check xla-cpu` build each consumer in a fresh binary or library project with an empty `[workspace]`. Its Ryft
+//! dependencies point at this checkout by path. Cargo example targets build in the workspace with the features that
+//! their manifests require.
 //!
-//! `check install` writes the same projects with the dependency entries that the guide displays, which name the public
-//! repository at the commit of `HEAD`. It therefore follows the path of a reader who pastes a recipe, including the
-//! download of the sources and of the native archive that the path dependencies of the other checks never exercise.
+//! `check install` runs the guide's recipes with the displayed Git dependencies pinned to `HEAD`. Cargo fetches that
+//! commit from the public repository. Both checkout and install builds can download a native archive for XLA.
+//! `assemble` writes projects without building them, and `sync` updates the static copies of programs in READMEs.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,7 +21,7 @@ use crate::inventory::{
     Case, Check, EXAMPLE_PACKAGE, Group, Inventory, WORKSPACE_CODE_WIDTH, example_required_features,
 };
 use crate::markdown::columns;
-use crate::process::{COMMAND_TIMEOUT, Measurement, run, tail};
+use crate::process::{Measurement, run, tail};
 use crate::{Error, Metadata, Options, Repository, normalize_line_endings, remove_tree};
 
 /// Packages that a reference consumer must never pull in, because they build or load the native XLA stack.
@@ -40,43 +41,30 @@ enum Source<'o> {
     Revision(&'o str),
 }
 
-/// Runs `check host` or `check xla-cpu`, which validates the inventory, builds, runs and compares every selected case
-/// of `group` and runs the group's doctests.
+/// Runs `check host` or `check xla-cpu` to validate the inventory and check the selected cases of `group`. Checking the
+/// full group also runs its doctests.
 ///
-/// With `--run-environment-required`, the selected `environment-required` cases are built and run like `run` cases,
-/// for a machine that provides what they need. Such a case states no expected output, so its output is printed.
+/// With `--run-environment-required`, the runner executes the selected `environment-required` programs and prints their
+/// output. A manual case needs a separate launch. A library can only be type-checked.
 pub(crate) fn check_group(repository: &Repository, options: &Options, group: Group) -> Result<(), Error> {
     /// The `--report` contents of `check host` and `check xla-cpu`.
     #[derive(Serialize)]
     struct GroupReport<'o> {
         group: &'o str,
+        counts: CaseCounts,
         commands: Vec<Measurement>,
     }
 
     let inventory = Inventory::load(repository)?;
+    let checks = select_checks(&inventory, options.cases(), group, options.run_environment_required())?;
     validate_inventory(repository, options, &inventory)?;
     let work = options.work_directory(repository)?;
     let mut measurements = Vec::new();
-    for case in inventory.select(options.cases())? {
-        if case.group() != Some(group) {
-            continue;
-        }
-        match case.check() {
-            Check::Run
-            | Check::CheckOnly
-            | Check::ExpectedFailure { .. }
-            | Check::EnvironmentRequired { type_check: true, .. } => {
-                validate_case(repository, options, &inventory, case, &work, &mut measurements)?;
-            }
-            Check::EnvironmentRequired { .. } if options.run_environment_required() => {
-                validate_case(repository, options, &inventory, case, &work, &mut measurements)?;
-            }
-            Check::EnvironmentRequired { environment, type_check: false } => {
-                println!("  --  {} untested: needs {environment} (not built)", case.identifier());
-            }
-            Check::Excerpt { .. } | Check::Pending { .. } => {}
-        }
+    for &(case, action) in &checks {
+        validate_case(repository, options, &inventory, case, action, &work, &mut measurements)?;
     }
+    let counts = CaseCounts::new(&checks);
+    counts.print(group);
 
     // Doctests are package checks and not cases, so selecting a case skips them.
     if options.cases().is_empty() {
@@ -103,7 +91,7 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
             println!("  ok  doctests of {}", doctest.package());
         }
     }
-    options.write_report(&GroupReport { group: group.name(), commands: measurements })
+    options.write_report(&GroupReport { group: group.name(), counts, commands: measurements })
 }
 
 /// Runs `check install`, which builds and runs the `run` cases of `group` that a published chapter shows, from projects
@@ -119,9 +107,13 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
         group: &'o str,
         commit: &'o str,
         cases: Vec<&'o str>,
+        counts: CaseCounts,
         commands: Vec<Measurement>,
     }
 
+    let inventory = Inventory::load(repository)?;
+    let publication = Publication::load(repository, true)?;
+    let recipes = select_recipes(&inventory, options.cases(), group, publication.published())?;
     let revision = repository.revision()?;
     if repository.is_dirty()? && !options.allow_dirty() {
         return Err(Error::check(format!(
@@ -130,18 +122,11 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
              status` lists, or pass `--allow-dirty`",
         )));
     }
-    let inventory = Inventory::load(repository)?;
-    let publication = Publication::load(repository, true)?;
     let work = options.work_directory(repository)?;
     let target = work.join("target").join(format!("install-{}", group.name()));
     let mut measurements = Vec::new();
     let mut cases = Vec::new();
-    for case in inventory.select(options.cases())? {
-        let published = case.shown_in().iter().any(|chapter| publication.published().contains(chapter));
-        let is_recipe = matches!(case.check(), Check::Run) && case.dependencies().is_some() && published;
-        if case.group() != Some(group) || !is_recipe {
-            continue;
-        }
+    for case in recipes {
         let identifier = case.identifier();
         let project = materialize(&inventory, case, Source::Revision(revision), &work.join("install"))?;
         let mut cargo = |arguments: &[&str], label: &str| -> Result<(i32, String, String), Error> {
@@ -171,14 +156,16 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
         println!("  ok  {identifier} (run with the displayed dependency entries)");
         cases.push(identifier);
     }
-    if cases.is_empty() {
-        return Err(Error::check(format!(
-            "no selected `run` case of group `{}` is shown in a published chapter, so nothing was installed",
-            group.name(),
-        )));
-    }
+    let counts = CaseCounts { selected: cases.len(), run: cases.len(), ..Default::default() };
+    counts.print(group);
     println!("  ok  {} recipes of group `{}` install from commit {revision}", cases.len(), group.name());
-    options.write_report(&InstallReport { group: group.name(), commit: revision, cases, commands: measurements })
+    options.write_report(&InstallReport {
+        group: group.name(),
+        commit: revision,
+        cases,
+        counts,
+        commands: measurements,
+    })
 }
 
 /// Writes the consumer project of every selected case that has a dependency set, without building it.
@@ -209,6 +196,116 @@ pub(crate) fn sync(repository: &Repository) -> Result<(), Error> {
     Ok(())
 }
 
+/// What this invocation does with a case given its requirements and the command's options.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Action {
+    Run,
+    TypeCheck,
+    ExpectedFailure,
+    Skip,
+}
+
+/// The selected cases by outcome. Each case counts once, even when it takes several Cargo commands to check it.
+#[derive(Default, Serialize)]
+struct CaseCounts {
+    selected: usize,
+    run: usize,
+    type_checked: usize,
+    expected_failures: usize,
+    skipped: usize,
+}
+
+impl CaseCounts {
+    /// Counts the outcomes once all selected checks have succeeded.
+    fn new(checks: &[(&Case, Action)]) -> Self {
+        let mut counts = Self { selected: checks.len(), ..Default::default() };
+        for (_, action) in checks {
+            match action {
+                Action::Run => counts.run += 1,
+                Action::TypeCheck => counts.type_checked += 1,
+                Action::ExpectedFailure => counts.expected_failures += 1,
+                Action::Skip => counts.skipped += 1,
+            }
+        }
+        counts
+    }
+
+    /// Prints the same counts as the group's JSON report.
+    fn print(&self, group: Group) {
+        println!(
+            "  --  `{}` cases: {} selected, {} run, {} type-checked, {} expected failures, {} skipped",
+            group.name(),
+            self.selected,
+            self.run,
+            self.type_checked,
+            self.expected_failures,
+            self.skipped,
+        );
+    }
+}
+
+/// Resolves the whole selection before starting any program. A manual case can still be type-checked if the case's
+/// dependencies are portable, but the runner cannot supply its arguments, runtime features or files.
+fn select_checks<'o>(
+    inventory: &'o Inventory,
+    selected: &[String],
+    group: Group,
+    run_environment_required: bool,
+) -> Result<Vec<(&'o Case, Action)>, Error> {
+    let mut checks = Vec::new();
+    for case in inventory.select_group(selected, group)? {
+        let action = match case.check() {
+            Check::Run => Action::Run,
+            Check::CheckOnly => Action::TypeCheck,
+            Check::ExpectedFailure { .. } => Action::ExpectedFailure,
+            Check::EnvironmentRequired { environment, manual: true, .. } if run_environment_required => {
+                return Err(Error::check(format!(
+                    "case `{}` requires a manual launch. It needs {environment}. Omit `--run-environment-required` \
+                     to perform the regular check",
+                    case.identifier(),
+                )));
+            }
+            Check::EnvironmentRequired { .. } if run_environment_required && !case.library() => Action::Run,
+            Check::EnvironmentRequired { type_check, .. } if *type_check || run_environment_required => {
+                Action::TypeCheck
+            }
+            Check::EnvironmentRequired { .. } | Check::Excerpt { .. } | Check::Pending { .. } => Action::Skip,
+        };
+        checks.push((case, action));
+    }
+    Ok(checks)
+}
+
+/// Selects the runnable recipes that a published chapter shows with their dependency entries. An explicitly named case
+/// outside this set must fail even when the command also names an eligible recipe.
+fn select_recipes<'o>(
+    inventory: &'o Inventory,
+    selected: &[String],
+    group: Group,
+    published: &[String],
+) -> Result<Vec<&'o Case>, Error> {
+    let mut recipes = Vec::new();
+    for case in inventory.select_group(selected, group)? {
+        let shown = case.shown_in().iter().any(|chapter| published.contains(chapter));
+        if matches!(case.check(), Check::Run) && case.dependencies().is_some() && shown {
+            recipes.push(case);
+        } else if !selected.is_empty() {
+            return Err(Error::check(format!(
+                "case `{}` cannot be installed because `check install` requires a `run` case with dependency entries \
+                 in a published chapter",
+                case.identifier(),
+            )));
+        }
+    }
+    if recipes.is_empty() {
+        return Err(Error::check(format!(
+            "no selected `run` case of group `{}` is shown in a published chapter, so nothing was installed",
+            group.name(),
+        )));
+    }
+    Ok(recipes)
+}
+
 /// Runs the validations of the inventory that need no build, which cover include directives, region use, README
 /// coverage and copies, owners, doctest packages, example targets when they are required, and pending cases. It prints
 /// every excerpt and every pending case with its reason.
@@ -236,7 +333,7 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
         *counts.entry(case.check().name()).or_insert(0) += 1;
     }
     let counts = counts.into_iter().map(|(check, count)| format!("{count} {check}")).collect::<Vec<_>>();
-    println!("  --  {} cases by check: {}", inventory.cases().len(), counts.join(", "));
+    println!("  --  {} inventory cases across all groups: {}", inventory.cases().len(), counts.join(", "));
     let pending = inventory.pending();
     if options.reject_pending() && !pending.is_empty() {
         let identifiers = pending.iter().map(|case| case.identifier()).collect::<Vec<_>>().join(", ");
@@ -259,7 +356,11 @@ fn materialize(inventory: &Inventory, case: &Case, source: Source, projects: &Pa
     let dependencies = match source {
         Source::Checkout(metadata) => {
             inventory.dependency_entries(case, |package| match metadata.package(package) {
-                Some(package) => Ok(vec![format!("path = \"{}\"", package.directory().display())]),
+                Some(package) => {
+                    // TOML strings need quoting even when a backslash is just a Windows path separator.
+                    let path = toml::Value::String(package.directory().display().to_string());
+                    Ok(vec![format!("path = {path}")])
+                }
                 None => {
                     Err(Error::check(format!("case `{}`: `{package}` is not a workspace package", case.identifier())))
                 }
@@ -300,7 +401,7 @@ fn workspace_target(work: &Path, group: Group) -> PathBuf {
 /// Requires that the program of `case` in `project` is formatted with the workspace rustfmt settings at the width of
 /// its code blocks, and that no line exceeds that width, including lines of comments and string literals. The program
 /// of a case with a `rustfmt-exemption` must fail rustfmt instead, so that the exemption does not outlive the defect.
-fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Result<(), Error> {
+fn validate_format(repository: &Repository, options: &Options, case: &Case, project: &Path) -> Result<(), Error> {
     let width = case.code_width();
     let mut command = Command::new("rustfmt");
     command
@@ -312,7 +413,7 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
     }
     command.arg(project.join("src").join(source_file(case)));
     repository.apply_toolchain(&mut command)?;
-    let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, None)?;
+    let (code, stdout, stderr) = run(&mut command, options.timeout(), None)?;
     if let Some(reason) = case.rustfmt_exemption() {
         if code == 0 {
             return Err(Error::check(format!(
@@ -343,7 +444,7 @@ fn validate_format(repository: &Repository, case: &Case, project: &Path) -> Resu
     Ok(())
 }
 
-/// Builds one case and checks its result as its check requires.
+/// Performs the selected action for one case, reporting skipped programs before any build or formatting step.
 ///
 /// A case with a dependency set builds as a downstream consumer in its own project, with its own lockfile, and its
 /// program must be formatted and free of compiler diagnostics. A case with an `[[example]]` target of `ryft` builds
@@ -355,10 +456,21 @@ fn validate_case(
     options: &Options,
     inventory: &Inventory,
     case: &Case,
+    action: Action,
     work: &Path,
     measurements: &mut Vec<Measurement>,
 ) -> Result<(), Error> {
     let identifier = case.identifier();
+    let command = match action {
+        Action::Run | Action::ExpectedFailure => "run",
+        Action::TypeCheck => "check",
+        Action::Skip => {
+            if let Check::EnvironmentRequired { environment, .. } = case.check() {
+                println!("  --  {identifier} untested: needs {environment} (not built)");
+            }
+            return Ok(());
+        }
+    };
     let group = case.group().unwrap();
     let example = case.example_target();
     let features = match example {
@@ -375,7 +487,7 @@ fn validate_case(
     } else {
         let source = Source::Checkout(repository.metadata()?);
         let project = materialize(inventory, case, source, &work.join("consumers"))?;
-        validate_format(repository, case, &project)?;
+        validate_format(repository, options, case, &project)?;
 
         // Cases in one group share compiled dependencies. The two groups have different native inputs.
         (project, work.join("target").join(group.name()))
@@ -417,32 +529,31 @@ fn validate_case(
         }
     }
 
-    // A library has nothing to run, so `--run-environment-required` still only type-checks it.
-    let runs_in_environment = options.run_environment_required()
-        && matches!(case.check(), Check::EnvironmentRequired { .. })
-        && !case.library();
-    let action = if matches!(case.check(), Check::Run | Check::ExpectedFailure { .. }) || runs_in_environment {
-        "run"
-    } else {
-        "check"
-    };
-    let mut arguments = [&[action], selection.as_slice()].concat();
+    let mut arguments = [&[command], selection.as_slice()].concat();
     if let Some(example) = example {
         arguments.extend(["--example", example]);
     }
     arguments.push("--quiet");
-    let (code, stdout, stderr) = cargo(&arguments, action)?;
+    let (code, stdout, stderr) = cargo(&arguments, command)?;
     if let Check::ExpectedFailure { expected_error, passes_with } = case.check() {
         validate_expected_failure(identifier, code, &stderr, expected_error)?;
-        println!("  ok  {identifier} (fails as expected with `{expected_error}`, passes with `{passes_with}`)");
+        println!("  ok  {identifier} (fails as expected with `{expected_error}`, companion case `{passes_with}`)");
         return Ok(());
     }
+
+    // A program can report measurements on standard error, or print progress before a failure.
+    let environment_run = action == Action::Run && matches!(case.check(), Check::EnvironmentRequired { .. });
+    if environment_run {
+        write_environment_output(identifier, &stdout, &stderr, io::stdout().lock(), io::stderr().lock())
+            .map_err(|error| Error::check(format!("case `{identifier}`: could not print the output: {error}")))?;
+    }
     if code != 0 {
-        return Err(Error::check(format!(
-            "case `{identifier}`: `cargo {}` failed with exit code {code}:\n{}",
-            arguments.join(" "),
-            tail(&stderr),
-        )));
+        let mut message = format!("case `{identifier}`: `cargo {}` failed with exit code {code}", arguments.join(" "));
+        if !environment_run {
+            message.push_str(":\n");
+            message.push_str(tail(&stderr));
+        }
+        return Err(Error::check(message));
     }
 
     // Compiler diagnostics fail a consumer program only. An example target builds under the workspace lints, which this
@@ -458,16 +569,33 @@ fn validate_case(
     }
     validate_output(repository, case, &stdout)?;
     let target_text = example.map(|example| format!(" example {example}")).unwrap_or_default();
-    if runs_in_environment {
+    if environment_run {
         println!("  ok  {identifier} (run{target_text} on this machine, which must provide what the case needs)");
-        println!("        output:");
-        for line in stdout.lines() {
-            println!("        {line}");
-        }
     } else if let Check::EnvironmentRequired { environment, .. } = case.check() {
         println!("  --  {identifier} untested: needs {environment} (type-checked{target_text})");
     } else {
-        println!("  ok  {identifier} ({action}{target_text})");
+        println!("  ok  {identifier} ({command}{target_text})");
+    }
+    Ok(())
+}
+
+/// Prints each captured stream on its original channel. Label the blocks separately because the captures do not
+/// preserve the order of writes across the two pipes.
+fn write_environment_output(
+    identifier: &str,
+    stdout: &str,
+    stderr: &str,
+    mut output: impl Write,
+    mut errors: impl Write,
+) -> io::Result<()> {
+    let streams: [(&str, &str, &mut dyn Write); 2] = [("stdout", stdout, &mut output), ("stderr", stderr, &mut errors)];
+    for (name, text, writer) in streams {
+        if !text.is_empty() {
+            writeln!(writer, "  --  {identifier} {name}:")?;
+            for line in text.lines() {
+                writeln!(writer, "        {line}")?;
+            }
+        }
     }
     Ok(())
 }
@@ -571,7 +699,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use crate::inventory::tests::repository;
+    use crate::inventory::tests::{message, repository};
     use crate::tests::{metadata, package};
 
     use super::*;
@@ -634,6 +762,130 @@ expected-output = \"output.txt\"
     ];
 
     #[test]
+    fn test_case_counts_new() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let checks = select_checks(&inventory, &[], Group::Host, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(CaseCounts::new(&checks)).unwrap(),
+            json!({ "selected": 3, "run": 2, "type_checked": 1, "expected_failures": 0, "skipped": 0 }),
+        );
+    }
+
+    #[test]
+    fn test_select_checks() {
+        let cases = format!(
+            r#"{CASES}
+[[cases]]
+id = "device"
+markdown = {{ path = "README.md", heading = "Program", index = 1 }}
+dependencies = "reference"
+group = "host"
+check = "environment-required"
+environment = "a GPU"
+type-check = false
+
+[[cases]]
+id = "device-library"
+markdown = {{ path = "README.md", heading = "Library", index = 1 }}
+dependencies = "reference"
+group = "host"
+check = "environment-required"
+environment = "a GPU"
+type-check = false
+library = true
+
+[[cases]]
+id = "broken"
+markdown = {{ path = "README.md", heading = "Program", index = 1 }}
+dependencies = "reference"
+group = "host"
+check = "expected-failure"
+expected-error = "E0308"
+passes-with = "program"
+"#,
+        );
+        let (_directory, repository) = repository(&[("docs/examples/cases.toml", &cases), FILES[1], FILES[2]]);
+        let inventory = Inventory::load(&repository).unwrap();
+
+        // Both device cases are skipped on the host. Expected failures are a separate outcome.
+        let checks = select_checks(&inventory, &[], Group::Host, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(CaseCounts::new(&checks)).unwrap(),
+            json!({ "selected": 6, "run": 2, "type_checked": 1, "expected_failures": 1, "skipped": 2 }),
+        );
+
+        // An explicit device run still only type-checks libraries.
+        let selected = ["device".to_string(), "device-library".to_string()];
+        let checks = select_checks(&inventory, &selected, Group::Host, true).unwrap();
+        assert_eq!(checks[0].1, Action::Run);
+        assert_eq!(checks[1].1, Action::TypeCheck);
+        assert_eq!(
+            serde_json::to_value(CaseCounts::new(&checks)).unwrap(),
+            json!({ "selected": 2, "run": 1, "type_checked": 1, "expected_failures": 0, "skipped": 0 }),
+        );
+    }
+
+    #[test]
+    fn test_select_checks_manual() {
+        let cases = format!(
+            r#"{CASES}
+[[cases]]
+id = "manual"
+markdown = {{ path = "README.md", heading = "Program", index = 1 }}
+dependencies = "reference"
+group = "host"
+check = "environment-required"
+environment = "two arguments"
+manual = true
+"#,
+        );
+        let (_directory, repository) = repository(&[("docs/examples/cases.toml", &cases), FILES[1], FILES[2]]);
+        let inventory = Inventory::load(&repository).unwrap();
+        let selected = ["program".to_string(), "manual".to_string()];
+        let checks = select_checks(&inventory, &selected, Group::Host, false).unwrap();
+        assert_eq!(checks[1].1, Action::TypeCheck);
+        assert_eq!(
+            message(select_checks(&inventory, &selected, Group::Host, true)),
+            "case `manual` requires a manual launch. It needs two arguments. Omit `--run-environment-required` to \
+             perform the regular check",
+        );
+    }
+
+    #[test]
+    fn test_select_recipes() {
+        let cases = format!("{CASES}shown-in = [\"chapter.md\"]\n");
+        let (_directory, repository) = repository(&[
+            ("docs/examples/cases.toml", &cases),
+            FILES[1],
+            FILES[2],
+            ("docs/src/SUMMARY.md", "[Chapter](chapter.md)\n"),
+            ("docs/src/chapter.md", "# Chapter\n"),
+        ]);
+        let inventory = Inventory::load(&repository).unwrap();
+        let published = ["chapter.md".to_string()];
+        let recipes = select_recipes(&inventory, &[], Group::Host, &published).unwrap();
+        assert_eq!(recipes.len(), 1);
+        assert_eq!(recipes[0].identifier(), "output-file");
+        assert_eq!(
+            message(select_recipes(&inventory, &[], Group::Host, &[])),
+            "no selected `run` case of group `host` is shown in a published chapter, so nothing was installed",
+        );
+
+        // A README-only program cannot be installed even when the same selection names a published recipe.
+        let selected = ["output-file".to_string(), "program".to_string()];
+        assert_eq!(
+            message(select_recipes(&inventory, &selected, Group::Host, &published)),
+            "case `program` cannot be installed because `check install` requires a `run` case with dependency entries \
+             in a published chapter",
+        );
+        assert_eq!(
+            message(select_recipes(&inventory, &["output-file".to_string()], Group::XlaCpu, &published)),
+            "case `output-file` belongs to group `host` and cannot be selected for `xla-cpu`",
+        );
+    }
+
+    #[test]
     fn test_materialize() {
         let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
@@ -669,6 +921,25 @@ expected-output = \"output.txt\"
             materialize(&inventory, program, Source::Checkout(&metadata(Vec::new())), work.path()),
             Err(Error::Check { message }) if message == "case `program`: `ryft` is not a workspace package",
         ));
+    }
+
+    #[test]
+    fn test_materialize_checkout_paths() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let program = &inventory.cases()[0];
+        let work = tempdir().unwrap();
+
+        // Parse the generated TOML to check that both Windows separators and quotes survive verbatim.
+        for directory in [r"C:\Users\O'Brien\ryft\crates\ryft", r#"/work/"guide"/crates/ryft"#] {
+            let mut record = package("ryft", json!({}), json!([]));
+            record["manifest_path"] = json!(Path::new(directory).join("Cargo.toml"));
+            let workspace = metadata(vec![record]);
+            let project = materialize(&inventory, program, Source::Checkout(&workspace), work.path()).unwrap();
+            let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+            let manifest = toml::from_str::<toml::Table>(&manifest).unwrap();
+            assert_eq!(manifest["dependencies"]["ryft"]["path"].as_str(), Some(directory));
+        }
     }
 
     #[test]
@@ -718,6 +989,22 @@ expected-output = \"output.txt\"
 
     // `validate_format` and `validate_case` run `rustfmt` and `cargo` with the repository toolchain, so `check host`
     // covers them instead of a unit test.
+
+    #[test]
+    fn test_write_environment_output() {
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        write_environment_output("bundle", "squares\n", "median\nbest", &mut output, &mut errors).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "  --  bundle stdout:\n        squares\n");
+        assert_eq!(String::from_utf8(errors).unwrap(), "  --  bundle stderr:\n        median\n        best\n");
+
+        // A program can report timings without printing a result on standard output.
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        write_environment_output("timing", "", "elapsed\n", &mut output, &mut errors).unwrap();
+        assert!(output.is_empty());
+        assert_eq!(String::from_utf8(errors).unwrap(), "  --  timing stderr:\n        elapsed\n");
+    }
 
     #[test]
     fn test_validate_output() {

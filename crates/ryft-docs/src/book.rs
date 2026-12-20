@@ -20,7 +20,7 @@ use crate::api::add_reference;
 use crate::html::{CodeBlock, Page};
 use crate::inventory::{Check, Inventory, chapters, contains_lines, dedent, dedent_includes};
 use crate::markdown::{PLACEHOLDER, columns, publication_summary};
-use crate::process::{COMMAND_TIMEOUT, Measurement, directory_bytes, run};
+use crate::process::{Measurement, directory_bytes, run};
 use crate::{
     Error, Options, Repository, copy_tree, files_under, first_difference, group_digits, normalize,
     normalize_line_endings, percent_decode, remove_tree, write_json,
@@ -71,7 +71,7 @@ pub(crate) fn validate_tools(options: &Options) -> Result<(), Error> {
     for (name, version) in PINNED_TOOLS {
         let mut command = Command::new(tool(options, name)?);
         command.arg("--version");
-        let (code, stdout, _) = run(&mut command, COMMAND_TIMEOUT, None)?;
+        let (code, stdout, _) = run(&mut command, options.timeout(), None)?;
         let reported = match stdout.split_whitespace().last() {
             Some(reported) if code == 0 => reported.trim_start_matches('v').to_string(),
             _ => "unknown".to_string(),
@@ -355,7 +355,7 @@ fn build_book(
         .map_err(|error| Error::check(format!("cannot extend `PATH` with the tools directory: {error}")))?;
     let mut command = Command::new(tool(options, "mdbook")?);
     command.arg("build").arg(&stage).arg("--dest-dir").arg(&destination).env("PATH", path);
-    let (code, stdout, stderr) = run(&mut command, COMMAND_TIMEOUT, Some((measurements, "mdbook build")))?;
+    let (code, stdout, stderr) = run(&mut command, options.timeout(), Some((measurements, "mdbook build")))?;
     let log = format!("{stdout}{stderr}");
     if code != 0 {
         return Err(Error::check(format!("`mdbook build` failed:\n{log}")));

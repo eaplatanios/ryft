@@ -16,5 +16,5 @@ module {
 }
 
 optimized format = HloWithConfig
-optimized program calls ryft.print = true
-optimized program calls ryft.assert = true
+optimized bytes contain ryft.print = true
+optimized bytes contain ryft.assert = true

@@ -77,7 +77,7 @@ use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Broadcastable,
-    DataType, Sharding, ShardingDimension,
+    DataType, ShardingDimension,
 };
 use crate::contexts::{Context, Domain, StagingContext};
 use crate::differentiation::{DifferentiableType, DifferentiationDual, ElementwiseDerivativeAlignment};
@@ -112,6 +112,86 @@ impl<T: Type> SelectOperation<T> {
     }
 }
 
+impl SelectOperation<ArrayType> {
+    /// Broadcasts the condition and both branches, promoting only the branch data types. Selection commutes with a
+    /// pending reduction when all shards make the same choice, so the branches must agree on their reduction state and
+    /// the condition must be invariant over those axes. The condition may carry reduced axes but no pending reductions.
+    fn infer_output_type(
+        &self,
+        condition: &ArrayType,
+        on_true: &ArrayType,
+        on_false: &ArrayType,
+    ) -> Result<ArrayType, TypeError> {
+        if !condition.data_type().is_boolean() {
+            return Err(TypeError::invalid(format!(
+                "`{}` condition data type `{}` is not `{}`",
+                SELECT_OPERATION_NAME,
+                condition.data_type(),
+                DataType::Boolean,
+            )));
+        }
+
+        let unreduced = on_true.unreduced_axes();
+        let reduced = on_true.reduced_axes();
+        if on_false.unreduced_axes() != unreduced || on_false.reduced_axes() != reduced {
+            return Err(TypeError::invalid(format!(
+                "`{SELECT_OPERATION_NAME}` branches must carry identical reduction state",
+            )));
+        }
+
+        let unreduced_kind = on_true.unreduced_kind();
+        if on_false.unreduced_kind() != unreduced_kind {
+            return Err(TypeError::invalid(format!(
+                "`{}` branches must be unreduced with the same kind but got `{}` and `{}`",
+                SELECT_OPERATION_NAME,
+                unreduced_kind,
+                on_false.unreduced_kind(),
+            )));
+        }
+
+        if let Some(sharding) = condition.sharding() {
+            if !sharding.unreduced_axes().is_empty() {
+                return Err(TypeError::invalid(format!(
+                    "`{SELECT_OPERATION_NAME}` condition must not carry unreduced state",
+                )));
+            }
+
+            for axis in unreduced.union(reduced) {
+                if sharding.varying_manual_axes().contains(axis)
+                    || sharding
+                        .dimensions()
+                        .iter()
+                        .any(|dimension| matches!(dimension, ShardingDimension::Sharded(axes) if axes.contains(axis)))
+                {
+                    return Err(TypeError::invalid(format!(
+                        "`{SELECT_OPERATION_NAME}` condition must be invariant over the branches' reduction axes",
+                    )));
+                }
+            }
+        }
+
+        // Broadcast shapes and placement over descriptors without pending reductions, retagging the condition with a
+        // branch data type so that it does not take part in promotion, and then restore the shared branch reduction
+        // state on the output. These descriptors only drive inference and no runtime value is retagged.
+        let condition = condition.without_reduction_axes().with_data_type(on_true.data_type());
+        let mut output_type = self.infer_elementwise_broadcast_type(&[
+            condition,
+            on_true.without_reduction_axes(),
+            on_false.without_reduction_axes(),
+        ])?;
+        if let Some(sharding) = output_type.sharding().cloned() {
+            let sharding = sharding
+                .with_unreduced_axes(unreduced)
+                .and_then(|sharding| sharding.with_unreduced_kind(unreduced_kind))
+                .and_then(|sharding| sharding.with_reduced_axes(reduced))
+                .map_err(|error| TypeError::invalid(error.to_string()))?;
+            output_type = output_type.with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))?;
+        }
+
+        Ok(output_type)
+    }
+}
+
 impl<T: Type> Default for SelectOperation<T> {
     #[inline]
     fn default() -> Self {
@@ -136,7 +216,6 @@ impl Operation for SelectOperation<DataType> {
         SELECT_OPERATION_NAME
     }
 
-    #[inline]
     fn infer_output_types(
         &self,
         input_types: &[DataType],
@@ -177,91 +256,17 @@ impl Operation for SelectOperation<ArrayType> {
     }
 }
 
-// `select` broadcasts the shapes and placements of its three inputs like any other elementwise operation, but its type
-// inference differs in two ways. First, the Boolean condition is a mask rather than a value, and so only the two branch
-// data types are promoted into the output data type. Second, selection commutes with a pending reduction only when
-// every shard selects the same way. The branches must therefore carry identical reduction state, which the output
-// inherits, while the condition must neither be unreduced nor vary over any of the branches' reduction axes. An
-// already-reduced condition is an ordinary Boolean value and is accepted. Implementing `ElementwiseOperation` also
-// gives `select` the standard elementwise batching rule through the corresponding blanket `BatchableOperation`
-// implementation.
+// Selection uses the standard elementwise batching rule even though only the branches participate in promotion.
 impl ElementwiseOperation for SelectOperation<ArrayType> {
     #[inline]
     fn input_count(&self) -> usize {
         3
     }
 
+    #[inline]
     fn infer_output_types(&self, input_types: &[ArrayType]) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("input", input_types, 3, TypeError);
-        let (condition, on_true, on_false) = (&input_types[0], &input_types[1], &input_types[2]);
-        if !condition.data_type().is_boolean() {
-            return Err(TypeError::invalid(format!(
-                "`{}` condition data type `{}` is not `{}`",
-                SELECT_OPERATION_NAME,
-                condition.data_type(),
-                DataType::Boolean,
-            )));
-        }
-
-        let unreduced = on_true.sharding().map(Sharding::unreduced_axes).cloned().unwrap_or_default();
-        let reduced = on_true.sharding().map(Sharding::reduced_axes).cloned().unwrap_or_default();
-        if on_false.sharding().map(Sharding::unreduced_axes).cloned().unwrap_or_default() != unreduced
-            || on_false.sharding().map(Sharding::reduced_axes).cloned().unwrap_or_default() != reduced
-        {
-            return Err(TypeError::invalid(format!(
-                "`{SELECT_OPERATION_NAME}` branches must carry identical reduction state",
-            )));
-        }
-
-        let unreduced_kind = on_true.unreduced_kind();
-        if on_false.unreduced_kind() != unreduced_kind {
-            return Err(TypeError::invalid(format!(
-                "`{}` branches must be unreduced with the same kind but got `{}` and `{}`",
-                SELECT_OPERATION_NAME,
-                unreduced_kind,
-                on_false.unreduced_kind(),
-            )));
-        }
-
-        if let Some(sharding) = condition.sharding() {
-            if !sharding.unreduced_axes().is_empty() {
-                return Err(TypeError::invalid(format!(
-                    "`{SELECT_OPERATION_NAME}` condition must not carry unreduced state",
-                )));
-            }
-
-            for axis in unreduced.union(&reduced) {
-                if sharding.varying_manual_axes().contains(axis)
-                    || sharding
-                        .dimensions()
-                        .iter()
-                        .any(|dimension| matches!(dimension, ShardingDimension::Sharded(axes) if axes.contains(axis)))
-                {
-                    return Err(TypeError::invalid(format!(
-                        "`{SELECT_OPERATION_NAME}` condition must be invariant over the branches' reduction axes",
-                    )));
-                }
-            }
-        }
-
-        // Broadcast shapes and placement over descriptors without pending reductions, retagging the condition with a
-        // branch data type so that it does not take part in promotion, and then restore the shared branch reduction
-        // state on the output. These descriptors only drive inference and no runtime value is retagged.
-        let condition = condition.without_reduction_axes().with_data_type(on_true.data_type());
-        let mut output_type = self.infer_elementwise_broadcast_type(&[
-            condition,
-            on_true.without_reduction_axes(),
-            on_false.without_reduction_axes(),
-        ])?;
-        if let Some(sharding) = output_type.sharding().cloned() {
-            let sharding = sharding
-                .with_unreduced_axes(unreduced)
-                .and_then(|sharding| sharding.with_unreduced_kind(unreduced_kind))
-                .and_then(|sharding| sharding.with_reduced_axes(reduced))
-                .map_err(|error| TypeError::invalid(error.to_string()))?;
-            output_type = output_type.with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))?;
-        }
-        Ok(vec![output_type])
+        Ok(vec![self.infer_output_type(&input_types[0], &input_types[1], &input_types[2])?])
     }
 }
 
@@ -475,11 +480,8 @@ pub trait Select<T = <Self as Capability>::Universe>: Capability + Sized {
 
 impl Select for Array {
     fn select(&self, on_true: &Self, on_false: &Self) -> Result<Self, ProgramError> {
-        let output_type = ElementwiseOperation::infer_output_types(
-            &SelectOperation::<ArrayType>::new(),
-            &[self.r#type().into_owned(), on_true.r#type().into_owned(), on_false.r#type().into_owned()],
-        )?
-        .remove(0);
+        let output_type =
+            SelectOperation::new().infer_output_type(&self.r#type(), &on_true.r#type(), &on_false.r#type())?;
 
         // Only a branch whose element data type differs from the output data type is converted, so an equal-typed
         // branch is read from its original storage and layout. Every input is addressed through its own physical
@@ -488,49 +490,54 @@ impl Select for Array {
         let on_true = on_true.promoted_to(output_data_type)?;
         let on_false = on_false.promoted_to(output_data_type)?;
 
-        let output_shape = output_type.static_shape().unwrap();
-        let condition_shape = self.r#type().static_shape().unwrap();
-        let on_true_shape = on_true.r#type().static_shape().unwrap();
-        let on_false_shape = on_false.r#type().static_shape().unwrap();
-        let output_strides = output_shape.row_major_strides();
-        let condition_strides = condition_shape.row_major_strides();
-        let on_true_strides = on_true_shape.row_major_strides();
-        let on_false_strides = on_false_shape.row_major_strides();
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         let condition_addressing = ArrayAddressing::new(self.r#type().into_owned())?;
         let on_true_addressing = ArrayAddressing::new(on_true.r#type().into_owned())?;
         let on_false_addressing = ArrayAddressing::new(on_false.r#type().into_owned())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
-        for output_index in 0..output_addressing.element_count() {
-            let condition_index = Self::broadcast_index(
-                output_index,
-                &output_shape,
-                &output_strides,
-                &condition_shape,
-                &condition_strides,
-            );
-            let condition_range = condition_addressing.byte_range_for_flat_index(condition_index);
-            let (source, source_range) = if self.storage_bytes()[condition_range.start] != 0 {
-                let source_index = Self::broadcast_index(
-                    output_index,
-                    &output_shape,
-                    &output_strides,
-                    &on_true_shape,
-                    &on_true_strides,
-                );
-                (on_true.storage_bytes(), on_true_addressing.byte_range_for_flat_index(source_index))
-            } else {
-                let source_index = Self::broadcast_index(
-                    output_index,
-                    &output_shape,
-                    &output_strides,
-                    &on_false_shape,
-                    &on_false_strides,
-                );
-                (on_false.storage_bytes(), on_false_addressing.byte_range_for_flat_index(source_index))
-            };
+        let mut output_bytes = output_addressing.allocate_storage()?;
+        let condition = |index| self.storage_bytes()[condition_addressing.byte_range_for_flat_index(index).start] != 0;
+        let mut copy_element = |output_index, source: &Array, addressing: &ArrayAddressing, source_index| {
             let output_range = output_addressing.byte_range_for_flat_index(output_index);
-            output_bytes[output_range].copy_from_slice(&source[source_range]);
+            let source_range = addressing.byte_range_for_flat_index(source_index);
+            output_bytes[output_range].copy_from_slice(&source.storage_bytes()[source_range]);
+        };
+
+        // Equal shapes share logical indices even when the condition and branches have different layouts.
+        if self.r#type().shape() == on_true.r#type().shape() && self.r#type().shape() == on_false.r#type().shape() {
+            for index in 0..output_addressing.element_count() {
+                if condition(index) {
+                    copy_element(index, &on_true, &on_true_addressing, index);
+                } else {
+                    copy_element(index, &on_false, &on_false_addressing, index);
+                }
+            }
+        } else {
+            let output_shape = output_type.static_shape().unwrap();
+            let condition_shape = self.r#type().static_shape().unwrap();
+            let on_true_shape = on_true.r#type().static_shape().unwrap();
+            let on_false_shape = on_false.r#type().static_shape().unwrap();
+            let output_strides = output_shape.row_major_strides();
+            let condition_strides = condition_shape.row_major_strides();
+            let on_true_strides = on_true_shape.row_major_strides();
+            let on_false_strides = on_false_shape.row_major_strides();
+            for output_index in 0..output_addressing.element_count() {
+                let condition_index = Self::broadcast_index(
+                    output_index,
+                    &output_shape,
+                    &output_strides,
+                    &condition_shape,
+                    &condition_strides,
+                );
+
+                let (source, addressing, shape, strides) = if condition(condition_index) {
+                    (&on_true, &on_true_addressing, &on_true_shape, &on_true_strides)
+                } else {
+                    (&on_false, &on_false_addressing, &on_false_shape, &on_false_strides)
+                };
+
+                let source_index = Self::broadcast_index(output_index, &output_shape, &output_strides, shape, strides);
+                copy_element(output_index, source, addressing, source_index);
+            }
         }
 
         Ok(Self::new_unchecked(output_type, Arc::new(output_bytes)))
@@ -571,7 +578,7 @@ mod tests {
 
     use crate::arrays::{
         Dimension, DimensionBounds, DimensionType, DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis,
-        MeshAxisType, Shape, StridedLayout, UnreducedKind, i4,
+        MeshAxisType, Shape, Sharding, StridedLayout, UnreducedKind, i4,
     };
     use crate::contexts::EagerContext;
     use crate::differentiation::{
@@ -905,6 +912,10 @@ mod tests {
         assert_eq!(output.r#type().as_ref(), &branch_type);
         assert_eq!(output.elements::<u8>(), Ok(vec![1, 2, 13, 14]));
         assert_eq!(output.storage_bytes(), [1, 13, 2, 14]);
+
+        // Equal shapes still require branch promotion and independent addressing when the layouts differ.
+        let dense = Array::matrix(2, 2, vec![101u16, 102, 103, 104]).unwrap();
+        assert_eq!(condition.select(&on_true, &dense), Ok(Array::matrix(2, 2, vec![1u16, 2, 103, 104]).unwrap()));
     }
 
     #[test]

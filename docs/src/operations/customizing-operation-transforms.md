@@ -1,16 +1,54 @@
 # Customizing Operation Transforms
 
-[Adding a New Operation](adding-a-new-operation.md) defined `hypotenuse`, which computes $h=\sqrt{a^2+b^2}$ without
-overflowing, and ended with a forward mode call that did not compile because `hypotenuse` had no rule for it. This page
-adds four rules to the same operation, one for each transform that a family can select: forward mode differentiation,
-transposition, partial evaluation and batching. It checks every transformed result against `composed_hypotenuse`, the
-composition of built-in operations from that page, including a derivative with a structural zero. It assumes that you
-have read that page, [Differentiation](../differentiation/differentiation.md) and [Batching](../batching/batching.md).
+[Adding a New Operation](adding-a-new-operation.md) used Rust's `hypot` to compute $h=\sqrt{a^2+b^2}$ even when squaring
+$a$ would overflow. Asking Ryft for the directional derivative of that operation failed at compile time. To fix it, tell
+Ryft how to differentiate `hypotenuse` and how to evaluate it when only some inputs are known.
+
+The example also adds transposition and batching rules. It compares the results with `composed_hypotenuse`, the
+composition of built-in operations from the previous chapter, on inputs where that composition is accurate. This chapter
+assumes you have read that chapter, [Differentiation](../differentiation/differentiation.md) and
+[Batching](../batching/batching.md).
 
 ## Example
 
-The program has the dependency entries of [Adding a New Operation](adding-a-new-operation.md) and reuses its
-`HypotenuseOperation` and `composed_hypotenuse` unchanged. It begins with these imports:
+Start with the complete program or follow the excerpts below. The program reuses `HypotenuseOperation`, its
+implementations and the two functions `hypotenuse` and `composed_hypotenuse` from [Adding a New
+Operation](adding-a-new-operation.md).
+
+<details>
+<summary>Complete Reference Program with All Four Rules</summary>
+
+```toml
+{{#include ../../generated/operations-hypotenuse-rules.toml}}
+```
+
+```rust
+{{#include ../../examples/custom_operations/rules.rs:imports}}
+{{#include ../../examples/custom_operations/hypotenuse.rs:imports}}
+{{#include ../../examples/custom_operations/transforms.rs:imports}}
+
+{{#include ../../examples/custom_operations/hypotenuse.rs:operation}}
+
+{{#include ../../examples/custom_operations/composition.rs:composed}}
+
+{{#include ../../examples/custom_operations/rules.rs:family}}
+
+{{#include ../../examples/custom_operations/rules.rs:jvp}}
+
+{{#include ../../examples/custom_operations/rules.rs:transpose}}
+
+{{#include ../../examples/custom_operations/rules.rs:partial_evaluation}}
+
+{{#include ../../examples/custom_operations/rules.rs:batching}}
+
+{{#include ../../examples/custom_operations/transforms.rs:close}}
+
+{{#include ../../examples/custom_operations/transforms.rs:main}}
+```
+
+</details>
+
+The new family and its rules need these imports.
 
 ```rust
 {{#include ../../examples/custom_operations/rules.rs:imports}}
@@ -18,14 +56,15 @@ The program has the dependency entries of [Adding a New Operation](adding-a-new-
 {{#include ../../examples/custom_operations/transforms.rs:imports}}
 ```
 
-Its family selects all four transforms and contains the built-in operations that the rules of its members record:
+The family selects all four transforms and contains the built-in operations that the rules of its members record.
 
 ```rust
 {{#include ../../examples/custom_operations/rules.rs:family}}
 ```
 
-The four rules follow in the sections below. `main` runs each transform on `hypotenuse` and on the composition, and
-compares the two with `assert_close`:
+The four rules appear under [How the Rules Work](#how-the-rules-work). The `main` function compares each transformed
+result with the corresponding result for the composition. The helper `assert_close` checks the shapes and compares each
+pair of elements up to rounding.
 
 ```rust
 {{#include ../../examples/custom_operations/transforms.rs:close}}
@@ -35,13 +74,12 @@ compares the two with `assert_close`:
 {{#include ../../examples/custom_operations/transforms.rs:main}}
 ```
 
-The program prints:
+The first three lines show the derivatives. Why does reverse mode succeed when transposing `hypotenuse` directly gives
+an error on the next line? Look for the operations that act on the tangents in the [forward mode rule](#forward-mode).
 
 ```text
 {{#include ../../examples/custom_operations/transforms_output.txt}}
 ```
-
-Every assertion passes, so each transformed `hypotenuse` agrees with the transformed composition up to rounding.
 
 ## How the Rules Work
 
@@ -51,13 +89,13 @@ Every assertion passes, so each transformed `hypotenuse` agrees with the transfo
 transform to the operation of its active variant. Each member must therefore have each rule, and the rules of the
 built-in members record further operations. The forward mode rule of a reduction needs division and comparison, for
 example, and the transposition of a broadcast is a sum reduction. The family has to contain each operation that some
-rule records, and the compiler names a missing one as a missing conversion, such as ``the trait bound
-`ExtendedOperation<ryft::Array>: From<ConcatenateOperation<ArrayType>>` is not satisfied``. The variants of this family
-were found by adding what those messages named until the program compiled.
+rule records, and the compiler names a missing one as a missing conversion, such as
+``the trait bound `ExtendedOperation<ryft::Array>: From<ConcatenateOperation<ArrayType>>` is not satisfied``. The
+variants of this family were found by adding what those messages named until the program compiled.
 
-Copy the family as it stands and add your operation as the last variant. Each of the 23 built-in variants was confirmed
-necessary: removing any one of them makes the program fail to compile. The notes of each such error name a rule that
-needs the variant, and the variants fall into these groups:
+When adapting this example, start with the same built-in variants and replace the final variant with your operation.
+This program needs all 23 built-in variants. Removing any one of them makes the program fail to compile. The notes in
+the compiler error name a rule that needs the missing variant.
 
 | Variants | Needed by |
 |---|---|
@@ -81,12 +119,15 @@ Reverse mode also asks the family which inputs are references through
 
 ### Forward Mode
 
-Forward mode computes the derivative of a function along one direction of its inputs, called the _tangent_. For
-$h=\sqrt{a^2+b^2}$ and input tangents $\dot{a}$ and $\dot{b}$, the output tangent is
+Forward mode computes the derivative of a function along a direction given by the input _tangents_. For
+$h=\sqrt{a^2+b^2}$ with $h>0$ and input tangents $\dot{a}$ and $\dot{b}$, the output tangent is
 
 $$ \dot{h} = \frac{a \dot{a} + b \dot{b}}{h}. $$
 
-[`DifferentiableOperation`](../api/ryft/trait.DifferentiableOperation.html) carries this rule:
+At $(0,0)$ there is no derivative. For example, varying $a$ alone gives $|a|$, whose left and right slopes at zero
+differ. With ordinary tangent values the rule below divides zero by zero there and produces NaN.
+
+[`DifferentiableOperation`](../api/ryft/trait.DifferentiableOperation.html) implements the formula for nonzero lengths.
 
 ```rust
 {{#include ../../examples/custom_operations/rules.rs:jvp}}
@@ -99,16 +140,22 @@ tangent with the `Mul`, `Add` and `Div` capabilities, which is why the family co
 into the context where the tangent is computed. For the direction $(1,1)$ the program prints $(a+b)/h$, 1.4 and
 1.3076923, the values of the composition.
 
+A finite primal does not guarantee a finite tangent. Suppose $a=b=\dot{a}=\dot{b}=10^{20}$ in `F32`. Both the length and
+the exact tangent are about $1.414\times10^{20}$, but each product in the numerator is $10^{40}$ and overflows. For
+inputs of this scale, compute $(a/h)\dot{a}+(b/h)\dot{b}$ to keep those intermediate values in range.
+
 ### Structural Zeros
 
-A tangent that is known to be zero is a _structural zero_, `MaybeZero::Zero`, which holds only the type of the tangent.
-[Custom Derivatives](../differentiation/custom-derivatives.md#structural-zeros) explains where they come from.
-[`MaybeZero`](../api/ryft/enum.MaybeZero.html) lets a rule skip the work that a zero would make. When the program
-differentiates with respect to `left` only and passes `right` as a capture, the tangent of `right` is a structural zero.
-The rule skips it, so the tangent is $a\dot{a}/h$ without a multiplication by zero, and the program prints $3/5=0.6$ and
-$5/13\approx0.3846$. When every input tangent is a structural zero, the rule computes nothing and returns a structural
-zero of the output type, which it gets from
-[`DifferentiableType::tangent`](../api/ryft/trait.DifferentiableType.html#tymethod.tangent).
+A tangent known to be zero is a _structural zero_, `MaybeZero::Zero`, which holds only the type of the tangent. [Custom
+Derivatives](../differentiation/custom-derivatives.md#structural-zeros) explains where these zeros come from.
+
+When the program differentiates with respect to `left` alone, it passes `right` as a capture. The tangent of `right` is
+a structural zero. Matching on [`MaybeZero`](../api/ryft/enum.MaybeZero.html) lets the rule skip the product $b\dot{b}$
+and the addition. The remaining term $a\dot{a}/h$ gives $3/5=0.6$ and $5/13\approx0.3846$.
+
+Even when both tangents are structural zeros, Ryft still computes the primal length. The rule needs no tangent
+arithmetic in that case. It returns a structural zero whose type comes from
+[`DifferentiableType::tangent`](../api/ryft/trait.DifferentiableType.html#tymethod.tangent) on the primal output type.
 
 ### Reverse Mode and Transposition
 
@@ -157,13 +204,15 @@ every batch item. [`BatchableOperation`](../api/ryft/trait.BatchableOperation.ht
 {{#include ../../examples/custom_operations/rules.rs:batching}}
 ```
 
-`hypotenuse` is elementwise, so it computes every batch item at once when its inputs agree on the batch axis. When no
-input has a batch axis, the rule computes the output once and marks it replicated. Otherwise it takes the axis of the
-first batched input, and `match_axis` moves the batch axis of each input to that position and broadcasts a replicated
-input to the batch size, which is why the rule needs the `Broadcast` and `Transpose` capabilities. The program batches
-the rows of $[[3,5],[6,10]]$ against the shared `right` $[4,12]$ and prints 5, 13, $\sqrt{52}\approx7.2111$ and
-$\sqrt{244}\approx15.6205$, the values of the batched composition. `rows.domain()` is the eager context of the reference
-arrays, which batches the composition for that comparison.
+When no input has a batch axis, the rule computes the output once and marks it replicated. Otherwise it chooses the axis
+of the first mapped input.
+[`ArrayBatch::common_batch_size`](../api/ryft/struct.ArrayBatch.html#method.common_batch_size) checks that the mapped
+inputs have the same number of items. This rule requires that number to be known statically.
+
+`match_axis` moves each mapped axis to the chosen position and broadcasts a replicated input to the batch size. These
+two cases explain the `Transpose` and `Broadcast` bounds. Here the rule pairs each row of $[[3,5],[6,10]]$ with the
+shared `right` $[4,12]$. The result contains 5, 13, $\sqrt{52}\approx7.2111$ and $\sqrt{244}\approx15.6205$. The program
+checks those lengths by batching the composition in `rows.domain()`, the eager context of the reference arrays.
 
 ## Further Examples
 

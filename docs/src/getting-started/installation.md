@@ -1,9 +1,8 @@
 # Installation
 
-This page sets up a Cargo project that depends on Ryft and runs a first program on each backend. It assumes that you
-have installed Rust with [rustup](https://rust-lang.github.io/rustup/) and can run `cargo` in a terminal. At the end,
-your project will print a checked sum, you will know what the XLA backend downloads and where it keeps it, and you
-will be able to recognize the failures that a missing native library causes.
+Create a Cargo project and use Ryft to sum the columns of a matrix. Both backends should print `[5.0, 7.0, 9.0]`. You
+will need Rust installed with [rustup](https://rust-lang.github.io/rustup/) and a terminal where you can run `cargo`. If
+you already have Rust 1.100.1, go straight to the [example](#example).
 
 ## Prerequisites
 
@@ -39,14 +38,15 @@ rustup override set 1.100.1
 `rustup override set` applies to this directory only. A `rust-toolchain.toml` file with `channel = "1.100.1"` under
 `[toolchain]` has the same effect and can be committed with the project.
 
-The first program builds a rank-2 array with two rows of three samples and sums each column. Pick the backend you want
-to try first. Each choice has its own dependency entries for `Cargo.toml` and a complete program for `src/main.rs`.
+The program builds a rank-2 array with two rows of three samples and sums each column. Choose a backend, append its
+dependency entries to `Cargo.toml` and replace the contents of `src/main.rs` with the Rust program. Run `cargo run` in
+`ryft-start`. To try the other backend, replace both the `[dependencies.ryft]` section and the Rust program.
 
 <div class="tabs" data-tabs-key="backend">
 
 ### Reference
 
-Setting `default-features = false` leaves out XLA and every other native library. Add the following to `Cargo.toml`:
+Setting `default-features = false` leaves out XLA and every other native library.
 
 ```toml
 {{#include ../../generated/installation-reference.toml}}
@@ -64,8 +64,9 @@ Setting `default-features = false` leaves out XLA and every other native library
 {{#include ../../examples/installation/reference_output.txt}}
 ```
 
-The `Reduce` import provides `sum`, and `&[0]` names the dimension to sum over. Change it to `&[1]` and the program
-sums each row instead. The sums become `[6.0, 15.0]`, so the assertion fails and reports both vectors.
+The `Reduce` import provides `sum`, and `&[0]` names the dimension to sum over. Change it to `&[1]` and the program sums
+each row instead. The sums become `[6.0, 15.0]`, so the assertion fails and reports both vectors. Restore `&[0]` to make
+the check pass again.
 
 ### XLA
 
@@ -110,7 +111,7 @@ The features of `ryft` decide which backends and native libraries a build includ
 |---|---|---|
 | `default-features = false` | Built-in arrays, transforms, parameterized structures and the kernel language | None |
 | `features = ["xla"]` | Also `ryft::xla`, `ryft::mlir` and `ryft::pjrt` | The native library |
-| No `default-features` key | Also `ryft::checkpoints` | The native library |
+| No `default-features` key | Also `ryft::checkpoints` and `ryft::optimizers` | The native library |
 | An accelerator feature, such as `"cuda-13"` | XLA with that accelerator | The native library and one plugin |
 
 The accelerator features are `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`, and each one enables

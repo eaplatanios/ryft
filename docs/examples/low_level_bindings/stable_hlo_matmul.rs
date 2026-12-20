@@ -61,9 +61,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     print!("{module}");
     let program = Program::Mlir { bytecode: module.as_operation()?.bytecode() };
 
-    // Release the module and the context. The program owns its bytes, and
-    // compilation reads nothing else from MLIR.
+    // Release the module now that the program owns its bytecode.
     drop(module);
+
+    // Release the context once the module that borrowed it is gone.
     drop(context);
 
     // Load the CPU plugin, which is linked into this program, and create a

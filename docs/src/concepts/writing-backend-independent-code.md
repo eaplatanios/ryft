@@ -155,7 +155,7 @@ concrete call site needs no bounds at all.
 - [Arrays and Array IR Values](arrays-and-array-ir-values.md) runs a computation on values that can also be dimensions
   and references, which is the other half of the MLP example.
 - [Transforms and Programs](transforms-and-programs.md) shows what the tracers record.
-- [Training a Network on XOR](../training/xor.md) trains the same model with a separate loop for each backend.
+- [Training a Network on XOR](../training/xor.md) trains the same model with Adam instead of plain gradient descent.
 
 The API reference for [`DifferentiationBuilder`](../api/ryft/struct.DifferentiationBuilder.html) lists the bounds of
 every terminal function, including `value_and_gradient`.

@@ -1,10 +1,9 @@
 //! The case inventory in `docs/examples/cases.toml`, the source regions it names and the checks that need no build.
 //!
-//! A case is one executable variant of an example. It names the regions under `docs/examples` that make up its program,
-//! or the Markdown block that holds it, and the dependency set that the guide advertises for it. Loading the inventory
-//! assembles every program and rejects duplicate identifiers, unknown keys, missing files and regions, ambiguous
-//! Markdown blocks and cases that nothing shows. The other validations here need the chapters, the READMEs or Cargo's
-//! metadata, so each command calls the ones it needs.
+//! A case identifies a program or excerpt and the check to perform. Its source can be a list of regions under
+//! `docs/examples`, a Markdown block or a Cargo example target. Loading the inventory assembles the programs and
+//! rejects duplicate identifiers, unknown keys, missing files and regions, ambiguous Markdown blocks and unreferenced
+//! cases. Each command then runs the checks that need the chapters, the READMEs or Cargo metadata as appropriate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -27,7 +26,7 @@ const GUIDE_OWNER: &str = "guide";
 const GUIDE_CODE_WIDTH: usize = 80;
 
 /// A group of cases that share compiled dependencies. The groups have different native inputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Group {
     /// Cases that use the reference backend and must not pull in the native XLA stack.
     Host,
@@ -70,9 +69,9 @@ pub(crate) enum Check {
     /// valid neighbor that succeeds.
     ExpectedFailure { expected_error: String, passes_with: String },
 
-    /// The program needs an `environment` that the checks do not have (e.g., a GPU, a dataset or several processes). It
-    /// is type-checked unless `type_check` is `false`, and it is always reported as untested.
-    EnvironmentRequired { environment: String, type_check: bool },
+    /// The program needs an `environment` such as a GPU or a dataset. A regular check type-checks it by default. A
+    /// `manual` case needs a launch that the runner cannot reproduce even in that environment.
+    EnvironmentRequired { environment: String, type_check: bool, manual: bool },
 
     /// The text occurs in the assembled program of the case `of`.
     Excerpt { of: String },
@@ -198,6 +197,7 @@ impl Case {
             ("passes-with", record.passes_with.is_some(), "expected-failure"),
             ("environment", record.environment.is_some(), "environment-required"),
             ("type-check", record.type_check.is_some(), "environment-required"),
+            ("manual", record.manual.is_some(), "environment-required"),
             ("of", record.of.is_some(), "excerpt"),
             ("reason", record.reason.is_some(), "pending"),
             ("expected-output", record.expected_output.is_some(), "run"),
@@ -237,6 +237,7 @@ impl Case {
             "environment-required" => Check::EnvironmentRequired {
                 environment: record.environment.unwrap(),
                 type_check: record.type_check.unwrap_or(true),
+                manual: record.manual.unwrap_or(false),
             },
             "excerpt" => Check::Excerpt { of: record.of.unwrap() },
             "pending" => Check::Pending { reason: record.reason.unwrap() },
@@ -605,6 +606,29 @@ impl Inventory {
         Ok(self.cases.iter().filter(|case| selected.contains(&case.identifier)).collect())
     }
 
+    /// Selects the cases of `group`. An explicit selection must belong to the group in its entirety, so an incorrect
+    /// `--case` fails before any of the other cases can run.
+    pub(crate) fn select_group(&self, selected: &[String], group: Group) -> Result<Vec<&Case>, Error> {
+        if selected.is_empty() {
+            return Ok(self.cases.iter().filter(|case| case.group == Some(group)).collect());
+        }
+        let cases = self.select(selected)?;
+        for case in &cases {
+            if case.group != Some(group) {
+                let actual = match case.group {
+                    Some(actual) => format!("belongs to group `{}`", actual.name()),
+                    None => "has no group".to_string(),
+                };
+                return Err(Error::check(format!(
+                    "case `{}` {actual} and cannot be selected for `{}`",
+                    case.identifier,
+                    group.name(),
+                )));
+            }
+        }
+        Ok(cases)
+    }
+
     /// Returns the cases whose check is still pending.
     pub(crate) fn pending(&self) -> Vec<&Case> {
         self.cases.iter().filter(|case| matches!(case.check, Check::Pending { .. })).collect()
@@ -868,14 +892,16 @@ impl Inventory {
                 },
                 Check::Run | Check::CheckOnly | Check::EnvironmentRequired { .. } | Check::Pending { .. } => {}
             }
-            let neighbor_of_failure = self.cases.iter().any(|other| {
-                matches!(&other.check, Check::ExpectedFailure { passes_with, .. } if *passes_with == case.identifier)
+            let referenced_by_case = self.cases.iter().any(|other| match &other.check {
+                Check::ExpectedFailure { passes_with, .. } => *passes_with == case.identifier,
+                Check::Excerpt { of } => *of == case.identifier,
+                Check::Run | Check::CheckOnly | Check::EnvironmentRequired { .. } | Check::Pending { .. } => false,
             });
             let referenced = !case.shown_in.is_empty()
                 || !case.excerpted_in.is_empty()
                 || !case.copies.is_empty()
                 || matches!(case.source, ProgramSource::Markdown(_) | ProgramSource::Example(_))
-                || neighbor_of_failure;
+                || referenced_by_case;
             if !referenced {
                 return Err(Error::check(format!(
                     "{location}: no chapter, README or example target shows this case, so nobody can copy what it \
@@ -1173,6 +1199,7 @@ struct CaseRecord {
     passes_with: Option<String>,
     environment: Option<String>,
     type_check: Option<bool>,
+    manual: Option<bool>,
     of: Option<String>,
     reason: Option<String>,
     expected_output: Option<String>,
@@ -1602,7 +1629,7 @@ shown-in = [\"chapter.md\"]
             "expected-failure",
         );
         assert_eq!(
-            Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true }.name(),
+            Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true, manual: false }.name(),
             "environment-required",
         );
         assert_eq!(Check::Excerpt { of: "a".to_string() }.name(), "excerpt");
@@ -1616,8 +1643,13 @@ shown-in = [\"chapter.md\"]
         assert!(
             Check::ExpectedFailure { expected_error: "E0308".to_string(), passes_with: "a".to_string() }.is_built()
         );
-        assert!(Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true }.is_built());
-        assert!(!Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: false }.is_built());
+        assert!(
+            Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true, manual: true }.is_built()
+        );
+        assert!(
+            !Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: false, manual: false }
+                .is_built()
+        );
         assert!(!Check::Excerpt { of: "a".to_string() }.is_built());
         assert!(!Check::Pending { reason: "later".to_string() }.is_built());
     }
@@ -1913,6 +1945,29 @@ shown-in = [\"chapter.md\"]
     }
 
     #[test]
+    fn test_inventory_load_environment_required() {
+        let case = "[[cases]]\nid = \"device\"\nsources = [\"example/main.rs:main\"]\ndependencies = \"xla\"\n\
+                    group = \"xla-cpu\"\ncheck = \"environment-required\"\nenvironment = \"a GPU\"\n\
+                    shown-in = [\"chapter.md\"]\n";
+        let (_directory, _repository, inventory) = load(&guide(case));
+        assert_eq!(
+            inventory.unwrap().cases()[1].check(),
+            &Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true, manual: false },
+        );
+
+        // A manual launch and a portable type check are independent choices.
+        let (_directory, _repository, inventory) = load(&guide(&format!("{case}manual = true\n")));
+        assert_eq!(
+            inventory.unwrap().cases()[1].check(),
+            &Check::EnvironmentRequired { environment: "a GPU".to_string(), type_check: true, manual: true },
+        );
+        assert_eq!(
+            message(load(&guide("manual = true\n")).2),
+            "case `example`: `manual` applies only to `check = \"environment-required\"`",
+        );
+    }
+
+    #[test]
     fn test_inventory_load_excerpt() {
         let excerpt = |region: &str, of: &str| {
             format!(
@@ -1945,6 +2000,21 @@ shown-in = [\"chapter.md\"]
             message(load(&guide(&format!("{pending}{}", excerpt("example/main.rs:main", "later")))).2),
             "case `part`: `of` must name a checked program, and `later` is `pending`",
         );
+    }
+
+    #[test]
+    fn test_inventory_load_excerpt_only_reference() {
+        // A README can show just the model from a complete consumer that no chapter needs to reproduce.
+        let mut files = guide(
+            "[[cases]]\nid = \"part\"\nmarkdown = { path = \"README.md\", heading = \"Demo\", index = 1 }\n\
+             check = \"excerpt\"\nof = \"example\"\n",
+        );
+        files[0].1 = files[0].1.replace("shown-in = [\"chapter.md\"]\n", "");
+        files.push(("README.md", "# Demo\n\n```rust\nfn model() {}\n```\n".to_string()));
+        let (_directory, _repository, inventory) = load(&files);
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.cases()[0].check(), &Check::Run);
+        assert_eq!(inventory.cases()[1].check(), &Check::Excerpt { of: "example".to_string() });
     }
 
     #[test]
@@ -2175,6 +2245,33 @@ shown-in = [\"chapter.md\"]
         assert_eq!(inventory.select(&[]).unwrap().len(), 1);
         assert_eq!(inventory.select(&["example".to_string()]).unwrap()[0].identifier(), "example");
         assert_eq!(message(inventory.select(&["b".to_string(), "a".to_string()])), "no case named a, b");
+    }
+
+    #[test]
+    fn test_inventory_select_group() {
+        let other = "[[cases]]\nid = \"other\"\nsources = [\"example/main.rs:main\"]\ndependencies = \"xla\"\n\
+                     group = \"xla-cpu\"\ncheck = \"run\"\nshown-in = [\"chapter.md\"]\n";
+        let part = "[[cases]]\nid = \"part\"\nsources = [\"example/model.rs:model\"]\ncheck = \"excerpt\"\n\
+                    of = \"example\"\nexcerpted-in = [\"chapter.md\"]\n";
+        let (_directory, _repository, inventory) = load(&guide(&format!("{other}{part}")));
+        let inventory = inventory.unwrap();
+        let host = inventory.select_group(&[], Group::Host).unwrap();
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].identifier(), "example");
+        let xla = inventory.select_group(&["other".to_string()], Group::XlaCpu).unwrap();
+        assert_eq!(xla.len(), 1);
+        assert_eq!(xla[0].identifier(), "other");
+
+        let mismatch = "case `other` belongs to group `xla-cpu` and cannot be selected for `host`";
+        assert_eq!(message(inventory.select_group(&["other".to_string()], Group::Host)), mismatch);
+        assert_eq!(
+            message(inventory.select_group(&["example".to_string(), "other".to_string()], Group::Host)),
+            mismatch,
+        );
+        assert_eq!(
+            message(inventory.select_group(&["part".to_string()], Group::Host)),
+            "case `part` has no group and cannot be selected for `host`",
+        );
     }
 
     #[test]

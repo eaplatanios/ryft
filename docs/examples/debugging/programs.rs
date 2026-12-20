@@ -7,6 +7,7 @@ use ryft::{ArrayOperations, ArrayType, DataType, ProgramError};
 
 // ANCHOR: main
 fn main() -> Result<(), Error> {
+    // Connect to XLA and choose a mesh of one device for the function.
     let session = Session::new()?;
     let options = CompilationOptions::new(session.mesh([])?);
 
@@ -33,8 +34,8 @@ fn main() -> Result<(), Error> {
             .windows(text.len())
             .any(|bytes| bytes == text.as_bytes())
     };
-    println!("optimized program calls ryft.print = {}", names("ryft.print"));
-    println!("optimized program calls ryft.assert = {}", names("ryft.assert"));
+    println!("optimized bytes contain ryft.print = {}", names("ryft.print"));
+    println!("optimized bytes contain ryft.assert = {}", names("ryft.assert"));
 
     Ok(())
 }

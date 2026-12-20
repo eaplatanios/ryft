@@ -44,8 +44,8 @@ fn main() -> Result<(), Error> {
         }
     }
 
-    // XLA on the CPU rounds the inputs for the `BF16` algorithm,
-    // like the reference backend, and rejects the `TF32` algorithm.
+    // Check the observed CPU results for these vectors. The `BF16`
+    // preset gives 3 and the CPU rejects the `TF32` preset.
     let exact = 3.0009765625f32;
     assert_eq!(products, [Some(exact), Some(exact), Some(3.0), None]);
 

@@ -1,0 +1,91 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>ryft-tokenizers</title>
+  <desc>Three lines of text break into tokens of different lengths.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    }
+  </style>
+  <g transform="translate(5.12 5.12) scale(0.46)">
+    <defs>
+      <linearGradient id="RyftTokenizers1" gradientUnits="userSpaceOnUse" x1="68" y1="3" x2="149.6" y2="59">
+        <stop offset="0" stop-color="#962FAD"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#AC58F4"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers2" gradientUnits="userSpaceOnUse" x1="8" y1="40.3" x2="144.5" y2="2">
+        <stop offset="0" stop-color="#FF8A6F"/>
+        <stop offset="0.3333" stop-color="#FF638F"/>
+        <stop offset="0.6667" stop-color="#F366BF"/>
+        <stop offset="1" stop-color="#AC58F4"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers3" gradientUnits="userSpaceOnUse" x1="201.78" y1="78.97" x2="240.22" y2="24.72">
+        <stop offset="0" stop-color="#3B19B6"/>
+        <stop offset="0.3333" stop-color="#673BF4"/>
+        <stop offset="0.6667" stop-color="#AC58F4"/>
+        <stop offset="1" stop-color="#F366BF"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers4" gradientUnits="userSpaceOnUse" x1="15.78" y1="154.97" x2="54.22" y2="100.72">
+        <stop offset="0" stop-color="#673BF4"/>
+        <stop offset="0.3333" stop-color="#AC58F4"/>
+        <stop offset="0.6667" stop-color="#FF638F"/>
+        <stop offset="1" stop-color="#FF8A6F"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers5" gradientUnits="userSpaceOnUse" x1="68" y1="3" x2="149.6" y2="59">
+        <stop offset="0" stop-color="#962FAD"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#585BFF"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers6" gradientUnits="userSpaceOnUse" x1="8" y1="40.3" x2="144.5" y2="2">
+        <stop offset="0" stop-color="#00CFEB"/>
+        <stop offset="0.3333" stop-color="#04AFF9"/>
+        <stop offset="0.6667" stop-color="#2769FF"/>
+        <stop offset="1" stop-color="#673BF4"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers7" gradientUnits="userSpaceOnUse" x1="44.4" y1="3" x2="97.68" y2="59">
+        <stop offset="0" stop-color="#3B19B6"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#AC58F4"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers8" gradientUnits="userSpaceOnUse" x1="8" y1="40.3" x2="94.35" y2="2">
+        <stop offset="0" stop-color="#F366BF"/>
+        <stop offset="0.5" stop-color="#AC58F4"/>
+        <stop offset="1" stop-color="#673BF4"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers9" gradientUnits="userSpaceOnUse" x1="48.4" y1="3" x2="106.48" y2="59">
+        <stop offset="0" stop-color="#281AB3"/>
+        <stop offset="0.5" stop-color="#585BFF"/>
+        <stop offset="1" stop-color="#04AFF9"/>
+      </linearGradient>
+      <linearGradient id="RyftTokenizers10" gradientUnits="userSpaceOnUse" x1="8" y1="40.3" x2="102.85" y2="2">
+        <stop offset="0" stop-color="#00CFEB"/>
+        <stop offset="0.5" stop-color="#04AFF9"/>
+        <stop offset="1" stop-color="#2769FF"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(4 21)">
+      <path fill="url(#RyftTokenizers1)" d="M31 0H139A31 31 0 0 1 139 62H31A31 31 0 0 1 31 0Z"/>
+      <path fill="url(#RyftTokenizers2)" d="M31 0H139A31 31 0 0 1 170 31C146.2 0.62 88.4 62 31 62A31 31 0 0 1 31 0Z"/>
+    </g>
+    <circle cx="221" cy="52" r="31" fill="url(#RyftTokenizers3)"/>
+    <circle cx="35" cy="128" r="31" fill="url(#RyftTokenizers4)"/>
+    <g transform="translate(82 97)">
+      <g transform="translate(170 62) rotate(180)">
+        <path fill="url(#RyftTokenizers5)" d="M31 0H139A31 31 0 0 1 139 62H31A31 31 0 0 1 31 0Z"/>
+        <path fill="url(#RyftTokenizers6)" d="M31 0H139A31 31 0 0 1 170 31C146.2 0.62 88.4 62 31 62A31 31 0 0 1 31 0Z"/>
+      </g>
+    </g>
+    <g transform="translate(4 173)">
+      <path fill="url(#RyftTokenizers7)" d="M31 0H80A31 31 0 0 1 80 62H31A31 31 0 0 1 31 0Z"/>
+      <path fill="url(#RyftTokenizers8)" d="M31 0H80A31 31 0 0 1 111 31C95.46 0.62 57.72 62 31 62A31 31 0 0 1 31 0Z"/>
+    </g>
+    <g transform="translate(131 173)">
+      <g transform="translate(121 62) rotate(180)">
+        <path fill="url(#RyftTokenizers9)" d="M31 0H90A31 31 0 0 1 90 62H31A31 31 0 0 1 31 0Z"/>
+        <path fill="url(#RyftTokenizers10)" d="M31 0H90A31 31 0 0 1 121 31C104.06 0.62 62.92 62 31 62A31 31 0 0 1 31 0Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

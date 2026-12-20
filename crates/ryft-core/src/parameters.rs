@@ -91,6 +91,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::hash::{BuildHasher, Hash};
+use std::iter::repeat_n;
 use std::marker::PhantomData;
 
 use convert_case::{Case, Casing};
@@ -1776,6 +1777,27 @@ impl<P: Parameter> Parameterized<P> for P {
         parameters: &mut I,
     ) -> Result<Self, ParameterError> {
         parameters.next().ok_or(ParameterError::MissingParameters { expected_count: 1, paths: None })
+    }
+
+    #[inline]
+    fn broadcast_to_parameter_structure<T: Parameterized<P>>(
+        &self,
+        target: T::ParameterStructure,
+    ) -> Result<T, ParameterError>
+    where
+        P: Clone,
+    {
+        // A root leaf covers every target node, including empty containers and descendants with duplicate paths.
+        let parameters = repeat_n(self, target.parameter_count()).cloned();
+        T::from_parameters(target, parameters)
+    }
+
+    #[inline]
+    fn broadcast_parameters<S: Parameterized<Placeholder>>(self, target: &S) -> Result<Vec<P>, ParameterError>
+    where
+        P: Clone,
+    {
+        Ok(vec![self; target.parameter_count()])
     }
 }
 
@@ -3673,6 +3695,7 @@ mod tests {
             42_i32.broadcast_to_parameter_structure::<(i32, (i32, i32))>((Placeholder, (Placeholder, Placeholder))),
             Ok((42, (42, 42)))
         );
+        assert_eq!(42i32.broadcast_to_parameter_structure::<Vec<i32>>(Vec::new()), Ok(Vec::new()));
         assert_eq!(
             vec![1_i32, 2_i32]
                 .broadcast_to_parameter_structure::<Vec<Vec<i32>>>(vec![vec![Placeholder, Placeholder], Vec::new()]),
@@ -3777,6 +3800,7 @@ mod tests {
     fn test_parameterized_broadcast_parameters() {
         // Each leaf of the target receives the value of its most specific prefix leaf, in the order of the target.
         let target = (vec![Placeholder; 2], (Placeholder, Vec::<Placeholder>::new()));
+        assert_eq!(true.broadcast_parameters(&target), Ok(vec![true; 3]));
         let prefix = (false, (true, Vec::<bool>::new()));
         assert_eq!(prefix.broadcast_parameters(&target), Ok(vec![false, false, true]));
 

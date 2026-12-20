@@ -490,11 +490,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, Array as CoreArray, ArrayOperation, BlockQuantize, BlockQuantizedValue,
-        BlockScaledDotConfiguration, ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable,
-        DotDimensionNumbers, EagerContext, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder,
-        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RandomAlgorithm, ScaledDot, Sharding, Typed,
-        block_scaled_dot, differentiate_at, f4e2m1fn, f8e4m3fn,
+        AddOperation, Array as CoreArray, ArrayOperation, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
+        BlockScaleRule, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledGlobalScaling,
+        ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable, DotDimensionNumbers, EagerContext,
+        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as ArrayIrProgramBuilder,
+        ProjectedContext, RandomAlgorithm, ScaledDot, Sharding, Typed, block_scaled_dot, differentiate_at, f4e2m1fn,
+        f8e4m3fn,
     };
     use ryft_mlir::Context as MlirContext;
 
@@ -577,6 +578,78 @@ mod tests {
                 ],
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_compile_block_quantize_four_over_six_matches_codec() -> Result<(), Error> {
+        // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
+        // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
+        // scale. Encoders derived from rounded global scales would change an element in the second and fourth rows and
+        // the scale of the second block in the third row.
+        let client = execution_client();
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
+        let placed = |data_type: DataType, shape: &[usize]| {
+            ArrayType::new_static(data_type, shape.to_vec())
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), shape.len()))
+        };
+        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType, ArrayType)> = compile(
+            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
+            |input| {
+                let BlockQuantizedValue { elements, scales, global_scale } = input
+                    .block_quantize_with_options(
+                        16,
+                        DataType::F4E2M1FN,
+                        DataType::F8E4M3FN,
+                        BlockScaleRule::FourOverSix,
+                        -1,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                (elements, scales, global_scale.unwrap())
+            },
+            placed(DataType::F32, &[4, 32])?,
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )?;
+        let mut values = [0f32; 128];
+        values[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
+        values[16] = -0.000_1;
+        [(32, -1456.0), (37, 182.0), (44, 912.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        [(69, -14336.0), (83, -592.0), (85, -8512.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        [(119, -1792.0), (123, 10240.0), (124, -1280.0)]
+            .into_iter()
+            .for_each(|(index, value)| values[index] = value);
+        let input = Array::from_host_buffer(
+            &session,
+            placed(DataType::F32, &[4, 32])?,
+            mesh.clone(),
+            None,
+            values_to_bytes(&values).as_slice(),
+        )?;
+        let (elements, scales, global_scale) = compiled.executable().execute(&session, input)?;
+        let global_scales = values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|row| row.iter().copied().map(f32::abs).fold(0.0, f32::max) * (1.0f32 / 1536.0))
+            .collect::<Vec<_>>();
+        assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), global_scales);
+        assert_eq!(scales.copy_to_host_bytes()?, vec![120, 2, 120, 0, 120, 118, 0, 120]);
+        let mut codes = vec![0u8; 128];
+        codes[..8].copy_from_slice(&[7, 6, 6, 7, 2, 3, 6, 4]);
+        codes[16] = 14;
+        [(32, 15), (37, 2), (44, 6)].into_iter().for_each(|(index, code)| codes[index] = code);
+        [(69, 15), (83, 9), (85, 14)].into_iter().for_each(|(index, code)| codes[index] = code);
+        [(119, 10), (123, 7), (124, 10)].into_iter().for_each(|(index, code)| codes[index] = code);
+        assert_eq!(elements.copy_to_host_bytes()?, codes);
         Ok(())
     }
 
@@ -1156,9 +1229,8 @@ mod tests {
 
     #[test]
     fn test_compile_block_scaled_dot_gradients_match_reference_backend() -> Result<(), Error> {
-        // The compiled NVIDIA `NVFP4` training recipe matches the reference backend on values off the `NVFP4` grid.
-        // This also shows that the compiled program keeps every quantization step rather than folding the conversions
-        // to and from the narrow types away, and that random draws agree across backends.
+        // Compare both backward policies on values off the `NVFP4` grid. This checks the narrow conversions,
+        // including the rounding to `bf16` of dequantized residuals, and the random draws of the NVIDIA recipe.
         let client = execution_client();
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
@@ -1168,30 +1240,6 @@ mod tests {
                 .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), shape.len()))
         };
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
-        let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions);
-        let function = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration.clone())?;
-        let compiled: CompiledFunction<
-            (ArrayType, ArrayType, ArrayType, ArrayType),
-            (ArrayType, ArrayType, ArrayType),
-        > = compile(
-            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
-            move |(left, right, seed, state)| {
-                let (output, pullback) = differentiate_at((left, right))
-                    .with_captures(state)
-                    .vjp(|(left, right), state| function.call(left, right, None, None, None, Some(state)))
-                    .unwrap();
-                let (left_cotangent, right_cotangent) = pullback.apply_materialized(seed).unwrap();
-                (output, left_cotangent, right_cotangent)
-            },
-            (
-                placed(DataType::F32, &[32, 32])?,
-                placed(DataType::F32, &[16, 32])?,
-                placed(DataType::F32, &[32, 16])?,
-                placed(DataType::U64, &[2])?,
-            ),
-            &session,
-            CompilationOptions::new(mesh.clone()),
-        )?;
         let values = |rows: usize, columns: usize, phase: f64| {
             (0..rows * columns).map(|index| (index as f64 * 0.37 + phase).sin() as f32).collect::<Vec<_>>()
         };
@@ -1199,41 +1247,79 @@ mod tests {
         let device = |data_type: DataType, shape: &[usize], bytes: Vec<u8>| -> Result<Array, Error> {
             Array::from_host_buffer(&session, placed(data_type, shape)?, mesh.clone(), None, bytes.as_slice())
         };
-        let outputs = compiled.executable().execute(
-            &session,
-            (
-                device(DataType::F32, &[32, 32], values_to_bytes(&left))?,
-                device(DataType::F32, &[16, 32], values_to_bytes(&right))?,
-                device(DataType::F32, &[32, 16], values_to_bytes(&seed))?,
-                device(DataType::U64, &[2], values_to_bytes(&[7u64, 0]))?,
-            ),
-        )?;
-        let read = |array: &Array| -> Result<Vec<f32>, Error> { Ok(values_from_bytes(&array.copy_to_host_bytes()?)) };
-
-        let reference_function = block_scaled_dot::<EagerContext<CoreArray, ArrayOperation<CoreArray>>>(configuration)?;
-        let host = |shape: [usize; 2], values: &[f32]| {
-            CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, shape), values)
-        };
-        let state = CoreArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[7u64, 0])?;
-        let (reference_output, pullback) = differentiate_at((host([32, 32], &left)?, host([16, 32], &right)?))
-            .with_captures(state)
-            .vjp(|(left, right), state| reference_function.call(left, right, None, None, None, Some(state)))?;
-        let (reference_left, reference_right) = pullback.apply_materialized(host([32, 16], &seed)?)?;
-        for (actual, expected) in [
-            (read(&outputs.0)?, reference_output),
-            (read(&outputs.1)?, reference_left),
-            (read(&outputs.2)?, reference_right),
+        for configuration in [
+            BlockScaledDotConfiguration::nvfp4_training(dimensions.clone()),
+            BlockScaledDotConfiguration::new(dimensions, BlockScaleFormat::nvfp4())
+                .with_global_scaling(BlockScaledGlobalScaling::Current)
+                .with_residual_policy(BlockScaledDotResidualPolicy::Quantized),
         ] {
-            let expected = expected.to_f64s();
-            assert_eq!(actual.len(), expected.len());
-            let magnitude = expected.iter().fold(0.0f64, |maximum, &value| maximum.max(f64::abs(value)));
-            for (actual, expected) in actual.into_iter().zip(expected) {
-                assert!(
-                    (f64::from(actual) - expected).abs() <= 1e-5 * magnitude,
-                    "expected {expected} but got {actual}",
-                );
+            let stochastic = configuration.stochastic_gradient_rounding();
+            let function = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration.clone())?;
+            let compiled: CompiledFunction<
+                (ArrayType, ArrayType, ArrayType, ArrayType),
+                (ArrayType, ArrayType, ArrayType),
+            > = compile(
+                // The traced function cannot return errors, so it panics on the errors of the operations it stages.
+                move |(left, right, seed, state)| {
+                    let (output, pullback) = differentiate_at((left, right))
+                        .with_captures(state)
+                        .vjp(|(left, right), state| {
+                            function.call(left, right, None, None, None, stochastic.then_some(state))
+                        })
+                        .unwrap();
+                    let (left_cotangent, right_cotangent) = pullback.apply_materialized(seed).unwrap();
+                    (output, left_cotangent, right_cotangent)
+                },
+                (
+                    placed(DataType::F32, &[32, 32])?,
+                    placed(DataType::F32, &[16, 32])?,
+                    placed(DataType::F32, &[32, 16])?,
+                    placed(DataType::U64, &[2])?,
+                ),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )?;
+            let outputs = compiled.executable().execute(
+                &session,
+                (
+                    device(DataType::F32, &[32, 32], values_to_bytes(&left))?,
+                    device(DataType::F32, &[16, 32], values_to_bytes(&right))?,
+                    device(DataType::F32, &[32, 16], values_to_bytes(&seed))?,
+                    device(DataType::U64, &[2], values_to_bytes(&[7u64, 0]))?,
+                ),
+            )?;
+            let read =
+                |array: &Array| -> Result<Vec<f32>, Error> { Ok(values_from_bytes(&array.copy_to_host_bytes()?)) };
+
+            let reference_function =
+                block_scaled_dot::<EagerContext<CoreArray, ArrayOperation<CoreArray>>>(configuration)?;
+            let host = |shape: [usize; 2], values: &[f32]| {
+                CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, shape), values)
+            };
+            let state = CoreArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[7u64, 0])?;
+            let (reference_output, pullback) = differentiate_at((host([32, 32], &left)?, host([16, 32], &right)?))
+                .with_captures(state)
+                .vjp(|(left, right), state| {
+                    reference_function.call(left, right, None, None, None, stochastic.then_some(state))
+                })?;
+            let (reference_left, reference_right) = pullback.apply_materialized(host([32, 16], &seed)?)?;
+            for (actual, expected) in [
+                (read(&outputs.0)?, reference_output),
+                (read(&outputs.1)?, reference_left),
+                (read(&outputs.2)?, reference_right),
+            ] {
+                let expected = expected.to_f64s();
+                assert_eq!(actual.len(), expected.len());
+                let magnitude = expected.iter().fold(0.0f64, |maximum, &value| maximum.max(f64::abs(value)));
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        (f64::from(actual) - expected).abs() <= 1e-5 * magnitude,
+                        "expected {expected} but got {actual}",
+                    );
+                }
             }
         }
+
         Ok(())
     }
 

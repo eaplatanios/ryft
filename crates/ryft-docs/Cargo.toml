@@ -21,6 +21,12 @@ tar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { workspace = true, features = ["std", "job-object"] }
+
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true

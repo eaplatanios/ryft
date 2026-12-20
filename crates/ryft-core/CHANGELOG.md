@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `CompilationCacheDomain` hooks for encoding fresh `LocalCompilation`s, verifying disk entries before
   deserialization, and restricting artifact exchange independently of local caching. Exchange leaders share the
   serialized program without its local disk envelope.
+- Added support for unquantized backward contractions with `BlockScaledDotResidualPolicy::Quantized`.
+  They use `bf16` operands reconstructed from the saved forward values and accumulate in `f32` or `f64`.
 
 ### Changed
 

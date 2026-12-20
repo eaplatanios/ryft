@@ -2,9 +2,10 @@ features: f32[4, 3]
 targets: f32[4] = [1.0, -1.0, 2.0, 0.5]
 weights = [0.9877, 0.9361, 0.8220]
 rejected: `mul` input types are not broadcast-compatible
+broadcast loss = [3.0476]
 loss = [3.4588]
 gradient = [3.7196, 7.4392, 0.0000]
 losses = [3.4588, 1.2411, 0.6357, 5.0434]
 compiled losses = [3.4588, 1.2411, 0.6357, 5.0434]
 compiled losses = [18.7704, 3.1611, 1.0639, 1.1121]
-compiled 1 time, reused 1 time
+dispatch misses = 1, hits = 1

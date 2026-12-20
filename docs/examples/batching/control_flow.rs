@@ -20,6 +20,7 @@ fn expected(value: f32) -> (f32, f32) {
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create four inputs that need different numbers of halvings.
     let values = Array::vector(vec![-6.0f32, 0.5, 3.0, 20.0])?;
 
     // Batch a function with a condition and a loop over the four values.
@@ -65,18 +66,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!((halved[index], steps[index]), expected(value));
     }
 
-    // Print a value inside one branch of a condition whose predicate
-    // depends on the batch item.
+    // Try printing only in the branch that negates a negative input.
+    // A mapped condition cannot select an effect for individual items.
     let error = batch(
         |value| {
             let negative = value.less_than(&value.zero_like()?)?;
             negative.condition(
-                |value| value.print("negative"),
+                |value| (-value).print("negated"),
                 |value| Ok(value),
                 value,
             )
         },
-        values,
+        values.clone(),
         BatchAxis::new(0),
         BatchAxis::new(0),
         None,
@@ -84,6 +85,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let error: BatchingError = error.expect_err("the branch has an effect");
     println!("error: {error}");
+
+    // Print after the condition instead. The print sees the whole batch
+    // of absolute values and returns it unchanged.
+    let absolute = batch(
+        |value| {
+            let negative = value.less_than(&value.zero_like()?)?;
+            let absolute = negative.condition(
+                |value| Ok(-value),
+                |value| Ok(value),
+                value,
+            )?;
+            absolute.print("absolute")
+        },
+        values,
+        BatchAxis::new(0),
+        BatchAxis::new(0),
+        None,
+    )?;
+    let absolute = absolute.elements::<f32>()?;
+    assert_eq!(absolute, vec![6.0, 0.5, 3.0, 20.0]);
 
     Ok(())
 }

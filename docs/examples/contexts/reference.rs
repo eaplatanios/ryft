@@ -7,6 +7,7 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Use one signal for the eager call, replay and gradient.
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
 
     // Call the function eagerly. Each operation computes its result as soon

@@ -24,7 +24,8 @@ The only dependency is `ryft` with its `xla` feature:
 {{#include ../../examples/sharding/meshes.rs:main}}
 ```
 
-The program prints the following on a host without an accelerator feature:
+On a host without an accelerator feature, follow device 0 through the three placements. Compare its shape and values
+with device 1 after each step, then check the column sums on the last line.
 
 ```text
 {{#include ../../examples/sharding/meshes_output.txt}}
@@ -92,9 +93,11 @@ same elements in a new place, and its type records the new sharding, `[{}, {'x'}
 of four rows. Because the type changed, every later operation, and every compiled function that receives the array,
 knows that the columns are split.
 
-A reshard changes placement and nothing else. A sharding can also record a _reduction state_, the mesh axes over which
-the devices hold partial results that still have to be summed (unreduced axes) or the result of such a sum (reduced
-axes). A reshard target must restate that state exactly, because only a reduction or another collective can change it.
+A sharding also records whether a reduction is pending or complete along a mesh axis. Along an _unreduced_ axis each
+device holds a partial result. [`UnreducedKind`](../api/ryft/enum.UnreducedKind.html) tells Ryft how to combine the
+partial results. If the devices along `x` hold 1 and 5, the global value is 6 for the default `Sum`, 5 for `Max` and 1
+for `Min`. Along a _reduced_ axis each device already has the same result. A reshard moves data and performs no
+reduction, so the target must preserve the reduction state, including its kind.
 
 ### Constraining Over an Auto Axis
 

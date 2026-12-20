@@ -5,20 +5,20 @@ use ryft::{Array, ArrayType, Ln1p, Mul, ProgramError, differentiate_at};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Set up the same session, input and dispatcher for the primal.
     let session = Session::new()?;
     let options = CompilationOptions::new(session.mesh([])?);
     let x =
         session.place(Array::scalar(2.0f32)?, PlacementOptions::default())?;
-    let compiled = jit::<_, ArrayType, ArrayType, _>(
+    let primal = jit::<_, ArrayType, ArrayType, _>(
         |(), x| Ok(log_energy(x)?),
         &session,
         options,
     );
 
-    // Differentiate through a call of the compiled function, starting from
-    // `differentiate_at`.
+    // Try to differentiate the staged call with array tracers alone.
     let first = differentiate_at(x)
-        .gradient(|x| Ok::<_, ProgramError>(compiled.call((), x)?))?;
+        .gradient(|x| Ok::<_, ProgramError>(primal.call((), x)?))?;
     println!("first = {:.4}", first.copy_to_host()?.elements::<f32>()?[0]);
 
     Ok(())

@@ -189,6 +189,9 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
   or simply "structure" when the context is clear. Name the leaf type when it matters (e.g., "a parameterized structure
   of array types"). Reserve "parameter structure" for `Parameterized::ParameterStructure`, which replaces the leaves
   with `Placeholder`.
+- Describe general optimization APIs in terms of parameters, objectives and optimization steps. Use "model", "loss"
+  and "training" when describing a specific machine learning application. Preserve published titles and established
+  algorithm terminology.
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).

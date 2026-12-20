@@ -25,8 +25,8 @@ DGX Spark.
 
 ## Example
 
-The program lowers and compiles `square_samples` for a Hopper GPU, then checks a second kernel that multiplies two
-matrices with a Blackwell instruction against two targets. It needs no GPU.
+The first program lowers `square_samples` to MLIR bytecode for a Hopper GPU. It then checks a matrix product that uses a
+Blackwell instruction against two targets. Neither step needs a GPU or produces device code.
 
 ```toml
 {{#include ../../generated/mosaic-gpu-targets.toml}}
@@ -42,7 +42,8 @@ matrices with a Blackwell instruction against two targets. It needs no GPU.
 {{#include ../../examples/mosaic/targets.rs:main}}
 ```
 
-It prints:
+Look for `module verified: true` for the portable kernel on `9.0`. The last two lines compare the tensor memory
+instruction on `10.0` and `12.1`. The rejection names `tcgen05` and the compute capabilities that support it.
 
 ```text
 {{#include ../../examples/mosaic/targets_output.txt}}
@@ -94,11 +95,11 @@ Each family of native instructions has its own requirements:
 | `NVFP4` warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
 | Tensor memory    | `10.0`, `10.1`, `11.0` | 128               | `F16` or `BF16`, `F32` accumulation |
 
-The program admits `product` for `[128, 16]` and `[16, 32]` matrices on two Blackwell targets with 128 threads per
-block. Compute capability `10.0` admits it. `12.1`, the GB10 of the DGX Spark, is also a Blackwell GPU, but the pinned
-compiler supports the `tcgen05` tensor memory instructions only on `10.0`, `10.1` and `11.0`, so admission fails. The
-error names the operation, the requirement and the location of the `tmem_matmul` call in `src/main.rs`. Verification
-does not depend on the target and succeeded. Only admission for `12.1` failed.
+The program checks admission of `product` for `[128, 16]` and `[16, 32]` matrices on two Blackwell targets with 128
+threads per block. Compute capability `10.0` admits it. `12.1`, the GB10 of the DGX Spark, is also a Blackwell GPU, but
+the pinned compiler supports the `tcgen05` tensor memory instructions only on `10.0`, `10.1` and `11.0`, so admission
+fails. The error names the operation, the requirement and the location of the `tmem_matmul` call in `src/main.rs`.
+Verification does not depend on the target and succeeded. Only admission for `12.1` failed.
 
 The remedy depends on what you need. Keep the extension and run it on a `10.0`, `10.1` or `11.0` device, or express the
 product with the portable `dot`, which the host interpreter can run and Mosaic GPU lowers with scalar accumulation by

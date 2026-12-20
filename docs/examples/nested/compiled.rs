@@ -15,8 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x =
         session.place(Array::scalar(2.0f32)?, PlacementOptions::default())?;
 
-    // Compile the second derivative. Both gradients run while `jit` traces
-    // the closure, so XLA compiles the derivative itself.
+    // Create a dispatcher for the second derivative. Its first `execute`
+    // traces both gradient calls and requests compilation of the result.
     let curvature = jit::<_, ArrayType, ArrayType, _>(
         |(), x| {
             let second = differentiate_at(x).gradient(|x| {
@@ -32,21 +32,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let second = curvature.execute((), x.clone())?.copy_to_host()?;
     let second = second.elements::<f32>()?[0];
 
-    // Compile the function itself and differentiate through a call of the
-    // compiled function. The call records the compiled function as one
-    // operation, which the parent context of `x` can differentiate.
-    let compiled = jit::<_, ArrayType, ArrayType, _>(
+    // Create a dispatcher for the original function. Its first `call`
+    // traces the function and binds one call to that program in the
+    // surrounding context, where differentiation can transform it.
+    let primal = jit::<_, ArrayType, ArrayType, _>(
         |(), x| Ok(log_energy(x)?),
         &session,
         options,
     );
     let first = differentiate_in_parent_at(x)
-        .gradient(|x| Ok::<_, ProgramError>(compiled.call((), x)?))?;
+        .gradient(|x| Ok::<_, ProgramError>(primal.call((), x)?))?;
     let first = first.copy_to_host()?.elements::<f32>()?[0];
 
+    // Check both derivatives at x = 2.
     println!("first = {first:.4}, second = {second:.4}");
     assert!((first - 0.8).abs() < 1e-6);
     assert!((second + 0.24).abs() < 1e-6);
+
+    // Compare the two dispatchers. Only `execute` requested compilation.
+    let execution = curvature.statistics();
+    let staging = primal.statistics();
+    for (name, counts) in [("execute", execution), ("call", staging)] {
+        let misses = counts.staged_cache_misses;
+        let requests = counts.compilation_requests;
+        println!("{name}: staged misses = {misses}, requests = {requests}");
+    }
+    assert_eq!(execution.staged_cache_misses, 0);
+    assert_eq!(execution.compilation_requests, 1);
+    assert_eq!(staging.staged_cache_misses, 1);
+    assert_eq!(staging.compilation_requests, 0);
 
     Ok(())
 }

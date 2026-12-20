@@ -1,10 +1,9 @@
 # Differentiation and Sharding
 
-When the inputs of a function are split over several devices, its gradient is split too, and some gradients can only
-be computed by combining values from every device. This chapter differentiates a small quadratic loss whose samples are
-split over the four CPU devices that the XLA CPU plugin creates by default. You will read where each gradient is
-placed, find the collective that sums the contributions of the devices in a compiled program, and keep a loss
-unreduced to leave out a collective.
+When samples are split across devices and the weights are shared, each device can compute the gradient of its own
+samples. How does it get the gradient of the shared weights? This chapter differentiates a quadratic loss on the four
+CPU devices that the XLA CPU plugin creates by default. You will read where each gradient is placed, look for the
+collective that sums contributions to the gradient of the weights, and keep the loss unreduced to omit a collective.
 
 You should know [`differentiate_at`](../api/ryft/fn.differentiate_at.html), as [Differentiation](differentiation.md)
 introduces it, and the mesh, sharding and `shard_map` concepts of
@@ -44,7 +43,8 @@ each gradient. It uses `print_shards` from [Meshes and Sharded Arrays](../shardi
 {{#include ../../examples/sharding/gradients.rs:main}}
 ```
 
-The program prints the following:
+Compare the two `all-reduce` lines and the shapes on device 0. Each device holds two rows of the gradient of the samples
+but both elements of the gradient of the weights.
 
 ```text
 {{#include ../../examples/sharding/gradients_output.txt}}
@@ -54,11 +54,11 @@ The program prints the following:
 
 ### A Partitioned Input
 
-The samples are _partitioned_, which means that each device holds two of the eight rows and no other device holds
-them. The gradient with respect to the samples has the type of the samples, `f32[8, 2]` split over `x`, and each
-device holds the gradient of its own rows. For example, device 0 holds the rows $(-2, -1)$ and $(0, 1)$, whose
-predictions are $-2$ and $1$, so its device shard is $2 \cdot (-2) \cdot (0.5, 1) = (-2, -4)$ followed by $(1, 2)$.
-Each device computes its device shard from data that it already has, so the compiled program needs no communication.
+The samples are _partitioned_, which means that each device holds two of the eight rows and no other device holds them.
+The gradient with respect to the samples has the type of the samples, `f32[8, 2]` split over `x`, and each device holds
+the gradient of its own rows. For example, device 0 holds the rows $(-2, -1)$ and $(0, 1)$, whose predictions are $-2$
+and $1$, so its device shard is $2 \cdot (-2) \cdot (0.5, 1) = (-2, -4)$ followed by $(1, 2)$. Each device can compute
+its shard from data that it already has, so this formula needs no communication.
 
 ### A Replicated Input
 
@@ -69,13 +69,15 @@ can only compute the terms of its own two samples. The four partial sums have to
 
 `compile_gradient` stages and compiles each gradient with
 [`StagedFunction::stage`](../api/ryft_xla/compilation/functions/struct.StagedFunction.html#method.stage) and
-[`Session::compile_staged_function`](../api/ryft_xla/sessions/struct.Session.html#method.compile_staged_function).
-XLA then partitions the program over the devices and adds the collectives that the shardings require.
-`has_all_reduce` reads the program that XLA optimized through
-[`CompiledProgram::optimized`](../api/ryft_xla/compilation/programs/struct.CompiledProgram.html#method.optimized).
-That program is a serialized XLA module, which names the operation of every instruction, so the function looks for
-the name of the _all-reduce_, the collective that sums a value over a group of devices. The output reports one for the
-gradient of the weights and none for the gradient of the samples, as the formulas predict.
+[`Session::compile_staged_function`](../api/ryft_xla/sessions/struct.Session.html#method.compile_staged_function). XLA
+then partitions the program over the devices and adds the collectives that the shardings require. An _all-reduce_
+combines values across a group of devices and gives every device in the group the result. Here the reduction is a sum.
+
+`has_all_reduce` searches the bytes returned by
+[`CompiledProgram::optimized`](../api/ryft_xla/compilation/programs/struct.CompiledProgram.html#method.optimized) for
+`all-reduce`. On the CPU plugin it finds the name for the gradient of the weights only, as the formulas suggest. Treat
+this as a clue. The search neither parses the instructions nor rules out other communication, and another plugin can use
+a different program format.
 
 The checks compute the same gradients on the host with the `Array` of the reference backend, and the assertions compare
 them element by element.
@@ -83,15 +85,16 @@ them element by element.
 ## Gradients Through `shard_map`
 
 Inside a `shard_map`, you write the collectives yourself, and differentiation adds the collectives of the gradient to
-the program before XLA sees it. The next program computes the same loss with a `shard_map` over a manual axis `x`.
-Each device computes the loss of its own two samples. The loss is either summed over the devices with
-`parallel_reduce`, which makes it replicated, or kept _unreduced_, which means that the devices hold partial sums
-whose sum is the value.
+the program before XLA sees it. The next program computes the same loss with a `shard_map` over a manual axis `x`. Each
+device computes the loss of its own two samples. The program either sums these losses across devices with
+`parallel_reduce`, which makes the result replicated, or keeps the loss _unreduced_ along `x`. In this example the
+reduction is a sum, so the unreduced value consists of one partial sum per device.
+
 [`CompiledFunction::gradient`](../api/ryft_xla/compilation/functions/struct.CompiledFunction.html#method.gradient)
-derives the gradient of the compiled loss with respect to both inputs, and the program counts the all-reduce
-operations in the StableHLO of each program, which
-[`Session::export_staged_function`](../api/ryft_xla/sessions/struct.Session.html#method.export_staged_function)
-returns:
+derives a new program for both gradients from the staged program that the compiled loss retains. The example counts
+occurrences of `stablehlo.all_reduce` in the StableHLO that
+[`Session::export_staged_function`](../api/ryft_xla/sessions/struct.Session.html#method.export_staged_function) exports
+for the loss and its gradients.
 
 ```toml
 {{#include ../../generated/sharding-shard-map-gradients.toml}}
@@ -105,7 +108,8 @@ returns:
 {{#include ../../examples/sharding/shard_map_gradients.rs:main}}
 ```
 
-The program prints the following:
+Compare the two `all_reduce` counts in each block. Keeping the loss unreduced removes one collective from the loss
+program. Why does the gradient program still have one?
 
 ```text
 {{#include ../../examples/sharding/shard_map_gradients_output.txt}}
@@ -121,20 +125,20 @@ gradient of the samples stays split over `x` without a collective, as in the fir
 
 ### Unreduced Values
 
-With the output sharding `partial`, which is the replicated sharding with the unreduced axis `x`, the body casts its
-local loss to an unreduced value with [`parallel_cast`](../api/ryft/trait.ParallelCast.html) and returns it without
-a collective. The loss program then has no all-reduce. Each device holds the loss of its own samples, 5, 1.25, 10.25
-and 2, and [`Array::copy_to_host`](../api/ryft_xla/arrays/struct.Array.html#method.copy_to_host) adds them to 18.5,
-the same value as the replicated loss. An unreduced value leaves the sum to whatever needs the total, and here only
-the readback on the host does.
+The output sharding `partial` marks the axis `x` as unreduced. Each device calls
+[`parallel_cast`](../api/ryft/trait.ParallelCast.html) on its local loss and returns it without a collective. The four
+partial sums are 5, 1.25, 10.25 and 2. In this program only
+[`Array::copy_to_host`](../api/ryft_xla/arrays/struct.Array.html#method.copy_to_host) needs the total. It adds the four
+values to get 18.5, the same loss as in the replicated case.
 
-The gradient program still has one all-reduce. Reverse mode starts from a weight of 1 on the loss, its _cotangent_
-as [Differentiation](differentiation.md#derivatives-in-one-direction) calls it. The cotangent of an unreduced value is
-the same on every device, so that weight needs no communication, while the gradient of the replicated weights still
-needs its sum.
-[`Sharding::cotangent`](../api/ryft/struct.Sharding.html#method.cotangent) states the rule: it swaps the unreduced
-and the _reduced_ axes of a sharding, where a reduced value is the same on every device and its cotangent is
-unreduced. Only sums have this duality, so `cotangent` returns an error for a sharding whose
+The gradient program still needs to sum the contributions to the gradient of the replicated weights. Reverse mode starts
+from a weight of 1 on the loss, its _cotangent_ as [Differentiation](differentiation.md#derivatives-in-one-direction)
+calls it. Each local contribution enters the sum with coefficient 1, so the cotangent is 1 everywhere along `x`. Seeding
+it needs no communication.
+
+[`Sharding::cotangent`](../api/ryft/struct.Sharding.html#method.cotangent) swaps the unreduced and the _reduced_ axes of
+a sharding. A reduced value is the same along its reduced axes, and its cotangent is unreduced along those axes. Only
+sums have this duality, so `cotangent` returns an error for a sharding whose
 [`UnreducedKind`](../api/ryft/enum.UnreducedKind.html) is `Max` or `Min`.
 
 ## Further Examples

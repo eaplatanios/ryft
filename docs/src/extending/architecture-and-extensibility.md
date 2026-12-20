@@ -27,11 +27,13 @@ introduction called it in three ways, and each one reaches a different set of cr
   [`MulOperation`](../api/ryft/struct.MulOperation.html) through the context, the context applies that operation's
   differentiation rule, and the numbers are still computed by `Array`. Transforms, their contexts and the rules of the
   built-in operations are all part of `ryft-core`.
-- **`jit` from `ryft-xla`.** Compiling calls `energy` with symbolic values that record each operation instead of
-  computing it. The result is a _program_, the list of operations that `energy` applied, together with their inputs
-  and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir`, then compiles and runs it through
-  PJRT with `ryft-pjrt`. When the XOR tutorial ran on XLA without compiling, the session built a program with a
-  single operation for each device operation the loop reached and ran it the same way.
+- **`jit` from `ryft-xla`.** The first call to the dispatcher's `execute` function traces `energy` with symbolic values
+  that record each operation. The result is a _program_, the list of operations that `energy` applied, together with
+  their inputs and output types. `ryft-xla` lowers the program to StableHLO through `ryft-mlir` and looks for an
+  executable in the session's compilation cache. On a miss, XLA compiles the program. `ryft-pjrt` provides the PJRT
+  bindings for compilation and execution. The eager XLA loop in the XOR tutorial also uses compilation. For each device
+  operation that the loop reaches, the session looks for a cached program for that operation alone and prepares one on a
+  miss.
 
 ```text
           Rust functions and parameterized structures
@@ -71,9 +73,19 @@ The programs you have already run each changed one thing and left the rest in pl
 
 ### The Update Rule
 
-In the XOR program, `main` chooses how to update the model. It wraps the model and the gradients in `Parameterwise` so
-that the subtraction applies to every pair of corresponding arrays. To change how far each step moves, adjust the
-learning rate in `main`. The definitions of `Linear`, `Mlp` and `loss` and the call to `differentiate_at` stay the same.
+In the XOR program, the optimizer appears only in `main`. `Adam::new(0.05)` creates it, `optimizer.initialize` creates
+its state, and `optimizer.update` turns gradients into an update. Calling `model.apply_update(update)` returns the next
+model. `Linear`, `Mlp`, `loss` and the call to `differentiate_at` do not name the optimizer. Choosing another optimizer
+from `ryft-optimizers` changes only those lines.
+
+To write your own optimizer, implement [`Optimizer`](../api/ryft_optimizers/trait.Optimizer.html). Define the state,
+create it in `initialize` and implement [`transform`](../api/ryft_optimizers/trait.Optimizer.html#tymethod.transform) to
+return the updates and the next state. The default `update` calls `transform` with a shared
+[`UpdateContext`](../api/ryft_optimizers/struct.UpdateContext.html) followed by the current parameters, the incoming
+updates and the state. If your rule needs the current loss, call `context.require_value(self)?`. Passing `self` lets the
+error name your rule when the caller omits the loss, even inside a chain. If the loss is optional, use
+`context.value()`. In both cases, [`UpdateArguments`](../api/ryft_optimizers/struct.UpdateArguments.html) has already
+checked that any supplied loss is a rank-0 signed floating-point array.
 
 ### The Array Representation
 
@@ -103,7 +115,7 @@ guide that walks through it.
 | Your change | Start with | Check and guide |
 |---|---|---|
 | Add a layer | A Rust function and a [parameterized structure](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/src/parameters.rs) | Add a bias and follow its path into the gradient. See [Parameter Structures](../concepts/parameter-structures.md). |
-| Change training behavior | `Parameterwise` | Vary the learning rate and check the [first update](../training/xor.md#the-first-gradient-descent-update). |
+| Change training behavior | [`Optimizer`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/src/lib.rs) or [`Schedule`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/src/schedules.rs) | Change the learning rate over two updates and check the state. See [Optimizers](../training/optimizers.md). |
 | Change checkpoint behavior | [`ArrayFormat`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/src/formats.rs) for encoding, [`FileSystem`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/src/filesystems/mod.rs) for storage, [`ParameterHandler`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/src/handlers/parameterized.rs) for parameter conversion or [`PreservationPolicy`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/src/management.rs) for retention | Round-trip one structure and check which saves survive. See [Checkpointing](../training/checkpointing.md). |
 | Change a derivative | [`composite`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-core/src/operations/composites) with `with_jvp` or `with_vjp` | Compare with a numerical derivative and exercise each mode the rule promises. See [Custom Derivatives](../differentiation/custom-derivatives.md). |
 | Add a primitive | [`Operation`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/src/programs/operations.rs), its type rule and the capability and provider that apply it | Follow [`AddOperation` and `Add`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/src/operations/arithmetic.rs) from eager execution to tracing. Check interpretation, replay and the transforms it supports. See [Adding a New Operation](../operations/adding-a-new-operation.md). |
@@ -113,11 +125,10 @@ guide that walks through it.
 | Compile a kernel | A [`KernelCompiler`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/src/compilation.rs) for a target. Inside XLA programs, a [`KernelCompilerBinding`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/kernels/staging.rs) and a [`KernelCustomCallAdapter`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/kernels/mod.rs) | Reject an unsupported definition and compare an admitted result with the interpreter. See [Using Kernels in Programs](../kernels/using-kernels-in-programs.md). |
 | Supply native execution | A [`RuntimeProvider`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/src/sessions/runtimes.rs) when the execution path needs an additional runtime | Follow the [CUDA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/src/xla/mod.rs) from registration through completion and teardown. See [Custom Calls and Native Code](custom-calls-and-native-code.md). |
 
-Prefer the rows near the top. A Rust function over existing capabilities runs on every backend that provides them,
-and a composite changes a derivative without a new operation. A new operation is a separate contract for each path
-it takes: interpretation on the host, each transform and the lowering of each compiled backend. An operation that
-has some of these rules and not others runs on the paths it covers, and [Writing a Backend](writing-a-backend.md)
-shows how a missing one is reported.
+Start with a Rust function over existing capabilities. A capability lets you call an operation, but a backend can still
+reject a particular case, as [Writing a Backend](writing-a-backend.md#checking-a-backend-against-its-type-rules) shows
+for a maximum. To change a derivative, try a composite. A new primitive needs a rule for each path it supports,
+including interpretation on the host, each transform and lowering on each compiled backend.
 
 The guides teach the public contract and give you a program you can build downstream. The API reference for
 [`Context`](../api/ryft/trait.Context.html), [`Value`](../api/ryft/trait.Value.html) and

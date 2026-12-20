@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 
-use ryft::{DataType, Parameter, ParameterError, ParameterPath, Parameterized, Placeholder, Typed};
+use ryft::{
+    DataType, Parameter, ParameterError, ParameterParameterizedFamily, ParameterPath, Parameterized, Placeholder,
+    Typed, VecParameterizedFamily,
+};
 
 /// Helper for asserting that a [`Parameterized`] type has a specific [`Parameterized::ParameterStructure`] type.
 fn assert_parameter_structure_type<P: Parameter, T: Parameterized<P, ParameterStructure = S>, S>() {}
@@ -76,6 +79,41 @@ fn test_struct_with_parameterized_generics() {
     let mapped = state.map_parameters(i64::from).unwrap();
     assert_eq!(mapped, State { count: 1i64, moments: vec![(2i64, 3i64)], inner: ([4i64], 5i32) });
     assert_eq!(mapped.parameter_structure(), structure);
+}
+
+#[test]
+fn test_struct_with_generic_family() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct Moment<P: Parameter>(P);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct State<P: Parameter, S: Parameterized<P, Family = F>, F> {
+        count: P,
+        moment: S,
+    }
+
+    let state = State { count: 1i32, moment: Moment(2i32) };
+    let mapped: State<i64, Moment<i64>, Moment<Placeholder>> = state.map_parameters(i64::from).unwrap();
+    assert_eq!(mapped, State { count: 1i64, moment: Moment(2i64) });
+}
+
+#[test]
+fn test_struct_with_concrete_and_inferred_families() {
+    #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
+    struct State<P: Parameter, S, I: Parameterized<P>>
+    where
+        S: ryft::Parameterized<P, Family = VecParameterizedFamily<ParameterParameterizedFamily>>,
+    {
+        count: P,
+        values: S,
+        inner: I,
+    }
+
+    let state = State { count: 1i32, values: vec![2i32, 3], inner: [4i32] };
+    let structure = state.parameter_structure();
+    assert_eq!(structure, State { count: Placeholder, values: vec![Placeholder, Placeholder], inner: [Placeholder] });
+    let rebuilt = State::from_parameters(structure, [5i64, 6, 7, 8]);
+    assert_eq!(rebuilt, Ok(State { count: 5i64, values: vec![6i64, 7], inner: [8i64] }));
 }
 
 #[test]
@@ -643,15 +681,17 @@ fn test_simple_enum() {
 #[test]
 fn test_enum_with_parameterized_generic() {
     #[derive(Clone, Debug, PartialEq, Eq, Parameterized)]
-    enum Choice<P: Parameter, S: Parameterized<P>> {
+    enum Choice<P: Parameter, S: Parameterized<P>, M> {
         Leaf(P),
-        Nested { parameters: (S,) },
+        Nested { parameters: ((S,), M) },
     }
 
-    let mut value = Choice::<i32, _>::Nested { parameters: (vec![1i32, 2],) };
+    // Only the nested structure contributes leaves. The iterator does not depend on the metadata type `M`.
+    let mut value = Choice::<i32, _, _>::Nested { parameters: ((vec![1i32, 2],), "tag") };
     *value.parameters_mut().next().unwrap() = 3;
-    assert_eq!(value.map_parameters(i64::from).unwrap(), Choice::<i64, _>::Nested { parameters: (vec![3i64, 2],) });
-    assert_eq!(Choice::<i32, Vec<i32>>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
+    let mapped = value.map_parameters(i64::from).unwrap();
+    assert_eq!(mapped, Choice::<i64, _, _>::Nested { parameters: ((vec![3i64, 2],), "tag") });
+    assert_eq!(Choice::<i32, Vec<i32>, ()>::Leaf(4).into_parameters().collect::<Vec<_>>(), [4]);
 }
 
 #[test]

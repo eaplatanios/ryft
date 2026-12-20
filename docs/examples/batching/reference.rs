@@ -23,12 +23,14 @@ fn assert_close(
             assert!((actual - expected).abs() < 1e-6);
         }
     }
+
     Ok(())
 }
 // ANCHOR_END: assert_close
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create the model and the four labeled examples from the XOR tutorial.
     let (model, inputs, targets) = xor_problem()?;
 
     // Batch a gradient calculation over the four examples. The model is

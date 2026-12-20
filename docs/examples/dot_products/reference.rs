@@ -61,6 +61,8 @@ fn main() -> Result<(), ProgramError> {
     println!("outputs = {:.4?}", outputs.chunks(2).collect::<Vec<_>>());
     let expected_weights = [0.5f32, 0.5, 0.75, 0.25, 0.25, 0.75];
     let expected_outputs = [2.0f32, 2.0, 3.0, 1.0, 1.0, 3.0];
+    assert_eq!(weights.len(), expected_weights.len());
+    assert_eq!(outputs.len(), expected_outputs.len());
     for (weight, expected) in weights.iter().zip(expected_weights) {
         assert!((weight - expected).abs() < 1e-6);
     }

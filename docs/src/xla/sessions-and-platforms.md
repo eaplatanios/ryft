@@ -1,7 +1,8 @@
 # Sessions and Platforms
 
-A _session_ owns the connection between your program and the devices XLA can run on. It holds the client for one
-_platform_, such as the CPU or CUDA, along with the compilation cache and the arrays placed on its devices.
+A _session_ connects your program to the devices XLA can run on. It holds a client for one _platform_, such as the CPU
+or CUDA, and a compilation cache. Each device array keeps a handle to its session. You can drop the original session
+handle and continue to use the array.
 
 This chapter asks a session what it selected. You will read the platform and devices that `Session::new` chose, see
 where an upload lands by default, and ask for a specific platform to turn a silent fallback into an error. It applies
@@ -22,7 +23,8 @@ a copy is already cached. No accelerator feature is enabled, so the following pr
 {{#include ../../examples/sessions/platform.rs:main}}
 ```
 
-With only the `xla` feature enabled, `cargo run` prints the following on every host:
+Run `cargo run` with only the `xla` feature enabled. Compare the first line, where automatic selection succeeds on the
+CPU, with the last line, where the explicit request for CUDA names the missing feature.
 
 ```text
 {{#include ../../examples/sessions/platform_output.txt}}

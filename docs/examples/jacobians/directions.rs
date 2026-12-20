@@ -4,6 +4,7 @@ use ryft::{Array, Mul, ProgramError, Reduce, differentiate_at, trace};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Put the two signals in the rows of a matrix.
     let signals = Array::matrix(2, 3, vec![-2.0f32, 0.0, 3.0, 1.0, 2.0, 2.0])?;
 
     // Record the operations that each Jacobian runs and print them.

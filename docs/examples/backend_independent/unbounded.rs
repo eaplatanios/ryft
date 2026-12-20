@@ -8,6 +8,7 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Build the XOR model and its inputs for one gradient descent step.
     let (model, inputs, targets) = xor_problem()?;
     let learning_rate = Array::scalar(0.1f32)?;
 

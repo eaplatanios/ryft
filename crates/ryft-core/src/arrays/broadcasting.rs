@@ -184,8 +184,12 @@ impl Broadcastable for DataType {
 
 impl Broadcastable for Shape {
     fn broadcast(&self, other: &Self) -> Result<Self, BroadcastingError> {
-        if self == other {
+        if self == other || other.rank() == 0 {
             return Ok(self.clone());
+        }
+
+        if self.rank() == 0 {
+            return Ok(other.clone());
         }
 
         // Handle differing array ranks by (conceptually) padding the shorter shape with ones on the left
@@ -219,129 +223,35 @@ impl Broadcastable for Shape {
             return Ok(self.clone());
         }
 
-        if self.rank() > other.rank() {
-            return Err(BroadcastingError::IncompatibleShapes { lhs: self.clone(), rhs: other.clone() });
+        if self.is_broadcastable_to(other) {
+            Ok(other.clone())
+        } else {
+            Err(BroadcastingError::IncompatibleShapes { lhs: self.clone(), rhs: other.clone() })
         }
-
-        // Handle differing array ranks by (conceptually) padding the dimension sizes of the left shape with
-        // ones on the left (i.e., as a prefix), up to the rank of the right shape.
-        let broadcasted_rank = other.rank();
-        let offset = broadcasted_rank - self.rank();
-        let mut broadcasted_shape = Vec::with_capacity(broadcasted_rank);
-        for i in 0..broadcasted_rank {
-            let self_size = if i < offset { Dimension::Static(1) } else { self.dimensions()[i - offset].clone() };
-            let other_size = other.dimensions()[i].clone();
-            let broadcasted_size = match (&self_size, &other_size) {
-                (Dimension::Static(1), _) => other_size,
-                (Dimension::Static(x), Dimension::Static(y)) if x == y => Dimension::Static(*y),
-                (Dimension::Dynamic(x), Dimension::Dynamic(y)) if x == y => Dimension::Dynamic(y.clone()),
-                _ => {
-                    return Err(BroadcastingError::IncompatibleShapes { lhs: self.clone(), rhs: other.clone() });
-                }
-            };
-            broadcasted_shape.push(broadcasted_size);
-        }
-
-        Ok(Shape::new(broadcasted_shape))
     }
 
     fn is_broadcastable_to(&self, other: &Self) -> bool {
-        if self.rank() > other.rank() {
-            return false;
-        }
-
-        let broadcasted_rank = other.rank();
-        let offset = broadcasted_rank - self.rank();
-        for i in 0..broadcasted_rank {
-            let self_size = if i < offset { Dimension::Static(1) } else { self.dimensions()[i - offset].clone() };
-            let other_size = other.dimensions()[i].clone();
-            match (&self_size, &other_size) {
-                (Dimension::Static(1), _) => continue,
-                (Dimension::Static(x), Dimension::Static(y)) if x == y => continue,
-                (Dimension::Dynamic(x), Dimension::Dynamic(y)) if x == y => continue,
-                _ => return false,
-            };
-        }
-
-        true
+        // Align trailing dimensions. Missing leading dimensions of the source act as singletons.
+        self.rank() <= other.rank()
+            && self
+                .dimensions()
+                .iter()
+                .rev()
+                .zip(other.dimensions().iter().rev())
+                .all(|(source, target)| matches!(source, Dimension::Static(1)) || source == target)
     }
 }
 
 impl<T: Parameterized<ArrayType>> Broadcastable for T {
+    #[inline]
     fn broadcast(&self, other: &Self) -> Result<Self, BroadcastingError> {
-        let broadcast_to = |lhs: &Self, rhs: &Self| -> Result<Self, BroadcastingError> {
-            let structure = rhs.parameter_structure();
-            let broadcasted_array_types = lhs
-                .broadcast_to_parameter_structure::<T>(structure.clone())?
-                .parameters()
-                .zip(rhs.parameters())
-                .map(|(lhs, rhs)| {
-                    if lhs.memory() != rhs.memory() {
-                        return Err(BroadcastingError::IncompatibleMemories { lhs: lhs.memory(), rhs: rhs.memory() });
-                    }
-                    let broadcasted_data_type = lhs.data_type().broadcast(&rhs.data_type())?;
-                    let broadcasted_shape = lhs.shape().broadcast(rhs.shape())?;
-                    let broadcasted_layout = (lhs.layout() == rhs.layout()).then(|| lhs.layout().cloned()).flatten();
-                    let broadcasted_sharding = broadcast_sharding(
-                        lhs.shape(),
-                        lhs.sharding(),
-                        rhs.shape(),
-                        rhs.sharding(),
-                        &broadcasted_shape,
-                    )?;
-                    let existing = [lhs, rhs].into_iter().find(|r#type| {
-                        r#type.data_type() == broadcasted_data_type
-                            && r#type.shape() == &broadcasted_shape
-                            && r#type.layout() == broadcasted_layout.as_ref()
-                            && r#type.sharding() == broadcasted_sharding.as_ref()
-                    });
-                    let output =
-                        existing.cloned().unwrap_or_else(|| ArrayType::new(broadcasted_data_type, broadcasted_shape));
-                    Ok(output
-                        .with_layout(broadcasted_layout)
-                        .with_sharding(broadcasted_sharding)?
-                        .with_memory(lhs.memory()))
-                })
-                .collect::<Result<Vec<_>, BroadcastingError>>()?;
-            Ok(Self::from_parameters(structure, broadcasted_array_types)?)
-        };
-
-        match broadcast_to(self, other) {
-            Ok(broadcasted) => Ok(broadcasted),
-            Err(_) => broadcast_to(other, self),
-        }
+        broadcast_array_types(self, other, BroadcastMode::Symmetric)
+            .or_else(|_| broadcast_array_types(other, self, BroadcastMode::Symmetric))
     }
 
+    #[inline]
     fn broadcast_to(&self, other: &Self) -> Result<Self, BroadcastingError> {
-        let structure = other.parameter_structure();
-        let broadcasted_array_types = self
-            .broadcast_to_parameter_structure::<T>(structure.clone())?
-            .parameters()
-            .zip(other.parameters())
-            .map(|(lhs, rhs)| {
-                if lhs.memory() != rhs.memory() {
-                    return Err(BroadcastingError::IncompatibleMemories { lhs: lhs.memory(), rhs: rhs.memory() });
-                }
-                let broadcasted_data_type = lhs.data_type().broadcast_to(&rhs.data_type())?;
-                let broadcasted_shape = lhs.shape().broadcast_to(rhs.shape())?;
-                let broadcasted_sharding =
-                    broadcast_sharding(lhs.shape(), lhs.sharding(), rhs.shape(), rhs.sharding(), &broadcasted_shape)?;
-                let broadcasted_layout = rhs.layout().cloned();
-                let existing = [lhs, rhs].into_iter().find(|r#type| {
-                    r#type.data_type() == broadcasted_data_type
-                        && r#type.shape() == &broadcasted_shape
-                        && r#type.layout() == broadcasted_layout.as_ref()
-                        && r#type.sharding() == broadcasted_sharding.as_ref()
-                });
-                let output =
-                    existing.cloned().unwrap_or_else(|| ArrayType::new(broadcasted_data_type, broadcasted_shape));
-                Ok(output
-                    .with_layout(broadcasted_layout)
-                    .with_sharding(broadcasted_sharding)?
-                    .with_memory(lhs.memory()))
-            })
-            .collect::<Result<Vec<_>, BroadcastingError>>()?;
-        Ok(Self::from_parameters(structure, broadcasted_array_types)?)
+        broadcast_array_types(self, other, BroadcastMode::Directional)
     }
 
     fn is_broadcastable_to(&self, other: &Self) -> bool {
@@ -355,6 +265,54 @@ impl<T: Parameterized<ArrayType>> Broadcastable for T {
                 && is_sharding_broadcastable_to(lhs.shape(), lhs.sharding(), rhs.shape(), rhs.sharding())
         })
     }
+}
+
+/// Determines how to combine each pair of [`ArrayType`]s after aligning the parameter structures.
+enum BroadcastMode {
+    /// Find a common data type and shape, retaining the layout only when both inputs agree.
+    Symmetric,
+
+    /// Require the left input to broadcast to the data type and shape of the right input and adopt its layout.
+    Directional,
+}
+
+/// Aligns the left-hand side input to the right-hand side structure and updates the aligned array types in place.
+fn broadcast_array_types<T: Parameterized<ArrayType>>(
+    lhs: &T,
+    rhs: &T,
+    mode: BroadcastMode,
+) -> Result<T, BroadcastingError> {
+    let mut output = lhs.broadcast_to_parameter_structure::<T>(rhs.parameter_structure())?;
+    for (lhs, rhs) in output.parameters_mut().zip(rhs.parameters()) {
+        if lhs.memory() != rhs.memory() {
+            return Err(BroadcastingError::IncompatibleMemories { lhs: lhs.memory(), rhs: rhs.memory() });
+        }
+
+        let (data_type, shape, layout) = match mode {
+            BroadcastMode::Symmetric => (
+                lhs.data_type().broadcast(&rhs.data_type())?,
+                lhs.shape().broadcast(rhs.shape())?,
+                if lhs.layout() == rhs.layout() { lhs.layout() } else { None },
+            ),
+            BroadcastMode::Directional => {
+                (lhs.data_type().broadcast_to(&rhs.data_type())?, lhs.shape().broadcast_to(rhs.shape())?, rhs.layout())
+            }
+        };
+
+        let sharding = broadcast_sharding(lhs.shape(), lhs.sharding(), rhs.shape(), rhs.sharding(), &shape)?;
+
+        // Reuse matching metadata, but still validate the sharding when attaching it to the output.
+        let existing = [&*lhs, rhs].into_iter().find(|r#type| {
+            r#type.data_type() == data_type
+                && r#type.shape() == &shape
+                && r#type.layout() == layout
+                && r#type.sharding() == sharding.as_ref()
+        });
+        let array_type = existing.cloned().unwrap_or_else(|| ArrayType::new(data_type, shape));
+        *lhs = array_type.with_layout(layout.cloned()).with_sharding(sharding)?.with_memory(rhs.memory());
+    }
+
+    Ok(output)
 }
 
 /// Broadcasts an optional [`Sharding`] paired with a [`Shape`] to another optional [`Sharding`] paired with a [`Shape`]
@@ -660,6 +618,11 @@ mod tests {
         assert_eq!(directional, shape);
         assert_eq!(symmetric.dimensions().as_ptr(), shape.dimensions().as_ptr());
         assert_eq!(directional.dimensions().as_ptr(), shape.dimensions().as_ptr());
+
+        let scalar = Shape::scalar();
+        assert_eq!(scalar.broadcast(&shape).unwrap().dimensions().as_ptr(), shape.dimensions().as_ptr());
+        assert_eq!(shape.broadcast(&scalar).unwrap().dimensions().as_ptr(), shape.dimensions().as_ptr());
+        assert_eq!(scalar.broadcast_to(&shape).unwrap().dimensions().as_ptr(), shape.dimensions().as_ptr());
     }
 
     #[test]

@@ -4,6 +4,7 @@ use ryft::{Array, Mul, ProgramError, Reduce, differentiate_at, trace};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Choose a direction that changes only the last sample.
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
     let tangent = Array::vector(vec![0.0f32, 0.0, 1.0])?;
 

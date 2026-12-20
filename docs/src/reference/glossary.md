@@ -12,7 +12,9 @@ function is a capture. See [Differentiation](../differentiation/differentiation.
 **Ahead-of-time bundle.** A compiled kernel stored so that a later process can load and run it without a kernel
 compiler. See [Tuning and Ahead-of-Time Bundles](../kernels/tuning-and-ahead-of-time-bundles.md).
 
-**All-reduce.** The collective that sums a value over a group of devices. See [Differentiation and
+**All-reduce.** A collective that combines the contributions of a group of devices and gives every device in the group
+the result. Summing the local values 3, 7, 11 and 15 gives each device 36. See [Manual Parallelism with
+`shard_map`](../sharding/manual-parallelism-with-shard-map.md) and [Differentiation and
 Sharding](../differentiation/differentiation-and-sharding.md).
 
 **Array.** A rectangular collection of elements of one data type, described by its shape. The reference backend provides
@@ -79,14 +81,15 @@ Cache](../compilation/compilation-cache.md).
 **Compiled.** Said of a call that runs a function as one executable that XLA prepared for the types of its inputs, in
 contrast to eager execution. See the [Introduction](../index.md).
 
-**Composite.** A function that carries its own rules for some transforms, such as a custom derivative. Every transform
-without a rule runs the function's body, its primal. See [Custom Derivatives](../differentiation/custom-derivatives.md).
-[Dot Products and Einsum](../operations/dot-products-and-einsum.md) describes the same kind of value from the side of
-the program, as a function that a program calls by name with a body of ordinary operations, such as `EinsumComposite`.
+**Composite.** A function built from operations that can carry its own transform rules. A composite with only a VJP rule
+rejects forward mode. A named composite needs a derivative rule or an explicit `with_jvp_from_primal` to allow
+differentiation. See [Custom Derivatives](../differentiation/custom-derivatives.md) and the example of a named
+composite, `EinsumComposite`, in [Dot Products and Einsum](../operations/dot-products-and-einsum.md).
 
-**Context.** The object that decides what applying an operation means, for example computing it at once or recording it
-in a program. Source identifiers such as `Value::Domain` and `DomainTracer` use the older word domain for it. See
-[Backends and Contexts](../concepts/backends-and-contexts.md).
+**Context.** An object that lifts stored constants into values and binds operations to their inputs. Given the signal
+$(-2, 0, 3)$, the eager context computes its energy, 13. The tracing context records the multiplication and sum for
+later replay. See [Backends and Contexts](../concepts/backends-and-contexts.md) and [Replaying a
+Program](../extending/writing-a-backend.md#replaying-a-program).
 
 **Contraction.** An operation that pairs dimensions of two arrays, multiplies the paired elements and sums over some of
 those dimensions, such as a matrix product. See [Dot Products and Einsum](../operations/dot-products-and-einsum.md).
@@ -115,8 +118,14 @@ Arrays](../arrays/creating-arrays.md).
 **Discharge.** Rewriting every reference of a program as explicit values. See [Transforms and
 References](../references/transforms-and-references.md).
 
-**Dispatcher.** What `jit` returns, a value that compiles a function on demand and keeps the versions it compiled for
-reuse. See [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
+**Dispatcher.** The value that `jit` returns. On `execute` it looks up a specialization for the inputs. On a miss it
+traces and lowers the function, then requests an executable from the session's compilation cache. See [Just-In-Time
+Compilation](../compilation/just-in-time-compilation.md).
+
+**Domain.** The types, values, constants and operations a program can use. For example, `SignalContext` implements
+[`Domain`](../api/ryft/trait.Domain.html) to select `ArrayType`, `Signal` for both values and constants, and
+`SignalOperation`. Its [`Context`](../api/ryft/trait.Context.html) implementation says how to apply those operations.
+See [Writing a Backend](../extending/writing-a-backend.md#the-context).
 
 **Donation.** Permission for an executable to reuse the device buffer of an input for an output. XLA may still allocate
 new outputs. See [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
@@ -228,7 +237,8 @@ program. See [Customizing Operation Transforms](../operations/customizing-operat
 **Phase.** A step of the lifecycle of a compiled function, namely tracing, lowering, compilation or execution. See
 [Staging and Ahead-of-Time Compilation](../compilation/staging-and-ahead-of-time-compilation.md).
 
-**PJRT plugin.** A shared library that runs programs on one platform, such as CUDA. See
+**PJRT plugin.** An implementation of the runtime interface that compiles and runs programs on one platform. Ryft links
+the CPU plugin into the program and loads accelerator plugins such as CUDA from shared libraries. See
 [Installation](../getting-started/installation.md).
 
 **Placeholder.** The leaf type of a parameter structure, which stands for a leaf without holding a value. See [Parameter
@@ -240,9 +250,9 @@ See [Sessions and Platforms](../xla/sessions-and-platforms.md).
 **Poisoned tracer.** A tracer that stands for the error of a failed operator inside `trace`, so that the rest of the
 function runs and `trace` returns the error. See [Errors and Operators](../concepts/errors-and-operators.md).
 
-**Primal.** The body of a composite, which runs on every call and for every transform without a rule of its own, except
-forward mode on a composite that has only reverse mode rules, which is rejected. In differentiation, the primal values
-are the ordinary values that tangents accompany. See [Custom Derivatives](../differentiation/custom-derivatives.md).
+**Primal.** The ordinary computation of a function, or a value in that computation. For $f(x) = x^2$ at $x = 3$ with
+input tangent 1, the primal output is 9 and the output tangent is 6. On a composite, `with_jvp_from_primal` tells Ryft
+to derive the forward mode rule from the body. See [Custom Derivatives](../differentiation/custom-derivatives.md).
 
 **Program.** The guide uses the word in two senses. Most chapters mean an immutable, typed record of the operations that
 a function applied to tracers, which Ryft can replay, transform, compile or print, as [Transforms and
@@ -290,8 +300,8 @@ a weight on the output, as `gradient` and `vjp` do. See
 
 ## S
 
-**Session.** The owner of the connection between a program and the devices that XLA can run on. It holds the client of
-one platform, compiles functions for it and owns the arrays placed there. See [Sessions and
+**Session.** A handle to the client, devices and compilation cache used to run XLA programs on one platform. Each XLA
+array retains its session and shares its storage with its clones. See [Sessions and
 Platforms](../xla/sessions-and-platforms.md).
 
 **Shape.** The list of the extents of the dimensions of an array, such as `[4, 3]`. The type of an array combines its
@@ -300,8 +310,8 @@ data type and its shape, as in `f32[4, 3]`. See [Creating Arrays](../arrays/crea
 **Sharding.** How each dimension of an array is split over the axes of a mesh. See [Meshes and Sharded
 Arrays](../sharding/meshes-and-sharded-arrays.md).
 
-**Specialization.** A version of a function that a dispatcher compiled for one specialization key, which combines the
-static input, the structure of the dynamic input and the type and placement of each array. See [Just-In-Time
+**Specialization.** A version of a function for one specialization key. The key combines the static input, the structure
+of the dynamic input and the type and placement of each array. See [Just-In-Time
 Compilation](../compilation/just-in-time-compilation.md).
 
 **Staged function.** A function traced into a program for one input type and not yet compiled. Staging is the step that
@@ -342,8 +352,14 @@ See [Tuning and Ahead-of-Time Bundles](../kernels/tuning-and-ahead-of-time-bundl
 
 ## U
 
-**Unreduced.** Said of a value whose devices hold partial sums that add up to the value. A reduced value is the same on
-every device. See [Differentiation and Sharding](../differentiation/differentiation-and-sharding.md).
+**Unreduced.** Said of a value whose contributions along named mesh axes still need to be combined. For two devices
+holding 1 and 5 along `x`, the logical value is 6 for a sum, 5 for a maximum and 1 for a minimum. A value reduced along
+`x` agrees across `x` and can still be split along another axis. Reverse mode supports unreduced sums only. See [Meshes
+and Sharded Arrays](../sharding/meshes-and-sharded-arrays.md) and [Differentiation and
+Sharding](../differentiation/differentiation-and-sharding.md).
+
+**Update.** An optimizer returns one signed change per parameter. Calling `model.apply_update(update)` returns the next
+model. See [Optimizers](../training/optimizers.md).
 
 ## V
 

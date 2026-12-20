@@ -76,6 +76,16 @@ impl LowerableOperation for DotOperation {
             output_type.data_type(),
         );
 
+        // XLA's CPU compiler rounds the `f32` inputs of `BF16_BF16_F32` only for small contractions and contracts the
+        // stored inputs of larger matrix products (e.g., of two `8 × 8` matrices), so a CPU target rounds them here.
+        let rounds_f32_inputs =
+            targets_cpu && matches!(precision, DotPrecision::Preset(DotAlgorithmPreset::BF16_BF16_F32));
+        let computation_type = |data_type: DataType| match data_type {
+            DataType::F32 if rounds_f32_inputs => DataType::BF16,
+            _ => data_type,
+        };
+        let (left_data_type, right_data_type) = (computation_type(left_data_type), computation_type(right_data_type));
+
         let mut inputs = [input_values[0], input_values[1]];
         for ((input, input_type), computation_type) in
             inputs.iter_mut().zip(input_types).zip([left_data_type, right_data_type])
@@ -1076,6 +1086,52 @@ mod tests {
             "},
         );
 
+        // The `BF16_BF16_F32` preset computes with inputs that are stored as `f32`, so it emits no conversions for
+        // them. A CPU target converts them nonetheless, because XLA's CPU compiler would otherwise contract the stored
+        // inputs of larger matrix products.
+        assert_eq!(
+            lowered_dot_module(
+                DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32),
+                f32_type.clone(),
+                f32_type.clone(),
+                Some("cuda"),
+            )?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
+                    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], \
+                    precision = [DEFAULT, DEFAULT], algorithm = <lhs_precision_type = bf16, \
+                    rhs_precision_type = bf16, accumulation_type = f32, lhs_component_count = 1, \
+                    rhs_component_count = 1, num_primitive_operations = 1, \
+                    allow_imprecise_accumulation = false> : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+                    return %0 : tensor<2x2xf32>
+                  }
+                }
+            "},
+        );
+        assert_eq!(
+            lowered_dot_module(
+                DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32),
+                f32_type.clone(),
+                f32_type.clone(),
+                Some("cpu"),
+            )?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
+                    %0 = stablehlo.convert %arg0 : (tensor<2x2xf32>) -> tensor<2x2xbf16>
+                    %1 = stablehlo.convert %arg1 : (tensor<2x2xf32>) -> tensor<2x2xbf16>
+                    %2 = stablehlo.dot_general %0, %1, contracting_dims = [1] x [0], \
+                    precision = [DEFAULT, DEFAULT], algorithm = <lhs_precision_type = bf16, \
+                    rhs_precision_type = bf16, accumulation_type = f32, lhs_component_count = 1, \
+                    rhs_component_count = 1, num_primitive_operations = 1, \
+                    allow_imprecise_accumulation = false> : (tensor<2x2xbf16>, tensor<2x2xbf16>) -> tensor<2x2xf32>
+                    return %2 : tensor<2x2xf32>
+                  }
+                }
+            "},
+        );
+
         // The `Any_F8` presets name the two 8-bit input types, declare `f32` accumulation, and produce a listed
         // output type directly.
         assert_eq!(
@@ -1191,8 +1247,7 @@ mod tests {
         assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
 
         // The same preset also rounds inputs that are stored as `f32`, where the tie `33685504` rounds to `2²⁵` at
-        // `bf16`. XLA does that on GPUs for every contraction. Its CPU backend ignores the algorithm of contractions
-        // over more than one pair of elements, so a single pair is contracted here.
+        // `bf16`.
         let reference_stored = CoreArray::vector(vec![33685504.0f32])?;
         let reference_unit = CoreArray::vector(vec![1.0f32])?;
         let stored = replicated_array(&session, &mesh, DataType::F32, &[1], &reference_stored.logical_bytes());
@@ -1204,6 +1259,19 @@ mod tests {
             DotAlgorithmPreset::BF16_BF16_F32.into(),
         )?;
         assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[33554432.0f32]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+
+        // XLA rounds such inputs on GPUs for every contraction. Its CPU compiler contracts the stored inputs of larger
+        // matrix products (e.g., of two `8 × 8` matrices), which is why the lowering converts them for a CPU target.
+        let reference_stored = CoreArray::matrix(8, 8, vec![1.0 + 2f32.powi(-10); 64])?;
+        let reference_unit = CoreArray::matrix(8, 8, vec![1.0f32; 64])?;
+        let stored = replicated_array(&session, &mesh, DataType::F32, &[8, 8], &reference_stored.logical_bytes());
+        let unit = replicated_array(&session, &mesh, DataType::F32, &[8, 8], &reference_unit.logical_bytes());
+        let matmul = DotDimensionNumbers::matmul();
+        let product = stored.dot_with_precision(&unit, &matmul, DotAlgorithmPreset::BF16_BF16_F32.into())?;
+        let reference_product =
+            reference_stored.dot_with_precision(&reference_unit, &matmul, DotAlgorithmPreset::BF16_BF16_F32.into())?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[8.0f32; 64]));
         assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
 
         // Per-input precisions are hints that the CPU backend ignores.

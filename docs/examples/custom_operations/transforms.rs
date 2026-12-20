@@ -5,6 +5,7 @@ use ryft::{Batch, BatchAxis, differentiate_at};
 // ANCHOR: close
 /// Checks that two arrays of `f32` elements agree up to rounding.
 fn assert_close(actual: &Array, expected: &Array) -> Result<(), ProgramError> {
+    assert_eq!(actual.r#type().shape(), expected.r#type().shape());
     let actual = actual.elements::<f32>()?;
     let expected = expected.elements::<f32>()?;
     assert_eq!(actual.len(), expected.len());
@@ -12,15 +13,21 @@ fn assert_close(actual: &Array, expected: &Array) -> Result<(), ProgramError> {
         let tolerance = 1e-6 * expected.abs().max(1.0);
         assert!((actual - expected).abs() <= tolerance);
     }
+
     Ok(())
 }
 // ANCHOR_END: close
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Pair the sides of two triangles and use ones as the direction
+    // along which to measure the change in each length.
     let left = Array::vector(vec![3.0f32, 5.0])?;
     let right = Array::vector(vec![4.0f32, 12.0])?;
     let ones = Array::vector(vec![1.0f32, 1.0])?;
+
+    // Select the family that includes `hypotenuse` for the new operation.
+    // The composition uses the built-in family throughout.
     let context = ExtendedContext::new();
 
     // Differentiate in forward mode along both inputs, and compare with the

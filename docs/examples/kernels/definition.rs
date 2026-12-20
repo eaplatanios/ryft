@@ -4,6 +4,7 @@ use ryft::{Array, Typed, kernel};
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create a signal with a partial tile at the end.
     let samples = Array::vector(vec![-2.0f32, 1.0, 3.0, -4.0, 5.0])?;
 
     // Build the definition and print its call operation. This needs only the

@@ -1,10 +1,12 @@
 # Batching
 
-A training step usually needs one gradient for the whole batch, the gradient of the mean loss. Sometimes you need one
-gradient per example instead, to clip each one, to weight it, or to see which examples pull a weight in which direction.
-This chapter computes the four per-example gradients of the [XOR model](../training/xor.md) with one call to
-[`batch`](../api/ryft/fn.batch.html), and their mean with a named batch axis. It then checks both against a loop over
-the examples.
+A training step usually needs one gradient for the whole batch, the gradient of the mean loss. You may also want to clip
+or weight each example's gradient separately. Which examples would increase a particular weight, and which would
+decrease it?
+
+This chapter computes the four gradients of the [XOR model](../training/xor.md) with one call to
+[`batch`](../api/ryft/fn.batch.html) and averages them over a named batch axis. It checks each gradient against a loop
+over the examples and checks their mean against the gradient of the full batch.
 
 It assumes you have read [Training a Network on XOR](../training/xor.md), whose `Linear`, `Mlp`, `loss` and
 `xor_problem` the program reuses unchanged. The [Quickstart](../getting-started/quickstart.md) introduces `batch` with a
@@ -63,18 +65,18 @@ differences.
 
 ### What You Should See
 
-`cargo run` prints the same lines on both backends.
+Run `cargo run` on either backend. Look for the extra axis in `per example` and compare the signs of the four gradients.
+Which way will the first weight move under gradient descent on the full batch?
 
 ```text
 {{#include ../../examples/batching/reference_output.txt}}
 ```
 
-The first three lines are the types of `hidden.weights` and of its two gradients. The per-example gradients of that
-array have a leading axis of four, one `[2, 4]` gradient per example. The last two lines follow one weight,
-`hidden.weights[0][0]`. The four examples disagree about it. Two of the gradients are negative, so a gradient descent
-step on either of those examples alone would increase the weight, and the other two would decrease it. Their mean,
-0.2016, is the full-batch gradient from the [first update](../training/xor.md#the-first-gradient-descent-update) of the
-XOR tutorial.
+The first three lines are the types of `hidden.weights` and its two gradients. A leading axis of extent 4 indexes one
+`[2, 4]` gradient per example. The last two lines follow the first weight, `hidden.weights[0][0]`. Two gradients are
+negative, so a step on either of those examples alone would increase the weight. The other two would decrease it. The
+mean is positive, so the full batch would decrease the weight. The value 0.2016 matches the gradient in the [first Adam
+update](../training/xor.md#the-first-adam-update) of the XOR tutorial.
 
 ## How Batching Works
 
@@ -125,16 +127,19 @@ the function can then refer to the batch axis by that name.
 combines the values of all batch items, and with `ReductionKind::Mean` every batch item receives the mean of the four
 gradients. `try_map_parameters` applies it to each of the four gradient arrays.
 
-The mean is the full-batch gradient because the XOR loss is the mean of the four per-example losses $\ell_i$, and a
-gradient of a sum is the sum of the gradients:
+The XOR loss is the mean of the four per-example losses $\ell_i$. Differentiating the sum gives the sum of the
+gradients, so averaging the four gradients gives the full-batch gradient.
 
 $$
-\nabla L = \nabla \frac{1}{4} \sum_{i=1}^{4} \ell_i = \frac{1}{4} \sum_{i=1}^{4} \nabla \ell_i ,
-\qquad \frac{-0.7222 + 0.8038 - 0.0907 + 0.8155}{4} = 0.2016 .
+\nabla L = \nabla \frac{1}{4} \sum_{i=1}^{4} \ell_i = \frac{1}{4} \sum_{i=1}^{4} \nabla \ell_i .
 $$
+
+For `hidden.weights[0][0]`, the four printed values $-0.7222$, $0.8038$, $-0.0907$ and $0.8155$ sum to $0.8064$.
+Dividing by four gives $0.2016$, the value on the last line.
 
 A name that no enclosing `batch` binds is an error. Change `"examples"` to `"example"` in the call to `parallel_reduce`,
-and `batch` returns `Error: Axis(UnboundAxisName { name: "example" })`.
+and `batch` returns `Error: Axis(UnboundAxisName { name: "example" })`. Restore `"examples"` to match the name passed to
+`BatchAxisSpecification::named`.
 
 ### Checking Against a Loop
 
@@ -154,14 +159,17 @@ Error: MismatchedBatchSizes { expected: 2, actual: 4 }
 ```
 
 Axis 0 of `model.hidden.weights` has two entries and axis 0 of `model.hidden.bias` has four, so there is no single
-number of batch items. If the extents happened to agree, `batch` would accept the input and give each batch item a slice
-of every parameter array instead of the whole model. Replicate every leaf that all examples share.
+number of batch items. Even if the extents agreed, each batch item would receive a slice of every parameter array.
+Restore the original input axes to give every example the whole model.
 
 Requesting the wrong output axis fails as well. Replace the output axes with a single `BatchAxis::replicated()`, and
-`batch` returns `Error: MismatchedOutputAxes { expected: BatchAxis(None), actual: BatchAxis(Some(Axis(0))) }`, because
-the per-example gradients differ across batch items and a replicated output would have to discard all but one of them.
-Ryft never reduces a mapped output for you. Reduce it inside the function, as the program does with `parallel_reduce`,
-when one shared value is what you want.
+`batch` returns `Error: MismatchedOutputAxes { expected: BatchAxis(None), actual: BatchAxis(Some(Axis(0))) }`. The
+gradient has a mapped axis, so requesting a replicated result fails even if all the gradients happen to be equal. Ryft
+checks the axes without comparing the values.
+
+Restore the original output axes to keep the per-example gradients. To get one shared value, reduce the mapped values
+inside the function with `parallel_reduce` as the program does for the mean. If you batch a recorded program directly,
+[you can also keep the axes chosen by its batching rules](batching-rules-and-limits.md#changing-the-output-axes-policy).
 
 ## What Changes with XLA
 
@@ -180,8 +188,9 @@ The [XLA program](#xla) differs from the reference one in three places.
   `batch` rejects.
 - [Nested Differentiation and Other Transforms](../differentiation/nested-differentiation-and-other-transforms.md)
   checks a higher derivative and shows which transforms still apply across an XLA compilation boundary.
-- [Tracing a Batched Function](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#tracing-a-batched-function)
-  in the `ryft-core` README prints the program of a batched function and shows how the batching rule moves the axis
-  of a sum.
+- [Tracing a Batched Function][tracing-batched] in the `ryft-core` README prints the program of a batched function and
+  shows how the batching rule moves the axis of a sum.
 - The API reference for [`batch`](../api/ryft/fn.batch.html) and [`BatchingError`](../api/ryft/enum.BatchingError.html)
   defines how input and output axes are broadcast and every error that `batch` can return.
+
+[tracing-batched]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#tracing-a-batched-function

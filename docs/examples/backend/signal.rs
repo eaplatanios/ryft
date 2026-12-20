@@ -68,9 +68,10 @@ impl OperationProvider<ArrayType, ParallelVaryOperation> for SignalOperation {
     type Operation = Self;
 
     fn provide(
-        _request: ParallelVaryOperation,
-        _input_types: &[&ArrayType],
+        request: ParallelVaryOperation,
+        input_types: &[&ArrayType],
     ) -> Result<Self, ProgramError> {
+        let _ = (request, input_types);
         Err(ProgramError::UnsupportedOperation {
             message: "signal backend has no device mesh".to_string(),
         })
@@ -81,9 +82,10 @@ impl OperationProvider<ArrayType, BroadcastOperation> for SignalOperation {
     type Operation = Self;
 
     fn provide(
-        _request: BroadcastOperation,
-        _input_types: &[&ArrayType],
+        request: BroadcastOperation,
+        input_types: &[&ArrayType],
     ) -> Result<Self, ProgramError> {
+        let _ = (request, input_types);
         Err(ProgramError::UnsupportedOperation {
             message: "signal backend has no device mesh".to_string(),
         })
@@ -100,11 +102,13 @@ struct SignalContext {
 }
 
 impl SignalContext {
+    /// Stores one sample per entry of a rank-1 array.
     fn signal(&self, samples: Vec<f32>) -> Signal {
         let r#type = ArrayType::new_static(DataType::F32, [samples.len()]);
         Signal { r#type, samples, context: self.clone() }
     }
 
+    /// Counts successful calls to `bind` across clones of this context.
     fn bound_operations(&self) -> usize {
         self.bound.get()
     }
@@ -152,7 +156,13 @@ impl Context for SignalContext {
             SignalOperation::Reduce(reduce)
                 if reduce.kind() == ReductionKind::Sum =>
             {
-                vec![inputs[0].samples.iter().sum()]
+                // A scalar has no axes and a vector has just axis 0.
+                // With no axes to reduce, keep every sample.
+                if reduce.axes().is_empty() {
+                    inputs[0].samples.clone()
+                } else {
+                    vec![inputs[0].samples.iter().sum()]
+                }
             }
             _ => {
                 return Err(ProgramError::UnsupportedOperation {
@@ -176,17 +186,19 @@ impl Context for SignalContext {
 
     fn invoke_with_provenance_origin<T, F: FnOnce() -> T>(
         &self,
-        _origin: Provenance,
+        origin: Provenance,
         function: F,
     ) -> T {
+        let _ = origin;
         function()
     }
 
     fn invoke_with_provenance_scope<T, F: FnOnce() -> T>(
         &self,
-        _scope: ProvenanceScope,
+        scope: ProvenanceScope,
         function: F,
     ) -> T {
+        let _ = scope;
         function()
     }
 }
@@ -194,7 +206,8 @@ impl Context for SignalContext {
 // The context binds no named axes, because the backend has no device mesh
 // and no batching transform runs inside it.
 impl NamedAxes for SignalContext {
-    fn named_axis(&self, _name: &str) -> Option<NamedAxis> {
+    fn named_axis(&self, name: &str) -> Option<NamedAxis> {
+        let _ = name;
         None
     }
 
@@ -219,11 +232,31 @@ fn main() -> Result<(), ProgramError> {
     println!("Signal: energy = {output}");
     println!("bound operations: {}", context.bound_operations());
     assert_eq!(output.samples, expected);
+    assert_eq!(context.bound_operations(), 2);
 
-    // Ask for a reduction that the backend does not implement.
+    // Bind a sum over no axes directly. Calling `sum(&[])` would skip
+    // the backend, so it would miss a mistake in this case of `bind`.
+    let identity = ReduceOperation::new(vec![], ReductionKind::Sum);
+    let inputs = std::slice::from_ref(&samples);
+    let outputs = context.bind(identity, Vec::new(), inputs)?;
+    let unchanged = &outputs[0];
+    println!("sum over no axes: {unchanged}");
+    assert_eq!(context.bound_operations(), 3);
+    assert_eq!(unchanged.r#type, samples.r#type);
+    let count = unchanged.r#type.element_count()?;
+    assert_eq!(count, Some(unchanged.samples.len()));
+    assert_eq!(unchanged.samples, samples.samples);
+
+    // Ask for broadcasting and a maximum. These are valid for the input
+    // types, but both fail on this backend and leave the count unchanged.
+    assert!(matches!(
+        samples.mul(&output),
+        Err(ProgramError::UnsupportedOperation { .. })
+    ));
     let error = samples.max(&[0]).unwrap_err();
     println!("max: {error}");
     assert!(matches!(error, ProgramError::UnsupportedOperation { .. }));
+    assert_eq!(context.bound_operations(), 3);
 
     Ok(())
 }

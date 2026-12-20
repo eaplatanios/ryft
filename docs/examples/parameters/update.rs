@@ -7,6 +7,7 @@ use ryft::{
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Compute the starting loss and a gradient for each model parameter.
     let (model, inputs, targets) = xor_problem()?;
     let (before, gradients) = differentiate_at(model.clone())
         .with_captures((inputs.clone(), targets.clone()))

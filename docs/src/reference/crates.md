@@ -1,6 +1,6 @@
 # Crates
 
-The Ryft workspace contains 13 libraries and two unpublished crates that run from a checkout of the
+The Ryft workspace contains 14 libraries and two unpublished crates that run from a checkout of the
 [repository](https://github.com/eaplatanios/ryft). This page lists every crate with its purpose, Cargo features, README,
 the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at
 the commit that this guide documents.
@@ -8,14 +8,17 @@ the commit that this guide documents.
 ## Start with `ryft`
 
 Most programs need one dependency, the `ryft` crate. It always includes `ryft-core`, `ryft-macros` and `ryft-kernels`
-and re-exports the APIs of the first two at its root. Its features add the other libraries, each under a module of
-its own. The programs in this guide import everything through `ryft`, with the dependency entries that
-[Installation](../getting-started/installation.md#which-code-the-dependency-entries-install) explains.
+and re-exports the APIs of the first two at its root. Use `ryft::Array` for the built-in array and enable `xla` to use
+`ryft::xla::Session` through the same dependency.
+[Installation](../getting-started/installation.md#which-code-the-dependency-entries-install) explains the dependency
+entries.
 
 | Feature of `ryft` | What it adds | Where the reader finds it |
 |---|---|---|
 | None | `ryft-core`, `ryft-macros` and `ryft-kernels` | The crate root, `ryft::core`, `ryft::macros` and `ryft::kernels` |
 | `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
+| `ryft-mlir` and `ryft-pjrt` | The individual low-level bindings, each of which brings in `ryft-xla-sys` | `ryft::mlir` and `ryft::pjrt` |
+| `optimizers` (default) | `ryft-optimizers` | `ryft::optimizers` |
 | `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
 | `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression in `ryft-checkpoints` | `ryft::checkpoints` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
@@ -25,9 +28,12 @@ its own. The programs in this guide import everything through `ryft`, with the d
 | `mosaic` | `xla` and `ryft-mosaic` | `ryft::mosaic` |
 | `triton` | `ryft-triton` | `ryft::triton` |
 
-Depend on `ryft-xla-sys` directly if you need its raw bindings. The [feature
-flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) in the root README describe each feature
-in more detail, and [Platform Support](platform-support.md) records which platform features have been run.
+`ryft` does not re-export `ryft-xla-sys`. You can depend directly on a crate that `ryft` re-exports. [Training a Network
+on XOR](../training/xor.md) imports `ryft_optimizers::Adam` this way and leaves the `optimizers` feature of `ryft`
+disabled.
+
+The [feature flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) of the root README describe
+each feature in more detail, and [Platform Support](platform-support.md) records which platform features have been run.
 
 ## Libraries
 
@@ -47,11 +53,12 @@ commit.
 | [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, and composable program transformations | | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
 | [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.4` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
 
-### Save and Restore Training State
+### Train and Run Models
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
+| [`ryft-optimizers`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) | `0.0.1` | Composable gradient-based optimizers | | [Optimizers](../training/optimizers.md), [Training a Network on XOR](../training/xor.md) | [`ryft_optimizers`](../api/ryft_optimizers/index.html) |
+| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
 
 ### Compile for CPUs, GPUs and Other Accelerators
 
@@ -93,19 +100,21 @@ check the macros. Run both commands from the repository root.
 | [`ryft-macros-tests`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-macros-tests) | `crates/ryft-macros-tests` | Tests for Ryft macros | |
 
 `ryft-macros-tests` has no README. It compiles programs that use the derives and attribute macros against `ryft`,
-including programs that must fail to compile. `ryft-docs` depends on no Ryft crate and no native library. It runs the
-programs of this guide as separate Cargo projects with the dependency entries that each chapter shows.
+including programs that must fail to compile. `ryft-docs` depends on no other Ryft crate. It checks the examples as
+downstream Cargo projects, using the local checkout for Ryft dependencies so it can test changes before publication. The
+published dependency entries pin the corresponding Git commit.
 
 ## How the Crates Depend on Each Other
 
-The following table lists the dependencies of each library on other Ryft crates. An optional dependency is enabled by
-the feature in parentheses. The dependencies point from the integrations toward the core:
+The following table lists the dependencies of each of these libraries on other Ryft crates. An optional dependency is
+enabled by the feature in parentheses. The dependencies point from the integrations toward the core:
 
 | Crate | Ryft dependencies | Optional Ryft dependencies |
 |---|---|---|
 | `ryft-macros` | None | None |
 | `ryft-core` | `ryft-macros` | None |
 | `ryft-kernels` | `ryft-core`, `ryft-macros` | None |
+| `ryft-optimizers` | `ryft-core`, `ryft-macros` | None |
 | `ryft-checkpoints` | `ryft-core`, `ryft-macros` | `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-xla-sys` | None | None |
 | `ryft-mlir` | `ryft-xla-sys` | None |

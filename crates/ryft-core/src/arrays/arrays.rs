@@ -385,25 +385,41 @@ impl Array {
         function: impl Fn(Input, Input) -> Result<Output, ProgramError>,
     ) -> Result<Self, ProgramError> {
         self.validate_map_element_pairs(rhs, &output_type, Input::data_type(), Output::data_type())?;
-        let output_shape = output_type.static_shape().unwrap();
-        let lhs_shape = self.r#type.static_shape().unwrap();
-        let rhs_shape = rhs.r#type.static_shape().unwrap();
-        let output_strides = output_shape.row_major_strides();
-        let lhs_strides = lhs_shape.row_major_strides();
-        let rhs_strides = rhs_shape.row_major_strides();
+
         let lhs_addressing = ArrayAddressing::new(self.r#type.clone())?;
         let rhs_addressing = ArrayAddressing::new(rhs.r#type.clone())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         let mut output_bytes = output_addressing.allocate_storage()?;
-        for output_index in 0..output_addressing.element_count() {
-            let lhs_index =
-                Self::broadcast_index(output_index, &output_shape, &output_strides, &lhs_shape, &lhs_strides);
-            let rhs_index =
-                Self::broadcast_index(output_index, &output_shape, &output_strides, &rhs_shape, &rhs_strides);
+        let mut map_pair = |output_index, lhs_index, rhs_index| -> Result<(), ProgramError> {
             let left = Input::decode(&self.bytes[lhs_addressing.byte_range_for_flat_index(lhs_index)]);
             let right = Input::decode(&rhs.bytes[rhs_addressing.byte_range_for_flat_index(rhs_index)]);
             let output = function(left, right)?;
             output.encode(&mut output_bytes[output_addressing.byte_range_for_flat_index(output_index)]);
+            Ok(())
+        };
+
+        // Equal shapes share logical indices across physical layouts. When broadcasting a scalar, only its index
+        // changes to zero.
+        let lhs_is_scalar = self.r#type.rank() == 0;
+        let rhs_is_scalar = rhs.r#type.rank() == 0;
+        if lhs_is_scalar || rhs_is_scalar || self.r#type.shape() == rhs.r#type.shape() {
+            for index in 0..output_addressing.element_count() {
+                map_pair(index, if lhs_is_scalar { 0 } else { index }, if rhs_is_scalar { 0 } else { index })?;
+            }
+        } else {
+            let output_shape = output_type.static_shape().unwrap();
+            let lhs_shape = self.r#type.static_shape().unwrap();
+            let rhs_shape = rhs.r#type.static_shape().unwrap();
+            let output_strides = output_shape.row_major_strides();
+            let lhs_strides = lhs_shape.row_major_strides();
+            let rhs_strides = rhs_shape.row_major_strides();
+            for output_index in 0..output_addressing.element_count() {
+                let lhs_index =
+                    Self::broadcast_index(output_index, &output_shape, &output_strides, &lhs_shape, &lhs_strides);
+                let rhs_index =
+                    Self::broadcast_index(output_index, &output_shape, &output_strides, &rhs_shape, &rhs_strides);
+                map_pair(output_index, lhs_index, rhs_index)?;
+            }
         }
 
         Ok(Self { r#type: output_type, bytes: Arc::new(output_bytes) })
@@ -1888,6 +1904,25 @@ mod tests {
         let expected = Array::from_elements(output_type, &[1.0f64, 1.0, -1.0, 2.0, 2.0, 0.0]).unwrap();
         assert_eq!(output, expected);
         assert_eq!(output.storage_bytes(), expected.storage_bytes());
+
+        // Equal shapes use the same logical index in the reversed input, the dense input and the dense output.
+        let dense = Array::matrix(2, 3, vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        assert_eq!(
+            output.map_element_pairs::<f64, f64>(&dense, dense.r#type().into_owned(), |left, right| Ok(left - right)),
+            Ok(Array::matrix(2, 3, vec![0.0f64, -1.0, -4.0, -2.0, -3.0, -6.0]).unwrap()),
+        );
+
+        // A scalar broadcasts over the reversed input in logical order on either side of the subtraction.
+        let scalar = Array::scalar(2f64).unwrap();
+        let column_type = ArrayType::new_static(DataType::F64, [2, 1]);
+        assert_eq!(
+            scalar.map_element_pairs::<f64, f64>(&strided_column, column_type.clone(), |left, right| Ok(left - right)),
+            Ok(Array::matrix(2, 1, vec![2f64, 1.]).unwrap()),
+        );
+        assert_eq!(
+            strided_column.map_element_pairs::<f64, f64>(&scalar, column_type, |left, right| Ok(left - right)),
+            Ok(Array::matrix(2, 1, vec![-2f64, -1.]).unwrap()),
+        );
 
         // Callers must supply the actual input codec, the actual output codec, and the broadcast shape.
         assert!(matches!(

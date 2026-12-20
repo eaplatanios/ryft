@@ -7,6 +7,7 @@ fn main() -> Result<(), ProgramError> {
     let (_, program) = ryft::trace(energy, samples)?;
     println!("{program}");
     println!("bound operations: {}", context.bound_operations());
+    assert_eq!(context.bound_operations(), 0);
 
     // Interpret the program on another signal. Every operation
     // of the program is bound in the context.
@@ -14,6 +15,7 @@ fn main() -> Result<(), ProgramError> {
     let output = program.interpret_in_context(&context, next)?;
     println!("Signal: energy = {output}");
     println!("bound operations: {}", context.bound_operations());
+    assert_eq!(context.bound_operations(), 2);
 
     // Compare with an eager call on the reference backend.
     let expected = energy(Array::vector(vec![1.0f32, 2.0, 2.0])?)?;

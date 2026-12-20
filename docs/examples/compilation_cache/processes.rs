@@ -11,9 +11,13 @@ use ryft::{Array, ArrayType, DiskCache, Mul, ProgramError, Reduce};
 /// Computes the energy of one signal with two dispatchers of the same
 /// function, calls each twice and prints what the session's cache did.
 fn run(session: &Session) -> Result<(), Error> {
+    // Place the samples on the device that will run both dispatchers.
     let options = CompilationOptions::new(session.mesh([])?);
     let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
     let samples = session.place(samples, PlacementOptions::default())?;
+
+    // Each dispatcher starts empty. Its first call asks the session for an
+    // executable and the second reuses the specialization.
     for dispatcher in ["first", "second"] {
         let compiled = jit::<_, ArrayType, ArrayType, _>(
             |(), samples| Ok(energy(samples)?),
@@ -32,6 +36,7 @@ fn run(session: &Session) -> Result<(), Error> {
         );
     }
 
+    // Count the sources of the executables that the session handed out.
     let statistics = session.compilation_cache().statistics();
     println!(
         "  session cache: memory hits = {}, persistent hits = {}, \
@@ -59,8 +64,8 @@ fn stored_executables(directory: &Path) -> Result<usize, Error> {
 
 // ANCHOR: main
 fn main() -> Result<(), Error> {
-    // The second process reads the cache directory from the environment
-    // variable `RYFT_COMPILATION_CACHE_DIR`, which the first process sets.
+    // Read the cache directory from `RYFT_COMPILATION_CACHE_DIR` in the
+    // second process. The first process sets it below.
     if std::env::args().nth(1).as_deref() == Some("second") {
         let session = Session::builder().disk_cache_from_env().build()?;
         println!("second process:");
@@ -70,9 +75,8 @@ fn main() -> Result<(), Error> {
     // Open a disk cache in a new directory outside the project. The write
     // thresholds of zero store every executable, including the ones that
     // compile in less than the default of one second.
-    let directory = std::env::temp_dir()
-        .join(format!("ryft-compilation-cache-{}", std::process::id()));
-    let cache = DiskCache::open(directory.clone())?
+    let directory = tempfile::tempdir()?;
+    let cache = DiskCache::open(directory.path())?
         .with_write_thresholds(Duration::ZERO, 0);
 
     // Create a session, which connects this program to the devices that
@@ -81,18 +85,19 @@ fn main() -> Result<(), Error> {
     let session = Session::builder().disk_cache(cache).build()?;
     println!("first process:");
     run(&session)?;
-    let stored = stored_executables(&directory)?;
+    let stored = stored_executables(directory.path())?;
     println!("  executables on disk = {stored}");
 
     // Run this program again as a second process that uses the same cache.
     let status = Command::new(std::env::current_exe()?)
         .arg("second")
-        .env(DiskCache::ENV_VAR, &directory)
+        .current_dir(directory.path())
+        .env(DiskCache::ENV_VAR, directory.path())
         .status()?;
     assert!(status.success());
 
-    // Delete the cache directory.
-    std::fs::remove_dir_all(&directory)?;
+    // Delete the cache only after the second process has finished reading it.
+    directory.close()?;
 
     Ok(())
 }

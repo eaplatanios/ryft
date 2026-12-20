@@ -25,7 +25,8 @@ The only dependency is `ryft`, and `default-features = false` runs the example w
 {{#include ../../examples/programs/trace.rs:main}}
 ```
 
-`cargo run` prints the output type, the program, the replayed energy and the error that the last replay returns:
+Look for the two occurrences of `f32[3]` in the program. The same trace accepts different samples and returns 9, but the
+last call supplies four samples. The error names both the supplied type, `f32[4]`, and the required type, `f32[3]`.
 
 ```text
 {{#include ../../examples/programs/trace_output.txt}}
@@ -74,13 +75,26 @@ this for you and keeps one specialization per input type, as
 ## Composing a Second Transform
 
 Transforms stack. To record forward mode differentiation of `energy`, call `differentiate_at(...).jvp(...)` inside the
-function that `trace` records. A _JVP_ (Jacobian-vector product) evaluates the function together with its derivative in
-one direction, the _tangent_. To run it, keep the imports above with `differentiate_at` added and the `energy` function,
-and replace `main` with this excerpt:
+function that `trace` records. A _Jacobian-Vector Product_ (JVP) gives the derivative in one direction, the _tangent_.
+Here the tangent $(0, 0, 1)$ changes only the last sample. Look for the two products that contribute to the derivative
+of the energy.
+
+<details>
+<summary>Complete Reference Program for Tracing a JVP</summary>
+
+```toml
+{{#include ../../generated/programs-trace-jvp.toml}}
+```
 
 ```rust
+{{#include ../../examples/programs/jvp.rs:imports}}
+
+{{#include ../../examples/introduction/energy.rs:energy}}
+
 {{#include ../../examples/programs/jvp.rs:main}}
 ```
+
+</details>
 
 ```text
 {{#include ../../examples/programs/jvp_output.txt}}
