@@ -2836,7 +2836,10 @@ where
     type Operation = O;
 
     fn pruned_for_lowering(&self, target_platform: Option<&str>, rules: &LoweringRules) -> Result<Self, ProgramError> {
-        let program = self.clone().into_pruned()?.into_simplified()?;
+        // Dead code elimination keeps an unused call whose regions access references, even when the call owns all of
+        // them (e.g., a kernel call that a forward rule made for a primal value that the gradient does not use). Such
+        // a call is dropped here so that it is neither compiled nor executed.
+        let program = self.clone().into_pruned()?.into_simplified()?.without_unobserved_nested_references()?;
 
         // A call records the devices that its callee names when the callee is staged, from its whole program, so a call
         // whose outputs pruning dropped together with the only request that named them names no devices anymore, and it

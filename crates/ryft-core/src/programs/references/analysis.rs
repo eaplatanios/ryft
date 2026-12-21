@@ -92,7 +92,7 @@ use thiserror::Error;
 use crate::parameters::Parameterized;
 use crate::programs::ProgramError;
 use crate::programs::atoms::AtomId;
-use crate::programs::effects::{EffectClass, ReferenceAccessMode};
+use crate::programs::effects::{EffectClass, EffectClasses, ReferenceAccessMode};
 use crate::programs::instructions::InstructionId;
 use crate::programs::operations::Operation;
 use crate::programs::programs::{Program, compact_regions};
@@ -1594,6 +1594,132 @@ impl<
             source.output_ids().to_vec(),
             instructions,
         );
+
+        // Removing a region-carrying instruction can orphan its descendants. Compact the surviving closure before
+        // constructing the program, whose validation requires every region to be reachable from its entry.
+        let (regions, entry) = compact_regions(regions, entry);
+        Program::new(self.input_structure().clone(), self.output_structure().clone(), regions, entry)?.into_simplified()
+    }
+
+    /// Returns this [`Program`] without the unused [`Instruction`](crate::Instruction)s whose only observable effects
+    /// are accesses to references that their own attached [`Region`]s own, followed by dead code elimination (refer to
+    /// [`Program::into_simplified`] for more information on that). Such a reference is either an input that the
+    /// attaching operation creates for its region (i.e., [`InputRegionProvenance::Local`]) or an allocation performed
+    /// inside the attached regions. Its state is private to one application of the operation and cannot leave it as a
+    /// reference, so when nothing uses the outputs of the application, removing it cannot change the behavior of the
+    /// program. Dead code elimination alone retains such an instruction because every reference access is an ordered
+    /// state effect that is observable when unused (e.g., a kernel call whose body reads and writes its parameters
+    /// and whose outputs nothing uses).
+    ///
+    /// An instruction is removed only when all of the following hold. Every other instruction is treated as in
+    /// [`Program::into_simplified`].
+    ///
+    ///   - None of its outputs is used, after the other instructions that this function removes are gone.
+    ///   - Its operation declares no effect of its own that is retained when unused, so that the effects of its
+    ///     attached computation regions are the only reason to retain it.
+    ///   - Its [`EffectsSummary`](crate::EffectsSummary) consists of [`EffectClass::OrderedState`] alone, with no
+    ///     explicitly declared ordered state and no [deferred work](crate::Effects#deferred-work).
+    ///   - The [`ReferenceAnalysis`] of the program reports no [`ReferenceTransitiveAccess`] for it, meaning that it
+    ///     accesses no reference of the region that contains it, and no reference that its regions capture.
+    ///
+    /// Only the regions that execute as part of the program are considered (i.e., the entry region and the regions
+    /// reachable from it through [`RegionRole::Computation`] slots), because the analysis covers no other region.
+    /// The analysis treats inherited captures and concrete reference constants as external roots, so this function
+    /// needs no capture count. A program whose analysis fails is returned unchanged, so that the consumer that owns
+    /// its reference contract reports the failure.
+    ///
+    /// Lowering uses this before it selects kernels, so that an unused kernel call is neither compiled nor executed.
+    pub fn without_unobserved_nested_references(self) -> Result<Self, ProgramError> {
+        // Find the instructions that only the effects of their attached regions retain. Most programs have none, and
+        // they are returned before any reference analysis.
+        let entry = self.entry();
+        let mut is_executed = vec![false; self.regions().len()];
+        is_executed[entry.index()] = true;
+        let mut pending = vec![entry];
+        let mut candidates = HashSet::new();
+        while let Some(region_id) = pending.pop() {
+            let region = self.region_ref(region_id)?;
+            for (index, instruction) in region.instructions().iter().enumerate() {
+                let operation = instruction.operation();
+                for (region_index, attached) in instruction.regions().iter().enumerate() {
+                    if operation.region_role(region_index) == Some(RegionRole::Computation)
+                        && !std::mem::replace(&mut is_executed[attached.index()], true)
+                    {
+                        pending.push(*attached);
+                    }
+                }
+
+                let effects = region.instruction_effects(index)?;
+                if effects.has_observable_effects_when_unused()
+                    && !effects.has_deferred_work()
+                    && !effects.has_explicit_ordered_state()
+                    && effects.classes() == EffectClasses::single(EffectClass::OrderedState)
+                    && !operation.effects().summary().is_retained_when_unused()
+                {
+                    candidates.insert(InstructionId::new(region_id, index));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(self);
+        }
+
+        let Ok(analysis) = self.entry_region_ref().reference_analysis_with_configuration(None, true, &[]) else {
+            return Ok(self);
+        };
+        candidates
+            .retain(|instruction| analysis.transitive_access(*instruction).is_none_or(|access| access.is_empty()));
+        if candidates.is_empty() {
+            return Ok(self);
+        }
+
+        // Walk every executed region backward, treating the candidates as pure work. An instruction that this leaves
+        // dead is removed together with the pure work that only fed it.
+        let mut regions = self.regions().iter().cloned().collect::<Vec<_>>();
+        let mut is_changed = false;
+        for region_index in (0..regions.len()).filter(|index| is_executed[*index]) {
+            let region_id = RegionId::new(region_index);
+            let region = self.region_ref(region_id)?;
+            let instructions = region.instructions();
+            let mut is_used = vec![false; region.atoms().len()];
+            region.output_ids().iter().for_each(|output| is_used[output.index()] = true);
+            let mut is_live = vec![false; instructions.len()];
+            for (index, instruction) in instructions.iter().enumerate().rev() {
+                let is_retained = !candidates.contains(&InstructionId::new(region_id, index))
+                    && region.instruction_effects(index)?.is_retained_when_unused();
+                is_live[index] = is_retained || instruction.outputs().iter().any(|output| is_used[output.index()]);
+                if is_live[index] {
+                    instruction.inputs().iter().for_each(|input| is_used[input.index()] = true);
+                }
+            }
+
+            let is_removed =
+                |index: usize| !is_live[index] && candidates.contains(&InstructionId::new(region_id, index));
+            if !(0..instructions.len()).any(is_removed) {
+                continue;
+            }
+
+            is_changed = true;
+            let source = &regions[region_index];
+            let instructions = source
+                .instructions()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| is_live[*index])
+                .map(|(_, instruction)| instruction.clone())
+                .collect();
+            regions[region_index] = Region::new(
+                source.atoms().to_vec(),
+                source.input_ids().to_vec(),
+                source.output_ids().to_vec(),
+                instructions,
+            );
+        }
+
+        if !is_changed {
+            return Ok(self);
+        }
 
         // Removing a region-carrying instruction can orphan its descendants. Compact the surviving closure before
         // constructing the program, whose validation requires every region to be reachable from its entry.
@@ -5678,6 +5804,88 @@ mod tests {
         // Without candidates, the program is returned unchanged.
         let unchanged = program.clone().without_unobserved_local_references(&HashSet::new()).unwrap();
         assert_eq!(unchanged.to_string(), program.to_string());
+    }
+
+    #[test]
+    fn test_program_without_unobserved_nested_references() {
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let predicate_type: ArrayIrType = ArrayType::scalar(DataType::Boolean).into();
+
+        // A branch that allocates and reads its own reference makes the condition observable when unused, but nothing
+        // outside the condition can see that reference.
+        let mut private = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();
+        let input = private.add_input(scalar_type.clone().into());
+        let reference =
+            private.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        let value =
+            private.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
+        let private = private
+            .build::<Vec<TestArrayValue>, Vec<TestArrayValue>>(vec![value], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let mut builder = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();
+        let predicate = builder.add_input(predicate_type.clone());
+        let input = builder.add_input(scalar_type.clone().into());
+        let doubled = builder
+            .add_instruction(
+                TestArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new())),
+                Vec::new(),
+                vec![input, input],
+                None,
+            )
+            .unwrap()[0];
+        let private = builder.import_program(private);
+        builder
+            .add_instruction(ConditionOperation::new(), vec![private, private], vec![predicate, doubled], None)
+            .unwrap();
+        let program = builder
+            .build::<Vec<TestArrayValue>, Vec<TestArrayValue>>(vec![input], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        assert_eq!(program.clone().into_simplified().unwrap().to_string(), program.to_string());
+        assert_eq!(
+            program.without_unobserved_nested_references().unwrap().to_string(),
+            indoc! {"
+                lambda %0:bool[], %1:f32[] .
+                in (%1)"},
+        );
+
+        // A branch that writes a reference of its caller is retained, and so is a used condition.
+        let mut shared = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();
+        let reference = shared.add_input(ReferenceType::new(scalar_type.clone()).into());
+        let input = shared.add_input(scalar_type.clone().into());
+        shared
+            .add_instruction(ReferenceWriteOperation::new(), Vec::new(), vec![reference, input], None)
+            .unwrap();
+        let shared = shared
+            .build::<Vec<TestArrayValue>, Vec<TestArrayValue>>(Vec::new(), vec![Placeholder; 2], Vec::new())
+            .unwrap();
+
+        let mut private = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();
+        let input = private.add_input(scalar_type.clone().into());
+        let reference =
+            private.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        let value =
+            private.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
+        let private = private
+            .build::<Vec<TestArrayValue>, Vec<TestArrayValue>>(vec![value], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let mut builder = ProgramBuilder::<TestArrayValue, TestArrayIrOperation>::new();
+        let predicate = builder.add_input(predicate_type);
+        let reference = builder.add_input(ReferenceType::new(scalar_type.clone()).into());
+        let input = builder.add_input(scalar_type.into());
+        let shared = builder.import_program(shared);
+        builder
+            .add_instruction(ConditionOperation::new(), vec![shared, shared], vec![predicate, reference, input], None)
+            .unwrap();
+        let private = builder.import_program(private);
+        let output = builder
+            .add_instruction(ConditionOperation::new(), vec![private, private], vec![predicate, input], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<TestArrayValue>, Vec<TestArrayValue>>(vec![output], vec![Placeholder; 3], vec![Placeholder])
+            .unwrap();
+        assert_eq!(program.clone().without_unobserved_nested_references().unwrap().to_string(), program.to_string());
     }
 
     #[test]

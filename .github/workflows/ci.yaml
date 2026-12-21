@@ -101,6 +101,10 @@ jobs:
           cargo --version
           read -ra packages <<< "$PACKAGES"
           args=(--locked "${packages[@]/#/--package=}")
+          if [[ "$GROUP" == Backends ]]; then
+            # A long XLA compilation can block unrelated tuning tests until their wall-time budgets expire.
+            export RUST_TEST_THREADS=1
+          fi
           if [[ "$GROUP" == Facade ]]; then
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests

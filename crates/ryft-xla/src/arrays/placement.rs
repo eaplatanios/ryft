@@ -5046,21 +5046,24 @@ mod tests {
         let mesh = domain_mesh(client, "x", 2);
         let other_mesh = domain_mesh(client, "y", 2);
 
-        // The source is in pinned host memory in a declared column-major layout, which rules out shard regions, and its
-        // second replica comes from a copy that fails. A compiled reshard to a split over another mesh of the same
+        // The source is in pinned host memory in a declared column-major layout, which rules out shard regions, and
+        // its second replica comes from a copy that fails. A compiled reshard to a split over another mesh of the same
         // devices copies each replica to the device memory of its own device and reads each copy on its device, so
-        // the failed replica fails both its copy and the program that reads that copy. The fence of the output reports
-        // the first failure that it observes, which is either of the two, so the readiness and the readback of the
-        // output both fail with the cause of the failed replica, as the copy reports it or as the program reports it.
-        // A failed replica never yields an output that is ready or a readback that succeeds.
+        // the failure reaches the copy, the reshard and the final layout conversion. The joined fence reports the
+        // first failure it observes. Any of these three can reach it first, and each program wraps its input error
+        // once. Both readiness and readback must report the cause of the failed replica.
         let failure = |result: Result<(), Error>| match result {
-            Err(Error::Pjrt(PjrtError::Aborted { message, .. })) => Some(("aborted", message)),
-            Err(Error::Pjrt(PjrtError::Internal { message, .. })) => Some(("internal", message)),
-            _ => None,
+            Err(Error::Pjrt(PjrtError::Aborted { message, .. })) => ("aborted", message),
+            Err(Error::Pjrt(PjrtError::Internal { message, .. })) => ("internal", message),
+            _ => panic!("expected the failed replica, got {result:?}"),
         };
         let replica_failures = [
-            Some(("aborted", "second replica failed".to_string())),
-            Some(("internal", "Error dispatching computation: second replica failed".to_string())),
+            ("aborted", "second replica failed".to_string()),
+            ("internal", "Error dispatching computation: second replica failed".to_string()),
+            (
+                "internal",
+                "Error dispatching computation: Error dispatching computation: second replica failed".to_string(),
+            ),
         ];
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let specification =
@@ -5111,18 +5114,15 @@ mod tests {
         let Err(Error::Session(SessionError::SynchronizationFailures { failures })) = session.synchronize() else {
             panic!("expected the session to report the failed replica");
         };
-        let failures = failures
-            .into_iter()
-            .map(|(identity, error)| (identity, failure(Err(error)).unwrap()))
-            .collect::<Vec<_>>();
-        let message = "Error dispatching computation: Error dispatching computation: second replica failed";
-        let converted_failure = ("internal", message.to_string());
+        let failures =
+            failures.into_iter().map(|(identity, error)| (identity, failure(Err(error)))).collect::<Vec<_>>();
+        let [copy_failure, reshard_failure, converted_failure] = replica_failures;
         assert_eq!(
             failures,
             [
-                (0, replica_failures[0].clone().unwrap()),
-                (1, replica_failures[0].clone().unwrap()),
-                (4, replica_failures[1].clone().unwrap()),
+                (0, copy_failure.clone()),
+                (1, copy_failure),
+                (4, reshard_failure),
                 (5, converted_failure.clone()),
                 (7, converted_failure),
             ],
