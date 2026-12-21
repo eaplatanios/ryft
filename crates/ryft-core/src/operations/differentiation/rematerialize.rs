@@ -1027,7 +1027,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Checks that one residual policy preserves the primal, a nonzero tangent direction, and a unit-seeded pullback.
+    /// Checks that one residual policy preserves the primal, a non-zero tangent direction, and a unit-seeded pullback.
     fn assert_rematerialized_derivatives(
         body: &TestProgram,
         inputs: &[Array],
@@ -1893,11 +1893,11 @@ mod tests {
             evaluation.interpret(&context, std::slice::from_ref(&conforming)),
             program.interpret(vec![known.clone(), conforming]),
         );
-        let nonconforming = Array::vector(vec![2.0f64; 4]).unwrap();
-        assert!(program.interpret(vec![known.clone(), nonconforming.clone()]).is_err());
+        let non_conforming = Array::vector(vec![2.0f64; 4]).unwrap();
+        assert!(program.interpret(vec![known.clone(), non_conforming.clone()]).is_err());
         assert_eq!(
-            evaluation.interpret(&context, std::slice::from_ref(&nonconforming)),
-            program.interpret(vec![known, nonconforming]),
+            evaluation.interpret(&context, std::slice::from_ref(&non_conforming)),
+            program.interpret(vec![known, non_conforming]),
         );
     }
 
@@ -1910,7 +1910,12 @@ mod tests {
         let left = context.lift(Array::vector(vec![1.0f64, 2.0, 3.0]).unwrap()).unwrap();
         let right = context.lift(Array::vector(vec![1.0f64, 2.0]).unwrap()).unwrap();
         let error = context.bind(MulOperation::new(), Vec::new(), &[left, right]).err().unwrap();
-        assert_eq!(error, ProgramError::Type(TypeError::invalid("`mul` input types are not broadcast-compatible")));
+        assert_eq!(
+            error,
+            ProgramError::Type(TypeError::invalid(
+                "`mul` input types are not broadcast-compatible; failed to broadcast shape `[2]` to shape `[3]`",
+            )),
+        );
         let program = sine_of_dot_program(RematerializeOperation::new(ResidualPolicyReference::new(DotsSavable)));
         let inputs = vec![
             PartialEvaluationValue::known(trace.input(ArrayType::new_static(DataType::F64, [3]))),
@@ -2835,7 +2840,7 @@ mod tests {
                 in (%3)"},
         );
 
-        // The outer body is sin(sin(x²)). Neither outer policy saves its nonlinear intermediates, so its derivative
+        // The outer body is sin(sin(x²)). Neither outer policy saves its non-linear intermediates, so its derivative
         // recomputes the inner coefficient and passes it to the inner differentiated checkpoint.
         let (_, body) = TracingContext::<Array, ArrayOperation<Array>>::trace(
             |inputs: Vec<TestTracer>| Ok(vec![inner.call(inputs[0].clone())?.sin()?]),
@@ -2932,7 +2937,7 @@ mod tests {
 
     #[test]
     fn test_rematerialize_differentiation_condition_body() {
-        // The predicate depends on the primal. Exercise each nonlinear branch without crossing its discontinuity.
+        // The predicate depends on the primal. Exercise each non-linear branch without crossing its discontinuity.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let (_, square) = TracingContext::<Array, ArrayOperation<Array>>::trace(
             |x: TestTracer| Ok(x.clone() * x),

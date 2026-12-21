@@ -5694,7 +5694,7 @@ pub(crate) mod tests {
             Ok(RegionDataFlowSources::Known(vec![RegionDataFlowSource::InstructionInput(2)])),
         );
 
-        // Noncontiguous, cross-region feedback preserves declared source order alongside the initial binding.
+        // Non-contiguous, cross-region feedback preserves declared source order alongside the initial binding.
         let sources = RegionDataFlowSources::Known(vec![
             RegionDataFlowSource::RegionOutput(OutputRegionProvenance { region_index: 1, output_index: 0 }),
             RegionDataFlowSource::InstructionInput(2),

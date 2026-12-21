@@ -1109,7 +1109,7 @@ impl BatchableReferenceTransform for ArrayReferenceTransform {
         let referent = <&ReferenceType<ArrayType>>::try_from(r#type)?.referent();
         let position = axis.normalize(referent.rank())?;
 
-        // Normalizing the batch axis proves that the packed rank is nonzero. Validate the descriptor's per-item
+        // Normalizing the batch axis proves that the packed rank is non-zero. Validate the descriptor's per-item
         // axes before shifting an index or inserting a slice axis, so malformed public descriptors cannot panic.
         let rank = referent.rank() - 1;
         match self {

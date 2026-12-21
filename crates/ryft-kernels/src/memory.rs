@@ -1710,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scratch_operation_type_inference_rejects_nonzero_arity() {
+    fn test_scratch_operation_type_inference_rejects_non_zero_arity() {
         let referent = ArrayType::new_static(DataType::I32, vec![2]);
         let operation = ScratchOperation::new(referent.clone(), 4).unwrap();
 

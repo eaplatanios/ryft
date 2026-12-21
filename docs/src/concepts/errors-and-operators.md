@@ -51,8 +51,7 @@ place of `add`:
 ```
 
 It exits with code 101, and its panic message is ``failed to broadcast shape `[3]` to shape `[2]` ``. The location that
-the message names is in the arithmetic module of `ryft-core`, not on the line of your program that applied `+`. Run the
-program again with `RUST_BACKTRACE=1`, and the backtrace lists your `main` a few frames below the panic.
+the message names is the line of your program that applied `+`.
 
 ### In a Traced Function
 
@@ -75,7 +74,8 @@ and their operators panic like the operators of `Array`. The example uses the fa
 returns the error from the closure and `gradient` returns it as a
 [`DifferentiationError`](../api/ryft/enum.DifferentiationError.html), which prints the same message as the
 `ProgramError` it holds. Replace the closure with `|x, y| (x + y).reduce(&[0], ReductionKind::Sum)`, and the program
-prints the first three lines and then panics with `` `add` input types are not broadcast-compatible ``.
+prints the first three lines and then panics with a message that starts with
+`` `add` input types are not broadcast-compatible `` and ends with the two shapes.
 
 Use the fallible form wherever the shapes come from data the program does not control and the error should reach the
 caller. Operators are fine where the shapes are known to agree, as in the XOR model.

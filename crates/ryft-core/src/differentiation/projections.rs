@@ -2540,9 +2540,9 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(pushforward.apply(Vec::new()), Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }));
-            let (linear, nonlinear) = pushforward.apply(vec![x])?;
-            assert_eq!(nonlinear.len(), 1);
-            Ok(vec![linear, nonlinear[0].clone()])
+            let (linear, non_linear) = pushforward.apply(vec![x])?;
+            assert_eq!(non_linear.len(), 1);
+            Ok(vec![linear, non_linear[0].clone()])
         });
         assert_eq!(
             interpret_arrays(&program, vec![Array::scalar(3f32).unwrap()]),

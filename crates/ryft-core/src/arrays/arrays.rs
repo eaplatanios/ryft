@@ -1111,7 +1111,7 @@ mod tests {
         }};
     }
 
-    /// Checks sub-byte integer construction, exact encodings, and rejection of nonzero bits above the element width.
+    /// Checks sub-byte integer construction, exact encodings, and rejection of non-zero bits above the element width.
     macro_rules! check_sub_byte_integer {
         ($data_type:expr, $element_type:ty, $values:expr, $expected_bytes:expr, $invalid_byte:expr $(,)?) => {{
             let values: &[$element_type] = &$values;

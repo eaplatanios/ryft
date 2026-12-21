@@ -618,7 +618,7 @@ pub struct EffectsSummary {
     classes: EffectClasses,
 
     /// Whether an application with no live output still has an observable consequence and must be retained by
-    /// dead-code elimination. Explicit nonempty [`EffectClasses`] and reference accesses set this flag, while
+    /// dead-code elimination. Explicit non-empty [`EffectClasses`] and reference accesses set this flag, while
     /// allocations do not.
     has_observable_effects_when_unused: bool,
 
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(empty, &Effects::new(EffectClasses::NONE, vec![]).unwrap());
         assert_eq!(empty, &Effects::explicit(EffectClasses::NONE));
 
-        // Directly declared classes are also part of the aggregate, and any nonempty directly declared class set is
+        // Directly declared classes are also part of the aggregate, and any non-empty directly declared class set is
         // observable when unused.
         let io = Effects::explicit(EffectClasses::single(EffectClass::OrderedIo));
         assert_eq!(io.classes(), EffectClasses::single(EffectClass::OrderedIo));

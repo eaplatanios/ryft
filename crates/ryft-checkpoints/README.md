@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-checkpoints"><img
+    src="https://img.shields.io/crates/v/ryft-checkpoints.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-checkpoints"><img
+    src="https://docs.rs/ryft-checkpoints/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-checkpoints` saves and restores model parameters and other training state. You can save a model on a cluster,
 inspect a single parameter on your laptop and resume training on a different device mesh. You can also checkpoint a data
 loader on its own. The library draws on [Orbax](https://orbax.readthedocs.io/en/latest/) and uses the `Parameterized`
@@ -26,6 +37,8 @@ trait from [`ryft-core`][ryft-core] for structures of arrays.
   or [resize arrays](#changing-shapes-and-placement).
 - [Handle preemption](#preemption-and-restart) or [recover between durable saves](#recovering-between-durable-saves).
 - [Import released weights](#importing-released-weights).
+
+For a step-by-step introduction, read [Checkpointing][guide-checkpointing] in the [Ryft guide][guide].
 
 ## Example
 
@@ -1308,6 +1321,8 @@ at each step while keeping the weights fixed. It releases the imported arrays be
 `checkpointer.load_parameters(None, "state")?` so it never holds both copies in memory. To restore the original map,
 pass `checkpointer.load` a map with the same keys and an `ArrayType` for each value.
 
+[guide]: https://platanios.ai/ryft/
+[guide-checkpointing]: https://platanios.ai/ryft/training/checkpointing.html
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md

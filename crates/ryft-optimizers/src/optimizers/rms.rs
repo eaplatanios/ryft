@@ -2,7 +2,7 @@
 //! determines how long a large gradient affects later steps.
 //!
 //! [`Adagrad`] accumulates every squared gradient. [`RmsProp`] gradually forgets older gradients and can also account
-//! for a nonzero mean. [`Adadelta`] compares the recent sizes of gradients and updates to choose a scale in parameter
+//! for a non-zero mean. [`Adadelta`] compares the recent sizes of gradients and updates to choose a scale in parameter
 //! units.
 //!
 //! Those three optimizers keep a scale for each element. [`NovoGrad`] uses one scale per parameter, then accumulates

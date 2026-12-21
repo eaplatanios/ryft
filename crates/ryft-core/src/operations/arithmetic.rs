@@ -3,7 +3,7 @@
 //! [`Array`]s and traced values alike, so the same code executes immediately or records into a program depending on the
 //! value it runs on. The operations fall into three groups:
 //!
-//!   - **Sign and Magnitude:** [`Sign`] maps a value to `-1`, `0`, or `1` (i.e., `z / |z|` for a nonzero complex
+//!   - **Sign and Magnitude:** [`Sign`] maps a value to `-1`, `0`, or `1` (i.e., `z / |z|` for a non-zero complex
 //!     value), [`Neg`] negates it, and [`Abs`] computes its absolute value (i.e., the real magnitude `|z|` for a complex
 //!     value).
 //!   - **Binary Arithmetic:** [`Add`], [`Sub`], [`SaturatingSub`], [`Mul`], and [`Div`] compute sums, differences,
@@ -35,7 +35,7 @@
 //! known, and inexact division is linear in its numerator when its denominator is known, so all of them can be
 //! transposed. Real [`Sign`] has zero derivative. Its complex derivative projects onto the tangent of the unit circle
 //! and scales by the inverse magnitude, taking zero at the origin. Saturating subtraction has discrete integer outputs
-//! with structural-zero tangents. The remaining operations are nonlinear, so reverse mode differentiation transposes
+//! with structural-zero tangents. The remaining operations are non-linear, so reverse mode differentiation transposes
 //! their linearizations instead.
 //!
 //! # Example
@@ -292,8 +292,12 @@ impl std::ops::Neg for Array {
     type Output = Self;
 
     #[inline]
+    #[track_caller]
     fn neg(self) -> Self::Output {
-        Neg::neg(&self).unwrap_or_else(|error| panic!("{error}"))
+        match Neg::neg(&self) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -446,7 +450,7 @@ impl_differentiable_operation! {
             Ok(vec![DifferentiationDual::new(primal, tangent)?])
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -755,8 +759,10 @@ define_elementwise_operation!(
     SaturatingSub,
     saturating_sub,
     infer_data_types = |input_types: &[DataType]| {
-        let output_type = input_types[0].broadcast(&input_types[1]).map_err(|_| {
-            TypeError::invalid(format!("`{SATURATING_SUB_OPERATION_NAME}` input types are not broadcast-compatible"))
+        let output_type = input_types[0].broadcast(&input_types[1]).map_err(|error| {
+            TypeError::invalid(format!(
+                "`{SATURATING_SUB_OPERATION_NAME}` input types are not broadcast-compatible; {error}",
+            ))
         })?;
         if !output_type.is_integer() {
             return Err(TypeError::invalid(format!(
@@ -1461,7 +1467,7 @@ pub const REM_OPERATION_NAME: &str = "rem";
 define_elementwise_operation!(
     @binary
     /// [`Operation`] that computes the elementwise remainder of a dividend (its left input) and a divisor (its right
-    /// input), promoting their element types and broadcasting their shapes. For finite inputs with a nonzero divisor,
+    /// input), promoting their element types and broadcasting their shapes. For finite inputs with a non-zero divisor,
     /// the output takes the sign of the dividend and has magnitude less than the divisor's (i.e., truncation semantics,
     /// matching [`std::ops::Rem`]). Integer arrays return the dividend for a zero divisor and zero for the minimum
     /// signed value divided by `-1`. Floating-point exceptional inputs follow IEEE arithmetic. Only integer and
@@ -1496,7 +1502,7 @@ impl_differentiable_elementwise_operation! {
             truncated_quotient.mul(&right_tangent)?.neg()?
         };
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -1590,8 +1596,8 @@ define_elementwise_operation!(
         if input_types[1].is_integer() {
             Ok(vec![input_types[0]])
         } else {
-            input_types[0].broadcast(&input_types[1]).map(|data_type| vec![data_type]).map_err(|_| {
-                TypeError::invalid(format!("`{POW_OPERATION_NAME}` input types are not broadcast-compatible"))
+            input_types[0].broadcast(&input_types[1]).map(|data_type| vec![data_type]).map_err(|error| {
+                TypeError::invalid(format!("`{POW_OPERATION_NAME}` input types are not broadcast-compatible; {error}"))
             })
         }
     },
@@ -1656,7 +1662,7 @@ impl_differentiable_operation! {
             )
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -1728,7 +1734,7 @@ impl_differentiable_elementwise_operation! {
     jvp<C> where C::Value: Add + Div {
         |(_, input_tangent) -> output| input_tangent.div(&output.add(&output)?)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -1797,7 +1803,7 @@ impl_differentiable_elementwise_operation! {
         // at the tangent type.
         |(input, input_tangent) -> output| output.div(&input.add(&input)?)?.neg()?.mul(&input_tangent)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -2204,7 +2210,7 @@ mod tests {
 
     #[test]
     fn test_array_sign_unreduced() -> Result<(), ProgramError> {
-        // Nonlinear functions cannot preserve a partial sum's meaning by transforming each contribution.
+        // Non-linear functions cannot preserve a partial sum's meaning by transforming each contribution.
         let axis = MeshAxis::new("x", 2, MeshAxisType::Explicit).map_err(TypeError::from)?;
         let mesh = LogicalMesh::new(vec![axis]).map_err(TypeError::from)?;
         let input = Array::from_elements(f64_reduction_type(&mesh, &["x"], &[]), &[-1.0f64])?;
@@ -2730,7 +2736,7 @@ mod tests {
 
     #[test]
     fn test_array_abs_unreduced() {
-        // Nonlinear functions cannot preserve a partial sum's meaning by transforming each contribution.
+        // Non-linear functions cannot preserve a partial sum's meaning by transforming each contribution.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let input_type = ArrayType::scalar(DataType::F32)
             .with_sharding(Sharding::replicated(mesh, 0).with_unreduced_axes(["x"]).unwrap())
@@ -2799,7 +2805,10 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::F8E3M4, DataType::F32],
-                    error = format!("`{ADD_OPERATION_NAME}` input types are not broadcast-compatible"),
+                    error = format!(
+                        "`{ADD_OPERATION_NAME}` input types are not broadcast-compatible; failed to broadcast due to \
+                        incompatible data types; cannot promote types `f8e3m4` and `f32` to a common type",
+                    ),
                 },
             ],
         );
@@ -3350,7 +3359,10 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::F8E3M4, DataType::F32],
-                    error = format!("`{SUB_OPERATION_NAME}` input types are not broadcast-compatible"),
+                    error = format!(
+                        "`{SUB_OPERATION_NAME}` input types are not broadcast-compatible; failed to broadcast due to \
+                        incompatible data types; cannot promote types `f8e3m4` and `f32` to a common type",
+                    ),
                 },
             ],
         );
@@ -4177,7 +4189,10 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::F8E3M4, DataType::F32],
-                    error = format!("`{MUL_OPERATION_NAME}` input types are not broadcast-compatible"),
+                    error = format!(
+                        "`{MUL_OPERATION_NAME}` input types are not broadcast-compatible; failed to broadcast due to \
+                        incompatible data types; cannot promote types `f8e3m4` and `f32` to a common type",
+                    ),
                 },
             ],
         );
@@ -4769,7 +4784,10 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::F8E3M4, DataType::F32],
-                    error = format!("`{DIV_OPERATION_NAME}` input types are not broadcast-compatible"),
+                    error = format!(
+                        "`{DIV_OPERATION_NAME}` input types are not broadcast-compatible; failed to broadcast due to \
+                        incompatible data types; cannot promote types `f8e3m4` and `f32` to a common type",
+                    ),
                 },
             ],
         );

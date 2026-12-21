@@ -30,10 +30,10 @@ class RendezvousTests(unittest.TestCase):
             source.write(b"allocation")
             source.seek(0)
             socket.send_fds(self.peer, [FRAME.pack(GROUP, 0, 1, Phase.MAPPING, 0)], [source.fileno()])
-            received, cancelled = exchange(self.local, GROUP, 0, Phase.MAPPING, descriptor=source.fileno())
+            received, canceled = exchange(self.local, GROUP, 0, Phase.MAPPING, descriptor=source.fileno())
 
         with os.fdopen(received, "rb") as imported:
-            self.assertFalse(cancelled)
+            self.assertFalse(canceled)
             self.assertEqual(imported.read(), b"allocation")
 
     def test_exchange_rejects_mismatches(self):

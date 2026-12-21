@@ -674,7 +674,7 @@ impl<'s> Client<'s> {
             .zip(&buffers)
             .map(|(layout, (element_type, _))| {
                 // PJRT token shapes cannot carry a layout. Passing even an empty array layout makes
-                // PJRT plugins attempt to mutate a token's nonexistent layout and abort.
+                // PJRT plugins attempt to mutate a token's non-existent layout and abort.
                 if *element_type == BufferType::Token { std::ptr::null_mut() } else { layout as *const _ as *mut _ }
             })
             .collect::<Vec<*mut crate::buffers::ffi::PJRT_Buffer_MemoryLayout>>();

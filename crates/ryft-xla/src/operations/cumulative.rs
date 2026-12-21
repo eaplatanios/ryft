@@ -1330,9 +1330,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cumulative_operation_lower_nonlinear_jvp_over_dynamic_unscanned_axis() -> Result<(), Error> {
-        // The forward mode of a nonlinear cumulative kind differentiates through `associative_scan`, whose slices keep
-        // a dynamic unscanned axis whole, so the whole derivative program lowers for every nonlinear kind.
+    fn test_cumulative_operation_lower_non_linear_jvp_over_dynamic_unscanned_axis() -> Result<(), Error> {
+        // The forward mode of a non-linear cumulative kind differentiates through `associative_scan`, whose slices keep
+        // a dynamic unscanned axis whole, so the whole derivative program lowers for every non-linear kind.
         let batch = DimensionVariable::new("batch", DimensionBounds::new(1, Some(5))?);
         let input_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(batch), Dimension::Static(4)]));

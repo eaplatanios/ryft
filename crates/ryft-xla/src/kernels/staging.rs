@@ -574,11 +574,12 @@ where
                         .to_owned(),
                 });
             }
-
-            context.residualize(self.clone(), driver.region_programs(), inputs)
-        } else {
-            context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
         }
+
+        // A call whose inputs are all known runs on the known side. A staging known side records the call in its outer
+        // program, and an eager one executes it through its compiler binding. Linearization relies on this, because the
+        // primal outputs of a composite whose forward rule calls a kernel must be known.
+        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
     }
 }
 
@@ -3460,7 +3461,7 @@ mod tests {
         /// Copies the last local vector into the result after checking the declared CPU signature.
         unsafe extern "C" fn copy_last(raw: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
             // SAFETY: XLA owns the frame and the CPU buffers for this callback. The input and output checks establish
-            // their element type and equal, nonzero storage sizes before either pointer is used.
+            // their element type and equal, non-zero storage sizes before either pointer is used.
             unsafe {
                 FfiHandler::dispatch(raw, FfiTypeId::default(), |frame| {
                     if frame.stage() != FfiExecutionStage::Execution {
@@ -4095,7 +4096,8 @@ mod tests {
 
     #[test]
     fn test_kernel_operation_partially_evaluate() {
-        // An ordinary `kernel_call` without prefetch residualizes for both unknown and known inputs.
+        // An ordinary `kernel_call` without prefetch residualizes for unknown inputs and folds into the staging known
+        // side for known inputs, which leaves no residual work.
         let definition = differentiable_definition();
         let scalar = Type::Array(ArrayType::scalar(DataType::F32));
         let program = kernel_primal(&definition).unwrap();
@@ -4126,7 +4128,14 @@ mod tests {
         );
         let known = outer.input(scalar.clone());
         let residual_from_known = program.partially_evaluate_in_context(&outer, &[PartialValue::Known(known)]).unwrap();
-        assert_eq!(residual_from_known.program().to_string(), residual.program().to_string());
+        assert_eq!(
+            residual_from_known.program().to_string(),
+            indoc! {"
+                lambda  .
+                in ()
+            "}
+            .trim_end(),
+        );
     }
 
     #[test]

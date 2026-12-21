@@ -541,7 +541,7 @@ fn test_kernel_specialized_loop_captures() {
         output.store(slot.load() + total);
     }
 
-    /// A nonempty unrolled range has the same dependencies as the corresponding specialized branch.
+    /// A non-empty unrolled range has the same dependencies as the corresponding specialized branch.
     #[kernel(crate = "kernels_alias")]
     fn unrolled<const COUNT: usize>(
         #[input(data_type = F32, rank = 0)] input: &Array,
@@ -582,9 +582,9 @@ fn test_kernel_specialized_loop_captures() {
     check_specialized_scratch(&expected, &unrolled::definition::<0>(&scalar).unwrap(), 5.0, true);
     assert_eq!(CALLS.get(), 0);
     let enabled = specialized::definition::<1>(&scalar).unwrap();
-    let nonempty = unrolled::definition::<1>(&scalar).unwrap();
+    let non_empty = unrolled::definition::<1>(&scalar).unwrap();
     assert_ne!(expected.semantic_key().unwrap(), enabled.semantic_key().unwrap());
-    check_specialized_scratch(&enabled, &nonempty, 11.0, false);
+    check_specialized_scratch(&enabled, &non_empty, 11.0, false);
     assert_eq!(CALLS.get(), 2);
 }
 

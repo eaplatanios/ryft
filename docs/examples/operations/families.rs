@@ -23,7 +23,7 @@ fn families<A: ArrayOperations>(
     // Compare with zero and use the Boolean arrays as masks.
     let positive = samples.greater_than(&zero)?;
     let negative = samples.less_than(&zero)?;
-    let nonzero = positive.or(&negative)?;
+    let non_zero = positive.or(&negative)?;
     let relu = positive.select(samples, &zero)?;
 
     // Reduce each matrix row. Scan, sort and normalize the samples.
@@ -51,7 +51,7 @@ fn families<A: ArrayOperations>(
         ("round(x - 0.5)", rounded),
         ("clamp(x, -1, 1)", clamped),
         ("x > 0", positive),
-        ("x > 0 or x < 0", nonzero),
+        ("x > 0 or x < 0", non_zero),
         ("select(x > 0, x, 0)", relu),
         ("row sums", row_sums),
         ("row argmax", row_argmax),

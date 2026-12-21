@@ -33,7 +33,7 @@ impl ClipByGlobalNorm {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_norm` is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_norm` is non-positive or non-finite.
     #[inline]
     pub fn new(maximum_norm: f64) -> Result<Self, OptimizerError> {
         validate_positive("maximum_norm", maximum_norm)?;
@@ -161,7 +161,7 @@ impl ClipByBlockRms {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is non-positive or non-finite.
     #[inline]
     pub fn new(threshold: f64) -> Result<Self, OptimizerError> {
         validate_positive("threshold", threshold)?;
@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn test_adaptive_gradient_clip_with_axes() {
-        // Reducing axis `1` gives one norm per row. Only the first row has a nonzero parameter norm.
+        // Reducing axis `1` gives one norm per row. Only the first row has a non-zero parameter norm.
         let clip = AdaptiveGradientClip::new(0.5).unwrap().with_epsilon(0.0).unwrap().with_axes(vec![1]);
         assert_eq!((clip.epsilon(), clip.axes()), (0.0, Some(&[1usize][..])));
 

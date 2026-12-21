@@ -5,6 +5,8 @@
 
 //! Save and restore model parameters, data loader positions and other state on the host or on a device mesh.
 //!
+//! For a step-by-step introduction, read [Checkpointing][guide-checkpointing] in the [Ryft guide][guide].
+//!
 //! A [`Context`] pairs a handler for the `state` entry with the settings for publishing a checkpoint. [`Context::save`]
 //! and [`Context::load`] use that handler. For example, choose [`JsonHandler`] to save a serializable training
 //! configuration and load it as a [`serde_json::Value`]. Use [`ParameterizedHandler`] to save a model.
@@ -251,6 +253,9 @@
 //! its checkpoint name and [`import_arrays`] to check the decoded arrays as it reads them. The [`codecs`] module
 //! handles packed `NVFP4`, `MXFP8`, and `MXFP4` weights. To write a standalone safetensors file,
 //! use `write_safetensors` or `stream_safetensors`.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-checkpointing]: https://platanios.ai/ryft/training/checkpointing.html
 
 pub mod arrays;
 pub mod codecs;

@@ -1663,7 +1663,7 @@ mod tests {
         // freezing finished batch items. The predicate shape equals the state shape here, so no broadcast is needed for
         // the mask. The countdown `while (x > 0) { x - 1 }` over the items `[3, 1, 2]` terminates them after 3, 1, and
         // 2 iterations, so all of them land at 0, whereas a masking bug or a finished item that rejoins the loop would
-        // leave nonzero or negative items.
+        // leave non-zero or negative items.
         let state_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)]));
         let condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();

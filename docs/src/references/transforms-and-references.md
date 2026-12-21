@@ -80,7 +80,7 @@ the reference held when the call started.
 Each call applies the mutation once. Cloning the handle keeps the same storage, so the second call starts at $r_0 = 6$,
 returns $f(6) = 144$ and $f'(6) = 48$, and leaves 12 in `state`. The program checks both gradients. The [differentiation
 module](../api/ryft/differentiation/index.html#gradients-of-reference-inputs) states this contract and explains how to
-seed a nonzero cotangent for the final contents.
+seed a non-zero cotangent for the final contents.
 
 ### Carrying a Reference Through `scan`
 

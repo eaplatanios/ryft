@@ -493,7 +493,7 @@ unsafe fn profiler_error_to_error(
             destroy_error();
             return Ok(None);
         }
-        PJRT_Error_Code_CANCELLED => Error::cancelled(error_message),
+        PJRT_Error_Code_CANCELLED => Error::canceled(error_message),
         PJRT_Error_Code_UNKNOWN => Error::unknown(error_message),
         PJRT_Error_Code_INVALID_ARGUMENT => Error::invalid_argument(error_message),
         PJRT_Error_Code_DEADLINE_EXCEEDED => Error::deadline_exceeded(error_message),
@@ -842,7 +842,7 @@ mod tests {
                     for _ in 0..2 {
                         assert!(matches!(
                             client.profiler(&options),
-                            Err(Error::Cancelled { message, .. })
+                            Err(Error::Canceled { message, .. })
                                 if message == "failed to invoke `PLUGIN_Profiler_Create`; MPS profiler not supported",
                         ));
                     }

@@ -672,7 +672,7 @@ pub trait ArrayAssertionBatchingPolicy<C: Context<Type = ArrayType>, P: ArrayExt
     ) -> Result<C::Value, ProgramError>;
 
     /// Returns a scalar Boolean condition equivalent to `batch_extent == 0 || condition`. Empty batches therefore
-    /// pass vacuously, while nonempty batches retain the original condition's truth value. This gives a replicated
+    /// pass vacuously, while non-empty batches retain the original condition's truth value. This gives a replicated
     /// condition the same empty-batch semantics as a mapped condition reduced over zero items. The caller performs
     /// the assertion using the returned condition.
     ///
@@ -2833,7 +2833,7 @@ mod tests {
         );
         assert_eq!(output, Ok(()));
 
-        // A nonempty batch of successful conditions also passes.
+        // A non-empty batch of successful conditions also passes.
         let output: Result<(), BatchingError> = batch(
             |condition| condition.assert("all true", &[]),
             Array::vector(vec![true, true]).unwrap(),
@@ -2962,7 +2962,6 @@ mod tests {
         where
             C::Value: Broadcast + Reduce + Transpose,
         {
-            #[inline]
             fn batch_item_indices(
                 context: &BatchingContext<C, ArrayBatchingPolicy<Self>>,
                 r#type: &ArrayType,
@@ -2972,7 +2971,6 @@ mod tests {
                 )
             }
 
-            #[inline]
             fn mask_empty_batch_condition(
                 context: &BatchingContext<C, ArrayBatchingPolicy<Self>>,
                 condition: C::Value,
@@ -2982,7 +2980,6 @@ mod tests {
                 )
             }
 
-            #[inline]
             fn pad_empty_batch_observation(
                 context: &BatchingContext<C, ArrayBatchingPolicy<Self>>,
                 observation: C::Value,
@@ -3387,7 +3384,7 @@ mod tests {
 
     #[test]
     fn test_assert_batching_dynamic_replicated() {
-        // A replicated condition fails for every nonempty batch, reporting replicated observations without an index.
+        // A replicated condition fails for every non-empty batch, reporting replicated observations without an index.
         let extent_type = DimensionType::new("batch", DimensionBounds::new(0, Some(5)).unwrap());
         let (_, program) = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::trace(
             |(extent, condition)| {
@@ -3639,7 +3636,7 @@ mod tests {
     #[test]
     fn test_assert_batching_dynamic_projected() {
         // Exercise the projected policy's independent mapped/replicated roles and both diagnostic modes. Empty
-        // batches pass even with a replicated false predicate; nonempty failures retain exact indices and values.
+        // batches pass even with a replicated false predicate; non-empty failures retain exact indices and values.
         let extent_type = DimensionType::new("batch", DimensionBounds::non_negative(Some(5)).unwrap());
         let shape = Shape::new(vec![extent_type.simplified_dimension()]);
         for mapped_condition in [false, true] {

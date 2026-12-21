@@ -72,8 +72,8 @@ pub struct CudaKernelGraph<'o> {
 }
 
 impl<'o> CudaKernelGraph<'o> {
-    /// Captures the nonempty sequence of `launches` in order without executing their kernels. All launches must use the
-    /// same explicit stream. This operation waits for the upload and any earlier work on that stream. It does not
+    /// Captures the non-empty sequence of `launches` in order without executing their kernels. All launches must use
+    /// the same explicit stream. This operation waits for the upload and any earlier work on that stream. It does not
     /// synchronize the entire context.
     ///
     /// When an automatically split map needs input snapshots, capture reserves temporary device storage once and
@@ -1336,7 +1336,7 @@ pub(super) mod tests {
             }
 
             /// Writes between completed steps. Wait for any staged copy on the default stream before submitting work on
-            /// the fixture's independent nonblocking stream.
+            /// the fixture's independent non-blocking stream.
             fn write(&self, values: &[i32; N]) {
                 // SAFETY: Both arrays have exactly N elements and remain live through synchronization.
                 unsafe {

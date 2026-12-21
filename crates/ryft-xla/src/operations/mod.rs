@@ -1778,7 +1778,7 @@ mod tests {
         let sum = builder
             .add_instruction(ReduceOperation::new(vec![0], ReductionKind::Sum), Vec::new(), vec![iota], None)
             .unwrap()[0];
-        // Shift the iota to nonzero factors so including physical padding changes the product.
+        // Shift the iota to non-zero factors so including physical padding changes the product.
         let ones =
             builder.add_instruction(OneOperation::new(dynamic_type), Vec::new(), vec![dimension], None).unwrap()[0];
         let factors = builder.add_instruction(AddOperation::new(), Vec::new(), vec![iota, ones], None).unwrap()[0];
@@ -2239,7 +2239,7 @@ mod tests {
     fn test_operation_batch_dimension_member() {
         // The first-class dimension member family has no batching rules of its own, so the derived dispatcher binds a
         // checked dimension division once in the parent trace under the replicated dimension policy. The staged
-        // division keeps its replicated inputs and its ordered assertion that the divisor is nonzero.
+        // division keeps its replicated inputs and its ordered assertion that the divisor is non-zero.
         let dividend_type = DimensionType::new("dividend", DimensionBounds::new(0, Some(9)).unwrap());
         let divisor_type = DimensionType::new("divisor", DimensionBounds::new(0, Some(5)).unwrap());
         let (_, program) = TracingContext::<Constant, Operation>::trace(

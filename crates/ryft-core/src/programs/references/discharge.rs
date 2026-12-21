@@ -532,7 +532,7 @@ impl<V: Value, O: Operation<Type = V::Type>> ReferenceDischargeResult<V, O> {
     ///
     /// An empty binding slice also guarantees that there are no hidden external final-state outputs, so
     /// [`Self::output_count`] equals the returned program's complete output count. [`Self::capture_count`] may still
-    /// be nonzero because non-reference captures require no binding. The returned program is both reference-free and
+    /// be non-zero because non-reference captures require no binding. The returned program is both reference-free and
     /// independent of caller-owned references.
     ///
     /// Conceptually, a program with only non-reference captures or local reference allocations can be returned
@@ -1255,7 +1255,7 @@ impl ReferenceDischargeRegionBoundary {
     ///     count, because every declared position is rebuilt.
     ///   - `added_inputs`: Allocations the rebuilt region receives as added inputs, together with the source input
     ///     position at which they are inserted.
-    ///   - `added_outputs`: Output groups in nondecreasing source output position order. Each group names caller
+    ///   - `added_outputs`: Output groups in non-decreasing source output position order. Each group names caller
     ///     allocations or declared view inputs whose states are published before that source output. Groups at the
     ///     same position retain their supplied order and a position equal to the source output count appends the group.
     #[inline]
@@ -2177,7 +2177,7 @@ where
             }
             if group.position() < previous_position {
                 return Err(ProgramError::MalformedProgram(format!(
-                    "reference discharge output insertion positions for region `{}` are not in nondecreasing order",
+                    "reference discharge output insertion positions for region `{}` are not in non-decreasing order",
                     region.id(),
                 )));
             }
@@ -7777,7 +7777,7 @@ mod tests {
         assert_eq!(result.output_allocations(), &[None]);
         assert_eq!(context.discharged_state(viewed), Ok(ListIrValue::List(vec![1, 7])));
 
-        // Output requests must name declared view inputs, not whole-allocation inputs or nonexistent positions.
+        // Output requests must name declared view inputs, not whole-allocation inputs or non-existent positions.
         let boundary = ReferenceDischargeRegionBoundary::new(
             &ListOperation::Call,
             0,
@@ -7839,7 +7839,7 @@ mod tests {
         assert!(matches!(driver.rebuild_region(&context, driver.region(0).unwrap(), &boundary),
             Err(ProgramError::MalformedProgram(message)) if message == format!(
                 "reference discharge output insertion positions for region `{region_id}` are not in \
-                 nondecreasing order",
+                 non-decreasing order",
             ),
         ));
     }

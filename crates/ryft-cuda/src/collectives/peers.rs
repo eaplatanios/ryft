@@ -487,7 +487,7 @@ impl Group {
         })
     }
 
-    /// Finishes every host copy before a nonblocking stream can read any input.
+    /// Finishes every host copy before a non-blocking stream can read any input.
     fn upload(&self, inputs: &[&[Array]]) -> Result<(), Error> {
         let api = self.driver.api();
         self.driver.with_saved_context(|| {
@@ -768,7 +768,7 @@ struct Rank {
     /// Primary context retained until all ranks have finished releasing their peer mappings.
     context: *mut CUctx_st,
 
-    /// Nonblocking stream used for every launch on this rank.
+    /// Non-blocking stream used for every launch on this rank.
     stream: *mut CUstream_st,
 
     /// Private module loaded once for this context and retained through group completion.
@@ -825,7 +825,7 @@ impl Rank {
     fn allocate(&mut self, driver: &CudaDriver, cuda: &CollectiveApi, bytes: usize) -> Result<u64, Error> {
         let mut address = 0;
 
-        // SAFETY: The rank owns the selected context. Each allocation has a checked, nonzero byte count.
+        // SAFETY: The rank owns the selected context. Each allocation has a checked, non-zero byte count.
         driver.api().validate_status(unsafe { (cuda.allocate())(&mut address, bytes) }, "cuMemAlloc")?;
 
         if address == 0 {
@@ -878,7 +878,7 @@ impl Rank {
         }
 
         // SAFETY: The transfer covers exactly the allocation above. The driver consumes the host bytes before
-        // returning. Synchronize the default stream before either nonblocking stream can read the maps.
+        // returning. Synchronize the default stream before either non-blocking stream can read the maps.
         api.validate_status(unsafe { (cuda.upload())(maps, descriptors.as_ptr().cast(), bytes) }, "cuMemcpyHtoD")?;
 
         // SAFETY: This rank's context owns the default stream used for the upload.
@@ -991,7 +991,7 @@ impl Rank {
 
 /// Per-rank state for executing the local range while the other shards are in flight.
 struct ShardLaunches {
-    /// Nonblocking stream used exclusively for incoming copies.
+    /// Non-blocking stream used exclusively for incoming copies.
     stream: *mut CUstream_st,
 
     /// Rank of the shard uploaded in place.
@@ -1057,7 +1057,7 @@ mod tests {
     #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
     fn test_cuda_peer_kernel_submit_gpu() {
         /// Subtracts a peer input that follows the output in the physical signature. Swapping the inputs must reverse
-        /// the sign of every nonzero result.
+        /// the sign of every non-zero result.
         #[kernel(crate = "ryft_kernels")]
         fn difference(
             #[input(data_type = F32, rank = 1)] local: &Array,
@@ -1130,7 +1130,7 @@ mod tests {
     #[test]
     #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
     fn test_cuda_peer_kernel_submit_staged_gpu() {
-        /// A stale flag could expose data from a cancelled launch, including in the middle of a row.
+        /// A stale flag could expose data from a canceled launch, including in the middle of a row.
         #[kernel(crate = "ryft_kernels", grid(row = 2, column = COLUMNS))]
         fn copy<const COLUMNS: usize, const CHUNK: usize>(
             #[input(data_type = F32, rank = 2)] local: &Array,

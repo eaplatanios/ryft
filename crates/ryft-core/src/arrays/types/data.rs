@@ -694,8 +694,8 @@ pub enum DataType {
 
     /// Zero-information [`DataType`] with exactly one possible value: _zero_. It represents the trivial differential
     /// space used by tangents and cotangents of non-differentiable values. Unlike [`MaybeZero`](crate::MaybeZero),
-    /// which records that a value in a potentially nontrivial differential space is statically known to be zero, this
-    /// type describes a space in which no nonzero value can exist. It is not a numeric type and does not participate
+    /// which records that a value in a potentially non-trivial differential space is statically known to be zero, this
+    /// type describes a space in which no non-zero value can exist. It is not a numeric type and does not participate
     /// in automatic promotion or ordinary element-type conversion.
     Zero,
 
@@ -913,7 +913,7 @@ pub enum DataType {
     F8E5M2FNUZ,
 
     /// Unsigned 8-bit floating-point type with five exponent bits, exponent bias 15, and three mantissa bits.
-    /// Encodings `0x00` through `0xfe` represent finite nonnegative values. The all-ones byte represents NaN.
+    /// Encodings `0x00` through `0xfe` represent finite non-negative values. The all-ones byte represents NaN.
     F8E5M3FNU,
 
     /// [`DataType`] that represents 8-bit floating-point values. This is not a standard type as defined by the

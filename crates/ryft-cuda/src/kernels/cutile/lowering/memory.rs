@@ -389,7 +389,7 @@ impl Lowering {
         self.function.select(mask, loaded, other)
     }
 
-    /// Returns an unpadded partition and its tile coordinates for complete accesses. The start is a nonnegative
+    /// Returns an unpadded partition and its tile coordinates for complete accesses. The start is a non-negative
     /// multiple of the tile extent and cannot exceed the signed `i32` parameter extent.
     fn partition(
         &mut self,

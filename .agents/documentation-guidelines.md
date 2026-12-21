@@ -10,10 +10,10 @@ and diagrams](#tables-and-diagrams).
 
 ## Writing and Revising
 
-- Lead with the result, action or constraint. Give the sentence a concrete subject and a verb that tells the reader what
-  happens. “Reading the scalar on the host waits for the device to finish” tells a caller where execution blocks.
-- Use full forms such as “we will”, “you are” and “does not” in documentation and comments. Avoid contractions.
-- Name the value or function again when “it”, “this” or “the latter” could refer to several things. Use the same
+- Lead with the result, action or constraint. Give the sentence a concrete subject and a verb that tells the reader
+  what happens. "Reading the scalar on the host waits for the device to finish" tells a caller where execution blocks.
+- Use full forms such as "we will", "you are" and "does not" in documentation and comments. Avoid contractions.
+- Name the value or function again when "it", "this" or "the latter" could refer to several things. Use the same
   term for the same concept throughout. Introduce a technical term where the reader first needs it.
 - Explain a choice through its consequence. Say what `None` selects in Ryft and when that default matters. Compare
   with JAX or another system when the comparison helps the reader answer a question.
@@ -206,10 +206,12 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
   markers. Check for lines over the limit and for short lines in the middle of a paragraph. If the next word fits,
   bring it up and reflow the rest of the paragraph. Preserve deliberate breaks, paragraph boundaries, list indentation,
   links, examples, tables and code blocks.
-- Use American spelling throughout documentation, comments, diagnostics and identifiers (e.g., “analyze”, “behavior”,
-  “color” and “initialize”). The plural noun “analyses” stays.
+- Use American spelling throughout documentation, comments, diagnostics and identifiers (e.g., "analyze", "behavior",
+  "canceled", "color", "initialize" and "acknowledgment" rather than "analyse", "behaviour", "cancelled", "colour",
+  "initialise" and "acknowledgement"). The plural noun "analyses" stays, and so does "cancellation". Preserve external
+  names such as `PJRT_Error_Code_CANCELLED`.
 - In comments and docstrings, avoid colons and semicolons unless needed. Use a sentence break or connect the ideas
-  with “because”, “so” or “which”. Retain colons in parameter bullets, code and labels in tables and diagrams.
+  with "because", "so" or "which". Retain colons in parameter bullets, code and labels in tables and diagrams.
 - Prefer examples and explanations in the sentence itself. When using parentheses for a restatement or complete
   enumeration, introduce it with `i.e.,` and use `e.g.,` for examples. Avoid adjacent parentheticals and name module
   locations in the prose.
@@ -220,6 +222,10 @@ preconditions hold. Preserve TODOs under the [repository safeguards](../AGENTS.m
   spelling requires them (e.g., "non-empty") or in established names (e.g., "Jacobian-Vector Product"). When an
   unhyphenated pair would be ambiguous, rephrase the sentence instead (e.g., "a zero constructed from its type alone"
   rather than "a type-only zero").
+- Hyphenate the "non" prefix in documentation, comments and diagnostics (e.g., "non-zero", "non-empty", "non-finite",
+  "non-negative" and "non-linear" rather than "nonzero", "nonempty", "nonfinite", "nonnegative" and "nonlinear"). In
+  identifiers, separate it with an underscore (e.g., `non_zero_count` rather than `nonzero_count`) or a capital letter
+  (e.g., `NonEmpty`). Preserve external names such as `NonZeroUsize`, `copy_nonoverlapping` and `O_NONBLOCK`.
 
 ## Links and Packaging
 

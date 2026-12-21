@@ -363,8 +363,9 @@ impl ComparisonType for DataType {
             )));
         }
 
-        let broadcasted = DataType::broadcasted(&[self, other])
-            .map_err(|_| TypeError::invalid("comparison input types are not broadcast-compatible"))?;
+        let broadcasted = DataType::broadcasted(&[self, other]).map_err(|error| {
+            TypeError::invalid(format!("comparison input types are not broadcast-compatible; {error}"))
+        })?;
 
         if matches!(broadcasted, DataType::Token | DataType::Zero) {
             return Err(TypeError::invalid(format!("cannot compare `{broadcasted}` scalars")));
@@ -391,8 +392,9 @@ impl ComparisonType for ArrayType {
         check_types!(@same_reduced_axes, COMPARE_OPERATION_NAME, [self, other]);
         ArrayType::check_matching_manual_variation(COMPARE_OPERATION_NAME, &[self, other])?;
 
-        let broadcasted = ArrayType::broadcasted(&[self, other])
-            .map_err(|_| TypeError::invalid("comparison input types are not broadcast-compatible"))?;
+        let broadcasted = ArrayType::broadcasted(&[self, other]).map_err(|error| {
+            TypeError::invalid(format!("comparison input types are not broadcast-compatible; {error}"))
+        })?;
         let data_type = broadcasted.data_type();
 
         if matches!(data_type, DataType::Token | DataType::Zero) && broadcasted.shape().element_count()? != Some(0) {
@@ -879,7 +881,8 @@ mod tests {
                 output_types = [DataType::Boolean],
             }, {
                 input_types = [DataType::F8E3M4, DataType::F32],
-                error = "comparison input types are not broadcast-compatible",
+                error = "comparison input types are not broadcast-compatible; failed to broadcast due to incompatible \
+                    data types; cannot promote types `f8e3m4` and `f32` to a common type",
             }, {
                 input_types = [DataType::C64, DataType::C64],
                 error = "cannot apply an ordered comparison to unordered complex inputs of types `c64` and `c64`",
@@ -1205,7 +1208,7 @@ mod tests {
     #[test]
     fn test_compare_differentiation() {
         // Comparisons are non-differentiable, so their Boolean output has a structural zero tangent even when the
-        // input tangents are nonzero.
+        // input tangents are non-zero.
         let outputs = CompareOperation::<ArrayType>::new(ComparisonDirection::GreaterThan)
             .jvp(
                 &DifferentiationContext::fused(EagerContext::<Array, ArrayOperation<Array>>::new()),
@@ -1432,7 +1435,7 @@ mod tests {
 
     #[test]
     fn test_compare_for_array_payload_free() {
-        // Empty payload-free comparisons inspect no elements, so they succeed vacuously, whereas nonempty
+        // Empty payload-free comparisons inspect no elements, so they succeed vacuously, whereas non-empty
         // payload-free arrays have no elements to compare.
         let empty_token = Array::from_logical_bytes(ArrayType::new_static(DataType::Token, [0]), &[]).unwrap();
         assert_eq!(empty_token.equal(&empty_token), Ok(Array::vector(Vec::<bool>::new()).unwrap()));

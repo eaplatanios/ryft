@@ -294,7 +294,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A single request reads the same prefix while it replaces the third tail.
     let c = Request::new(3, [7.0, 8.0], [4, 2])?;
     let selection = paged.select(&single, KernelRequest::new(1, 1))?;
-    let accesses = c.pages.clone();
+    let accesses = c.pages;
     let packet = binder.pack(&c.key, &c.value, &c.queries, &c.lengths)?;
     let weights = matrix([0.0, 1.0, 1.0, 0.0])?;
     let submission = pool.submit(selection, &accesses, [packet, weights], launch)?;

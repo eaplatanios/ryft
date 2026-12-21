@@ -25,7 +25,7 @@ use crate::programs::values::ValueProjection;
 /// cannot be constructed from their types alone.
 /// [`Pullback::materialize_cotangents`](crate::Pullback::materialize_cotangents) and scalar-gradient entry points
 /// materialize them from those sources. A nested region materializes a zero inside itself when its boundary requires
-/// a value, such as a scan carry or a condition branch paired with a nonzero branch. The
+/// a value, such as a scan carry or a condition branch paired with a non-zero branch. The
 /// [`ResidualZeroProvider`](crate::ResidualZeroProvider) protocol constructs the value from the consumer's available
 /// sources without threading extra program residuals solely for a disconnected cotangent.
 #[derive(Clone, Debug, PartialEq, Parameter)]

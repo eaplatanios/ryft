@@ -472,7 +472,7 @@ impl ScaleByBacktrackingLineSearch {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if the supplied bound is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the supplied bound is non-positive or non-finite.
     #[inline]
     pub fn with_maximum_step_size(mut self, maximum_step_size: Option<f64>) -> Result<Self, OptimizerError> {
         if let Some(maximum_step_size) = maximum_step_size {
@@ -512,7 +512,7 @@ impl ScaleByBacktrackingLineSearch {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if the step size or scale factor is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the step size or scale factor is non-positive or non-finite.
     #[inline]
     pub fn with_initial_guess_strategy(
         mut self,
@@ -875,7 +875,7 @@ impl ScaleByZoomLineSearch {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if the supplied bound is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the supplied bound is non-positive or non-finite.
     #[inline]
     pub fn with_maximum_step_size(mut self, maximum_step_size: Option<f64>) -> Result<Self, OptimizerError> {
         if let Some(maximum_step_size) = maximum_step_size {
@@ -984,7 +984,7 @@ impl ScaleByZoomLineSearch {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if the step size or scale factor is nonpositive or non-finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the step size or scale factor is non-positive or non-finite.
     #[inline]
     pub fn with_initial_guess_strategy(
         mut self,
@@ -2482,7 +2482,7 @@ mod tests {
         assert!(result.diagnostics().curvature_error().elements::<f64>().unwrap()[0] > 0.0);
 
         // Overshooting to `−0.5` brackets the solution. Refining the unit interval once is enough to stop on width,
-        // even though the interpolated point still has nonzero slope.
+        // even though the interpolated point still has non-zero slope.
         let narrow = search.with_step_size_precision(1.0).unwrap();
         let arguments = UpdateArguments::from_direction(Array::scalar(-1.5f64).unwrap(), &x, &gradient)
             .unwrap()

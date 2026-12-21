@@ -1712,7 +1712,7 @@ impl_differentiable_operation! {
                 .collect()
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 impl LowerableOperation for ExportedCallOperation {
@@ -4439,7 +4439,7 @@ mod tests {
             assert_eq!(observe(output), expected);
         }
 
-        // A nontrivial split has separate calls for its known and residual outputs. The known call runs on the
+        // A non-trivial split has separate calls for its known and residual outputs. The known call runs on the
         // function's named mesh even though the unknown input will only enter the residual call.
         let split = compile::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
             |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| {

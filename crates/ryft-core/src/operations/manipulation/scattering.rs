@@ -306,7 +306,7 @@ impl ScatterOptions {
     /// Returns this [`ScatterOptions`] with its unique-indices promise set to `unique_indices`. When `true`, the caller
     /// promises that update windows do not overlap. `false` makes no such promise. Implementations and transformations
     /// may rely on this property. This function does not test the windows for overlap. Differentiating multiplicative
-    /// updates requires this promise when the updates carry nonzero tangents.
+    /// updates requires this promise when the updates carry non-zero tangents.
     #[inline]
     pub fn with_unique_indices(mut self, unique_indices: bool) -> Self {
         self.unique_indices = unique_indices;
@@ -420,7 +420,7 @@ impl ScatterOperation {
     /// Returns this [`ScatterOperation`] with its unique-indices promise set to `unique_indices`. When `true`,
     /// the caller promises that update windows do not overlap. `false` makes no such promise. Implementations
     /// and transformations may rely on this property. This function does not test the windows for overlap.
-    /// Differentiating multiplicative updates requires this promise when the updates carry nonzero tangents.
+    /// Differentiating multiplicative updates requires this promise when the updates carry non-zero tangents.
     #[inline]
     pub fn with_unique_indices(mut self, unique_indices: bool) -> Self {
         self.options = self.options.with_unique_indices(unique_indices);
@@ -504,7 +504,7 @@ impl ScatterOperation {
     /// Builds the [`GatherOperation`] that reads the windows targeted by this [`ScatterOperation`]. In the scatter-add
     /// transpose, gathering the output cotangent gives one cotangent per update, including a separate copy for every
     /// repeated index. For example, scalar updates at indices `[2, 0, 2]` receive cotangents `[c, a, c]` from an output
-    /// cotangent `[a, b, c]`. Nonlinear derivative rules use the same mapping to read primal values or winner
+    /// cotangent `[a, b, c]`. Non-linear derivative rules use the same mapping to read primal values or winner
     /// identifiers at the update locations.
     ///
     /// Update window axes become gather offset axes, inserted input axes become collapsed axes, and the index map and
@@ -539,15 +539,15 @@ impl ScatterOperation {
                     return Err(ProgramError::UnsupportedOperation {
                         message: format!(
                             "`{SCATTER_OPERATION_NAME}` differentiation requires inserted window axis {axis} to have a \
-                             nonzero minimum extent, because its dual gather collapses that axis through a one-element \
-                             window",
+                             non-zero minimum extent, because its dual gather collapses that axis through a \
+                             one-element window",
                         ),
                     });
                 }
                 slice_sizes.push(1);
             } else if dimensions.input_batching_dimensions().contains(&axis) {
                 // A possibly empty paired axis needs a zero window to satisfy gather's extent bounds. Its output
-                // extent still comes from the paired indices dimension, so nonempty batches stay nonempty.
+                // extent still comes from the paired indices dimension, so non-empty batches stay non-empty.
                 slice_sizes.push(input_type.dimension(axis).bounds().lower().min(1));
             } else {
                 let update_axis = dimensions.update_window_dimensions()[window_position];
@@ -1181,8 +1181,8 @@ impl_differentiable_operation! {
     {
         |operation, context, _driver, inputs| {
             // Coefficients are constructed in the primal context and transferred through the differentiation boundary
-            // before they multiply tangent values. Structural zeros avoid constructing inactive products with nonfinite
-            // coefficients.
+            // before they multiply tangent values. Structural zeros avoid constructing inactive products with
+            // non-finite coefficients.
             check_count!("input", inputs, 3, ProgramError);
             let input = &inputs[0];
             let indices = inputs[1].primal();
@@ -1471,7 +1471,7 @@ where
 /// updates. An explicit output placement must preserve reduction and manual-axis state and use the same mesh. Input
 /// and update reduction states normally must match, with unreduced data supporting additive or overwrite updates.
 /// Multiplication also permits unreduced input contributions when the updates are reduced over those axes: applying the
-/// same factors to each contribution commutes with their pending sum. Other nonlinear updates do not support unreduced
+/// same factors to each contribution commutes with their pending sum. Other non-linear updates do not support unreduced
 /// inputs. Indices must be replicated and invariant whenever the data carries reduction state.
 ///
 /// Each static update window must fit its input window axis: it is at most the static extent of that axis or the
@@ -1925,7 +1925,7 @@ impl Scatter for ArrayType {
             && !matches!(kind, ScatterReductionKind::Add | ScatterReductionKind::Overwrite)
         {
             return Err(TypeError::invalid(format!(
-                "`{SCATTER_OPERATION_NAME}` nonlinear reductions do not support unreduced inputs",
+                "`{SCATTER_OPERATION_NAME}` non-linear reductions do not support unreduced inputs",
             ))
             .into());
         }
@@ -3639,7 +3639,7 @@ mod tests {
                 &ScatterOptions::new()
             ),
             Err(TypeError::invalid(format!(
-                "`{SCATTER_OPERATION_NAME}` nonlinear reductions do not support unreduced inputs"
+                "`{SCATTER_OPERATION_NAME}` non-linear reductions do not support unreduced inputs"
             ))
             .into()),
         );
@@ -4394,7 +4394,7 @@ mod tests {
             );
         }
 
-        // An empty target has no writable locations for any combiner, even with nonempty updates and clipping.
+        // An empty target has no writable locations for any combiner, even with non-empty updates and clipping.
         // Direct JVP invocation keeps a live update tangent so it exercises the empty-target coefficient rule.
         let empty = Array::vector(Vec::<f64>::new()).unwrap();
         let context = DifferentiationContext::fused(EagerContext::<Array, ArrayOperation<Array>>::new());
@@ -4562,7 +4562,7 @@ mod tests {
         assert_eq!(input_gradient.to_f64s(), vec![0.0, 3.0]);
         assert_eq!(updates_gradient.to_f64s(), vec![2.0, 5.0]);
 
-        // An untouched nonfinite base has no update derivative. Multiplying after scattering the tangent would
+        // An untouched non-finite base has no update derivative. Multiplying after scattering the tangent would
         // incorrectly evaluate infinity times zero at element 0; masking the coefficient keeps that edge absent.
         let (primal, tangent) = differentiate_at(Array::vector(vec![3.0]).unwrap())
             .jvp(Array::vector(vec![1.0]).unwrap(), |updates| {
@@ -4908,7 +4908,7 @@ mod tests {
             }),
         );
 
-        // The nonlinear rules read the update windows back through a dual gather, whose window sizes must be static.
+        // The non-linear rules read the update windows back through a dual gather, whose window sizes must be static.
         let window = DimensionVariable::new("window", DimensionBounds::new(1, Some(2)).unwrap());
         let dynamic_window_updates =
             ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(window)]));
@@ -5033,7 +5033,7 @@ mod tests {
             );
         }
 
-        // The same nonlinear coefficient rules work when the input extent is an ordinary symbolic dimension. Each
+        // The same non-linear coefficient rules work when the input extent is an ordinary symbolic dimension. Each
         // program takes the indices as an input and is pulled back from an all-ones cotangent.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(4, Some(7)).unwrap());
         let dynamic_input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]));
@@ -5269,8 +5269,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scatter_differentiation_array_ir_nonlinear() {
-        // The nonlinear combiners compute their coefficients in the primal program and stage a linear tangent program
+    fn test_scatter_differentiation_array_ir_non_linear() {
+        // The non-linear combiners compute their coefficients in the primal program and stage a linear tangent program
         // over them. Every dual gather these rules build carries the scatter's index hints: the `min` case pins both
         // hints on its target gather and the repeated-overwrite case pins the sortedness hint on its winner-ID gather,
         // while `max` without hints pins a bare gather and `mul` never builds one.
@@ -5840,8 +5840,8 @@ mod tests {
         assert_eq!(pullback.interpret(pullback_inputs), Ok(vec![matrix(0, Vec::new()), column(0, Vec::new())]));
 
         // A positive guaranteed minimum extent admits the ordinary size-one batching window.
-        let nonempty = DimensionVariable::new("items", DimensionBounds::new(1, Some(9)).unwrap());
-        let linearization = jointly_mapped_dynamic_scatter_program(nonempty, 0, add.clone())
+        let non_empty = DimensionVariable::new("items", DimensionBounds::new(1, Some(9)).unwrap());
+        let linearization = jointly_mapped_dynamic_scatter_program(non_empty, 0, add.clone())
             .linearize_with_respect_to(&[1, 3])
             .unwrap();
         assert_eq!(
@@ -5912,8 +5912,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scatter_differentiation_batched_dynamic_extent_nonlinear() {
-        // The nonlinear rules compose with the same batched shapes. The extremal rule reads each update's target back
+    fn test_scatter_differentiation_batched_dynamic_extent_non_linear() {
+        // The non-linear rules compose with the same batched shapes. The extremal rule reads each update's target back
         // through the shared dual gather, which takes the zero batching window over the possibly-empty extent, while
         // the product rule marks touched destinations through scatter and retains the multiplicative updates.
         let items = DimensionVariable::new("items", DimensionBounds::new(0, Some(9)).unwrap());
@@ -6059,7 +6059,7 @@ mod tests {
         let possibly_empty = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(items)]));
         let expected = DifferentiationError::Program(ProgramError::UnsupportedOperation {
             message: format!(
-                "`{SCATTER_OPERATION_NAME}` differentiation requires inserted window axis 0 to have a nonzero minimum \
+                "`{SCATTER_OPERATION_NAME}` differentiation requires inserted window axis 0 to have a non-zero minimum \
                  extent, because its dual gather collapses that axis through a one-element window"
             ),
         });
@@ -6109,11 +6109,11 @@ mod tests {
         assert_eq!(linearization.pullback().unwrap_err(), expected);
 
         // A positive guaranteed minimum extent admits the one-element collapsed window.
-        let nonempty = DimensionVariable::new("items", DimensionBounds::new(4, Some(9)).unwrap());
-        let nonempty_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(nonempty)]));
+        let non_empty = DimensionVariable::new("items", DimensionBounds::new(4, Some(9)).unwrap());
+        let non_empty_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(non_empty)]));
         let linearization = constant_index_scatter_program(
             ScatterOperation::new(dimensions, ScatterReductionKind::Min),
-            nonempty_type.clone(),
+            non_empty_type.clone(),
             indices,
             updates_type.clone(),
         )
@@ -6122,7 +6122,7 @@ mod tests {
         assert_eq!(
             linearization.pullback().unwrap().program().output_types(),
             vec![
-                ArrayIrType::Array(nonempty_type.cotangent().unwrap()),
+                ArrayIrType::Array(non_empty_type.cotangent().unwrap()),
                 ArrayIrType::Array(updates_type.cotangent().unwrap()),
             ],
         );
@@ -6457,7 +6457,7 @@ mod tests {
 
     #[test]
     fn test_scatter_transposition() {
-        // Empty base arrays leave every update cotangent zero. This includes both nonempty queries targeting an
+        // Empty base arrays leave every update cotangent zero. This includes both non-empty queries targeting an
         // empty selected axis and a size-zero paired batching axis, whose dual gather cannot use a size-one window.
         for kind in [ScatterReductionKind::Add, ScatterReductionKind::Overwrite] {
             check_operation_transposition!(
@@ -6723,7 +6723,7 @@ mod tests {
 
     #[test]
     fn test_scatter_transposition_unsupported() {
-        // A nonzero cotangent through a combiner without a direct linear rule is rejected, naming the combiner.
+        // A non-zero cotangent through a combiner without a direct linear rule is rejected, naming the combiner.
         let dimensions = ScatterDimensionNumbers::new(vec![], vec![0], vec![0]);
         let input_type = ArrayType::new_static(DataType::F64, [4]);
         let updates_type = ArrayType::new_static(DataType::F64, [2]);

@@ -18,7 +18,7 @@ pub enum FfiError {
     ApiVersionMismatch { message: String, backtrace: String },
 
     #[error("{message}")]
-    Cancelled { message: String, backtrace: String },
+    Canceled { message: String, backtrace: String },
 
     #[error("{message}")]
     Unknown { message: String, backtrace: String },
@@ -91,7 +91,7 @@ impl FfiError {
                 };
                 let backtrace = Backtrace::capture().to_string();
                 Ok(Some(match error_code {
-                    ffi::XLA_FFI_Error_Code_CANCELLED => Self::Cancelled { message, backtrace },
+                    ffi::XLA_FFI_Error_Code_CANCELLED => Self::Canceled { message, backtrace },
                     ffi::XLA_FFI_Error_Code_INVALID_ARGUMENT => Self::InvalidArgument { message, backtrace },
                     ffi::XLA_FFI_Error_Code_DEADLINE_EXCEEDED => Self::DeadlineExceeded { message, backtrace },
                     ffi::XLA_FFI_Error_Code_NOT_FOUND => Self::NotFound { message, backtrace },
@@ -136,9 +136,9 @@ impl FfiError {
         Self::ApiVersionMismatch { message: message.into(), backtrace: Backtrace::capture().to_string() }
     }
 
-    /// Creates a new [`FfiError::Cancelled`].
-    pub fn cancelled<M: Into<String>>(message: M) -> Self {
-        Self::Cancelled { message: message.into(), backtrace: Backtrace::capture().to_string() }
+    /// Creates a new [`FfiError::Canceled`].
+    pub fn canceled<M: Into<String>>(message: M) -> Self {
+        Self::Canceled { message: message.into(), backtrace: Backtrace::capture().to_string() }
     }
 
     /// Creates a new [`FfiError::Unknown`].
@@ -220,7 +220,7 @@ impl FfiError {
     pub(crate) fn code(&self) -> ffi::XLA_FFI_Error_Code {
         match self {
             Self::ApiVersionMismatch { .. } | Self::Unknown { .. } => ffi::XLA_FFI_Error_Code_UNKNOWN,
-            Self::Cancelled { .. } => ffi::XLA_FFI_Error_Code_CANCELLED,
+            Self::Canceled { .. } => ffi::XLA_FFI_Error_Code_CANCELLED,
             Self::InvalidArgument { .. } => ffi::XLA_FFI_Error_Code_INVALID_ARGUMENT,
             Self::DeadlineExceeded { .. } => ffi::XLA_FFI_Error_Code_DEADLINE_EXCEEDED,
             Self::NotFound { .. } => ffi::XLA_FFI_Error_Code_NOT_FOUND,
@@ -251,7 +251,7 @@ impl FfiError {
 
         match self {
             Self::ApiVersionMismatch { message, .. } => sanitize(&format!("plugin version mismatch; {message}")),
-            Self::Cancelled { message, .. }
+            Self::Canceled { message, .. }
             | Self::Unknown { message, .. }
             | Self::InvalidArgument { message, .. }
             | Self::DeadlineExceeded { message, .. }
@@ -388,7 +388,7 @@ mod tests {
     fn test_error() {
         let errors = [
             FfiError::api_version_mismatch("version"),
-            FfiError::cancelled("cancelled"),
+            FfiError::canceled("canceled"),
             FfiError::unknown("unknown"),
             FfiError::invalid_argument("invalid argument"),
             FfiError::deadline_exceeded("deadline exceeded"),
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(errors[16].code(), ffi::XLA_FFI_Error_Code_UNAUTHENTICATED);
 
         assert_eq!(errors[0].message().to_str().unwrap(), "plugin version mismatch; version");
-        assert_eq!(errors[1].message().to_str().unwrap(), "cancelled");
+        assert_eq!(errors[1].message().to_str().unwrap(), "canceled");
         assert_eq!(errors[2].message().to_str().unwrap(), "unknown");
         assert_eq!(errors[3].message().to_str().unwrap(), "invalid argument");
         assert_eq!(errors[4].message().to_str().unwrap(), "deadline exceeded");

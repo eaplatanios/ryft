@@ -1853,7 +1853,7 @@ mod tests {
     #[test]
     fn test_cumulative_differentiation_reverse_mode() {
         // Summing the prefix sums weights each input by the number of outputs it contributes to, which the transposed
-        // sum computes directly. Nonlinear kinds reach reverse mode in either direction by transposing the linear
+        // sum computes directly. Non-linear kinds reach reverse mode in either direction by transposing the linear
         // operations that their decomposition stages, which finite differences independently confirm.
         assert_eq!(
             differentiate_at(Array::vector(vec![1.0, 2.0, 3.0]).unwrap())

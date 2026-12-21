@@ -1,0 +1,192 @@
+name: GPU probes (manual)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: gpu-probes-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# GPU runners are only available for Linux x86_64. Linux aarch64 CUDA plugins are built in `build_ryft_xla_sys.yaml`
+# but stay build-only because no aarch64 GPU runner exists; the probes below therefore never claim aarch64 execution.
+jobs:
+  probe:
+    name: CUDA and PJRT [linux-amd64-${{ matrix.config.device }}]
+    # P5.4xlarge supplies one H100 (compute capability 9.0) for the CUDA and PJRT probes.
+    runs-on: >-
+      runs-on=${{ github.run_id }}/family=p5.4xlarge/image=ubuntu24-gpu-x64/volume=120g/spot=false/extras=s3-cache
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          # The cuTile compiler needs `tileiras` from CUDA 13.3 or newer.
+          - device: cuda-12
+            toolkit: 12-9
+            minimum_toolkit: "12.9"
+            cutile: false
+          - device: cuda-13
+            toolkit: 13-3
+            minimum_toolkit: "13.3"
+            cutile: true
+    env:
+      # The target directory is never reused across runs, so incremental compilation only adds work to clean builds.
+      CARGO_INCREMENTAL: "0"
+      RYFT_TEST_EXECUTION_PLATFORM: ${{ matrix.config.device }}
+    steps:
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+
+      - name: Check Out Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install CUDA ${{ matrix.config.minimum_toolkit }}
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-toolkit-${{ matrix.config.toolkit }}
+          echo "/usr/local/cuda-${{ matrix.config.minimum_toolkit }}/bin" >> "$GITHUB_PATH"
+          echo "CUDA_NVCC=/usr/local/cuda-${{ matrix.config.minimum_toolkit }}/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install cuTile
+        if: ${{ matrix.config.cutile }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade "cuda-tile[tileiras]==1.5.0"
+          TILEIRAS_PATH=$(python - <<'PY'
+          import importlib.metadata
+          import os
+          import shutil
+
+          candidate = None
+          try:
+              for entry in importlib.metadata.files("nvidia-cuda-tileiras") or ():
+                  if entry.parts[-2:] == ("bin", "tileiras"):
+                      resolved = str(entry.locate())
+                      if os.path.isfile(resolved):
+                          candidate = resolved
+                          break
+          except importlib.metadata.PackageNotFoundError:
+              pass
+          if candidate is None:
+              try:
+                  import nvidia.cu13
+              except ImportError:
+                  pass
+              else:
+                  for root in getattr(nvidia.cu13, "__path__", ()):
+                      probe = os.path.join(root, "bin", "tileiras")
+                      if os.path.isfile(probe):
+                          candidate = probe
+                          break
+          if candidate is None:
+              candidate = shutil.which("tileiras")
+          if not candidate:
+              raise SystemExit("unable to locate `tileiras` in CUDA 13 environment")
+          print(candidate)
+          PY
+          )
+          "$TILEIRAS_PATH" --version
+          echo "RYFT_CUTILE_TILEIRAS=$TILEIRAS_PATH" >> "$GITHUB_ENV"
+
+      - name: Install Bazel
+        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+        with:
+          module-root: crates/ryft-xla-sys
+          bazelisk-version: 1.28.1
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-${{ matrix.config.device }}
+          repository-cache: true
+
+      - name: Record and Validate Toolchain
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          nvidia-smi > artifacts/nvidia-smi.txt
+          nvcc --version > artifacts/nvcc.txt
+          python --version > artifacts/python.txt 2>&1
+          python -m pip freeze > artifacts/python-packages.txt
+          DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
+          COMPUTE_CAPABILITY=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)
+          python - "$DRIVER_VERSION" "$COMPUTE_CAPABILITY" "${{ matrix.config.minimum_toolkit }}" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          driver = tuple(int(part) for part in sys.argv[1].split(".")[:2])
+          capability = tuple(int(part) for part in sys.argv[2].split(".")[:2])
+          minimum_toolkit = tuple(int(part) for part in sys.argv[3].split("."))
+          nvcc = subprocess.run(["nvcc", "--version"], check=True, capture_output=True, text=True).stdout
+          match = re.search(r"release\s+(\d+)\.(\d+)", nvcc)
+          if driver < (580, 0):
+              raise SystemExit(f"NVIDIA driver {sys.argv[1]} is older than r580")
+          if not ((9, 0) <= capability < (13, 0)):
+              raise SystemExit(f"compute capability {sys.argv[2]} is outside the supported 9.x-12.x range")
+          if match is None or tuple(map(int, match.groups())) < minimum_toolkit:
+              raise SystemExit(f"CUDA Toolkit {sys.argv[3]} or newer is required")
+          PY
+
+      - name: Build Current CUDA PJRT Plugin
+        working-directory: crates/ryft-xla-sys
+        shell: bash
+        run: |
+          bazel build --config=linux_x86_64 --config=${{ matrix.config.device }} \
+            //:ryft-xla-sys-archive //:pjrt-gpu-plugin
+          ARCHIVE_PATH=$(realpath bazel-bin/ryft-xla-sys-archive.tar.gz)
+          PLUGIN_PATH=$(realpath bazel-bin/libpjrt-gpu-plugin.so)
+          test -f "$ARCHIVE_PATH"
+          test -f "$PLUGIN_PATH"
+          echo "RYFT_XLA_SYS_ARCHIVE=$ARCHIVE_PATH" >> "$GITHUB_ENV"
+          if [[ "${{ matrix.config.device }}" == "cuda-12" ]]; then
+            echo "PJRT_PLUGIN_CUDA_12_LIB=$PLUGIN_PATH" >> "$GITHUB_ENV"
+          else
+            echo "PJRT_PLUGIN_CUDA_13_LIB=$PLUGIN_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Test CUDA Launcher and Concurrent Module Caches
+        shell: bash
+        run: |
+          if [[ "${{ matrix.config.cutile }}" == "true" ]]; then
+            CUDA_FEATURES="cutile,${{ matrix.config.device }}"
+          else
+            CUDA_FEATURES="${{ matrix.config.device }}"
+          fi
+          cargo test --locked -p ryft-cuda --features "$CUDA_FEATURES" --lib -- --nocapture 2>&1 \
+            | tee artifacts/cuda-launcher-tests.log
+          if grep -Eq 'skipping (CUDA|cubin) execution test' artifacts/cuda-launcher-tests.log; then
+            echo "CUDA launcher hardware tests must run on this GPU runner"
+            exit 1
+          fi
+
+      - name: Check PJRT Compilation Under Compute Sanitizer
+        shell: bash
+        run: |
+          PJRT_BINARY=$(cargo test --locked -p ryft-pjrt --features ${{ matrix.config.device }} --lib --no-run \
+            --message-format=json \
+            | python -c 'import json, sys
+          for line in sys.stdin:
+              message = json.loads(line)
+              if message.get("reason") == "compiler-artifact" and message.get("profile", {}).get("test") \
+                      and message["target"]["name"] == "ryft_pjrt" and message.get("executable"):
+                  print(message["executable"])')
+          test -x "$PJRT_BINARY"
+          # Check invalid accesses here. The CUDA plugin retains cuDNN initialization allocations at shutdown.
+          compute-sanitizer --tool memcheck --error-exitcode 1 "$PJRT_BINARY" programs::tests::test_client_compile \
+            --exact --nocapture --test-threads=1 2>&1 | tee artifacts/compute-sanitizer-pjrt.log
+
+      - name: Upload Probe Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-probes-${{ matrix.config.device }}
+          path: artifacts

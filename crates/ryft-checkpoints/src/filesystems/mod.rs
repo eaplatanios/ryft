@@ -539,7 +539,6 @@ impl CheckpointPath {
 
     /// Returns the sorted names of this directory's immediate children using [`ListingMode::Discovery`], or an empty
     /// list if the directory does not exist. Pass a name to [`Self::join`] to obtain the child's path.
-    #[inline]
     pub fn list(&self) -> Result<Vec<String>, CheckpointError> {
         Ok(self
             .filesystem
@@ -640,7 +639,6 @@ impl CheckpointPath {
 
     /// [Creates this directory](FileSystem::create_directory) and any missing ancestors. On an object store, a new
     /// directory becomes visible once you write a file below it.
-    #[inline]
     pub fn create_directory(&self) -> Result<(), CheckpointError> {
         self.filesystem.create_directory(&self.path)
     }
@@ -807,7 +805,6 @@ impl CheckpointPath {
 
     /// [Removes](FileSystem::remove) this file or the entire directory tree. To remove checkpoint markers before
     /// deleting arrays, use [`CheckpointPath::remove_checkpoint`](crate::CheckpointPath::remove_checkpoint).
-    #[inline]
     pub fn remove(&self) -> Result<(), CheckpointError> {
         self.filesystem.remove(&self.path)
     }

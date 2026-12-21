@@ -114,7 +114,7 @@
 //! because the preceding step left the same window complete. An axis of extent 1 always has coordinate zero. Every case
 //! must leave all write-only parameters complete or fail with [`KernelInitializationError::IncompleteBody`].
 //!
-//! Each carry axis has at least two coordinates, so a nonempty launch has at most as many cases as grid points. A
+//! Each carry axis has at least two coordinates, so a non-empty launch has at most as many cases as grid points. A
 //! single case is always allowed. When there are multiple cases, their count must fit `maximum_programs` even if no
 //! windows need enumeration. Exceeding this budget fails with [`KernelInitializationError::QualificationLimit`].
 //!
@@ -1660,7 +1660,7 @@ impl<'o> Initialization<'o> {
 /// Set of initialized elements in the logical row-major order of an array. The default set is empty.
 #[derive(Clone, Default)]
 struct InitializedRanges {
-    /// Nonempty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive pair is
+    /// Non-empty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive pair is
     /// separated by at least one uninitialized element.
     ranges: Vec<Range<usize>>,
 }

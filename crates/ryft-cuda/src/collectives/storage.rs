@@ -76,7 +76,7 @@ impl Storage {
         permissions: [u32; 2],
     ) -> Result<Self, Error> {
         if bytes == 0 {
-            return Err(Error::invalid_argument("peer storage requires a nonempty allocation"));
+            return Err(Error::invalid_argument("peer storage requires a non-empty allocation"));
         }
 
         let api = driver.api();
@@ -405,7 +405,7 @@ impl Multicast {
 /// CUDA's peer query does not identify the interconnect, so the caller must separately establish an NVLink fabric.
 pub(super) fn validate_devices(driver: &CudaDriver, devices: &[i32], target: &str) -> Result<(), Error> {
     if devices.iter().enumerate().any(|(index, &device)| device < 0 || devices[..index].contains(&device)) {
-        return Err(Error::invalid_argument("expected distinct nonnegative CUDA device ordinals"));
+        return Err(Error::invalid_argument("expected distinct non-negative CUDA device ordinals"));
     }
 
     let api = driver.api();
@@ -747,7 +747,7 @@ pub(crate) mod tests {
         assert!(matches!(
             Storage::new(&driver, &[2, 5], 0, 0, KernelParameterAccess::ReadOnly),
             Err(Error::InvalidArgument { message, .. })
-                if message == "peer storage requires a nonempty allocation",
+                if message == "peer storage requires a non-empty allocation",
         ));
         assert!(matches!(
             Storage::new(&driver, &[2, 5], 0, usize::MAX, KernelParameterAccess::ReadOnly),
@@ -911,7 +911,7 @@ pub(crate) mod tests {
         for devices in [[-1, 0], [0, -1], [1, 1]] {
             assert!(
                 matches!(validate_devices(&driver, &devices, "sm_100"), Err(Error::InvalidArgument { message, .. })
-                if message == "expected distinct nonnegative CUDA device ordinals")
+                if message == "expected distinct non-negative CUDA device ordinals")
             );
         }
         assert!(calls().is_empty());
@@ -932,7 +932,7 @@ pub(crate) mod tests {
         let driver = graph_driver(&test_artifact(vec![]));
         assert!(matches!(validate_devices(&driver, &[7, 6, 2, 6], "sm_100"),
             Err(Error::InvalidArgument { message, .. })
-                if message == "expected distinct nonnegative CUDA device ordinals"));
+                if message == "expected distinct non-negative CUDA device ordinals"));
         assert!(calls().is_empty());
 
         assert_eq!(validate_devices(&driver, &[7, 6, 2, 5], "sm_100"), Ok(()));

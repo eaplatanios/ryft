@@ -1121,6 +1121,7 @@ impl<
     C: Context<
             Type: ConditionType + DifferentiableType,
             Operation: ResidualZeroProvider<C::Type, Operation = C::Operation> + From<ConditionOperation<C::Type>>,
+            Value: Concretizable<bool>,
         >,
 > DifferentiableOperation<C> for ConditionOperation<C::Type>
 where
@@ -1149,6 +1150,37 @@ where
         let input_types = inputs.iter().map(|input| input.primal().r#type().into_owned()).collect::<Vec<_>>();
         let output_types = self.validate_application(&input_types, branches)?;
         let output_count = output_types.len();
+
+        // A predicate that resolves to a constant selects its branch here, as it does in partial evaluation, and only
+        // that branch is replayed over the input duals, as the eager `while` rule replays its body. The outputs then
+        // keep that branch's structural zeros. The joined rules below give an output a tangent slot when either branch
+        // differentiates it, and the other branch fills that slot with a typed zero. Partial evaluation inlines the
+        // branch of such a predicate and folds that zero into a known tangent, which linearization rejects. A context
+        // that leaves the predicate opaque (e.g., a device backend) or a batched per-item predicate, which does not
+        // concretize to one scalar Boolean, uses the joined rules.
+        if context.primal().resolve(inputs[0].primal()).is_constant()
+            && let Ok(predicate) = inputs[0].primal().concretize()
+        {
+            let branch = branches[if predicate { 0 } else { 1 }].to_program();
+            let branch_region = branch.entry_region_ref();
+            let outputs = branch_region.interpret_with::<_, ProgramError, _, _>(
+                inputs[1..].to_vec(),
+                |_, constant| Ok(DifferentiationDual::new_with_zero_tangent(context.primal().lift(constant.clone())?)?),
+                |instruction, input_duals| {
+                    let programs = instruction
+                        .regions()
+                        .iter()
+                        .map(|region| branch_region.with_id(*region).map(RegionRef::to_program))
+                        .collect::<Result<Vec<_>, ProgramError>>()?;
+                    let output_duals =
+                        driver.bind_jvp_operation(context, instruction.operation(), programs, input_duals)?;
+                    check_count!("output", output_duals, instruction.outputs().len(), ProgramError);
+                    Ok(output_duals)
+                },
+            )?;
+            check_count!("output", outputs, output_count, ProgramError);
+            return Ok(outputs);
+        }
 
         // Both branches receive the same live input tangents. Equal primal signatures and reference roots give them the
         // same tangent slots, including reference tangents, which cannot be padded with invented allocation state.
@@ -9558,7 +9590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_condition_partial_evaluation_keeps_unselected_nonterminating_work_lazy() {
+    fn test_condition_partial_evaluation_keeps_unselected_non_terminating_work_lazy() {
         // The guard fails immediately if specialization probes either branch, so a regression cannot hang this test
         // by interpreting the always-true loop before the unknown predicate selects its safe peer.
         /// Region driver that rejects speculative branch evaluation.
@@ -9625,12 +9657,12 @@ mod tests {
         let state = branch_builder
             .add_instruction(WhileOperation::new(), vec![condition, body], vec![state], None)
             .unwrap()[0];
-        let nonterminating_branch = branch_builder
+        let non_terminating_branch = branch_builder
             .build::<Vec<Array>, Vec<Array>>(vec![state], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        assert!(nonterminating_branch.effects().classes().is_empty());
-        assert!(!nonterminating_branch.effects().has_deferred_work());
-        let branches = vec![nonterminating_branch, scalar_scale_branch(2.0)];
+        assert!(non_terminating_branch.effects().classes().is_empty());
+        assert!(!non_terminating_branch.effects().has_deferred_work());
+        let branches = vec![non_terminating_branch, scalar_scale_branch(2.0)];
         let driver = BranchProbeGuard { branches: &branches };
         let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
         let inputs = vec![
@@ -12840,6 +12872,36 @@ mod tests {
     }
 
     #[test]
+    fn test_condition_differentiation_keeps_structural_zero_tangents_of_the_selected_branch() {
+        // The false branch returns `zero_like(x)`, whose tangent is a structural zero, while the true branch scales its
+        // input. The output tangent is live in the true branch only. An eager predicate that selects the false branch
+        // must keep that structural zero rather than fill the slot with a typed zero, which linearization would see
+        // as a known tangent once partial evaluation inlines the selected branch.
+        let branches = [scalar_scale_branch(2.0), scalar_branch(ArrayOperation::ZeroLike(ZeroLikeOperation::new()))];
+        for (input, expected_value, expected_derivative) in [(4.0f64, 8.0f64, 2.0f64), (-4.0f64, 0.0f64, 0.0f64)] {
+            let gradient = differentiate_at(Array::scalar(input).unwrap())
+                .gradient(|input| stage_runtime_predicate_condition(input, branches.clone()))
+                .unwrap();
+            assert_eq!(gradient, Array::scalar(expected_derivative).unwrap());
+
+            let (value, pushforward) = differentiate_at(Array::scalar(input).unwrap())
+                .linearize(|input| stage_runtime_predicate_condition(input, branches.clone()))
+                .unwrap();
+            assert_eq!(value, Array::scalar(expected_value).unwrap());
+            assert_eq!(
+                pushforward.apply(Array::scalar(3.0).unwrap()),
+                Ok(Array::scalar(3.0 * expected_derivative).unwrap()),
+            );
+
+            let (value, tangent) = differentiate_at(Array::scalar(input).unwrap())
+                .jvp(Array::scalar(3.0).unwrap(), |input| stage_runtime_predicate_condition(input, branches.clone()))
+                .unwrap();
+            assert_eq!(value, Array::scalar(expected_value).unwrap());
+            assert_eq!(tangent, Array::scalar(3.0 * expected_derivative).unwrap());
+        }
+    }
+
+    #[test]
     fn test_condition_differentiation_pullback_selects_the_branch_cotangent() {
         // The pullback of a condition selects the cotangent of the runtime branch, and the predicate gets none.
         let (output, pullback) = differentiate_at((
@@ -13101,7 +13163,7 @@ mod tests {
                 -Concretizable::<f64>::concretize(expected_reverse).unwrap(),
             );
 
-            // Ordinary elementwise rules infer from the joined declaration. The nonlinear rules also use the joined
+            // Ordinary elementwise rules infer from the joined declaration. The non-linear rules also use the joined
             // primal as a saved coefficient or compute a coefficient from it.
             let consumers = |input: LinearizationTracer<OpaquePredicateContext>| {
                 let joined = stage_runtime_predicate_condition(input.clone(), branches.clone())?;
@@ -13158,7 +13220,7 @@ mod tests {
                 let cotangent = apply(seeds).unwrap();
                 let value = cotangent.as_value().unwrap();
 
-                // The sum passes through the seed's placement. The nonlinear rules can also inherit the saved
+                // The sum passes through the seed's placement. The non-linear rules can also inherit the saved
                 // coefficient's placement, so at least one factor carries the automatic mesh.
                 let expected_type = if index == 0 { alternate_type } else { &placed_type };
                 assert_eq!(value.r#type().as_ref(), expected_type);
@@ -15529,7 +15591,7 @@ mod tests {
         }
 
         // The ignored vector is selected by the inner gradient but disconnected in both branches. The live scalar's
-        // gradient still differentiates through the selected nonlinear branch in the enclosing forward pass.
+        // gradient still differentiates through the selected non-linear branch in the enclosing forward pass.
         for (input, expected_gradient, expected_tangent) in [(2.0f64, 4.0f64, 6.0f64), (-2.0f64, 12.0f64, -36.0f64)] {
             let (gradient, tangent) = differentiate_at(Array::scalar(input).unwrap())
                 .jvp(Array::scalar(3.0f64).unwrap(), |input| {

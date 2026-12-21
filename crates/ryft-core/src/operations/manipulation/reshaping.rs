@@ -1148,7 +1148,7 @@ impl_differentiable_operation! {
             let input_cotangent_type = <&ArrayType>::try_from(input.r#type().as_ref())?.cotangent()?;
 
             // No inverse shape is needed when there is no live contribution. In particular, dynamic input extents must
-            // not force residual capture for a structural-zero cotangent or a nondifferentiable input.
+            // not force residual capture for a structural-zero cotangent or a non-differentiable input.
             if input_cotangent_type.is_zero_space() || outputs[0].is_zero() {
                 return Ok(());
             }

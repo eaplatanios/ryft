@@ -372,14 +372,12 @@ impl MultiprocessingOptions {
     /// Uses `barrier` to synchronize the participants in a shared save. A process saving
     /// [independently](Self::with_primary_process) or as the only participant in a larger group skips the barrier.
     /// A single-process runtime can still supply a barrier to observe each phase.
-    #[inline]
     pub fn with_barrier(mut self, barrier: Arc<dyn ProcessBarrier>) -> Self {
         self.barrier = Some(barrier);
         self
     }
 
     /// Sets a separate time limit for each wait or exchange. With `None`, each round can take up to 24 hours.
-    #[inline]
     pub fn with_barrier_timeout(mut self, barrier_timeout: Option<Duration>) -> Self {
         self.barrier_timeout = barrier_timeout;
         self
@@ -388,7 +386,6 @@ impl MultiprocessingOptions {
     /// Names the attempt in all barrier keys. Use the same value on every process and a new value when restarting
     /// against a coordination service that may still hold earlier announcements. The default is an empty identifier.
     /// After a failed exchange, changing the identifier allows this process to start a fresh round.
-    #[inline]
     pub fn with_attempt_id(mut self, attempt_id: impl Into<String>) -> Self {
         let attempt_id = attempt_id.into();
         if self.attempt_id != attempt_id {

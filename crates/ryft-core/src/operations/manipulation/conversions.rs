@@ -555,7 +555,7 @@ pub trait ConvertElementType<T = <Self as Capability>::Universe>: Capability + S
     /// metadata. Narrowing and conversions between numerical categories are allowed, subject to the backend's element
     /// conversion rules. Real-to-integer conversion truncates toward zero and saturates in the destination range.
     /// Integer-to-integer narrowing retains the low bits. Complex-to-Boolean conversion tests both components for
-    /// nonzero, while other noncomplex destinations discard the imaginary component. Finite-only microscaling formats
+    /// non-zero, while other non-complex destinations discard the imaginary component. Finite-only microscaling formats
     /// map NaN to positive maximum finite and saturate infinities. [`f8e8m0fnu`](crate::f8e8m0fnu) maps zero to NaN.
     /// The input is unchanged and the result carries the requested element type. Unsupported conversions return a
     /// [`ProgramError`].
@@ -3481,7 +3481,7 @@ mod tests {
     #[test]
     fn test_array_convert_element_type_complex() {
         // Complex conversion preserves both components only for complex destinations and otherwise converts the real
-        // component, except that Boolean conversion observes whether either component is nonzero.
+        // component, except that Boolean conversion observes whether either component is non-zero.
         let complex = Array::vector(vec![ComplexNumber::new(0.0f32, 2.0), ComplexNumber::new(-1.5, 0.0)]).unwrap();
         assert_eq!(complex.convert_element_type(DataType::Boolean).unwrap().elements::<bool>(), Ok(vec![true, true]),);
         assert_eq!(complex.convert_element_type(DataType::I32).unwrap().elements::<i32>(), Ok(vec![0, -1]),);

@@ -342,7 +342,7 @@ pub struct ScaleByRprop {
     /// Factor `η₋` applied when the gradient opposes the pending step.
     eta_minus: f64,
 
-    /// Factor `η₊` applied when the gradient and pending step have the same nonzero sign.
+    /// Factor `η₊` applied when the gradient and pending step have the same non-zero sign.
     eta_plus: f64,
 
     /// Lower bound on each step size.
@@ -370,7 +370,7 @@ impl ScaleByRprop {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_minus` is nonpositive or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_minus` is non-positive or not finite.
     #[inline]
     pub fn with_eta_minus(mut self, eta_minus: f64) -> Result<Self, OptimizerError> {
         validate_positive("eta_minus", eta_minus)?;
@@ -378,12 +378,12 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Sets the factor applied when the gradient and pending step have the same nonzero sign. Choose `eta_plus` above
+    /// Sets the factor applied when the gradient and pending step have the same non-zero sign. Choose `eta_plus` above
     /// one to increase the step size in this case.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_plus` is nonpositive or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_plus` is non-positive or not finite.
     #[inline]
     pub fn with_eta_plus(mut self, eta_plus: f64) -> Result<Self, OptimizerError> {
         validate_positive("eta_plus", eta_plus)?;
@@ -430,7 +430,7 @@ impl ScaleByRprop {
         self.eta_minus
     }
 
-    /// Returns the factor `η₊` applied when the gradient and pending step have the same nonzero sign.
+    /// Returns the factor `η₊` applied when the gradient and pending step have the same non-zero sign.
     #[inline]
     pub fn eta_plus(&self) -> f64 {
         self.eta_plus

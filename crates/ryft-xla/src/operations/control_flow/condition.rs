@@ -1677,7 +1677,7 @@ mod tests {
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let true_region = builder.import_region(branch("positive", true)?.entry_region_ref());
-            let false_region = builder.import_region(branch("nonpositive", false)?.entry_region_ref());
+            let false_region = builder.import_region(branch("non_positive", false)?.entry_region_ref());
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
@@ -1721,7 +1721,7 @@ mod tests {
                                 },
                                 false={
                                     lambda %0:f64[], %1:f64[] .
-                                    let %2:f64[] = print [label=nonpositive] %1
+                                    let %2:f64[] = print [label=non_positive] %1
                                         %3:f64[] = sub %0 %2
                                     in (%3)
                                 },
@@ -1755,7 +1755,7 @@ mod tests {
                         %11 = stablehlo.add %iterArg_0, %4 : tensor<f64>
                         stablehlo.return %11, %10 : tensor<f64>, !stablehlo.token
                       }, {
-                        %10 = stablehlo.custom_call @ryft.print(%4, %iterArg_3) {api_version = 4 : i32, backend_config = {label = "nonpositive"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f64>, !stablehlo.token) -> !stablehlo.token
+                        %10 = stablehlo.custom_call @ryft.print(%4, %iterArg_3) {api_version = 4 : i32, backend_config = {label = "non_positive"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f64>, !stablehlo.token) -> !stablehlo.token
                         %11 = stablehlo.subtract %iterArg_0, %4 : tensor<f64>
                         stablehlo.return %11, %10 : tensor<f64>, !stablehlo.token
                       }) : (tensor<i1>) -> (tensor<f64>, !stablehlo.token)
@@ -1785,7 +1785,7 @@ mod tests {
             outputs?,
             vec![MixedValue::Array(vec![6.0], vec![]), MixedValue::Array(vec![1.0, 3.0, 6.0], vec![3])],
         );
-        assert_eq!(lines, vec!["positive: 1.0", "nonpositive: -2.0", "positive: 3.0"]);
+        assert_eq!(lines, vec!["positive: 1.0", "non_positive: -2.0", "positive: 3.0"]);
         Ok(())
     }
 

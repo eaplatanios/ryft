@@ -231,7 +231,7 @@ pub enum BufferType {
     F8E5M2FNUZ = 24,
 
     /// Unsigned 8-bit floating-point format with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
-    /// An all-ones encoding represents NaN. All other encodings represent finite, nonnegative values.
+    /// An all-ones encoding represents NaN. All other encodings represent finite, non-negative values.
     F8E5M3FNU = 37,
 
     /// [`BufferType`] that represents 8-bit floating-point values that are represented using a
@@ -1896,7 +1896,7 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "441")]
     pub xla_gpu_default_to_alg_dot_bf16_bf16_f32: Option<bool>,
 
-    /// If `true`, run-to-run determinism is guaranteed. This implies excluding nondeterministic operations and
+    /// If `true`, run-to-run determinism is guaranteed. This implies excluding non-deterministic operations and
     /// disabling auto-tuning.
     #[prost(bool, optional, tag = "148")]
     pub xla_gpu_deterministic_ops: Option<bool>,
@@ -2067,7 +2067,7 @@ pub struct DebugOptions {
     #[prost(enumeration = "WhileLoopUnrolling", optional, tag = "294")]
     pub xla_gpu_enable_while_loop_unrolling: Option<i32>,
 
-    /// If `true`, nondeterministic operations will be excluded from compiled executables
+    /// If `true`, non-deterministic operations will be excluded from compiled executables
     /// without disabling auto-tuning.
     #[prost(bool, optional, tag = "297")]
     pub xla_gpu_exclude_nondeterministic_ops: Option<bool>,

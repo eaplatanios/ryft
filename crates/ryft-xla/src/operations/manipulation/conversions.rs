@@ -505,7 +505,7 @@ pub(crate) fn lower_convert_element_type<'b, 'c: 'b, 't: 'c>(
     }
 
     // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests the entire
-    // value for nonzero, including purely imaginary values and NaNs in either component.
+    // value for non-zero, including purely imaginary values and NaNs in either component.
     if input_data_type.is_complex() && output_data_type == DataType::Boolean {
         let real = block.append_operation(stable_hlo::real(input, location)?)?;
         let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?;
@@ -824,7 +824,7 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     let float = block.append_operation(stable_hlo::convert(input, float_type, location)?)?;
     let float = float.result(0)?.as_ref();
 
-    // The intermediate rounding is observable here. Prevent excess precision optimizations from cancelling the
+    // The intermediate rounding is observable here. Prevent excess precision optimizations from canceling the
     // narrowing and widening pair and incorrectly proving that the original conversion was exact.
     let float = block.append_operation(stable_hlo::optimization_barrier(&[float], location)?)?;
     let float = float.result(0)?.as_ref();
@@ -908,7 +908,7 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     if input_type.data_type() == DataType::F64 {
         // CPU floating-point modes may flush subnormal `f32` results during the initial narrowing. Construct these
         // encodings directly from `f64` bits instead. Shift the exact significand to `f32` subnormal precision and jam
-        // every discarded nonzero bit into its low bit, without any floating-point arithmetic.
+        // every discarded non-zero bit into its low bit, without any floating-point arithmetic.
         let wide_type = input_type.clone().with_data_type(DataType::U64);
         let wide_tensor_type = wide_type.lower(mlir_context, location)?;
         let source_bits = block.append_operation(stable_hlo::bitcast_convert(input, wide_tensor_type, location)?)?;
@@ -965,7 +965,7 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         let subnormal = block.append_operation(stable_hlo::or(truncated, sticky, location)?)?;
         let subnormal = subnormal.result(0)?.as_ref();
 
-        // A shift beyond 63 bits gives zero and an all-ones discarded mask, so every nonzero tiny `f64` jams to the
+        // A shift beyond 63 bits gives zero and an all-ones discarded mask, so every non-zero tiny `f64` jams to the
         // smallest `f32` subnormal. Clear that sticky bit only for an exact signed zero.
         let is_zero = block.append_operation(stable_hlo::compare(
             magnitude,
@@ -1441,7 +1441,7 @@ mod tests {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        // Purely imaginary values and NaNs in either component are nonzero, whereas signed zeros are false.
+        // Purely imaginary values and NaNs in either component are non-zero, whereas signed zeros are false.
         let components = [0f32, 0.0, 0.0, 1.0, -2.0, 0.0, 0.0, f32::NAN, f32::NAN, 0.0, -0.0, -0.0];
         let input = replicated_array(&session, &mesh, DataType::C64, &[6], &values_to_bytes(&components));
         let output = input.convert_element_type(DataType::Boolean)?;

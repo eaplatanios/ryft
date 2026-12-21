@@ -21,7 +21,7 @@ use crate::tracing::TracingContext;
 pub trait DifferentiableType: Type {
     /// Returns `true` if this [`Type`] represents the trivial differential space whose only possible value is zero
     /// (e.g., [`DataType::Zero`]). Generic transform code uses this property to distinguish a first-class zero-space
-    /// type from a type that can carry live, potentially nonzero differential values.
+    /// type from a type that can carry live, potentially non-zero differential values.
     fn is_zero_space(&self) -> bool;
 
     /// Returns the [`Type`] that forward mode tangents of values of this [`Type`] carry. The returned type is used
@@ -873,7 +873,7 @@ where
 /// Validates that `block_type` is the [`ArrayType`] expected for a materialized derivative block. The expected
 /// shape consists of every static coordinate dimension in `prefix_coordinate_types`, followed by the dimensions of
 /// the differential value type, followed by every static coordinate dimension in `suffix_coordinate_types`. For a
-/// Hessian, `value_type` is the first input type, whose nontrivial cotangent type supplies the differential values.
+/// Hessian, `value_type` is the first input type, whose non-trivial cotangent type supplies the differential values.
 /// For a Jacobian, `value_type` is already the differential value type. The expected type keeps that differential
 /// type's element type, memory space, and sharding. Inserted coordinate dimensions are replicated in its sharding.
 /// Layout metadata is ignored because derivative materialization may change physical storage order without changing
@@ -1515,7 +1515,7 @@ mod tests {
     fn test_array_type_coordinate_basis_materializes_packed_fragments() {
         let context = EagerContext::<Array, ArrayOperation<Array>>::new();
 
-        // A rank-two value with a nonzero global coordinate offset exercises the rectangular two-iota path.
+        // A rank-two value with a non-zero global coordinate offset exercises the rectangular two-iota path.
         let value_type = ArrayType::new(F32, Shape::new(vec![Dimension::Static(2), Dimension::Static(3)]));
         let basis =
             <ArrayType as DenseDifferentiableType<_>>::coordinate_basis(&context, &value_type, &value_type, 1, 8)

@@ -71,7 +71,6 @@ impl FeedbackDirectedProfile {
     /// Loads a serialized [`FeedbackDirectedProfile`] from the provided [`Path`]. Saved `.pb` files hold raw XLA
     /// `ProfiledInstructionsProto` bytes without framing, so the loaded profile has [`Self::version`] `0` until
     /// [`Self::with_version`] is called.
-    #[inline]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self::new(std::fs::read(path)?))
     }
@@ -106,7 +105,6 @@ impl FeedbackDirectedProfile {
     }
 
     /// Sets the XLA compilation profile version associated with this [`FeedbackDirectedProfile`].
-    #[inline]
     pub fn with_version(mut self, version: i64) -> Self {
         self.version = version;
         self
@@ -132,7 +130,6 @@ impl FeedbackDirectedProfile {
 
     /// Writes the raw opaque profile bytes to `path` without version framing (use [`Self::with_version`] after
     /// [`Self::from_file`] when restoring a non-zero version).
-    #[inline]
     pub fn write_to_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         std::fs::write(path, self.bytes())?;
         Ok(())
@@ -212,7 +209,6 @@ impl InputExtentBucketing {
     /// and its position in the shape of that input. The axes must have the same extent at each call, and their
     /// specializations share one dimension variable, so the function can rely on them being equal. An axis must be
     /// static at the call and can belong to only one dimension.
-    #[inline]
     pub fn with_axes<A: IntoIterator<Item = (usize, usize)>>(mut self, axes: A, bucketing: ExtentBucketing) -> Self {
         self.dimensions.push((axes.into_iter().collect(), bucketing));
         self
@@ -362,7 +358,6 @@ impl SessionCompilationOptions {
     /// across programs (e.g., input precisions and environment option overrides) rather than settings of one specific
     /// program signature (e.g., argument layouts). Two [`SessionCompilationOptions`] are equal only if their PJRT
     /// compilation options have the same canonical encoding.
-    #[inline]
     pub fn with_pjrt_compilation_options(mut self, compilation_options: PjrtCompilationOptions) -> Self {
         self.pjrt_compilation_options = Some(Canonical::new(compilation_options));
         self
@@ -387,14 +382,12 @@ impl SessionCompilationOptions {
     /// [`Self::with_pjrt_compilation_options`], this keeps the rest of the options that a compilation starts from,
     /// and an override replaces an override of the same name that those options hold. A later call for the same
     /// name replaces the value of the earlier one. The overrides are part of every cache key of the compilation.
-    #[inline]
     pub fn with_pjrt_compilation_option_override(mut self, name: impl Into<String>, value: OptionValue) -> Self {
         self.pjrt_compilation_option_overrides.insert(name.into(), OptionOverride { value: Some(value) });
         self
     }
 
     /// Selects one immutable compiler and custom call adapter for portable kernel calls.
-    #[inline]
     pub fn with_kernel_compiler_binding(mut self, binding: KernelCompilerBinding) -> Self {
         self.kernel_compiler_binding = Some(binding);
         self
@@ -408,7 +401,6 @@ impl SessionCompilationOptions {
     /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires full
     /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching input precision alone
     /// does not fix the order in which a backend sums products.
-    #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.default_f32_dot_precision = Some(precision);
         self
@@ -416,7 +408,6 @@ impl SessionCompilationOptions {
 
     /// Selects the backend representation used to lower ragged dots. When unset, a per-compilation override inherits
     /// the session's setting, and a session without one defaults to [`RaggedDotLoweringStrategy::Decomposition`].
-    #[inline]
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
         self.ragged_dot_lowering_strategy = Some(strategy);
         self
@@ -592,7 +583,6 @@ impl CompilationOptions {
     /// calling context. Their number must equal the flat input arity, and a mismatch surfaces as
     /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch).
     /// Refer to the [`compilation`](crate::compilation) module documentation for more information.
-    #[inline]
     pub fn with_input_shardings(mut self, input_shardings: Vec<Sharding>) -> Self {
         self.input_shardings = Some(input_shardings);
         self
@@ -604,7 +594,6 @@ impl CompilationOptions {
     /// function return the output types that its executions return, and lowering places the executable outputs
     /// accordingly. Their number must equal the flat output arity, and a mismatch surfaces as
     /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch);
-    #[inline]
     pub fn with_output_shardings(mut self, output_shardings: Vec<Sharding>) -> Self {
         self.output_shardings = Some(output_shardings);
         self
@@ -617,7 +606,6 @@ impl CompilationOptions {
     /// Mutated references must retain the layout of their state. These requests apply at the entry to the executable
     /// that these options compile. Calling its staged function inside another program uses the enclosing executable's
     /// boundary.
-    #[inline]
     pub fn with_automatic_input_layouts(mut self, automatic_input_layouts: Vec<bool>) -> Self {
         self.automatic_input_layouts = automatic_input_layouts;
         self
@@ -628,7 +616,6 @@ impl CompilationOptions {
     /// Each marked output with an executable buffer reports its selected layout on the returned array. A call in
     /// another program uses that program's output layout requests. Bounded-dynamic outputs support automatic layout
     /// only at rank one.
-    #[inline]
     pub fn with_automatic_output_layouts(mut self, automatic_output_layouts: Vec<bool>) -> Self {
         self.automatic_output_layouts = automatic_output_layouts;
         self
@@ -654,7 +641,6 @@ impl CompilationOptions {
     /// static shape has no executable input, like a capture that no emitted region reads. The program of an eager call
     /// states its inputs that are captures which the callee never reads, so that the call requires of them what an
     /// execution of the callee requires, which is nothing.
-    #[inline]
     pub(crate) fn with_unread_inputs(mut self, unread_inputs: Arc<[bool]>) -> Self {
         self.unread_inputs = Some(unread_inputs);
         self
@@ -667,7 +653,6 @@ impl CompilationOptions {
     /// validated against the function's flat public input arity at lowering time. A single input leaf takes a single
     /// `bool` (e.g., `with_donation_flags(true)` for a closure with one argument), while nested tuple or struct inputs
     /// take the matching nested tuple or struct of `bool`s.
-    #[inline]
     pub fn with_donation_flags<P: Parameterized<bool>>(mut self, donation_flags: P) -> Self {
         self.donation_flags = Some(donation_flags.into_parameters().collect());
         self
@@ -678,7 +663,6 @@ impl CompilationOptions {
     /// input of a static shape is therefore neither transferred to the devices of the function nor validated beyond its
     /// type, it does not commit the outputs, and a donation of it is ignored. Inputs of a dynamic shape and external
     /// reference states are always kept. `with_keep_unused(true)` keeps every public input.
-    #[inline]
     pub fn with_keep_unused(mut self, keep_unused: bool) -> Self {
         self.keep_unused = keep_unused;
         self
@@ -687,7 +671,6 @@ impl CompilationOptions {
     /// Supplies an opaque feedback-directed optimization profile for manual profile-guided recompilation. The profile
     /// must have been produced for compatible StableHLO, topology, and compiler settings. XLA performs backend-specific
     /// validation according to its debug options, and Ryft includes the exact bytes in every cache key.
-    #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.feedback_directed_profile = Some(profile);
         self
@@ -710,7 +693,6 @@ impl CompilationOptions {
     /// [`StatefulCompiledFunction::profile_guided`](crate::StatefulCompiledFunction::profile_guided) attach the same
     /// lifecycle to functions compiled without a policy. In a session without a policy, compiling fails when the client
     /// of the session cannot profile, which requires a CUDA or ROCm platform and the PJRT profiler extension.
-    #[inline]
     pub fn with_profile_guided_optimization(mut self, options: ProfileGuidedOptimizationOptions) -> Self {
         self.profile_guided_optimization = Some(options);
         self
@@ -724,7 +706,6 @@ impl CompilationOptions {
     /// them here would require a device-to-host synchronization and a split compilation boundary. Bucketing currently
     /// accepts only array inputs on a mesh with a single device, because bucketed signatures are dynamic and therefore
     /// require disabling the Shardy partitioner, which Ryft does not do implicitly for a request over multiple devices.
-    #[inline]
     pub fn with_input_extent_bucketing(mut self, bucketing: InputExtentBucketing) -> Self {
         self.input_extent_bucketing = Some(bucketing);
         self
@@ -732,7 +713,6 @@ impl CompilationOptions {
 
     /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
     /// session.
-    #[inline]
     pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
         self.session_options = session_options;
         self
@@ -748,7 +728,6 @@ impl CompilationOptions {
     /// compiler settings of one function (e.g., environment option overrides). The options are part of every cache key
     /// of the compilation, and two [`CompilationOptions`] are equal only if their compilation options have the same
     /// canonical encoding.
-    #[inline]
     pub fn with_pjrt_compilation_options(mut self, compilation_options: PjrtCompilationOptions) -> Self {
         self.session_options = self.session_options.with_pjrt_compilation_options(compilation_options);
         self
@@ -760,7 +739,6 @@ impl CompilationOptions {
     /// (i.e., those of [`Self::with_pjrt_compilation_options`] or else the defaults of the session), and an override
     /// replaces an override of the same name that those options hold. A later call for the same name replaces the value
     /// of the earlier one. The overrides are part of every cache key of the compilation.
-    #[inline]
     pub fn with_pjrt_compilation_option_override(mut self, name: impl Into<String>, value: OptionValue) -> Self {
         self.session_options = self.session_options.with_pjrt_compilation_option_override(name, value);
         self
@@ -768,7 +746,6 @@ impl CompilationOptions {
 
     /// Selects one immutable compiler and custom call adapter for portable kernel calls in this compilation, overriding
     /// any kernel compiler binding configured on the session.
-    #[inline]
     pub fn with_kernel_compiler_binding(mut self, binding: KernelCompilerBinding) -> Self {
         self.session_options = self.session_options.with_kernel_compiler_binding(binding);
         self
@@ -776,7 +753,6 @@ impl CompilationOptions {
 
     /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary `F32`
     /// dots in this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
-    #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.session_options = self.session_options.with_default_f32_dot_precision(precision);
         self
@@ -784,7 +760,6 @@ impl CompilationOptions {
 
     /// Selects the backend representation used to lower ragged dots in this compilation, overriding any strategy
     /// configured on the session.
-    #[inline]
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
         self.session_options = self.session_options.with_ragged_dot_lowering_strategy(strategy);
         self

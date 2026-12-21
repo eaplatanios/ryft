@@ -156,7 +156,7 @@
 //!     discharge targets like the allocations of any other region, so an allocation that the caller does not select
 //!     survives in the rebuilt body.
 //!   - **Differentiation preserves local state and residuals.** Tangent references retain their primal input shardings.
-//!     Forwarded inactive references keep their primal identity and have no tangent slot. Nonlinear derivatives pass
+//!     Forwarded inactive references keep their primal identity and have no tangent slot. Non-linear derivatives pass
 //!     ordinary residual values between the primal and tangent maps. A residual that is a primal input or output
 //!     reaches the tangent map as that boundary value, under its own sharding, and a reference residual that denotes
 //!     a reference input is that input, which it forwards by identity. A reference residual allocated inside the body
@@ -4460,7 +4460,7 @@ where
         // the cotangent references that it forwards for the `Reference` destinations that are not accumulated locally.
         // Reference outputs forward input roots and therefore have no separate output cotangent slot. Structurally zero
         // output cotangents have no slot either. Like JAX's `_shard_map_transpose`, which binds the transposed map over
-        // the nonzero output cotangents only and propagates the zero ones symbolically through the body's backward
+        // the non-zero output cotangents only and propagates the zero ones symbolically through the body's backward
         // pass, the body is transposed projected onto its other outputs (and its reference outputs), so zero cotangents
         // are neither materialized as global zeros nor as local ones, and an input that only those outputs depend on
         // receives a structural zero.
@@ -4575,7 +4575,7 @@ where
 
         // The tangent body's flat program is transposed with `TranspositionDriver::transpose_program` using the input
         // indices selected by `input_linearity` and their corresponding destination kinds, producing a shared program
-        // mapping `[nonzero_output_cotangents..., cotangent_references..., known_input_values...]` to
+        // mapping `[non_zero_output_cotangents..., cotangent_references..., known_input_values...]` to
         // `[linear_input_cotangents...]`, where the cotangent of an input with a `Reference` destination is its
         // cotangent reference forwarded by identity and an input with an `Ignore` destination has no cotangent slot.
         // The transposed boundary permutes and dualizes the original one to match. Its global inputs are the cotangent
@@ -4649,7 +4649,7 @@ where
             zero_input_cotangents[index] = *slot == TransposedProgramCotangent::Zero;
         }
         let mut transposed_body = transposed.into_program();
-        let nonzero_seed_count = zero_output_cotangents.iter().filter(|zero| !**zero).count();
+        let non_zero_seed_count = zero_output_cotangents.iter().filter(|zero| !**zero).count();
         let boundary = self.boundary();
 
         // The replicated or repeated destinations of inputs that the body does not mutate accumulate locally. Each
@@ -4672,7 +4672,7 @@ where
             let materialized = (0..input_types.len())
                 .map(|position| {
                     position
-                        .checked_sub(nonzero_seed_count)
+                        .checked_sub(non_zero_seed_count)
                         .and_then(|index| local_destinations.get(index))
                         .copied()
                         .unwrap_or(false)
@@ -4703,7 +4703,7 @@ where
             let mut destination_index = 0;
             for (index, linear) in input_linearity.iter().enumerate() {
                 let destination = if destination_kinds[index] == CotangentDestinationKind::Reference {
-                    let destination = body_inputs[nonzero_seed_count + destination_index];
+                    let destination = body_inputs[non_zero_seed_count + destination_index];
                     destination_index += 1;
                     Some(destination)
                 } else {
@@ -4909,7 +4909,7 @@ where
                     .with_sharding(divisor_sharding)
                     .map_err(TypeError::from)?;
 
-                // The divisor is a nondifferentiable literal, so its variation is created directly without an adjoint.
+                // The divisor is a non-differentiable literal, so its variation is created directly without an adjoint.
                 let divisor = EagerContext::<Array, ArrayOperation<Array>>::new().fill(&scalar_type, divisor)?;
                 let constant: <O as OperationProjection<ArrayType>>::Projected = ConstantOperation::new(divisor).into();
                 let divisor = builder.add_instruction(O::from(constant), Vec::new(), Vec::new(), None)?[0];
@@ -4975,8 +4975,8 @@ where
             .with_output_forwarding(output_forwarding)
             .map_err(ProgramError::from)?;
 
-        // Stage a fresh `shard_map` over the transposed body on the nonzero output cotangents, followed by the
-        // cotangent references and the known input values (i.e., `[nonzero_output_cotangents..., references...,
+        // Stage a fresh `shard_map` over the transposed body on the non-zero output cotangents, followed by the
+        // cotangent references and the known input values (i.e., `[non_zero_output_cotangents..., references...,
         // known_inputs...]`). Its outputs are the cotangents of the linear inputs.
         let mut transposed_inputs = value_output_cotangents
             .into_iter()
@@ -24131,7 +24131,7 @@ mod tests {
 
     #[test]
     fn test_shard_map_differentiation_of_unchecked_outputs_skips_structural_zero_seeds() {
-        // Only the middle output contributes a seed. The unused nonlinear outputs surround it so output positions
+        // Only the middle output contributes a seed. The unused non-linear outputs surround it so output positions
         // cannot be confused with the compact positions of live seeds during normalization.
         let replicated = Sharding::replicated(manual_mesh(), 0);
         let gradient = differentiate_at(TestValue::Array(Array::scalar(0f32).unwrap()))
@@ -26885,7 +26885,7 @@ mod tests {
         assert_eq!(evaluate_pullback(&mapped, input.clone(), 2), expected);
         assert_eq!(evaluate_pullback(&unmapped, input.clone(), 2), expected);
 
-        // A nonuniform seed lands in the rows read, on and off the map.
+        // A non-uniform seed lands in the rows read, on and off the map.
         let gradient = vec![vec![3.0, 7.0, 0.0]];
         let mut outputs = linearization.primal().interpret(vec![input.clone()]).unwrap();
         let mut pullback_inputs =
@@ -29211,7 +29211,7 @@ mod tests {
     #[test]
     fn test_shard_map_transposition_drops_zero_cotangents_of_repeated_outputs() {
         // The map `x -> (x, x)` returns its input twice, and the outer program uses only the second output. The body is
-        // transposed projected onto that output, so the transposed body is the identity on the one nonzero output
+        // transposed projected onto that output, so the transposed body is the identity on the one non-zero output
         // cotangent instead of adding a materialized zero to it.
         let replicated = Sharding::replicated(manual_mesh(), 1);
         let input_type = f32_type(&[2], None);

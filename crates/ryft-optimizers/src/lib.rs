@@ -5,6 +5,8 @@
 
 //! Turn gradients into parameter updates and carry the optimizer's state from one optimization step to the next.
 //!
+//! For a step-by-step introduction, read [Optimizers][guide-optimizers] in the [Ryft guide][guide].
+//!
 //! An [`Optimizer`] defines the update rule. You keep the parameters and the state, so you can reuse one optimizer for
 //! independent runs. Call [`Optimizer::initialize`] once per run. On each step, pass the current parameters, gradients
 //! and state to [`Optimizer::update`]. It returns signed changes to add with [`Optimizable::apply_update`] and the
@@ -105,12 +107,15 @@
 //! For rules that square a gradient directly, its square must fit in the statistic type. For example, a gradient above
 //! about `1.84e19` in magnitude overflows when squared in `f32`. Place [`ClipByGlobalNorm`] before the adaptive rule
 //! to limit the inputs to its moments. An explicit narrower storage type must also accommodate the accumulated values.
-//! Choose a positive stabilizer that stays nonzero in the statistic type. For example, [`ScaleByRms`] with zero `ε`
+//! Choose a positive stabilizer that stays non-zero in the statistic type. For example, [`ScaleByRms`] with zero `ε`
 //! can divide by zero when a gradient and its second moment are both zero.
 //!
 //! Initialization chooses the storage type of each statistic from the parameters and any explicit storage settings.
 //! Updates preserve those types so that the next call to a compiled step can accept the state. Step counts are rank-0
 //! `i32` arrays that saturate at `i32::MAX`.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-optimizers]: https://platanios.ai/ryft/training/optimizers.html
 
 // Derive macros use `ryft::...` paths by default. Resolve them through `ryft-core` inside this crate.
 extern crate ryft_core as ryft;

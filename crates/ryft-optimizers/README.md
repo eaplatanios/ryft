@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-optimizers"><img
+    src="https://img.shields.io/crates/v/ryft-optimizers.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-optimizers"><img
+    src="https://docs.rs/ryft-optimizers/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-optimizers` turns gradients into updates for parameterized structures in [`ryft-core`][ryft-core]. You can use
 a ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum and apply a
 learning rate schedule. The same update runs eagerly on host arrays or inside a compiled optimization step.
@@ -21,6 +32,8 @@ rule and you keep the state. Choose `Sgd` for a simple descent step, `Adam` for 
 limited-memory quasi-Newton updates. Use `Masked` to apply a rule to selected parameters, `Partition` to give different
 groups their own rules and `MultiSteps` to accumulate gradients across batches. See [schedules][schedules] for learning
 rate curves and [combinators][combinators] for selecting parameters and controlling when updates take effect.
+
+For a step-by-step introduction, read [Optimizers][guide-optimizers] in the [Ryft guide][guide].
 
 ## Example
 
@@ -141,6 +154,8 @@ check that the mask selects just the decay term and that the learning rate appli
   https://docs.rs/ryft-optimizers/latest/ryft_optimizers/optimizers/#changing-the-learning-rate-between-steps
 [checkpoints-named-values]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md#saving-and-loading-named-values
+[guide]: https://platanios.ai/ryft/
+[guide-optimizers]: https://platanios.ai/ryft/training/optimizers.html
 [scale-by-adam]: https://docs.rs/crate/ryft-optimizers/latest/source/src/transformations/adam.rs
 [scaling]: https://docs.rs/ryft-optimizers/latest/ryft_optimizers/transformations/scaling/
 [schedules]: https://docs.rs/ryft-optimizers/latest/ryft_optimizers/schedules/

@@ -1,6 +1,6 @@
 //! Owns the CUDA resources shared by both builds in a single benchmark process.
 //!
-//! Each process uses a private context, a nonblocking stream and a guarded allocation. Both builds borrow the same
+//! Each process uses a private context, a non-blocking stream and a guarded allocation. Both builds borrow the same
 //! pointers. Stream events measure execution independently of the host clock around submission.
 
 use std::ffi::c_void;
@@ -142,7 +142,7 @@ impl Device {
     pub(super) fn write(&self, values: &[i64]) {
         assert_eq!(values.len(), self.words);
 
-        // SAFETY: The input spans the allocation. Finish the default stream copy before using the nonblocking stream.
+        // SAFETY: The input spans the allocation. Finish the default stream copy before using the non-blocking stream.
         unsafe {
             assert_eq!(cuMemcpyHtoD_v2(self.address, values.as_ptr().cast(), size_of_val(values)), 0);
             assert_eq!(cuStreamSynchronize(ptr::null_mut()), 0);

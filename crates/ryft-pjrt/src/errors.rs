@@ -26,7 +26,7 @@ pub enum Error {
     MissingFunction { function_name: &'static str, pjrt_version: Version, backtrace: String },
 
     #[error("{message}")]
-    Cancelled { message: String, payload: Vec<(String, String)>, backtrace: String },
+    Canceled { message: String, payload: Vec<(String, String)>, backtrace: String },
 
     #[error("{message}")]
     Unknown { message: String, payload: Vec<(String, String)>, backtrace: String },
@@ -134,7 +134,7 @@ impl Error {
                 return Ok(None);
             }
             PJRT_Error_Code_CANCELLED => {
-                Self::Cancelled { message, payload, backtrace: Backtrace::capture().to_string() }
+                Self::Canceled { message, payload, backtrace: Backtrace::capture().to_string() }
             }
             PJRT_Error_Code_UNKNOWN => Self::Unknown { message, payload, backtrace: Backtrace::capture().to_string() },
             PJRT_Error_Code_INVALID_ARGUMENT => {
@@ -212,9 +212,9 @@ impl Error {
         Self::MissingFunction { function_name, pjrt_version, backtrace: Backtrace::capture().to_string() }
     }
 
-    /// Creates a new [`Error::Cancelled`].
-    pub fn cancelled<M: Into<String>>(message: M) -> Self {
-        Self::Cancelled { message: message.into(), payload: Vec::new(), backtrace: Backtrace::capture().to_string() }
+    /// Creates a new [`Error::Canceled`].
+    pub fn canceled<M: Into<String>>(message: M) -> Self {
+        Self::Canceled { message: message.into(), payload: Vec::new(), backtrace: Backtrace::capture().to_string() }
     }
 
     /// Creates a new [`Error::Unknown`].
@@ -327,7 +327,7 @@ impl Error {
     /// Returns the payload metadata attached to this [`Error`](enum@Error).
     pub fn payloads(&self) -> &[(String, String)] {
         match self {
-            Self::Cancelled { payload, .. }
+            Self::Canceled { payload, .. }
             | Self::Unknown { payload, .. }
             | Self::InvalidArgument { payload, .. }
             | Self::DeadlineExceeded { payload, .. }
@@ -362,7 +362,7 @@ impl Error {
             Self::PluginLoadingError { .. } | Self::PluginVersionMismatch { .. } | Self::Unknown { .. } => {
                 ffi::PJRT_Error_Code_UNKNOWN
             }
-            Self::Cancelled { .. } => ffi::PJRT_Error_Code_CANCELLED,
+            Self::Canceled { .. } => ffi::PJRT_Error_Code_CANCELLED,
             Self::InvalidArgument { .. } => ffi::PJRT_Error_Code_INVALID_ARGUMENT,
             Self::DeadlineExceeded { .. } => ffi::PJRT_Error_Code_DEADLINE_EXCEEDED,
             Self::NotFound { .. } => ffi::PJRT_Error_Code_NOT_FOUND,
@@ -397,7 +397,7 @@ impl Error {
             }
             Self::PluginVersionMismatch { message, .. } => sanitize(&format!("plugin version mismatch; {message}")),
             Self::MissingFunction { .. } => sanitize(&self.to_string()),
-            Self::Cancelled { message, .. }
+            Self::Canceled { message, .. }
             | Self::Unknown { message, .. }
             | Self::InvalidArgument { message, .. }
             | Self::DeadlineExceeded { message, .. }
@@ -553,7 +553,7 @@ mod tests {
     fn test_error() {
         let errors = [
             Error::plugin_version_mismatch("version"),
-            Error::cancelled("cancelled"),
+            Error::canceled("canceled"),
             Error::unknown("unknown"),
             Error::invalid_argument("invalid argument"),
             Error::deadline_exceeded("deadline exceeded"),
@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(errors[16].code(), ffi::PJRT_Error_Code_UNAUTHENTICATED);
 
         assert_eq!(errors[0].message().to_str().unwrap(), "plugin version mismatch; version");
-        assert_eq!(errors[1].message().to_str().unwrap(), "cancelled");
+        assert_eq!(errors[1].message().to_str().unwrap(), "canceled");
         assert_eq!(errors[2].message().to_str().unwrap(), "unknown");
         assert_eq!(errors[3].message().to_str().unwrap(), "invalid argument");
         assert_eq!(errors[4].message().to_str().unwrap(), "deadline exceeded");

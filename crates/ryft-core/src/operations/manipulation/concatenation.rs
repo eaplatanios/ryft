@@ -1421,7 +1421,7 @@ fn infer_concatenation_sharding(inputs: &[&ArrayType]) -> Result<Option<Sharding
 
         match current {
             Some(reference) if &reference != axes => Err(TypeError::invalid(format!(
-                "`{CONCATENATE_OPERATION_NAME}` inputs must be {state} over the same nonempty axis set",
+                "`{CONCATENATE_OPERATION_NAME}` inputs must be {state} over the same non-empty axis set",
             ))),
             None => Ok(Some(axes.clone())),
             current => Ok(current),
@@ -1873,7 +1873,7 @@ mod tests {
             }
         }
 
-        // Empty reduction state is neutral, and each nonempty state propagates independently in either order.
+        // Empty reduction state is neutral, and each non-empty state propagates independently in either order.
         for (with_state, expected_unreduced, expected_reduced) in [
             (
                 replicated.clone().with_unreduced_axes(["m"]).unwrap(),
@@ -1893,17 +1893,17 @@ mod tests {
             }
         }
 
-        // Distinct nonempty reduction states conflict independently and without input-order dependence.
+        // Distinct non-empty reduction states conflict independently and without input-order dependence.
         for (left, right, message) in [
             (
                 replicated.clone().with_unreduced_axes(["m"]).unwrap(),
                 replicated.clone().with_unreduced_axes(["n"]).unwrap(),
-                format!("`{CONCATENATE_OPERATION_NAME}` inputs must be unreduced over the same nonempty axis set"),
+                format!("`{CONCATENATE_OPERATION_NAME}` inputs must be unreduced over the same non-empty axis set"),
             ),
             (
                 replicated.clone().with_reduced_axes(["m"]).unwrap(),
                 replicated.clone().with_reduced_axes(["n"]).unwrap(),
-                format!("`{CONCATENATE_OPERATION_NAME}` inputs must be reduced over the same nonempty axis set"),
+                format!("`{CONCATENATE_OPERATION_NAME}` inputs must be reduced over the same non-empty axis set"),
             ),
         ] {
             for inputs in [

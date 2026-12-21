@@ -7181,7 +7181,7 @@ mod tests {
         );
         assert_eq!(trace, Vec::<KernelTraceEntry>::new());
 
-        // A nonempty launch charges the first region entry before recording any binding.
+        // A non-empty launch charges the first region entry before recording any binding.
         let definition = definition(false, false);
         let input = Array::scalar(17i32).unwrap();
         trace.push(scoped_read_entry());

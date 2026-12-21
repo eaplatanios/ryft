@@ -52,7 +52,7 @@ reference program.
 ### What You Should See
 
 Both programs print these lines on the CPU. Follow the two scatter results. The last row starts at 8, then receives one
-update with `Drop` and two with `Clip`. The final error comes from promising that a nonexistent row is in bounds.
+update with `Drop` and two with `Clip`. The final error comes from promising that a non-existent row is in bounds.
 
 ```text
 {{#include ../../examples/arrays/indexing_output.txt}}

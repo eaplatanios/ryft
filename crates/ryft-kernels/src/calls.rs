@@ -237,7 +237,7 @@ impl KernelParameter {
                 .remove(0)
                 .with_layout(None)
         } else if shape.dimensions().contains(&0) && shape.dimensions() != mapping.block_shape() {
-            // An empty launch can use a nonempty block on an empty axis because it selects no windows. Validate all
+            // An empty launch can use a non-empty block on an empty axis because it selects no windows. Validate all
             // other axes with the slice rules, then give the body its declared block shape and memory.
             let axes = mapping
                 .block_shape()
@@ -255,7 +255,7 @@ impl KernelParameter {
         };
 
         // Check the block's layout and storage size separately. A masked block can be larger than the full array, and
-        // even an empty array can have a nonempty block.
+        // even an empty array can have a non-empty block.
         ArrayAddressing::new(referent.clone())?;
 
         Ok(Self { r#type, access, mapping, body_type: ReferenceType::new(referent) })
@@ -2343,12 +2343,12 @@ mod tests {
         let layout = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
         let tile = ArrayType::new_static(DataType::F32, [0]).with_memory(memory);
         let empty = tile.clone().with_layout(layout.clone());
-        let nonempty = ArrayType::new_static(DataType::F32, [2]).with_memory(memory).with_layout(layout);
+        let non_empty = ArrayType::new_static(DataType::F32, [2]).with_memory(memory).with_layout(layout);
 
         let whole = KernelParameter::new(empty.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
         assert_eq!(whole.referent_type(), &empty);
 
-        let partial = KernelParameter::new(nonempty, KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
+        let partial = KernelParameter::new(non_empty, KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
         assert_eq!(partial.referent_type(), &tile);
 
         let masked = KernelParameter::new(
@@ -2640,7 +2640,7 @@ mod tests {
         let call = KernelCallOperation::new(grid.clone(), vec![input]).unwrap();
         assert_eq!(call.coordinate_types()[0].bounds(), bounds);
 
-        // A positive lower bound excludes zero on every nonempty grid. An empty grid binds no coordinates.
+        // A positive lower bound excludes zero on every non-empty grid. An empty grid binds no coordinates.
         let positive = DimensionBounds::positive(Some(3)).unwrap();
         let input = scalar_parameter(&[DimensionType::new("positive", positive)], KernelParameterAccess::ReadOnly);
         let empty = Grid::new(vec![GridAxis::parallel(0)]).unwrap();

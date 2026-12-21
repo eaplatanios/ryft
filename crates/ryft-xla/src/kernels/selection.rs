@@ -80,9 +80,9 @@ impl KernelTuner {
     ///   - `contract`: Versioned computation, environment, placement, permitted updates and result tolerances.
     ///   - `reference`: Ordinary array computation with no native kernels.
     ///   - `alternatives`: Proposed implementations in tie-breaking order.
-    ///   - `seeds`: Nonempty sequence of full host snapshots in input order.
+    ///   - `seeds`: Non-empty sequence of full host snapshots in input order.
     ///   - `options`: Shared search budget, workload identity and deployment limits.
-    ///   - `cancelled`: Cooperative stop signal, checked again after each completed submission.
+    ///   - `canceled`: Cooperative stop signal, checked again after each completed submission.
     ///   - `catalog`: Catalog to replace on success. Only programs for this contract are published.
     ///   - `generation`: New generation, strictly greater than the catalog's current generation.
     ///
@@ -100,14 +100,14 @@ impl KernelTuner {
         alternatives: Vec<KernelRegion<'o>>,
         seeds: &[Vec<HostArray>],
         options: &KernelSelectionOptions,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
         catalog: &mut KernelCatalog<PreparedKernel>,
         generation: u64,
     ) -> Result<KernelSelectionReport, KernelTuningError> {
         // Share one deadline and one device gate across staging, qualification and measurement. A concurrent
         // schedule search on this tuner would otherwise interfere with the timings.
         let started = Instant::now();
-        options.budget.validate_progress(cancelled, started)?;
+        options.budget.validate_progress(canceled, started)?;
         let _guard = self.enter()?;
 
         if generation <= catalog.generation() {
@@ -159,7 +159,7 @@ impl KernelTuner {
             options,
             facts,
             started,
-            cancelled,
+            canceled,
             compilations: 0,
             bytes: 0,
             admitted: Vec::new(),
@@ -398,49 +398,42 @@ impl KernelSelectionOptions {
 
     /// Checks the ordinary execution against independent expected results for every seed before timing.
     /// Without this check the caller designates the ordinary implementation itself as the oracle.
-    #[inline]
     pub fn with_expected(mut self, expected: Vec<Vec<HostArray>>) -> Self {
         self.expected = Some(expected);
         self
     }
 
     /// Sets the occupancies covered by these seeds. Publication accepts only requests inside these bounds.
-    #[inline]
     pub fn with_occupancy(mut self, occupancy: RangeInclusive<usize>) -> Self {
         self.occupancy = occupancy;
         self
     }
 
     /// Limits combined compiler admissions, charging each scheduled kernel call and each whole XLA executable.
-    #[inline]
     pub fn with_compilation_limit(mut self, limit: usize) -> Self {
         self.compilation_limit = limit;
         self
     }
 
     /// Limits the sum of serialized executable sizes across the search, in bytes.
-    #[inline]
     pub fn with_artifact_limit(mut self, limit: u64) -> Self {
         self.artifact_limit = limit;
         self
     }
 
     /// Excludes regions requiring more than `limit` temporary device bytes.
-    #[inline]
     pub fn with_scratch_limit(mut self, limit: u64) -> Self {
         self.scratch_limit = limit;
         self
     }
 
     /// Excludes regions whose measured 95th percentile exceeds `limit`.
-    #[inline]
     pub fn with_latency_limit(mut self, limit: Duration) -> Self {
         self.latency_limit = limit;
         self
     }
 
     /// Excludes regions whose preparation cost exceeds `limit`.
-    #[inline]
     pub fn with_startup_limit(mut self, limit: Duration) -> Self {
         self.startup_limit = limit;
         self
@@ -448,14 +441,12 @@ impl KernelSelectionOptions {
 
     /// Ranks by preparation time plus `count` times median latency for a short deployment. Zero is invalid.
     /// The default ranks by the steady-state median only.
-    #[inline]
     pub fn with_call_count(mut self, count: u64) -> Self {
         self.call_count = Some(count);
         self
     }
 
     /// Forces new measurements while retaining the previous record if the search fails.
-    #[inline]
     pub fn with_refresh(mut self, refresh: bool) -> Self {
         self.refresh = refresh;
         self
@@ -838,7 +829,7 @@ struct Search<'o> {
     started: Instant,
 
     /// Cooperative stop signal checked between steps. Submitted work drains before preparation returns.
-    cancelled: &'o AtomicBool,
+    canceled: &'o AtomicBool,
 
     /// Kernel calls and executable requests charged against the compilation limit, including cache lookups.
     compilations: usize,
@@ -854,7 +845,7 @@ struct Search<'o> {
 impl Search<'_> {
     /// Checks the cooperative deadline before the next potentially expensive step.
     fn check(&self) -> Result<(), KernelTuningError> {
-        self.options.budget.validate_progress(self.cancelled, self.started)
+        self.options.budget.validate_progress(self.canceled, self.started)
     }
 
     /// Charge a compiler admission before entering either the native compiler or the PJRT executable cache.
@@ -1375,7 +1366,7 @@ impl Search<'_> {
                 report.samples = self
                     .options
                     .budget
-                    .measure(self.started, self.cancelled, |sample| invoke(sample % seeds.len()).map(drop))?;
+                    .measure(self.started, self.canceled, |sample| invoke(sample % seeds.len()).map(drop))?;
                 // The timer includes compilation and the measured samples. Remove both to isolate additional
                 // startup work such as qualification and warmup. Compilation is already in `compile_time`.
                 let measured = report.samples.iter().copied().sum::<Duration>();
@@ -1768,9 +1759,9 @@ mod tests {
             fixture.prepare(&tuner, vec![duplicate], &mut catalog),
             Err(KernelTuningError::Invalid { message: "duplicate contract implementation identity".into() }),
         );
-        let cancelled = AtomicBool::new(false);
+        let canceled = AtomicBool::new(false);
         let cancel = KernelRegion::new("cancel", fixture.compilation.clone(), |inputs| {
-            cancelled.store(true, Ordering::Release);
+            canceled.store(true, Ordering::Release);
             Ok(inputs)
         });
         assert_eq!(
@@ -1781,11 +1772,11 @@ mod tests {
                 vec![cancel],
                 &fixture.seeds,
                 &fixture.options,
-                &cancelled,
+                &canceled,
                 &mut catalog,
                 2
             ),
-            Err(KernelTuningError::Cancelled),
+            Err(KernelTuningError::Canceled),
         );
         let _guard = tuner.enter().unwrap();
         assert_eq!(fixture.prepare(&tuner, vec![], &mut catalog), Err(KernelTuningError::Busy));

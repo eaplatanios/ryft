@@ -275,6 +275,7 @@ enum ArrayIrFamily<A: Value<Type = ArrayType>> {
 
 /// Array IR family that embeds the complete production array IR family as a nested family, next to a native payload
 /// that the nested family also holds.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(partial_evaluation))]
 enum NestedFamily {
@@ -334,6 +335,7 @@ enum ConstAccessFamily<const ID: u8> {
 
 /// Family that is generic over its reference transform while its nested family fixes its own. The transform is not
 /// bounded here, so the family is an ordinary operation for every `R` and accesses references when `R` is a transform.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(R)))]
 enum TransformAccessFamily<R: 'static + Clone + Debug> {
@@ -344,6 +346,7 @@ enum TransformAccessFamily<R: 'static + Clone + Debug> {
 }
 
 /// Family whose reference transform is the transform of its generic extension payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(P::Transform)))]
 enum ExtensionAccessFamily<P: Operation<Type = ArrayIrType>> {
@@ -365,6 +368,7 @@ type AccessTransform<P> = <P as ReferenceAccessOperation>::Transform;
 
 /// Family that names the transform of its generic extension payload through a type alias, which no token of the
 /// declaration relates to that payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(AccessTransform<P>)))]
 enum TypeAliasAccessFamily<P: Operation<Type = ArrayIrType>> {
@@ -387,6 +391,7 @@ impl AccessPolicy for AccessProbeOperation<ArrayReferenceTransform, 1> {
 
 /// Family whose reference transform is selected by a policy of its generic extension payload, and therefore need not
 /// be the transform of that payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(<P as AccessPolicy>::Transform)))]
 enum PolicyAccessFamily<P: Operation<Type = ArrayIrType> + AccessPolicy> {
@@ -398,6 +403,7 @@ enum PolicyAccessFamily<P: Operation<Type = ArrayIrType> + AccessPolicy> {
 
 /// Family whose reference transform is selected by a policy of the family itself, which depends on the parameters of
 /// the family although the declaration of the transform names none of them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(<Self as AccessPolicy>::Transform)))]
 enum SelfAccessFamily<R: 'static + Clone + Debug> {
@@ -420,6 +426,7 @@ macro_rules! family_transform {
 
 /// Family that names its reference transform through a macro, which depends on the parameters of the family although
 /// the declaration of the transform names none of them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(family_transform!())))]
 enum MacroAccessFamily<R: 'static + Clone + Debug> {

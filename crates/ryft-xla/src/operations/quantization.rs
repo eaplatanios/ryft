@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn test_scaled_dot_operation_lower_materializes_absent_scales() -> Result<(), Error> {
         // The public API with optional scales still lowers to JAX's exact four-operand composite. Contracting dummy
-        // scale axes have size one, noncontracting axes retain the corresponding element extents, and the
+        // scale axes have size one, non-contracting axes retain the corresponding element extents, and the
         // decomposition ignores the identity operands rather than imposing block ratio requirements on an absent
         // scale.
         let element_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);

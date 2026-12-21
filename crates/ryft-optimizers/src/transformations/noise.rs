@@ -45,9 +45,9 @@ impl<P: Parameter> AddNoiseState<P> {
 /// sequence. JAX derives keys differently, so matching seeds can give different samples across the two libraries.
 ///
 /// Sampling requires the [`Random`] capability. The standard deviation uses `f64`. Samples use `f64` for `f64` updates
-/// and `f32` otherwise. Nonzero noise requires statically known update shapes, including when updates are sharded. Each
-/// output keeps its input data type. With `η = 0`, updates pass through unchanged without sampling, but the count and
-/// generator still advance.
+/// and `f32` otherwise. Non-zero noise requires statically known update shapes, including when updates are sharded.
+/// Each output keeps its input data type. With `η = 0`, updates pass through unchanged without sampling, but the count
+/// and generator still advance.
 ///
 /// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter from which to
 /// create the counter and generator state.

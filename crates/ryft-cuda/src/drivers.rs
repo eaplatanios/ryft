@@ -262,7 +262,7 @@ pub(super) struct SubmissionError {
     /// CUDA entry point that returned the error.
     operation: &'static str,
 
-    /// Nonzero driver result.
+    /// Non-zero driver result.
     status: i32,
 
     /// Whether any section of this launch might have written to the output.

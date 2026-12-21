@@ -198,7 +198,7 @@ impl<LearningRate: Schedule> Adafactor<LearningRate> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied threshold is nonpositive or nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied threshold is non-positive or non-finite.
     #[inline]
     pub fn with_clipping_threshold(mut self, threshold: Option<f64>) -> Result<Self, OptimizerError> {
         self.clipping = threshold.map(ClipByBlockRms::new).transpose()?;

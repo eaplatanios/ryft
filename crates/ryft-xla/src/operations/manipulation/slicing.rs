@@ -1268,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dynamic_slice_operation_lower_batched_over_nonleading_input_axis_pullback() -> Result<(), Error> {
+    fn test_dynamic_slice_operation_lower_batched_over_non_leading_input_axis_pullback() -> Result<(), Error> {
         // Batching a dynamic slice over the second input axis and one start per column stages a gather whose batching
         // axis is not the leading input axis, which replays at two concrete extents through both the primal and its
         // pullback.
@@ -1315,7 +1315,7 @@ mod tests {
                 })
                 .collect();
 
-            // Each mapped column contributes only to its own clipped window, including the nonleading map.
+            // Each mapped column contributes only to its own clipped window, including the non-leading map.
             let mut gradient = vec![0f64; size * 4];
             for (column, start) in [1usize, 1, 3, 0].into_iter().enumerate() {
                 let start = start.min(size - 2);

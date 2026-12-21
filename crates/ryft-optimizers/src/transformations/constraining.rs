@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_parameters_nonnegative_update() {
+    fn test_keep_parameters_non_negative_update() {
         // Adding `−3` to `1` would give `−2`. The corrected update `−1` brings the parameter to zero.
         assert_eq!(
             vector_updates(&KeepParametersNonNegative::new(), &[1.0, 2.0], &[&[-3.0, -1.0]]),
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_parameters_nonnegative_update_structure_mismatch() {
+    fn test_keep_parameters_non_negative_update_structure_mismatch() {
         let optimizer = KeepParametersNonNegative::new();
         let parameters = BTreeMap::from([("weights", Array::scalar(1f32).unwrap())]);
         let updates = BTreeMap::from([("bias", Array::scalar(-2f32).unwrap())]);
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_parameters_nonnegative_update_mixed_precision() {
+    fn test_keep_parameters_non_negative_update_mixed_precision() {
         // Rounding the correction to `bf16` would subtract `1.0078125` and leave the first parameter negative.
         let parameters = Array::vector(vec![1.005f32, -1.005, 2.0]).unwrap();
         let updates = Array::vector(vec![bf16::from_f32(-2.0), bf16::from_f32(0.0), bf16::from_f32(-1.0)]).unwrap();
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_parameters_nonnegative_update_reference_values() {
+    fn test_keep_parameters_non_negative_update_reference_values() {
         // Start with absolute parameter values and multiply the gradients by ten so several updates would make
         // parameters negative.
         const EXPECTED: [[f32; 9]; 4] = [

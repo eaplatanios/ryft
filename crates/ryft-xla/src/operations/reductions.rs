@@ -1549,7 +1549,7 @@ mod tests {
     #[test]
     fn test_reduce_operation_lower_log_sum_exp() -> Result<(), Error> {
         // The expansion reduces the maximum over total order keys with the key of `-inf` as its identity, replaces
-        // a nonfinite maximum with zero so that an all-`-inf` or empty slice shifts by zero instead of computing
+        // a non-finite maximum with zero so that an all-`-inf` or empty slice shifts by zero instead of computing
         // `-inf - -inf`, broadcasts the safe maximum back over the reduced axis, and adds it to the logarithm of
         // the shifted exponential sum.
         assert_eq!(

@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     /// Traces two native contraction groups and both scale copies. A collective packed product maps a second
-    /// pair of input tiles to expose nonzero origins for both the ordinary left input and the transposed right input.
+    /// pair of input tiles to expose non-zero origins for both the ordinary left input and the transposed right input.
     fn scaled_product(rows: usize, packed: bool, post_scale: bool) -> KernelDefinition<GpuOperation> {
         let blocks = if packed { 8 } else { 2 };
         let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };

@@ -249,7 +249,7 @@ pub enum KernelNumerics {
     /// per-output policies.
     PerOutput(Arc<[KernelNumerics]>),
 
-    /// Identify an application-defined comparison by a nonblank, stable identifier. Change the identifier whenever the
+    /// Identify an application-defined comparison by a non-blank, stable identifier. Change the identifier whenever the
     /// comparison changes. Validate the results before publishing them. The built-in comparison in
     /// [`KernelContract::validate_outputs`] cannot apply custom policies.
     Custom(Arc<str>),

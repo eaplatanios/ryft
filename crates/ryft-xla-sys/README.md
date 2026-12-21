@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-xla-sys"><img
+    src="https://img.shields.io/crates/v/ryft-xla-sys.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-xla-sys"><img
+    src="https://docs.rs/ryft-xla-sys/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-xla-sys` connects Rust to the native [XLA](https://openxla.org/xla) compiler and runtime. It provides the C API
 bindings, links a static library containing [MLIR](https://mlir.llvm.org/) and the CPU
 [PJRT](https://openxla.org/xla/pjrt) plugin, and locates any accelerator plugins your program needs at runtime.
@@ -25,6 +36,8 @@ This document covers the following topics:
 - [Check that MLIR and PJRT are available](#example) and see [how the build works](#how-the-build-works).
 - Find [supported platforms](#precompiled-artifacts-and-supported-platforms) and [driver requirements](#dependencies).
 - Inspect the [archive contents](#native-archive-contract) or follow the [OpenXLA upgrade steps](#contribution).
+
+For a step-by-step introduction, read [Low-Level Bindings][guide-low-level-bindings] in the [Ryft guide][guide].
 
 ## Example
 
@@ -398,6 +411,8 @@ For each target the workflow builds `ryft-xla-sys-<os>-<arch>-<device>.tar.gz`. 
 [build-workflow]:
   https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a/.github/workflows/build_ryft_xla_sys.yaml
 [distributed]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/distributed.rs
+[guide]: https://platanios.ai/ryft/
+[guide-low-level-bindings]: https://platanios.ai/ryft/reference/low-level-bindings.html
 [lib]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/lib.rs
 [manifest]: https://docs.rs/crate/ryft-xla-sys/latest/source/Cargo.toml.orig
 [mlir-context]: https://docs.rs/crate/ryft-mlir/latest/source/src/context.rs

@@ -945,7 +945,12 @@ mod tests {
             (matrix_type(Some(input_sharding.clone())), matrix_type(Some(input_sharding.clone()))),
         )
         .unwrap_err();
-        assert_eq!(error, ProgramError::Type(TypeError::invalid("`add` input types are not broadcast-compatible")));
+        assert!(matches!(
+            error,
+            ProgramError::Type(TypeError::Invalid { message }) if message.starts_with(
+                "`add` input types are not broadcast-compatible; failed to broadcast due to incompatible shardings; ",
+            ),
+        ));
         let captured = matrix(None);
         let output = auto_axes(
             |input: Array| input.add(&captured),

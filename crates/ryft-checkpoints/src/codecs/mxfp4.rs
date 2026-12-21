@@ -56,7 +56,7 @@ pub fn encode_mxfp4(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let raw_scale = maximum / E2M1_MAXIMUM;
 
         // For a positive normal scale, adding the mantissa mask carries into the exponent only when the mantissa is
-        // nonzero. Exact powers of two keep their exponent and all other scales round up.
+        // non-zero. Exact powers of two keep their exponent and all other scales round up.
         let exponent = ((raw_scale.to_bits().wrapping_add(0x007f_ffff)) & 0x7f80_0000) >> 23;
 
         // Exponent byte 255 encodes NaN. Byte 0 represents 2^-127, which is subnormal in `f32`, so constructing the

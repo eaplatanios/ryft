@@ -1546,7 +1546,7 @@ impl ExecutionFence {
                 match event.r#await() {
                     Err(Error::MissingFunction { function_name: "PJRT_Event_Await", .. }) => {
                         // No observer can establish completion. Pin owned launch data rather than freeing pointers
-                        // that a nonconforming plugin may still borrow after all public fence handles disappear.
+                        // that a non-conforming plugin may still borrow after all public fence handles disappear.
                         if state.keepalive.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
                             std::mem::forget(Arc::clone(&state));
                         }
@@ -4890,6 +4890,8 @@ mod tests {
         /// Waker whose last owner panics when dropped.
         struct PanickingWaker;
 
+        // `Waker::noop` cannot replace this waker because the test needs its `Drop` implementation to panic.
+        #[allow(clippy::manual_noop_waker)]
         impl Wake for PanickingWaker {
             fn wake(self: Arc<Self>) {}
         }

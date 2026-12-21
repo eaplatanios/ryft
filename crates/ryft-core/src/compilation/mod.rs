@@ -41,7 +41,7 @@
 //!     [`StagedProgram::stage`] exposes the underlying flat staging primitive and returns an owned [`StagedProgram`]
 //!     for direct backend use.
 //!   - Use [`jit`], [`jit_with_options`], or [`jit_with_options_and_capacity`] for a retained JIT dispatcher that
-//!     infers its domain from the first nonempty runtime call. Use [`Compile::jit`] and its variants on an explicit
+//!     infers its domain from the first non-empty runtime call. Use [`Compile::jit`] and its variants on an explicit
 //!     domain to bind it when the dispatcher is constructed. The closure is fallible during tracing and returns its
 //!     outputs wrapped in [`Ok`] when it cannot fail. A [`CompiledFunctionDispatcher`] specializes on explicit static
 //!     host parameters, the dynamic input's parameter structure, and the domain's runtime-derived dispatch key. Its

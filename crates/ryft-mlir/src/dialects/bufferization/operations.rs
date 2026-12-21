@@ -25,7 +25,7 @@ pub const MEMORY_SPACE_ATTRIBUTE: &str = "memory_space";
 /// Bufferization [`Operation`] that creates a fresh tensor allocation, optionally initialized from
 /// [`AllocTensorOperation::copy`]. Without `copy`, the tensor contents are undefined. A copy supplies the dynamic
 /// sizes, so explicit dynamic size operands must be absent. Otherwise, provide one index operand per dynamic result
-/// dimension, in dimension order. [`AllocTensorOperation::size_hint`] estimates the number of nonzero sparse elements
+/// dimension, in dimension order. [`AllocTensorOperation::size_hint`] estimates the number of non-zero sparse elements
 /// and must be between one and the dense element count at execution time. [`AllocTensorOperation::memory_space`]
 /// selects the allocation's memory space. Otherwise, it is inferred from `copy` or uses the bufferization default.
 ///
@@ -88,7 +88,7 @@ mlir_op_trait!(AllocTensor, ZeroSuccessors);
 ///
 ///   - `dynamic_sizes`: One index value per dynamic result dimension, or an empty slice when `copy` is present.
 ///   - `copy`: Optional tensor whose type and initial contents match the result.
-///   - `size_hint`: Optional index value estimating the number of nonzero elements for a sparse allocation.
+///   - `size_hint`: Optional index value estimating the number of non-zero elements for a sparse allocation.
 ///   - `memory_space`: Optional allocation memory space; otherwise inferred from `copy` or the bufferization default.
 ///   - `result_type`: Ranked tensor type to allocate.
 ///   - `location`: Source location to attach to the operation.

@@ -148,7 +148,7 @@ pub enum ArrayError {
     #[error("buffer on device {device_id} uses memory kind `{actual}`, but expected `{expected}`")]
     BufferMemoryMismatch { device_id: DeviceId, expected: Memory, actual: String },
 
-    #[error("zero-space buffer on device {device_id} contains a nonzero physical carrier value")]
+    #[error("zero-space buffer on device {device_id} contains a non-zero physical carrier value")]
     NonCanonicalZeroBuffer { device_id: DeviceId },
 
     #[error("host buffer needs {expected} byte(s) but got {actual}")]
@@ -281,7 +281,7 @@ impl Array {
     /// produces [`ArrayError::BufferMemoryMismatch`]. [`Memory::Device`] denotes the owning device's default memory.
     /// Host placements require the corresponding pinned or unpinned memory kind. Shards without a local, addressable
     /// buffer are retained as non-addressable [`ArrayShard`]s. For a logical [`DataType::Zero`] array, every private
-    /// predicate carrier must contain only false bits. A noncanonical buffer is rejected so that its physical payload
+    /// predicate carrier must contain only false bits. A non-canonical buffer is rejected so that its physical payload
     /// cannot become observable through the logical zero-space value. Valid carriers are discarded after validation
     /// and the local shards become addressable bufferless zero-space shards.
     ///
@@ -340,7 +340,7 @@ impl Array {
     /// # Errors
     ///
     /// Returns the same buffer validation errors as [`Self::from_addressable_buffers`], including duplicate devices,
-    /// buffers owned by a different client, incompatible shard types or memory and noncanonical zero-space carriers.
+    /// buffers owned by a different client, incompatible shard types or memory and non-canonical zero-space carriers.
     pub fn with_addressable_buffers(&self, buffers: Vec<Buffer<'static>>) -> Result<Self, Error> {
         let descriptors = self.shards().iter().map(|shard| shard.descriptor().clone()).collect();
         Self::from_buffers_internal(
@@ -1211,7 +1211,7 @@ impl DimensionFromScalar<DimensionValue, ArrayType> for Array {
 
         let invalid_extent = |value: String| ProgramError::InvalidArgument {
             message: format!(
-                "`{}` scalar input must be a nonnegative host-representable extent but is {value}",
+                "`{}` scalar input must be a non-negative host-representable extent but is {value}",
                 operation.name(),
             ),
         };
@@ -1923,7 +1923,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_from_addressable_buffers_rejects_noncanonical_zero_carrier() {
+    fn test_array_from_addressable_buffers_rejects_non_canonical_zero_carrier() {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let device = client.addressable_devices().unwrap()[0].clone();
@@ -1942,7 +1942,7 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            format!("zero-space buffer on device {device_id} contains a nonzero physical carrier value"),
+            format!("zero-space buffer on device {device_id} contains a non-zero physical carrier value"),
         );
     }
 
@@ -3146,7 +3146,8 @@ mod tests {
             negative.to_dimension(variable),
             Err(ProgramError::InvalidArgument { message })
                 if message
-                    == "`dimension_from_scalar` scalar input must be a nonnegative host-representable extent but is -1",
+                    == "`dimension_from_scalar` scalar input must be a non-negative host-representable extent but is \
+                        -1",
         ));
     }
 

@@ -9,9 +9,9 @@
 //!
 //! Each extent is a [`Dimension`], which is either static or a [`DimensionVariable`] with bounds that execution binds
 //! to a concrete value. [`Grid::new`] requires every dynamic extent to have a finite upper bound, every extent to fit
-//! within [`MAX_DIMENSION_EXTENT`], and the product of the nonzero static extents to fit in a `usize`, so the number of
-//! programs is always bounded. Axes whose extents share a dimension variable must receive the same extent, but their
-//! coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
+//! within [`MAX_DIMENSION_EXTENT`], and the product of the non-zero static extents to fit in a `usize`, so the number
+//! of programs is always bounded. Axes whose extents share a dimension variable must receive the same extent, but
+//! their coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
 //! contains none.
 //!
 //! [`Grid::axis_index_by_name`] resolves an axis name to its position. Names must be non-empty and unique within a
@@ -207,7 +207,7 @@ impl Grid {
     ///
     /// Returns [`GridError::Dimension`] when a dynamic extent has no finite upper bound or when a static extent or the
     /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two axes have the
-    /// same name, and [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents
+    /// same name, and [`GridError::ProgramCountOverflow`] when the product of the non-zero static extents
     /// overflows `usize`.
     pub fn new(axes: Vec<GridAxis>) -> Result<Self, GridError> {
         let mut names = HashSet::new();
@@ -282,7 +282,7 @@ impl Grid {
             let extent = axis.extent().value()?;
             empty |= extent == 0;
             if axis.execution() == GridExecution::Parallel && extent > 0 {
-                // `Grid::new` checked that the product of all nonzero static extents fits in `usize`.
+                // `Grid::new` checked that the product of all non-zero static extents fits in `usize`.
                 count *= extent;
             }
         }
@@ -308,15 +308,15 @@ impl Grid {
 
     /// Binds concrete extents and enumerates grid points without changing the grid's specialization identity. Axes that
     /// share a dimension variable must receive identical extents. Static extents must match, and dynamic extents must
-    /// satisfy their declared bounds. The product of the nonzero extents and the total program count are checked before
-    /// iteration begins.
+    /// satisfy their declared bounds. The product of the non-zero extents and the total program count are checked
+    /// before iteration begins.
     ///
     /// # Errors
     ///
     /// Returns [`GridError::RankMismatch`] when `extents.len()` differs from [`Self::rank`],
     /// [`GridError::ExtentMismatch`] when a bound value differs from a static axis extent, [`GridError::Dimension`]
     /// when a dynamic binding lies outside its declared bounds or disagrees across axes that share a
-    /// [`DimensionVariable`], and [`GridError::ProgramCountOverflow`] when the product of the nonzero extents
+    /// [`DimensionVariable`], and [`GridError::ProgramCountOverflow`] when the product of the non-zero extents
     /// overflows `usize`.
     pub fn points(&self, extents: &[usize]) -> Result<GridPoints, GridError> {
         if extents.len() != self.rank() {

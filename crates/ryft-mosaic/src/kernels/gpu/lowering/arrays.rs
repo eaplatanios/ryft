@@ -1454,7 +1454,7 @@ mod tests {
         let (_, bits, _) = lowered(ArrayOperation::Constant(ConstantOperation::new(repeated)), vec![]);
         assert_eq!(bits, [0x7fc0_0001]);
 
-        // Opposite signed zeros must remain separate. Every nonuniform element is stored once without a search.
+        // Opposite signed zeros must remain separate. Every non-uniform element is stored once without a search.
         let zeros = Array::vector(vec![0.0f32, -0.0]).unwrap();
         let (names, bits, _) = lowered(ArrayOperation::Constant(ConstantOperation::new(zeros)), vec![]);
         assert_eq!(bits, [0, i64::from(i32::MIN)]);

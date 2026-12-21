@@ -277,7 +277,7 @@ impl<V: Clone + Typed<Type = ArrayType>, const N: usize> KernelPagePool<V, N> {
     /// matches this input order. Readers may share a prefix. Each writer needs exclusive access across the whole
     /// group and all other pending submissions.
     ///
-    /// [Wait for the group](KernelPageSubmission::await_group) before publishing any replacement. A request cancelled
+    /// [Wait for the group](KernelPageSubmission::await_group) before publishing any replacement. A request canceled
     /// after submission still participates in the invocation. Drop just its update after the wait.
     ///
     /// # Parameters
@@ -965,8 +965,8 @@ mod tests {
             })
             .unwrap();
 
-        let ([_, output], [cancelled, accepted]) = pending.await_group().unwrap();
-        drop(cancelled);
+        let ([_, output], [canceled, accepted]) = pending.await_group().unwrap();
+        drop(canceled);
         drop(pool.reserve([&[FIRST]]).unwrap());
         let prefix = Replace { page: 0, generation: 0 };
         assert_eq!(pool.reserve([&[prefix]]).unwrap_err(), KernelPageError::Conflict { page: 0 });

@@ -900,7 +900,7 @@ mod tests {
             .with_metrics(BTreeMap::from([("loss".to_string(), 0.25)]));
         context.save(&source, &json!(42), &options).unwrap();
 
-        // A direct copy preserves noncanonical JSON and files unknown to the handler.
+        // A direct copy preserves non-canonical JSON and files unknown to the handler.
         let entry = source.join("state");
         entry.join(context.handler().filename()).write(b"  42\n").unwrap();
         entry.join("extra").write(b"unchanged").unwrap();

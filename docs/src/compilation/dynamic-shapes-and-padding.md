@@ -60,7 +60,7 @@ zero for every padding position, so `masked_power` computes
 
 $$ P(x) = \frac{\sum_i m_i x_i^2}{\sum_i m_i} , $$
 
-which equals the unpadded result for a nonempty signal. To see why the mask matters, change the `padded` closure to
+which equals the unpadded result for a non-empty signal. To see why the mask matters, change the `padded` closure to
 `|(), (samples, _mask)| Ok(power(samples)?)` and remove the assertion on `padded_power`. The first signal then reports
 `3.2500`, which is $13 / 4$, and the signal of length 7 reports `8.7500` instead of `10.0000`. Only the signals whose
 length is already a power of two keep their results. Restore the closure and the assertion before continuing.
@@ -76,9 +76,9 @@ into one dimension. Its axes must have the same extent at every call, and they s
 extent that is known only when the program runs. Every axis that the policy does not select keeps its exact extent.
 
 [`ExtentBucketing`](../api/ryft_xla/compilation/options/enum.ExtentBucketing.html) chooses the bound of each bucket.
-`PowerOfTwo` keeps the bound below twice the extent for nonempty inputs. `MultipleOf(n)` rounds up to a multiple of `n`,
-a `NonZeroUsize`. Use `Boundaries` to supply a list of bounds. An extent above every boundary has no bucket, so a call
-with it fails.
+`PowerOfTwo` keeps the bound below twice the extent for non-empty inputs. `MultipleOf(n)` rounds up to a multiple of
+`n`, a `NonZeroUsize`. Use `Boundaries` to supply a list of bounds. An extent above every boundary has no bucket,
+so a call with it fails.
 
 On a miss, the dispatcher stages the selected axes as one dynamic dimension whose bound is the largest extent of the
 bucket, and compiles that version once. On every call, the session pads each input below its bound with zeros and
@@ -150,8 +150,8 @@ and where it can run:
   divisor at run time by summing the mask.
 - **Axes bucketed separately.** Replace the single `with_axes` call with one call for `(0, 0)` and another for `(1, 0)`.
   The first call of the `bucketed` dispatcher then fails while Ryft traces the function, with a type error whose message
-  is ``"`mul` input types are not broadcast-compatible"``. Two separate dimensions can have different extents, so Ryft
-  cannot multiply the samples by the mask. The
+  starts with `` `mul` input types are not broadcast-compatible ``. Two separate dimensions can have different extents,
+  so Ryft cannot multiply the samples by the mask. The
   [`every_axis`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.every_axis) policy also
   buckets every axis on its own. Group the axes again with one `with_axes` call to restore the shared extent.
 - **One device, array inputs.** Bucketing accepts only array inputs, on a mesh with a single device. A dynamic shape

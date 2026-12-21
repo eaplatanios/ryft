@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use ryft_core::{
     AxisError, BatchingError, BroadcastingError, DataTypeError, DifferentiationError, DimensionError,
-    Error as CoreError, LayoutError, ParameterError, ProgramError, ReferenceError, ShardingError, TypeError,
+    Error as CoreError, LayoutError, ParameterError, ProgramError, ReferenceError, ShardMapError, ShardingError,
+    TypeError,
 };
 use ryft_kernels::KernelError;
 use ryft_mlir::Error as MlirError;
@@ -27,9 +28,9 @@ use crate::{
 
 /// Represents errors that can occur in the Ryft XLA backend. This type groups errors such as [`ArrayError`] and
 /// [`LoweringError`] in dedicated variants. Errors from `ryft-core`, PJRT, and MLIR retain their original types.
-/// Batching and differentiation errors first convert through [`ProgramError`], preserving the normalized core error.
-/// Core, array, compiled kernel, and distributed kernel errors are boxed to keep this type compact. Boxing compiled
-/// and distributed kernel errors also allows each of them to carry an XLA error.
+/// Batching, differentiation, and [`shard_map`](fn@ryft_core::shard_map) errors first convert through [`ProgramError`],
+/// preserving the normalized core error. Core, array, compiled kernel, and distributed kernel errors are boxed to keep
+/// this type compact. Boxing compiled and distributed kernel errors also allows each of them to carry an XLA error.
 ///
 /// Errors compare and hash by value. Payloads without value equality (e.g., [`Self::Io`] and [`Self::Custom`])
 /// compare and hash by identity, so clones of one error compare equal.
@@ -272,6 +273,13 @@ impl From<BatchingError> for Error {
 impl From<DifferentiationError> for Error {
     #[inline]
     fn from(error: DifferentiationError) -> Self {
+        Self::from(ProgramError::from(error))
+    }
+}
+
+impl From<ShardMapError> for Error {
+    #[inline]
+    fn from(error: ShardMapError) -> Self {
         Self::from(ProgramError::from(error))
     }
 }
@@ -591,7 +599,7 @@ mod tests {
 
         for backend in [
             Error::from(CompiledKernelError::Invalid { message: "incompatible device".into() }),
-            Error::from(DistributedKernelError::Cancelled),
+            Error::from(DistributedKernelError::Canceled),
         ] {
             let error = ProgramError::from(backend.clone());
             assert_eq!(error.downcast_custom::<Error>(), Some(&backend));

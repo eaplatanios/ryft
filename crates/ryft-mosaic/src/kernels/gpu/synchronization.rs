@@ -399,7 +399,7 @@ pub enum SynchronizationEvent {
         /// Copy token identifying the transaction barrier that tracks the transferred bytes.
         barrier: ValueId,
 
-        /// Global buffer owner and nonempty static selection to read.
+        /// Global buffer owner and non-empty static selection to read.
         source: (ValueId, ArrayReferenceTransform),
 
         /// Shared buffer owner and static selection with the same byte count as the source.
@@ -601,7 +601,7 @@ impl CtaSynchronization {
 
     /// Replays two CTAs with matching participant counts and storage types. Each CTA owns independent local storage
     /// and resources. Each cluster barrier follows a local barrier in every thread and requires both CTAs to complete
-    /// their own outstanding work. Cluster loads divide a rank-2 tensor memory allocation into equal nonempty sets
+    /// their own outstanding work. Cluster loads divide a rank-2 tensor memory allocation into equal non-empty sets
     /// of rows. Each CTA reads only its own rows. An elected issue reserves both blocks' operands as soon as
     /// the cluster barrier completes, before the peer can advance to its next instruction.
     ///
@@ -918,7 +918,7 @@ impl CtaSynchronization {
                     return Err(SynchronizationError::TensorMemory {
                         value: *token,
                         instruction,
-                        reason: "copy requires matching nonempty logical byte counts",
+                        reason: "copy requires matching non-empty logical byte counts",
                     });
                 }
                 accesses.push(source);
@@ -963,7 +963,7 @@ impl CtaSynchronization {
                     return Err(SynchronizationError::TransactionBarrier {
                         barrier: *barrier,
                         instruction,
-                        reason: "requires matching nonempty transfer selections",
+                        reason: "requires matching non-empty transfer selections",
                     });
                 }
                 accesses = vec![source, destination];
@@ -982,7 +982,7 @@ impl CtaSynchronization {
                 if source.ranges.len() != 1 || destination.ranges.len() != 1 {
                     return Err(SynchronizationError::ClusterCopy {
                         instruction,
-                        reason: "requires nonempty contiguous source and destination selections",
+                        reason: "requires non-empty contiguous source and destination selections",
                     });
                 }
 
@@ -2157,7 +2157,7 @@ impl<'o> CtaState<'o> {
                     continue;
                 };
 
-                let reason = "deadlocks on nonuniform collective participation";
+                let reason = "deadlocks on non-uniform collective participation";
 
                 if let Some((value, _)) = event.tensor_collective() {
                     return Err(SynchronizationError::TensorMemory { value, instruction: *instruction, reason });
@@ -2350,7 +2350,7 @@ impl<'o> CtaState<'o> {
                 _ => event.tensor_collective().map(|(value, _)| SynchronizationError::TensorMemory {
                     value,
                     instruction,
-                    reason: "deadlocks on nonuniform collective participation",
+                    reason: "deadlocks on non-uniform collective participation",
                 }),
             }
         })
@@ -2929,7 +2929,7 @@ mod tests {
             synchronization.record(0, instruction(2), event),
             Err(SynchronizationError::ClusterCopy {
                 instruction: instruction(2),
-                reason: "requires nonempty contiguous source and destination selections",
+                reason: "requires non-empty contiguous source and destination selections",
             }),
         );
         let mismatch = SynchronizationEvent::DistributedCopy {
@@ -2974,7 +2974,7 @@ mod tests {
                 Err(SynchronizationError::TransactionBarrier {
                     barrier: value(2),
                     instruction: instruction(0),
-                    reason: "requires matching nonempty transfer selections",
+                    reason: "requires matching non-empty transfer selections",
                 }),
             );
         }
@@ -3903,7 +3903,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cta_synchronization_simulate_wgmma_nonuniform_and_unfinished_groups() {
+    fn test_cta_synchronization_simulate_wgmma_non_uniform_and_unfinished_groups() {
         let mut synchronization = matrix_plan();
         for thread in 0..127 {
             synchronization
@@ -3914,7 +3914,7 @@ mod tests {
             synchronization.simulate(),
             Err(SynchronizationError::Wgmma {
                 instruction: instruction(4),
-                reason: "deadlocks on nonuniform collective participation",
+                reason: "deadlocks on non-uniform collective participation",
             }),
         );
 
@@ -4261,7 +4261,7 @@ mod tests {
             Err(SynchronizationError::TensorMemory {
                 value: value(2),
                 instruction: instruction(0),
-                reason: "deadlocks on nonuniform collective participation",
+                reason: "deadlocks on non-uniform collective participation",
             }),
         );
     }
@@ -4928,7 +4928,7 @@ mod tests {
             Err(SynchronizationError::TensorMemory {
                 value: value(2),
                 instruction: instruction(8),
-                reason: "deadlocks on nonuniform collective participation",
+                reason: "deadlocks on non-uniform collective participation",
             }),
         );
 

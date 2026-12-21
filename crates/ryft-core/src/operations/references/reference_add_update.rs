@@ -1496,7 +1496,7 @@ mod tests {
             Err(ProgramError::Type(_)),
         ));
 
-        // A request with a nonempty transform path expects its dynamic bindings after the root and the update.
+        // A request with a non-empty transform path expects its dynamic bindings after the root and the update.
         let viewed = TestIrReferenceAddUpdateOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
             axis: 0,
             index: ArrayReferenceTransformIndex::Dynamic,

@@ -93,9 +93,9 @@ impl<P: Parameter, S: Parameterized<P>, I: Parameterized<P>> LbfgsState<P, S, I>
 /// ```
 ///
 /// On the first step, both differences are zero and `γ₁ = 1 / max(1, ‖g₁‖)`. Later, [`ScaleByLbfgs`] skips unusable
-/// pairs, including those with nonpositive curvature. It uses the newest retained pair for `γₜ`, or `1` if none remain.
-/// Use [`Self::with_memory_size`] to change `M` or [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1`
-/// throughout.
+/// pairs, including those with non-positive curvature. It uses the newest retained pair for `γₜ`, or `1` if none
+/// remain. Use [`Self::with_memory_size`] to change `M` or [`Self::with_scale_initial_preconditioner`] to use
+/// `γₜ = 1` throughout.
 ///
 /// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`. The default
 /// rate is constant at `1`. The line search chooses `αₜ` along `−ηₜ · p`, giving `θₜ = θₜ₋₁ + uₜ`. The schedule and

@@ -172,7 +172,7 @@ impl PeerStaging {
                 .iter()
                 .any(|axis| axis.execution() != GridExecution::Parallel || axis.extent().value() == Some(0))
         {
-            return Err(TypeError::invalid("peer staging requires an explicit grid of nonempty parallel axes").into());
+            return Err(TypeError::invalid("peer staging requires an explicit grid of non-empty parallel axes").into());
         }
 
         let input = &operation.parameters()[parameter];
@@ -370,7 +370,7 @@ impl PeerKernel {
     /// Returns [`KernelError::Type`] for an empty mapping, duplicate bindings, a peer input without a matching
     /// read-only local source or a peer output with any access other than a write. The grid must be static, parameters
     /// must be dense row-major device arrays and the call cannot take prefetched scalars or update inputs. A sum or
-    /// multicast output requires a nonempty, unsharded `I32` or `U32` array that fits in host storage and cannot be
+    /// multicast output requires a non-empty, unsharded `I32` or `U32` array that fits in host storage and cannot be
     /// combined with another binding. A multicast shard must also meet the requirements of
     /// [gathering](Self::gathered_type) along its first axis. A gather cannot be combined with another gather or staged
     /// peer inputs. Chunked copies must meet the grid, window, chunk and combined storage requirements of
@@ -512,7 +512,7 @@ impl PeerKernel {
                         let position = local.binary_search_by_key(&source, |pair| pair.0).unwrap();
                         let bytes = local[position].1;
                         if !matches!(shard.data_type(), DataType::I32 | DataType::U32) || bytes == 0 {
-                            return Err(TypeError::invalid("peer sum requires a nonempty `I32` or `U32` array").into());
+                            return Err(TypeError::invalid("peer sum requires a non-empty `I32` or `U32` array").into());
                         }
                         if bytes > isize::MAX as usize {
                             return Err(TypeError::invalid("peer sum storage exceeds the host array limit").into());
@@ -566,7 +566,7 @@ impl PeerKernel {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Type`] if the source is not a static, nonempty, unsharded, dense row-major device array
+    /// Returns [`KernelError::Type`] if the source is not a static, non-empty, unsharded, dense row-major device array
     /// of positive rank with physical elements, or the gathered array exceeds the host storage limit. Propagates
     /// [`ArrayAddressing::new`] errors for unrepresentable storage as [`KernelError::Program`].
     #[inline]
@@ -836,7 +836,7 @@ impl PeerKernel {
 
         let mut dimensions =
             source.static_dimensions().filter(|shape| !shape.is_empty() && !shape.contains(&0)).ok_or_else(|| {
-                TypeError::invalid(format!("{binding} requires a static nonempty array of positive rank"))
+                TypeError::invalid(format!("{binding} requires a static non-empty array of positive rank"))
             })?;
         dimensions[0] = dimensions[0]
             .checked_mul(ranks)
@@ -1093,7 +1093,7 @@ mod tests {
             assert_eq!(
                 PeerKernel::new(definition, vec![staged]).unwrap_err(),
                 KernelError::Type(TypeError::invalid(
-                    "peer staging requires an explicit grid of nonempty parallel axes",
+                    "peer staging requires an explicit grid of non-empty parallel axes",
                 )),
             );
         }
@@ -1267,7 +1267,7 @@ mod tests {
     fn test_peer_kernel_new_summed_input() {
         let vector = ArrayType::new_static(DataType::U32, [2]);
         let binding = SummedInput { parameter: 1, source: 0 };
-        let invalid = "peer sum requires a nonempty `I32` or `U32` array";
+        let invalid = "peer sum requires a non-empty `I32` or `U32` array";
         for (source, message) in [
             (vector.clone().with_data_type(DataType::F32), invalid),
             (vector.clone().with_data_type(DataType::U16), invalid),
@@ -1304,10 +1304,10 @@ mod tests {
         let binding = MulticastOutput { parameter: 1 };
         for (shard, message) in [
             (ArrayType::new_static(DataType::F32, [4]), "a multicast output requires `I32` or `U32`"),
-            (ArrayType::scalar(DataType::U32), "multicast output requires a static nonempty array of positive rank"),
+            (ArrayType::scalar(DataType::U32), "multicast output requires a static non-empty array of positive rank"),
             (
                 ArrayType::new_static(DataType::I32, [0]),
-                "multicast output requires a static nonempty array of positive rank",
+                "multicast output requires a static non-empty array of positive rank",
             ),
             (
                 ArrayType::new_static(DataType::U32, [isize::MAX as usize / (2 * size_of::<u32>()) + 1]),
@@ -1408,7 +1408,7 @@ mod tests {
             assert_eq!(
                 PeerKernel::gathered_type(&source),
                 Err(KernelError::Type(TypeError::invalid(
-                    "peer gather requires a static nonempty array of positive rank",
+                    "peer gather requires a static non-empty array of positive rank",
                 ))),
             );
         }

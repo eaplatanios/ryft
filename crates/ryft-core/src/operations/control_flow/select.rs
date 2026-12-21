@@ -232,8 +232,8 @@ impl Operation for SelectOperation<DataType> {
         }
 
         // The Boolean condition is a mask rather than a value, so only the two branch data types are promoted.
-        input_types[1].broadcast(&input_types[2]).map(|output| vec![output]).map_err(|_| {
-            TypeError::invalid(format!("`{SELECT_OPERATION_NAME}` input types are not broadcast-compatible"))
+        input_types[1].broadcast(&input_types[2]).map(|output| vec![output]).map_err(|error| {
+            TypeError::invalid(format!("`{SELECT_OPERATION_NAME}` input types are not broadcast-compatible; {error}"))
         })
     }
 }
@@ -651,7 +651,8 @@ mod tests {
                 },
                 {
                     input_types = [DataType::Boolean, DataType::F8E3M4, DataType::F32],
-                    error = "`select` input types are not broadcast-compatible",
+                    error = "`select` input types are not broadcast-compatible; failed to broadcast \
+                             due to incompatible data types; cannot promote types `f8e3m4` and `f32` to a common type",
                 },
             ],
         );
@@ -696,7 +697,8 @@ mod tests {
                 },
                 {
                     input_types = [ArrayType::new_static(DataType::Boolean, [2]), branch.clone(), branch.clone()],
-                    error = "`select` input types are not broadcast-compatible",
+                    error = "`select` input types are not broadcast-compatible; \
+                             failed to broadcast shape `[3]` to shape `[2]`",
                 },
                 {
                     input_types = [
@@ -704,7 +706,8 @@ mod tests {
                         ArrayType::new_static(DataType::F8E3M4, [3]),
                         ArrayType::new_static(DataType::F32, [3]),
                     ],
-                    error = "`select` input types are not broadcast-compatible",
+                    error = "`select` input types are not broadcast-compatible; failed to broadcast \
+                             due to incompatible data types; cannot promote types `f32` and `f8e3m4` to a common type",
                 },
             ],
         );

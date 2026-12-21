@@ -91,7 +91,7 @@ impl Repository {
 
     /// The public URL of the deployed guide, which ends at the site prefix. A reference that is read away from the
     /// site, such as the downloaded one, links back to it.
-    pub(crate) const SITE_URL: &str = "https://eaplatanios.github.io/ryft/";
+    pub(crate) const SITE_URL: &str = "https://platanios.ai/ryft/";
 
     /// Creates a [`Repository`] rooted at `root`.
     pub(crate) fn new(root: PathBuf) -> Self {

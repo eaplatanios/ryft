@@ -58,11 +58,11 @@ impl<'o> Pending<'o> {
 
     /// Resolve the old policy's call even when a replacement has already been published. Cancellation waits for
     /// completion without reading the attention output or exposing the reserved pages.
-    fn finish(self, generation: u64, cancelled: bool) -> Option<Completed<'o>> {
+    fn finish(self, generation: u64, canceled: bool) -> Option<Completed<'o>> {
         match self {
             Self::Whole(call) => {
                 assert_eq!(call.generation(), generation);
-                if cancelled {
+                if canceled {
                     call.discard().unwrap();
                     return None;
                 }
@@ -71,7 +71,7 @@ impl<'o> Pending<'o> {
             }
             Self::Paged(call) => {
                 assert_eq!(call.generation(), generation);
-                if cancelled {
+                if canceled {
                     call.discard().unwrap();
                     return None;
                 }
@@ -80,7 +80,7 @@ impl<'o> Pending<'o> {
                 Some(Completed { values, update: Some(update), attention: None })
             }
             Self::Readback(call) => {
-                assert!(!cancelled);
+                assert!(!canceled);
                 assert_eq!(call.generation(), generation);
                 let ((values, attention), update) = call.r#await().unwrap();
                 Some(Completed { values, update: Some(update), attention: Some(attention.into_buffer().unwrap()) })
@@ -461,7 +461,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
             let accesses = accesses(sample, mask, &generations);
             let call = pool.submit(selected, &accesses, inputs, |(program, _), inputs| program.submit(inputs)).unwrap();
 
-            if transfer == Transfer::Readback && !frame.cancelled() {
+            if transfer == Transfer::Readback && !frame.canceled() {
                 let destination = buffers.as_mut().unwrap().output.take().unwrap();
                 Pending::Readback(call.then(|values| readback(values, destination)))
             } else {
@@ -485,7 +485,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
             assert!(catalog.select(&warm.contract, request).is_err());
         }
 
-        let completed = pending.finish(generation as u64, frame.cancelled());
+        let completed = pending.finish(generation as u64, frame.canceled());
 
         let ready = Instant::now();
         if replacing {

@@ -319,7 +319,7 @@ impl<'o> ShardPlan<'o> {
 
                 eligible.sort_unstable_by_key(|&owner| (assigned[owner], owner));
 
-                // The first nonsingleton axis makes each piece contiguous in the original device buffer, even for
+                // The first non-singleton axis makes each piece contiguous in the original device buffer, even for
                 // column shards that require strided writes to the final file.
                 let bytes = width * replica.slice.iter().map(Range::len).product::<usize>();
                 let axis = replica.slice.iter().position(|range| range.len() > 1);
@@ -1037,7 +1037,7 @@ mod tests {
 
     use super::*;
 
-    /// Selects two nonconsecutive process indices so dense participant positions differ from global process IDs.
+    /// Selects two non-consecutive process indices so dense participant positions differ from global process IDs.
     fn participants(index: usize, barrier: &Arc<LocalProcessBarrier>) -> MultiprocessingOptions {
         MultiprocessingOptions::new(index, 4)
             .unwrap()

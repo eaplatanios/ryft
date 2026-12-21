@@ -139,7 +139,6 @@ impl XlaArrayHandler {
     /// Return [`None`] to let XLA use the type's sharding or replicate an unsharded array. A selected sharding must
     /// match any sharding in the type after [removing auto axes](Sharding::without_auto_axes) from the selection.
     /// A conflict fails the restore.
-    #[inline]
     pub fn with_shardings<F>(mut self, shardings: F) -> Self
     where
         F: 'static + Send + Sync + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>,
@@ -204,7 +203,6 @@ impl XlaArrayHandler {
     /// size. The same conversion under a 24-byte shared budget transfers at most two elements, since each needs eight
     /// bytes of input and four bytes of output. Smaller chunks still leave device buffers shared until the worker
     /// releases its clone.
-    #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: usize) -> Self {
         self.chunk_byte_size = chunk_byte_size;
         self
@@ -213,7 +211,6 @@ impl XlaArrayHandler {
     /// Lets participating processes split the work of saving a replicated tile of at least `replica_split_threshold`
     /// bytes. With `Some(0)`, even a tile with two elements can have two writers. With [`None`] (the default), one
     /// process downloads the whole tile. Each byte still has exactly one writer.
-    #[inline]
     pub fn with_replica_split_threshold(mut self, replica_split_threshold: Option<usize>) -> Self {
         self.replica_split_threshold = replica_split_threshold;
         self
@@ -224,7 +221,6 @@ impl XlaArrayHandler {
     /// Pinning can avoid a copy through a runtime buffer. A save reuses the same allocation for successive chunks of a
     /// tile. If the device cannot register the allocation for direct memory access, the transfer uses ordinary host
     /// memory. Pinning leaves the [memory limits](MemoryLimits) unchanged.
-    #[inline]
     pub fn with_pinned_staging(mut self, pinned_staging: bool) -> Self {
         self.pinned_staging = pinned_staging;
         self

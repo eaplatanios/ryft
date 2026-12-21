@@ -846,11 +846,11 @@ mod tests {
             Ok(builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?)
         };
         let empty = program(0)?;
-        let nonempty = program(1)?;
+        let non_empty = program(1)?;
         assert_eq!(empty.effects().classes(), EffectClasses::NONE);
-        assert_eq!(nonempty.effects().classes(), EffectClasses::NONE);
+        assert_eq!(non_empty.effects().classes(), EffectClasses::NONE);
         assert_eq!(lowered_effect_classes(&empty)?, EffectClasses::NONE);
-        assert_eq!(lowered_effect_classes(&nonempty)?, EffectClasses::single(EffectClass::OrderedAssertion));
+        assert_eq!(lowered_effect_classes(&non_empty)?, EffectClasses::single(EffectClass::OrderedAssertion));
         Ok(())
     }
 

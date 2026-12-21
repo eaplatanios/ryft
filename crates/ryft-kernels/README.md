@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-kernels"><img
+    src="https://img.shields.io/crates/v/ryft-kernels.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-kernels"><img
+    src="https://docs.rs/ryft-kernels/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the same
 kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler][compiler] such as
@@ -25,6 +36,8 @@ following sections:
 - [Overlap requests](#overlapping-independent-requests) or [share work across devices](#communicating-across-devices).
 - [Specialize a grid](#specializing-a-grid) or [pipeline a loop](#loops-and-pipelines).
 - [Extend or debug a kernel](#extending-and-debugging-kernels) or browse [more examples](#further-examples).
+
+For a step-by-step introduction, read [The Kernel Language][guide-kernel-language] in the [Ryft guide][guide].
 
 ## Example
 
@@ -1250,6 +1263,8 @@ independent calculation after the launch completes.
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
+[guide]: https://platanios.ai/ryft/
+[guide-kernel-language]: https://platanios.ai/ryft/kernels/kernel-language.html
 [helper]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper

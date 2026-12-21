@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(state.weight_sum(), &Array::scalar(0f64).unwrap());
         assert_eq!(state.beta_1(), &Array::scalar(0.9f64).unwrap());
 
-        // A narrow parameter still needs a nonzero divisor when the shared coefficient is wide.
+        // A narrow parameter still needs a non-zero divisor when the shared coefficient is wide.
         let optimizer = ScheduleFree::sgd(1.0).with_beta_1(1e-50).unwrap();
         assert_eq!(optimizer.initialize(&parameters.1).unwrap().beta_1(), &Array::scalar(1e-50f64).unwrap());
         assert!(matches!(

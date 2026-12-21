@@ -30,7 +30,7 @@
 //! Dot products accumulate in `F32`. The arithmetic lowering checks both input precision and the requested algorithm.
 //! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
 //! the result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
-//! element to a nonzero value (e.g., `exp(0)`). An `F32` argmax reduces values paired with `I32` indices. It selects
+//! element to a non-zero value (e.g., `exp(0)`). An `F32` argmax reduces values paired with `I32` indices. It selects
 //! the first NaN, or the first maximum when there are no NaNs.
 //!
 //! A private scratch window proved by [`VerifiedKernel::private_scratch`] lives in a local SSA value. A whole write
@@ -400,7 +400,7 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, tt::splat(value, self.r#type(data_type, shape)?, self.location)?)
     }
 
-    /// Emits exact uniform literal storage, rejecting nonuniform payloads before expansion.
+    /// Emits exact uniform literal storage, rejecting non-uniform payloads before expansion.
     fn constant(&mut self, block: &mut DetachedBlock<'c, 't>, value: &Array) -> Result<Native<'c, 't>, Error> {
         let r#type = value.r#type();
         let shape = shape(&r#type)?;
@@ -426,7 +426,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if bytes.chunks_exact(size).any(|chunk| chunk != &bytes[..size]) {
             return Err(Error::Unsupported {
                 operation: "constant",
-                reason: "nonuniform array constants are not yet supported".into(),
+                reason: "non-uniform array constants are not yet supported".into(),
             });
         }
 
@@ -1851,7 +1851,7 @@ mod tests {
 
     /// Rounds each exponential to `F32` before accumulation in `F64`.
     #[kernel(crate = "ryft_kernels")]
-    fn nonpositive_exp_sum(
+    fn non_positive_exp_sum(
         #[input(data_type = F32, rank = 1)] input: &Array,
         #[output(data_type = F32, shape = [])] output: &mut Array,
     ) {
@@ -2391,10 +2391,10 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_nonpositive_exp_sum() {
+    fn test_lower_non_positive_exp_sum() {
         let context = Context::new();
         let r#type = ArrayType::new_static(DataType::F32, [5]);
-        let definition = nonpositive_exp_sum::definition(&r#type).unwrap();
+        let definition = non_positive_exp_sum::definition(&r#type).unwrap();
         let lowered =
             lower(&context, &definition.verify().unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(lowered.parameter_types, vec![r#type, ArrayType::scalar(DataType::F32)]);
@@ -2440,7 +2440,7 @@ mod tests {
                 assert_eq!(expected, 1.0 + f32::EPSILON);
             }
             let input = Array::vector(values).unwrap();
-            assert_eq!(nonpositive_exp_sum(&input), Ok(Array::scalar(expected).unwrap()));
+            assert_eq!(non_positive_exp_sum(&input), Ok(Array::scalar(expected).unwrap()));
         }
     }
 
@@ -2552,7 +2552,7 @@ mod tests {
             scratch_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap().batched(2, &[Some(1), Some(1)], 10).unwrap(),
-            nonpositive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
+            non_positive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
         ] {
             // The native bridge rejects unresolved device functions, including any external math dependencies.

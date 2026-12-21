@@ -72,7 +72,7 @@ impl Nvfp4OuterScale {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidValue`] unless `amax` is finite and nonnegative and `denominator` is finite and
+    /// Returns [`CodecError::InvalidValue`] unless `amax` is finite and non-negative and `denominator` is finite and
     /// positive. The same error applies if the outer scale or the reciprocal of the encoder factor overflows.
     pub fn for_weights(amax: f32, denominator: f32) -> Result<Self, CodecError> {
         if !amax.is_finite() || amax < 0.0 {
@@ -136,7 +136,7 @@ impl Nvfp4OuterScale {
 /// # Errors
 ///
 /// Returns [`CodecError::InvalidLayout`] if the number of values is not a multiple of 16. Returns
-/// [`CodecError::InvalidValue`] if the outer scale is nonfinite or an element is NaN before or after scaling.
+/// [`CodecError::InvalidValue`] if the outer scale is non-finite or an element is NaN before or after scaling.
 pub fn encode_nvfp4(
     values: &[f32],
     outer_scale: Nvfp4OuterScale,
@@ -219,8 +219,8 @@ pub fn encode_nvfp4(
 /// # Errors
 ///
 /// Returns [`CodecError::InvalidLayout`] unless each scale has exactly eight packed bytes.
-/// [`CodecError::InvalidEncoding`] indicates a nonfinite block scale or one with the sign bit set, including negative
-/// zero. [`CodecError::InvalidValue`] indicates a negative or nonfinite outer scale. Both signs of zero are valid for
+/// [`CodecError::InvalidEncoding`] indicates a non-finite block scale or one with the sign bit set, including negative
+/// zero. [`CodecError::InvalidValue`] indicates a negative or non-finite outer scale. Both signs of zero are valid for
 /// the outer scale.
 pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Result<Vec<f32>, CodecError> {
     if block_scales.len().checked_mul(NVFP4_BLOCK_SIZE / 2) != Some(packed.len()) {

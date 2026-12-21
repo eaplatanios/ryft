@@ -72,8 +72,12 @@ impl std::ops::Sub for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn sub(self, right: DimensionValue) -> Self::Output {
-        Sub::sub(&self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Sub::sub(&self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -81,8 +85,12 @@ impl std::ops::Sub<&DimensionValue> for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn sub(self, right: &DimensionValue) -> Self::Output {
-        Sub::sub(&self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Sub::sub(&self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -90,8 +98,12 @@ impl std::ops::Sub<DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn sub(self, right: DimensionValue) -> Self::Output {
-        Sub::sub(self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Sub::sub(self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -99,8 +111,12 @@ impl std::ops::Sub<&DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn sub(self, right: &DimensionValue) -> Self::Output {
-        Sub::sub(self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Sub::sub(self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 

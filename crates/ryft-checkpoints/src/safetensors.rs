@@ -687,7 +687,7 @@ impl ArrayFormat for SafetensorsFormat {
 /// payload bytes only. An oversized array can share its file only with empty arrays. The primary writes the index after
 /// all files finish. Use a fresh destination, as for other [formats](ArrayFormat).
 ///
-/// [`ArrayFormat::write_from_checkpoint`] assigns nonempty arrays to participants in round-robin order. XLA instead
+/// [`ArrayFormat::write_from_checkpoint`] assigns non-empty arrays to participants in round-robin order. XLA instead
 /// streams an array from its owner whenever that writer can provide the bytes in order. It stages the remaining arrays
 /// as temporary tiles and divides their assembly among the participants. Grouping arrays by writer can change their
 /// file order. Load by name using any instance of this format.

@@ -392,7 +392,6 @@ impl PersistedCheckpointMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
     /// cannot be decoded as checkpoint metadata.
-    #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME))
     }
@@ -404,7 +403,6 @@ impl PersistedCheckpointMetadata {
     ///
     /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
     /// written.
-    #[inline]
     pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         write_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME), self)
     }
@@ -570,7 +568,6 @@ impl ParameterizedMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
     /// cannot be decoded as parameter metadata, including an unrecognized [`DataType`] variant.
-    #[inline]
     pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME))
     }
@@ -582,7 +579,6 @@ impl ParameterizedMetadata {
     ///
     /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
     /// written.
-    #[inline]
     pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         write_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME), self)
     }

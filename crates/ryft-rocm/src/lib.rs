@@ -5,6 +5,9 @@
 
 //! Loading and launching AMD HSA code objects on HIP.
 //!
+//! For a step-by-step introduction, read [Using Kernels in Programs][guide-using-kernels-in-programs] in the
+//! [Ryft guide][guide].
+//!
 //! A compiler supplies a trusted image and its [`RocmKernelLaunchDimensions`]. Construct a [`RocmKernelArtifact`] to
 //! check the image format and pointer ABI. For each invocation, borrow a [`RocmStream`] and the ordered
 //! [`RocmDevicePointer`] arguments from the embedding runtime and pass that [`RocmKernelLaunch`] to
@@ -17,6 +20,9 @@
 //!
 //! The optional `xla` feature adds custom calls and a session runtime in the `xla` module. The `rocm-10` feature
 //! includes `xla` and selects the ROCm PJRT plugin. The default build is independent of PJRT and XLA.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-using-kernels-in-programs]: https://platanios.ai/ryft/kernels/using-kernels-in-programs.html
 
 use std::sync::Mutex;
 

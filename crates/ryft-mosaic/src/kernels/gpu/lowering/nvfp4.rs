@@ -161,7 +161,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let byte = self.load(&mut body, metadata, index)?;
 
         // `GpuOperation::Nvfp4Sparse` places the first pair in bits 0–1 and the second in bits 2–3. Compare the
-        // entire byte to reject nonzero upper bits before packing two selectors into one byte.
+        // entire byte to reject non-zero upper bits before packing two selectors into one byte.
         let mut invalid = None;
         for code in [0x4, 0x8, 0x9, 0xc, 0xd, 0xe] {
             let code = self.integer(&mut body, 8, code)?;

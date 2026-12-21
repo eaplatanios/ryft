@@ -425,9 +425,9 @@ impl_differentiable_operation! {
     {
         |operation, context, _driver, inputs| {
             // Sums and means are linear, so the tangent is the same reduction of the input tangent. Every other kind is
-            // nonlinear and has no differentiation rule (as for `pmax` and `pmin` in JAX). However, every JVP is linear
-            // in its tangent, so a structural zero tangent stays a structural zero for every kind, with its type
-            // following type inference because a mesh reduction changes the manual variation.
+            // non-linear and has no differentiation rule (as for `pmax` and `pmin` in JAX). However, every JVP is
+            // linear in its tangent, so a structural zero tangent stays a structural zero for every kind, with its
+            // type following type inference because a mesh reduction changes the manual variation.
             check_count!("input", inputs, 1, ProgramError);
             let linear = matches!(operation.kind, ReductionKind::Sum | ReductionKind::Mean);
             if !linear && matches!(inputs[0].tangent(), MaybeZero::Value(_)) {
@@ -1949,7 +1949,7 @@ mod tests {
             },
         );
 
-        // Every other kind is nonlinear and has no differentiation rule, although a structural zero tangent still
+        // Every other kind is non-linear and has no differentiation rule, although a structural zero tangent still
         // stays a structural zero, because every JVP is linear in its tangent.
         for (kind, expected) in [
             (
@@ -2134,7 +2134,7 @@ mod tests {
         assert!(transposition.take_cotangents(&accumulators).unwrap()[0].is_zero());
         assert!(context.builder().borrow().instructions().is_empty());
 
-        // A maximum is nonlinear and cannot be transposed.
+        // A maximum is non-linear and cannot be transposed.
         let accumulators = transposition.cotangent_accumulators(&inputs, &[]).unwrap();
         assert!(matches!(
             ParallelReduceOperation::new(ReductionKind::Max, "i".to_string()).transpose(

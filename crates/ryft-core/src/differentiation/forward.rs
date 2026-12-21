@@ -54,7 +54,7 @@ pub struct DifferentiationDual<V: Typed> {
 
 impl<V: Value<Type: DifferentiableType>> DifferentiationDual<V> {
     /// Creates a new [`DifferentiationDual`], canonicalizing its tangent representation from the primal's tangent type.
-    /// A live tangent remains live when the primal has a nontrivial tangent space, while structural zeros and all
+    /// A live tangent remains live when the primal has a non-trivial tangent space, while structural zeros and all
     /// tangents of primals with a zero tangent space use a [`MaybeZero::Zero`] carrying the canonical tangent type.
     ///
     /// # Errors
@@ -202,7 +202,7 @@ fn can_materialize_zero_tangent_from_type<T: Type>(primal_type: &T, tangent_type
         && !tangent_type.identities().any(|(position, _)| position == TypeIdentityPosition::Reference)
 }
 
-/// Linearization of a [`Program`] computing `y = f(x)`, split into a nonlinear primal sub-program and a linear tangent
+/// Linearization of a [`Program`] computing `y = f(x)`, split into a non-linear primal sub-program and a linear tangent
 /// sub-program that communicate through a residual environment. This is the result of the program linearization
 /// transform (i.e., [`Program::linearize`]). Direct linearization differentiates the source program while partially
 /// evaluating the differentiated values, producing these two communicating programs without first constructing a
@@ -277,7 +277,7 @@ fn can_materialize_zero_tangent_from_type<T: Type>(primal_type: &T, tangent_type
 /// linearization point; this [`Linearization`] itself does not.
 #[derive(Clone, Debug)]
 pub struct Linearization<V: Value, O: Operation<Type = V::Type>> {
-    /// Nonlinear primal sub-program `x ↦ (y, r)`. It takes the primal inputs `x` and produces the primal outputs
+    /// Non-linear primal sub-program `x ↦ (y, r)`. It takes the primal inputs `x` and produces the primal outputs
     /// `y = f(x)` followed by the residuals `r`, its trailing [`residual_count`](Self::residual_count) outputs, which
     /// form the residual environment consumed by the tangent sub-program. Shared ownership preserves the cached
     /// program identity when a linearization is cloned or its programs are attached as callees.
@@ -478,7 +478,7 @@ impl<V: Value, O: Operation<Type = V::Type>> Linearization<V, O> {
         Ok(Self { primal: Arc::new(primal), tangent: Arc::new(tangent), residual_count, tangent_output_slots })
     }
 
-    /// Returns the nonlinear primal sub-program `x ↦ (y, r)`. It takes the primal inputs `x` and produces the primal
+    /// Returns the non-linear primal sub-program `x ↦ (y, r)`. It takes the primal inputs `x` and produces the primal
     /// outputs `y = f(x)` followed by the residuals `r` (i.e., the intermediate values of the derivative computation
     /// that depend only on `x`) whose trailing [`residual_count`](Self::residual_count) outputs form the residual
     /// environment consumed by the [`tangent`](Self::tangent) sub-program. Callers executing it must satisfy the
@@ -3200,7 +3200,7 @@ where
     /// [`PartialEvaluationContext`] whose known-side parent is a fresh [`TracingContext`]. This context composition
     /// handles each source instruction once while simultaneously separating its two halves: primal-only work stages
     /// into the primal trace, and tangent-dependent work stages into the residual tangent program. An instruction
-    /// normally dispatches its forward mode rule once; the established nonempty all-structural-zero fast path instead
+    /// normally dispatches its forward mode rule once; the established non-empty all-structural-zero fast path instead
     /// binds only its primal operation and propagates typed structural zeros.
     ///
     /// The resulting [`Linearization`] has the boundary `x -> (y, r)` and `(live(dx), r) -> live(dy)`. Every source
@@ -3211,7 +3211,7 @@ where
     /// tangent program's trailing input order. Zero differential outputs remain structural and are omitted from the
     /// tangent program. A tangent that folds to a known value is rejected as a well-formed linear tangent map must
     /// represent an input-independent zero as [`MaybeZero::Zero`], while accepting an arbitrary known value would
-    /// silently mask a nonlinear rule.
+    /// silently mask a non-linear rule.
     ///
     /// Rules bind effects to their primal or tangent destination. Primal effects execute once at the linearization
     /// point, while tangent effects execute on each tangent invocation even when their inputs are entirely known.
@@ -3530,7 +3530,7 @@ pub trait ForwardModeDifferentiate: Context<Type: DifferentiableType> {
         inner(self, &mut |input, capture| function.take().unwrap()(input, capture), primal, tangent, capture)
     }
 
-    /// Linearizes `function` at `primal`, treating `capture` as known nondifferentiated runtime inputs and returning
+    /// Linearizes `function` at `primal`, treating `capture` as known non-differentiated runtime inputs and returning
     /// the primal output and a reusable [`Pushforward`], with this [`Context`] executing or staging primal-side work.
     /// Refer to the documentation of [`DifferentiationBuilder::linearize`](crate::DifferentiationBuilder::linearize)
     /// for the forward mode transform.
@@ -4534,7 +4534,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// Renders the complete cache nondeterminism diagnostic expected from a deliberately corrupted artifact.
+    /// Renders the complete cache non-determinism diagnostic expected from a deliberately corrupted artifact.
     #[cfg(debug_assertions)]
     fn transform_mismatch_message<T, O: Operation<Type = ArrayType>>(
         cached: &[&Program<Array, O, Vec<Array>, Vec<Array>>],
@@ -4558,7 +4558,7 @@ pub(crate) mod tests {
             instantiated_outputs: vec![true],
         };
         format!(
-            "nondeterministic transform rule detected for `{}` with arguments `{:?}`: re-derivation \
+            "non-deterministic transform rule detected for `{}` with arguments `{:?}`: re-derivation \
              produced a different artifact than the region cache retained, but region transforms must be deterministic \
              structural functions of their complete reachable contents and arguments\n\n\
              cached metadata: {}\nderived metadata: {}\n\n{}",
@@ -6786,7 +6786,7 @@ pub(crate) mod tests {
             builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
 
         // Publish an artifact that disagrees with what differentiating this region produces, which is exactly the
-        // state a nondeterministic `jvp` rule would leave behind: a retained derivative of a program the region does
+        // state a non-deterministic `jvp` rule would leave behind: a retained derivative of a program the region does
         // not compute.
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
@@ -7169,7 +7169,7 @@ pub(crate) mod tests {
             builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
 
         // Publish an artifact that disagrees with what linearizing this region produces, which is exactly the state a
-        // nondeterministic `jvp` rule would leave behind: a retained derivative of a program the region does not
+        // non-deterministic `jvp` rule would leave behind: a retained derivative of a program the region does not
         // compute.
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));

@@ -692,7 +692,7 @@ impl ScaleByMuon {
                     Some(gram) => schatten_norms(gram, gram_iterations)?,
                     None => (frobenius_norms(&scaled)?, None),
                 };
-                let reciprocals = self.normalization_reciprocals(&norms, &scales, minimum)?;
+                let reciprocals = self.normalization_reciprocals(norms, &scales, minimum)?;
 
                 if self.newton_schulz_steps > 0
                     && let Some(gram) = gram
@@ -723,10 +723,9 @@ impl ScaleByMuon {
                 // For `X = D Y` and `G = Y Yᵀ`, the squared row divisors of `Y` are `Σⱼ |Gᵢⱼ| Dⱼ / Dᵢ`. Divide all
                 // weights by twice the matrix size to keep the sum finite. The common factor cancels in the ratio.
                 let weights = Div::div(&scales, &scales.fill_like(bound)?)?;
-                let weighted = Mul::mul(&gram.abs()?, &weights.broadcast_like(&gram, &[0, 2])?)?;
-                let sums = weighted.reduce(&[2], ReductionKind::Sum)?;
+                let sums = matrix_products(&gram.abs()?, &weights)?;
                 let norms = Div::div(&safe_sqrt(&sums)?, &weights.sqrt()?)?;
-                let reciprocals = self.normalization_reciprocals(&norms, &scales, minimum_scale)?;
+                let reciprocals = self.normalization_reciprocals(norms, &scales, minimum_scale)?;
 
                 if self.newton_schulz_steps > 0 {
                     let scaled_gram = Mul::mul(&gram, &reciprocals.broadcast_like(&gram, &[0, 1])?)?;
@@ -745,22 +744,24 @@ impl ScaleByMuon {
     /// or row instead of once per element.
     fn normalization_reciprocals<P: OptimizerValue>(
         &self,
-        norms: &P,
+        norms: P,
         scales: &P,
         minimum_scale: f64,
     ) -> Result<P, OptimizerError> {
         let data_type = scales.r#type().data_type();
         let minimum = smallest_normal(data_type);
-        let epsilon = if self.epsilon > 0.0 && self.epsilon < minimum {
-            // Some backends flush subnormal stabilizers to zero. Divide a normal value by the scale first.
-            let epsilon = if data_type == DataType::F32 { f64::from(self.epsilon as f32) } else { self.epsilon };
-            let ratio = Div::div(&scales.fill_like(minimum)?, scales)?;
-            Mul::mul(&ratio, &scales.fill_like(epsilon / minimum)?)?
-        } else {
-            Div::div(&scales.fill_like(self.epsilon)?, scales)?
-        };
-
-        let mut denominators = Add::add(norms, &epsilon)?;
+        let mut denominators = norms;
+        if self.epsilon > 0.0 {
+            let epsilon = if self.epsilon < minimum {
+                // Some backends flush subnormal stabilizers to zero. Divide a normal value by the scale first.
+                let epsilon = if data_type == DataType::F32 { f64::from(self.epsilon as f32) } else { self.epsilon };
+                let ratio = Div::div(&scales.fill_like(minimum)?, scales)?;
+                Mul::mul(&ratio, &scales.fill_like(epsilon / minimum)?)?
+            } else {
+                Div::div(&scales.fill_like(self.epsilon)?, scales)?
+            };
+            denominators = Add::add(&denominators, &epsilon)?;
+        }
 
         // When `ε ≥ minimum_scale`, either `ε / scale` is one or the norm is at least one because a scaled entry has
         // magnitude one. Only smaller stabilizers need a floor to keep products of two reciprocals finite.
@@ -907,7 +908,7 @@ impl<P: Parameter, S: Parameterized<P>> ScaleByDimuonState<P, S> {
 /// NaNs, as in the reconstruction.
 ///
 /// Here `‖·‖` is the Frobenius norm and `r = min(m, n)` is the smaller matrix dimension. A zero conditioned matrix
-/// `L · Mₜ · R` produces a zero update. Every nonzero direction is normalized to have norm `√r · (r / 32)^p`. The
+/// `L · Mₜ · R` produces a zero update. Every non-zero direction is normalized to have norm `√r · (r / 32)^p`. The
 /// factor `(r / 32)^p` scales the norm relative to the reference rank 32. Pass [`None`] to
 /// [`Self::with_rank_scaling_exponent`] to keep only `√r`.
 ///
@@ -981,7 +982,7 @@ impl ScaleByDimuon {
     }
 
     /// Sets `p` in the factor `(r / 32)^p`, where `r` is the smaller matrix dimension. Pass [`None`] to leave each
-    /// nonzero direction with Frobenius norm `√r`.
+    /// non-zero direction with Frobenius norm `√r`.
     ///
     /// # Errors
     ///
@@ -1217,8 +1218,9 @@ fn polynomial_iteration<P: OptimizerValue>(
     Ok(Add::add(&Mul::mul(&a.broadcast_like(matrices, &[])?, matrices)?, &matrix_products(&polynomial, matrices)?)?)
 }
 
-/// Multiplies corresponding matrices in `left` of shape `[batch, rows, inner]` and `right` of shape
-/// `[batch, inner, columns]`. The result has shape `[batch, rows, columns]`.
+/// Multiplies each matrix in `left` by the corresponding vector or matrix in `right`. The left operand has shape
+/// `[batch, rows, inner]` and the right has shape `[batch, inner]` or `[batch, inner, columns]`. The result has shape
+/// `[batch, rows]` or `[batch, rows, columns]`, respectively.
 fn matrix_products<P: Dot>(left: &P, right: &P) -> Result<P, OptimizerError> {
     Ok(left.dot(right, &DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]))?)
 }
@@ -1715,7 +1717,7 @@ pub(crate) mod tests {
     #[test]
     fn test_scale_by_muon_update_shapes() {
         // The wide matrix `M = [[1, 2, 2], [2, 4, 4]] = √45 · u vᵀ` has unit vectors `u = (1, 2) / √5` and
-        // `v = (1, 2, 2) / 3`. Normalization maps its only nonzero singular value `√45` to `1`. If `p` denotes the
+        // `v = (1, 2, 2) / 3`. Normalization maps its only non-zero singular value `√45` to `1`. If `p` denotes the
         // iterated polynomial, the expected update is `p(1) · u vᵀ = p(1) · M / √45`.
         let muon = ScaleByMuon::new();
         let parameters = vec![Array::matrix(2, 3, vec![0.0f32; 6]).unwrap()];
@@ -1831,7 +1833,7 @@ pub(crate) mod tests {
                 })
                 .unwrap();
 
-            // The first matrix has one nonzero singular value `σ = ε = 1/4`. Each rule gives `x = σ / (σ + ε) = 1/2`.
+            // The first matrix has one non-zero singular value `σ = ε = 1/4`. Each rule gives `x = σ / (σ + ε) = 1/2`.
             // By symmetry each derivative is `(1 + 5x⁴) · ε / (σ + ε)² = 21/16`. At zero only `1 / ε` remains.
             assert_close(&value, &[1.0625]);
             assert_close(&derivative, &[1.3125, 1.3125, 1.3125, 1.3125, 4.0, 4.0, 4.0, 4.0]);
@@ -1843,7 +1845,7 @@ pub(crate) mod tests {
         let muon = ScaleByMuon::new()
             .with_beta(0.5)
             .unwrap()
-            .with_epsilon(3.0)
+            .with_epsilon(0.5)
             .unwrap()
             .with_nesterov(false)
             .with_newton_schulz_coefficients(NewtonSchulzCoefficients::standard(), 0)
@@ -1851,7 +1853,8 @@ pub(crate) mod tests {
         let parameter = Array::matrix(2, 2, vec![0.0f32; 4]).unwrap();
         let gradient = Array::matrix(2, 2, vec![1.0f32, 2.0, -1.0, 0.0]).unwrap();
 
-        // The Gram matrix has rows [5, −1] and [−1, 1]. Its square has squared Frobenius norm 752.
+        // The Gram matrix has rows [5, −1] and [−1, 1]. Its square has squared Frobenius norm 752. The AOL row scales
+        // are 2 and 1, so weighting the wrong axis would change the result.
         for (preconditioning, first, second) in [
             (MuonPreconditioning::Schatten { gram_iterations: 0 }, 6f64.sqrt(), 6f64.sqrt()),
             (MuonPreconditioning::Schatten { gram_iterations: 2 }, 752f64.powf(0.125), 752f64.powf(0.125)),
@@ -1860,14 +1863,14 @@ pub(crate) mod tests {
             let muon = muon.clone().with_preconditioning(preconditioning);
             let state = muon.initialize(&parameter).unwrap();
             let (update, _) = muon.update(&parameter, gradient.clone(), state).unwrap();
-            assert_close(&update, &[1.0 / (first + 3.0), 2.0 / (first + 3.0), -1.0 / (second + 3.0), 0.0]);
+            assert_close(&update, &[1.0 / (first + 0.5), 2.0 / (first + 0.5), -1.0 / (second + 0.5), 0.0]);
         }
     }
 
     #[test]
     fn test_scale_by_muon_update_extreme_magnitudes() {
-        // The first matrix would overflow if squared directly. The second has one nonzero singular value, so all
-        // Schatten norms agree. Its nonzero row also has the same AOL divisor.
+        // The first matrix would overflow if squared directly. The second has one non-zero singular value, so all
+        // Schatten norms agree. Its non-zero row also has the same AOL divisor.
         let muon = ScaleByMuon::new()
             .with_beta(0.0)
             .unwrap()
@@ -1892,7 +1895,7 @@ pub(crate) mod tests {
             let (updates, _) = muon.update(&parameters, gradients.clone(), state).unwrap();
             assert_close(&updates, &[0.5, 0.5, 0.5, 0.5, 0.2, 0.0, 0.0, 0.0]);
 
-            // The subnormal stabilizer `2⁻¹²⁷` is one sixteenth of the only nonzero entry. A smaller stabilizer can
+            // The subnormal stabilizer `2⁻¹²⁷` is one sixteenth of the only non-zero entry. A smaller stabilizer can
             // round to zero in `f32`. The second matrix must stay zero in every case.
             for (epsilon, expected) in [(0.0, 1.0), (f64::MIN_POSITIVE, 1.0), (2f64.powi(-127), 16.0 / 17.0)] {
                 let muon = muon.clone().with_epsilon(epsilon).unwrap();

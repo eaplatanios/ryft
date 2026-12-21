@@ -78,8 +78,12 @@ impl std::ops::Div for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn div(self, right: DimensionValue) -> Self::Output {
-        Div::div(&self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Div::div(&self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -87,8 +91,12 @@ impl std::ops::Div<&DimensionValue> for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn div(self, right: &DimensionValue) -> Self::Output {
-        Div::div(&self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Div::div(&self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -96,8 +104,12 @@ impl std::ops::Div<DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn div(self, right: DimensionValue) -> Self::Output {
-        Div::div(self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Div::div(self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -105,8 +117,12 @@ impl std::ops::Div<&DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn div(self, right: &DimensionValue) -> Self::Output {
-        Div::div(self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Div::div(self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 

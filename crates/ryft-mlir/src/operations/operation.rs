@@ -45,15 +45,13 @@ macro_rules! mlir_operation_builtin_attribute {
         /// can be found or if it is not of the appropriate type, then this function returns an [`Error`].
         fn $method_name<N: AsRef<str>>(&self, name: N) -> Result<$attribute_type, Error> {
             let name = name.as_ref();
-            self.attribute(name)?
-                .and_then(|attribute| attribute.cast::<$attribute_type>())
-                .ok_or_else(|| {
-                    Error::invalid_argument(format!(
-                        "missing or invalid `{}` attribute in `{}`",
-                        name,
-                        self.name().as_str().unwrap_or("<unknown>"),
-                    ))
-                })
+            self.attribute(name)?.and_then(|attribute| attribute.cast::<$attribute_type>()).ok_or_else(|| {
+                Error::invalid_argument(format!(
+                    "missing or invalid `{}` attribute in `{}`",
+                    name,
+                    self.name().as_str().unwrap_or("<unknown>"),
+                ))
+            })
         }
     };
 }

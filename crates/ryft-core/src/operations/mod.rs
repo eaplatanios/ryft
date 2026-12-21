@@ -391,8 +391,9 @@ pub trait ElementwiseOperation: Operation<Type = ArrayType> {
     /// reduction-state rules may normalize those states before calling this function and restore their output state.
     fn infer_elementwise_broadcast_type(&self, input_types: &[ArrayType]) -> Result<ArrayType, TypeError> {
         ArrayType::validate_matching_manual_variation(self.name(), input_types.iter())?;
-        ArrayType::broadcasted(input_types)
-            .map_err(|_| TypeError::invalid(format!("`{}` input types are not broadcast-compatible", self.name())))
+        ArrayType::broadcasted(input_types).map_err(|error| {
+            TypeError::invalid(format!("`{}` input types are not broadcast-compatible; {}", self.name(), error))
+        })
     }
 }
 
@@ -709,12 +710,10 @@ mod tests {
         impl Operation for TestElementwiseArrayOperation {
             type Type = ArrayType;
 
-            #[inline]
             fn name(&self) -> &'static str {
                 "elementwise_test"
             }
 
-            #[inline]
             fn infer_output_types(
                 &self,
                 input_types: &[ArrayType],
@@ -725,7 +724,6 @@ mod tests {
         }
 
         impl ElementwiseOperation for TestElementwiseArrayOperation {
-            #[inline]
             fn input_count(&self) -> usize {
                 self.input_count
             }
@@ -763,7 +761,10 @@ mod tests {
                 ],
                 &[],
             ),
-            Err(TypeError::invalid("`elementwise_test` input types are not broadcast-compatible".to_string())),
+            Err(TypeError::invalid(
+                "`elementwise_test` input types are not broadcast-compatible; failed to broadcast shape `[3]` to shape \
+                `[2]`",
+            )),
         );
 
         let operation = TestElementwiseArrayOperation { input_count: 3 };
@@ -858,7 +859,10 @@ mod tests {
                 ],
                 &[],
             ),
-            Err(TypeError::invalid("`elementwise_test` input types are not broadcast-compatible".to_string())),
+            Err(TypeError::invalid(
+                "`elementwise_test` input types are not broadcast-compatible; failed to broadcast shape `[2, 3]` to \
+                 shape `[dynamic, 3]`",
+            )),
         );
     }
 

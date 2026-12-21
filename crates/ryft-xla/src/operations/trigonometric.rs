@@ -153,7 +153,7 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
                 .as_ref();
 
             // A subnormal input has a zero exponent field. The smallest normal divisor keeps zero and subnormals in
-            // range. Leave nonfinite inputs at their original scale to retain the native operation's exceptional
+            // range. Leave non-finite inputs at their original scale to retain the native operation's exceptional
             // values.
             let mut splat = |value| -> Result<_, Error> {
                 let scalar = ArrayType::scalar(part_data_type).lower_f64_splat(value, block, location)?;
@@ -381,7 +381,7 @@ fn lower_complex_sine_or_cosine<'b, 'c: 'b, 't: 'c>(
     let cosh = block.append_operation(stable_hlo::multiply(sum, half, location)?)?.result(0)?.as_ref();
 
     // Near overflow the decaying exponential is negligible. Multiply the trigonometric factor by `exp(|b|/4)` four
-    // times. If that exponential overflows, the product overflows for every nonzero factor. Apply the half after the
+    // times. If that exponential overflows, the product overflows for every non-zero factor. Apply the half after the
     // first product to avoid premature underflow.
     let magnitude = block.append_operation(stable_hlo::abs(imaginary, location)?)?.result(0)?.as_ref();
     let large = ComparisonDirection::GreaterThan.lower_comparison(magnitude, threshold, block, location)?;

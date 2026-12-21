@@ -175,7 +175,7 @@ impl Array {
     /// positive one, and plain zero for the integer types and for the floating point types with a single zero. The
     /// summands of [`DataType::Boolean`] values combine with logical or (refer to [`Self::copy_to_host_bytes`]), so
     /// their identity is `false`. A data type without an additive identity (i.e., [`DataType::F8E8M0FNU`], whose every
-    /// encoding is a nonzero number) cannot be split into summands, so it is rejected before anything is uploaded
+    /// encoding is a non-zero number) cannot be split into summands, so it is rejected before anything is uploaded
     /// whenever a device away from coordinate zero would receive a non-empty shard. It is accepted when every
     /// unreduced axis has size one or when those shards are empty (e.g., for an array without elements), because no
     /// identity is written then. With kind [`UnreducedKind::Max`] or [`UnreducedKind::Min`], every device receives
@@ -347,7 +347,7 @@ impl Array {
     /// Creates an [`Array`] like [`Self::from_host_reader`], passing all the ranges of each upload to `read` together.
     /// This lets a reader combine ranges that are consecutive in storage even when they are strided in the array.
     ///
-    /// The reader receives the number of elements in the upload and an iterator of nonempty, increasing ranges of
+    /// The reader receives the number of elements in the upload and an iterator of non-empty, increasing ranges of
     /// global row-major element indices. It must return their native bytes concatenated in order. The iterator computes
     /// ranges on demand, so the number of rows in an upload does not determine its memory usage. Shards are visited in
     /// order of their first global element, with all chunks of one shard together. Processes that share several shards
@@ -1795,7 +1795,7 @@ pub(crate) fn partial_completion_rejection<
 /// Returns the encoding of one element of the additive identity of `data_type`, which a split of a host
 /// value into summands writes to the devices away from coordinate zero along the summed axes (refer to
 /// [`holds_unreduced_sum_identity`]), or [`None`] for a data type without one (i.e., [`DataType::F8E8M0FNU`], whose
-/// every encoding is a nonzero number, and the data types without values). The identity is negative zero for each
+/// every encoding is a non-zero number, and the data types without values). The identity is negative zero for each
 /// component of the floating point and complex types that have signed zeros, because adding positive zero would turn
 /// a negative zero into a positive one, and plain zero for the integer types and for the floating point types with a
 /// single zero. Sums of [`DataType::Boolean`] values combine with logical or, whose identity is `false`. Elements
@@ -3117,7 +3117,7 @@ mod tests {
         let values = values_to_bytes::<i64>(&[i64::MIN, i64::MAX]);
 
         // Verify physical placement and exact contents for every public memory variant. Exercise both scalar and
-        // nonscalar uploads because their host buffer paths use different stride handling.
+        // non-scalar uploads because their host buffer paths use different stride handling.
         for memory in [Memory::Device, Memory::Host { pinned: true }, Memory::Host { pinned: false }] {
             for shape in [Shape::new(vec![]), Shape::new(vec![Dimension::Static(2)])] {
                 let count = if shape.rank() == 0 { 1 } else { 2 };
@@ -3264,7 +3264,7 @@ mod tests {
             assert_eq!(array.copy_to_host_bytes().unwrap(), vec![1]);
         }
 
-        // Every encoding of `F8E8M0FNU` is a nonzero number, so it cannot be split into summands.
+        // Every encoding of `F8E8M0FNU` is a non-zero number, so it cannot be split into summands.
         let data_type = DataType::F8E8M0FNU;
         let message =
             format!("type `{data_type}` has no additive identity to split a value into summands along unreduced axes");
@@ -4119,7 +4119,7 @@ mod tests {
         };
 
         // A failed readback poisons every shard with the error that `poison` derives from it.
-        let array = upload(Err(PjrtError::cancelled("readback failed").into()));
+        let array = upload(Err(PjrtError::canceled("readback failed").into()));
         for error in shard_errors(&array) {
             assert!(matches!(error, PjrtError::Aborted { message, .. } if message == "upload failed: readback failed"));
         }
@@ -4358,7 +4358,7 @@ mod tests {
         // A source that fails releases its upload, which reports the error of the readback.
         let (manager, source) = pending_source();
         let failed = upload(source);
-        manager.set_error(0, PjrtError::cancelled("source failed")).unwrap();
+        manager.set_error(0, PjrtError::canceled("source failed")).unwrap();
         assert!(matches!(
             failed.block_until_ready(),
             Err(Error::Pjrt(PjrtError::Aborted { message, .. })) if message == "upload failed: source failed",
@@ -5721,7 +5721,7 @@ mod tests {
             workers.submit(sources, move || sender.send(index).unwrap()).unwrap();
         }
         assert_eq!(receiver.recv_timeout(WAIT_TIMEOUT), Ok(2));
-        failing_promise.set(Some(PjrtError::cancelled("source failed"))).unwrap();
+        failing_promise.set(Some(PjrtError::canceled("source failed"))).unwrap();
         assert_eq!(receiver.recv_timeout(WAIT_TIMEOUT), Ok(1));
         succeeding_promise.set(None).unwrap();
         assert_eq!(receiver.recv_timeout(WAIT_TIMEOUT), Ok(0));
@@ -5887,7 +5887,7 @@ mod tests {
                 prepared.push(index);
                 match index {
                     0 => Ok(HostBufferSlice::from(values_to_bytes(&[1f32, 2.]))),
-                    _ => Err(PjrtError::cancelled("readback failed").into()),
+                    _ => Err(PjrtError::canceled("readback failed").into()),
                 }
             },
             |error| PjrtError::aborted(format!("upload failed: {error}")),

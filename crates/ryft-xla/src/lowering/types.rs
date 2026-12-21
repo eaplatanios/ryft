@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn test_data_type_lower_f64_splat_attribute() {
-        // Boolean splats hold whether the value is nonzero, integer splats truncate it, and float splats round it to
+        // Boolean splats hold whether the value is non-zero, integer splats truncate it, and float splats round it to
         // the nearest value of their element type.
         let context = MlirContext::new();
         let location = context.unknown_location();

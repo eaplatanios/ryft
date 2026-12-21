@@ -1,6 +1,6 @@
 //! Choose a descent direction from gradient signs, then decide how far to move.
 //!
-//! [`SignSgd`] takes a step of the scheduled size wherever the gradient is nonzero. With momentum it takes the sign of
+//! [`SignSgd`] takes a step of the scheduled size wherever the gradient is non-zero. With momentum it takes the sign of
 //! a moving average, so an isolated change of sign can leave the direction unchanged. [`Lion`] lets you control how
 //! much history shapes the current direction separately from how much carries over to the next step.
 //!
@@ -70,7 +70,7 @@ impl<P: Parameter, S: Parameterized<P>> SignSgdState<P, S> {
 /// ```
 ///
 /// [`Self::with_momentum`] selects Signum. An [`Ema`] with decay `β` and no bias correction averages the gradients
-/// before taking their signs. The average starts at `m₀ = 0`. A zero gradient can still produce a nonzero update while
+/// before taking their signs. The average starts at `m₀ = 0`. A zero gradient can still produce a non-zero update while
 /// the average retains a previous gradient.
 ///
 /// ```text
@@ -482,7 +482,7 @@ impl Rprop {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if either bound is negative or nonfinite, or if
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either bound is negative or non-finite, or if
     /// `minimum_step_size` exceeds `maximum_step_size`.
     #[inline]
     pub fn with_step_size_bounds(

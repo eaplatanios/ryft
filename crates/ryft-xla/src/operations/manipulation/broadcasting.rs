@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn test_broadcast_operation_lower_exact_symbolic_extent_refinement() -> Result<(), Error> {
         // Both broadcast forms can normalize proved symbolic extents to static storage. The unit axis must then
-        // expand as a static singleton, while the exact nonunit axis preserves its distinct element values.
+        // expand as a static singleton, while the exact non-unit axis preserves its distinct element values.
         let client = execution_client();
         for explicit_extents in [false, true] {
             let unit = DimensionVariable::new("unit", DimensionBounds::new(1, Some(2))?);

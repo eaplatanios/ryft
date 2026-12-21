@@ -1,6 +1,6 @@
 //! Generate one continuous copy, multiply and reduction sequence per block. The three roles advance independently.
 //! The copy warp can overwrite input tiles once the MMA finishes reading them. Reusing a result requires a separate
-//! acknowledgement from every consumer warp, even if a newer pair of inputs is already available.
+//! acknowledgment from every consumer warp, even if a newer pair of inputs is already available.
 
 use std::fmt::Write;
 
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn test_matrix_pipeline_source_barriers() {
-        // Every result slot needs acknowledgements from all four consumer warps.
+        // Every result slot needs acknowledgments from all four consumer warps.
         let shared = pipeline(2, 2).source();
         let separate = pipeline(2, 3).source();
         let initializers = |code: &str| {

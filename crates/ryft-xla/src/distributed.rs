@@ -1888,16 +1888,16 @@ pub(crate) mod tests {
         assert_eq!(exchange.validate_compatibility(b"multi-process-key", 0, Duration::from_secs(5)), Ok(()));
 
         // The leader keeps the coordination service alive until the follower has acknowledged the artifact.
-        let acknowledgement = b"ryft/test/artifact-consumed";
+        let acknowledgment = b"ryft/test/artifact-consumed";
         if process_index == 0 {
             assert_eq!(exchange.publish(b"multi-process-key", b"serialized-executable"), Ok(()));
-            runtime.key_value_store().get(acknowledgement, Duration::from_secs(5)).unwrap();
+            runtime.key_value_store().get(acknowledgment, Duration::from_secs(5)).unwrap();
         } else {
             assert_eq!(
                 exchange.receive(b"multi-process-key", Duration::from_secs(5)),
                 Ok(Some(b"serialized-executable".to_vec())),
             );
-            runtime.key_value_store().put(acknowledgement, b"ready").unwrap();
+            runtime.key_value_store().put(acknowledgment, b"ready").unwrap();
         }
     }
 

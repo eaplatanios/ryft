@@ -1969,7 +1969,7 @@ pub trait While: Context {
     /// # Errors
     ///
     /// Returns errors for invalid predicates, state structure/static-field changes, state signature changes, reference
-    /// identities, or nonconvergent manual variation, and errors from tracing, alignment, or binding.
+    /// identities, or non-convergent manual variation, and errors from tracing, alignment, or binding.
     fn r#while<
         State: Parameterized<
                 Self::Value,
@@ -9461,14 +9461,14 @@ mod tests {
         let expected = vec![Array::scalar(0.0f64).unwrap(), known.clone(), Array::vector(vec![7.0f64; 3]).unwrap()];
         assert_eq!(program.interpret(vec![counter.clone(), known.clone(), conforming.clone()]), Ok(expected.clone()));
         assert_eq!(evaluation.interpret(&context, std::slice::from_ref(&conforming)), Ok(expected));
-        let nonconforming = Array::vector(vec![5.0f64; 4]).unwrap();
+        let non_conforming = Array::vector(vec![5.0f64; 4]).unwrap();
         let mismatch = Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
             dimension: "n".to_string(),
             expected: 3,
             actual: 4,
         })));
-        assert_eq!(program.interpret(vec![counter, known, nonconforming.clone()]), mismatch);
-        assert_eq!(evaluation.interpret(&context, std::slice::from_ref(&nonconforming)), mismatch);
+        assert_eq!(program.interpret(vec![counter, known, non_conforming.clone()]), mismatch);
+        assert_eq!(evaluation.interpret(&context, std::slice::from_ref(&non_conforming)), mismatch);
     }
 
     #[test]
@@ -9501,14 +9501,14 @@ mod tests {
             evaluation.interpret(&context, std::slice::from_ref(&conforming)),
             Ok(vec![Array::scalar(0.0f64).unwrap(), known.clone()]),
         );
-        let nonconforming = Array::vector(vec![5.0f64; 4]).unwrap();
+        let non_conforming = Array::vector(vec![5.0f64; 4]).unwrap();
         let mismatch = Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
             dimension: "n".to_string(),
             expected: 3,
             actual: 4,
         })));
-        assert_eq!(program.interpret(vec![counter, known, nonconforming.clone()]), mismatch);
-        assert_eq!(evaluation.interpret(&context, std::slice::from_ref(&nonconforming)), mismatch);
+        assert_eq!(program.interpret(vec![counter, known, non_conforming.clone()]), mismatch);
+        assert_eq!(evaluation.interpret(&context, std::slice::from_ref(&non_conforming)), mismatch);
     }
 
     #[test]

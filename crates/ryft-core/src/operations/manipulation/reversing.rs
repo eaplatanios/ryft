@@ -247,7 +247,7 @@ impl Reverse for Array {
             input_index.copy_from_slice(&output_index);
             for &axis in &axes {
                 // Non-empty storage guarantees a positive extent on each axis. Addressing maps logical coordinates
-                // to physical bytes, so reversal also works for noncontiguous input layouts.
+                // to physical bytes, so reversal also works for non-contiguous input layouts.
                 input_index[axis] = output_type.dimension(axis).value().unwrap() - 1 - output_index[axis];
             }
             bytes[output_addressing.byte_range_for_flat_index(output_flat)]
@@ -355,7 +355,7 @@ mod tests {
             Array::vector(Vec::<i32>::new()).unwrap(),
         );
 
-        // Logical addressing preserves noncontiguous storage and exact floating-point encodings.
+        // Logical addressing preserves non-contiguous storage and exact floating-point encodings.
         let values = [f32::from_bits(0x7fc00123), -0.0, 1.0, 2.0];
         let input = Array::from_elements(
             ArrayType::new_static(DataType::F32, [2, 2]).with_layout(Layout::Strided(StridedLayout::new(vec![4, 8]))),
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn test_reverse_batching_identity() {
-        // Identity reversal returns the mapped input unchanged and stages nothing, even at a nonleading batch axis.
+        // Identity reversal returns the mapped input unchanged and stages nothing, even at a non-leading batch axis.
         let context = TracingContext::<Array, ArrayOperation<Array>>::new();
         let input =
             ArrayBatch::new(context.input(ArrayType::new_static(DataType::F64, [3, 2])), BatchAxis::new(1)).unwrap();

@@ -1252,7 +1252,7 @@ impl_differentiable_operation! {
 
                                 // Preserve the output seed's cotangent outside the received regions with an interval
                                 // mask. Each received region `[o, o + n)` contributes `+1` at `o` and `-1` at `o + n`
-                                // to a marker array of extent `M + 1`, whose prefix sums are then nonzero exactly at
+                                // to a marker array of extent `M + 1`, whose prefix sums are then non-zero exactly at
                                 // received rows.
                                 let output_type = cotangent.r#type().into_owned();
                                 let leading_axis =
@@ -3249,7 +3249,7 @@ mod tests {
         assert_eq!(expected, vec![1, 3, 0, 0, 2, 2, 4, 0]);
         assert_eq!(output, Array::matrix(2, 4, expected).unwrap());
 
-        // Reversed noncontiguous groups, two slices per peer, and width-two rows exercise every routing index and
+        // Reversed non-contiguous groups, two slices per peer, and width-two rows exercise every routing index and
         // prove that the byte kernel preserves trailing dimensions.
         let groups = vec![vec![3, 1], vec![2, 0]];
         let operand = (0..4)
@@ -4993,7 +4993,7 @@ mod tests {
 
     #[test]
     fn test_parallel_ragged_all_to_all_transposition_around_named_batch_axis_grouped() {
-        // Reversed noncontiguous groups exchange unequal width-two segments, including empty transfers and repeated
+        // Reversed non-contiguous groups exchange unequal width-two segments, including empty transfers and repeated
         // source rows. The pullback must accumulate repeated reads and preserve cotangents of untouched seed rows.
         let data_type = ArrayType::new_static(DataType::F64, [4, 4, 2]);
         let operand = Array::from_elements(data_type.clone(), &(1..=32).map(f64::from).collect::<Vec<_>>()).unwrap();

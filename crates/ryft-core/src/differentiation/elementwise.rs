@@ -426,7 +426,7 @@ impl<
     /// Returns the operation's output primal [`Value`] evaluated at the output tangent [`Type`]. When the original
     /// output primal already has that type, or is only stored differently than that type describes (e.g., with an
     /// explicit layout), this reuses it directly. Otherwise, it re-evaluates the operation from the converted input
-    /// primal so that nonlinear rounding at the narrower primal type does not affect the tangent computation.
+    /// primal so that non-linear rounding at the narrower primal type does not affect the tangent computation.
     #[inline]
     pub fn output_primal_at_tangent_type(&self) -> Result<C::Value, DifferentiationError> {
         if self.output_tangent_type.is_interchangeable_with(self.output_primal.r#type().as_ref()) {
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(contribution.r#type().shape(), target.shape());
         assert_eq!(contribution.elements::<f64>(), Ok(vec![15., 51., 18., 54., 21., 57., 24., 60.]));
 
-        // Summing an empty introduced axis yields zero, including when the target itself is nonempty.
+        // Summing an empty introduced axis yields zero, including when the target itself is non-empty.
         let cotangent = Array::from_elements::<f64>(ArrayType::new_static(DataType::F64, [0, 2]), &[]).unwrap();
         let target = ArrayType::new_static(DataType::F64, [2]);
         assert_eq!(

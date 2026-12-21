@@ -240,7 +240,6 @@ impl ParameterizedOptions {
 
     /// Allows extra arrays in the checkpoint when `partial_load` is `true`. A missing requested array still causes an
     /// error.
-    #[inline]
     pub fn with_partial_load(mut self, partial_load: bool) -> Self {
         self.partial_load = partial_load;
         self
@@ -248,7 +247,6 @@ impl ParameterizedOptions {
 
     /// Converts stored elements to the requested data types when `convert` is `true`. Host arrays follow
     /// [`ConvertElementType`](ryft_core::ConvertElementType). Otherwise, a data type mismatch is an error.
-    #[inline]
     pub fn with_data_type_conversion(mut self, convert: bool) -> Self {
         self.convert_data_types = convert;
         self
@@ -261,7 +259,6 @@ impl ParameterizedOptions {
     /// Each parameter whose shape changes requires a scalar `fill` in its requested data type. With
     /// [conversion](Self::with_data_type_conversion) enabled, `fill` can have a value that the stored type cannot
     /// represent. Parameters whose shape stays the same ignore `fill`.
-    #[inline]
     pub fn with_shape_adjustment(mut self, fill: Array) -> Self {
         self.shape_adjustment = Some(ShapeAdjustment::Scalar(fill));
         self
@@ -273,7 +270,6 @@ impl ParameterizedOptions {
     ///
     /// The handler calls `fill` once per requested parameter during validation, before reading any parameter data.
     /// Paths refer to the requested structure even when [`Self::with_names`] maps several paths to one stored array.
-    #[inline]
     pub fn with_shape_adjustment_fn<F>(mut self, fill: F) -> Self
     where
         F: 'static + Send + Sync + Fn(&ParameterPath, &ArrayType) -> Option<Array>,
@@ -285,7 +281,6 @@ impl ParameterizedOptions {
     /// Uses `names` to select a stored array for each requested [`ParameterPath`], replacing any previous mapping or
     /// prefix. Each load resolves each path once. Distinct paths can select the same array, for example when two layers
     /// share weights.
-    #[inline]
     pub fn with_names<N: 'static + Send + Sync + Fn(&ParameterPath) -> String>(mut self, names: N) -> Self {
         self.names = Some(NameMapping::Custom(Arc::new(names)));
         self
@@ -297,7 +292,6 @@ impl ParameterizedOptions {
     ///
     /// The prefix replaces the leading `$` in each displayed path. It supersedes any mapping set with
     /// [`Self::with_names`] and requires a distinct stored name for each requested path.
-    #[inline]
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.names = Some(NameMapping::Prefix(prefix.into()));
         self
@@ -369,7 +363,6 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
     }
 
     /// Changes the storage format for both saving and loading.
-    #[inline]
     pub fn with_format(mut self, format: Arc<dyn ArrayFormat>) -> Self {
         self.format = format;
         self
@@ -380,7 +373,6 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
     ///
     /// To change the options for a single load, pass `context.handler().clone().with_options(options)` as the
     /// handler in a request to [`Context::load_checkpointables`](crate::Context::load_checkpointables).
-    #[inline]
     pub fn with_options(mut self, options: ParameterizedOptions) -> Self {
         self.options = options;
         self

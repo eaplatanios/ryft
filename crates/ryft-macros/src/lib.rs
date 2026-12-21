@@ -31,8 +31,12 @@
 //!     digest at compile time. A kernel compiler can include the digest in its configuration key to invalidate cached
 //!     artifacts when its lowering changes.
 //!
+//! For a step-by-step introduction, read [Parameter Structures][guide-parameter-structures] in the [Ryft guide][guide].
+//!
 //! [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 //! [readme]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-parameter-structures]: https://platanios.ai/ryft/concepts/parameter-structures.html
 
 use proc_macro::TokenStream;
 
@@ -462,7 +466,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     `chunk_elements = N` to request a local copy in chunks of `N` consecutive elements. Several peer inputs can
 ///     request staging with different chunk sizes. Each program checks once whether every chunk of all its staged
 ///     windows is ready. If any chunk is missing, the program reads all those windows directly from the peer. Use a
-///     nonempty parallel grid and aligned, in-bounds windows. Each window extent must divide the corresponding extent
+///     non-empty parallel grid and aligned, in-bounds windows. Each window extent must divide the corresponding extent
 ///     of the source array. Each contiguous run in row-major order must contain whole chunks. For example, a `[2, 4]`
 ///     window of a `[4, 8]` matrix has two runs of four elements, so it can use `chunk_elements = 4`. A chunk of eight
 ///     elements would extend outside the window. Both `N` and the number of chunks per window must be powers of two.
@@ -476,7 +480,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     The staging rules above then apply to each half, and each window must fit within one half. In a larger group, a
 ///     gather must be the only peer binding and cannot use `chunk_elements`.
 ///   - `#[input(sum = local, ranks = N)]` on `&Array` reads the elementwise sum of an earlier `input` named `local`
-///     across all devices, including the current device. Supply a nonempty, unsharded, dense row-major array of type
+///     across all devices, including the current device. Supply a non-empty, unsharded, dense row-major array of type
 ///     `I32` or `U32` per device. The sum has the same shape and type as `local`. Addition wraps modulo `2^32`. The
 ///     [static size](#shape-metadata) `N` can range from two to eight and defaults to two. The body can use the sum
 ///     directly without producing an extra result. A sum must be the only peer binding and cannot use `chunk_elements`.
@@ -488,7 +492,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     Only stores are allowed. Neither device can read this result until both finish the call.
 ///   - `#[output(multicast, ranks = N, data_type = D, shape = S, ...)]` on `&mut Array` writes one shard of a result
 ///     for all devices. Each device must initialize its entire shard using only stores. The shape `S` describes that
-///     device's nonempty `I32` or `U32` array of positive rank. After all devices complete successfully, each receives
+///     device's non-empty `I32` or `U32` array of positive rank. After all devices complete successfully, each receives
 ///     the shards concatenated along the first axis in rank order. The [static size](#shape-metadata) `N` defaults to
 ///     two and can range from two to eight. A multicast output must be the only peer binding.
 ///   - `#[inout(data_type = D, rank = R, ...)]` on `&mut Array` declares a read-write argument, which is also a result

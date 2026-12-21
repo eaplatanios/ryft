@@ -7,6 +7,9 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
+//! The [Ryft guide][guide] teaches the framework step by step. Start with [Installation][guide-installation] and the
+//! [Quickstart][guide-quickstart].
+//!
 //! Ryft enables `xla`, `checkpoints` and `optimizers` by default. The `ryft::optimizers` module provides gradient
 //! transformations and optimizers.
 //!
@@ -25,6 +28,10 @@
 //! The `triton` feature exposes `ryft::triton`. Enable `cuda`, `rocm` or both to select the artifact backends and
 //! `xla` for their XLA integration. For example, `triton,cuda-13,rocm` lets the CUDA 13 archive compile both NVIDIA
 //! and AMD kernels without installing the ROCm PJRT plugin.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-installation]: https://platanios.ai/ryft/getting-started/installation.html
+//! [guide-quickstart]: https://platanios.ai/ryft/getting-started/quickstart.html
 
 pub use ryft_core as core;
 pub use ryft_kernels as kernels;

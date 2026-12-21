@@ -7698,7 +7698,7 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_differentiation_vjp_rule_nonlinear_backward_seed() {
+    fn test_composite_differentiation_vjp_rule_non_linear_backward_seed() {
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
         let identity =
@@ -7709,7 +7709,7 @@ mod tests {
         let square =
             builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
 
-        // A custom backward rule may be nonlinear in its seed. Transposition replays its body inline, so further
+        // A custom backward rule may be non-linear in its seed. Transposition replays its body inline, so further
         // differentiation computes d(seed²)/d(seed) = 6 at seed 3 instead of treating the rule as a linear map.
         let program = composite_call_program(
             ArrayOperation::Composite(ArrayComposite::from_rule_regions(CompositeJvpRule::Absent, true)),
@@ -8949,7 +8949,7 @@ mod tests {
     #[test]
     fn test_composite_transposition_jvp_rule() {
         // Differentiation replaces the call with its replayed rule before transposition, so directly transposing a call
-        // that was not linearized transposes its primal region, whose nonlinear `sin` rejects it.
+        // that was not linearized transposes its primal region, whose non-linear `sin` rejects it.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let operation =
             ArrayOperation::Composite(CompositeOperation::from_rule_regions(CompositeJvpRule::Explicit, false));
@@ -8965,7 +8965,7 @@ mod tests {
     #[test]
     fn test_composite_transposition_vjp_rule() {
         // Differentiation replaces the call with its reverse mode carrier before transposition, so directly transposing
-        // a call that was not linearized transposes its primal region, whose nonlinear `sin` rejects it.
+        // a call that was not linearized transposes its primal region, whose non-linear `sin` rejects it.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let operation =
             ArrayOperation::Composite(CompositeOperation::from_rule_regions(CompositeJvpRule::Absent, true));

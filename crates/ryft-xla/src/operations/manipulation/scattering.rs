@@ -87,7 +87,7 @@ impl LowerableOperation for ScatterOperation {
                     None => lower_index_constant(1, block, location)?,
                 };
 
-                // The bound is never negative on a nonempty axis, so it does not wrap when converted to an unsigned
+                // The bound is never negative on a non-empty axis, so it does not wrap when converted to an unsigned
                 // index type, because type inference requires every static update window to fit the input extent, or
                 // the guaranteed minimum extent of a dynamic input axis, and a dynamic update window must equal its
                 // input extent (see above). An inserted axis takes a window of one, which exceeds only an empty axis,
@@ -1112,7 +1112,7 @@ mod tests {
         // Jointly mapping the input, the indices, and the updates of a scatter over a dynamic extent whose lower bound
         // is zero stages one scatter with paired batching axes. Its dual gather, built by the transpose of the additive
         // scatter and by the extremal JVP coefficient graph, then takes a zero batching window over that extent. This
-        // runs the transformed programs on the test execution client at empty and nonempty mapped extents, through
+        // runs the transformed programs on the test execution client at empty and non-empty mapped extents, through
         // both the primal and its pullback.
         type DynamicPolicy = ArrayBatchingPolicy<DynamicArrayExtentBatchingPolicy>;
         let client = execution_client();
@@ -1278,7 +1278,7 @@ mod tests {
             assert_eq!(outputs[2], vec![1f64; size], "add updates gradient, n={size}");
         }
 
-        // The minimum scatter is nonlinear, and its JVP coefficient graph reads each update's target back through the
+        // The minimum scatter is non-linear, and its JVP coefficient graph reads each update's target back through the
         // shared dual gather, so the pullback routes the cotangent to whichever of the input and the update won.
         let minimum = ScatterOperation::new(dimensions, ScatterReductionKind::Min).with_mode(ScatterMode::Clip);
         let program = stage_scatter(minimum)?;

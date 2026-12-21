@@ -692,10 +692,8 @@ impl SerializedDeviceAssignment {
         let computation_count = message.computation_count as usize;
         let mut assignment = Vec::<std::ffi::c_int>::with_capacity(replica_count * computation_count);
         for replica_id in 0..replica_count {
-            for computation_id in 0..computation_count {
-                assignment.push(
-                    message.computation_devices[computation_id].replica_device_ids[replica_id] as std::ffi::c_int,
-                );
+            for devices in &message.computation_devices[..computation_count] {
+                assignment.push(devices.replica_device_ids[replica_id] as std::ffi::c_int);
             }
         }
         Ok(DeviceAssignment { replica_count, computation_count, assignment })

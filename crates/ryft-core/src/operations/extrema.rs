@@ -111,7 +111,7 @@ impl_differentiable_elementwise_operation! {
             balanced_extremum_weight(&right, &left, ComparisonDirection::LessThan)?.mul(&right_tangent)?
         };
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -232,7 +232,7 @@ impl_differentiable_elementwise_operation! {
             balanced_extremum_weight(&right, &left, ComparisonDirection::GreaterThan)?.mul(&right_tangent)?
         };
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -381,8 +381,10 @@ impl Operation for ClampOperation<DataType> {
             .broadcast(&input_types[1])
             .and_then(|output_type| output_type.broadcast(&input_types[2]))
             .map(|output_type| vec![output_type])
-            .map_err(|_| {
-                TypeError::invalid(format!("`{CLAMP_OPERATION_NAME}` input types are not broadcast-compatible"))
+            .map_err(|error| {
+                TypeError::invalid(format!(
+                    "`{CLAMP_OPERATION_NAME}` input types are not broadcast-compatible; {error}",
+                ))
             })
     }
 }
@@ -542,7 +544,7 @@ impl_differentiable_operation! {
             Ok(vec![DifferentiationDual::new(output_primal, tangent)?])
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 /// Represents the ability to clamp values elementwise into the interval delimited by `lower` and `upper`. Concrete
@@ -1821,7 +1823,10 @@ mod tests {
             Array::vector(vec![0.0f64, 1.0])
                 .unwrap()
                 .clamp(&lower, &Array::vector(vec![1.0f64, 2.0, 3.0]).unwrap()),
-            Err(TypeError::invalid("`clamp` input types are not broadcast-compatible").into()),
+            Err(TypeError::invalid(
+                "`clamp` input types are not broadcast-compatible; failed to broadcast shape `[3]` to shape `[2]`",
+            )
+            .into()),
         );
     }
 

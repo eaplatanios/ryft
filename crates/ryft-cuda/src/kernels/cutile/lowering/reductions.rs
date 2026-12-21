@@ -37,7 +37,7 @@ impl Lowering {
         let logical = validate_shape(operation, input_type)?;
         let axis = argmax.axis();
         if logical.get(axis).is_none_or(|&extent| extent == 0 || extent > i32::MAX as usize) {
-            return Err(unsupported(operation, "argmax requires a nonempty axis with I32 indices"));
+            return Err(unsupported(operation, "argmax requires a non-empty axis with I32 indices"));
         }
 
         let values = self.emit(input)?;

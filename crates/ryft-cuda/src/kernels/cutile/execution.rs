@@ -296,7 +296,7 @@ struct Resources {
     /// Retained primary context, null before acquisition.
     context: *mut CUctx_st,
 
-    /// Nonblocking stream, null before acquisition.
+    /// Non-blocking stream, null before acquisition.
     stream: *mut CUstream_st,
 
     /// Module loaded once in the primary context.
@@ -563,7 +563,7 @@ fn buffer(array: &Array) -> Result<&Buffer<'static>, Error> {
     }
 }
 
-/// The cuTile compiler has already checked static, nonempty, dense row-major array types.
+/// The cuTile compiler has already checked static, non-empty, dense row-major array types.
 fn specification(array: &ArrayType) -> BufferSpecification<Vec<u64>> {
     let dimensions = array.static_dimensions().unwrap().into_iter().map(|extent| extent as u64).collect::<Vec<_>>();
     BufferSpecification::new(array.data_type().to_pjrt(), dimensions)

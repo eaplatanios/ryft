@@ -204,7 +204,7 @@ impl<T: Type> RngBitGeneratorOperation<T> {
 
     /// Validates the state type, output element type, and sharding constraints shared by both input contracts, and
     /// returns the type of the generated bits. States and outputs must be unsharded and carry no unreduced mesh axes
-    /// because generation is nonlinear. Any statically known output element count must fit in [`usize`]. The bits
+    /// because generation is non-linear. Any statically known output element count must fit in [`usize`]. The bits
     /// vary over the union of the declared varying manual axes and those of the state, because states that differ
     /// across devices draw different bits.
     fn infer_bits_type(&self, state_type: &ArrayType) -> Result<ArrayType, TypeError> {
@@ -2317,7 +2317,7 @@ mod tests {
         let unreduced_state = state_type.clone().with_sharding(unreduced.clone()).unwrap();
         let unreduced_output = output_type.clone().with_sharding(unreduced).unwrap();
 
-        // Both type universes enforce the same nonlinear state and output contract.
+        // Both type universes enforce the same non-linear state and output contract.
         let operation = RngBitGeneratorOperation::<ArrayType>::new(RandomAlgorithm::ThreeFry, output_type.clone());
         assert_eq!(
             operation.infer_output_types(std::slice::from_ref(&unreduced_state), &[]),

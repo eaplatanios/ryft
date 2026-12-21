@@ -501,7 +501,7 @@ impl<V: Value<Type: DifferentiableType>> ZeroBoundaryReconstruction<V> {
                 }
                 None => live_values.next().ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
-                        "{OUTPUT_TANGENT_BOUNDARY} omitted a nonzero differential value",
+                        "{OUTPUT_TANGENT_BOUNDARY} omitted a non-zero differential value",
                     ))
                 })?,
             };
@@ -509,7 +509,7 @@ impl<V: Value<Type: DifferentiableType>> ZeroBoundaryReconstruction<V> {
         }
         if live_values.next().is_some() {
             return Err(ProgramError::MalformedProgram(format!(
-                "{OUTPUT_TANGENT_BOUNDARY} produced too many nonzero differential values",
+                "{OUTPUT_TANGENT_BOUNDARY} produced too many non-zero differential values",
             )));
         }
         Ok(values)
@@ -757,7 +757,7 @@ mod tests {
         )
         .unwrap();
 
-        // Live values fill the nonzero-space leaves in order, and each zero-space leaf keeps its boundary index
+        // Live values fill the non-zero-space leaves in order, and each zero-space leaf keeps its boundary index
         // with a freshly materialized zero of its tangent type.
         let live_values =
             [context.input(ArrayType::scalar(DataType::F64)), context.input(ArrayType::scalar(DataType::F64))];
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(
             output_tangent.rebuild(&context, Vec::new()),
             Err(ProgramError::MalformedProgram(
-                "output tangent boundary omitted a nonzero differential value".to_string(),
+                "output tangent boundary omitted a non-zero differential value".to_string(),
             )),
         );
 
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(
             output_tangent.rebuild(&context, [Array::scalar(1.0).unwrap(), Array::scalar(2.0).unwrap()]),
             Err(ProgramError::MalformedProgram(
-                "output tangent boundary produced too many nonzero differential values".to_string(),
+                "output tangent boundary produced too many non-zero differential values".to_string(),
             )),
         );
     }

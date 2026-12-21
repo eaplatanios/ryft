@@ -485,9 +485,9 @@ mod tests {
         ])?)
     }
 
-    /// Builds a nonlinear reference body with reads and products on each device. Its derivatives require saved values
+    /// Builds a non-linear reference body with reads and products on each device. Its derivatives require saved values
     /// from both operands, so different shard values must survive the boundary between the primal and the tangent.
-    fn nonlinear_reference_shard_map_program(
+    fn non_linear_reference_shard_map_program(
         mesh: &LogicalMesh,
         replicated_reference: bool,
     ) -> Result<CoreProgram<Constant, Operation, Vec<Constant>, Vec<Constant>>, Error> {
@@ -3257,13 +3257,13 @@ mod tests {
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_jvp_preserves_nonlinear_residuals_on_each_device()
+    fn test_shard_map_operation_lower_with_references_jvp_preserves_non_linear_residuals_on_each_device()
     -> Result<(), Error> {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
         let session = Session::builder().client(client).build()?;
-        let program = nonlinear_reference_shard_map_program(&logical_mesh, false)?.jvp()?;
+        let program = non_linear_reference_shard_map_program(&logical_mesh, false)?.jvp()?;
         let inputs = program.input_types().into_owned();
         let array_type = <&ReferenceType<ArrayType>>::try_from(&inputs[0])?.referent().clone();
         let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
@@ -3296,7 +3296,7 @@ mod tests {
             .iter()
             .map(|output| match output {
                 Value::Array(array) => read_sharded_f32_array(array),
-                _ => panic!("nonlinear outputs are arrays"),
+                _ => panic!("non-linear outputs are arrays"),
             })
             .collect::<Vec<_>>();
         assert_eq!(outputs, vec![vec![22.0, 39.0, 85.0, 133.0], vec![335.0, 506.0, 762.0, 1074.0]]);
@@ -3312,7 +3312,7 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
         let session = Session::builder().client(client).build()?;
-        let program = nonlinear_reference_shard_map_program(&logical_mesh, true)?;
+        let program = non_linear_reference_shard_map_program(&logical_mesh, true)?;
         let mut input_types = program.input_types().into_owned();
         let reference_type = <&ReferenceType<ArrayType>>::try_from(&input_types[0])?.referent().clone();
         let array_type = <&ArrayType>::try_from(&input_types[1])?.clone();
@@ -3354,7 +3354,7 @@ mod tests {
             .iter()
             .map(|output| match output {
                 Value::Array(array) => read_sharded_f32_array(array),
-                _ => panic!("nonlinear outputs are arrays"),
+                _ => panic!("non-linear outputs are arrays"),
             })
             .collect::<Vec<_>>();
         assert_eq!(outputs, vec![vec![22.0, 39.0, 34.0, 57.0], vec![2.0, 6.0, 6.0, 12.0]]);

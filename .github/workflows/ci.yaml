@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  format:
+    name: Check Rust Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check Formatting
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+
+  workspace:
+    name: Check Workspace Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.tests.outputs.groups }}
+    steps:
+      - *checkout
+      - name: Assign Workspace Members to CPU Tests
+        id: tests
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          # Isolate the largest test binaries. Checkpoints run both alone and with XLA enabled by the facade.
+          groups = {
+              "Core": ["ryft-core"],
+              "Host": [
+                  "ryft-checkpoints", "ryft-kernels", "ryft-macros", "ryft-optimizers", "ryft-cuda",
+                  "ryft-rocm", "ryft-docs",
+              ],
+              "Native bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
+              "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton"],
+              "Facade": ["ryft", "ryft-checkpoints"],
+              "Macro integration": ["ryft-macros-tests"],
+          }
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version=1",
+          ]))
+          members = {package["name"] for package in metadata["packages"]}
+          covered = {package for packages in groups.values() for package in packages}
+          if covered != members:
+              raise SystemExit(f"Missing packages: {sorted(members - covered)}. Unknown: {sorted(covered - members)}.")
+          rows = [{"group": group, "packages": " ".join(packages)} for group, packages in groups.items()]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"groups={json.dumps(rows)}", file=output)
+
+  linux:
+    name: Linux CPU (${{ matrix.group }})
+    needs: workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.workspace.outputs.groups) }}
+    steps:
+      - *checkout
+      - name: Verify Published Native Archive
+        if: ${{ matrix.group != 'Core' && matrix.group != 'Host' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check_xla_cpu.sh
+
+      - name: Run Rust Tests
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+          PACKAGES: ${{ matrix.packages }}
+          RYFT_TEST_EXECUTION_PLATFORM: cpu
+          RYFT_TEST_TRITON_ARCHIVE_DEVICE: cpu
+        run: |
+          cargo --version
+          read -ra packages <<< "$PACKAGES"
+          args=(--locked "${packages[@]/#/--package=}")
+          if [[ "$GROUP" == Facade ]]; then
+            # Linking the entire native library into each example can exhaust the runner's disk.
+            /usr/bin/time -v cargo test "${args[@]}" --tests
+            /usr/bin/time -v cargo test "${args[@]}" --doc
+            /usr/bin/time -v cargo check "${args[@]}" --examples
+          else
+            /usr/bin/time -v cargo test "${args[@]}"
+          fi
+
+      - name: Report Remaining Disk Space
+        if: ${{ !cancelled() }}
+        run: df -h "$GITHUB_WORKSPACE"
+
+  windows:
+    name: Check Conditional Writes on Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Check Locking, Publication and Process Exit
+        run: >-
+          cargo test --locked -p ryft-checkpoints --lib --test test_locking --
+          test_local_file_system_compare_and_swap test_lock_record_process_exit test_lock_error
+          test_publish_concurrent_edits
+
+  # A skipped job can satisfy a required check, so explicitly require every dependency to succeed.
+  passed:
+    name: CI passed
+    if: ${{ always() }}
+    needs: [format, workspace, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify CI Results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS"

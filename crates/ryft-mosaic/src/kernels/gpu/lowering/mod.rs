@@ -771,7 +771,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let mut stride = 1usize;
             for (slot, extent) in strides.iter_mut().zip(&shape).rev() {
                 *slot = stride;
-                // Admission bounds the full product for every nonempty shape.
+                // Admission bounds the full product for every non-empty shape.
                 stride *= extent;
             }
         }
@@ -1153,7 +1153,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut inputs = instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
         let operation = instruction.operation();
 
-        // A partial wait cannot be moved into a nested path. Drain before any nonuniform region
+        // A partial wait cannot be moved into a nested path. Drain before any non-uniform region
         // or native operation with an independent synchronization protocol.
         if !self.copy_groups.is_empty()
             && (!instruction.regions().is_empty() || matches!(operation, KernelOperation::Extension(_)))
@@ -1783,7 +1783,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         let value = self.load(block, input, zero)?;
                         let value = self.widen_index_scalar(block, value, input.r#type.data_type())?;
                         let extent = source.shape[*axis] as u64;
-                        let nonnegative = if input.r#type.data_type().is_signed() {
+                        let non_negative = if input.r#type.data_type().is_signed() {
                             // Negative indices count from the end of the axis once before clamping, exactly as the
                             // dynamic slices that reference discharge stages for this transform do.
                             let zero = self.literal(block, DataType::I64, 0)?;
@@ -1804,7 +1804,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             value
                         };
                         let maximum = self.literal(block, DataType::I64, extent - 1)?;
-                        let clamped = append(block, arith::minui(nonnegative, maximum, self.location)?)?;
+                        let clamped = append(block, arith::minui(non_negative, maximum, self.location)?)?;
                         append(block, arith::index_castui(clamped, self.mlir_context.index_type(), self.location)?)?
                     }
                 };

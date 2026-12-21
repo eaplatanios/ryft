@@ -597,7 +597,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
 
     /// Returns this [`Program`] with its formal [`TypeIdentity`](crate::TypeIdentity)s instantiated for `input_types`.
     /// This function validates `input_types` against the declared program input types and derives the simultaneous
-    /// [`TypeIdentityRenaming`] implied by that complete boundary. It applies a nonempty renaming throughout the
+    /// [`TypeIdentityRenaming`] implied by that complete boundary. It applies a non-empty renaming throughout the
     /// program, rebuilding and structurally reclosing the complete [`RegionArena`]. Static refinements are validated
     /// but do not specialize the returned program's types. When no renaming is required, the result borrows this
     /// program.
@@ -6696,7 +6696,6 @@ mod tests {
         impl Operation for LongMetadataOperation {
             type Type = ArrayType;
 
-            #[inline]
             fn name(&self) -> &'static str {
                 "long_metadata"
             }

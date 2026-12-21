@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn test_transpose_batching_nonleading_axis() {
+    fn test_transpose_batching_non_leading_axis() {
         // The batch axis may occupy any physical position. The lifted permutation leaves it in that position while
         // applying the logical rank-3 cycle around it.
         let middle_axis_input = Array::from_elements::<f64>(

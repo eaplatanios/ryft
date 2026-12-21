@@ -5114,7 +5114,7 @@ mod tests {
             ],
         );
 
-        // Malformed mappings are rejected before lifting can overflow or index a nonexistent axis.
+        // Malformed mappings are rejected before lifting can overflow or index a non-existent axis.
         assert!(matches!(
             DynamicBroadcastOperation::new(vec![usize::MAX]).batch(&context, &EmptyRegionDriver, &inputs),
             Err(BatchingError::Type(TypeError::Invalid { message }))
@@ -5148,7 +5148,7 @@ mod tests {
     #[test]
     fn test_dynamic_broadcast_batching_rejects_dense_mapped_extent_before_alignment() {
         // A rectangular integer array is ordinary data, even when mapped; it cannot supply one shared output extent.
-        // Reject it before staging the nonleading batch-axis transpose.
+        // Reject it before staging the non-leading batch-axis transpose.
         let trace = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
             trace.clone(),
@@ -6450,7 +6450,7 @@ mod tests {
         assert_eq!(addressing.byte_range(&[1, 1, 0]), Ok(132..136));
         assert_eq!(addressing.byte_range(&[0, 1, 1]), Ok(136..140));
 
-        // An empty item has no physical span, while a zero batch contains no copies of a nonempty item.
+        // An empty item has no physical span, while a zero batch contains no copies of a non-empty item.
         let layout = Layout::Strided(StridedLayout::new(vec![4]));
         let empty_type = ArrayType::new_static(DataType::F32, [0]).with_layout(layout.clone());
         assert_eq!(
