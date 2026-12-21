@@ -8,3 +8,7 @@
 # [[versions]]
 # version = "<version>"
 # sha256 = "<SHA-256 digest of ryft-guide-v<version>.tar.gz>"
+
+[[versions]]
+version = "0.0.4"
+sha256 = "506920d57d76a95a74d04e05cd5c8d67b82007625665e78db3a2afa28f4f961d"
