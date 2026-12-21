@@ -753,8 +753,9 @@ options (a command ignores the options that it does not read):
   --skip-packages         only `check api` reads this: skip the package archive check
   --docs-rs               only `check api` reads this: also document each package archive alone with the nightly
                           toolchain, as docs.rs builds it, against a staged registry (fetches dependencies)
-  --release               `build` makes the release book and `check api` names the archive after the release, which
-                          requires `HEAD` to be the tag `v<facade version>` and a clean working tree
+  --release               `build` makes the release book, `check api` names the archive after the release and `check
+                          install` takes the released versions from crates.io (or `--registry`), which requires
+                          `HEAD` to be the tag `v<facade version>` and a clean working tree
   --release-preview       like `--release`, without the checks of the tag and of the working tree
   --docs-rs-dir <path>    with `--release`: resolve each docs.rs link against this per-package rustdoc output of
                           `check api --docs-rs` (`<work>/api/docs-rs/doc`)
@@ -1019,6 +1020,11 @@ environment:
     /// Returns the staged registry that `check install` takes the Ryft packages from, if any.
     pub(crate) fn registry(&self) -> Option<&Path> {
         self.registry.as_deref()
+    }
+
+    /// Returns how strictly `--release` or `--release-preview` tie the release edition to its tag, if either is given.
+    pub(crate) fn release(&self) -> Option<ReleaseMode> {
+        self.release
     }
 
     /// Returns the list of retained released books that `build` inserts beside the development book, if any.
@@ -1753,6 +1759,10 @@ pub(crate) mod tests {
         let options = options.unwrap().unwrap();
         assert_eq!(options.registry(), Some(Path::new("/work/api/docs-rs/registry")));
         assert_eq!(parse(&["check", "install", "host"]).unwrap().unwrap().registry(), None);
+        assert_eq!(options.release(), None);
+        let options = parse(&["check", "install", "host", "--release"]).unwrap().unwrap();
+        assert_eq!(options.command, Subcommand::Check(CheckTarget::Install(Group::Host)));
+        assert_eq!((options.release(), options.registry()), (Some(ReleaseMode::Tagged), None));
 
         let options = parse(&["build", "--publish", "--versions", "docs/versions.toml", "--bundles-dir=/bundles"]);
         let options = options.unwrap().unwrap();

@@ -380,6 +380,17 @@ Ryft package at that version and from the registry, not from a path or a Git rep
 directory `target/install-registry-<group>`. The registry holds the package archives of the working tree, so the state
 of the tree is not checked. This is the check of a release before its packages are published.
 
+```sh
+cargo run --locked -p ryft-docs -- check install host --release
+```
+
+With `--release` and no `--registry`, the projects get the same entries and resolve them from crates.io itself, each
+with a fresh lockfile, as a reader's new project would. `HEAD` must be the release tag with a clean working tree, and
+`cargo tree` must show each Ryft package at its released version and from crates.io. The builds use the target
+directory `target/install-crates-io-<group>`. This is the check of a published release, which the `verify-registry` job
+of the release workflow runs. `--release-preview` skips the check of the tag, and with `--allow-dirty` the working tree
+may differ from `HEAD`.
+
 ## Preview the Site
 
 ```sh
