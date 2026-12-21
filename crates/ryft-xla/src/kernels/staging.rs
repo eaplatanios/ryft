@@ -2781,6 +2781,7 @@ mod tests {
         definition, mapping_assertion_definition,
     };
     use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
+    use crate::lowering::programs::ProgramLoweringAnalysisExtension;
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
@@ -6263,6 +6264,27 @@ mod tests {
         assert_eq!(Operation::stage_kernel_call(&unwritten).unwrap_err(), incomplete);
         assert_eq!(TestContext::new().call_kernel(&unwritten, &[]).unwrap_err(), incomplete);
         assert_eq!(kernel_program(&unwritten, vec![]).unwrap_err(), incomplete);
+    }
+
+    #[test]
+    fn test_kernel_call_context_call_kernel_unused_outputs_are_pruned_for_lowering() {
+        // The body reads and writes the parameters of the call, so simplification keeps the unused call.
+        // Nothing outside the call sees those references, so lowering drops it and needs no compiler binding.
+        let program = unused_kernel_program(&differentiable_definition());
+        assert_eq!(program.clone().into_simplified().unwrap().to_string(), program.to_string());
+        assert_eq!(
+            program.pruned_for_lowering(None, LoweringRules::builtin()).unwrap().to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                in ()"},
+        );
+
+        // A call whose mapping carries an assertion stays, because its failure is observable.
+        let program = unused_kernel_program(&mapping_assertion_definition());
+        assert_eq!(
+            program.pruned_for_lowering(None, LoweringRules::builtin()).unwrap().to_string(),
+            program.to_string()
+        );
     }
 
     #[test]

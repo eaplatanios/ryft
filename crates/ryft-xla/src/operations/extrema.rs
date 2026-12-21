@@ -1,13 +1,15 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, ClampOperation, ConvertElementTypeOperation, DataType, MaxOperation, MinOperation, Operation,
+    ArrayType, ClampOperation, ComparisonDirection, ConvertElementTypeOperation, DataType, MaxOperation, MinOperation,
+    Operation,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::operations::arithmetic::fp6_arithmetic_carrier_data_type;
+use crate::operations::arithmetic::{fp6_arithmetic_carrier_data_type, lower_integer_splat_like};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::{lower_promoted_inputs, normalize_binary_elementwise_inputs, normalize_elementwise_inputs};
-use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 impl LowerableOperation for MinOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -65,11 +67,8 @@ impl LowerableOperation for ClampOperation<ArrayType> {
         // zero, and the inferred result type of the native operation drops the bounds of dynamic dimensions. The
         // composition propagates the NaNs of the input and of both bounds, orders the signed zeros, orders complex
         // values lexicographically like the reference backend, and returns the upper bound when the bounds cross.
-        let form = FloatExtremumForm::for_elementwise(context.target_platform());
-        let location = context.location();
-        let block = &mut context.block();
-        let clamped_below = lower_extremum(true, carrier, input, lower, form, block, location)?;
-        let clamped = lower_extremum(false, carrier, clamped_below, upper, form, block, location)?;
+        let clamped_below = lower_elementwise_extremum(context, true, &carrier_type, input, lower)?;
+        let clamped = lower_elementwise_extremum(context, false, &carrier_type, clamped_below, upper)?;
         lower_extremum_output(context, clamped, &carrier_type, output_type)
     }
 }
@@ -148,12 +147,57 @@ fn lower_binary_extremum<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         context.location(),
     )?;
 
-    // Floating-point values take the form of the target, because the native operation does not propagate NaNs or
-    // order the signed zeros on every backend (e.g., XLA's CPU backend returns its left-hand side input when the
-    // right-hand side one is a NaN and for a tie between the signed zeros).
-    let form = FloatExtremumForm::for_elementwise(context.target_platform());
-    let extremum = lower_extremum(maximum, carrier, left, right, form, &mut context.block(), context.location())?;
+    let extremum = lower_elementwise_extremum(context, maximum, &carrier_type, left, right)?;
     lower_extremum_output(context, extremum, &carrier_type, output_type)
+}
+
+/// Selects the minimum or maximum of two inputs already broadcast to the same carrier type.
+fn lower_elementwise_extremum<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    context: &LoweringContext<'b, 'c, 't, O>,
+    maximum: bool,
+    carrier_type: &ArrayType,
+    left: ValueRef<'b, 'c, 't>,
+    right: ValueRef<'b, 'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let block = &mut context.block();
+    let location = context.location();
+    if carrier_type.data_type() != DataType::F8E8M0FNU {
+        // The native operation can drop a NaN or the sign of zero, depending on the target.
+        let form = FloatExtremumForm::for_elementwise(context.target_platform());
+        return lower_extremum(maximum, carrier_type.data_type(), left, right, form, block, location);
+    }
+
+    // XLA can flush the smallest exponent-only value (2^-127) to zero in F32 and encode that zero as NaN.
+    // The unsigned bytes order all finite values exactly. The only NaN, 0xff, wins a maximum and must also
+    // propagate through a minimum.
+    let bits_type = carrier_type.clone().with_data_type(DataType::U8);
+    let bits_tensor = bits_type.lower(context.mlir_context(), location)?;
+    let left_bits = block
+        .append_operation(stable_hlo::bitcast_convert(left, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let right_bits = block
+        .append_operation(stable_hlo::bitcast_convert(right, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let larger = block.append_operation(stable_hlo::maximum(left_bits, right_bits, location)?)?.result(0)?.as_ref();
+    let result = if maximum {
+        larger
+    } else {
+        let nan = lower_integer_splat_like(0xff, larger, &bits_type, block, location)?;
+        let either_nan = ComparisonDirection::Equal.lower_comparison(larger, nan, block, location)?;
+        let smaller =
+            block.append_operation(stable_hlo::minimum(left_bits, right_bits, location)?)?.result(0)?.as_ref();
+        block
+            .append_operation(stable_hlo::select(either_nan, larger, smaller, location)?)?
+            .result(0)?
+            .as_ref()
+    };
+
+    Ok(block
+        .append_operation(stable_hlo::bitcast_convert(result, left.r#type()?, location)?)?
+        .result(0)?
+        .as_ref())
 }
 
 /// Returns an extremum that was evaluated in `carrier_type` in its declared `output_type`, which represents every
@@ -346,8 +390,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant,
-        FromPjrt, Operation, Session, compile,
+        Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Constant, FromPjrt, Operation, Session,
+        compile,
     };
 
     use super::*;
@@ -762,11 +806,13 @@ mod tests {
         assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0x04, 0x20]);
         assert_eq!(left.clamp(&left, &right)?.copy_to_host_bytes()?, [0x04, 0x20]);
 
-        // The four-bit and exponent-only formats need no carrier. The latter has neither a zero nor a sign.
+        // The four-bit format orders signed zeros directly.
         let left = replicated_array(&session, &mesh, DataType::F4E2M1FN, &[2], &[0x01, 0x08]);
         let right = replicated_array(&session, &mesh, DataType::F4E2M1FN, &[2], &[0x02, 0x00]);
         assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [0x02, 0x00]);
         assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0x01, 0x08]);
+
+        // Encoding zero is the smallest finite value of the exponent-only format.
         let left = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[2], &[0, 128]);
         let right = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[2], &[127, 127]);
         assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [127, 128]);
@@ -1007,6 +1053,24 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_elementwise_extremum_exponent_only() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Select the smallest value from either side, keep equal inputs and propagate a NaN from either side.
+        let left = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[0, 1, 0, 254, 255, 0]);
+        let right = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[1, 0, 0, 254, 0, 255]);
+        assert_eq!(left.minimum(&right)?.copy_to_host_bytes()?, [0, 0, 0, 254, 255, 255]);
+        assert_eq!(left.maximum(&right)?.copy_to_host_bytes()?, [1, 1, 0, 254, 255, 255]);
+
+        // A scalar input clamps to the upper bound when the bounds cross. NaNs in either bound survive both steps.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[], &[0]);
+        assert_eq!(input.clamp(&left, &right)?.copy_to_host_bytes()?, [0, 0, 0, 254, 255, 255]);
         Ok(())
     }
 
