@@ -3,7 +3,7 @@
 A code card is an image of highlighted Rust code, optionally followed by what it prints, under the Ryft wordmark. Use
 one when a post, a slide or an announcement needs a code example as a picture. [The renderer](render.py) turns a
 plain text source into an SVG by filling in [the template](template.svg). The cards of the X announcement thread are
-in [x-announcement](x-announcement) and serve as examples.
+in [x-announcement-12-2026](x-announcement-12-2026) and serve as examples.
 
 ## Write a Source
 
@@ -35,7 +35,7 @@ size. Set `font-size` to start from a smaller size and make several cards match.
 Run the renderer from the repository root with Python 3.9 or newer. It needs no packages.
 
 ```sh
-python3 assets/code-cards/render.py assets/code-cards/x-announcement/post-5-kernel.txt
+python3 assets/code-cards/render.py assets/code-cards/x-announcement-12-2026/post-5-kernel.txt
 ```
 
 This writes `post-5-kernel.svg` beside the source and prints its size. A card is 1400 pixels wide and as tall as its
@@ -46,7 +46,7 @@ and falls back to JetBrains Mono, Menlo and other monospaced fonts. X and most o
 so add `--png` to also write a PNG at twice the size.
 
 ```sh
-python3 assets/code-cards/render.py --png assets/code-cards/x-announcement/post-5-kernel.txt
+python3 assets/code-cards/render.py --png assets/code-cards/x-announcement-12-2026/post-5-kernel.txt
 ```
 
 The PNG is rendered by Chrome with the fonts of this machine. If the renderer reports that it found no Chromium
@@ -66,4 +66,4 @@ python3 assets/code-cards/render_test.py
 ```
 
 The tests cover the source parser, the highlighter and the structure of a rendered card. They do not compare images, so
-look at the cards in [x-announcement](x-announcement) after changing the template or the layout.
+look at the cards in [x-announcement-12-2026](x-announcement-12-2026) after changing the template or the layout.
