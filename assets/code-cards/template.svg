@@ -1,0 +1,49 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="{{width}}" height="{{height}}" viewBox="0 0 {{width}} {{height}}">
+<title>{{title}}</title>
+<style>
+  .canvas { fill: #10121a; }
+  .card { fill: #1a1d29; }
+  .card-border { fill: none; stroke: #2a2f42; }
+  .rule { stroke: #2a2f42; }
+  .output-panel { fill: #141722; }
+  .title, .footer, .label { font-family: -apple-system, system-ui, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  .title { fill: #8b93ad; font-size: 22px; letter-spacing: 0.01em; text-anchor: end; }
+  .footer { fill: #8b93ad; font-size: 21px; }
+  .label { fill: #6f7894; font-size: 17px; letter-spacing: 0.12em; }
+  .code, .output {
+    font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    font-size: {{font_size}}px;
+    font-variant-ligatures: none;
+    white-space: pre;
+  }
+  .code { fill: #dfe3f0; }
+  .output { fill: #b9f0d6; }
+  .comment { fill: #7b84a1; font-style: italic; }
+  .keyword { fill: #c58bff; }
+  .type { fill: #4fd6ff; }
+  .call { fill: #8fb4ff; }
+  .macro { fill: #ff7aa2; }
+  .number, .string { fill: #ffa082; }
+  .attribute { fill: #ffd479; }
+  .key { fill: #e9c98f; }
+</style>
+<defs>
+  <filter id="card-shadow" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="30" stdDeviation="40" flood-color="#000" flood-opacity="0.55"/>
+  </filter>
+  <clipPath id="card-shape">
+    <rect width="{{card_width}}" height="{{card_height}}" rx="22"/>
+  </clipPath>
+</defs>
+<rect class="canvas" width="{{width}}" height="{{height}}"/>
+<g transform="translate({{card_x}} {{card_y}})">
+  <rect class="card" width="{{card_width}}" height="{{card_height}}" rx="22" filter="url(#card-shadow)"/>
+  <g clip-path="url(#card-shape)">
+{{logo}}
+    <text class="title" x="{{title_x}}" y="{{title_y}}">{{title}}</text>
+{{sections}}
+{{footer}}
+  </g>
+  <rect class="card-border" width="{{card_width}}" height="{{card_height}}" rx="22"/>
+</g>
+</svg>

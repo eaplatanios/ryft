@@ -1,0 +1,30 @@
+title: A GPU kernel written in Rust
+footer: A complete program. The same kernel compiles with cuTile, Triton or Mosaic GPU.
+
+===== rust
+use ryft::{Array, kernel};
+
+#[kernel]
+fn square_samples(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(
+        data_type = F32,
+        shape = [samples.shape()[0]],
+        tile = [2],
+        boundary = masked
+    )]
+    squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([2]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Check the kernel on the CPU before compiling it for a GPU.
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0, -4.0, 5.0])?;
+    let squares = square_samples(&samples)?;
+    assert_eq!(squares.elements::<f32>()?, vec![4.0, 1.0, 9.0, 16.0, 25.0]);
+    Ok(())
+}
