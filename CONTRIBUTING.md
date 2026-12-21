@@ -121,6 +121,20 @@ published yet fails there and is named in the log. The run offers the artifact `
 the guide without the pages of the API reference. Unpack it, run `python3 -m http.server` in the unpacked directory
 and open `http://localhost:8000/ryft/`.
 
+### External Links
+
+The workflow [`links.yaml`](.github/workflows/links.yaml) requests every external link of the guide, the READMEs and
+the other Markdown files for readers once a week, and it fails when one of them is broken. It does not run on pull
+requests, because other sites change independently of this repository. It leaves out the links in rustdoc comments.
+Run the same check from the workspace root:
+
+```sh
+bash .github/scripts/check_external_links.sh
+```
+
+Name files after the command to check only those. A link to a file that only your branch has fails until the branch is
+on `main`.
+
 ### What `main` Publishes
 
 Nothing, until the owner turns deployment on. Once it is on, a push to `main` whose checks all pass also runs the
@@ -199,7 +213,8 @@ before the approval of the `crates-io` environment can be repeated freely.
 1. Prepare the release commit on `main` with the package versions of the release. Chapter text that differs between
    the guides goes into `<!-- edition: development -->` and `<!-- edition: release -->` blocks, which
    [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md#build-a-release-book) describes. The commit must contain
-   the release workflow that will publish it, because a publishing run uses the workflow of the tag.
+   the release workflow that will publish it, because a publishing run uses the workflow of the tag. Check the
+   [external links](#external-links) with `gh workflow run links.yaml --ref main`, and fix what it reports first.
 2. Run a dry run from `main`, with `publish` left off:
 
    ```sh

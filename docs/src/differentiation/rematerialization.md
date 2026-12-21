@@ -172,14 +172,14 @@ residual list shows the requested destination.
 [`OffloadDotsWithNoBatchDimensions`](../api/ryft/struct.OffloadDotsWithNoBatchDimensions.html) selects dot products by
 their dimensions instead of by name.
 
-XLA lowers each transfer to a placement annotation. Its [host offloading
-passes](https://openxla.org/xla/tools_and_passes/host_offloading) can turn these annotations into copies between
-memories on devices that expose pinned host memory. On a CPU the device already uses host memory. The reference backend
-changes the type alone and moves no data.
+XLA lowers each transfer to a placement annotation. Its host offloading passes, such as
+[`HostOffloader`](https://github.com/openxla/xla/blob/main/xla/hlo/transforms/host_offloader.h),
+can turn these annotations into copies between memories on devices that expose pinned host memory.
+On a CPU the device already uses host memory. The reference backend changes the type alone and moves no data.
 
 The gradient comparisons on CPU and GB10 included this policy. They check numerical agreement. To find out whether
-offloading helps your model, measure the transfers and peak device memory with and without the policy. This guide has no
-such measurements or TPU results.
+offloading helps your model, measure the transfers and peak device memory with and without the policy. This guide
+has no such measurements or TPU results.
 
 ## Further Examples
 
