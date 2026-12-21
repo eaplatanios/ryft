@@ -290,24 +290,26 @@ jobs:
         shell: bash
         run: cargo run --locked -p ryft-docs -- check api --docs-rs "--$MODE" --timeout 1800 --work-dir "$WORK"
 
-      # A version that crates.io already has must be the archive that was just packaged.
+      # A version that crates.io already has must be the archive that was just packaged. The files of this step stay
+      # outside the checkout, because the release book is only built from a working tree that matches the tag.
       - name: Compare with crates.io
         shell: bash
         run: |
           cargo metadata --locked --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' > packages.txt
+            | jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' > "$RUNNER_TEMP/packages.txt"
           while read -r PACKAGE VERSION; do
             ARCHIVE="$WORK/api/package/package/$PACKAGE-$VERSION.crate"
             [[ -f "$ARCHIVE" ]] || { echo "::error::check api wrote no $ARCHIVE"; exit 1; }
-            STATUS=$(curl --silent --location --retry 3 --user-agent "ryft-release-stage" --output published.crate \
-              --write-out '%{http_code}' "https://static.crates.io/crates/$PACKAGE/$PACKAGE-$VERSION.crate")
+            STATUS=$(curl --silent --location --retry 3 --user-agent "ryft-release-stage" \
+              --output "$RUNNER_TEMP/published.crate" --write-out '%{http_code}' \
+              "https://static.crates.io/crates/$PACKAGE/$PACKAGE-$VERSION.crate")
             case "$STATUS" in
-              200) cmp --silent published.crate "$ARCHIVE" \
+              200) cmp --silent "$RUNNER_TEMP/published.crate" "$ARCHIVE" \
                      || { echo "::error::crates.io has a different $PACKAGE $VERSION"; exit 1; } ;;
               403 | 404) ;;
               *) echo "::error::crates.io answered $STATUS for the archive of $PACKAGE $VERSION"; exit 1 ;;
             esac
-          done < packages.txt
+          done < "$RUNNER_TEMP/packages.txt"
 
       # The release book sends its API links to the docs.rs pages of the released versions, and each link and fragment
       # must exist in the docs.rs-style build of the step before.
