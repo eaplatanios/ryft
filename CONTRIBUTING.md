@@ -171,6 +171,15 @@ patch version of each package that crates.io already has, and the requirements b
 [`Cargo.toml`](Cargo.toml) name those versions. The released guide names each package with its own version, so its
 label and tag follow the `ryft` package while a docs.rs link to another package can carry a different number.
 
+Every other released package gets a tag of its own, `<package>-v<version>` (e.g., `ryft-core-v0.0.4`), which is the
+name that `cargo release` gives by default. Every package declares the same minimum Rust version, `rust-version` in
+the root [`Cargo.toml`](Cargo.toml), which is the minor version of the pinned toolchain in
+[`rust-toolchain.toml`](rust-toolchain.toml). No older toolchain is tested, so raise it together with that file.
+
+A package that crates.io does not have yet can only be published with an API token. The first release of such a
+package uses a token that is limited to publishing the Ryft packages and expires soon after. Once the package exists,
+set up Trusted Publishing for it on crates.io and revoke the token.
+
 1. Prepare the release commit on `main` with the package versions of the release. Chapter text that differs between
    the guides goes into `<!-- edition: development -->` and `<!-- edition: release -->` blocks, which
    [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md#build-a-release-book) describes.
@@ -210,11 +219,11 @@ label and tag follow the `ryft` package while a docs.rs link to another package 
 ### Retaining Released Guides
 
 The site budget `budget-bytes` in [`docs/api.toml`](docs/api.toml) covers the development guide, its API reference and
-every retained released guide together. A released guide takes about 13 MB on the site. When the site no longer fits,
-the build fails and names the oldest retained version. Retire that version by removing its entry from
-`docs/versions.toml`. The guide stays downloadable as `ryft-guide-v<version>.tar.gz` from its release, with a
-`manifest.json` that names its version, commit and package versions, and the complete reference stays on that release
-too.
+every retained released guide together. No other limit applies to how many released guides the site keeps. A released
+guide takes about 13 MB on the site. When the site no longer fits, the build fails and names the oldest retained
+version. Retire that version by removing its entry from `docs/versions.toml`. The guide stays downloadable as
+`ryft-guide-v<version>.tar.gz` from its release, with a `manifest.json` that names its version, commit and package
+versions, and the complete reference stays on that release too.
 
 ### Yanking a Release
 

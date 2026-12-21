@@ -22,6 +22,7 @@ members = [
 [workspace.package]
 authors = ["Emmanouil Antonios Platanios <e.a.platanios@gmail.com>"]
 edition = "2024"
+rust-version = "1.100"
 repository = "https://github.com/eaplatanios/ryft"
 homepage = "https://platanios.ai/ryft/"
 documentation = "https://docs.rs/ryft"
