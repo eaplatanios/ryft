@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::markdown::{MarkdownDocument, includes, is_region_character, summary_chapters};
-use crate::{Error, Metadata, Repository, files_under, first_difference, normalize, normalize_line_endings};
+use crate::{Edition, Error, Metadata, Repository, files_under, first_difference, normalize, normalize_line_endings};
 
 /// The workspace package whose `[[example]]` targets each need a case when `require-example-targets` is set.
 pub(crate) const EXAMPLE_PACKAGE: &str = "ryft";
@@ -663,12 +663,11 @@ impl Inventory {
         Ok(tables.join("\n\n") + "\n")
     }
 
-    /// Renders the dependency entries that the guide shows for `case`, which pin every Ryft crate to the full commit
-    /// `revision` of the public repository. A reader pastes exactly this text, and `check install` builds with it.
-    pub(crate) fn displayed_dependency_entries(&self, case: &Case, revision: &str) -> Result<String, Error> {
-        self.dependency_entries(case, |_| {
-            Ok(vec![format!("git = \"{}\"", Repository::URL), format!("rev = \"{revision}\"")])
-        })
+    /// Renders the dependency entries that the book of `edition` shows for `case`. The development book pins every Ryft
+    /// crate to the full commit of the public repository, and a release book names the released version of each. A
+    /// reader pastes exactly this text, and `check install` builds with it.
+    pub(crate) fn displayed_dependency_entries(&self, case: &Case, edition: &Edition) -> Result<String, Error> {
+        self.dependency_entries(case, |package| edition.dependency_source(package))
     }
 
     /// Checks every include directive of every chapter against the sources, before mdBook runs.
@@ -1482,7 +1481,7 @@ pub(crate) mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use crate::tests::{metadata, package};
+    use crate::tests::{metadata, package, release};
 
     use super::*;
 
@@ -2320,6 +2319,27 @@ shown-in = [\"chapter.md\"]
         );
         files[0].1 = files[0].1.replace("\"3.27.0\"", "3");
         assert_eq!(message(load(&files).2), "dependency set `reference`: `tempfile`: `version` must be a string");
+    }
+
+    #[test]
+    fn test_inventory_displayed_dependency_entries() {
+        let (_directory, _repository, inventory) = load(&guide(""));
+        let inventory = inventory.unwrap();
+        let development = Edition::Development { commit: "0123".to_string(), dirty: false };
+        assert_eq!(
+            inventory.displayed_dependency_entries(&inventory.cases()[0], &development).unwrap(),
+            "[dependencies.ryft]\ngit = \"https://github.com/eaplatanios/ryft\"\nrev = \"0123\"\n\
+             default-features = false\n\n[dependencies.ryft-optimizers]\n\
+             git = \"https://github.com/eaplatanios/ryft\"\nrev = \"0123\"\n",
+        );
+
+        // A release book names the version of each package, which need not be the facade's.
+        let release = Edition::Release(release(true));
+        assert_eq!(
+            inventory.displayed_dependency_entries(&inventory.cases()[0], &release).unwrap(),
+            "[dependencies.ryft]\nversion = \"0.0.4\"\ndefault-features = false\n\n\
+             [dependencies.ryft-optimizers]\nversion = \"0.0.2\"\n",
+        );
     }
 
     #[test]

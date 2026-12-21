@@ -16,12 +16,17 @@ include = [
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
+
+[package.metadata.docs.rs]
+features = ["cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 shared-version = true

@@ -24,7 +24,9 @@ permissions:
 
 # Every job builds in a fresh Cargo target directory, so incremental compilation only writes caches that no later build
 # reads. The release tag is the one that the entry page of the API reference links to, which is `REFERENCE_RELEASE_TAG`
-# in `crates/ryft-docs/src/api.rs`, so change both together.
+# in `crates/ryft-docs/src/api.rs`, so change both together. The bundle of a released book is named as `bundle_name` in
+# `crates/ryft-docs/src/versions.rs` names it, and the steps below that download and check those bundles repeat that
+# name.
 env:
   CARGO_INCREMENTAL: "0"
   REFERENCE_RELEASE_TAG: documentation
@@ -83,10 +85,16 @@ jobs:
     outputs:
       reference-name: ${{ steps.reference.outputs.name }}
       reference-sha256: ${{ steps.reference.outputs.sha256 }}
+      versions: ${{ steps.bundles.outputs.versions }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      # The deploy job below makes this decision. Its script is tested here, where every pull request runs it.
+      - name: Test the Stale-Run Decision of the Deployment
+        shell: bash
+        run: bash .github/scripts/check_deploy_revision_test.sh
 
       - name: Install Rust Toolchain
         shell: bash
@@ -112,17 +120,42 @@ jobs:
         shell: bash
         run: cargo run --locked -p ryft-docs -- check api --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
+      # Every deployment replaces the whole site, so it carries again each released book that `docs/versions.toml`
+      # retains. Each bundle comes from the assets of its `v<version>` release. The build below checks it against the
+      # digest recorded in that file, so this step only downloads. With no version listed it downloads nothing. The
+      # list of versions is passed on to the check of the public site.
+      - name: Download the Retained Release Books
+        id: bundles
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/guide-bundles"
+          VERSIONS=$(python3 -c '
+          import json, tomllib
+          with open("docs/versions.toml", "rb") as file:
+              print(json.dumps([entry["version"] for entry in tomllib.load(file).get("versions", [])]))
+          ')
+          echo "versions=$VERSIONS" >> "$GITHUB_OUTPUT"
+          for VERSION in $(jq -r '.[]' <<< "$VERSIONS"); do
+            gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "ryft-guide-v$VERSION.tar.gz" \
+              --dir "$RUNNER_TEMP/guide-bundles"
+          done
+
       # The publication build shares the work directory of the API check, so it puts the Pages artifact that was just
       # checked under `api/` and builds none of its own. It leaves out the chapters that are not published yet and
       # fails when the checkout differs from the commit. It also runs after a failed API check, so that a problem of
       # the guide is reported in the same run. It then builds the Pages artifact itself if the check did not leave one
-      # that passed.
+      # that passed. It inserts the retained released books before it checks the size of the site, and rejects a
+      # bundle whose digest differs from `docs/versions.toml`.
       - name: Build and Check the Site
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.bundles.outcome == 'success' }}
         shell: bash
         run: |
           cargo run --locked -p ryft-docs -- tools
-          cargo run --locked -p ryft-docs -- build --publish --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+          cargo run --locked -p ryft-docs -- build --publish --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs" \
+            --versions docs/versions.toml --bundles-dir "$RUNNER_TEMP/guide-bundles"
 
       # The preview holds the guide as `main` would publish it, without the pages of the API reference, which would
       # make every preview several hundred megabytes large. The build above already resolved the guide's links to
@@ -278,8 +311,9 @@ jobs:
           gh release download "$REFERENCE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir published
           echo "$SHA256  published/$NAME" | sha256sum --check
 
-  # Publishes the site that `check-guide-and-api` uploaded. It holds only the two permissions that a Pages deployment
-  # needs, and it checks out no code. Deployments wait for each other.
+  # Publishes the site that `check-guide-and-api` uploaded. It holds the two permissions that a Pages deployment needs,
+  # and the permission to read the one script that decides whether a run is stale, which is all that it checks out.
+  # Deployments wait for each other.
   deploy:
     name: Deploy the Site
     needs: [check-host, check-xla-cpu, check-guide-and-api, check-install, publish-reference]
@@ -287,6 +321,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -296,23 +331,22 @@ jobs:
       group: pages
       cancel-in-progress: false
     steps:
+      - name: Check Out the Deployment Scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       # A run that waited may hold an older commit than the one that `main` has now, and it must not replace a newer
-      # site. Running this job again by hand is how the owner rolls the site back, so a later attempt only warns.
+      # site. Running this job again by hand is how the owner rolls the site back, so a later attempt only warns. The
+      # script makes that decision, and `check-guide-and-api` tests it.
       - name: Reject a Stale Run
         shell: bash
         env:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           HEAD=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f 1)
-          [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the head of main"; exit 1; }
-          if [[ "$HEAD" == "$GITHUB_SHA" ]]; then
-            echo "$GITHUB_SHA is the head of main."
-          elif [[ "$RUN_ATTEMPT" == "1" ]]; then
-            echo "::error::main is at $HEAD now, so the site of $GITHUB_SHA is not deployed. The run of $HEAD deploys."
-            exit 1
-          else
-            echo "::warning::main is at $HEAD. Attempt $RUN_ATTEMPT deploys the older $GITHUB_SHA, as a rollback does."
-          fi
+          bash .github/scripts/check_deploy_revision.sh "$HEAD" "$GITHUB_SHA" "$RUN_ATTEMPT"
 
       - name: Deploy to GitHub Pages
         id: deployment
@@ -324,6 +358,7 @@ jobs:
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
           SHA256: ${{ needs.check-guide-and-api.outputs.reference-sha256 }}
+          VERSIONS: ${{ needs.check-guide-and-api.outputs.versions }}
         run: |
           BASE="${PAGE_URL%/}"
           fetch() { curl --fail --silent --show-error --location --retry 3 "$@"; }
@@ -380,3 +415,22 @@ jobs:
           echo "$SHA256  reference.tar.gz" | sha256sum --check
           fetch "$DOWNLOAD.sha256" | grep -F "$SHA256" > /dev/null \
             || { echo "::error::the published checksum differs"; exit 1; }
+
+          # Each retained released book is served under its tag and listed by the manifest and the index of versions,
+          # and the entry page links to that index. A site that retains no released book has nothing more to check.
+          if [[ "$(jq 'length' <<< "$VERSIONS")" != 0 ]]; then
+            fetch "$BASE/versions.json" > versions.json
+            jq -e --argjson expected "$VERSIONS" '.schema == 1 and [.versions[].version] == $expected' versions.json \
+              > /dev/null || { echo "::error::versions.json does not list the versions $VERSIONS"; exit 1; }
+            grep -Fq 'href="versions.html"' index.html \
+              || { echo "::error::the entry page does not link to the index of versions"; exit 1; }
+            fetch "$BASE/versions.html" > versions.html
+            for VERSION in $(jq -r '.[]' <<< "$VERSIONS"); do
+              grep -Fq "id=\"v$VERSION\"" versions.html \
+                || { echo "::error::versions.html does not list $VERSION"; exit 1; }
+              fetch "$BASE/v$VERSION/revision.json" | jq -e --arg version "$VERSION" '.version == $version' \
+                > /dev/null || { echo "::error::$BASE/v$VERSION/ does not serve the book of $VERSION"; exit 1; }
+              fetch "$BASE/v$VERSION/index.html" | grep -Fq "/tree/v$VERSION" \
+                || { echo "::error::the entry page of v$VERSION does not name its tag"; exit 1; }
+            done
+          fi

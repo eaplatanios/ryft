@@ -373,3 +373,84 @@ html.ayu {
     opacity: 0.8;
     overflow-wrap: anywhere;
 }
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Versions
+
+   `guide.js` adds the version selector to the menu bar when the site carries released books. Its list opens below
+   the button like mdBook's theme list, and its entries are links.
+   ------------------------------------------------------------------------------------------------------------------ */
+
+.version-menu {
+    position: relative;
+    display: inline-block;
+    margin-inline-end: 4px;
+}
+
+.version-toggle {
+    border: 1px solid var(--theme-popup-border);
+    border-radius: 4px;
+    padding: 2px 8px;
+    color: var(--icons);
+    background: none;
+    font: inherit;
+    font-size: 1.4rem;
+    line-height: 1.6;
+    cursor: pointer;
+}
+
+.version-toggle::after {
+    content: " \25BE";
+}
+
+.version-toggle:hover {
+    color: var(--icons-hover);
+}
+
+.version-toggle:focus-visible,
+.version-list a:focus-visible {
+    outline: 2px solid var(--links);
+    outline-offset: 2px;
+}
+
+.version-list {
+    position: absolute;
+    inset-inline-end: 0;
+    top: 100%;
+    z-index: 1000;
+    min-width: 100%;
+    margin: 4px 0 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--theme-popup-border);
+    border-radius: 4px;
+    background: var(--theme-popup-bg);
+    font-size: 1.4rem;
+    line-height: 25px;
+    overflow: hidden;
+}
+
+.version-list[hidden] {
+    display: none;
+}
+
+.version-list a {
+    display: block;
+    padding: 2px 20px;
+    white-space: nowrap;
+    color: var(--fg);
+}
+
+.version-list a:hover {
+    background-color: var(--theme-hover);
+}
+
+.version-list a[aria-current="page"] {
+    font-weight: bold;
+}
+
+@media print {
+    .version-menu {
+        display: none;
+    }
+}

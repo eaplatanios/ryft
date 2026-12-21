@@ -2,16 +2,22 @@
 name = "ryft-cuda"
 version = "0.0.1"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-cuda"
 description = "CUDA kernel loading, compilation, and execution support for Ryft."
 keywords = ["ryft", "cuda", "gpu", "kernel", "driver"]
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 categories.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+features = ["xla", "cutile", "cuda-12", "cuda-13"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

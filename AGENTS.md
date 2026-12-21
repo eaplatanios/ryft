@@ -45,6 +45,8 @@ and preserve unrelated work, including the user's staged changes.
   failures separately. Check off completed steps and record results and remaining limitations in the plan.
 - After a durable user correction, improve the existing rule or skill that owns it. Link to specialized guidance
   instead of duplicating it. Keep one-off facts in the task plan.
+- Never publish crates, push tags or create release assets from a checkout. Releases and the versions that the
+  documentation site retains follow [Releases and Versions](CONTRIBUTING.md#releases-and-versions).
 
 ## Verification
 
