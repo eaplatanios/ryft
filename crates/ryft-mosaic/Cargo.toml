@@ -2,6 +2,7 @@
 name = "ryft-mosaic"
 version = "0.0.1"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-mosaic"
 description = "Mosaic kernel loading, compilation, and execution support for Ryft."
 keywords = ["ryft", "mosaic", "compiler", "gpu", "kernels"]
 include = [
@@ -16,10 +17,15 @@ include = [
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 categories.workspace = true
 license.workspace = true
+
+[package.metadata.docs.rs]
+features = ["xla"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

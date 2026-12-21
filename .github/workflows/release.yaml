@@ -1,0 +1,715 @@
+name: Release
+
+# Checks a release of the publishable crates, builds what the release publishes and, when asked to, publishes it.
+# `CONTRIBUTING.md` describes how a release is cut.
+#
+# `preflight` reads the repository, crates.io and the native release assets and changes nothing. `stage` packages every
+# crate, documents each one alone as docs.rs builds it, builds the release book against those builds, runs the guide's
+# recipes against the staged registry and uploads the bundle, the complete API reference and the package archives as
+# workflow artifacts, with their digests as job outputs.
+#
+# A tag that exists is checked as the release. Before the tag exists, a dry run checks the commit that the workflow was
+# started from and builds the release book as a preview, which names the tag as not existing yet. A preview never
+# publishes, and `preflight` fails when `publish` is on and the tag does not exist.
+#
+# With `publish` on, three more jobs run after `stage`, one after another. `publish-crates` publishes each package
+# version that crates.io does not have yet, in the protected `crates-io` environment. `release-assets` attaches the
+# guide bundle and the complete API reference to the `v<version>` release, with `contents: write` and no checkout.
+# `verify-registry` waits for the sparse index, installs the guide's recipes from crates.io and waits for docs.rs,
+# and then prints the `docs/versions.toml` entry of the release. With `verify-only` on, only `preflight` and
+# `verify-registry` run, for a release that is already published.
+#
+# The `crates-io` environment only admits runs started from a tag that matches `v*`, and GitHub checks the ref that the
+# run was started from, not the ref that a job checks out. A publishing run must therefore be started from the release
+# tag itself (`--ref <tag>`), and `preflight` rejects any other. Dry runs and `verify-only` runs need no environment and
+# can start from `main`. The workflow never creates or moves a tag, a branch or a commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, `v<version of the ryft package>`"
+        required: true
+        type: string
+      publish:
+        description: >-
+          Publish the crates and the release assets. The run must be started from the release tag itself, which must
+          exist, and the `crates-io` environment asks for an approval before anything is published
+        required: false
+        type: boolean
+        default: false
+      verify-only:
+        description: >-
+          Skip staging and publishing, and only check the published release against crates.io and docs.rs
+        required: false
+        type: boolean
+        default: false
+
+# Releases never run at the same time, and a running release is never canceled.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  preflight:
+    name: Check the Release Inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      mode: ${{ steps.source.outputs.mode }}
+      version: ${{ steps.source.outputs.version }}
+      unpublished: ${{ steps.registry.outputs.unpublished }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      PUBLISH: ${{ inputs.publish }}
+      VERIFY_ONLY: ${{ inputs.verify-only }}
+    steps:
+      # A publishing run must start from the tag, because the `crates-io` environment admits only tag refs.
+      # Failing here saves the hours that `stage` takes before the environment would refuse the run.
+      - name: Check the Inputs
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "::error::the tag '$TAG' is not of the form v<major>.<minor>.<patch>"; exit 1; }
+          if [[ "$PUBLISH" == "true" && "$VERIFY_ONLY" == "true" ]]; then
+            echo "::error::\`publish\` and \`verify-only\` exclude each other"
+            exit 1
+          fi
+          if [[ "$PUBLISH" == "true" && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::a publishing run must start from the tag itself, and this one started from $GITHUB_REF." \
+              "Run \`gh workflow run release.yaml --ref $TAG -f tag=$TAG -f publish=true\`"
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The release is the tag when it exists. A dry run before the tag checks the commit that the workflow runs on.
+      - name: Find the Released Commit
+        id: source
+        shell: bash
+        run: |
+          if COMMIT=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
+            MODE=release
+          else
+            COMMIT=$GITHUB_SHA
+            MODE=release-preview
+            echo "::warning::the tag $TAG does not exist, so this dry run checks $COMMIT as a preview of the release"
+          fi
+          # A preview is never published or verified as a release. This check fails the run instead of skipping the
+          # later jobs, so that no condition elsewhere can let a preview through.
+          if [[ "$MODE" != release && ( "$PUBLISH" == "true" || "$VERIFY_ONLY" == "true" ) ]]; then
+            echo "::error::the tag $TAG does not exist, so there is no release to publish or verify"
+            exit 1
+          fi
+          if [[ "$PUBLISH" == "true" && "$COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error::the run is at $GITHUB_SHA, and the tag $TAG names $COMMIT"
+            exit 1
+          fi
+          git merge-base --is-ancestor "$COMMIT" origin/main \
+            || { echo "::error::$COMMIT is not on main, and a release is cut from main"; exit 1; }
+          git checkout --quiet --detach "$COMMIT"
+          {
+            echo "commit=$COMMIT"
+            echo "mode=$MODE"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
+
+      # The documentation and CI workflows must have passed for exactly this commit.
+      - name: Check the Workflows of the Commit
+        shell: bash
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          for WORKFLOW in docs.yaml ci.yaml; do
+            RESULTS=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" --commit "$COMMIT" \
+              --json conclusion --jq '[.[].conclusion]')
+            jq -e 'any(.[]; . == "success")' <<< "$RESULTS" > /dev/null \
+              || { echo "::error::$WORKFLOW has no successful run for $COMMIT ($RESULTS)"; exit 1; }
+          done
+
+      # The tag names the version of the facade, and every requirement between publishable workspace packages must
+      # accept the version of the package that it names.
+      - name: Check the Versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 > metadata.json
+          FACADE=$(jq -r '.packages[] | select(.name == "ryft") | .version' metadata.json)
+          [[ "$FACADE" == "$VERSION" ]] || { echo "::error::the ryft package is at $FACADE, not $VERSION"; exit 1; }
+          jq -r '
+            ([.packages[] | select(.publish != []) | {key: .name, value: .version}] | from_entries) as $versions
+            | .packages[] | select(.publish != []) | .name as $package
+            | .dependencies[] | select(.kind != "dev" and $versions[.name] != null)
+            | "\($package) \(.name) \(.req) \($versions[.name])"
+          ' metadata.json > requirements.txt
+          FAILED=0
+          while read -r PACKAGE DEPENDENCY REQUIREMENT ACTUAL; do
+            if [[ "$REQUIREMENT" != "^$ACTUAL" && "$REQUIREMENT" != "=$ACTUAL" ]]; then
+              echo "::error::$PACKAGE requires $DEPENDENCY $REQUIREMENT, and the workspace has $ACTUAL"
+              FAILED=1
+            fi
+          done < requirements.txt
+          [[ "$FAILED" == 0 ]] || exit 1
+          jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' metadata.json > packages.txt
+          cat packages.txt
+
+      # A version that crates.io already has cannot be published again. `stage` compares its archive with the one on
+      # crates.io, which must be byte for byte the same.
+      - name: Check crates.io
+        id: registry
+        shell: bash
+        run: |
+          : > published.txt
+          : > unpublished.txt
+          while read -r PACKAGE VERSION; do
+            STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 \
+              --user-agent "ryft-release-preflight" "https://crates.io/api/v1/crates/$PACKAGE/$VERSION")
+            case "$STATUS" in
+              200) echo "$PACKAGE $VERSION is already on crates.io"; echo "$PACKAGE $VERSION" >> published.txt ;;
+              404) echo "$PACKAGE $VERSION is not on crates.io yet"; echo "$PACKAGE $VERSION" >> unpublished.txt ;;
+              *) echo "::error::crates.io answered $STATUS for $PACKAGE $VERSION"; exit 1 ;;
+            esac
+          done < packages.txt
+          echo "unpublished=$(awk '{ printf "%s%s@%s", (NR > 1 ? " " : ""), $1, $2 }' unpublished.txt)" \
+            >> "$GITHUB_OUTPUT"
+
+      # Each package that the release publishes is tagged `<package>-v<version>` at the released commit, beside the
+      # facade's `v<version>`. A package whose version crates.io already has keeps the tag of its earlier release.
+      - name: Check the Package Tags
+        if: ${{ steps.source.outputs.mode == 'release' }}
+        shell: bash
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          FAILED=0
+          while read -r PACKAGE VERSION; do
+            [[ "$PACKAGE" == ryft ]] && continue
+            PACKAGE_TAG="$PACKAGE-v$VERSION"
+            TAGGED=$(git rev-parse --verify --quiet "refs/tags/$PACKAGE_TAG^{commit}" || true)
+            if [[ "$TAGGED" == "$COMMIT" ]]; then
+              echo "$PACKAGE_TAG names $COMMIT"
+            elif grep --quiet --line-regexp --fixed-strings "$PACKAGE $VERSION" unpublished.txt; then
+              echo "::error::$PACKAGE $VERSION is published by this release, so $PACKAGE_TAG must name $COMMIT" \
+                "(it names ${TAGGED:-nothing})"
+              FAILED=1
+            else
+              echo "$PACKAGE $VERSION is already on crates.io, and $PACKAGE_TAG names ${TAGGED:-nothing}"
+            fi
+          done < packages.txt
+          [[ "$FAILED" == 0 ]] || exit 1
+
+      # Published `ryft-xla-sys` versions download these archives from the release of their XLA pin, without a token.
+      - name: Check the Native Archives
+        shell: bash
+        run: |
+          COMMIT=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
+          RELEASE="ryft-xla-sys-$COMMIT"
+          ASSETS=$(gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name') \
+            || { echo "::error::could not read the release $RELEASE"; exit 1; }
+          [[ -n "$ASSETS" ]] || { echo "::error::$RELEASE has no assets"; exit 1; }
+          while read -r ASSET; do
+            curl --fail --silent --show-error --location --retry 3 --range 0-0 --output /dev/null \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE/$ASSET" \
+              || { echo "::error::$ASSET of $RELEASE does not download without a token"; exit 1; }
+            echo "$ASSET downloads without a token"
+          done <<< "$ASSETS"
+
+  stage:
+    name: Stage the Release
+    needs: preflight
+    if: ${{ !inputs.verify-only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      guide-name: ${{ steps.digests.outputs.guide-name }}
+      guide-sha256: ${{ steps.digests.outputs.guide-sha256 }}
+      reference-name: ${{ steps.digests.outputs.reference-name }}
+      reference-sha256: ${{ steps.digests.outputs.reference-sha256 }}
+    env:
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The work directory of `ryft-docs`, which every later step shares.
+      - name: Set the Work Directory
+        shell: bash
+        run: echo "WORK=$RUNNER_TEMP/ryft-docs" >> "$GITHUB_ENV"
+
+      # `check api --docs-rs` documents each package with the nightly toolchain, as docs.rs does.
+      - name: Install Rust Toolchains
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt
+          rustup toolchain install nightly --profile minimal
+          cargo --version
+          rustc --version
+          rustc +nightly --version
+
+      # The versions in the cache key and in the install command are the ones that `ryft-docs tools` checks. Change
+      # them together with the pins in `crates/ryft-docs/src/book.rs`, `crates/ryft-docs/README.md` and `docs.yaml`.
+      - name: Cache Pinned mdBook Tools
+        id: tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: docs/target/tools
+          key: mdbook-tools-${{ runner.os }}-${{ runner.arch }}-mdbook-0.5.4-mdbook-katex-0.10.0
+
+      - name: Install Pinned mdBook Tools
+        if: ${{ steps.tools.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: cargo install --locked --root docs/target/tools mdbook@0.5.4 mdbook-katex@0.10.0
+
+      # Packages every crate, checks the archives, builds both API artifacts, names the complete reference after the
+      # release and documents each packaged crate alone against a staged registry.
+      - name: Package and Document Each Crate
+        shell: bash
+        run: cargo run --locked -p ryft-docs -- check api --docs-rs "--$MODE" --timeout 1800 --work-dir "$WORK"
+
+      # A version that crates.io already has must be the archive that was just packaged. The files of this step stay
+      # outside the checkout, because the release book is only built from a working tree that matches the tag.
+      - name: Compare with crates.io
+        shell: bash
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' > "$RUNNER_TEMP/packages.txt"
+          while read -r PACKAGE VERSION; do
+            ARCHIVE="$WORK/api/package/package/$PACKAGE-$VERSION.crate"
+            [[ -f "$ARCHIVE" ]] || { echo "::error::check api wrote no $ARCHIVE"; exit 1; }
+            STATUS=$(curl --silent --location --retry 3 --user-agent "ryft-release-stage" \
+              --output "$RUNNER_TEMP/published.crate" --write-out '%{http_code}' \
+              "https://static.crates.io/crates/$PACKAGE/$PACKAGE-$VERSION.crate")
+            case "$STATUS" in
+              200) cmp --silent "$RUNNER_TEMP/published.crate" "$ARCHIVE" \
+                     || { echo "::error::crates.io has a different $PACKAGE $VERSION"; exit 1; } ;;
+              403 | 404) ;;
+              *) echo "::error::crates.io answered $STATUS for the archive of $PACKAGE $VERSION"; exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/packages.txt"
+
+      # The release book sends its API links to the docs.rs pages of the released versions, and each link and fragment
+      # must exist in the docs.rs-style build of the step before.
+      - name: Build the Release Book
+        shell: bash
+        run: |
+          cargo run --locked -p ryft-docs -- tools
+          cargo run --locked -p ryft-docs -- build "--$MODE" --timeout 1800 --work-dir "$WORK" \
+            --docs-rs-dir "$WORK/api/docs-rs/doc"
+
+      # The guide's recipes resolve the Ryft packages from the staged registry as a reader's project would from
+      # crates.io.
+      # TODO(eaplatanios): Also run `check install xla-cpu --registry` once its target directory fits beside the rest of
+      #  this job on a hosted runner, or in a job of its own with the registry as an artifact.
+      - name: Check the Install Path Against the Staged Registry
+        shell: bash
+        run: |
+          cargo run --locked -p ryft-docs -- check install host --registry "$WORK/api/docs-rs/registry" \
+            --timeout 2700 --work-dir "$WORK"
+
+      - name: Record the Digests
+        id: digests
+        shell: bash
+        run: |
+          GUIDE="ryft-guide-$TAG.tar.gz"
+          REFERENCE="ryft-api-reference-$TAG.tar.gz"
+          (cd "$WORK/release" && sha256sum --check "$GUIDE.sha256")
+          (cd "$WORK/api/archive" && sha256sum --check "$REFERENCE.sha256")
+          {
+            echo "guide-name=$GUIDE"
+            echo "guide-sha256=$(cut -d ' ' -f 1 "$WORK/release/$GUIDE.sha256")"
+            echo "reference-name=$REFERENCE"
+            echo "reference-sha256=$(cut -d ' ' -f 1 "$WORK/api/archive/$REFERENCE.sha256")"
+          } >> "$GITHUB_OUTPUT"
+          (cd "$WORK/api/package/package" && sha256sum ./*.crate) | tee crates.sha256
+
+      - name: Upload the Staged Release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staged-release-${{ inputs.tag }}
+          path: |
+            ${{ runner.temp }}/ryft-docs/release/${{ steps.digests.outputs.guide-name }}
+            ${{ runner.temp }}/ryft-docs/release/${{ steps.digests.outputs.guide-name }}.sha256
+            ${{ runner.temp }}/ryft-docs/api/archive/${{ steps.digests.outputs.reference-name }}
+            ${{ runner.temp }}/ryft-docs/api/archive/${{ steps.digests.outputs.reference-name }}.sha256
+            ${{ runner.temp }}/ryft-docs/api/package/package/*.crate
+            crates.sha256
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+  # Publishes each package version that crates.io does not have yet, from the tag, with the token of the protected
+  # `crates-io` environment. Only the publishing step sees the token, and with `--no-verify` it runs no code of the
+  # repository, neither build scripts nor procedural macros. `stage` has already documented each archive alone, and this
+  # job publishes only archives that are byte for byte the ones that `stage` checked.
+  # TODO(eaplatanios): Switch each package to crates.io Trusted Publishing once it exists there, drop the
+  #  `CARGO_REGISTRY_TOKEN` secret and revoke the token.
+  publish-crates:
+    name: Publish the Crates
+    needs: [preflight, stage]
+    if: ${{ inputs.publish && needs.preflight.outputs.mode == 'release' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    environment: crates-io
+    env:
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      TAG: ${{ inputs.tag }}
+      UNPUBLISHED: ${{ needs.preflight.outputs.unpublished }}
+    steps:
+      # `preflight` already enforces these, and they are checked again where the token is available.
+      - name: Check the Release Run
+        shell: bash
+        run: |
+          [[ "$MODE" == release ]] || { echo "::error::a preview of a release is never published"; exit 1; }
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" ]] \
+            || { echo "::error::a publishing run must start from refs/tags/$TAG, not $GITHUB_REF"; exit 1; }
+          [[ "$GITHUB_SHA" == "$COMMIT" ]] || { echo "::error::the run is at $GITHUB_SHA, not at $COMMIT"; exit 1; }
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The checkout must be the released commit, and each package that this job publishes must carry its own tag
+      # there. A re-run publishes the same set, so the same tags must still name the same commit.
+      - name: Check the Tags
+        shell: bash
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]] || { echo "::error::the checkout of $TAG is not $COMMIT"; exit 1; }
+          [[ "$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")" == "$COMMIT" ]] \
+            || { echo "::error::$TAG does not name $COMMIT"; exit 1; }
+          read -ra ENTRIES <<< "$UNPUBLISHED"
+          for ENTRY in "${ENTRIES[@]}"; do
+            PACKAGE=${ENTRY%@*}
+            VERSION=${ENTRY#*@}
+            [[ "$PACKAGE" == ryft ]] && continue
+            TAGGED=$(git rev-parse --verify --quiet "refs/tags/$PACKAGE-v$VERSION^{commit}" || true)
+            [[ "$TAGGED" == "$COMMIT" ]] \
+              || { echo "::error::$PACKAGE-v$VERSION must name $COMMIT (it names ${TAGGED:-nothing})"; exit 1; }
+            echo "$PACKAGE-v$VERSION names $COMMIT"
+          done
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Download the Staged Release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staged-release-${{ inputs.tag }}
+          path: ${{ runner.temp }}/staged
+
+      # Packages the versions to publish together, as `cargo publish` packages them, and requires each archive to be
+      # the one that `stage` checked.
+      - name: Compare the Archives with the Staged Release
+        shell: bash
+        run: |
+          if [[ -z "$UNPUBLISHED" ]]; then
+            echo "crates.io already has every package version of $TAG"
+            exit 0
+          fi
+          read -ra ENTRIES <<< "$UNPUBLISHED"
+          ARGUMENTS=()
+          for ENTRY in "${ENTRIES[@]}"; do
+            ARGUMENTS+=(--package "${ENTRY%@*}")
+          done
+          CARGO_TARGET_DIR="$RUNNER_TEMP/package" cargo package --locked --no-verify "${ARGUMENTS[@]}"
+          DIGESTS=$(find "$RUNNER_TEMP/staged" -type f -name crates.sha256)
+          [[ -n "$DIGESTS" ]] && (( $(wc -l <<< "$DIGESTS") == 1 )) \
+            || { echo "::error::the staged release holds no single crates.sha256"; exit 1; }
+          for ENTRY in "${ENTRIES[@]}"; do
+            ARCHIVE="${ENTRY%@*}-${ENTRY#*@}.crate"
+            EXPECTED=$(awk -v archive="./$ARCHIVE" '$2 == archive { print $1 }' "$DIGESTS")
+            [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::stage recorded no digest of $ARCHIVE"; exit 1; }
+            echo "$EXPECTED  $RUNNER_TEMP/package/package/$ARCHIVE" | sha256sum --check \
+              || { echo "::error::$ARCHIVE differs from the archive that stage checked"; exit 1; }
+          done
+
+      # Cargo publishes the selected packages in dependency order and waits for each to reach the index before it
+      # publishes the packages that depend on it. Each attempt asks crates.io again which versions are still missing,
+      # because a version that crates.io has cannot be published again. That makes a re-run, or a retry after a
+      # partial failure, publish only the rest. crates.io limits how fast new crates may be published, and answers 429
+      # when the limit is reached, so a retry after that waits for the limit to recover.
+      - name: Publish the Crates
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          [[ -n "$CARGO_REGISTRY_TOKEN" ]] \
+            || { echo "::error::the crates-io environment has no CARGO_REGISTRY_TOKEN secret"; exit 1; }
+          read -ra ENTRIES <<< "$UNPUBLISHED"
+          for ATTEMPT in 1 2 3 4; do
+            ARGUMENTS=()
+            for ENTRY in "${ENTRIES[@]}"; do
+              PACKAGE=${ENTRY%@*}
+              VERSION=${ENTRY#*@}
+              STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 \
+                --user-agent "ryft-release-publish" "https://crates.io/api/v1/crates/$PACKAGE/$VERSION")
+              case "$STATUS" in
+                200) echo "$PACKAGE $VERSION is on crates.io" ;;
+                404) ARGUMENTS+=(--package "$PACKAGE") ;;
+                *) echo "::error::crates.io answered $STATUS for $PACKAGE $VERSION"; exit 1 ;;
+              esac
+            done
+            (( ${#ARGUMENTS[@]} > 0 )) || { echo "crates.io has every package version of $TAG"; exit 0; }
+            [[ "$ATTEMPT" != 4 ]] || break
+            if cargo publish --locked --no-verify "${ARGUMENTS[@]}" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+              continue
+            fi
+            WAIT=120
+            if grep --quiet "429" "$RUNNER_TEMP/publish.log"; then
+              WAIT=660
+            fi
+            echo "::warning::publishing attempt $ATTEMPT failed, so the missing versions are retried in $WAIT seconds"
+            sleep "$WAIT"
+          done
+          echo "::error::crates.io still lacks some package versions of $TAG after three attempts"
+          exit 1
+
+  # Attaches the guide bundle and the complete API reference to the `v<version>` release, once the crates are
+  # published. It holds the only write permission of the workflow and checks out no code. An asset that the release
+  # already has is never replaced, so a re-run only adds the missing ones, and the final check fails if an existing
+  # asset differs from the staged one.
+  release-assets:
+    name: Attach the Release Assets
+    needs: [preflight, stage, publish-crates]
+    if: ${{ inputs.publish && needs.preflight.outputs.mode == 'release' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      GUIDE: ${{ needs.stage.outputs.guide-name }}
+      GUIDE_SHA256: ${{ needs.stage.outputs.guide-sha256 }}
+      REFERENCE: ${{ needs.stage.outputs.reference-name }}
+      REFERENCE_SHA256: ${{ needs.stage.outputs.reference-sha256 }}
+    steps:
+      - name: Download the Staged Release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staged-release-${{ inputs.tag }}
+          path: staged
+
+      # The digests must be the ones that `stage` computed, in the checksum files and in the archives themselves.
+      - name: Verify the Digests
+        shell: bash
+        run: |
+          [[ "$MODE" == release ]] || { echo "::error::a preview of a release is never published"; exit 1; }
+          [[ "$GUIDE" == "ryft-guide-$TAG.tar.gz" ]] || { echo "::error::unexpected name $GUIDE"; exit 1; }
+          [[ "$REFERENCE" == "ryft-api-reference-$TAG.tar.gz" ]] \
+            || { echo "::error::unexpected name $REFERENCE"; exit 1; }
+          mkdir assets
+          for NAME in "$GUIDE" "$GUIDE.sha256" "$REFERENCE" "$REFERENCE.sha256"; do
+            FOUND=$(find staged -type f -name "$NAME")
+            [[ -n "$FOUND" ]] && (( $(wc -l <<< "$FOUND") == 1 )) \
+              || { echo "::error::the staged release holds no single $NAME"; exit 1; }
+            mv "$FOUND" "assets/$NAME"
+          done
+          cd assets
+          for PAIR in "$GUIDE $GUIDE_SHA256" "$REFERENCE $REFERENCE_SHA256"; do
+            read -r NAME SHA256 <<< "$PAIR"
+            [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::stage passed no digest of $NAME"; exit 1; }
+            echo "$SHA256  $NAME" | sha256sum --check
+            [[ "$(cat "$NAME.sha256")" == "$SHA256  $NAME" ]] || { echo "::error::$NAME.sha256 differs"; exit 1; }
+          done
+
+      # `--verify-tag` makes the release refuse to create a tag that does not exist.
+      - name: Attach the Assets to the Release
+        shell: bash
+        working-directory: assets
+        env:
+          NOTES: >-
+            The guide of this release, as the documentation site shows it under its version, and the complete API
+            reference of the released packages. Each archive has a SHA-256 checksum file beside it. The packages are
+            on crates.io and their API documentation is on docs.rs.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "the release $TAG exists"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Ryft $VERSION" --notes "$NOTES"
+          fi
+          ATTACHED=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for NAME in "$GUIDE" "$GUIDE.sha256" "$REFERENCE" "$REFERENCE.sha256"; do
+            if grep --quiet --line-regexp --fixed-strings "$NAME" <<< "$ATTACHED"; then
+              echo "$TAG already has $NAME, which the next step compares with the staged one"
+            else
+              gh release upload "$TAG" "$NAME" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+
+      # Readers and `docs.yaml` download the assets without a token, so the check does too.
+      - name: Verify the Published Assets
+        shell: bash
+        run: |
+          mkdir published
+          for NAME in "$GUIDE" "$GUIDE.sha256" "$REFERENCE" "$REFERENCE.sha256"; do
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 10 \
+              --output "published/$NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME"
+            cmp "assets/$NAME" "published/$NAME" \
+              || { echo "::error::the published $NAME differs from the staged one"; exit 1; }
+          done
+          echo "$GUIDE_SHA256  published/$GUIDE" | sha256sum --check
+          echo "$REFERENCE_SHA256  published/$REFERENCE" | sha256sum --check
+
+  # Checks the published release as a reader meets it, and prints the `docs/versions.toml` entry that deploys its guide.
+  # docs.rs can take hours, so this job also runs alone with `verify-only`, from any ref and without the environment.
+  verify-registry:
+    name: Verify the Published Release
+    needs: [preflight, stage, publish-crates, release-assets]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.mode == 'release'
+      && (inputs.verify-only || (inputs.publish && needs.release-assets.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      STAGED_GUIDE_SHA256: ${{ needs.stage.outputs.guide-sha256 }}
+      DOCS_RS_TIMEOUT_MINUTES: "180"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Install Rust Toolchain
+        shell: bash
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]] || { echo "::error::the checkout of $TAG is not $COMMIT"; exit 1; }
+          rustup toolchain install
+          rustup component add rustfmt
+          cargo --version
+          rustc --version
+          cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' > "$RUNNER_TEMP/packages.txt"
+
+      # The sparse index is what Cargo resolves from, and it can trail the crates.io API for a few minutes.
+      - name: Wait for the Sparse Index
+        shell: bash
+        run: |
+          DEADLINE=$((SECONDS + 1800))
+          while read -r PACKAGE VERSION; do
+            NAME=$(tr '[:upper:]' '[:lower:]' <<< "$PACKAGE")
+            case ${#NAME} in
+              1) INDEX_PATH="1/$NAME" ;;
+              2) INDEX_PATH="2/$NAME" ;;
+              3) INDEX_PATH="3/${NAME:0:1}/$NAME" ;;
+              *) INDEX_PATH="${NAME:0:2}/${NAME:2:2}/$NAME" ;;
+            esac
+            until curl --fail --silent --retry 3 --user-agent "ryft-release-verify" --header "Cache-Control: no-cache" \
+                "https://index.crates.io/$INDEX_PATH" \
+                | jq --exit-status --slurp --arg version "$VERSION" \
+                  'any(.[]; .vers == $version and (.yanked | not))' > /dev/null; do
+              (( SECONDS < DEADLINE )) \
+                || { echo "::error::the sparse index has no $PACKAGE $VERSION after 30 minutes"; exit 1; }
+              sleep 30
+            done
+            echo "the sparse index has $PACKAGE $VERSION"
+          done < "$RUNNER_TEMP/packages.txt"
+
+      # Each recipe gets a fresh project and lockfile that resolve the released versions from crates.io, and every Ryft
+      # package must come from there, not from a path or a Git repository.
+      - name: Check the Install Path Against crates.io
+        shell: bash
+        run: |
+          cargo run --locked -p ryft-docs -- check install host --release --timeout 2700 \
+            --work-dir "$RUNNER_TEMP/ryft-docs"
+
+      # docs.rs answers `status.json` with 404 until the first build of a version finishes, and then with `doc_status`
+      # true when it built the documentation and false when the build failed.
+      - name: Wait for docs.rs
+        shell: bash
+        run: |
+          DEADLINE=$((SECONDS + DOCS_RS_TIMEOUT_MINUTES * 60))
+          cp "$RUNNER_TEMP/packages.txt" pending.txt
+          while [[ -s pending.txt ]]; do
+            : > waiting.txt
+            while read -r PACKAGE VERSION; do
+              STATUS=$(curl --silent --retry 3 --user-agent "ryft-release-verify" --output status.json \
+                --write-out '%{http_code}' "https://docs.rs/crate/$PACKAGE/$VERSION/status.json")
+              if [[ "$STATUS" == 200 ]] && jq --exit-status '.doc_status == true' status.json > /dev/null; then
+                echo "docs.rs has built $PACKAGE $VERSION"
+              elif [[ "$STATUS" == 200 ]] && jq --exit-status '.doc_status == false' status.json > /dev/null; then
+                echo "::error::docs.rs failed to build $PACKAGE $VERSION," \
+                  "see https://docs.rs/crate/$PACKAGE/$VERSION/builds"
+                exit 1
+              else
+                echo "$PACKAGE $VERSION" >> waiting.txt
+              fi
+            done < pending.txt
+            mv waiting.txt pending.txt
+            if [[ -s pending.txt ]]; then
+              if (( SECONDS >= DEADLINE )); then
+                echo "::error::docs.rs has not built $(paste -sd ',' pending.txt) within $DOCS_RS_TIMEOUT_MINUTES" \
+                  "minutes. Run this workflow again later with \`verify-only\`"
+                exit 1
+              fi
+              sleep 120
+            fi
+          done
+
+      # The entry pins the bundle that the release serves to readers without a token, which `docs.yaml` downloads.
+      - name: Print the Entry of docs/versions.toml
+        shell: bash
+        run: |
+          GUIDE="ryft-guide-$TAG.tar.gz"
+          mkdir guide
+          for NAME in "$GUIDE" "$GUIDE.sha256"; do
+            curl --fail --silent --show-error --location --retry 3 --output "guide/$NAME" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME"
+          done
+          SHA256=$(sha256sum "guide/$GUIDE" | cut -d ' ' -f 1)
+          [[ "$(cat "guide/$GUIDE.sha256")" == "$SHA256  $GUIDE" ]] \
+            || { echo "::error::$GUIDE.sha256 on the release does not match $GUIDE"; exit 1; }
+          if [[ -n "$STAGED_GUIDE_SHA256" && "$STAGED_GUIDE_SHA256" != "$SHA256" ]]; then
+            echo "::error::the release serves $GUIDE with $SHA256, and stage built $STAGED_GUIDE_SHA256"
+            exit 1
+          fi
+          {
+            echo "### Entry of \`docs/versions.toml\`"
+            echo
+            echo "Add this entry at the top of \`docs/versions.toml\` in a pull request to deploy the guide of $TAG."
+            echo
+            echo '```toml'
+            echo '[[versions]]'
+            echo "version = \"$VERSION\""
+            echo "sha256 = \"$SHA256\""
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -57,10 +57,10 @@ jobs:
                   "ryft-checkpoints", "ryft-kernels", "ryft-macros", "ryft-optimizers", "ryft-cuda",
                   "ryft-rocm", "ryft-docs", "ryft-models", "ryft-tokenizers", "ryft-renderers",
               ],
-              "Native bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
+              "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
               "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton", "ryft-experimental"],
               "Facade": ["ryft", "ryft-checkpoints", "ryft-experiments"],
-              "Macro integration": ["ryft-macros-tests"],
+              "Macro Integration": ["ryft-macros-tests"],
           }
           metadata = json.loads(subprocess.check_output([
               "cargo", "metadata", "--locked", "--no-deps", "--format-version=1",

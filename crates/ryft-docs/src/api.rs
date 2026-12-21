@@ -1,16 +1,19 @@
 //! The `check api` command, which builds and checks the API reference, and the API reference of a built site.
 //!
 //! `check api` reads the reviewed feature profile in `docs/api.toml` and compares it with the public library set that
-//! `cargo metadata` reports. It then builds each rustdoc artifact with one Cargo invocation in its own target
-//! directory, so that rustdoc writes coherent navigation, search and implementor indexes. It checks the warnings, the
-//! crate directories, the search index, the links that rustdoc could not place and representative feature-gated pages
-//! of each artifact, measures its size and writes a manifest beside it. It packages a complete artifact that passed
-//! as the archive that the site offers as a download. Finally, it packages the publishable crates and compares the
-//! files that each archive must carry with their sources.
+//! `cargo metadata` reports and with the `documentation`, `homepage` and docs.rs settings of their manifests. It then
+//! builds each rustdoc artifact with one Cargo invocation in its own target directory, so that rustdoc writes coherent
+//! navigation, search and implementor indexes. It checks the warnings, the crate directories, the search index, the
+//! links that rustdoc could not place and representative feature-gated pages of each artifact, measures its size and
+//! writes a manifest beside it. It packages a complete artifact that passed as the archive that the site offers as a
+//! download. Finally, it packages the publishable crates and compares the
+//! files that each archive must carry with their sources. With `--docs-rs` it also documents each packaged library
+//! alone, as docs.rs builds it, against a registry that it stages from the archives and the vendored dependencies.
 //!
 //! `build --api` calls [`add_reference`], which puts the Pages artifact under `api/` of the site with an entry page.
 //! It takes the artifact that `check api` left in the work directory when that artifact was checked and built from the
-//! same sources, and builds it otherwise, so that the site carries exactly the pages that were checked.
+//! same sources, and builds it otherwise, so that the site carries exactly the pages that were checked. A release book
+//! carries no rustdoc, and [`add_release_reference`] gives it an entry page that leads to docs.rs instead.
 //!
 //! `main` calls [`rustdoc_wrapper`] first, because `check api` runs this executable as Cargo's rustdoc.
 
@@ -25,13 +28,14 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::book::{SITE_DIRECTORY, SITE_PREFIX};
 
 use crate::html::encode;
 use crate::process::{Measurement, directory_bytes, run, tail};
 use crate::{
-    Error, Metadata, MetadataPackage, Options, Repository, copy_tree, files_under, group_digits, remove_tree,
+    Error, Metadata, MetadataPackage, Options, Release, Repository, copy_tree, files_under, group_digits, remove_tree,
     write_json,
 };
 
@@ -65,7 +69,7 @@ const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const NAMED_BROKEN_LINKS: usize = 5;
 
 /// The facade package, which the guide's programs import and the entry page of a reference therefore lists first.
-const FACADE_PACKAGE: &str = "ryft";
+pub(crate) const FACADE_PACKAGE: &str = "ryft";
 
 /// The Git pathspecs of the guide's own files. No documented crate reads them, so their uncommitted changes leave an
 /// artifact as it is, and a contributor who edits a chapter keeps the Pages artifact that is already built.
@@ -80,11 +84,25 @@ const COMPLETE_REFERENCE_COMMAND: &str =
     "cargo run --locked -p ryft-docs -- check api --artifact complete --skip-packages";
 
 /// The tag of the documentation prerelease that carries the complete reference archive of each published commit. The
-/// deployment workflow in `.github/workflows/docs.yaml` attaches the archives to this tag, so change both together.
+/// deployment workflow in `.github/workflows/docs.yaml` attaches the archives to this tag, so change both together. A
+/// release carries the archive of its own commit under its own tag instead.
 const REFERENCE_RELEASE_TAG: &str = "documentation";
+
+/// The start of the name of every complete reference archive, which the commit or the release tag completes.
+pub(crate) const ARCHIVE_PREFIX: &str = "ryft-api-reference-";
 
 /// The size that a release asset must stay under. GitHub requires each file of a release to be smaller than 2 GiB.
 const RELEASE_ASSET_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The address of docs.rs, under which each package's `documentation` URL is its name.
+pub(crate) const DOCS_RS_URL: &str = "https://docs.rs";
+
+/// The toolchain that `check api --docs-rs` documents each package archive with. docs.rs builds with a nightly
+/// toolchain, which the feature labels that `--cfg docsrs` turns on need.
+const DOCS_RS_TOOLCHAIN: &str = "nightly";
+
+/// The text with which rustdoc's feature labels begin, such as "Available on crate feature `xla` only."
+const FEATURE_LABEL: &str = "Available on";
 
 /// The two rustdoc artifacts that `check api` builds from the same profile.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +143,8 @@ impl Artifact {
 
 /// Runs `check api`, which compares `docs/api.toml` with the workspace, builds the selected rustdoc artifacts in
 /// isolated directories, checks their warnings, crates, gated pages, search indexes, broken links and sizes, packages
-/// the complete artifact as a download and checks the package archives.
+/// the complete artifact as a download and checks the package archives. With `--docs-rs` it also documents each
+/// package archive alone, as docs.rs builds it.
 pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Error> {
     /// The `--report` contents of `check api`.
     #[derive(Serialize)]
@@ -144,10 +163,15 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
 
         /// What the package check found for each archive.
         packages: Vec<PackageResult>,
+
+        /// What documenting each packaged library alone, as docs.rs builds it, found for each archive. It is empty
+        /// without `--docs-rs`.
+        docs_rs: Vec<PackageResult>,
     }
 
     let profile = Profile::load(repository)?;
     let metadata = repository.metadata()?;
+    let edition = options.edition(repository)?;
     println!("  ok  `docs/api.toml` lists the {} public libraries and their features", profile.packages.len());
 
     let work_directory = options.work_directory(repository)?;
@@ -207,7 +231,16 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     if let Some(complete) = manifests.iter().find(|manifest| manifest.artifact == Artifact::Complete) {
         if complete.problems.is_empty() {
             let directory = work.join(Artifact::Complete.name());
-            match package_reference(repository, options, &profile, complete, &directory, &work.join("archive")) {
+            let archives = work.join("archive");
+            match package_reference(
+                repository,
+                options,
+                &profile,
+                complete,
+                edition.as_release(),
+                &directory,
+                &archives,
+            ) {
                 Ok(packaged) => {
                     println!(
                         "  ok  complete reference archive: {} bytes, SHA-256 {}, at {}",
@@ -228,6 +261,7 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
     }
 
     let mut packages = Vec::new();
+    let mut packaged = false;
     if options.skip_packages() {
         println!("  --  package check skipped (`--skip-packages`)");
     } else {
@@ -246,6 +280,7 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
                     }
                 }
                 packages = results;
+                packaged = true;
             }
             Err(error) => {
                 println!("  FAILED  package check: {error}");
@@ -254,7 +289,38 @@ pub(crate) fn check(repository: &Repository, options: &Options) -> Result<(), Er
         }
     }
 
-    options.write_report(&ApiReport { commands: measurements, artifacts: manifests, book_bytes, archive, packages })?;
+    // Documenting the archives alone needs the archives, so it runs only after `cargo package` succeeded.
+    let mut docs_rs = Vec::new();
+    if options.docs_rs() && packaged {
+        match document_packages(repository, options, &profile, metadata, &work, &mut measurements) {
+            Ok(results) => {
+                for result in &results {
+                    if result.problems.is_empty() {
+                        println!("  ok  {} documents alone as docs.rs builds it", result.archive);
+                    } else {
+                        println!(
+                            "  FAILED  {} as docs.rs builds it:\n        {}",
+                            result.archive,
+                            result.problems.join("\n        "),
+                        );
+                        failures.extend(
+                            result.problems.iter().map(|problem| format!("{} on docs.rs: {problem}", result.archive)),
+                        );
+                    }
+                }
+                docs_rs = results;
+            }
+            Err(error) => {
+                println!("  FAILED  docs.rs build: {error}");
+                failures.push(format!("docs.rs build: {error}"));
+            }
+        }
+    } else if options.docs_rs() {
+        println!("  --  the package archives were not built, so they are not documented as docs.rs builds them");
+    }
+
+    let report = ApiReport { commands: measurements, artifacts: manifests, book_bytes, archive, packages, docs_rs };
+    options.write_report(&report)?;
     if failures.is_empty() {
         Ok(())
     } else {
@@ -321,11 +387,29 @@ pub(crate) fn add_reference(
 
     remove_tree(destination)?;
     copy_tree(&documentation, destination)?;
-    let download = options.publish().then(|| archive_url(&archive_stem(&manifest)));
+    let download = options.publish().then(|| archive_url(&archive_stem(&manifest, None), REFERENCE_RELEASE_TAG));
     let index = destination.join("index.html");
     let page = index_page(repository, &profile, metadata, &manifest, download.as_deref());
     std::fs::write(&index, page).map_err(Error::io(&index))?;
     Ok(profile.budget_bytes)
+}
+
+/// Writes the entry page of the API reference of the release book at `destination`, which is `api/` of the book.
+///
+/// A release book carries no rustdoc, because the Pages artifact of every retained release would not fit in the site.
+/// Its API links lead to the docs.rs pages of the released versions, and this page lists those pages for every public
+/// library of `docs/api.toml` and offers the complete reference archive of the release.
+pub(crate) fn add_release_reference(
+    repository: &Repository,
+    release: &Release,
+    destination: &Path,
+) -> Result<(), Error> {
+    let profile = Profile::load(repository)?;
+    remove_tree(destination)?;
+    std::fs::create_dir_all(destination).map_err(Error::io(destination))?;
+    let index = destination.join("index.html");
+    let page = release_index_page(&profile, repository.metadata()?, release)?;
+    std::fs::write(&index, page).map_err(Error::io(&index))
 }
 
 /// Runs rustdoc on behalf of Cargo when `check api` names this tool as its rustdoc, and returns the exit code to end
@@ -497,12 +581,13 @@ impl Profile {
             ));
         }
         for package in self.packages.iter().filter(|package| public.contains(package.name.as_str())) {
-            let declared = metadata.package(&package.name).unwrap().features();
+            let workspace_package = metadata.package(&package.name).unwrap();
             for feature in &package.features {
-                if !declared.contains_key(feature) {
+                if !workspace_package.features().contains_key(feature) {
                     problems.push(format!("`{}` has no feature `{feature}`", package.name));
                 }
             }
+            problems.extend(package.compare_manifest(workspace_package));
             for (owner, excluded) in excluded_features(metadata, &package.name, &package.features) {
                 problems.push(format!(
                     "`{}` with its profile features enables `{owner}/{excluded}`, which the API reference excludes",
@@ -529,7 +614,8 @@ impl Profile {
         arguments
     }
 
-    /// Returns the `RUSTDOCFLAGS` value that denies the profile's lints.
+    /// Returns the `RUSTDOCFLAGS` value that denies the profile's lints. The builds use the pinned stable toolchain, so
+    /// they never pass `--cfg docsrs`, which enables the nightly feature labels of every documented crate.
     fn rustdoc_flags(&self) -> String {
         self.denied_lints.iter().map(|lint| format!("-D {lint}")).collect::<Vec<_>>().join(" ")
     }
@@ -567,6 +653,73 @@ impl ProfilePackage {
     fn gated_checks(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         let pages = self.gated_pages.iter().map(|page| (page.as_str(), None));
         pages.chain(self.gated_texts.iter().map(|text| (text.page.as_str(), Some(text.text.as_str()))))
+    }
+
+    /// Compares the manifest of this package, as `package` of `cargo metadata` describes it, with what its release
+    /// needs, and returns every difference.
+    ///
+    /// The `documentation` URL must be the package's own page on docs.rs and the `homepage` must be the guide. Its
+    /// `package.metadata.docs.rs` must build exactly the profile's features on top of the defaults, so that docs.rs
+    /// shows what this reference shows, and must pass `--cfg docsrs`, which turns on the feature labels.
+    fn compare_manifest(&self, package: &MetadataPackage) -> Vec<String> {
+        let mut problems = Vec::new();
+        let name = &self.name;
+        let documentation = format!("{DOCS_RS_URL}/{name}");
+        for (field, expected, actual) in [
+            ("documentation", documentation.as_str(), package.documentation()),
+            ("homepage", Repository::SITE_URL, package.homepage()),
+        ] {
+            match actual {
+                None => problems.push(format!("`{name}` names no `{field}`, which must be `{expected}`")),
+                Some(actual) if actual != expected => {
+                    problems.push(format!("`{name}` names the `{field}` `{actual}` instead of `{expected}`"))
+                }
+                Some(_) => {}
+            }
+        }
+
+        let Some(docs_rs) = package.docs_rs() else {
+            problems.push(format!(
+                "`{name}` has no `package.metadata.docs.rs`, which must list the features of `docs/api.toml`",
+            ));
+            return problems;
+        };
+        let strings = |key: &str| match &docs_rs[key] {
+            serde_json::Value::Null => Some(Vec::new()),
+            serde_json::Value::Array(values) => values.iter().map(|value| value.as_str()).collect(),
+            _ => None,
+        };
+        match strings("features") {
+            None => problems.push(format!("`{name}` has `package.metadata.docs.rs.features` that are not strings")),
+            Some(features) => {
+                let built = features.into_iter().collect::<BTreeSet<_>>();
+                let profile = self.features.iter().map(String::as_str).collect::<BTreeSet<_>>();
+                if built != profile {
+                    problems.push(format!(
+                        "`{name}` builds {} on docs.rs, and `docs/api.toml` lists {}",
+                        feature_list(&built),
+                        feature_list(&profile),
+                    ));
+                }
+            }
+        }
+        for key in ["all-features", "no-default-features"] {
+            if docs_rs[key] == serde_json::Value::Bool(true) {
+                problems.push(format!(
+                    "`{name}` sets `{key}` in `package.metadata.docs.rs`, which builds other features than those of \
+                     `docs/api.toml`",
+                ));
+            }
+        }
+        let passes_docsrs = strings("rustdoc-args")
+            .is_some_and(|arguments| arguments.windows(2).any(|pair| pair == ["--cfg", "docsrs"]));
+        if !passes_docsrs {
+            problems.push(format!(
+                "`{name}` passes no `--cfg docsrs` in `package.metadata.docs.rs.rustdoc-args`, which the feature \
+                 labels need",
+            ));
+        }
+        problems
     }
 }
 
@@ -929,6 +1082,16 @@ impl Diagnostics {
     /// Returns the distinct warnings that were reported.
     fn distinct_warnings(&self) -> BTreeSet<Warning> {
         self.warnings.iter().map(|(warning, _)| warning.clone()).collect()
+    }
+}
+
+/// Returns `features` as a phrase for a diagnostic, such as ``the features `a` and `b` `` or `no features`.
+fn feature_list(features: &BTreeSet<&str>) -> String {
+    let quoted = features.iter().map(|feature| format!("`{feature}`")).collect::<Vec<_>>();
+    match quoted.as_slice() {
+        [] => "no features".to_string(),
+        [feature] => format!("the feature {feature}"),
+        [rest @ .., last] => format!("the features {} and {last}", rest.join(", ")),
     }
 }
 
@@ -1650,20 +1813,97 @@ fn index_page(
     )
 }
 
-/// Returns the name, without its extensions, of the archive of the complete artifact that `manifest` describes. The
-/// name carries the commit, and it says so when the documented sources had uncommitted changes.
-fn archive_stem(manifest: &Manifest) -> String {
-    let changes = if manifest.source_changes.is_some() { "-dirty" } else { "" };
-    format!("ryft-api-reference-{}{changes}", manifest.commit)
+/// Returns the entry page of the API reference of a release book, which links to the docs.rs page of each public
+/// library of `profile` at its released version and to the complete reference archive of the release.
+fn release_index_page(profile: &Profile, metadata: &Metadata, release: &Release) -> Result<String, Error> {
+    let mut packages = profile.packages.iter().collect::<Vec<_>>();
+    packages.sort_by_key(|package| package.name != FACADE_PACKAGE);
+    let mut rows = String::new();
+    for package in packages {
+        let library = metadata.package(&package.name).and_then(MetadataPackage::library);
+        let (Some(library), Some(version)) = (library, release.packages().get(&package.name)) else {
+            return Err(Error::check(format!("`{}` is not a publishable library of this release", package.name)));
+        };
+        let address = release.docs_rs_prefix(&library).unwrap();
+        let features = match package.features.as_slice() {
+            [] => "default features only".to_string(),
+            features => {
+                let features = features.iter().map(|feature| format!("<code>{}</code>", encode(feature)));
+                format!("default features and {}", features.collect::<Vec<_>>().join(", "))
+            }
+        };
+        writeln!(
+            rows,
+            "<tr><td><a href=\"{address}index.html\"><code>{library}</code></a></td>\
+             <td><code>{}</code> {}</td><td>{features}</td></tr>",
+            encode(&package.name),
+            encode(version),
+        )
+        .unwrap();
+    }
+    let (version, tag, commit) = (encode(release.version()), release.tag(), &release.commit);
+    let download = archive_url(&format!("{ARCHIVE_PREFIX}{tag}"), tag);
+    Ok(format!(
+        "<!DOCTYPE html>\n\
+         <html lang=\"en\">\n\
+         <head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>Ryft {version} API Reference</title>\n\
+         <style>\n\
+         :root {{ color-scheme: light dark; }}\n\
+         body {{ margin: 0; font-family: system-ui, sans-serif; line-height: 1.5; }}\n\
+         main {{ max-width: 56rem; margin: 0 auto; padding: 2rem 1.5rem 4rem; }}\n\
+         code {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9em; }}\n\
+         table {{ width: 100%; border-collapse: collapse; }}\n\
+         th, td {{ padding: 0.4rem 0.75rem; border-bottom: 1px solid GrayText; text-align: left; }}\n\
+         td {{ vertical-align: top; }}\n\
+         </style>\n\
+         </head>\n\
+         <body>\n\
+         <main>\n\
+         <h1>Ryft {version} API Reference</h1>\n\
+         <p id=\"revision\">This reference belongs to Ryft {version}, released as tag \
+         <a href=\"{url}/tree/{tag}\"><code>{tag}</code></a> at commit \
+         <a href=\"{url}/commit/{commit}\"><code>{commit}</code></a>. Return to <a href=\"../index.html\">the guide of \
+         this release</a>.</p>\n\
+         <h2 id=\"crates\">Crates</h2>\n\
+         <p>docs.rs documents each crate of this release on its own, with the features listed beside it. Each link \
+         names the released version, so it shows the code that this release installs.</p>\n\
+         <table>\n\
+         <thead><tr><th>Crate</th><th>Package</th><th>Features on docs.rs</th></tr></thead>\n\
+         <tbody>\n{rows}</tbody>\n\
+         </table>\n\
+         <h2 id=\"complete\">Complete Reference</h2>\n\
+         <p>The complete reference documents every public library of this release together, so its links between \
+         crates work without a network. Download <a href=\"{download}\">the complete reference of {tag}</a> and \
+         compare it with <a href=\"{download}.sha256\">its SHA-256 checksum</a>.</p>\n\
+         </main>\n\
+         </body>\n\
+         </html>\n",
+        url = Repository::URL,
+    ))
 }
 
-/// Returns the URL that the deployment workflow publishes the archive named `stem` at.
-fn archive_url(stem: &str) -> String {
-    format!("{}/releases/download/{REFERENCE_RELEASE_TAG}/{stem}.tar.gz", Repository::URL)
+/// Returns the name, without its extensions, of the archive of the complete artifact that `manifest` describes. The
+/// name carries the commit, and it says so when the documented sources had uncommitted changes. The archive of a
+/// release carries the release tag instead.
+fn archive_stem(manifest: &Manifest, release: Option<&Release>) -> String {
+    if let Some(release) = release {
+        return format!("{ARCHIVE_PREFIX}{}", release.tag());
+    }
+    let changes = if manifest.source_changes.is_some() { "-dirty" } else { "" };
+    format!("{ARCHIVE_PREFIX}{}{changes}", manifest.commit)
+}
+
+/// Returns the URL that the archive named `stem` is published at as an asset of the release tagged `tag`.
+pub(crate) fn archive_url(stem: &str, tag: &str) -> String {
+    format!("{}/releases/download/{tag}/{stem}.tar.gz", Repository::URL)
 }
 
 /// Packages the complete artifact in `directory`, which `manifest` describes, as a gzip-compressed tar archive in
-/// `archives`, with a checksum file beside it. Anything that `archives` held before is removed.
+/// `archives`, with a checksum file beside it, named after `release` when one is given. Anything that `archives` held
+/// before is removed.
 ///
 /// The archive holds one directory, named like the archive, with the rustdoc output, an entry page and the manifest.
 /// The system `tar` writes it, which keeps this tool free of a compression library for an archive of this size.
@@ -1677,10 +1917,11 @@ fn package_reference(
     options: &Options,
     profile: &Profile,
     manifest: &Manifest,
+    release: Option<&Release>,
     directory: &Path,
     archives: &Path,
 ) -> Result<ReferenceArchive, Error> {
-    let stem = archive_stem(manifest);
+    let stem = archive_stem(manifest, release);
     let stage = archives.join("stage");
     let root = stage.join(&stem);
     remove_tree(archives)?;
@@ -1748,7 +1989,7 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<(), Error> {
 ///
 /// GNU systems provide `sha256sum` and macOS provides `shasum`, and both print the digest first. A reader verifies a
 /// download with the same programs.
-fn sha256(path: &Path, options: &Options) -> Result<String, Error> {
+pub(crate) fn sha256(path: &Path, options: &Options) -> Result<String, Error> {
     let mut failures = Vec::new();
     for (program, arguments) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
         let mut command = Command::new(program);
@@ -1844,6 +2085,12 @@ fn read_archive(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, Error> {
     Ok(files)
 }
 
+/// Unpacks the `.crate` archive at `path` into `destination`, which then holds its top-level directory.
+fn unpack_archive(path: &Path, destination: &Path) -> Result<(), Error> {
+    let file = std::fs::File::open(path).map_err(Error::io(path))?;
+    tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(destination).map_err(Error::io(path))
+}
+
 /// Validates the archive whose top-level directory is `archive`. Its normalized manifest must name `README.md`, its
 /// README must equal `readme` and its legal files must equal the repository originals.
 fn validate_archive(
@@ -1896,6 +2143,161 @@ fn validate_archive(
     problems
 }
 
+/// Documents each packaged library alone, as docs.rs builds it, and returns what each build found.
+///
+/// docs.rs builds a package from its archive, with the dependencies that the registry holds, the nightly toolchain and
+/// no network access. The sibling packages at the workspace versions are not on crates.io before a release, so this
+/// stages a registry of its own as a Cargo directory source. `cargo vendor` copies the locked third-party dependencies
+/// into it, and each archive that [`validate_packages`] wrote is unpacked beside them with the digest of the archive,
+/// which is the checksum that the lockfiles of the other archives record. Each library is then unpacked once more and
+/// documented from there, offline and with its archive's lockfile, by `cargo doc --lib --no-deps` with the features and
+/// rustdoc arguments of its packaged `package.metadata.docs.rs` and with `DOCS_RS` set. Its crate page must exist, and
+/// so must each gated page of its profile entry, with the label that says which feature it needs. The output of each
+/// build is kept as `docs-rs/doc/<package>`, against which `build --release --docs-rs-dir` resolves the docs.rs links
+/// of a release book.
+///
+/// The builds run for the host target, which may differ from the target that docs.rs builds first, and with the
+/// installed nightly toolchain, which may differ from the one that docs.rs uses.
+fn document_packages(
+    repository: &Repository,
+    options: &Options,
+    profile: &Profile,
+    metadata: &Metadata,
+    work: &Path,
+    measurements: &mut Vec<Measurement>,
+) -> Result<Vec<PackageResult>, Error> {
+    let directory = work.join("docs-rs");
+    let registry = directory.join("registry");
+    let sources = directory.join("sources");
+    let target = directory.join("target");
+    let outputs = directory.join("doc");
+    remove_tree(&registry)?;
+    remove_tree(&sources)?;
+    remove_tree(&outputs)?;
+    std::fs::create_dir_all(&outputs).map_err(Error::io(&outputs))?;
+    std::fs::create_dir_all(&sources).map_err(Error::io(&sources))?;
+
+    let mut command = Command::new("rustdoc");
+    command.arg("-V").env("RUSTUP_TOOLCHAIN", DOCS_RS_TOOLCHAIN);
+    let (code, version, stderr) = run(&mut command, options.timeout(), None)?;
+    if code != 0 {
+        return Err(Error::check(format!("`rustdoc -V` of the `{DOCS_RS_TOOLCHAIN}` toolchain failed:\n{stderr}")));
+    }
+    println!("  --  documenting each package archive alone with {}", version.trim());
+
+    // `cargo vendor` resolves the workspace lockfile, so the registry holds every locked third-party dependency of
+    // every package, for every platform, and no workspace package.
+    let mut command = Command::new("cargo");
+    command
+        .args(["vendor", "--locked", "--versioned-dirs"])
+        .arg(&registry)
+        .current_dir(repository.root());
+    repository.apply_toolchain(&mut command)?;
+    let (code, _, stderr) = run(&mut command, options.timeout(), Some((measurements, "cargo vendor")))?;
+    if code != 0 {
+        return Err(Error::check(format!("`cargo vendor` failed with exit code {code}:\n{}", tail(&stderr))));
+    }
+    let archives = work.join("package").join("package");
+    let packages = metadata.packages().iter().filter(|package| package.is_publishable()).collect::<Vec<_>>();
+    for package in &packages {
+        let stem = format!("{}-{}", package.name(), package.version());
+        let archive = archives.join(format!("{stem}.crate"));
+        unpack_archive(&archive, &registry)?;
+        let checksum = json!({ "files": {}, "package": sha256(&archive, options)? });
+        write_json(&registry.join(&stem).join(".cargo-checksum.json"), &checksum)?;
+    }
+
+    let replace = "source.crates-io.replace-with = \"ryft-docs-staged\"".to_string();
+    let staged = format!(
+        "source.ryft-docs-staged.directory = {}",
+        toml::Value::String(registry.to_string_lossy().into_owned()),
+    );
+    let mut results = Vec::new();
+    for package in packages {
+        let Some(library) = package.library() else { continue };
+        let stem = format!("{}-{}", package.name(), package.version());
+        unpack_archive(&archives.join(format!("{stem}.crate")), &sources)?;
+        let source = sources.join(&stem);
+        let manifest_path = source.join("Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest_path).map_err(Error::io(&manifest_path))?;
+        let manifest = toml::from_str::<toml::Table>(&manifest)
+            .map_err(|error| Error::check(format!("the packaged `Cargo.toml` of {stem} is not valid TOML: {error}")))?;
+        let settings = manifest
+            .get("package")
+            .and_then(|package| package.get("metadata"))
+            .and_then(|metadata| metadata.get("docs"))
+            .and_then(|docs| docs.get("rs"));
+        let strings = |key: &str| -> Vec<String> {
+            let values = settings.and_then(|settings| settings.get(key)).and_then(toml::Value::as_array);
+            values.into_iter().flatten().filter_map(|value| value.as_str().map(String::from)).collect()
+        };
+        let flag =
+            |key: &str| settings.and_then(|settings| settings.get(key)).and_then(toml::Value::as_bool).unwrap_or(false);
+
+        // The documentation output is removed before every build, so that a crate page left by the build of another
+        // package can neither pass a check nor give rustdoc a crate to link to.
+        remove_tree(&target.join("doc"))?;
+        let mut command = Command::new("cargo");
+        command
+            .args(["doc", "--lib", "--no-deps", "--offline", "--locked", "--message-format=json"])
+            .args(["--config", &replace, "--config", &staged]);
+        let features = strings("features");
+        if !features.is_empty() {
+            command.args(["--features", &features.join(",")]);
+        }
+        if flag("all-features") {
+            command.arg("--all-features");
+        }
+        if flag("no-default-features") {
+            command.arg("--no-default-features");
+        }
+        command
+            .current_dir(&source)
+            .env("RUSTUP_TOOLCHAIN", DOCS_RS_TOOLCHAIN)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_ENCODED_RUSTDOCFLAGS", strings("rustdoc-args").join("\u{1f}"))
+            .env_remove("RUSTDOCFLAGS")
+            .env("DOCS_RS", "1");
+        let label = format!("cargo doc (docs.rs, {})", package.name());
+        let (code, stdout, stderr) = run(&mut command, options.timeout(), Some((measurements, &label)))?;
+        let diagnostics = Diagnostics::parse(&stdout, &stderr, metadata);
+        let mut problems = Vec::new();
+        if code != 0 {
+            let mut message = format!("`cargo doc` failed with exit code {code}");
+            for error in &diagnostics.errors {
+                write!(message, "\n{error}").unwrap();
+            }
+            if diagnostics.errors.is_empty() {
+                write!(message, "\n{}", tail(&stderr)).unwrap();
+            }
+            problems.push(message);
+        } else {
+            let documentation = target.join("doc");
+            if !documentation.join(&library).join("index.html").is_file() {
+                problems.push(format!("the documentation has no crate page `{library}/index.html`"));
+            }
+            let entry = profile.packages.iter().find(|entry| entry.name == package.name());
+            for page in entry.into_iter().flat_map(|entry| &entry.gated_pages) {
+                let path = documentation.join(page);
+                match std::fs::read_to_string(&path) {
+                    Err(_) => problems.push(format!("the documentation has no gated page `{page}`")),
+                    Ok(text) if !text.contains(FEATURE_LABEL) => problems.push(format!(
+                        "the gated page `{page}` does not say which feature it needs (`{FEATURE_LABEL}`)",
+                    )),
+                    Ok(_) => {}
+                }
+            }
+        }
+        let documentation = target.join("doc");
+        if documentation.is_dir() {
+            let output = outputs.join(package.name());
+            std::fs::rename(&documentation, &output).map_err(Error::io(&documentation))?;
+        }
+        results.push(PackageResult { archive: stem, problems });
+    }
+    Ok(results)
+}
+
 /// Waits until the documentation directory of every documented dependency of the crate that `arguments` document
 /// exists, and fails when `wait` passes first. `order` is the value of [`RUSTDOC_ORDER`].
 ///
@@ -1935,11 +2337,9 @@ mod tests {
     use serde_json::json;
 
     use crate::inventory::tests::message;
-    use crate::tests::{dependency, metadata, options, package};
+    use crate::tests::{COMMIT, dependency, metadata, options, package, release};
 
     use super::*;
-
-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     const PROFILE: &str = r#"
         budget-bytes = 1_000
@@ -1975,18 +2375,21 @@ mod tests {
     "#;
 
     /// Returns a workspace with the two profile packages, an unpublished library and a package without a library.
-    /// Enabling `alpha/generate` enables the excluded `beta/generate-bindings` and its `bindgen` dependency.
+    /// Enabling `alpha/generate` enables the excluded `beta/generate-bindings` and its `bindgen` dependency. The
+    /// docs.rs settings of both profile packages match [`PROFILE`].
     fn workspace() -> Vec<serde_json::Value> {
+        let mut alpha = package(
+            "alpha",
+            json!({ "default": [], "extra": [], "generate": ["beta/generate-bindings"] }),
+            json!([dependency("beta", false)]),
+        );
+        alpha["metadata"]["docs"]["rs"]["features"] = json!(["extra"]);
         let mut unpublished = package("internal", json!({}), json!([]));
         unpublished["publish"] = json!([]);
         let mut binary = package("binary", json!({}), json!([]));
         binary["targets"] = json!([{ "name": "binary", "kind": ["bin"] }]);
         vec![
-            package(
-                "alpha",
-                json!({ "default": [], "extra": [], "generate": ["beta/generate-bindings"] }),
-                json!([dependency("beta", false)]),
-            ),
+            alpha,
             package(
                 "beta",
                 json!({ "default": [], "generate-bindings": ["dep:bindgen"], "bindgen": ["dep:bindgen"] }),
@@ -2048,6 +2451,24 @@ mod tests {
             warnings: vec![warning("unclosed HTML tag `Name`")],
             problems: Vec::new(),
         }
+    }
+
+    /// Writes a `.crate` archive named `alpha-0.1.0.crate` with a manifest and an empty library into `directory` and
+    /// returns its path.
+    fn crate_archive(directory: &Path) -> PathBuf {
+        let entries: [(&str, &[u8]); 2] = [("alpha-0.1.0/Cargo.toml", b"[package]\n"), ("alpha-0.1.0/src/lib.rs", b"")];
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        for (path, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, bytes).unwrap();
+        }
+        let compressed = builder.into_inner().unwrap().finish().unwrap();
+        let path = directory.join("alpha-0.1.0.crate");
+        std::fs::File::create(&path).unwrap().write_all(&compressed).unwrap();
+        path
     }
 
     /// Runs Git in `root` with an identity of its own, so that a commit needs no configuration of the machine.
@@ -2158,6 +2579,7 @@ mod tests {
         // does not exist.
         let mut packages = workspace();
         packages[1]["name"] = json!("gamma");
+        packages[0]["metadata"]["docs"]["rs"]["features"] = json!(["missing"]);
         packages.push(package("delta", json!({}), json!([])));
         let profile = Profile::parse(&PROFILE.replace("features = [\"extra\"]", "features = [\"missing\"]")).unwrap();
         assert_eq!(
@@ -2171,13 +2593,24 @@ mod tests {
         );
 
         // A feature that enables an excluded feature and an excluded dependency of a workspace dependency.
+        let mut packages = workspace();
+        packages[0]["metadata"]["docs"]["rs"]["features"] = json!(["generate"]);
         let profile = Profile::parse(&PROFILE.replace("features = [\"extra\"]", "features = [\"generate\"]")).unwrap();
         assert_eq!(
-            profile.compare(&metadata(workspace())),
+            profile.compare(&metadata(packages)),
             [
                 "`alpha` with its profile features enables `beta/bindgen`, which the API reference excludes",
                 "`alpha` with its profile features enables `beta/generate-bindings`, which the API reference excludes",
             ],
+        );
+
+        // A manifest that does not match the profile, which `ProfilePackage::compare_manifest` covers in detail.
+        let mut packages = workspace();
+        packages[1]["metadata"]["docs"]["rs"]["features"] = json!(["generate-bindings"]);
+        let profile = Profile::parse(PROFILE).unwrap();
+        assert_eq!(
+            profile.compare(&metadata(packages)),
+            ["`beta` builds the feature `generate-bindings` on docs.rs, and `docs/api.toml` lists no features",],
         );
     }
 
@@ -2213,6 +2646,60 @@ mod tests {
             [("alpha/extra/index.html", None), ("alpha/index.html", Some("beta_link"))],
         );
         assert_eq!(profile.packages[1].gated_checks().collect::<Vec<_>>(), []);
+    }
+
+    #[test]
+    fn test_profile_package_compare_manifest() {
+        let profile = Profile::parse(PROFILE).unwrap();
+        let alpha = &profile.packages[0];
+        let compare = |record: serde_json::Value| alpha.compare_manifest(&metadata(vec![record]).packages()[0]);
+        assert_eq!(compare(workspace().remove(0)), Vec::<String>::new());
+
+        // The facade inherits `https://docs.rs/ryft` from the workspace, which is the same rule.
+        let mut record = workspace().remove(0);
+        record["documentation"] = json!(null);
+        record["homepage"] = json!("https://example.com/");
+        record["metadata"]["docs"]["rs"] = json!({
+            "features": ["other", "extra"],
+            "all-features": true,
+            "no-default-features": true,
+            "rustdoc-args": ["--cfg", "other"],
+        });
+        assert_eq!(
+            compare(record),
+            [
+                "`alpha` names no `documentation`, which must be `https://docs.rs/alpha`",
+                "`alpha` names the `homepage` `https://example.com/` instead of `https://platanios.ai/ryft/`",
+                "`alpha` builds the features `extra` and `other` on docs.rs, and `docs/api.toml` lists the feature \
+                 `extra`",
+                "`alpha` sets `all-features` in `package.metadata.docs.rs`, which builds other features than those of \
+                 `docs/api.toml`",
+                "`alpha` sets `no-default-features` in `package.metadata.docs.rs`, which builds other features than \
+                 those of `docs/api.toml`",
+                "`alpha` passes no `--cfg docsrs` in `package.metadata.docs.rs.rustdoc-args`, which the feature labels \
+                 need",
+            ],
+        );
+
+        // Settings that are not lists of strings, and a manifest without docs.rs settings.
+        let mut record = workspace().remove(0);
+        record["documentation"] = json!("https://docs.rs/ryft");
+        record["metadata"]["docs"]["rs"] = json!({ "features": [1], "rustdoc-args": "--cfg docsrs" });
+        assert_eq!(
+            compare(record),
+            [
+                "`alpha` names the `documentation` `https://docs.rs/ryft` instead of `https://docs.rs/alpha`",
+                "`alpha` has `package.metadata.docs.rs.features` that are not strings",
+                "`alpha` passes no `--cfg docsrs` in `package.metadata.docs.rs.rustdoc-args`, which the feature labels \
+                 need",
+            ],
+        );
+        let mut record = workspace().remove(0);
+        record["metadata"] = json!({ "release": { "shared-version": true } });
+        assert_eq!(
+            compare(record),
+            ["`alpha` has no `package.metadata.docs.rs`, which must list the features of `docs/api.toml`"],
+        );
     }
 
     #[test]
@@ -2471,6 +2958,17 @@ mod tests {
         // The same bytes split at another place are other parts.
         assert_ne!(fingerprint(&parts), fingerprint(&[b"statusdiff".to_vec(), b"erence".to_vec()]));
         assert_ne!(fingerprint(&parts), fingerprint(&[b"status".to_vec(), b"difference".to_vec(), Vec::new()]));
+    }
+
+    #[test]
+    fn test_feature_list() {
+        assert_eq!(feature_list(&BTreeSet::new()), "no features");
+        assert_eq!(feature_list(&BTreeSet::from(["xla"])), "the feature `xla`");
+        assert_eq!(feature_list(&BTreeSet::from(["xla", "zarr"])), "the features `xla` and `zarr`");
+        assert_eq!(
+            feature_list(&BTreeSet::from(["cuda-12", "xla", "zarr"])),
+            "the features `cuda-12`, `xla` and `zarr`"
+        );
     }
 
     #[test]
@@ -2810,7 +3308,7 @@ mod tests {
         let repository = Repository::new(PathBuf::from("/repository"));
         let profile = Profile::parse(PROFILE).unwrap();
         let workspace = metadata(workspace());
-        let download = archive_url(&archive_stem(&manifest(Artifact::Complete, 5)));
+        let download = archive_url(&archive_stem(&manifest(Artifact::Complete, 5), None), REFERENCE_RELEASE_TAG);
         let pages = index_page(&repository, &profile, &workspace, &manifest(Artifact::Pages, 5), Some(&download));
         let page = Page::parse(&pages);
         assert_eq!(page.duplicate_identifiers(), Vec::<String>::new());
@@ -2877,21 +3375,69 @@ mod tests {
     }
 
     #[test]
+    fn test_release_index_page() {
+        let profile = PROFILE.replace("name = \"beta\"", "name = \"ryft\"");
+        let profile = Profile::parse(&profile).unwrap();
+        let mut facade = package("ryft", json!({}), json!([]));
+        facade["version"] = json!("0.0.4");
+        let mut optimizers = package("ryft-optimizers", json!({}), json!([]));
+        optimizers["version"] = json!("0.0.2");
+        let alpha = package("alpha", json!({}), json!([]));
+        let workspace = metadata(vec![alpha, facade.clone(), optimizers.clone()]);
+        let release = Release::new(&workspace, COMMIT, false, false).unwrap();
+        let text = release_index_page(&profile, &workspace, &release).unwrap();
+        let page = Page::parse(&text);
+        assert_eq!(page.duplicate_identifiers(), Vec::<String>::new());
+
+        // The facade comes first, and every crate page and download names the release.
+        assert_eq!(
+            page.links(),
+            [
+                "https://github.com/eaplatanios/ryft/tree/v0.0.4",
+                "https://github.com/eaplatanios/ryft/commit/0123456789abcdef0123456789abcdef01234567",
+                "../index.html",
+                "https://docs.rs/ryft/0.0.4/ryft/index.html",
+                "https://docs.rs/alpha/0.1.0/alpha/index.html",
+                "https://github.com/eaplatanios/ryft/releases/download/v0.0.4/ryft-api-reference-v0.0.4.tar.gz",
+                "https://github.com/eaplatanios/ryft/releases/download/v0.0.4/ryft-api-reference-v0.0.4.tar.gz.sha256",
+            ],
+        );
+        assert!(text.contains("<title>Ryft 0.0.4 API Reference</title>"));
+        assert!(text.contains("<td><code>alpha</code> 0.1.0</td><td>default features and <code>extra</code></td>"));
+        assert!(text.contains("<td><code>ryft</code> 0.0.4</td><td>default features only</td>"));
+
+        // A public library that the release does not publish has no docs.rs page.
+        let workspace = metadata(vec![facade, optimizers, package("other", json!({}), json!([]))]);
+        let release = Release::new(&workspace, COMMIT, false, false).unwrap();
+        assert_eq!(
+            message(release_index_page(&profile, &workspace, &release)),
+            "`alpha` is not a publishable library of this release",
+        );
+    }
+
+    #[test]
     fn test_archive_stem() {
         assert_eq!(
-            archive_stem(&manifest(Artifact::Complete, 5)),
+            archive_stem(&manifest(Artifact::Complete, 5), None),
             "ryft-api-reference-0123456789abcdef0123456789abcdef01234567",
         );
         let changed =
             Manifest { source_changes: Some("00000000000000aa".to_string()), ..manifest(Artifact::Complete, 5) };
-        assert_eq!(archive_stem(&changed), "ryft-api-reference-0123456789abcdef0123456789abcdef01234567-dirty");
+        assert_eq!(archive_stem(&changed, None), "ryft-api-reference-0123456789abcdef0123456789abcdef01234567-dirty");
+
+        // The archive of a release is named after its tag.
+        assert_eq!(archive_stem(&changed, Some(&release(false))), "ryft-api-reference-v0.0.4");
     }
 
     #[test]
     fn test_archive_url() {
         assert_eq!(
-            archive_url("ryft-api-reference-0123"),
+            archive_url("ryft-api-reference-0123", REFERENCE_RELEASE_TAG),
             "https://github.com/eaplatanios/ryft/releases/download/documentation/ryft-api-reference-0123.tar.gz",
+        );
+        assert_eq!(
+            archive_url("ryft-api-reference-v0.0.4", "v0.0.4"),
+            "https://github.com/eaplatanios/ryft/releases/download/v0.0.4/ryft-api-reference-v0.0.4.tar.gz",
         );
     }
 
@@ -2911,7 +3457,7 @@ mod tests {
         let profile = Profile::parse(PROFILE).unwrap();
         let built = manifest(Artifact::Complete, 5);
         let options = options(&["check", "api"]);
-        let packaged = package_reference(&repository, &options, &profile, &built, &directory, &archives).unwrap();
+        let packaged = package_reference(&repository, &options, &profile, &built, None, &directory, &archives).unwrap();
 
         // The archive of an earlier commit and the staging directory are gone.
         let stem = "ryft-api-reference-0123456789abcdef0123456789abcdef01234567";
@@ -2975,26 +3521,27 @@ mod tests {
 
     #[test]
     fn test_read_archive() {
-        let entries: [(&str, &[u8]); 2] = [("alpha-0.1.0/Cargo.toml", b"[package]\n"), ("alpha-0.1.0/src/lib.rs", b"")];
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
-        for (path, bytes) in entries {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder.append_data(&mut header, path, bytes).unwrap();
-        }
-        let compressed = builder.into_inner().unwrap().finish().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("alpha-0.1.0.crate");
-        std::fs::File::create(&path).unwrap().write_all(&compressed).unwrap();
         assert_eq!(
-            read_archive(&path).unwrap(),
+            read_archive(&crate_archive(directory.path())).unwrap(),
             BTreeMap::from([
                 ("alpha-0.1.0/Cargo.toml".to_string(), b"[package]\n".to_vec()),
                 ("alpha-0.1.0/src/lib.rs".to_string(), Vec::new()),
             ]),
         );
+    }
+
+    #[test]
+    fn test_unpack_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = crate_archive(directory.path());
+        let destination = directory.path().join("registry");
+        unpack_archive(&archive, &destination).unwrap();
+        assert_eq!(std::fs::read(destination.join("alpha-0.1.0/Cargo.toml")).unwrap(), b"[package]\n");
+        assert_eq!(std::fs::read(destination.join("alpha-0.1.0/src/lib.rs")).unwrap(), b"");
+
+        let missing = directory.path().join("missing.crate");
+        assert!(matches!(unpack_archive(&missing, &destination), Err(Error::Io { path, .. }) if path == missing));
     }
 
     #[test]

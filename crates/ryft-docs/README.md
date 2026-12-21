@@ -19,8 +19,8 @@ Ryft crate and no native library, so building it takes a few seconds. It always 
 | `check host` | Validates the inventory and runs the examples that need no native code. |
 | `check xla-cpu` | Runs the examples that enable `xla` on the CPU. |
 | `check api` | Builds and checks both API references, archives the full one and checks the package archives. |
-| `check install <group>` | Runs the guide's recipes of `host` or `xla-cpu` with the displayed Git dependency entries. |
-| `build` | Builds the book and checks what it delivers. With `--publish`, builds the site that `main` deploys. |
+| `check install <group>` | Runs the guide's recipes of `host` or `xla-cpu` with the displayed dependency entries. |
+| `build` | Builds the book and checks what it delivers. `--publish` and `--release` select the site to deploy. |
 | `serve` | Builds the book and previews it under `/ryft/`. |
 | `sync` | Rewrites the static README copies from the assembled programs. |
 | `assemble` | Writes the consumer projects without building them, for local iteration. |
@@ -133,7 +133,8 @@ The build also checks the rendered site as a whole. No page may give one `id` to
 only the first of them. The `404.html` page must carry a `base` of `/ryft/`, since Pages serves it at any depth. The
 search index must list every chapter of the book. The staged entry page ends with a line that names the commit of
 `HEAD` and says so when the working tree differed from it, and `revision.json` at the root of the site states the same
-for programs. The build fails if the rendered entry page does not link to that commit.
+for programs, with the path that the book is deployed at as `site_root`. `chapters.json` beside it lists the page of
+each chapter. The build fails if the rendered entry page does not link to that commit.
 
 Add `--api` to put the Pages API reference under `api/`, which lets the check resolve the guide's API links against the
 pages that are published. The build takes the Pages artifact that `check api` left in the same work directory when its
@@ -161,6 +162,13 @@ its defaults and the pages that only those features produce. It also holds the s
 the known warnings and the known broken links. The check first compares the profile with `cargo metadata`. It fails if a
 public library is missing from the profile or a listed package is no longer one, if a listed feature does not exist, or
 if a profile package would enable `generate-bindings` or `bindgen`, directly or through a workspace dependency.
+
+The check also fails unless each listed package's manifest names `https://docs.rs/<package>` as its `documentation` and
+the guide as its `homepage`, and its `package.metadata.docs.rs` lists exactly the profile's features, sets neither
+`all-features` nor `no-default-features` and passes `--cfg docsrs` to rustdoc. That flag turns on the
+`#![cfg_attr(docsrs, feature(doc_cfg))]` of each documented crate, which labels feature-gated items with the features
+that they need. It needs a nightly rustdoc, so the builds of this check, which use the pinned stable toolchain, never
+pass it.
 
 It then builds two artifacts, each with one `cargo doc --locked --lib --no-deps` invocation that names every package
 with `-p` and every feature with its package, so that rustdoc writes one search and implementor index. The Pages
@@ -214,8 +222,26 @@ resolves their unpublished workspace dependencies, and adds `--allow-dirty` when
 Each archive must hold its normalized `Cargo.toml`, a `README.md` that equals its source, which for the facade is the
 root `README.md`, and `LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE` files that equal the repository originals.
 
-Pass `--artifact pages` or `--artifact complete` to build one artifact, and `--skip-packages` to skip the package check.
-`--report <path>` writes the timings, peak memory, manifests, book size and package results as JSON.
+Add `--docs-rs` to also document each packaged library alone, as docs.rs builds it. The sibling packages at the
+workspace versions are not on crates.io before a release, so the check stages a registry of its own as a Cargo directory
+source under `api/docs-rs` in the work directory. `cargo vendor --locked` copies every locked third-party dependency
+into it, fetching those that Cargo has not cached yet, and each package archive is unpacked beside them with its SHA-256
+digest, which is the checksum that the lockfiles of the other archives record. Each library is then unpacked once more
+and documented from there with `cargo doc --lib --no-deps --offline --locked`, the `nightly` toolchain, `DOCS_RS=1` and
+the features and rustdoc arguments of its packaged `package.metadata.docs.rs`. The build must succeed and write the
+crate's page, and each gated page of the package's profile entry must exist and carry the label that names its feature.
+The output of each build is kept as `api/docs-rs/doc/<package>`, which
+[`build --release --docs-rs-dir`](#build-a-release-book) resolves docs.rs links against, and the registry stays for
+[`check install --registry`](#check-the-install-path). The builds take about three minutes from a cold target
+directory. The registry holds about 600 MB and the shared target directory grows to about 1.3 GB. The builds use the
+host target and the installed nightly toolchain, which can differ from the target and toolchain that docs.rs uses, so a
+pass here does not prove a pass on docs.rs. The workflow does not pass `--docs-rs`, because it would need a nightly
+toolchain.
+
+Pass `--artifact pages` or `--artifact complete` to build one artifact, and `--skip-packages` to skip the package check,
+which `--docs-rs` needs. With `--release` or `--release-preview`, the complete reference archive is named after the
+release tag, `ryft-api-reference-v<version>.tar.gz`, which is the name that the entry page of a release book links to.
+`--report <path>` writes the timings, peak memory, manifests, book size, package results and docs.rs results as JSON.
 
 ## Build the Site to Publish
 
@@ -247,6 +273,83 @@ works once the workflow has published the commit.
 the `chapter` as `SUMMARY.md` lists it and a `reason`. Every build validates the file, so a record that names a missing
 chapter, a placeholder or the entry page, or that gives no reason, fails at once.
 
+## Build a Release Book
+
+```sh
+cargo run --locked -p ryft-docs -- check api --docs-rs --release
+cargo run --locked -p ryft-docs -- build --release --docs-rs-dir <work>/api/docs-rs/doc
+```
+
+`build --release` builds the book of the release named by the facade's version. It requires `HEAD` to be exactly the
+tag `v<version>` and the working tree to match it. `--release-preview` skips both checks, for local work and dry runs,
+and the entry page then says that the tag may not exist yet. Neither combines with `--api` or `--publish`. The release
+book differs from the development book in these ways.
+
+- It publishes the chapters of a publication build, deployed at `/ryft/v<version>/`, with no link that edits a chapter
+  on `main`. It is staged and built under `release/` in the work directory, so the development site stays in place.
+- Its dependency entries name the workspace version of each Ryft package (`version = "<version>"`) instead of `git`
+  and `rev`, and the build fails if any code block still pins Ryft to a Git revision.
+- Each relative link to a crate page of the reference, `(../)*api/<crate>/<path>#<fragment>` with one `../` per
+  directory level of the chapter, becomes `https://docs.rs/<package>/<version>/<crate>/<path>#<fragment>`. Cargo
+  metadata maps the crate directory to its package. Any other link into `api/` fails, because `api/` of a release book
+  holds only an entry page. That page lists the docs.rs page of every public library and links to the complete
+  reference archive, `ryft-api-reference-v<version>.tar.gz`, among the assets of the release.
+- Every docs.rs link to a Ryft package must name its released version. With `--docs-rs-dir`, each such link and its
+  fragment must also resolve in the per-package output that `check api --docs-rs` keeps under `api/docs-rs/doc`.
+- The entry page names the version, the tag and the commit, and `revision.json` adds `version` and `tag`.
+
+The checked book is copied to `release/v<version>/` in the work directory, with its `chapters.json` and a
+`manifest.json` that records the version, tag, commit, toolchain, the version of each package and the chapter pages.
+The directory is packaged as `release/ryft-guide-v<version>.tar.gz`, which unpacks into `v<version>/`, with the
+SHA-256 checksum file beside it.
+
+A chapter can hold prose for one edition only between marker lines. The development book drops the release block, the
+release book drops the development block, and both drop the markers. An unknown edition, a nested or unclosed block and
+a misspelled marker fail the build.
+
+```markdown
+<!-- edition: development -->
+The entries above name the Ryft repository and a full commit with `git` and `rev`.
+<!-- /edition -->
+<!-- edition: release -->
+The entries above name the version of each Ryft crate that this book documents.
+<!-- /edition -->
+```
+
+## Insert the Released Books
+
+```sh
+cargo run --locked -p ryft-docs -- build --publish --versions docs/versions.toml --bundles-dir <bundles>
+```
+
+Every deployment replaces the whole site, so the development site carries the released books again each time.
+`docs/versions.toml` lists each retained version, newest first, with the SHA-256 digest of its
+`ryft-guide-v<version>.tar.gz`. `--versions` reads that list and `--bundles-dir` names the directory that holds the
+bundles, which the workflow downloads from the `v<version>` releases. Neither combines with `--release`. The build then
+does the following after the checks of the development book and before the size check.
+
+- It verifies each bundle against its digest and extracts it to `v<version>/`. The bundle may hold only files and
+  directories under `v<version>/`, and its `manifest.json` must name that version. `--publish` rejects a bundle that
+  was built with `--release-preview` or from a working tree with changes, and an ordinary build only reports it.
+- It writes `versions.json` with `"schema": 1`, the development book (its path, commit and chapter pages) and each
+  released book (its version, path, tag, commit, chapter pages, package versions and complete reference archive), and
+  `versions.html`, which lists the same books for readers without JavaScript. Each row of `versions.html` has the
+  anchor `development` or the tag.
+- When the list retains a version, the entry page links to `versions.html`.
+- The link check skips the inserted books, which their own builds checked, but resolves `versions.html` and every
+  link into the books, and every path and chapter page that `versions.json` names must exist.
+- With `--api` or `--publish`, the size check covers the whole site, and its failure names the oldest retained version,
+  whose entry to remove.
+
+With an empty list the build writes `versions.json` and `versions.html` and changes nothing else. `theme/guide.js`
+reads `revision.json` of its own book and `versions.json` at the root of the development book, one level above a
+released book. It adds a version list to the menu bar only when the manifest lists a released book. Each entry leads to
+the open chapter when that version has it and to the version's row of `versions.html` otherwise.
+
+To preview it locally, build a release book with `--release-preview`, write a scratch list with the digest from its
+`.sha256` file and pass that list with `--bundles-dir <work>/release` to `serve --api`. Never commit an entry for a
+preview.
+
 ## Check the Install Path
 
 ```sh
@@ -267,6 +370,28 @@ installation. The tool rejects the whole selection before installing anything if
 Cargo fetches the commit from GitHub, so the commit must be pushed, and the `xla-cpu` group also downloads the native
 archive. The working tree must match `HEAD` unless `--allow-dirty` is given, because the programs come from the working
 tree and the crates from the commit. The workflow runs both groups on `main` before it deploys.
+
+```sh
+cargo run --locked -p ryft-docs -- check install host --registry <work>/api/docs-rs/registry
+```
+
+With `--registry`, the projects get the dependency entries of the [release book](#build-a-release-book), which name the
+workspace versions, and a `.cargo/config.toml` that replaces crates.io with the registry that `check api --docs-rs`
+staged. The registry must hold every publishable package at its workspace version. `cargo tree` must then show each
+Ryft package at that version and from the registry, not from a path or a Git repository. The builds use the target
+directory `target/install-registry-<group>`. The registry holds the package archives of the working tree, so the state
+of the tree is not checked. This is the check of a release before its packages are published.
+
+```sh
+cargo run --locked -p ryft-docs -- check install host --release
+```
+
+With `--release` and no `--registry`, the projects get the same entries and resolve them from crates.io itself, each
+with a fresh lockfile, as a reader's new project would. `HEAD` must be the release tag with a clean working tree, and
+`cargo tree` must show each Ryft package at its released version and from crates.io. The builds use the target
+directory `target/install-crates-io-<group>`. This is the check of a published release, which the `verify-registry` job
+of the release workflow runs. `--release-preview` skips the check of the tag, and with `--allow-dirty` the working tree
+may differ from `HEAD`.
 
 ## Preview the Site
 
@@ -427,9 +552,10 @@ command requires the group and both anchors on any page that shows both backends
 
 ## Change the Theme
 
-`docs/theme/guide.css` and `docs/theme/guide.js` control the tabs, sidebar navigation, example controls and Rust
-highlighting. The column keeps mdBook's width. The KaTeX stylesheet and fonts live in `docs/theme`. The logos stay in
-`assets/logos`. The build step copies the mark as the favicon and the logo for the entry page and the sidebar.
+`docs/theme/guide.css` and `docs/theme/guide.js` control the tabs, sidebar navigation, example controls, Rust
+highlighting and the version list of the menu bar ([Insert the Released Books](#insert-the-released-books)). The
+column keeps mdBook's width. The KaTeX stylesheet and fonts live in `docs/theme`. The logos stay in `assets/logos`. The
+build step copies the mark as the favicon and the logo for the entry page and the sidebar.
 
 Check a complete program and an excerpt in the preview. The toolbar labels Rust blocks with both a top-level `use` and a
 `fn main(` line as `src/main.rs`. A replacement for just `main` is a Rust excerpt. On a narrow screen, check that **Wrap

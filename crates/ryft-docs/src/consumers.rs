@@ -6,8 +6,11 @@
 //! their manifests require.
 //!
 //! `check install` runs the guide's recipes with the displayed Git dependencies pinned to `HEAD`. Cargo fetches that
-//! commit from the public repository. Both checkout and install builds can download a native archive for XLA.
-//! `assemble` writes projects without building them, and `sync` updates the static copies of programs in READMEs.
+//! commit from the public repository. With `--registry`, it runs them with the dependency entries of the release book
+//! instead, against the staged registry of `check api --docs-rs`, which stands in for crates.io. With `--release` and
+//! no registry, it takes those entries from crates.io itself, once the release is published. Both checkout and install
+//! builds can download a native archive for XLA. `assemble` writes projects without building them, and `sync` updates
+//! the static copies of programs in READMEs.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -22,7 +25,7 @@ use crate::inventory::{
 };
 use crate::markdown::columns;
 use crate::process::{Measurement, run, tail};
-use crate::{Error, Metadata, Options, Repository, normalize_line_endings, remove_tree};
+use crate::{Edition, Error, Metadata, Options, Release, ReleaseMode, Repository, normalize_line_endings, remove_tree};
 
 /// Packages that a reference consumer must never pull in, because they build or load the native XLA stack.
 const NATIVE_PACKAGES: [&str; 4] = ["ryft-xla-sys", "ryft-xla", "ryft-mlir", "ryft-pjrt"];
@@ -37,8 +40,9 @@ enum Source<'o> {
     /// This checkout, through the directory that the workspace metadata gives for each package.
     Checkout(&'o Metadata),
 
-    /// The public repository at the given full commit, as the dependency entries that the guide displays name it.
-    Revision(&'o str),
+    /// The dependency entries that the book of the edition displays, which name the public repository at a commit or
+    /// the released versions. With a registry, the project replaces crates.io with that directory source.
+    Displayed { edition: &'o Edition, registry: Option<&'o Path> },
 }
 
 /// Runs `check host` or `check xla-cpu` to validate the inventory and check the selected cases of `group`. Checking the
@@ -100,12 +104,23 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
 /// The entries name the commit of `HEAD` in the public repository, so that commit must be pushed, and Cargo downloads
 /// it. The working tree must match the commit unless `--allow-dirty` is given, because the programs come from the
 /// working tree and the crates from the commit.
+///
+/// With `--registry`, the entries are those of the release book, which name the workspace versions, and each project
+/// replaces crates.io with the staged registry, so that nothing is downloaded for a Ryft crate. `cargo tree` must then
+/// show every Ryft package at its workspace version and from the registry, not from a path or a Git repository. The
+/// registry holds the package archives of the working tree, so the state of the tree is not checked.
+///
+/// With `--release` and no registry, the entries are those of the release book, and Cargo resolves them from crates.io
+/// with a fresh lockfile, as a reader's new project would. `HEAD` must then be the release tag, and `cargo tree` must
+/// show every Ryft package at its released version and from crates.io. This is the check of a published release.
 pub(crate) fn check_install(repository: &Repository, options: &Options, group: Group) -> Result<(), Error> {
     /// The `--report` contents of `check install`.
     #[derive(Serialize)]
     struct InstallReport<'o> {
         group: &'o str,
         commit: &'o str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        registry: Option<&'o Path>,
         cases: Vec<&'o str>,
         counts: CaseCounts,
         commands: Vec<Measurement>,
@@ -115,20 +130,42 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
     let publication = Publication::load(repository, true)?;
     let recipes = select_recipes(&inventory, options.cases(), group, publication.published())?;
     let revision = repository.revision()?;
-    if repository.is_dirty()? && !options.allow_dirty() {
+    let registry = match options.registry() {
+        Some(registry) => Some(registry.canonicalize().map_err(Error::io(registry))?),
+        None => None,
+    };
+    // A staged registry stands in for crates.io before the release tag exists, so it implies a preview.
+    let edition = match (&registry, options.release()) {
+        (None, None) => Edition::development(repository)?,
+        (registry, mode) => {
+            let release = Release::load(repository, mode != Some(ReleaseMode::Tagged))?;
+            if let Some(registry) = registry {
+                validate_registry(registry, &release)?;
+            }
+            Edition::Release(release)
+        }
+    };
+    if registry.is_none() && edition.dirty() && !options.allow_dirty() {
         return Err(Error::check(format!(
-            "the working tree differs from commit {revision}, which the displayed dependency entries name, so the \
-             programs could differ from the crates that they are built with. Commit or remove the changes that `git \
-             status` lists, or pass `--allow-dirty`",
+            "the working tree differs from commit {revision}, whose crates the displayed dependency entries name, so \
+             the programs could differ from the crates that they are built with. Commit or remove the changes that \
+             `git status` lists, or pass `--allow-dirty`",
         )));
     }
     let work = options.work_directory(repository)?;
-    let target = work.join("target").join(format!("install-{}", group.name()));
+    let origin = package_origin(registry.as_deref(), &edition, revision);
+    let kind = match (&registry, &edition) {
+        (Some(_), _) => "install-registry",
+        (None, Edition::Release(_)) => "install-crates-io",
+        (None, Edition::Development { .. }) => "install",
+    };
+    let target = work.join("target").join(format!("{kind}-{}", group.name()));
     let mut measurements = Vec::new();
     let mut cases = Vec::new();
     for case in recipes {
         let identifier = case.identifier();
-        let project = materialize(&inventory, case, Source::Revision(revision), &work.join("install"))?;
+        let source = Source::Displayed { edition: &edition, registry: registry.as_deref() };
+        let project = materialize(&inventory, case, source, &work.join("install"))?;
         let mut cargo = |arguments: &[&str], label: &str| -> Result<(i32, String, String), Error> {
             let mut command = Command::new("cargo");
             command.args(arguments).current_dir(&project).env("CARGO_TARGET_DIR", &target);
@@ -137,12 +174,31 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
         };
         let (code, _, stderr) = cargo(&["generate-lockfile"], "resolve")?;
         if code != 0 {
+            let advice = match (&registry, &edition) {
+                (Some(registry), _) => format!("The staged registry `{}` must hold every package", registry.display()),
+                (None, Edition::Release(_)) => "crates.io must serve every package at its released version".to_string(),
+                (None, Edition::Development { .. }) => {
+                    format!("Commit {revision} must be pushed to {}", Repository::URL)
+                }
+            };
             return Err(Error::check(format!(
-                "case `{identifier}`: Cargo could not resolve the displayed dependency entries. Commit {revision} must \
-                 be pushed to {}:\n{}",
-                Repository::URL,
+                "case `{identifier}`: Cargo could not resolve the displayed dependency entries. {advice}:\n{}",
                 tail(&stderr),
             )));
+        }
+        if let Some(release) = edition.as_release() {
+            let (code, tree, stderr) =
+                cargo(&["tree", "--locked", "--edges", "normal,build", "--prefix", "none"], "tree")?;
+            if code != 0 {
+                return Err(Error::check(format!("case `{identifier}`: `cargo tree` failed:\n{}", tail(&stderr))));
+            }
+            let problems = registry_problems(&tree, release);
+            if !problems.is_empty() {
+                return Err(Error::check(format!(
+                    "case `{identifier}`: Ryft packages do not all come from {origin}:\n  {}",
+                    problems.join("\n  "),
+                )));
+            }
         }
         let (code, stdout, stderr) = cargo(&["run", "--locked", "--quiet"], "run")?;
         if code != 0 {
@@ -158,14 +214,72 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
     }
     let counts = CaseCounts { selected: cases.len(), run: cases.len(), ..Default::default() };
     counts.print(group);
-    println!("  ok  {} recipes of group `{}` install from commit {revision}", cases.len(), group.name());
+    println!("  ok  {} recipes of group `{}` install from {origin}", cases.len(), group.name());
     options.write_report(&InstallReport {
         group: group.name(),
         commit: revision,
+        registry: registry.as_deref(),
         cases,
         counts,
         commands: measurements,
     })
+}
+
+/// Names where `check install` takes the Ryft packages from, which is the staged `registry` if there is one, crates.io
+/// for a release edition without one, and the commit of `HEAD` in the public repository otherwise.
+fn package_origin(registry: Option<&Path>, edition: &Edition, revision: &str) -> String {
+    match (registry, edition) {
+        (Some(registry), _) => format!("the staged registry `{}` at the workspace versions", registry.display()),
+        (None, Edition::Release(_)) => "crates.io at the released versions".to_string(),
+        (None, Edition::Development { .. }) => format!("commit {revision}"),
+    }
+}
+
+/// Requires that the staged `registry` holds the unpacked archive of every publishable package of `release`, as
+/// `check api --docs-rs` stages it.
+fn validate_registry(registry: &Path, release: &Release) -> Result<(), Error> {
+    let missing = release
+        .packages()
+        .iter()
+        .map(|(name, version)| format!("{name}-{version}"))
+        .filter(|stem| !registry.join(stem).join("Cargo.toml").is_file())
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(Error::check(format!(
+            "the staged registry `{}` does not hold {}, so stage it with `ryft-docs check api --docs-rs` first",
+            registry.display(),
+            missing.join(", "),
+        )));
+    }
+    Ok(())
+}
+
+/// Returns a description of each line of `cargo tree --prefix none` output that lists a Ryft package at another version
+/// than `release` gives it, or from a source other than the registry. Cargo marks a path or Git source after the
+/// version, and neither crates.io nor a registry that replaces it carries a mark.
+fn registry_problems(tree: &str, release: &Release) -> Vec<String> {
+    let mut problems = Vec::new();
+    for line in tree.lines().map(str::trim) {
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next().filter(|name| name.starts_with("ryft")) else { continue };
+        let version = words.next().unwrap_or_default();
+        let marks = words.filter(|word| *word != "(*)" && *word != "(proc-macro)").collect::<Vec<_>>();
+        let problem = match release.packages().get(name) {
+            None => Some("is not a publishable package of the release".to_string()),
+            Some(expected) if version.strip_prefix('v') != Some(expected) => {
+                Some(format!("has the version {version}, and the release has v{expected}"))
+            }
+            Some(_) if !marks.is_empty() => Some(format!("comes from {}", marks.join(" "))),
+            Some(_) => None,
+        };
+        if let Some(problem) = problem {
+            let problem = format!("`{line}` {problem}");
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+    }
+    problems
 }
 
 /// Writes the consumer project of every selected case that has a dependency set, without building it.
@@ -344,8 +458,8 @@ fn validate_inventory(repository: &Repository, options: &Options, inventory: &In
 }
 
 /// Writes a fresh project for `case` under `projects` and returns its directory. The dependency entry of each Ryft
-/// package says that it comes from `source`. With [`Source::Revision`], the entries are exactly the text that the guide
-/// displays, with no path that would override them.
+/// package says that it comes from `source`. With [`Source::Displayed`], the entries are exactly the text that the
+/// guide displays, with no path that would override them, and a registry is set in its `.cargo/config.toml`.
 ///
 /// A library has no caller in its own project, so its manifest allows the `dead_code` lint. rustc attaches the note
 /// that names the lint to the first such warning of a compilation only, so the manifest is the one place to allow it.
@@ -366,8 +480,20 @@ fn materialize(inventory: &Inventory, case: &Case, source: Source, projects: &Pa
                 }
             })?
         }
-        Source::Revision(revision) => inventory.displayed_dependency_entries(case, revision)?,
+        Source::Displayed { edition, .. } => inventory.displayed_dependency_entries(case, edition)?,
     };
+    if let Source::Displayed { registry: Some(registry), .. } = source {
+        let configuration = project.join(".cargo");
+        std::fs::create_dir_all(&configuration).map_err(Error::io(&configuration))?;
+        let path = configuration.join("config.toml");
+        let text = format!(
+            "# The staged registry stands in for crates.io, so the released versions resolve before they are \
+             published.\n[source.crates-io]\nreplace-with = \"ryft-docs-staged\"\n\n\
+             [source.ryft-docs-staged]\ndirectory = {}\n",
+            toml::Value::String(registry.display().to_string()),
+        );
+        std::fs::write(&path, text).map_err(Error::io(&path))?;
+    }
     let mut manifest = format!(
         "[package]\nname = \"{}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
          # An empty workspace table keeps Cargo from attaching this project to a workspace above it.\n[workspace]\n\n\
@@ -700,7 +826,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::inventory::tests::{message, repository};
-    use crate::tests::{metadata, package};
+    use crate::tests::{COMMIT, metadata, package, release};
 
     use super::*;
 
@@ -947,14 +1073,16 @@ manual = true
         let (_directory, repository) = repository(&FILES);
         let inventory = Inventory::load(&repository).unwrap();
         let program = &inventory.cases()[0];
-        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let edition = Edition::Development { commit: COMMIT.to_string(), dirty: false };
         let work = tempdir().unwrap();
-        let project = materialize(&inventory, program, Source::Revision(revision), work.path()).unwrap();
+        let source = Source::Displayed { edition: &edition, registry: None };
+        let project = materialize(&inventory, program, source, work.path()).unwrap();
         assert_eq!(project, work.path().join("program"));
+        assert!(!project.join(".cargo").exists());
 
         // The manifest carries the displayed entries verbatim, and no path or patch that would override them.
         let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
-        let displayed = inventory.displayed_dependency_entries(program, revision).unwrap();
+        let displayed = inventory.displayed_dependency_entries(program, &edition).unwrap();
         assert_eq!(
             displayed,
             "[dependencies.ryft]\ngit = \"https://github.com/eaplatanios/ryft\"\n\
@@ -970,6 +1098,99 @@ manual = true
         );
         assert!(!manifest.contains("path =") && !manifest.contains("[patch"));
         assert_eq!(std::fs::read_to_string(project.join("src").join("main.rs")).unwrap(), "fn main() {}\n");
+    }
+
+    #[test]
+    fn test_materialize_registry() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let program = &inventory.cases()[0];
+        let edition = Edition::Release(release(true));
+        let work = tempdir().unwrap();
+        let registry = Path::new("/work/api/docs-rs/registry");
+        let source = Source::Displayed { edition: &edition, registry: Some(registry) };
+        let project = materialize(&inventory, program, source, work.path()).unwrap();
+
+        // The project names the released version, and its configuration replaces crates.io with the registry.
+        let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        assert!(manifest.ends_with("[dependencies.ryft]\nversion = \"0.0.4\"\ndefault-features = false\n"));
+        let configuration = std::fs::read_to_string(project.join(".cargo").join("config.toml")).unwrap();
+        let configuration = toml::from_str::<toml::Table>(&configuration).unwrap();
+        assert_eq!(configuration["source"]["crates-io"]["replace-with"].as_str(), Some("ryft-docs-staged"));
+        assert_eq!(
+            configuration["source"]["ryft-docs-staged"]["directory"].as_str(),
+            Some("/work/api/docs-rs/registry"),
+        );
+    }
+
+    #[test]
+    fn test_materialize_crates_io() {
+        let (_directory, repository) = repository(&FILES);
+        let inventory = Inventory::load(&repository).unwrap();
+        let program = &inventory.cases()[0];
+        let edition = Edition::Release(release(false));
+        let work = tempdir().unwrap();
+        let source = Source::Displayed { edition: &edition, registry: None };
+        let project = materialize(&inventory, program, source, work.path()).unwrap();
+
+        // The project names the released version and resolves it from crates.io, with no source replacement.
+        let manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        assert!(manifest.ends_with("[dependencies.ryft]\nversion = \"0.0.4\"\ndefault-features = false\n"));
+        assert!(!project.join(".cargo").exists());
+    }
+
+    #[test]
+    fn test_package_origin() {
+        let development = Edition::Development { commit: COMMIT.to_string(), dirty: false };
+        let release = Edition::Release(release(false));
+        let registry = Path::new("/work/api/docs-rs/registry");
+        assert_eq!(package_origin(None, &development, COMMIT), format!("commit {COMMIT}"));
+        assert_eq!(package_origin(None, &release, COMMIT), "crates.io at the released versions");
+        assert_eq!(
+            package_origin(Some(registry), &release, COMMIT),
+            "the staged registry `/work/api/docs-rs/registry` at the workspace versions",
+        );
+    }
+
+    #[test]
+    fn test_validate_registry() {
+        let registry = tempdir().unwrap();
+        for stem in ["ryft-0.0.4", "ryft-optimizers-0.0.2"] {
+            std::fs::create_dir_all(registry.path().join(stem)).unwrap();
+            std::fs::write(registry.path().join(stem).join("Cargo.toml"), "").unwrap();
+        }
+        validate_registry(registry.path(), &release(true)).unwrap();
+
+        std::fs::remove_dir_all(registry.path().join("ryft-optimizers-0.0.2")).unwrap();
+        assert_eq!(
+            message(validate_registry(registry.path(), &release(true))),
+            format!(
+                "the staged registry `{}` does not hold ryft-optimizers-0.0.2, so stage it with `ryft-docs check api \
+                 --docs-rs` first",
+                registry.path().display(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_registry_problems() {
+        let release = release(true);
+        let tree = "program v0.0.0 (/work/install/program)\nryft v0.0.4\nryft-optimizers v0.0.2 (*)\n\
+                    serde v1.0.230\nryft-optimizers v0.0.2\n";
+        assert_eq!(registry_problems(tree, &release), Vec::<String>::new());
+
+        let tree = "program v0.0.0 (/work/install/program)\nryft v0.0.4 (/repository/crates/ryft)\n\
+                    ryft-optimizers v0.0.1\nryft-optimizers v0.0.1\n\
+                    ryft-docs v0.0.1 (https://github.com/eaplatanios/ryft?rev=0123#0123)\n";
+        assert_eq!(
+            registry_problems(tree, &release),
+            [
+                "`ryft v0.0.4 (/repository/crates/ryft)` comes from (/repository/crates/ryft)",
+                "`ryft-optimizers v0.0.1` has the version v0.0.1, and the release has v0.0.2",
+                "`ryft-docs v0.0.1 (https://github.com/eaplatanios/ryft?rev=0123#0123)` is not a publishable package \
+                 of the release",
+            ],
+        );
     }
 
     #[test]

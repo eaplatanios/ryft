@@ -2,6 +2,7 @@
 name = "ryft-xla-sys"
 version = "0.0.4"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-xla-sys"
 description = "Ryft bindings for XLA."
 keywords = ["ryft", "xla", "pjrt", "mlir", "gpu"]
 include = [
@@ -29,12 +30,17 @@ include = [
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 categories.workspace = true
 license.workspace = true
 
 links = "ryft-xla-sys"
+
+[package.metadata.docs.rs]
+features = ["triton", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

@@ -7,6 +7,7 @@ description = "Checks, builds and previews the Ryft guide and the examples it sh
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true

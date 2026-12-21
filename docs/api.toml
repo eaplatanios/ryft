@@ -33,25 +33,33 @@ denied-lints = [
 # - `reason`: one sentence that tells a reader of the entry page why the package has no pages there. A package with
 #   `pages = false` gives it, and no other package does.
 # - `gated-pages`: pages under the rustdoc output directory that exist only with the profile's features. The check fails
-#   when one is missing, which shows that a feature did not reach the build.
+#   when one is missing, which shows that a feature did not reach the build. With `--docs-rs`, each must also carry the
+#   label that names its feature in the build of its own package.
 # - `gated-texts`: pairs of `page` and `text` for gated items that have no page of their own. The page must contain the
 #   text.
 #
-# TODO(eaplatanios): Add the plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`)
-#  as step 3 of "Documentation mode and native code" in section 8 of `plan-documentation.md` lists them, once a real
-#  plugin build has been checked on a supported runner.
+# Each `features` list must equal the `package.metadata.docs.rs.features` of the package's manifest, so that docs.rs
+# documents what this reference documents.
+#
+# The plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`) follow step 3 of
+# "Documentation mode and native code" in section 8 of `plan-documentation.md`. They only make the gated APIs visible.
+# In documentation mode the native build script gives each enabled plugin a path that does not exist, so a documentation
+# build neither fetches nor loads a plugin.
+#
+# TODO(eaplatanios): Check on a supported runner that a real build with each plugin feature, without `DOCS_RS`, still
+#  selects and loads its actual plugin, including after a documentation build in the same target directory.
 
 # The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
 [[packages]]
 name = "ryft"
-features = ["cutile"]
+features = ["cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
 gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
 
 [[packages]]
 name = "ryft-checkpoints"
-features = ["xla", "object-store", "zarr"]
+features = ["xla", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
 gated-pages = [
   "ryft_checkpoints/xla/index.html",
@@ -65,7 +73,7 @@ pages = true
 
 [[packages]]
 name = "ryft-cuda"
-features = ["xla", "cutile"]
+features = ["xla", "cutile", "cuda-12", "cuda-13"]
 pages = true
 gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
 
@@ -103,9 +111,20 @@ gated-pages = ["ryft_mosaic/xla/index.html"]
 name = "ryft-optimizers"
 pages = true
 
+# Each plugin feature gates the function that loads its plugin.
 [[packages]]
 name = "ryft-pjrt"
+features = ["cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
+gated-pages = [
+  "ryft_pjrt/plugins/fn.load_cuda_12_plugin.html",
+  "ryft_pjrt/plugins/fn.load_cuda_13_plugin.html",
+  "ryft_pjrt/plugins/fn.load_rocm_10_plugin.html",
+  "ryft_pjrt/plugins/fn.load_tpu_plugin.html",
+  "ryft_pjrt/plugins/fn.load_neuron_plugin.html",
+  "ryft_pjrt/plugins/fn.load_metal_plugin.html",
+  "ryft_pjrt/plugins/fn.load_mps_plugin.html",
+]
 
 [[packages]]
 name = "ryft-renderers"
@@ -114,7 +133,7 @@ reason = "It is not ready for release, and the guide does not cover it yet."
 
 [[packages]]
 name = "ryft-rocm"
-features = ["xla"]
+features = ["xla", "rocm-10"]
 pages = true
 gated-pages = ["ryft_rocm/xla/index.html"]
 
@@ -125,19 +144,30 @@ reason = "It is not ready for release, and the guide does not cover it yet."
 
 [[packages]]
 name = "ryft-triton"
-features = ["xla"]
+features = ["xla", "cuda-13"]
 pages = true
 gated-pages = ["ryft_triton/xla/index.html"]
 
 [[packages]]
 name = "ryft-xla"
+features = ["cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
 
-# `triton` changes only the native archive that a real build selects, so it gates no page.
+# `triton` changes only the native archive that a real build selects, so it gates no page. Each plugin feature gates the
+# function that returns its plugin path.
 [[packages]]
 name = "ryft-xla-sys"
-features = ["triton"]
+features = ["triton", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
+gated-pages = [
+  "ryft_xla_sys/fn.pjrt_cuda_12_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_cuda_13_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_rocm_10_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_tpu_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_neuron_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_metal_plugin_path.html",
+  "ryft_xla_sys/fn.pjrt_mps_plugin_path.html",
+]
 
 # Warnings that both builds may report, each identified by package, file, lint and message, without the line number. The
 # check fails on any other warning and on a listed warning that no longer appears.
