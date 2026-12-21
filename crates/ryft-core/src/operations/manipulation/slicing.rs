@@ -2456,7 +2456,7 @@ impl<
         inputs: &[ArrayIrBatch<C::Value>],
     ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
         // This rule supports replicated starts (i.e., first-class dimensions or arrays) and replicated first-class
-        // sizes. Different sizes can produce nonrectangular output. Different starts with shared sizes would remain
+        // sizes. Different sizes can produce non-rectangular output. Different starts with shared sizes would remain
         // rectangular but need a separate reindexing rule. Insert a mapped array axis with start zero, the transform's
         // exact extent, and unit stride. The payload's stride count and the input's rank bound the arity independently
         // as a payload built for another rank must be rejected rather than indexed.
@@ -4496,11 +4496,11 @@ fn validate_dynamic_slice_bound_counts(rank: usize, start_count: usize, size_cou
 /// are expanded with a replicated leading axis and concatenated. This is the fallback for batch-varying start indices,
 /// which cannot ride along structurally, and it stages `O(axis_size)` operations because everything goes through the
 /// value capability traits in both eager and tracing contexts. For an empty batch, it infers the per-item output type
-/// and synthesizes the correctly typed empty packed result without interpreting a nonexistent item. This requires the
+/// and synthesizes the correctly typed empty packed result without interpreting a non-existent item. This requires the
 /// operation's output to have the input's rank and element type with extents within the input's, which every slicing
 /// operation satisfies. Non-empty explicitly sharded mapped inputs are resharded to replicated placement before item
 /// extraction, and the completed replicated result is resharded once to the context's mapped placement. This avoids
-/// assigning a nontrivial sharding to the extent-one slices used internally by the expansion.
+/// assigning a non-trivial sharding to the extent-one slices used internally by the expansion.
 fn batch_by_item_expansion<
     O: Operation<Type = ArrayType> + InterpretableOperation<C>,
     C: Context<Type = ArrayType>,
@@ -4577,7 +4577,7 @@ where
                 );
             }
 
-            // Slicing one global batch item cannot retain a nontrivial Explicit placement on its new extent-one
+            // Slicing one global batch item cannot retain a non-trivial Explicit placement on its new extent-one
             // dimension. Replicate the packed input once, run the expansion over replicated slices, and restore
             // the mapped placement once on the completed output accumulator.
             let mut dimensions = sharding.dimensions().to_vec();
@@ -7877,7 +7877,7 @@ mod tests {
         assert!(context.builder().borrow().instructions().is_empty());
         let outputs = [MaybeZero::Value(context.input(output_type.cotangent().unwrap()))];
 
-        // Unknown starts and a dynamic input would fail the nonzero, needed path. Neither is inspected when the
+        // Unknown starts and a dynamic input would fail the non-zero, needed path. Neither is inspected when the
         // input cotangent is unneeded, so this still stages no instructions.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(4, Some(8)).unwrap());
         let unneeded_inputs = [
@@ -8244,7 +8244,7 @@ mod tests {
             Some(&varying),
         );
 
-        // A nonscalar start must fail before any indexing takes place.
+        // A non-scalar start must fail before any indexing takes place.
         assert_eq!(
             Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
                 .unwrap()
@@ -11205,8 +11205,8 @@ mod tests {
         );
 
         // An empty batch is synthesized from the operation's inferred per-item output type without interpreting a
-        // nonexistent item: an identity window returns the empty aligned input itself, and a smaller window slices that
-        // input instead of constructing a scalar zero (explicit layouts do not survive the alignment).
+        // non-existent item: an identity window returns the empty aligned input itself, and a smaller window slices
+        // that input instead of constructing a scalar zero (explicit layouts do not survive the alignment).
         let indices = ArrayBatch::new(
             Array::from_elements::<i32>(ArrayType::new_static(DataType::I32, [0]), &[]).unwrap(),
             BatchAxis::new(0),

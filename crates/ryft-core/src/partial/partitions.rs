@@ -58,7 +58,7 @@ pub(super) enum EffectOrdering<K: Eq + Hash> {
     /// An empty set imposes no effect-ordering constraint and does not conflict even with [`Global`](Self::Global).
     PerReference(HashSet<K>),
 
-    /// Requires work to stay ordered relative to any other work with a nonempty ordering constraint, whether that
+    /// Requires work to stay ordered relative to any other work with a non-empty ordering constraint, whether that
     /// constraint is global or per reference. Pure work does not become ordered merely because this variant is present.
     /// Ordinary partitioning uses this variant for every ordered effect. Repeated invocation partitioning also uses
     /// it when ordering cannot be limited to identified reference allocations, such as for ordered I/O or opaque state.
@@ -74,7 +74,7 @@ impl<K: Eq + Hash> EffectOrdering<K> {
     }
 
     /// Returns whether the work described by `self` and `other` must keep its relative ordering. Two per-reference
-    /// constraints conflict when they share an allocation and a global constraint conflicts with every nonempty
+    /// constraints conflict when they share an allocation and a global constraint conflicts with every non-empty
     /// constraint. An empty constraint never conflicts.
     ///
     /// During replay, `self` can describe previously deferred work and `other` a later instruction. A conflict then
@@ -159,7 +159,7 @@ pub struct PartitionMetadata {
     /// Number of store operations of a [`ResidualStorage`](crate::ResidualStorage) that produce each residual edge from
     /// the known value that it saves. Entries use the indices carried by [`ResidualInputSource::ResidualEdge`]. Entry
     /// `i` describes output `known_output_count + i` of the known program, whose first `known_output_count` outputs are
-    /// the fully known original outputs. A nonempty vector has exactly one entry per residual edge. A zero entry means
+    /// the fully known original outputs. A non-empty vector has exactly one entry per residual edge. A zero entry means
     /// the edge directly carries its saved value, and an empty vector means every edge has count zero. Residual
     /// placement (refer to [`PartitionedProgram::with_residual_policy`]) records these counts so that precision
     /// rounding can find the saved value behind the stored representation of an edge,whatever operations its
@@ -536,7 +536,7 @@ impl<V: Value, O: Operation<Type = V::Type>> PartitionedProgram<V, O> {
 
     /// Returns whether effects in the known program must stay ordered relative to effects in the residual program.
     /// This compares the ordering constraints recorded when the partition was built. Constraints on the same reference
-    /// allocation conflict, and global ordering conflicts with any nonempty constraint in the other program.
+    /// allocation conflict, and global ordering conflicts with any non-empty constraint in the other program.
     ///
     /// For example, splitting a loop into one loop that runs all known work followed by another that runs all residual
     /// work changes the order of work across iterations. If the known work reads a reference that the residual work
@@ -580,7 +580,7 @@ impl<V: Value, O: Operation<Type = V::Type>> PartitionedProgram<V, O> {
     }
 
     /// Returns whether the [`residual_program`](Self::residual_program) receives a known reference (i.e., whether
-    /// [`known_reference_inputs`](Self::known_reference_inputs) is nonempty), or either program embeds an executable
+    /// [`known_reference_inputs`](Self::known_reference_inputs) is non-empty), or either program embeds an executable
     /// reference constant, including in nested computation regions.
     ///
     /// Split rules of custom region-carrying operations can use this query to detect reference identities that their

@@ -794,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn test_retained_event_output_outlives_a_cancelled_pending_event() {
+    fn test_retained_event_output_outlives_a_canceled_pending_event() {
         // The payload of a retained event stands in for the destination of an in-flight copy, which must stay alive
         // until the computation completes even when the event is dropped first, and dropping must not block.
         let client = test_cpu_client();
@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cancelled_pending_event_releases_its_state() {
+    fn test_canceled_pending_event_releases_its_state() {
         let client = test_cpu_client();
         let (mut event, promise) = client.event(()).unwrap();
         let mut context = Context::from_waker(noop_waker_ref());
@@ -861,7 +861,7 @@ mod tests {
 
         // The "on-ready" callback registered by the poll above must retain only the shared waker slot. If it retained
         // the whole `EventState`, the state, the native event, and the callback would form a reference cycle that leaks
-        // the native event when a pending event is cancelled without ever being fulfilled.
+        // the native event when a pending event is canceled without ever being fulfilled.
         let state = Arc::downgrade(&event.state);
         drop(promise);
         drop(event);

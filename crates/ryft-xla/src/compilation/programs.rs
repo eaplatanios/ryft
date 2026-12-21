@@ -78,7 +78,6 @@ impl LoweredProgram {
     /// The StableHLO and runtime signature are unchanged. Because canonical compilation identity includes the complete
     /// PJRT options, the returned lowering receives a distinct in-memory, persistent, and distributed cache key from
     /// the baseline executable.
-    #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.invocation_metadata
             .pjrt_compilation_options
@@ -91,7 +90,6 @@ impl LoweredProgram {
 
     /// Returns this program with `options` as its profile-guided optimization policy, which leaves its cache key
     /// unchanged. Refer to [`Self::profile_guided_optimization`] for more information.
-    #[inline]
     pub(crate) fn with_profile_guided_optimization(
         mut self,
         options: Option<ProfileGuidedOptimizationOptions>,
@@ -107,7 +105,6 @@ impl LoweredProgram {
     ///
     /// Returns [`CompilationError::UnknownTargetDevice`] when `target` does not know a device of the mesh of this
     /// program.
-    #[inline]
     pub fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
         self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation_metadata.mesh())?));
         Ok(self)
@@ -390,7 +387,6 @@ impl CompiledProgram {
     /// Returns a handle of this program whose executions follow `profile_guidance`, which must be the lifecycle of
     /// this program, so that it is the baseline that the lifecycle profiles. Refer to [`Self::profile_guidance`] for
     /// more information.
-    #[inline]
     pub(crate) fn with_profile_guidance(mut self, profile_guidance: ProfileGuidedProgram) -> Self {
         self.profile_guidance = Some(profile_guidance);
         self
@@ -795,14 +791,12 @@ impl InvocationMetadata {
     }
 
     /// Carries a locally selected runtime through compilation, without changing the portable contract.
-    #[inline]
     pub(crate) fn with_kernel_runtime(mut self, runtime: Option<KernelRuntime>) -> Self {
         self.kernel_runtime = runtime;
         self
     }
 
     /// Records validated automatic layout requests in flat public boundary order.
-    #[inline]
     pub(crate) fn with_automatic_layouts(mut self, inputs: Arc<[bool]>, outputs: Arc<[bool]>) -> Self {
         self.automatic_input_layouts = if inputs.contains(&true) { inputs } else { Arc::default() };
         self.automatic_output_layouts = if outputs.contains(&true) { outputs } else { Arc::default() };

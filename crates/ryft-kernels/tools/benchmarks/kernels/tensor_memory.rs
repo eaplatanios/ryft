@@ -80,7 +80,7 @@ fn pipelined(
     output.store(tmem_matmul_sum([&left, &next_left], [&right, &next_right]));
 }
 
-/// A two-by-three grid checks nonzero row and column offsets. Seven products exercise both alternating buffers with
+/// A two-by-three grid checks non-zero row and column offsets. Seven products exercise both alternating buffers with
 /// different contents on reuse and an odd tail.
 #[kernel(extension = GpuOperation, grid(row = a.shape()[0].div_ceil(128), column = b.shape()[1].div_ceil(32)))]
 fn series<T: ArrayElement>(

@@ -7,6 +7,7 @@ description = "Core abstractions of the Ryft library."
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true

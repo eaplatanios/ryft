@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-mosaic"><img
+    src="https://img.shields.io/crates/v/ryft-mosaic.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-mosaic"><img
+    src="https://docs.rs/ryft-mosaic/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-mosaic` lets you run a [Ryft kernel][ryft-kernels] on an NVIDIA GPU. You can use the same portable kernel you
 tested on the CPU or write a kernel that uses GPU instructions directly. The design draws on [JAX Pallas][pallas].
 
@@ -25,6 +36,8 @@ or [reuse tensor memory](#reusing-tensor-memory) to sum several products. With a
 [run a portable kernel](#running-a-kernel-on-cuda) and compare the results with the reference interpreter.
 The [compilation guide](#compiling-for-mosaic-gpu) explains how the compiler schedules work, synchronizes
 transfers and checks resource limits.
+
+For a step-by-step introduction, read [Mosaic GPU][guide-mosaic-gpu] in the [Ryft guide][guide].
 
 ## Staging GPU Operations
 
@@ -354,6 +367,8 @@ upstream ABI remains experimental.
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
+[guide]: https://platanios.ai/ryft/
+[guide-mosaic-gpu]: https://platanios.ai/ryft/kernels/mosaic-gpu.html
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule

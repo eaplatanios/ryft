@@ -1156,7 +1156,7 @@ pub trait Operation: Clone {
     ///
     ///   - The transform cache debugging diagnostic, which compares a freshly derived transform against the artifact
     ///     retained in a region's transform cache through the complete program rendering. Metadata that does not render
-    ///     is metadata whose corruption or nondeterminism the recheck cannot see.
+    ///     is metadata whose corruption or non-determinism the recheck cannot see.
     ///   - Rendered-program test assertions, which pin the staged shape of the programs that transforms derive.
     ///     Metadata that does not render is metadata those assertions silently stop protecting.
     ///

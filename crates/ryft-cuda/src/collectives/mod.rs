@@ -122,7 +122,7 @@ impl CudaAllGatherMatmul {
     /// failure loading the libraries, allocating storage or initializing communication.
     pub fn new(devices: [i32; 2], width: usize) -> Result<Self, Error> {
         if devices[0] == devices[1] || devices.iter().any(|&device| device < 0) {
-            return Err(Error::invalid_argument("expected two distinct nonnegative CUDA device ordinals"));
+            return Err(Error::invalid_argument("expected two distinct non-negative CUDA device ordinals"));
         }
         if !(1..=8192).contains(&width) {
             return Err(Error::invalid_argument("CUDA collective shard width must be in 1..=8192"));
@@ -243,7 +243,7 @@ impl KernelPending for CudaCollectiveSubmission<'_> {
             return result.clone().map(|()| true);
         }
 
-        // Preserve the first terminal result so awaiting or cancelling never polls a failed submission again.
+        // Preserve the first terminal result so awaiting or canceling never polls a failed submission again.
         let result = match self.ranks.is_ready() {
             Ok(false) if self.started.elapsed() < Duration::from_secs(30) => return Ok(false),
             Ok(false) => Err(Error::unavailable("CUDA collective did not complete within 30 seconds")),
@@ -489,7 +489,7 @@ mod tests {
     fn test_cuda_all_gather_matmul_new() {
         for devices in [[0, 0], [-1, 1], [0, -1]] {
             assert!(matches!(CudaAllGatherMatmul::new(devices, 1), Err(Error::InvalidArgument { message, .. })
-                if message == "expected two distinct nonnegative CUDA device ordinals"));
+                if message == "expected two distinct non-negative CUDA device ordinals"));
         }
 
         for width in [0, 8193, usize::MAX] {

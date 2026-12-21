@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn test_round_differentiation_discontinuity() -> Result<(), DifferentiationError> {
-        // Both tie policies declare zero derivatives at a jump, including for a nonfinite seed.
+        // Both tie policies declare zero derivatives at a jump, including for a non-finite seed.
         let input = Array::scalar(-0.5f64)?;
         let seed = Array::scalar(f64::NAN)?;
         let zero = Array::scalar(0.0f64)?;

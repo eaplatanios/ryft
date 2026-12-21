@@ -19,7 +19,7 @@ as i32               i32[3]    [-2, 0, 3]
 matrix + x           [[-1.0, 2.0, 6.0], [2.0, 5.0, 9.0]]
 matrix * 0.5         [[0.5, 1.0, 1.5], [2.0, 2.5, 3.0]]
 matrix + 1           [[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]]
-`add` input types are not broadcast-compatible
+`add` input types are not broadcast-compatible; failed to broadcast shape `[2]` to shape `[2, 3]`
 matrix + column      [[2.0, 3.0, 4.0], [6.0, 7.0, 8.0]]
 `sqrt` does not support input data type `i32`
 sqrt(f32(counts))    [1.0, 2.0, 3.0]

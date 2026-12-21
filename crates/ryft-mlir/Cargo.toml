@@ -8,6 +8,7 @@ keywords = ["ryft", "mlir", "xla", "hlo", "triton"]
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+homepage.workspace = true
 categories.workspace = true
 license.workspace = true
 include.workspace = true

@@ -403,7 +403,7 @@ impl Session {
     /// uploads, eager operations, and compilations that use `mesh` check its devices, and they reject a device that
     /// this session does not know with [`ArrayError::UnknownDevice`] before they submit any work. On a shared mesh of
     /// one device, pure eager operations with static output shapes run on the owner. Other processes construct output
-    /// metadata and retain the producer dependencies they hold. A nonowner reports an error for effectful operations
+    /// metadata and retain the producer dependencies they hold. A non-owner reports an error for effectful operations
     /// and outputs whose shapes depend on device execution. This also applies when an eager input selects the
     /// singleton mesh.
     ///
@@ -833,7 +833,6 @@ impl Session {
     /// dispatch cache hits do not re-read the `XLA_FLAGS` environment variable, although the miss path still records it
     /// in the compilation key, so call this function after changing it if the change must apply to eager operations
     /// that already ran. XLA itself reads the variable when it initializes its debug options.
-    #[inline]
     pub fn clear_cache(&self) {
         self.compilation_cache().clear_cache();
         self.state.eager_dispatch_cache.clear();
@@ -2492,11 +2491,31 @@ impl Context for Session {
                                 .enumerate()
                                 .map(|(index, input)| match input {
                                     Value::Array(array) => {
-                                        let r#type =
-                                            match callee_input_types.as_ref().and_then(|types| types.get(index)) {
-                                                Some(declared) => declared.clone(),
-                                                None => Type::Array(array.r#type().into_owned()),
-                                            };
+                                        let r#type = match callee_input_types
+                                            .as_ref()
+                                            .and_then(|types| types.get(index))
+                                        {
+                                            Some(declared) => declared.clone(),
+                                            None => {
+                                                // An uncommitted input whose type records only replication over
+                                                // a mesh of another topology than the one that the operation runs
+                                                // on (e.g., the output of a function compiled for an axis-less
+                                                // mesh next to an upload on the anonymous mesh of one device)
+                                                // follows the computation, by the one rule of relocatable values
+                                                // (refer to `Array::relocatable_input_type`). Its type would
+                                                // otherwise declare a mesh that lowering rejects.
+                                                let r#type = array.r#type().into_owned();
+                                                let relocated = match (input_mesh, r#type.sharding()) {
+                                                    (Some(mesh), Some(sharding))
+                                                        if !sharding.mesh().has_same_topology(mesh.logical_mesh()) =>
+                                                    {
+                                                        array.relocatable_input_type(&r#type)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                Type::Array(relocated.unwrap_or(r#type))
+                                            }
+                                        };
                                         Ok(builder.add_input(r#type))
                                     }
                                     Value::Dimension(dimension) => {
@@ -3064,7 +3083,6 @@ impl SessionBuilder {
     ///
     /// This function itself cannot fail, but it makes [`Self::build`] return [`Error::Io`] if the variable is set
     /// and its directory cannot be opened or the size cap is not a valid number of bytes.
-    #[inline]
     pub fn disk_cache_from_env(mut self) -> Self {
         self.disk_cache = Some(DiskCacheSource::Environment);
         self
@@ -3871,7 +3889,7 @@ pub(crate) mod tests {
         values
     }
 
-    /// Reads the first addressable shard, interpreting each nonzero byte as `true`.
+    /// Reads the first addressable shard, interpreting each non-zero byte as `true`.
     pub(crate) fn read_booleans(client: &Client<'_>, array: &Array) -> Vec<bool> {
         read_first_shard::<u8>(client, array).into_iter().map(|value| value != 0).collect()
     }
@@ -7461,7 +7479,10 @@ pub(crate) mod tests {
         for _ in 0..2 {
             assert_eq!(
                 session.bind(Operation::Array(AddOperation::new().into()), Vec::new(), &inputs),
-                Err(TypeError::invalid("`add` input types are not broadcast-compatible").into()),
+                Err(TypeError::invalid(
+                    "`add` input types are not broadcast-compatible; failed to broadcast shape `[3]` to shape `[2]`",
+                )
+                .into()),
             );
         }
         let statistics = session.eager_dispatch_statistics();
@@ -7854,6 +7875,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_session_bind_relocates_uncommitted_inputs_replicated_over_another_anonymous_mesh() {
+        // An uncommitted input whose type records replication over the mesh without axes (e.g., an output of a
+        // function compiled for `Session::mesh([])`) follows an operation that runs on the anonymous mesh of one
+        // device, which an upload without a mesh uses, in both input orders.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let axis_less = Sharding::replicated(LogicalMesh::new(Vec::new()).unwrap(), 0);
+        let r#type = ArrayType::scalar(DataType::F32).with_sharding(axis_less).unwrap();
+        let typed = Array::from_host_buffer(&session, r#type, None, None, 3f32.to_ne_bytes()).unwrap();
+        let plain = session.place(2f32, PlacementOptions::default()).unwrap();
+        assert!(!typed.is_committed());
+        assert_ne!(typed.mesh().logical_mesh(), plain.mesh().logical_mesh());
+        let operation = Operation::Array(AddOperation::new().into());
+        for inputs in [
+            [Value::Array(plain.clone()), Value::Array(typed.clone())],
+            [Value::Array(typed.clone()), Value::Array(plain.clone())],
+        ] {
+            let outputs = session.bind(operation.clone(), Vec::new(), &inputs).unwrap();
+            assert!(!program_array(&outputs[0]).is_committed());
+            assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![5.0]);
+        }
+    }
+
+    #[test]
     fn test_session_bind_moves_uncommitted_inputs_on_different_devices_to_the_default_mesh() {
         // Without a committed input, uncommitted inputs on different devices move to the default mesh of the session,
         // which is its first device when the session has no mesh, in both input orders, and the output stays
@@ -7926,10 +7971,11 @@ pub(crate) mod tests {
         .unwrap();
         let committed = f32_vector(&session, &committed_mesh, &[3.0, 4.0]);
         let created_arrays = session.array_statistics().created_arrays;
-        assert_eq!(
+        assert!(matches!(
             session.bind(operation.clone(), Vec::new(), &[Value::Array(sharded), Value::Array(committed)]),
-            Err(ProgramError::Type(TypeError::invalid("`add` input types are not broadcast-compatible"))),
-        );
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message.starts_with("`add` input types are not broadcast-compatible; "),
+        ));
         assert_eq!(session.array_statistics().created_arrays, created_arrays);
 
         // An uncommitted input does not move to a committed input with shards in other processes, because each process

@@ -120,7 +120,7 @@ pub enum FfiBufferType {
     F8E5M2FNUZ,
 
     /// Unsigned 8-bit floating-point values with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
-    /// The all-ones bit pattern encodes NaN. Every other bit pattern encodes a finite nonnegative value.
+    /// The all-ones bit pattern encodes NaN. Every other bit pattern encodes a finite non-negative value.
     F8E5M3FNU,
 
     /// [`FfiBufferType`] that represents 8-bit floating-point values that are represented using a

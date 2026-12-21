@@ -1458,7 +1458,7 @@ unsafe fn handle_assertion_for_memory(
                 let product = |extents: &[i64]| {
                     if extents.iter().any(|extent| *extent < 0) {
                         return Err(FfiError::invalid_argument(format!(
-                            "`{RESHAPE_OPERATION_NAME}` dimensions must be nonnegative",
+                            "`{RESHAPE_OPERATION_NAME}` dimensions must be non-negative",
                         )));
                     }
 
@@ -1494,7 +1494,7 @@ unsafe fn handle_assertion_for_memory(
                 // Compute the extent in wide signed arithmetic before checking the native dimension range.
                 if input < 0 || output < 0 {
                     return Err(FfiError::invalid_argument(format!(
-                        "`{PAD_OPERATION_NAME}` dimensions must be nonnegative on axis {axis}",
+                        "`{PAD_OPERATION_NAME}` dimensions must be non-negative on axis {axis}",
                     )));
                 }
 
@@ -2543,7 +2543,7 @@ mod tests {
             None,
         )?[0];
 
-        // Use a nonzero divisor for the arithmetic so the explicit positivity check owns the zero case.
+        // Use a non-zero divisor for the arithmetic so the explicit positivity check owns the zero case.
         let zero = builder.add_constant(Constant::Dimension(DimensionValue::constant(0)?));
         let one = builder.add_constant(Constant::Dimension(DimensionValue::constant(1)?));
         let positive = builder.add_instruction(
@@ -2733,9 +2733,9 @@ mod tests {
             let compiled = session.compile_program(&lowered)?;
             let empty = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes())?;
             assert!(execute_assertion_program(&session, &compiled, vec![empty])?.is_empty());
-            let nonempty =
+            let non_empty =
                 Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 3i64.to_ne_bytes())?;
-            let result = execute_assertion_program(&session, &compiled, vec![nonempty]);
+            let result = execute_assertion_program(&session, &compiled, vec![non_empty]);
             let expected = if bounded {
                 AssertionError::FailedElements {
                     message: "dynamic replicated check".to_owned(),
@@ -4423,7 +4423,7 @@ mod tests {
         );
         assert_invalid_argument(
             execute_configured_assertion(Assertion::Reshape { input_rank: 2 }, &[0, -1, 0]),
-            "`reshape` dimensions must be nonnegative",
+            "`reshape` dimensions must be non-negative",
         );
     }
 
@@ -4476,7 +4476,7 @@ mod tests {
         );
         assert_invalid_argument(
             execute_configured_assertion(Assertion::Pad { axis: 0, low: 0, high: 0, interior: 0 }, &[-1, 0]),
-            "`pad` dimensions must be nonnegative on axis 0",
+            "`pad` dimensions must be non-negative on axis 0",
         );
         assert_invalid_argument(
             execute_configured_assertion(

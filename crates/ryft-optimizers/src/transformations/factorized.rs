@@ -154,7 +154,7 @@ impl ScaleByFactoredRms {
     }
 
     /// Adds `epsilon` to each squared gradient before computing the full or factored averages. A positive value keeps
-    /// the denominator nonzero for all-zero gradients.
+    /// the denominator non-zero for all-zero gradients.
     ///
     /// # Errors
     ///

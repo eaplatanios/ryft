@@ -1049,7 +1049,7 @@ impl<'t> Context<'t> {
     }
 
     /// Selects the GPU object identified by `target` for embedding, with the given priority for its global constructor
-    /// and destructor. A nonnegative integer target selects an object by index, and a GPU target attribute selects the
+    /// and destructor. A non-negative integer target selects an object by index, and a GPU target attribute selects the
     /// object built for that target.
     pub fn gpu_select_object_attribute_with_priority<'c>(
         &'c self,

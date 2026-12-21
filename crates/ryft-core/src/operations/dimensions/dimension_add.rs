@@ -77,8 +77,12 @@ impl std::ops::Add for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn add(self, right: DimensionValue) -> Self::Output {
-        Add::add(&self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Add::add(&self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -86,8 +90,12 @@ impl std::ops::Add<&DimensionValue> for DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn add(self, right: &DimensionValue) -> Self::Output {
-        Add::add(&self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Add::add(&self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -95,8 +103,12 @@ impl std::ops::Add<DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn add(self, right: DimensionValue) -> Self::Output {
-        Add::add(self, &right).unwrap_or_else(|error| panic!("{error}"))
+        match Add::add(self, &right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -104,8 +116,12 @@ impl std::ops::Add<&DimensionValue> for &DimensionValue {
     type Output = DimensionValue;
 
     #[inline]
+    #[track_caller]
     fn add(self, right: &DimensionValue) -> Self::Output {
-        Add::add(self, right).unwrap_or_else(|error| panic!("{error}"))
+        match Add::add(self, right) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 

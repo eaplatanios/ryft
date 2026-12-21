@@ -20,6 +20,22 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   private helper functions, at the end of the module and before its tests. Keep both groups in the same order of the
   areas that they serve (e.g., boundary, interpretation, partial evaluation, batching, differentiation, transposition).
 
+## Inlining
+
+- Leave inlining to the compiler by default. Use `#[inline]` on a small, frequently called function when exposing its
+  body to the caller can eliminate meaningful work, especially across crates. For example, a known axis and rank can
+  let the compiler evaluate axis normalization at compile time. A getter, generic signature or short body alone is
+  insufficient reason to add a hint.
+- Avoid hints on configuration builders, formatting, diagnostics, error-only paths, I/O and test helpers. Consider
+  the expanded body of a generated function. A short macro template can emit a large dispatcher. A hint can make
+  downstream crates compile another copy even when the call remains.
+- Keep existing hints that improve runtime. When a path may be performance-sensitive and representative measurements
+  are unavailable or inconclusive, keep its hints until the effect is understood.
+- Reserve `#[inline(always)]` for measured cases where the ordinary hint is insufficient. For broad changes, compare
+  representative optimized callers with and without the hints, checking runtime, executable code size and downstream
+  compilation time. Check generated code when the expected benefit depends on a particular optimization. Identical
+  assembly for an isolated getter does not establish that removing its hint is free in a larger caller.
+
 ## API Design
 
 - Keep unsafe boundaries explicit and small.

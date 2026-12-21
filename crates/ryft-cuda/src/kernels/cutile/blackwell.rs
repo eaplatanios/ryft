@@ -50,7 +50,7 @@ impl Warps {
     }
 
     /// Opens a `ryft_cutile_kernel` entry with one pointer and two `u32` fields per dimension for each
-    /// `(name, rank)` in `arrays`. Nonempty `maps` append the tensor map pointers and the shard's program offset.
+    /// `(name, rank)` in `arrays`. Non-empty `maps` append the tensor map pointers and the shard's program offset.
     /// The prologue initializes `tid`, `lane` and `index` and declares dynamic shared storage named `panels`.
     ///
     /// # Panics
@@ -212,7 +212,7 @@ impl Ring {
     ///
     /// # Panics
     ///
-    /// Panics if the slot cannot be divided into `N` nonempty, 16-byte aligned tiles.
+    /// Panics if the slot cannot be divided into `N` non-empty, 16-byte aligned tiles.
     pub fn transfer<const N: usize>(self, code: &mut String, coordinates: &str, tiles: [(&str, &str, &str); N]) {
         assert!(N > 0 && N <= self.bytes as usize / 16);
         let bytes = self.bytes / N as u32;

@@ -392,7 +392,7 @@ impl KernelCompiler for Compiler {
         target.validate()?;
         Self::validate_boundary(kernel, target)?;
         if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Cancelled.into());
+            return Err(Error::Canceled.into());
         }
         let context = Context::new();
         lowering::lower_for_target(&context, kernel, target, options, schedule)?;
@@ -419,7 +419,7 @@ impl KernelCompiler for Compiler {
         }
 
         if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Cancelled.into());
+            return Err(Error::Canceled.into());
         }
 
         let context = Context::new();
@@ -453,7 +453,7 @@ impl KernelCompiler for Compiler {
             ));
 
             if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
+                return Err(Error::Canceled);
             }
 
             let success = {
@@ -463,7 +463,7 @@ impl KernelCompiler for Compiler {
             };
 
             if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
+                return Err(Error::Canceled);
             }
 
             let limit = options.maximum_diagnostic_bytes();
@@ -547,7 +547,7 @@ impl KernelCompiler for Compiler {
             }
 
             if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
+                return Err(Error::Canceled);
             }
 
             Ok(CompiledKernel {
@@ -670,8 +670,8 @@ fn decode_diagnostics(bytes: &[u8], limit: usize) -> String {
 ///
 /// # Safety
 ///
-/// A nonempty buffer must be readable for its declared size until the copy completes. The native bridge guarantees this
-/// for its owned result buffers. Empty results may use a null pointer.
+/// A non-empty buffer must be readable for its declared size until the copy completes. The native bridge guarantees
+/// this for its owned result buffers. Empty results may use a null pointer.
 unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> Result<Vec<u8>, Error> {
     if size > maximum || (size != 0 && pointer.is_null()) {
         return Err(Error::Artifact { message: "native output is null or exceeds its size limit".into() });
@@ -1042,11 +1042,11 @@ mod tests {
         let target = Target::Cuda { major: 12, minor: 1 };
         assert!(matches!(
             compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()),
-            Err(KernelCompilationError::Compiler(Error::Cancelled))
+            Err(KernelCompilationError::Compiler(Error::Canceled))
         ));
         assert!(matches!(
             compiler.compile(&kernel, &target, &Options::default(), &KernelSchedule::default()),
-            Err(KernelCompilationError::Compiler(Error::Cancelled))
+            Err(KernelCompilationError::Compiler(Error::Canceled))
         ));
     }
 

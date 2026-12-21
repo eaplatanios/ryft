@@ -110,7 +110,6 @@ impl Context<()> {
 
 impl<H> Context<H> {
     /// Uses `handler` for `state` while keeping the process and publication settings.
-    #[inline]
     pub fn with_handler<T: CheckpointableHandler>(self, handler: T) -> Context<T> {
         Context {
             handler,
@@ -135,7 +134,6 @@ impl<H> Context<H> {
 
     /// Assigns this process its role in a shared save and configures how it waits for the other processes. See
     /// [`multiprocessing`](crate::multiprocessing) for the order in which they must participate.
-    #[inline]
     pub fn with_multiprocessing_options(mut self, multiprocessing_options: MultiprocessingOptions) -> Self {
         self.multiprocessing_options = multiprocessing_options;
         self
@@ -143,7 +141,6 @@ impl<H> Context<H> {
 
     /// Overrides the file system's default publication mode. [`PublicationMode::AtomicRename`] requires a file system
     /// that supports atomic directory renames. Readers recognize checkpoints written in either mode.
-    #[inline]
     pub fn with_publication_mode(mut self, publication_mode: PublicationMode) -> Self {
         self.publication_mode = Some(publication_mode);
         self
@@ -151,7 +148,6 @@ impl<H> Context<H> {
 
     /// Shares `limits` across calls, including background workers. The default context imposes no byte limits.
     /// See [`MemoryLimits`] for which allocations count toward each limit.
-    #[inline]
     pub fn with_memory_limits(mut self, limits: MemoryLimits) -> Self {
         self.memory_limits = limits;
         self
@@ -161,7 +157,6 @@ impl<H> Context<H> {
     /// failed operations. The callback can run on the calling thread or a background worker. Return promptly so a
     /// worker can finish. A [`Checkpointer`](crate::Checkpointer) includes policy decisions and cleanup in the same
     /// report.
-    #[inline]
     pub fn with_statistics_reporter(mut self, reporter: impl 'static + Send + Sync + Fn(CheckpointStatistics)) -> Self {
         self.statistics_reporter = StatisticsReporter::new(reporter);
         self

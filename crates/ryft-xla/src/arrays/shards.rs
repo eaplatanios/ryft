@@ -1393,7 +1393,7 @@ mod tests {
         // raw host copy holds its bound allocation (29 bytes on the CPU plugin). Importing that buffer as an empty
         // array of the zero data type reads only its logical elements, of which there are none, so the import succeeds.
         // Before, the import copied and judged the whole bound allocation. The CPU plugin zeroes that padding, so this
-        // test pins the empty import, not a rejection that nonzero padding caused.
+        // test pins the empty import, not a rejection that non-zero padding caused.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();

@@ -1401,7 +1401,7 @@ impl Array {
             }
 
             // An empty shard has no intersections to transfer or concatenate. Its exact shape still belongs
-            // to the result, even when another dimension of that shape is nonzero.
+            // to the result, even when another dimension of that shape is non-zero.
             if target.slice().iter().any(Range::is_empty) {
                 let dimensions = target.slice().iter().map(|range| range.len() as u64).collect::<Vec<_>>();
                 let specification = BufferSpecification::new(data_type.executable_buffer_type(), dimensions);

@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(output.batch().batch_axis(), BatchAxis::replicated());
         assert_eq!(output.batch().value(), &Array::vector(vec![1.0f32, 1.0]).unwrap());
 
-        // A nonleading mapped axis remains mapped rather than turning the result into a replicated constant.
+        // A non-leading mapped axis remains mapped rather than turning the result into a replicated constant.
         let context =
             BatchingContext::<_, ArrayBatchingPolicy>::new(EagerContext::<Array, ArrayOperation<Array>>::new(), 3);
         let r#type = ArrayType::new_static(DataType::C64, [2, 3]);

@@ -145,7 +145,6 @@ impl ProfileGuidedOptimizationOptions {
 
     /// Sets the number of synchronous unprofiled baseline executions to complete before runtime profiling begins, so
     /// cold module loading, allocator growth, and collective communicator setup do not skew measured instruction costs.
-    #[inline]
     pub const fn with_warmup_executions(mut self, count: usize) -> Self {
         self.warmup_executions = count;
         self
@@ -169,14 +168,12 @@ impl ProfileGuidedOptimizationOptions {
     /// Sets the maximum time that a process of a program that spans several processes waits for a record of another
     /// process in the agreement among them. The timeout does not change the aggregated profile, so it is not part of
     /// the key under which that profile is persisted.
-    #[inline]
     pub const fn with_agreement_timeout(mut self, timeout: Duration) -> Self {
         self.agreement_timeout = timeout;
         self
     }
 
     /// Sets the profile version forwarded in PJRT compilation options.
-    #[inline]
     pub const fn with_profile_version(mut self, version: i64) -> Self {
         self.profile_version = version;
         self
@@ -8101,11 +8098,11 @@ mod tests {
             assert_eq!(async_guided.statistics().warmup_executions(), 0);
             assert_eq!(async_guided.statistics().profile_attempts(), 0);
 
-            let acknowledgement = b"ryft/test/profile-guided-optimization-decision-received";
+            let acknowledgment = b"ryft/test/profile-guided-optimization-decision-received";
             if process_index == 0 {
-                runtime.key_value_store().get(acknowledgement, timeout).unwrap();
+                runtime.key_value_store().get(acknowledgment, timeout).unwrap();
             } else {
-                runtime.key_value_store().put(acknowledgement, b"ready").unwrap();
+                runtime.key_value_store().put(acknowledgment, b"ready").unwrap();
             }
         }
 

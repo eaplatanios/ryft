@@ -10,11 +10,11 @@ see.
 ### An Operator Panics Where a Function Returns an Error
 
 `x + y` on two built-in arrays whose shapes do not broadcast exits with code 101 and the panic message ``failed to
-broadcast shape `[3]` to shape `[2]` ``, and the reported location is inside `ryft-core` rather than on your line. An
-operator has to return an array, so it has nowhere to put an error. Use the fallible form, `x.add(&y)?`, wherever shapes
-come from data, and run with `RUST_BACKTRACE=1` to find the operator that panicked. Inside `trace` the same operator
-records the error instead and `trace` returns it, while inside `differentiate_at` it panics as well. [Errors and
-Operators](../concepts/errors-and-operators.md#where-an-invalid-operator-fails) shows all three.
+broadcast shape `[3]` to shape `[2]` ``. The reported location is the line that applied the operator. An operator has to
+return an array, so it has nowhere to put an error. Use the fallible form, `x.add(&y)?`, wherever shapes come from data.
+Inside `trace` the same operator records the error instead and `trace` returns it, while inside `differentiate_at` it
+panics as well. [Errors and Operators](../concepts/errors-and-operators.md#where-an-invalid-operator-fails)
+shows all three.
 
 ### A Rust Number Takes the Data Type of the Array
 
@@ -44,11 +44,11 @@ Arrays](../arrays/creating-arrays.md#rust-numbers-in-arithmetic) shows the same 
 
 ### Narrow Floating Point Types Do Not Promote
 
-Adding an `F32` array to an `F8E4M3FN` array fails. The reference backend reports ``cannot promote types `f32` and
-`f8e4m3fn` to a common type``, and XLA reports only `` `add` input types are not broadcast-compatible ``, which looks
-like a shape problem but is not one. The 4-bit, 6-bit and 8-bit floating point types take part in no promotion. Convert
-one input explicitly with `convert_element_type`. [Creating
-Arrays](../arrays/creating-arrays.md#data-types-that-do-not-promote) shows both messages and the conversion.
+Adding an `F32` array to an `F8E4M3FN` array fails. Both backends report that they cannot promote types `f32` and
+`f8e4m3fn` to a common type, and on XLA the message starts with `` `add` input types are not broadcast-compatible ``,
+which looks like a shape problem but is not one. The 4-bit, 6-bit and 8-bit floating point types take part in no
+promotion. Convert one input explicitly with `convert_element_type`.
+[Creating Arrays](../arrays/creating-arrays.md#data-types-that-do-not-promote) shows both messages and the conversion.
 
 ## Random Numbers
 
@@ -80,14 +80,6 @@ operation, here by replacing every $x \le 1$ with 1 before the square root, and 
 [Control Flow](../operations/control-flow.md) shows the guard, and [Custom
 Derivatives](../differentiation/custom-derivatives.md) shows the same NaN in `softplus` at 100 and a custom rule that
 avoids it.
-
-### A Constant Branch Can Fail to Differentiate on the Reference Backend
-
-Replacing the false branch of `extended_sqrt` with `|x| ryft::ZeroLike::zero_like(&x)` makes the output constant where
-$x \le 1$. On the reference backend, the eager gradient at $-4$ fails with a `MalformedProgram` error saying that
-linearization produced a known tangent output. XLA CPU returns the expected derivative of 0 there and the batched
-gradient `[0.0, 0.25]` at `[-4, 4]`. [Control Flow](../operations/control-flow.md#one-branch-with-condition) shows how
-to run the same change on each backend.
 
 ### Reverse Mode Does Not Pass Through an Unbounded Traced `while`
 

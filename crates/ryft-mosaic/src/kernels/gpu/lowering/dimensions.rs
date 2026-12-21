@@ -72,7 +72,7 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::index_cast(value, self.mlir_context.index_type(), self.location)?)
     }
 
-    /// Compares nonnegative dimension extents and publishes the Boolean result.
+    /// Compares non-negative dimension extents and publishes the Boolean result.
     pub(super) fn compare_dimensions(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,

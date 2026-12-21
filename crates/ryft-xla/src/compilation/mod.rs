@@ -260,8 +260,8 @@
 //! on a fully addressable, single-process mesh. Over a mesh that spans processes (i.e., multi-host execution), every
 //! process calls with its own reference over the same mesh, binds and commits only its addressable shards, and so each
 //! process commits its own part of the final state. As for any multi-controller output, a failure on one process does
-//! not roll back the commits of the others. Zero space, host memory, unbounded dynamic, dynamic nonreplicated, input
-//! bucketed, foreign or unknown device, nonparticipating mesh, and bounded dynamic mutation cases are rejected.
+//! not roll back the commits of the others. Zero space, host memory, unbounded dynamic, dynamic non-replicated, input
+//! bucketed, foreign or unknown device, non-participating mesh, and bounded dynamic mutation cases are rejected.
 //! Reference inputs must be distinct root handles. Internal accesses carry transform paths and dynamic indices,
 //! which discharge rewrites as array operations before compilation. Views are not separate program values and cannot
 //! cross this boundary.

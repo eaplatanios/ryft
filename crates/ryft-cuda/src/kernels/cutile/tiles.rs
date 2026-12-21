@@ -307,7 +307,7 @@ impl Function {
     }
 
     /// Appends a scalar constant with element type `element` using the low bits of `bits` that the type holds. A
-    /// Boolean is true for any nonzero `bits`. Floating-point constants preserve every NaN payload.
+    /// Boolean is true for any non-zero `bits`. Floating-point constants preserve every NaN payload.
     pub(super) fn scalar(&mut self, element: ScalarType, bits: u64) -> Result<Value, Error> {
         self.full(&[], element, bits)
     }

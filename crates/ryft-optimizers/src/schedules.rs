@@ -703,7 +703,7 @@ pub struct PiecewiseConstantSchedule {
     /// Starting value before any boundary takes effect.
     initial_value: f64,
 
-    /// Finite, nonnegative multipliers keyed by the first count at which each applies.
+    /// Finite, non-negative multipliers keyed by the first count at which each applies.
     boundaries_and_scales: BTreeMap<usize, f64>,
 }
 
@@ -781,7 +781,7 @@ pub struct PiecewiseInterpolateSchedule {
     /// Starting value before any scale at count `0`.
     initial_value: f64,
 
-    /// Finite, nonnegative multipliers keyed by boundary count.
+    /// Finite, non-negative multipliers keyed by boundary count.
     boundaries_and_scales: BTreeMap<usize, f64>,
 }
 
@@ -1008,7 +1008,7 @@ impl LinearOneCycleSchedule {
         self.final_division_factor
     }
 
-    /// Checks that rounding both boundaries to whole steps leaves three nonempty phases.
+    /// Checks that rounding both boundaries to whole steps leaves three non-empty phases.
     fn validate_phases(self) -> Result<Self, OptimizerError> {
         let steps = self.total_steps;
         let start = phase_step("start_fraction", self.start_fraction, steps)?;
@@ -1330,7 +1330,7 @@ impl Schedule for WarmupExponentialDecaySchedule {
 ///     [SGDR: Stochastic Gradient Descent with Warm Restarts](https://arxiv.org/abs/1608.03983).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SgdrSchedule {
-    /// Nonempty sequence of cycles in execution order.
+    /// Non-empty sequence of cycles in execution order.
     cycles: Vec<WarmupCosineDecaySchedule>,
 }
 
@@ -1536,7 +1536,7 @@ fn reached_boundary<P: Typed<Type = ArrayType> + FillLike + Compare>(
     }
 }
 
-/// Returns the nonnegative offset from a boundary. Clamp before subtraction so negative counts cannot underflow.
+/// Returns the non-negative offset from a boundary. Clamp before subtraction so negative counts cannot underflow.
 fn elapsed_steps<P: Typed<Type = ArrayType> + FillLike + Sub + Maximum>(
     count: &P,
     boundary: usize,
@@ -2638,7 +2638,7 @@ mod tests {
 
     #[test]
     fn test_joined_schedule_value() {
-        /// A schedule whose derivative stays finite for every nonnegative count.
+        /// A schedule whose derivative stays finite for every non-negative count.
         struct SquareRootSchedule;
 
         impl Schedule for SquareRootSchedule {

@@ -64,7 +64,7 @@ impl LowerableOperation for GatherOperation {
         // Paired axes select matching batch coordinates and do not contribute window coordinates. Use the canonical
         // window entry when the extent proves which form is valid, which is zero for an empty axis and one for a
         // non-empty axis. A retained symbolic batch may have used zero to admit an empty extent, and leaving that entry
-        // zero after specialization to a nonempty batch can make XLA replace the entire gather with zeros. If the
+        // zero after specialization to a non-empty batch can make XLA replace the entire gather with zeros. If the
         // extent can still be zero or positive, retain the original entry, because changing it to one would violate
         // the gather window bound on an input that is empty at runtime. This does not add support for unspecialized
         // batching over extents that are zero at runtime.
@@ -111,7 +111,7 @@ impl LowerableOperation for GatherOperation {
 
             // Widen before comparing, because a legal input extent can exceed the range of an `i8` or `u8` index. In
             // particular, converting `u64` indices to `i64` would turn the largest values into negative indices or wrap
-            // a clipping operation. The bounds themselves are nonnegative because type inference requires each slice
+            // a clipping operation. The bounds themselves are non-negative because type inference requires each slice
             // to fit the input extent, or the guaranteed minimum extent of a dynamic input axis.
             let mut upper_bounds = Vec::with_capacity(dimensions.start_index_map().len());
             for &axis in dimensions.start_index_map() {
@@ -845,7 +845,7 @@ mod tests {
     fn test_gather_operation_lower_jointly_mapped_over_possibly_empty_extent() -> Result<(), Error> {
         // Jointly mapping the input and the indices of a gather over a dynamic extent whose lower bound is zero
         // stages one gather with paired batching axes and a zero batching window. This runs the transformed program
-        // on the test execution client at empty and nonempty mapped extents, through both the primal and its
+        // on the test execution client at empty and non-empty mapped extents, through both the primal and its
         // pullback.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -1059,7 +1059,7 @@ mod tests {
     fn test_gather_operation_lower_column_queries_over_possibly_empty_extent() -> Result<(), Error> {
         // Taking columns, slicing an axis, and indexing an axis of an input whose row extent may be empty each stage a
         // gather along the columns that is batched over the rows with a zero window. Each graph replays at empty and
-        // nonempty extents through both the primal and its pullback.
+        // non-empty extents through both the primal and its pullback.
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(0, Some(6))?));
         let input_types = vec![
             Type::from(ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)]))),

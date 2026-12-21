@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 # Every job builds in a fresh Cargo target directory, so incremental compilation only writes caches that no later build
 # reads, which made clean `ryft-core` test builds up to 30% slower when measured locally.
@@ -26,12 +26,11 @@ jobs:
     outputs:
       name: ${{ steps.pin.outputs.tag }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Read Release Tag from XLA Pin
         id: pin
         shell: bash
@@ -110,13 +109,14 @@ jobs:
             platform: windows
             runner: runs-on=${{ github.run_id }}/image=windows22-base-x64/family=c7i-flex.16xlarge/volume=120g/spot=true/extras=s3-cache
     steps:
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
 
       - name: Check Out Repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           path: "ryft"
+          persist-credentials: false
 
       # `rules_python` creates virtual environments with DLL symlink targets longer than `MAX_PATH`.
       # Set this before launching Python or Bazel. Windows caches the setting per process.
@@ -129,6 +129,7 @@ jobs:
 
       - name: Install Chocolatey, Git, Visual Studio 2019 Build Tools, and LLVM
         if: ${{ matrix.config.os == 'windows' }}
+        shell: powershell
         run: |
           # Install Chocolatey
           Set-ExecutionPolicy Bypass -Scope Process -Force
@@ -192,7 +193,7 @@ jobs:
           sudo apt install -y --no-install-recommends cuda-13-0 cuda-toolkit-13-0 cuda-nvcc-13-0 cuda-nvrtc-dev-13-0
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: ${{ matrix.config.os == 'windows' }}
         with:
           python-version: "3.11.9"
@@ -236,7 +237,7 @@ jobs:
           rustc --version
 
       - name: Install Bazel
-        uses: bazel-contrib/setup-bazel@0.19.0
+        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
           module-root: ryft/crates/ryft-xla-sys
           bazelisk-version: 1.28.1
@@ -272,10 +273,11 @@ jobs:
       # Retain the exact built headers for binding regeneration even when a subsequent compatibility check fails.
       # Publication still depends on every build and test job succeeding.
       - name: Upload `ryft-xla-sys` Library
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.build_native.outputs.archive }}
           path: ryft/crates/ryft-xla-sys/${{ steps.build_native.outputs.archive }}
+          if-no-files-found: error
 
       - name: Test `ryft-xla-sys` Library / Check Archive Contents and Reproducibility
         working-directory: ./ryft/crates/ryft-xla-sys
@@ -302,7 +304,8 @@ jobs:
         run: |
           # GNU ld can overflow AArch64 branch relocations when linking the whole native archive.
           if [[ "${{ matrix.config.os }}" == "linux" && "${{ matrix.config.architecture }}" == "arm64" ]]; then
-            export PATH="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld:$PATH"
+            sysroot=$(rustc --print sysroot)
+            export PATH="$sysroot/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld:$PATH"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
           fi
           cargo test --manifest-path ../../Cargo.toml -p ryft-xla-sys --lib
@@ -360,35 +363,38 @@ jobs:
 
       - name: Create PJRT Plugin Archive
         if: ${{ matrix.config.device != 'cpu' }}
-        uses: a7ul/tar-action@v1.2.0
-        with:
-          command: c
-          cwd: ./ryft/crates/ryft-xla-sys/
-          files: ${{ steps.build_native.outputs.plugin }}
-          outPath: pjrt-plugin-${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}.tar.gz
+        shell: bash
+        env:
+          ARCHIVE: &plugin_archive >-
+            pjrt-plugin-${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}.tar.gz
+          PLUGIN: ${{ steps.build_native.outputs.plugin }}
+        run: tar -czf "$ARCHIVE" -C ryft/crates/ryft-xla-sys "$PLUGIN"
 
       - name: Upload PJRT Plugin
         if: ${{ matrix.config.device != 'cpu' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pjrt-plugin-${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}.tar.gz
-          path: pjrt-plugin-${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}.tar.gz
+          name: *plugin_archive
+          path: *plugin_archive
+          if-no-files-found: error
 
   release:
     name: Release
     if: ${{ !inputs.verify_published_only }}
     needs: ["release-tag", "build"]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       - name: Verify Release Tag Before Publication
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release-tag.outputs.name }}
         run: *verify_release_tag
       - name: Release Artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.release-tag.outputs.name }}
           body: |
@@ -402,8 +408,6 @@ jobs:
       ${{ !cancelled() && needs.release-tag.result == 'success' &&
           (inputs.verify_published_only || (needs.build.result == 'success' && needs.release.result == 'success')) }}
     needs: ["release-tag", "build", "release"]
-    permissions:
-      contents: read
     runs-on: ${{ matrix.config.runner }}
     strategy:
       fail-fast: false
@@ -446,9 +450,10 @@ jobs:
             device: rocm-10
             runner: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install the Qualified PTX Assembler
         if: ${{ startsWith(matrix.config.device, 'cuda-') }}
@@ -491,7 +496,8 @@ jobs:
           RYFT_TEST_TRITON_ARCHIVE_DEVICE: ${{ matrix.config.device }}
         run: |
           if [[ "${{ matrix.config.os }}" == "linux" && "${{ matrix.config.architecture }}" == "arm64" ]]; then
-            export PATH="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld:$PATH"
+            sysroot=$(rustc --print sysroot)
+            export PATH="$sysroot/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld:$PATH"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
           fi
           if [[ "$RYFT_TEST_TRITON_ARCHIVE_DEVICE" == cpu ]]; then

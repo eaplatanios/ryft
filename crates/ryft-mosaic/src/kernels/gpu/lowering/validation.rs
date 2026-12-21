@@ -1094,7 +1094,7 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         let parameter = &call.parameters()[index];
 
         // All admitted vectors divide a tile row. A physical row containing a whole number of tiles keeps every vector
-        // aligned, including at nonzero column offsets.
+        // aligned, including at non-zero column offsets.
         let columns = parameter.mapping().block_shape()[1];
         parameter.access() == access
             && parameter.r#type().static_shape().unwrap().dimensions()[1].is_multiple_of(columns)
@@ -2815,7 +2815,7 @@ mod tests {
             Broadcast,
 
             /// An exponential on the other input separates the dot product from the addition.
-            Nonadjacent,
+            NonAdjacent,
         }
 
         let depth = |consumer: Consumer| {
@@ -2826,7 +2826,7 @@ mod tests {
             let mut total = builder.add_input(ArrayType::new_static(DataType::F32, [2, columns]).into());
             let dot = ArrayIrOperation::Array(ArrayOperation::Dot(DotOperation::matmul()));
             let product = builder.add_instruction(dot, vec![], vec![left, right], None).unwrap()[0];
-            if matches!(consumer, Consumer::Nonadjacent) {
+            if matches!(consumer, Consumer::NonAdjacent) {
                 let exp = ArrayIrOperation::Array(ArrayOperation::Exp(ExpOperation::new()));
                 total = builder.add_instruction(exp, vec![], vec![total], None).unwrap()[0];
             }
@@ -2855,6 +2855,6 @@ mod tests {
         assert_eq!(depth(Consumer::Repeated), [0; 5]);
         assert_eq!(depth(Consumer::Escaping), [0; 5]);
         assert_eq!(depth(Consumer::Broadcast), [0; 5]);
-        assert_eq!(depth(Consumer::Nonadjacent), [0; 6]);
+        assert_eq!(depth(Consumer::NonAdjacent), [0; 6]);
     }
 }

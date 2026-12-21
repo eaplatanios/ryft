@@ -120,7 +120,7 @@ cargo run --locked -p ryft-docs -- build
 This stages a copy of `docs/`, generates the dependency entries pinned to the revision of `HEAD`, builds the book into a
 clean destination and reads the HTML back. It compares each `shown-in` program and its dependency entries with the
 inventory. For `excerpted-in` it checks the excerpt. It also compares the registered output and checks that other Rust
-blocks occur in nonpending programs. This checks the delivered text even for programs that need another platform. The
+blocks occur in non-pending programs. This checks the delivered text even for programs that need another platform. The
 build does not run those programs or apply edits described in prose.
 
 The build rejects a missing backend tab group, unresolved local links and fragments, and repository `blob`, `tree` or
@@ -177,6 +177,10 @@ therefore names itself as Cargo's rustdoc, and before running rustdoc for a crat
 each documented dependency has started. If a dependency has not started within two minutes in total, the wrapper fails
 and names the crate and the dependency that it waited for. A waiting wrapper holds one of Cargo's job slots, so the tool
 runs Cargo with at least one job per documented crate.
+
+Rustdoc also copies the methods of the blanket `Itertools` implementation onto the facade's iterator pages. With
+`--no-deps`, the trait page is absent. The tool links method references in those descriptions to the matching method
+on the same page when it belongs to that implementation. Unresolved references still go through the broken link check.
 
 Each artifact must document exactly the expected crates, list them in its search index and contain the gated pages and
 texts that the profile names. Any warning fails the check unless `known-warnings` lists it by package, file, lint and

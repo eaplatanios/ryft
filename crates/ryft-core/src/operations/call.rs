@@ -2424,7 +2424,7 @@ where
                 )?
                 .into_parts();
 
-            // The core program batching pass returns canonical nonnegative physical positions.
+            // The core program batching pass returns canonical non-negative physical positions.
             let output_axes = output_axes
                 .iter()
                 .map(|axis| axis.axis().map(|axis| usize::try_from(axis.value()).unwrap()))

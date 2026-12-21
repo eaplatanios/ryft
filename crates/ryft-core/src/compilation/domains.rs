@@ -611,7 +611,7 @@ where
 }
 
 /// Constructs a retained Just-In-Time (JIT) compilation dispatcher for `function` with default options and cache
-/// capacity, inferring its domain on the first nonempty call. `function` is fallible so that it can reject its inputs
+/// capacity, inferring its domain on the first non-empty call. `function` is fallible so that it can reject its inputs
 /// while it is traced, and an infallible function returns its outputs wrapped in [`Ok`]. Staging, lowering, and
 /// compilation happen on the first call for each specialization. The first input leaf supplies the fixed domain
 /// through [`Value::domain`], even if that first call later fails. Use [`Compile::jit`] to select a domain explicitly
@@ -636,7 +636,7 @@ where
 }
 
 /// Constructs a retained Just-In-Time (JIT) compilation dispatcher for `function` with explicit options and the default
-/// cache capacity, inferring its domain on the first nonempty call. `function` is fallible so that it can reject its
+/// cache capacity, inferring its domain on the first non-empty call. `function` is fallible so that it can reject its
 /// inputs while it is traced, and an infallible function returns its outputs wrapped in [`Ok`]. Staging, lowering, and
 /// compilation happen on the first call for each specialization. The first input leaf supplies the fixed domain through
 /// [`Value::domain`], even if that first call later fails. Use [`Compile::jit_with_options`] to select a domain
@@ -664,8 +664,9 @@ where
 }
 
 /// Constructs a retained Just-In-Time (JIT) compilation dispatcher for `function` with explicit options that retains at
-/// most `capacity` compiled specializations and infers its domain on the first nonempty call. `function` is fallible so
-/// that it can reject its inputs while it is traced, and an infallible function returns its outputs wrapped in [`Ok`].
+/// most `capacity` compiled specializations and infers its domain on the first non-empty call. `function` is fallible
+/// so that it can reject its inputs while it is traced, and an infallible function returns its outputs wrapped in
+/// [`Ok`].
 /// Staging, lowering, and compilation happen on the first call for each specialization. The first input leaf supplies
 /// the fixed domain through [`Value::domain`], even if that first call later fails. Use
 /// [`Compile::jit_with_options_and_capacity`] to select a domain explicitly or support a nullary function.

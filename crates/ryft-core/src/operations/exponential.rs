@@ -13,7 +13,7 @@
 //! All operations support real floating-point and complex inputs. Complex logarithms use principal branches.
 //! Unary operations preserve input metadata. [`LogAddExp`] promotes element types and broadcasts shapes. Its
 //! low-precision real inputs use `f32` intermediates before conversion back to the output type. Inputs that carry
-//! partial sums over unreduced mesh axes are rejected. These operations are nonlinear, so reverse mode
+//! partial sums over unreduced mesh axes are rejected. These operations are non-linear, so reverse mode
 //! differentiation transposes their linearizations.
 //!
 //! # Examples
@@ -67,7 +67,7 @@ impl_differentiable_elementwise_operation! {
     jvp<C> where C::Value: Mul {
         |(_, input_tangent) -> output| output.mul(&input_tangent)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -135,7 +135,7 @@ impl_differentiable_elementwise_operation! {
         // when a sufficiently negative input makes the primal round to exactly minus one.
         |operation, (input, input_tangent)| input.exp_with_accuracy(operation.accuracy())?.mul(&input_tangent)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -201,7 +201,7 @@ impl_differentiable_elementwise_operation! {
     jvp<C> where C::Value: Div {
         |(input, input_tangent)| input_tangent.div(&input)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -273,7 +273,7 @@ impl_differentiable_elementwise_operation! {
         // the tangent's element data type, and `one_like` supplies the one at exactly that type.
         |(input, input_tangent)| input_tangent.div(&input.one_like()?.add(&input)?)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -397,7 +397,7 @@ impl_differentiable_operation! {
 
             // The weights are invariant to a common real offset. Subtract the larger real component before computing
             // the normalization so an input as large as 2^25 in `F32` can still retain the ln(2) correction. When the
-            // difference is nonfinite, use the original inputs to preserve the exceptional-value conventions below.
+            // difference is non-finite, use the original inputs to preserve the exceptional-value conventions below.
             let left_real = real(&left_input)?;
             let right_real = real(&right_input)?;
             let zero = left_real.zero_like()?;
@@ -474,7 +474,7 @@ impl_differentiable_operation! {
             Ok(vec![DifferentiationDual::new(output_primal, tangent)?])
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -545,7 +545,7 @@ impl_differentiable_elementwise_operation! {
         |operation, (input, input_tangent) -> output|
             output.mul(&input.neg()?.logistic_with_accuracy(operation.accuracy())?)?.mul(&input_tangent)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(

@@ -5,14 +5,13 @@ use ryft_macros::kernel;
 
 use core_alias::{
     ADD_OPERATION_NAME, Array, ArrayElement, ArrayType, DOT_OPERATION_NAME, DataType, DifferentiationError, Operation,
-    PartialEvaluationOutput, PartialValue, ProgramError, StagingContext, TracingContext, TypeError, Typed,
-    WHILE_OPERATION_NAME, bf16,
+    PartialEvaluationOutput, ProgramError, TypeError, Typed, WHILE_OPERATION_NAME, bf16,
 };
 use kernels_alias::{
     ASYNC_COPY_OPERATION_NAME, KernelDefinition, KernelError, KernelInitializationError, KernelMemoryError, KernelRead,
     SCRATCH_OPERATION_NAME, WAIT_OPERATION_NAME,
 };
-use ryft::xla::{Constant, Operation as XlaOperation, trace_with_context};
+use ryft::xla::trace_with_context;
 
 /// The attribute resolves this path from the generated definition module.
 const MATRIX_UNROLL: usize = 2;
@@ -380,15 +379,21 @@ fn test_kernel_tile_pipeline_transforms() {
     let expected = Array::matrix(2, 2, vec![16.0f32, 22.0, 52.0, 58.0]).unwrap();
     assert_eq!(batched.interpret(vec![input], 2), Ok(vec![expected]));
 
-    // Even a known input must retain the call and its private effects. The call has no implicit derivative.
-    let program = trace_with_context(|_, input| weighted_sum::<f32, 2, _>(&input), matrix.clone())
+    // The call and its private effects stay together. A known input puts the entire call in the outer trace,
+    // while an unknown input leaves it in the residual program.
+    let program = trace_with_context(|_, input| weighted_sum::<f32, 2, _>(&input), matrix)
         .unwrap()
         .into_flat_program();
-    let outer = TracingContext::<Constant, XlaOperation>::new();
-    let known = outer.input(matrix.into());
-    let evaluation = program.partially_evaluate_in_context(&outer, &[PartialValue::Known(known)]).unwrap();
-    assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
-    assert_eq!(evaluation.program().to_string(), program.to_string());
+    let known = program.partition(&[true]).unwrap();
+    assert_eq!(known.outputs(), &[PartialEvaluationOutput::Known(0)]);
+    assert_eq!(known.known_program().to_string(), program.to_string());
+    assert!(known.residual_program().instructions().is_empty());
+    let unknown = program.partition(&[false]).unwrap();
+    assert_eq!(unknown.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
+    assert!(unknown.known_program().instructions().is_empty());
+    assert_eq!(unknown.residual_program().to_string(), program.to_string());
+
+    // The call has no implicit derivative.
     assert_eq!(
         program.jvp().unwrap_err(),
         DifferentiationError::from(ProgramError::MalformedProgram(

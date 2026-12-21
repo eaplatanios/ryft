@@ -45,7 +45,7 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
 
         let normalized = source.replace("\r\n", "\n");
         if rust.is_some() {
-            // Each token is nonempty, so a zero length unambiguously ends this input.
+            // Each token is non-empty, so a zero length unambiguously ends this input.
             for token in production_tokens(&normalized) {
                 hasher.update((token.len() as u64).to_le_bytes());
                 hasher.update(token.as_bytes());

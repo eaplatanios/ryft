@@ -132,7 +132,7 @@ impl ScaleByRms {
     }
 
     /// When `bias_correction` is enabled, divides the second moment by `1 − βᵗ` at step `t`. The stored average stays
-    /// uncorrected. The division also scales any contribution from a nonzero initial value.
+    /// uncorrected. The division also scales any contribution from a non-zero initial value.
     #[inline]
     pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
         self.bias_correction = bias_correction;
@@ -714,8 +714,8 @@ impl ScaleByAdadelta {
         Ok(self)
     }
 
-    /// Adds `epsilon` inside both square roots. A positive value keeps the initial numerator nonzero before any squared
-    /// updates have accumulated.
+    /// Adds `epsilon` inside both square roots. A positive value keeps the initial numerator non-zero before any
+    /// squared updates have accumulated.
     ///
     /// # Errors
     ///
@@ -1537,7 +1537,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_rss_update_derivative_at_zero() {
-        // A positive offset gives a nonzero slope even before the first nonzero gradient.
+        // A positive offset gives a non-zero slope even before the first non-zero gradient.
         for (epsilon, expected) in [(0.25, 2f32), (1e-40, 1e-40f32.sqrt().recip()), (0.0, 0.0)] {
             let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(epsilon).unwrap();
             assert_eq!(derivative_at_zero(rss), expected);

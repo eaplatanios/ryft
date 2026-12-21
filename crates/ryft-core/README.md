@@ -12,12 +12,26 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-core"><img
+    src="https://img.shields.io/crates/v/ryft-core.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-core"><img
+    src="https://docs.rs/ryft-core/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-core` lets you write a numerical function in Rust and change how it runs. You can evaluate it on arrays, record
 its operations as a reusable program, compute its derivatives, or apply it to a batch of inputs. The same function works
 with the built-in CPU arrays and with device arrays from [`ryft-xla`][ryft-xla].
 
 Start with the [energy of a sampled signal](#example). Explore the [architecture](#architecture), see [how Ryft
 transforms the energy function](#how-ryft-transforms-the-energy-function) or try [more examples](#further-examples).
+
+For a step-by-step introduction, read [Transforms and Programs][guide-transforms-and-programs] in the
+[Ryft guide][guide].
 
 ## Example
 
@@ -229,6 +243,8 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/mod.rs
 [contexts]: https://docs.rs/crate/ryft-core/latest/source/src/contexts.rs
 [differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
+[guide]: https://platanios.ai/ryft/
+[guide-transforms-and-programs]: https://platanios.ai/ryft/concepts/transforms-and-programs.html
 [interpretation]: https://docs.rs/crate/ryft-core/latest/source/src/interpretation.rs
 [kernel-rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
 [layer]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters

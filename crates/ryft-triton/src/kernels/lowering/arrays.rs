@@ -168,7 +168,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if input_shape.get(axis).is_none_or(|&extent| extent == 0 || extent > i32::MAX as usize) {
             return Err(Error::Unsupported {
                 operation: ARG_MAX_OPERATION_NAME,
-                reason: "requires a nonempty axis within signed 32-bit bounds".into(),
+                reason: "requires a non-empty axis within signed 32-bit bounds".into(),
             });
         }
 
@@ -485,7 +485,7 @@ impl<'c, 't> Lowering<'c, 't> {
             result = append(block, arith::extf(input, wide, location)?)?;
         }
 
-        // Padding may have become nonzero during a preceding operation (e.g., an exponential).
+        // Padding may have become non-zero during a preceding operation (e.g., an exponential).
         let maximum = operation.kind() == ReductionKind::Max;
         let identity = if accumulator == DataType::F64 {
             self.context.float_attribute(self.context.float64_type(), 0.0)

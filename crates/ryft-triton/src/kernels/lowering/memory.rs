@@ -1278,7 +1278,7 @@ mod tests {
             destination.store([0i32], source.load([1i32]));
         }
 
-        /// The selected row permits negative indices, but its checked tile coordinate must still be nonnegative.
+        /// The selected row permits negative indices, but its checked tile coordinate must still be non-negative.
         #[kernel(crate = "ryft_kernels")]
         fn checked(
             #[input(data_type = I32, rank = 0)] row: &Array,

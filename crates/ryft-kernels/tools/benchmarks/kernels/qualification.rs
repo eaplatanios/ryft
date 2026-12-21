@@ -32,7 +32,7 @@ impl Sample {
 /// Relative error limit used for both `BF16` result checks and qualification of warmed variants.
 pub(super) const BF16_ATTENTION_RELATIVE_TOLERANCE: f32 = 1.0 / 128.0;
 
-/// Check each `BF16` result. Inactive rows require exact zeros and every nonzero result uses a relative bound.
+/// Check each `BF16` result. Inactive rows require exact zeros and every non-zero result uses a relative bound.
 pub(super) fn compare_attention(name: &str, actual: &[u8], expected: &Array) {
     let actual = Array::from_logical_bytes(expected.r#type().into_owned(), actual).unwrap();
     let actual = actual.elements::<bf16>().unwrap();
@@ -57,7 +57,7 @@ fn test_routed_profile_on_cuda() {
     assert!(checked, "enable the Triton or cuTile adapter for this check");
 }
 
-/// Compile each projection once and check both choices at every step, including cancelled and padded lanes.
+/// Compile each projection once and check both choices at every step, including canceled and padded lanes.
 fn check_routed_profile(runner: &DeviceRunner) {
     let mut programs = None;
     profile::trace(|direct, inputs, expected| {

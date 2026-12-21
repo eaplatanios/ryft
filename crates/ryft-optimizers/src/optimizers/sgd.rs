@@ -262,8 +262,8 @@ impl<P: Parameter, S: Parameterized<P>> NoisySgdState<P, S> {
 ///
 /// Use [`Self::from_seed`] for the default variance scale and decay exponent, or pass [`AddNoise`] to [`Self::new`] to
 /// specify all three settings. Parameters must support [`Random`]. A zero variance scale gives the ordinary SGD update
-/// without sampling, and the generator and step count still advance. A nonzero variance scale requires each gradient to
-/// have a static shape.
+/// without sampling, and the generator and step count still advance. A non-zero variance scale requires each gradient
+/// to have a static shape.
 ///
 /// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and multiplies each noisy
 /// gradient by `−ηₜ`. The rule rounds to the gradient data type after this scaling. Add the elementwise update to

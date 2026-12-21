@@ -257,7 +257,7 @@ pub trait FloatingPointArrayElement: NumericArrayElement {
     fn cos(self) -> Result<Self, ProgramError>;
 
     /// Computes the tangent, with real arguments measured in radians and complex arguments using the analytic
-    /// continuation. Nonfinite real inputs produce NaN before conversion to the destination format.
+    /// continuation. Non-finite real inputs produce NaN before conversion to the destination format.
     fn tan(self) -> Result<Self, ProgramError>;
 
     /// Computes the hyperbolic tangent, using its analytic continuation for complex elements.
@@ -988,7 +988,7 @@ pub struct f8e5m2fnuz(u8);
 
 /// Unsigned 8-bit floating-point element for [`DataType::F8E5M3FNU`]. Its five exponent bits have bias 15 and its
 /// three mantissa bits encode values from zero through 114688. The smallest subnormal is `2^-17` and the smallest
-/// normal is `2^-14`. Both signs of zero convert to `0x00`. Negative nonzero inputs, infinities, NaNs and values that
+/// normal is `2^-14`. Both signs of zero convert to `0x00`. Negative non-zero inputs, infinities, NaNs and values that
 /// overflow after rounding convert to the sole NaN encoding, `0xff`. Finite values round to nearest with ties to even.
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug)]
@@ -2285,7 +2285,7 @@ macro_rules! impl_floating_point_array_element_for_complex_floating_point_types 
                     return Ok(Complex::new(<$component>::NAN, <$component>::NAN));
                 }
                 if self.re.abs() < <$component>::MIN_POSITIVE && self.im.abs() < <$component>::MIN_POSITIVE {
-                    // Higher-order terms round to zero. A purely imaginary displacement has a nonnegative log norm.
+                    // Higher-order terms round to zero. A purely imaginary displacement has a non-negative log norm.
                     return Ok(Complex::new(if self.re == 0.0 { 0.0 } else { self.re }, self.im));
                 }
                 let shifted_real = 1.0 + self.re;

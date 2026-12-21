@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-macros"><img
+    src="https://img.shields.io/crates/v/ryft-macros.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-macros"><img
+    src="https://docs.rs/ryft-macros/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
 parameters, save and restore checkpoints, extend the operations Ryft supports, and write portable kernels. Two more
 macros render diagrams in rustdoc and track changes to compiler sources.
@@ -30,6 +41,8 @@ macros render diagrams in rustdoc and track changes to compiler sources.
 The only dependency is `ryft`. Run `cargo add ryft --no-default-features` in a Cargo project to try the examples without
 XLA. Each example with a `main` function stands on its own. Put it in `src/main.rs` and run `cargo run`. The
 [documentation example](#documentation) uses `src/lib.rs` and `cargo doc`.
+
+For a step-by-step introduction, read [Parameter Structures][guide-parameter-structures] in the [Ryft guide][guide].
 
 ## Parameters
 
@@ -684,6 +697,8 @@ or code that depends on source positions.
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
 [gather]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#gathering-inputs-across-devices
 [grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
+[guide]: https://platanios.ai/ryft/
+[guide-parameter-structures]: https://platanios.ai/ryft/concepts/parameter-structures.html
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
 [kernel-analysis]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs

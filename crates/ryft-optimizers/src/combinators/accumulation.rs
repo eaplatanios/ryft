@@ -462,7 +462,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Window: Schedule> Optimizer<P> for Mult
     }
 }
 
-/// Narrows a nonnegative `i64` count only after clamping it to the diagnostic range in [`MultiStepsState`].
+/// Narrows a non-negative `i64` count only after clamping it to the diagnostic range in [`MultiStepsState`].
 fn saturated_non_finite_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
     let maximum = count.fill_like(i32::MAX)?;
     Ok(count.minimum(&maximum)?.convert_to(DataType::I32)?)

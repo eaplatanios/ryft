@@ -803,7 +803,7 @@ where
         }
 
         // Put each mapped axis first so all three lifting cases produce one leading mapped output axis. Unlike
-        // expanding one gather per item, this also handles empty batches without constructing a nonempty zero.
+        // expanding one gather per item, this also handles empty batches without constructing a non-empty zero.
         let axis_dimension = P::axis_dimension(context)?;
         let aligned = [inputs[0].move_axis(0)?, inputs[1].move_axis(0)?];
         for input in &aligned {
@@ -869,7 +869,7 @@ where
             // Pair the new input and indices dimensions (every item reads only its own input, so the index promises
             // stay valid per item). The paired axes take a size-one window, or a zero window when the mapped extent
             // is statically empty or may be empty at runtime. The output batch extent comes from the indices, so a
-            // zero batching window does not empty a nonempty batch; it only keeps the window within the input axis's
+            // zero batching window does not empty a non-empty batch; it only keeps the window within the input axis's
             // guaranteed minimum extent.
             operation.slice_sizes.insert(0, axis_dimension.bounds().lower().min(1));
             let mut batching = vec![(0, 0)];
@@ -924,7 +924,7 @@ impl_differentiable_operation! {
                 MaybeZero::Zero(_) => MaybeZero::Zero(primal.r#type().tangent()?),
                 MaybeZero::Value(tangent) => {
                     // An out-of-bounds fill is constant with respect to the gathered input. Its derivative is zero,
-                    // including when the primal uses NaN or a custom nonzero replacement.
+                    // including when the primal uses NaN or a custom non-zero replacement.
                     let tangent_operation = if matches!(operation.mode(), GatherMode::Fill { .. }) {
                         operation.clone().with_mode(GatherMode::Fill {
                             value: Some(Box::new(EagerContext::<Stored>::new().zero(
@@ -4028,7 +4028,7 @@ mod tests {
         );
 
         // Mapped indices add a leading output axis, whether the input is shared or independently mapped at a
-        // nonleading axis. Repeated indices remain repeated reads within the corresponding item.
+        // non-leading axis. Repeated indices remain repeated reads within the corresponding item.
         check_operation_batching!(
             @exact,
             operation = GatherOperation::new(GatherDimensionNumbers::new(Vec::new(), vec![0], vec![0]), vec![1]),
@@ -4332,7 +4332,7 @@ mod tests {
             ],
         );
 
-        // Both the default NaN fill and an explicit nonzero fill are constant in the input. Neither may appear in
+        // Both the default NaN fill and an explicit non-zero fill are constant in the input. Neither may appear in
         // the tangent: only the one in-bounds selected coordinate contributes to this Jacobian.
         let filling = GatherOperation::new(GatherDimensionNumbers::new(Vec::new(), vec![0], vec![0]), vec![1])
             .with_mode(GatherMode::Fill { value: None });
@@ -4480,7 +4480,7 @@ mod tests {
         );
 
         // The dynamic member's residual-carrying linear region must use zero fill as well, and its scatter adjoint
-        // drops the same out-of-bounds coordinates, both for the default NaN fill and for an explicit nonzero fill.
+        // drops the same out-of-bounds coordinates, both for the default NaN fill and for an explicit non-zero fill.
         let filling = GatherOperation::new(GatherDimensionNumbers::new(Vec::new(), vec![0], vec![0]), vec![1])
             .with_mode(GatherMode::Fill { value: None });
         let linearization = dynamic_fill_gather_program(filling.clone()).linearize().unwrap();
@@ -5065,7 +5065,7 @@ mod tests {
             ArrayIrType::Array(ArrayType::new_static(DataType::F64, [0]).with_sharding(sharding).unwrap()),
         );
 
-        // Query dimensions replace the selected axis, while paired batching preserves both nonleading and empty
+        // Query dimensions replace the selected axis, while paired batching preserves both non-leading and empty
         // untouched dimensions. The same symbolic program is replayed for several concrete input and query extents.
         let rows = DimensionVariable::new("rows", DimensionBounds::new(0, Some(6)).unwrap());
         let queries = DimensionVariable::new("queries", DimensionBounds::new(0, Some(4)).unwrap());
@@ -5124,7 +5124,7 @@ mod tests {
     #[test]
     fn test_dynamic_gather_dynamic_gather_axis_manual_variation() {
         // An empty query reads no input elements, but its result still takes the combined manual variation
-        // of a varying input and invariant indices, like the gather that a nonempty query binds.
+        // of a varying input and invariant indices, like the gather that a non-empty query binds.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let varying = |dimensions: &[usize]| {
             ArrayType::new_static(DataType::F64, dimensions.to_vec())

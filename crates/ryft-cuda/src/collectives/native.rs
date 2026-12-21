@@ -161,7 +161,7 @@ impl Ranks for DevicePair {
                 api.select(rank)?;
 
                 // SAFETY: Each host slice matches its destination allocation and remains live through the synchronous
-                // copy. The default stream must finish any staged transfers before the nonblocking streams read them.
+                // copy. The default stream must finish any staged transfers before the non-blocking streams read them.
                 unsafe {
                     for (destination, source) in [(rank.left, left[index]), (rank.right, right[index])] {
                         api.check(
@@ -448,7 +448,7 @@ impl Rank {
             }
         };
 
-        // SAFETY: Each nonempty slot is owned by this rank. There is no pending GPU work or live peer access.
+        // SAFETY: Each non-empty slot is owned by this rank. There is no pending GPU work or live peer access.
         unsafe {
             if !self.blas.is_null() {
                 record(check(api.blas.destroy()(self.blas), "cublasDestroy"));
@@ -477,7 +477,7 @@ impl Rank {
     }
 }
 
-/// Converts a nonzero status from NCCL or cuBLAS into an error that identifies the failing operation.
+/// Converts a non-zero status from NCCL or cuBLAS into an error that identifies the failing operation.
 fn check(status: i32, operation: &str) -> Result<(), Error> {
     if status == 0 { Ok(()) } else { Err(Error::internal(format!("{operation} failed with status {status}"))) }
 }

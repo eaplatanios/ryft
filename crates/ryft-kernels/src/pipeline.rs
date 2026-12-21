@@ -195,7 +195,7 @@ impl<'o, V, const N: usize, P, T, E> KernelPending for KernelPageSubmission<'o, 
 }
 
 /// A fixed limit on outstanding submissions, optionally with upload slots. Each outstanding request has a unique
-/// key that becomes available when its result is collected or cancelled. A packet becomes writable independently,
+/// key that becomes available when its result is collected or canceled. A packet becomes writable independently,
 /// once the transport releases all its handles.
 ///
 /// Dropping the pipeline waits for outstanding work and discards results and errors. Call [`Self::complete`] until it
@@ -260,7 +260,7 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
         self.pending.len()
     }
 
-    /// Returns whether all outcomes have been collected or cancelled. A transport can still retain a packet.
+    /// Returns whether all outcomes have been collected or canceled. A transport can still retain a packet.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
@@ -1467,7 +1467,7 @@ mod tests {
     fn test_kernel_pipeline_try_dispatch_drain() {
         let (batch, input) = batch();
         let pending = ReferenceCompletion::new(Delayed::default());
-        let cancelled = ReferenceCompletion::new(Delayed::default());
+        let canceled = ReferenceCompletion::new(Delayed::default());
         thread::scope(|scope| {
             let mut pipeline = Dispatched::new(&batch, 3).unwrap();
             let workers = pipeline.dispatcher(scope, 1).unwrap();
@@ -1477,12 +1477,12 @@ mod tests {
             let failed = |packet| dispatch(packet, ReferenceCompletion::ready(Err("copy failed".into())));
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 2, &[&input], failed), Ok(true));
 
-            let last = |packet| dispatch(packet, cancelled.clone());
+            let last = |packet| dispatch(packet, canceled.clone());
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 3, &[&input], last), Ok(true));
 
             // With one worker, draining the last key also establishes the return of the two earlier callbacks.
             assert_eq!(pipeline.cancel(&3), Some(Ok(())));
-            assert_eq!(cancelled.is_ready(), Ok(true));
+            assert_eq!(canceled.is_ready(), Ok(true));
             assert_eq!(pipeline.try_complete(), Some((2, Err(ProgramError::MalformedProgram("copy failed".into())))));
             assert_eq!(pipeline.try_complete(), None);
             assert_eq!(pending.is_ready(), Ok(false));
@@ -1514,7 +1514,7 @@ mod tests {
         let (batch, input) = batch();
         let prepared = batch.prepare_inputs([&input]).unwrap();
         let pending = ReferenceCompletion::new(Delayed::default());
-        let cancelled = ReferenceCompletion::new(Delayed::default());
+        let canceled = ReferenceCompletion::new(Delayed::default());
         let failure = ProgramError::MalformedProgram("upload failed".into());
         thread::scope(|scope| {
             let mut pipeline = Dispatched::prepared(&batch, 3).unwrap();
@@ -1527,9 +1527,9 @@ mod tests {
             assert_eq!(packet.try_dispatch(&workers, |_| Err(failure.clone())), Ok(true));
 
             let packet = pipeline.try_prepare(3, &prepared).unwrap().unwrap();
-            assert_eq!(packet.try_dispatch(&workers, |bytes| dispatch(bytes, cancelled.clone())), Ok(true));
+            assert_eq!(packet.try_dispatch(&workers, |bytes| dispatch(bytes, canceled.clone())), Ok(true));
             assert_eq!(pipeline.cancel(&3), Some(Ok(())));
-            assert_eq!(cancelled.is_ready(), Ok(true));
+            assert_eq!(canceled.is_ready(), Ok(true));
             assert_eq!(pipeline.try_complete(), Some((2, Err(failure.clone()))));
             assert_eq!(pipeline.try_complete(), None);
 

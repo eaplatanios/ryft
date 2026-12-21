@@ -1,22 +1,16 @@
 # Working in Ryft
 
 Ryft is a Rust framework for numerical computing, program transformations, and compiler/runtime integration.
-Make focused, maintainable changes that fix root causes. Keep APIs small, behavior explicit, and communication concise.
+Keep changes focused, APIs small, ownership explicit, and unsafe boundaries narrow.
 
 ## Instruction Scope and Discovery
 
-This file owns repository-wide workflow, safeguards, and routing. Detailed conventions have one authoritative home:
-shared references below, scoped crate instructions, or task-specific skills.
-
-- Before editing a file, read any nested `AGENTS.md` files along its directory path. Do this even when starting at the
-  repository root; automatic instruction loading may only cover ancestors of the initial working directory. For changes
-  across crates, read each affected crate's instructions.
-- Apply shared conventions throughout the repository. More specific instructions refine them for their stated scope;
-  they do not waive the working-tree/index safeguards below. Follow explicit user instructions over repository defaults.
-  Resolve genuine ambiguity from the owning contract rather than choosing whichever wording seems stricter.
-- Read the relevant references and skills before implementation or review; a link is a routing instruction, not an
-  assumption that its contents were already loaded. Consult a dependency's scoped contracts when changing callers if its
-  ownership, error handling, or API conventions are relevant.
+- Before editing, read each nested `AGENTS.md` on the path to the file. Starting at the repository root can leave
+  crate instructions unloaded. Check every affected crate, including dependency contracts that govern callers.
+- Before implementing or reviewing, follow the [shared conventions](#shared-conventions) and [task skills](#task-skills)
+  for the work at hand. Read the applicable sections of linked references. A link alone does not load them.
+- Follow explicit user instructions over repository defaults. Scoped rules refine shared conventions within their
+  scope. Resolve ambiguity from the owning contract. Local rules never waive the safeguards below.
 
 ## Working-Tree and Index Safeguards
 
@@ -40,23 +34,17 @@ and preserve unrelated work, including the user's staged changes.
 
 ## Workflow
 
-1. **Understand and Plan.** Inspect the relevant implementation, tests, and current diff. For substantial changes,
-   architectural decisions, or work with multiple dependent phases, write `.tasks/plan_<task_name>.md` with the intended
-   behavior, scope, checkable steps, and verification. Show the plan before implementation so the user can steer it;
-   this is not an approval gate unless they request one. Use the client's plan mode when appropriate and available,
-   without depending on it. Small, clear edits and explicitly waived narrow follow-ups can proceed directly.
-2. **Execute within Scope.** Fix reported bugs using available logs, errors, and tests without requiring hand-holding.
-   Use subagents for independent research, implementation, or review when useful and available, assigning one bounded
-   task to each. Reassess the plan when new evidence invalidates it; do not continue an obsolete approach.
-3. **Review the Design.** Prefer existing abstractions and modules, explicit ownership, and small unsafe boundaries.
-   Avoid unnecessary layers, dependencies, compatibility shims, and cleverness. Before presenting substantial work,
-   check whether a simpler, more coherent solution meets the same requirements.
-4. **Verify.** Inspect the final diff, run checks appropriate to the change, and resolve failures introduced by or
-   directly blocking the requested work. Report unrelated failures instead of expanding the task to repair all CI.
-   Keep completed plan items checked and record a short review of results and remaining limitations.
-5. **Maintain Instructions Selectively.** After a durable user correction, amend its authoritative rule or skill so it
-   need not be repeated. Prefer improving an existing rule over appending another. Keep one-off task facts in the task
-   plan; move specialized guidance to its owner and leave a reference here.
+- Inspect the relevant implementation, tests and diff. For substantial changes, architectural decisions or dependent
+  phases, write `.tasks/plan_<task_name>.md` with intended behavior, scope, checkable steps and verification. Show
+  the plan before implementation. Proceed unless the user asks to approve it first. Use client plan mode when helpful
+  and available. Small, clear edits and explicitly waived narrow follow-ups can proceed directly.
+- Fix the root cause within scope. Prefer existing modules and abstractions over new layers, dependencies or
+  compatibility shims. Use subagents for independent work when useful and available, one bounded task per agent.
+  Revisit the plan when evidence changes.
+- Review the design and final diff. Resolve failures caused by or directly blocking the change. Report unrelated
+  failures separately. Check off completed steps and record results and remaining limitations in the plan.
+- After a durable user correction, improve the existing rule or skill that owns it. Link to specialized guidance
+  instead of duplicating it. Keep one-off facts in the task plan.
 
 ## Verification
 
@@ -79,28 +67,23 @@ and preserve unrelated work, including the user's staged changes.
 
 ## Shared Conventions
 
-Read each applicable reference; these contain required conventions, not optional background:
-
-| Work                                                           | Reference                                                       |
-|----------------------------------------------------------------|-----------------------------------------------------------------|
-| Rust code, APIs, imports, naming, errors, lifetimes, or caches | [Rust Conventions](.agents/rust-conventions.md)                 |
-| Documentation, comments, API contracts, or diagrams            | [Documentation Guidelines](.agents/documentation-guidelines.md) |
-| Adding, changing, or reviewing tests                           | [Unit-Testing Guidelines](.agents/unit-testing-guidelines.md)   |
-| Raw C interfaces, unsafe conversions, or safe native wrappers  | [FFI Conventions](.agents/ffi-conventions.md)                   |
-
-Preserve architectural rationale and invariants while improving prose. Follow workspace formatting in `rustfmt.toml`
-(120 columns); detailed import ownership and grouping rules are in the Rust reference.
+- [Rust](.agents/rust-conventions.md) covers code and API design, including tests. See
+  [imports](.agents/rust-conventions.md#imports) for module ownership. Follow `rustfmt.toml` (120 columns).
+- [Documentation](.agents/documentation-guidelines.md) covers READMEs, USAGE, guides, rustdoc, examples and comments.
+  Preserve architectural rationale, invariants and links when revising prose.
+- [Tests](.agents/unit-testing-guidelines.md) covers adding, changing and reviewing tests. Follow its
+  [verification rules](.agents/unit-testing-guidelines.md#verification) when behavior or shared helpers change.
+- [FFI](.agents/ffi-conventions.md) covers raw C interfaces, unsafe conversions and safe native wrappers.
 
 ## Task Skills
 
-Use the relevant skill for focused maintenance and reviews as well as new implementations. Skills own their detailed
-workflows; the shared references and scoped instructions still apply.
+Use these for maintenance and review as well as new implementations. Choose the relevant workflow within each skill.
 
-- [`add-or-review-core-operation`](.agents/skills/add-or-review-core-operation/SKILL.md): core operations, value
-  capabilities/providers, transform rules or replay, reference validation, array IR values, and backend integration,
-  including work outside `operations/`. Also consult its core input terminology when editing programs or instructions.
-- [`add-mlir-dialect`](.agents/skills/add-mlir-dialect/SKILL.md): MLIR dialect wrappers, registration, passes, and
-  custom dialect C API shims; owns dialect layout, typed APIs, documentation, coverage, and native shim conventions.
-- [`upgrade-xla`](.agents/skills/upgrade-xla/SKILL.md): OpenXLA dependency upgrades, native artifacts/build metadata,
-  generated bindings, Protobuf synchronization, distributed-runtime bridges, PJRT API/argument synchronization,
-  and release verification. Apply only the relevant maintenance workflow when a full upgrade is not requested.
+- [add-or-review-core-operation](.agents/skills/add-or-review-core-operation/SKILL.md) covers operations, capabilities,
+  providers, transform rules and replay, reference validation, array IR values and backend integration, including
+  outside `operations/`. When editing programs, instructions or portable kernels in any backend, consult its
+  [terminology](.agents/skills/add-or-review-core-operation/SKILL.md#terminology).
+- [add-mlir-dialect](.agents/skills/add-mlir-dialect/SKILL.md) covers typed dialect wrappers, registration, passes
+  and custom dialect C API shims.
+- [upgrade-xla](.agents/skills/upgrade-xla/SKILL.md) covers OpenXLA upgrades, native artifacts and build metadata,
+  generated bindings, Protobuf, distributed-runtime bridges, PJRT APIs and argument structs, and release verification.

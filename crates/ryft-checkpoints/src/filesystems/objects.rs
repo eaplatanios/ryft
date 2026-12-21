@@ -661,7 +661,7 @@ struct ObjectWriter {
 }
 
 impl ObjectWriter {
-    /// Default size of each nonfinal part. This exceeds the 5 MiB minimum that many stores impose.
+    /// Default size of each non-final part. This exceeds the 5 MiB minimum that many stores impose.
     const PART_BYTE_SIZE: usize = 64 << 20;
 
     /// Keeps the original path for diagnostics and the encoded key for requests.

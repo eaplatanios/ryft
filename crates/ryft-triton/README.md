@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-triton"><img
+    src="https://img.shields.io/crates/v/ryft-triton.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-triton"><img
+    src="https://docs.rs/ryft-triton/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-triton` compiles a verified [Ryft kernel][ryft-kernels] to NVIDIA PTX or an AMD HSA code object (HSACO). You can
 [compile the kernel without a GPU](#compiling-without-a-gpu) and [load it later](#persistence-and-deployment) on a
 compatible machine. You can also [run it on a GPU](#compiling-a-kernel) through [`ryft-xla`][ryft-xla].
@@ -19,6 +30,8 @@ compatible machine. You can also [run it on a GPU](#compiling-a-kernel) through 
 Ryft builds Triton IR (TTIR) with [`ryft-mlir`][ryft-mlir] and calls the [native Triton compiler][xla-sys-triton]
 through the `ryft-xla-sys` C API. Compilation requires neither Python nor JAX Pallas. The `xla` feature adds the
 optional XLA integration.
+
+For a step-by-step introduction, read [Triton][guide-triton] in the [Ryft guide][guide].
 
 ## Native Compiler and Selection
 
@@ -365,6 +378,8 @@ with `--features rocm`. Compiling code objects and inspecting their metadata doe
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [loop]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
+[guide]: https://platanios.ai/ryft/
+[guide-triton]: https://platanios.ai/ryft/kernels/triton.html
 [rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
 [rocm-contract]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#native-source-contract
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md

@@ -129,7 +129,7 @@ impl XlaTransformExtension {
         .and_then(|mut trace| {
             let result = if trace.serialized_trace.is_null() && trace.serialized_trace_size != 0 {
                 Err(Error::internal(
-                    "the XLA transform extension returned a null HLO pipeline trace with a nonzero size",
+                    "the XLA transform extension returned a null HLO pipeline trace with a non-zero size",
                 ))
             } else {
                 Ok(unsafe { slice_from_c_api(trace.serialized_trace.cast::<u8>(), trace.serialized_trace_size) }

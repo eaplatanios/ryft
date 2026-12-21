@@ -556,7 +556,7 @@ impl<P: Parameter, S: Parameterized<P>> DimuonState<P, S> {
 /// with five Polar Express iterations that move singular values toward one, then applies the same conditioners again.
 /// Products involving `L`, `R`, `Mₜ` and `Pₜ` are matrix products. Other operations are elementwise.
 ///
-/// `‖Dₜ‖` is the Frobenius norm. A zero conditioned matrix `L · Mₜ · R` gives a zero update. For a nonzero direction,
+/// `‖Dₜ‖` is the Frobenius norm. A zero conditioned matrix `L · Mₜ · R` gives a zero update. For a non-zero direction,
 /// `r = min(m, n)` is the smaller matrix dimension and `p` controls how the update norm scales relative to the
 /// reference rank 32. There is no second moment, bias correction or weight decay.
 ///
@@ -640,11 +640,11 @@ impl<LearningRate: Schedule> Dimuon<LearningRate> {
     }
 
     /// Limits the global gradient norm to `maximum_norm` before updating momentum. Pass [`None`] to disable clipping,
-    /// as a nonpositive `grad_clip_norm` does in the Tinker API. In Ryft, `Some(0.0)` is invalid.
+    /// as a non-positive `grad_clip_norm` does in the Tinker API. In Ryft, `Some(0.0)` is invalid.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied norm is nonpositive or nonfinite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied norm is non-positive or non-finite.
     #[inline]
     pub fn with_gradient_clipping_norm(mut self, maximum_norm: Option<f64>) -> Result<Self, OptimizerError> {
         self.clipping = maximum_norm.map(ClipByGlobalNorm::new).transpose()?;

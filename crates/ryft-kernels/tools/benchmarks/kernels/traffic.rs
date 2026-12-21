@@ -89,7 +89,7 @@ impl Frame {
     }
 
     /// Cancellation drains the submission without reading the results.
-    pub(super) fn cancelled(&self) -> bool {
+    pub(super) fn canceled(&self) -> bool {
         matches!(self.actions[0], Cancel(_))
     }
 
@@ -98,7 +98,7 @@ impl Frame {
         sink.deliver(self.actions, attention);
     }
 
-    /// A discarded speculative result and a cancelled submission both leave the previous state committed.
+    /// A discarded speculative result and a canceled submission both leave the previous state committed.
     pub(super) fn commits(&self) -> bool {
         !matches!(self.actions[0], Reject(_) | Cancel(_))
     }
@@ -146,7 +146,7 @@ pub(super) struct Consumption {
 }
 
 impl Consumption {
-    /// Acknowledge each complete group once. The only allowed retry repeats the cancelled sibling's first action. Check
+    /// Acknowledge each complete group once. The only allowed retry repeats the canceled sibling's first action. Check
     /// its contents as well as the action count before crediting any work.
     pub(super) fn consume(&mut self, sink: &StreamSink, lag: usize) {
         assert_eq!(sink.rows.each_ref().map(Vec::len), [3, 3, 1, 3, 3]);

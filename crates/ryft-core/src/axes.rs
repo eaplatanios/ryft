@@ -8,7 +8,7 @@
 //!
 //! # Positional Axes
 //!
-//! [`Axis`] stores a signed index and delays normalization until an array rank is known. Nonnegative indices count
+//! [`Axis`] stores a signed index and delays normalization until an array rank is known. Non-negative indices count
 //! from the leading dimension. Negative indices count backward, so `-1` denotes the trailing dimension. Normalization
 //! accepts exactly `[-rank, rank)` and returns a non-negative position. [`Axes`] preserves an ordered collection of
 //! these values and rejects duplicates after normalization, including aliases such as `0` and `-rank`.

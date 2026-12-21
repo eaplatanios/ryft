@@ -98,14 +98,12 @@ impl SnapshotOptions {
     }
 
     /// Offers steps divisible by `interval` to the local tier. The durable policy still sees every step.
-    #[inline]
     pub fn with_interval(mut self, interval: u64) -> Self {
         self.interval = interval;
         self
     }
 
     /// Retains the newest `max_to_keep` local snapshots. Only a verified replacement permits deletion.
-    #[inline]
     pub fn with_max_to_keep(mut self, max_to_keep: usize) -> Self {
         self.max_to_keep = max_to_keep;
         self
@@ -113,7 +111,6 @@ impl SnapshotOptions {
 
     /// Limits replication time after the writers finish. Ryft checks the deadline between transfers. Configure
     /// storage timeouts separately because an individual file system call can block past the deadline.
-    #[inline]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -128,7 +125,6 @@ impl SnapshotOptions {
     /// concurrent exchanges on different keys.
     ///
     /// This option only affects borrowed saves. [`MultiTierCheckpointer::save_async`] always runs on a worker.
-    #[inline]
     pub fn with_async_replication(mut self, async_replication: bool) -> Self {
         self.async_replication = async_replication;
         self

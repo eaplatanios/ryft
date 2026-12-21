@@ -47,8 +47,8 @@ pub enum Error {
     #[error("Triton compilation failed: {message}")]
     Compilation { message: String },
 
-    #[error("Triton compilation cancelled")]
-    Cancelled,
+    #[error("Triton compilation canceled")]
+    Canceled,
 
     #[error("invalid Triton artifact: {message}")]
     Artifact { message: String },

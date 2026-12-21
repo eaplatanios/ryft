@@ -99,7 +99,6 @@ impl StepNameFormat {
     ///
     /// Each step must remain a direct child of the root. The checkpointer validates the prefix before creating the
     /// root.
-    #[inline]
     pub fn with_prefix<P: Into<String>>(mut self, prefix: P) -> Self {
         self.prefix = Some(prefix.into());
         self
@@ -107,7 +106,6 @@ impl StepNameFormat {
 
     /// Pads the step number with leading zeros to at least `fixed_length` digits. A length of 8 turns `42`
     /// into `00000042`.
-    #[inline]
     pub fn with_fixed_length(mut self, fixed_length: usize) -> Self {
         self.fixed_length = Some(fixed_length);
         self

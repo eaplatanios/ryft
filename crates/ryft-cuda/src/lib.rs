@@ -5,6 +5,8 @@
 
 //! Producer-neutral CUDA cubin, fatbin, and PTX artifact loading and kernel launch support.
 //!
+//! For a step-by-step introduction, read [CUDA][guide-cuda] in the [Ryft guide][guide].
+//!
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
 //! does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
 //! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling a
@@ -110,6 +112,9 @@
 //! caller. Context activation and synchronization failures allow a retry while the context remains live. If the driver
 //! fails to destroy a private section graph or unload its module, the launcher retires the module and leaves remaining
 //! resources for context teardown. Call [`Error::take_cleanup_errors`] to observe destructor failures.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-cuda]: https://platanios.ai/ryft/kernels/cuda.html
 
 pub mod artifacts;
 pub mod drivers;

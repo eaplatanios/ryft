@@ -147,8 +147,12 @@ impl std::ops::Not for Array {
     type Output = Self;
 
     #[inline]
+    #[track_caller]
     fn not(self) -> Self::Output {
-        Not::not(&self).unwrap_or_else(|error| panic!("{error}"))
+        match Not::not(&self) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -212,8 +216,12 @@ impl std::ops::BitAnd for Array {
     type Output = Self;
 
     #[inline]
+    #[track_caller]
     fn bitand(self, rhs: Self) -> Self::Output {
-        And::and(&self, &rhs).unwrap_or_else(|error| panic!("{error}"))
+        match And::and(&self, &rhs) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -277,8 +285,12 @@ impl std::ops::BitOr for Array {
     type Output = Self;
 
     #[inline]
+    #[track_caller]
     fn bitor(self, rhs: Self) -> Self::Output {
-        Or::or(&self, &rhs).unwrap_or_else(|error| panic!("{error}"))
+        match Or::or(&self, &rhs) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -343,8 +355,12 @@ impl std::ops::BitXor for Array {
     type Output = Self;
 
     #[inline]
+    #[track_caller]
     fn bitxor(self, rhs: Self) -> Self::Output {
-        Xor::xor(&self, &rhs).unwrap_or_else(|error| panic!("{error}"))
+        match Xor::xor(&self, &rhs) {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 

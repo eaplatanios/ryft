@@ -66,8 +66,8 @@ pub enum KernelTuningError {
     #[error("kernel tuner is busy")]
     Busy,
 
-    #[error("kernel tuning was cancelled")]
-    Cancelled,
+    #[error("kernel tuning was canceled")]
+    Canceled,
 
     #[error("kernel tuning time budget expired")]
     Timeout,
@@ -130,7 +130,7 @@ impl PartialEq for KernelTuningError {
             (Self::Invalid { message: left }, Self::Invalid { message: right })
             | (Self::Compiler { message: left }, Self::Compiler { message: right })
             | (Self::Execution { message: left }, Self::Execution { message: right }) => left == right,
-            (Self::Busy, Self::Busy) | (Self::Cancelled, Self::Cancelled) | (Self::Timeout, Self::Timeout) => true,
+            (Self::Busy, Self::Busy) | (Self::Canceled, Self::Canceled) | (Self::Timeout, Self::Timeout) => true,
             (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             (Self::Storage(left), Self::Storage(right)) => Arc::ptr_eq(left, right),
             (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
@@ -146,7 +146,7 @@ impl Hash for KernelTuningError {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::Invalid { message } | Self::Compiler { message } | Self::Execution { message } => message.hash(state),
-            Self::Busy | Self::Cancelled | Self::Timeout => {}
+            Self::Busy | Self::Canceled | Self::Timeout => {}
             Self::KernelCall(error) => error.hash(state),
             Self::Storage(error) => Arc::as_ptr(error).hash(state),
             Self::Payload(error) => Arc::as_ptr(error).hash(state),
@@ -261,29 +261,29 @@ impl KernelTuningBudget {
     pub(super) fn measure(
         &self,
         started: Instant,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
         mut invoke: impl FnMut(usize) -> Result<(), KernelTuningError>,
     ) -> Result<Vec<Duration>, KernelTuningError> {
         for index in 0..self.warmups {
-            self.validate_progress(cancelled, started)?;
+            self.validate_progress(canceled, started)?;
             invoke(index)?;
         }
         let mut samples = Vec::with_capacity(self.repeats);
         for index in 0..self.repeats {
-            self.validate_progress(cancelled, started)?;
+            self.validate_progress(canceled, started)?;
             let submitted = Instant::now();
             invoke(index)?;
             samples.push(submitted.elapsed());
         }
-        self.validate_progress(cancelled, started)?;
+        self.validate_progress(canceled, started)?;
         Ok(samples)
     }
 
-    /// Returns [`KernelTuningError::Cancelled`] if `cancelled` is set. Otherwise, returns
+    /// Returns [`KernelTuningError::Canceled`] if `canceled` is set. Otherwise, returns
     /// [`KernelTuningError::Timeout`] if [`Self::maximum_time`] has elapsed since `started`.
-    pub(super) fn validate_progress(&self, cancelled: &AtomicBool, started: Instant) -> Result<(), KernelTuningError> {
-        if cancelled.load(Ordering::Acquire) {
-            Err(KernelTuningError::Cancelled)
+    pub(super) fn validate_progress(&self, canceled: &AtomicBool, started: Instant) -> Result<(), KernelTuningError> {
+        if canceled.load(Ordering::Acquire) {
+            Err(KernelTuningError::Canceled)
         } else if started.elapsed() >= self.maximum_time {
             Err(KernelTuningError::Timeout)
         } else {
@@ -502,7 +502,7 @@ impl KernelTuningRequest {
 /// may compile and allocate, but must finish asynchronous setup before returning. `execute` must return the existing
 /// completion of the whole invocation, retaining all needed buffers until it completes. The tuner always awaits it,
 /// so returning a wrapper that is already ready for merely submitted device work violates this contract. Compilation
-/// that can be cancelled should use the same cancellation signal supplied to [`KernelTuner::run`].
+/// that can be canceled should use the same cancellation signal supplied to [`KernelTuner::run`].
 pub trait KernelTuningRunner {
     /// Prepares one candidate outside sample timing, including deterministic input initialization.
     ///
@@ -668,7 +668,7 @@ impl KernelTuner {
     /// # Errors
     ///
     /// Returns [`KernelTuningError::Busy`] if another measurement already holds this tuner's gate,
-    /// [`KernelTuningError::Cancelled`] if `cancelled` is set, [`KernelTuningError::Timeout`] if the cooperative wall
+    /// [`KernelTuningError::Canceled`] if `canceled` is set, [`KernelTuningError::Timeout`] if the cooperative wall
     /// time budget expires, any error returned by `runner`, [`KernelTuningError::Invalid`] if validation or size
     /// limits fail, [`KernelTuningError::Payload`] if serialization fails, or [`KernelTuningError::Storage`] if
     /// persisting to the disk cache fails.
@@ -677,9 +677,9 @@ impl KernelTuner {
         &self,
         request: &KernelTuningRequest,
         runner: &mut impl KernelTuningRunner,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
-        self.run_from(Instant::now(), request, runner, cancelled)
+        self.run_from(Instant::now(), request, runner, canceled)
     }
 
     /// Shares a single non-blocking device gate between schedule tuning and whole-family selection.
@@ -699,19 +699,19 @@ impl KernelTuner {
         started: Instant,
         request: &KernelTuningRequest,
         runner: &mut impl KernelTuningRunner,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
-        request.budget.validate_progress(cancelled, started)?;
+        request.budget.validate_progress(canceled, started)?;
 
         let _guard = self.enter()?;
         let mut samples = Vec::with_capacity(request.candidates.len());
 
         for schedule in &request.candidates {
-            request.budget.validate_progress(cancelled, started)?;
+            request.budget.validate_progress(canceled, started)?;
             runner.prepare(schedule)?;
-            request.budget.validate_progress(cancelled, started)?;
+            request.budget.validate_progress(canceled, started)?;
 
-            samples.push(request.budget.measure(started, cancelled, |_| runner.execute().r#await())?);
+            samples.push(request.budget.measure(started, canceled, |_| runner.execute().r#await())?);
         }
 
         let result = KernelTuningResult {
@@ -724,14 +724,14 @@ impl KernelTuner {
         };
 
         result.validate(request)?;
-        request.budget.validate_progress(cancelled, started)?;
+        request.budget.validate_progress(canceled, started)?;
 
         if let Some(cache) = &self.cache {
             let bytes = serde_json::to_vec(&result.record)?;
             if bytes.len() > MAXIMUM_RECORD_BYTES {
                 return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
             }
-            request.budget.validate_progress(cancelled, started)?;
+            request.budget.validate_progress(canceled, started)?;
             cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
 
@@ -998,7 +998,7 @@ impl SessionKernelTuningRunner {
         &self.request
     }
 
-    /// Runs bounded schedule tuning through `tuner` using `cancelled` as the cooperative cancellation signal.
+    /// Runs bounded schedule tuning through `tuner` using `canceled` as the cooperative cancellation signal.
     ///
     /// # Errors
     ///
@@ -1007,12 +1007,12 @@ impl SessionKernelTuningRunner {
     pub fn tune(
         &mut self,
         tuner: &KernelTuner,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
         let started = Instant::now();
         let request = &self.request;
-        let mut adapter = SessionKernelTuningRunnerAdapter { request, state: &mut self.state, started, cancelled };
-        let result = tuner.run_from(started, request, &mut adapter, cancelled);
+        let mut adapter = SessionKernelTuningRunnerAdapter { request, state: &mut self.state, started, canceled };
+        let result = tuner.run_from(started, request, &mut adapter, canceled);
 
         // Every submitted trial has completed. A later experiment compiles its own candidates, so only the seed arrays
         // need to survive this run, including when a trial failed or the caller canceled it.
@@ -1254,7 +1254,7 @@ impl SessionKernelTuningRunnerState {
         request: &KernelTuningRequest,
         schedule: &KernelSchedule,
         started: Instant,
-        cancelled: &AtomicBool,
+        canceled: &AtomicBool,
     ) -> Result<(), KernelTuningError> {
         self.prepared_program = None;
 
@@ -1263,7 +1263,7 @@ impl SessionKernelTuningRunnerState {
         };
 
         self.ensure_seed_inputs()?;
-        request.budget.validate_progress(cancelled, started)?;
+        request.budget.validate_progress(canceled, started)?;
 
         let binding = (self.binding_factory)(schedule, self.maximum_programs)?;
         if !binding.matches_configuration_components(
@@ -1280,7 +1280,7 @@ impl SessionKernelTuningRunnerState {
 
         // Constructing the binding queries the compiler and adapter again. Check the budget before starting lowering,
         // which can invoke external compiler processes.
-        request.budget.validate_progress(cancelled, started)?;
+        request.budget.validate_progress(canceled, started)?;
 
         let candidate_options = self
             .compilation_options
@@ -1291,7 +1291,7 @@ impl SessionKernelTuningRunnerState {
             .session
             .lower_program(&self.staged_program, 0, &candidate_options)
             .map_err(KernelTuningError::from_compilation_error)?;
-        request.budget.validate_progress(cancelled, started)?;
+        request.budget.validate_progress(canceled, started)?;
         self.prepared_program =
             Some(self.session.compile_program(&lowered).map_err(KernelTuningError::from_compilation_error)?);
 
@@ -1341,13 +1341,13 @@ struct SessionKernelTuningRunnerAdapter<'o> {
     started: Instant,
 
     /// Cooperative cancellation flag supplied to [`SessionKernelTuningRunner::tune`].
-    cancelled: &'o AtomicBool,
+    canceled: &'o AtomicBool,
 }
 
 impl KernelTuningRunner for SessionKernelTuningRunnerAdapter<'_> {
     #[inline]
     fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
-        self.state.prepare_candidate(self.request, schedule, self.started, self.cancelled)
+        self.state.prepare_candidate(self.request, schedule, self.started, self.canceled)
     }
 
     #[inline]
@@ -1952,7 +1952,7 @@ pub(super) mod tests {
     fn test_kernel_tuning_error() {
         let invalid = KernelTuningError::Invalid { message: "bad budget".into() };
         let busy = KernelTuningError::Busy;
-        let cancelled = KernelTuningError::Cancelled;
+        let canceled = KernelTuningError::Canceled;
         let timeout = KernelTuningError::Timeout;
         let compiler = KernelTuningError::Compiler { message: "compile failed".into() };
         let execution = KernelTuningError::Execution { message: "launch failed".into() };
@@ -1964,7 +1964,7 @@ pub(super) mod tests {
 
         assert_eq!(invalid.to_string(), "invalid kernel tuning request: bad budget");
         assert_eq!(busy.to_string(), "kernel tuner is busy");
-        assert_eq!(cancelled.to_string(), "kernel tuning was cancelled");
+        assert_eq!(canceled.to_string(), "kernel tuning was canceled");
         assert_eq!(timeout.to_string(), "kernel tuning time budget expired");
         assert_eq!(compiler.to_string(), "kernel tuning compilation failed: compile failed");
         assert_eq!(execution.to_string(), "kernel tuning execution failed: launch failed");
@@ -1977,7 +1977,7 @@ pub(super) mod tests {
         let variants = [
             invalid.clone(),
             busy.clone(),
-            cancelled.clone(),
+            canceled.clone(),
             timeout.clone(),
             compiler.clone(),
             execution.clone(),
@@ -2469,11 +2469,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_tuner_run_cancelled() {
+    fn test_kernel_tuner_run_canceled() {
         let tuner = KernelTuner::new(None);
         let request = request();
         let mut runner = Runner::default();
-        assert!(matches!(tuner.run(&request, &mut runner, &AtomicBool::new(true)), Err(KernelTuningError::Cancelled)));
+        assert!(matches!(tuner.run(&request, &mut runner, &AtomicBool::new(true)), Err(KernelTuningError::Canceled)));
         assert_eq!(runner.completed.load(Ordering::SeqCst), 0);
     }
 
@@ -2571,31 +2571,31 @@ pub(super) mod tests {
     #[test]
     fn test_kernel_tuner_run_cancellation_awaits_submitted_work() {
         /// Cancels during submission while returning a completion that still must be observed.
-        struct CancellingRunner<'o> {
+        struct CancelingRunner<'o> {
             /// Shared cooperative cancellation signal.
-            cancelled: &'o AtomicBool,
+            canceled: &'o AtomicBool,
 
             /// Completion counter independent of cancellation.
             completed: Arc<AtomicUsize>,
         }
 
-        impl KernelTuningRunner for CancellingRunner<'_> {
+        impl KernelTuningRunner for CancelingRunner<'_> {
             fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
                 let _ = schedule;
                 Ok(())
             }
 
             fn execute(&mut self) -> Execution<(), KernelTuningError> {
-                self.cancelled.store(true, Ordering::Release);
+                self.canceled.store(true, Ordering::Release);
                 Execution::pending(Ok(()), ReferenceCompletion::new(Completion(self.completed.clone())), |message| {
                     KernelTuningError::Invalid { message: message.to_string() }
                 })
             }
         }
-        let cancelled = AtomicBool::new(false);
-        let mut runner = CancellingRunner { cancelled: &cancelled, completed: Arc::new(AtomicUsize::new(0)) };
+        let canceled = AtomicBool::new(false);
+        let mut runner = CancelingRunner { canceled: &canceled, completed: Arc::new(AtomicUsize::new(0)) };
         let tuner = KernelTuner::new(None);
-        assert!(matches!(tuner.run(&request(), &mut runner, &cancelled), Err(KernelTuningError::Cancelled)));
+        assert!(matches!(tuner.run(&request(), &mut runner, &canceled), Err(KernelTuningError::Canceled)));
         assert_eq!(runner.completed.load(Ordering::SeqCst), 1);
     }
 
@@ -3307,7 +3307,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_session_kernel_tuning_runner_tune_cancelled_during_binding() {
+    fn test_session_kernel_tuning_runner_tune_canceled_during_binding() {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
@@ -3317,7 +3317,7 @@ pub(super) mod tests {
             &session,
             CompilationOptions::new(domain_mesh(client, "x", 1)),
             &kernel,
-            b"cancelled-during-binding",
+            b"canceled-during-binding",
             session_candidates(),
             KernelTuningBudget::new(2, 0, 1, Duration::from_secs(10)).unwrap(),
             Arc::clone(&compiled_schedules),
@@ -3325,28 +3325,28 @@ pub(super) mod tests {
         .unwrap();
 
         // Cancellation during configuration queries must prevent lowering from invoking the compiler.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&cancelled);
+        let canceled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&canceled);
         let binding_factory = runner.state.binding_factory;
         runner.state.binding_factory = Box::new(move |schedule, maximum_programs| {
             let binding = binding_factory(schedule, maximum_programs)?;
             signal.store(true, Ordering::Release);
             Ok(binding)
         });
-        assert_eq!(runner.tune(&KernelTuner::new(None), &cancelled), Err(KernelTuningError::Cancelled));
+        assert_eq!(runner.tune(&KernelTuner::new(None), &canceled), Err(KernelTuningError::Canceled));
         assert!(compiled_schedules.lock().unwrap().is_empty());
         assert!(runner.state.prepared_program.is_none());
     }
 
     #[test]
-    fn test_session_kernel_tuning_runner_tune_cancelled_during_kernel_compilation() {
+    fn test_session_kernel_tuning_runner_tune_canceled_during_kernel_compilation() {
         /// Cancels the experiment while it compiles the kernel.
-        struct CancellingCompiler {
+        struct CancelingCompiler {
             /// Cancellation flag that the experiment observes.
-            cancelled: Arc<AtomicBool>,
+            canceled: Arc<AtomicBool>,
         }
 
-        impl KernelCompilerConfiguration for CancellingCompiler {
+        impl KernelCompilerConfiguration for CancelingCompiler {
             type Target = Target;
             type Options = u8;
             type Error = io::Error;
@@ -3362,7 +3362,7 @@ pub(super) mod tests {
             }
         }
 
-        impl KernelCompiler for CancellingCompiler {
+        impl KernelCompiler for CancelingCompiler {
             type Output = ();
 
             fn admit(
@@ -3384,7 +3384,7 @@ pub(super) mod tests {
                 schedule: &KernelSchedule,
             ) -> Result<(), KernelCompilationError<Self::Error>> {
                 let _ = (kernel, target, options, schedule);
-                self.cancelled.store(true, Ordering::SeqCst);
+                self.canceled.store(true, Ordering::SeqCst);
                 Ok(())
             }
         }
@@ -3395,7 +3395,7 @@ pub(super) mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
         let kernel = definition.verify().unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let canceled = Arc::new(AtomicBool::new(false));
 
         // PJRT rejects the unknown compilation option, so a cancellation instead of a compilation failure shows that
         // PJRT compilation never started after the kernel compiler returned.
@@ -3407,17 +3407,17 @@ pub(super) mod tests {
             &session,
             compilation_options,
             &kernel,
-            CancellingCompiler { cancelled: Arc::clone(&cancelled) },
+            CancelingCompiler { canceled: Arc::clone(&canceled) },
             Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
-            b"cancelled-kernel-compilation",
+            b"canceled-kernel-compilation",
             vec![session_candidates()[0]],
             KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
         )
         .unwrap();
-        let result = runner.tune(&KernelTuner::new(None), &cancelled);
-        assert!(matches!(result, Err(KernelTuningError::Cancelled)), "{result:?}");
+        let result = runner.tune(&KernelTuner::new(None), &canceled);
+        assert!(matches!(result, Err(KernelTuningError::Canceled)), "{result:?}");
         assert!(runner.state.prepared_program.is_none());
     }
 
@@ -3547,16 +3547,16 @@ pub(super) mod tests {
         }
 
         // Seed generation runs inside the cancellation check of `KernelTuner::run` rather than during construction.
-        let cancelled_invocations = Arc::new(AtomicUsize::new(0));
-        let cancelled_generator_invocations = Arc::clone(&cancelled_invocations);
-        let mut cancelled_runner = runner(&session, b"cancelled-seed")
+        let canceled_invocations = Arc::new(AtomicUsize::new(0));
+        let canceled_generator_invocations = Arc::clone(&canceled_invocations);
+        let mut canceled_runner = runner(&session, b"canceled-seed")
             .with_seed_inputs(b"empty", move |_| {
-                cancelled_generator_invocations.fetch_add(1, Ordering::SeqCst);
+                canceled_generator_invocations.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
             })
             .unwrap();
-        assert!(matches!(cancelled_runner.tune(&tuner, &AtomicBool::new(true)), Err(KernelTuningError::Cancelled)));
-        assert_eq!(cancelled_invocations.load(Ordering::SeqCst), 0);
+        assert!(matches!(canceled_runner.tune(&tuner, &AtomicBool::new(true)), Err(KernelTuningError::Canceled)));
+        assert_eq!(canceled_invocations.load(Ordering::SeqCst), 0);
 
         // Wrong seed count, mismatched array type, foreign PJRT client, and mismatched mesh are rejected as invalid
         // tuning requests.

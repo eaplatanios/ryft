@@ -156,7 +156,6 @@ impl RootMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if the file is missing or unreadable and [`CheckpointError::InvalidFile`] if the
     /// contents do not decode as root metadata.
-    #[inline]
     pub fn read(root: &CheckpointPath) -> Result<Self, CheckpointError> {
         read_json(&Self::path(root))
     }
@@ -168,7 +167,6 @@ impl RootMetadata {
     ///
     /// Returns [`CheckpointError::Io`] if creating the directory or writing the file fails, or
     /// [`CheckpointError::InvalidFile`] if JSON serialization fails.
-    #[inline]
     pub fn write(&self, root: &CheckpointPath) -> Result<(), CheckpointError> {
         root.join(ROOT_METADATA_DIRECTORY_NAME).create_directory()?;
         write_json(&Self::path(root), self)
@@ -225,25 +223,21 @@ impl StepMetadata {
 impl<M> StepMetadata<M> {
     /// Attaches the query result `metadata`, replacing any previous result and preserving all other details
     /// of the step.
-    #[inline]
     pub fn with_metadata<N>(self, metadata: N) -> StepMetadata<N> {
         StepMetadata { step: self.step, checkpoint: self.checkpoint.with_metadata(metadata) }
     }
 
     /// Sets the metrics for this step. Pass [`None`] to clear them.
-    #[inline]
     pub fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
         Self { checkpoint: self.checkpoint.with_metrics(metrics), ..self }
     }
 
     /// Records the commit time in nanoseconds since the Unix epoch.
-    #[inline]
     pub fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
         Self { checkpoint: self.checkpoint.with_commit_timestamp_nanoseconds(commit_timestamp_nanoseconds), ..self }
     }
 
     /// Replaces the custom JSON for this step.
-    #[inline]
     pub fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
         Self { checkpoint: self.checkpoint.with_custom_metadata(custom_metadata), ..self }
     }
@@ -291,14 +285,12 @@ impl SaveDecisionContext {
     }
 
     /// Records the step being saved asynchronously. Pass [`None`] to report that no save is running.
-    #[inline]
     pub fn with_in_progress_step(mut self, in_progress_step: Option<u64>) -> Self {
         self.in_progress_step = in_progress_step;
         self
     }
 
     /// Sets whether the process has received a preemption notice.
-    #[inline]
     pub fn with_reached_preemption(mut self, reached_preemption: bool) -> Self {
         self.reached_preemption = reached_preemption;
         self
@@ -515,7 +507,6 @@ impl ContinuousCheckpointingPolicy {
 
     /// Makes every multiple of `target_interval_steps` a target that takes priority over any time limit or ongoing
     /// save. Passing `Some(0)` or [`None`] disables targets.
-    #[inline]
     pub fn with_target_interval_steps(mut self, target_interval_steps: Option<u64>) -> Self {
         self.target_interval_steps = target_interval_steps.filter(|interval| *interval > 0);
         self
@@ -524,7 +515,6 @@ impl ContinuousCheckpointingPolicy {
     /// Skips up to `deferral_window_steps` steps before each target to avoid starting a save just before a scheduled
     /// one. The window has no effect before the first checkpoint or when there is no next target. Pass [`None`] to
     /// disable it.
-    #[inline]
     pub fn with_deferral_window_steps(mut self, deferral_window_steps: Option<u64>) -> Self {
         self.deferral_window_steps = deferral_window_steps;
         self
@@ -741,7 +731,6 @@ impl EveryNSteps {
     /// Sets whether steps must be exact multiples of the interval. Passing `false` selects the first checkpoint and
     /// then the first step at least one interval after each selection. For example, given steps 2, 10, 12 and 23 and an
     /// interval of 10, this selects 2, 12 and 23.
-    #[inline]
     pub fn with_exact_interval(mut self, exact_interval: bool) -> Self {
         self.exact_interval = exact_interval;
         self
@@ -749,7 +738,6 @@ impl EveryNSteps {
 
     /// Keeps only the newest `maximum_count` matches. Zero selects none. The checkpointer always keeps the newest step
     /// even if it does not match.
-    #[inline]
     pub fn with_maximum_count(mut self, maximum_count: usize) -> Self {
         self.maximum_count = maximum_count;
         self
@@ -806,7 +794,6 @@ impl EveryNStepsClosest {
 
     /// Limits the selection to the newest `maximum_count` matches, including the latest checkpoint. Zero selects none,
     /// but the checkpointer still keeps the newest step.
-    #[inline]
     pub fn with_maximum_count(mut self, maximum_count: usize) -> Self {
         self.maximum_count = maximum_count;
         self
@@ -900,7 +887,7 @@ pub enum MetricMode {
 }
 
 impl MetricMode {
-    /// Orders better values first. All nonfinite values tie for last place in either mode.
+    /// Orders better values first. All non-finite values tie for last place in either mode.
     #[inline]
     fn compare(self, left: f64, right: f64) -> Ordering {
         match (left.is_finite(), right.is_finite(), self) {
@@ -971,7 +958,6 @@ impl BestN {
 impl<M> BestN<M> {
     /// Sets whether to keep checkpoints missing the metric. Passing `false` makes them eligible for deletion even when
     /// they record other metrics.
-    #[inline]
     pub fn with_keep_checkpoints_without_metrics(mut self, keep_checkpoints_without_metrics: bool) -> Self {
         self.keep_checkpoints_without_metrics = keep_checkpoints_without_metrics;
         self
@@ -1105,21 +1091,18 @@ impl CheckpointerOptions {
 
     /// Sets how the checkpointer names and discovers steps. When resuming a run, use the same [`StepNameFormat`] so it
     /// recognizes the existing directories.
-    #[inline]
     pub fn with_step_name_format(mut self, step_name_format: StepNameFormat) -> Self {
         self.step_name_format = step_name_format;
         self
     }
 
     /// Chooses which new steps to save. Use [`AnySavePolicy`] to accept a step when any of several policies accepts it.
-    #[inline]
     pub fn with_save_decision_policy<P: 'static + SaveDecisionPolicy>(mut self, save_decision_policy: P) -> Self {
         self.save_decision_policy = Box::new(save_decision_policy);
         self
     }
 
     /// Chooses which older checkpoints to keep after each save. The newest step always survives this decision.
-    #[inline]
     pub fn with_preservation_policy<P: 'static + PreservationPolicy>(mut self, preservation_policy: P) -> Self {
         self.preservation_policy = Box::new(preservation_policy);
         self
@@ -1128,14 +1111,12 @@ impl CheckpointerOptions {
     /// Lets a synchronous save return after publication while a worker applies the preservation policy. The next
     /// mutation or load waits for cleanup. Call [`Checkpointer::wait`] or [`Checkpointer::close`] to observe failures.
     /// Background saves always apply the policy on their worker.
-    #[inline]
     pub fn with_background_deletion(mut self, background_deletion: bool) -> Self {
         self.background_deletion = background_deletion;
         self
     }
 
     /// Supplies [`RootMetadata`] for the run. The checkpointer writes it at startup only if the file is missing.
-    #[inline]
     pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
         self.custom_metadata = Some(custom_metadata);
         self
@@ -1144,7 +1125,6 @@ impl CheckpointerOptions {
     /// Enables or disables cleanup of interrupted saves at startup. Cleanup removes temporary directories and
     /// unfinalized step directories recognized by [`CheckpointPath::temporary_paths`]. Enable it only when no writer is
     /// using those directories.
-    #[inline]
     pub fn with_cleanup_temporary_directories(mut self, cleanup_temporary_directories: bool) -> Self {
         self.cleanup_temporary_directories = cleanup_temporary_directories;
         self
@@ -1153,7 +1133,6 @@ impl CheckpointerOptions {
     /// Reports `preemption_signal` to the save policy through [`SaveDecisionContext::reached_preemption`]. The policy
     /// still decides whether to save. To accept steps during preemption, combine [`PreemptionCheckpointingPolicy`] with
     /// your usual policy in [`AnySavePolicy`].
-    #[inline]
     pub fn with_preemption_signal(mut self, preemption_signal: PreemptionSignal) -> Self {
         self.preemption_signal = Some(preemption_signal);
         self
@@ -1409,7 +1388,6 @@ impl<H> Checkpointer<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::save_checkpointables`], including any error from a previous save or deletion.
-    #[inline]
     pub fn save<S: ?Sized>(&mut self, step: u64, state: &S, options: &SaveOptions) -> Result<bool, CheckpointError>
     where
         H: CheckpointableSaver<S>,
@@ -1622,7 +1600,6 @@ impl<H> Checkpointer<H> {
     ///
     /// Returns [`CheckpointError::MissingCheckpoint`] if the requested step is absent, the history is empty or the
     /// checkpoint lacks the state. Propagates errors from [`Self::wait`] and [`Context::load`].
-    #[inline]
     pub fn load<Input>(&mut self, step: Option<u64>, input: Input) -> Result<H::Output, CheckpointError>
     where
         H: CheckpointableLoader<Input>,
@@ -3154,7 +3131,7 @@ mod tests {
             vec![true, true, false, true, false],
         );
 
-        // All nonfinite values tie behind finite values. Only the newest tied step gets the remaining slot.
+        // All non-finite values tie behind finite values. Only the newest tied step gets the remaining slot.
         let diverged = [
             checkpoint(1, 0, Some(f64::NAN)),
             checkpoint(2, 0, Some(0.5)),
@@ -3527,7 +3504,7 @@ mod tests {
         assert_eq!(checkpointer.save(2, &number(2), &with_loss(1.0000000000000009)), Ok(true));
         assert_eq!(steps(&checkpointer), vec![1, 2]);
 
-        // A new best step replaces both older steps. A later nonfinite loss cannot displace it.
+        // A new best step replaces both older steps. A later non-finite loss cannot displace it.
         assert_eq!(checkpointer.save(3, &number(3), &with_loss(0.25)), Ok(true));
         assert_eq!(steps(&checkpointer), vec![3]);
         assert!(!root.path().join("1").exists());

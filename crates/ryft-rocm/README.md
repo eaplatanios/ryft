@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-rocm"><img
+    src="https://img.shields.io/crates/v/ryft-rocm.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-rocm"><img
+    src="https://docs.rs/ryft-rocm/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-rocm` loads an AMD HSA code object (HSACO) and launches its kernel through HIP. If you already have a HIP stream
 and device buffers, [launch the kernel directly](#launching-a-kernel) with the image and launch dimensions from your
 compiler. For a Ryft `#[kernel]`, [configure an XLA session](#xla-integration) and let the Triton compiler binding
@@ -21,6 +32,9 @@ fences. Without HIP, you can still [check launch dimensions](#checking-launch-di
 Native execution requires **HIP 7.13 or 7.17 on 64-bit Linux**. The launcher checks the runtime version before using
 versioned properties or loading a module. Host tests exercise the driver contract with injected functions. Execution on
 AMD hardware remains unqualified.
+
+For a step-by-step introduction, read [Using Kernels in Programs][guide-using-kernels-in-programs] in the
+[Ryft guide][guide].
 
 ## Checking Launch Dimensions
 
@@ -290,6 +304,8 @@ crate owns the contract between the code object, the launch arguments and the ru
 [dot]: https://docs.rs/crate/ryft-rocm/latest/source/tests/fixtures/dot-gfx942.hsaco
 [driver]: https://docs.rs/crate/ryft-rocm/latest/source/src/drivers.rs
 [ffi]: https://docs.rs/crate/ryft-rocm/latest/source/src/ffi.rs
+[guide]: https://platanios.ai/ryft/
+[guide-using-kernels-in-programs]: https://platanios.ai/ryft/kernels/using-kernels-in-programs.html
 [hip-archive]: https://repo.amd.com/rocm/tarball/therock-dist-linux-gfx908-7.13.0.tar.gz
 [hip-package]:
   https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/pool/main/amdrocm-runtime-dev10.2_10.2.0-2_amd64.deb

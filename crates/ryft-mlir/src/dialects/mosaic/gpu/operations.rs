@@ -146,7 +146,7 @@ mlir_op_trait!(ArriveExpectTx, ZeroSuccessors);
 
 /// Constructs a new detached/owned [`ArriveExpectTxOperation`] at the specified [`Location`].
 ///
-/// `expect_tx` must be an `i32` value containing a nonnegative byte count at execution time. The count may be computed
+/// `expect_tx` must be an `i32` value containing a non-negative byte count at execution time. The count may be computed
 /// dynamically; negative counts have undefined behavior in the underlying operation.
 pub fn arrive_expect_tx<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     barrier: ValueRef<'v, 'c, 't>,
@@ -1816,7 +1816,7 @@ pub fn async_store_scales_smem_to_tmem<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
 
 /// Mosaic GPU [`Operation`] that slices a tensor-memory memref.
 ///
-/// The offset is measured in tensor-memory columns and must be a nonnegative multiple of four. An optional 64-bit
+/// The offset is measured in tensor-memory columns and must be a non-negative multiple of four. An optional 64-bit
 /// alias ID distinguishes potentially aliasing allocations.
 pub trait SliceTmemOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
     /// Returns the source tensor-memory memref.
@@ -2116,7 +2116,7 @@ pub fn vector_concat<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     let context = location.context();
     context.load_dialect(DialectHandle::mosaic_gpu()?)?;
     if operands.is_empty() || dimension < 0 {
-        return Err(Error::invalid_argument("expected nonempty vectors and a nonnegative concatenation dimension"));
+        return Err(Error::invalid_argument("expected non-empty vectors and a non-negative concatenation dimension"));
     }
     OperationBuilder::new("mosaic_gpu.vector_concat", location)
         .add_operands(operands)?
@@ -4163,10 +4163,10 @@ mod tests {
         assert_eq!(operation.result(0).unwrap().r#type().unwrap(), result_type);
         assert!(matches!(vector_concat(&[], 0, result_type, location),
             Err(Error::InvalidArgument { message, .. })
-                if message == "expected nonempty vectors and a nonnegative concatenation dimension"));
+                if message == "expected non-empty vectors and a non-negative concatenation dimension"));
         assert!(matches!(vector_concat(&[value], -1, result_type, location),
             Err(Error::InvalidArgument { message, .. })
-                if message == "expected nonempty vectors and a nonnegative concatenation dimension"));
+                if message == "expected non-empty vectors and a non-negative concatenation dimension"));
         block.append_operation(operation).unwrap();
         append_void_function(&module, "vector_concat", &[input_type], block, location);
         assert!(module.verify().unwrap());

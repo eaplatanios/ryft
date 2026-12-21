@@ -368,7 +368,7 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
             let y = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
             let zero = lower_float_splat_like(0.0, x, &part_type, block, location)?;
             let half = lower_float_splat_like(0.5, x, &part_type, block, location)?;
-            let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(x, zero, block, location)?;
+            let non_negative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(x, zero, block, location)?;
             let absolute = block.append_operation(stable_hlo::abs(x, location)?)?.result(0)?.as_ref();
             let negative = block.append_operation(stable_hlo::negate(absolute, location)?)?.result(0)?.as_ref();
             let t = lower_real_exponential(negative, &part_type, accuracy, block, location)?;
@@ -414,7 +414,7 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
                 .as_ref();
             let negative = block.append_operation(stable_hlo::multiply(t, factor, location)?)?.result(0)?.as_ref();
             let real = block
-                .append_operation(stable_hlo::select(nonnegative, positive, negative, location)?)?
+                .append_operation(stable_hlo::select(non_negative, positive, negative, location)?)?
                 .result(0)?
                 .as_ref();
             let sine = block.append_operation(stable_hlo::sine(y, accuracy, location)?)?.result(0)?.as_ref();
@@ -442,7 +442,7 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
                 .result(0)?
                 .as_ref();
             let tail = block.append_operation(stable_hlo::and(unit, on_axis, location)?)?.result(0)?.as_ref();
-            let real = block.append_operation(stable_hlo::select(nonnegative, one, t, location)?)?.result(0)?.as_ref();
+            let real = block.append_operation(stable_hlo::select(non_negative, one, t, location)?)?.result(0)?.as_ref();
             let axis_result = block.append_operation(stable_hlo::complex(real, y, location)?)?.result(0)?.as_ref();
             return Ok(vec![
                 block
@@ -472,7 +472,7 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
 
         let one = lower_float_splat_like(1.0, input, &working_type, block, location)?;
         let zero = lower_float_splat_like(0.0, input, &working_type, block, location)?;
-        let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(input, zero, block, location)?;
+        let non_negative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(input, zero, block, location)?;
 
         // Both tails use `t = exp(-|x|)`, so neither the positive nor the negative branch overflows.
         let absolute = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
@@ -484,7 +484,8 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
         };
 
         let denominator = block.append_operation(stable_hlo::add(one, t, location)?)?.result(0)?.as_ref();
-        let numerator = block.append_operation(stable_hlo::select(nonnegative, one, t, location)?)?.result(0)?.as_ref();
+        let numerator =
+            block.append_operation(stable_hlo::select(non_negative, one, t, location)?)?.result(0)?.as_ref();
         let output = block.append_operation(stable_hlo::divide(numerator, denominator, location)?)?.result(0)?.as_ref();
 
         if data_type == carrier {
@@ -530,7 +531,7 @@ fn lower_real_exponential<'b, 'c: 'b, 't: 'c>(
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     // The cutoff is `log(MIN_NORMAL)` rounded to the working precision. The scale is `exp(cutoff) / MIN_SUBNORMAL`,
     // rounded once at high precision. Multiplying by it retains the cutoff's rounding residual. Throughout the
-    // nonzero tail, `x - cutoff` is exact by Sterbenz's lemma and `exp(x - cutoff)` is normal.
+    // non-zero tail, `x - cutoff` is exact by Sterbenz's lemma and `exp(x - cutoff)` is normal.
     let (cutoff, scale, bits_data_type) = if input_type.data_type() == DataType::F32 {
         (-87.336_547_851_562_5, 8_388_582.0, DataType::U32)
     } else {
@@ -599,7 +600,7 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     // Native complex exp scales its components even if `exp(real)` overflows. A subnormal phase can still flush before
     // multiplication. For these phases `sin(phase)` rounds to phase, so recover its signed fraction and compute
     // `(fraction * MIN_NORMAL) * exp(real)` in quarters. The quarter exponential is finite throughout the range
-    // where any nonzero phase can produce a finite imaginary result.
+    // where any non-zero phase can produce a finite imaginary result.
     let exponential = block.append_operation(stable_hlo::exponential(input, accuracy, location)?)?.result(0)?.as_ref();
     let native_real = block.append_operation(stable_hlo::real(exponential, location)?)?.result(0)?.as_ref();
     let native_imaginary = block.append_operation(stable_hlo::imag(exponential, location)?)?.result(0)?.as_ref();
@@ -672,13 +673,13 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
         .result(0)?
         .as_ref();
 
-    // With a nonfinite phase, a real part of `+infinity` gives `infinity + NaN i`, and `-infinity` gives zero.
+    // With a non-finite phase, a real part of `+infinity` gives `infinity + NaN i`, and `-infinity` gives zero.
     let finite_phase = block.append_operation(stable_hlo::is_finite(phase, location)?)?.result(0)?.as_ref();
-    let nonfinite_phase = block.append_operation(stable_hlo::not(finite_phase, location)?)?.result(0)?.as_ref();
+    let non_finite_phase = block.append_operation(stable_hlo::not(finite_phase, location)?)?.result(0)?.as_ref();
     let abs_real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
     let infinite_real = ComparisonDirection::Equal.lower_comparison(abs_real, infinity, block, location)?;
     let exceptional = block
-        .append_operation(stable_hlo::and(nonfinite_phase, infinite_real, location)?)?
+        .append_operation(stable_hlo::and(non_finite_phase, infinite_real, location)?)?
         .result(0)?
         .as_ref();
     let limit = block.append_operation(stable_hlo::maximum(real, zero, location)?)?.result(0)?.as_ref();
@@ -848,7 +849,7 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
     let data_type = output_type.data_type();
     if data_type.is_complex() {
         // Subtract a common real shift to control overflow. Factoring the relative phase retains the magnitude and
-        // angle of nearly cancelling terms.
+        // angle of nearly canceling terms.
         let part_type = complex_component_type(output_type);
         let left_real = block.append_operation(stable_hlo::real(left, location)?)?.result(0)?.as_ref();
         let left_imaginary = block.append_operation(stable_hlo::imag(left, location)?)?.result(0)?.as_ref();
@@ -966,7 +967,7 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
             .result(0)?
             .as_ref();
         let minus_half = block.append_operation(stable_hlo::negate(half, location)?)?.result(0)?.as_ref();
-        let cancelling = ComparisonDirection::LessThan.lower_comparison(ratio_real, minus_half, block, location)?;
+        let canceling = ComparisonDirection::LessThan.lower_comparison(ratio_real, minus_half, block, location)?;
 
         // Outside the cancellation arm, `1 + ratio` has real part at least `1/2`. The native `log1p` is accurate here.
         // If the amplitude is at most twice the smallest normal, all quadratic terms underflow in the component type.
@@ -979,10 +980,9 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
             .result(0)?
             .as_ref();
         let regular = block.append_operation(stable_hlo::select(tiny, ratio, native, location)?)?.result(0)?.as_ref();
-        let cancelled =
-            block.append_operation(stable_hlo::log(unit, Accuracy::Default, location)?)?.result(0)?.as_ref();
+        let canceled = block.append_operation(stable_hlo::log(unit, Accuracy::Default, location)?)?.result(0)?.as_ref();
         let correction = block
-            .append_operation(stable_hlo::select(cancelling, cancelled, regular, location)?)?
+            .append_operation(stable_hlo::select(canceling, canceled, regular, location)?)?
             .result(0)?
             .as_ref();
         let correction_real = block.append_operation(stable_hlo::real(correction, location)?)?.result(0)?.as_ref();
@@ -1010,7 +1010,7 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
             .result(0)?
             .as_ref();
         let scaled_sum = block
-            .append_operation(stable_hlo::select(cancelling, unit, ordinary, location)?)?
+            .append_operation(stable_hlo::select(canceling, unit, ordinary, location)?)?
             .result(0)?
             .as_ref();
         let rotated =
@@ -1649,7 +1649,7 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::C128, &[inputs.len()], &values_to_bytes(&inputs));
         let values = input.exp()?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(values.len(), inputs.len());
-        // A subnormal phase can give a finite, nonzero component even after exp(real) overflows.
+        // A subnormal phase can give a finite, non-zero component even after exp(real) overflows.
         assert_eq!(values[0].re, f64::INFINITY);
         assert!((values[0].im / -5.431_174_774_208_59e297 - 1.0).abs() < 2e-15);
         assert_eq!(values[1].re, f64::INFINITY);
@@ -1930,7 +1930,7 @@ mod tests {
         assert_eq!(outputs[5].re.to_bits(), tiny.to_bits());
         assert_eq!(outputs[5].im.to_bits(), (-tiny).to_bits());
 
-        // A near cancellation of 2·re(z) and im(z)² leaves a small, nonzero real part.
+        // A near cancellation of 2·re(z) and im(z)² leaves a small, non-zero real part.
         assert!((outputs[6].re / 4.3873667468111174e-33 - 1.0).abs() < 1e-14, "{}", outputs[6]);
         assert_eq!(outputs[7].re.to_bits(), 0.0f64.to_bits());
         assert_eq!(outputs[7].im.to_bits(), (-tiny).to_bits());

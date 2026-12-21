@@ -270,8 +270,8 @@ impl<LearningRate: Schedule> Prodigy<LearningRate> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_learning_rate_estimate` is nonpositive or
-    /// nonfinite. Initialization and updates require a normal value in the shared statistic data type because the
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_learning_rate_estimate` is non-positive or
+    /// non-finite. Initialization and updates require a normal value in the shared statistic data type because the
     /// optimizer divides by this estimate and some backends flush subnormal values to zero.
     #[inline]
     pub fn with_initial_learning_rate_estimate(

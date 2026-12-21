@@ -876,6 +876,7 @@ pub fn dot_general<
 ///     in either configuration.
 ///   - `block_scaling_config`: Scale and optional zero-point operands for each dot input.
 ///   - `sparsity_config`: Structured sparsity parameters and metadata operands for each dot input.
+#[allow(clippy::too_many_arguments)]
 pub fn dot_general_with_extensions<
     'lhs,
     'rhs,

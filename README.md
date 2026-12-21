@@ -12,14 +12,24 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft"><img src="https://img.shields.io/crates/v/ryft.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft"><img src="https://docs.rs/ryft/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 Ryft is a Rust framework for numerical computing and machine learning. Like [JAX][jax], it lets you compose automatic
 differentiation, batching, and just-in-time compilation. **You can trace a generic Rust function and compile it for a
 CPU, GPU, TPU, etc. without needing a Python runtime.** Trait bounds tell the Rust compiler which array operations the
 function needs. Derive [`Parameterized`][macros-parameters] on a layer with `weight` and `bias` fields, and you can read
 its gradients as `gradients.weight` and `gradients.bias`.
 
-[Example](#example) · [Overview](#what-you-can-do-with-ryft) · [Feature Flags](#feature-flags) ·
-[Extending Ryft](#extending-ryft) · [Further Examples](#further-examples) · [Why "Ryft"?](#why-ryft)
+[Guide][guide] · [API Reference][api-reference] · [Example](#example) · [Overview](#what-you-can-do-with-ryft) ·
+[Feature Flags](#feature-flags) · [Extending Ryft](#extending-ryft) · [Further Examples](#further-examples) ·
+[Why "Ryft"?](#why-ryft)
 
 ## Example
 
@@ -236,13 +246,14 @@ The name comes from **Rust + Lift**. Tracing “lifts” a computation into a pr
 differentiation and just-in-time compilation. That suggested **`rift`**. Since the name was already taken, I chose
 **`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
 
+[api-reference]: https://docs.rs/ryft
 [checkpoint-recovery]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/recovery.rs
 [checkpoint-timing]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/timing.rs
 [core-batched-tracing]: https://docs.rs/crate/ryft/latest/source/examples/core/batched_tracing.rs
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
-[guide]: https://github.com/eaplatanios/ryft/blob/main/docs/src/SUMMARY.md
+[guide]: https://platanios.ai/ryft/
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [jax]: https://docs.jax.dev/en/latest/
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
@@ -298,7 +309,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 </sub>
 
-#### Acknowledgements
+#### Acknowledgments
 
 <sup>
 Thanks to <a href="https://runs-on.com/">RunsOn</a> for providing our GitHub Actions runners infrastructure.

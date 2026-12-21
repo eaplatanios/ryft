@@ -374,7 +374,7 @@ impl GpuCustomCallTypedHandler {
     ///   - `record`: Optional handler for command-buffer recording. Registration fails if the plugin does not
     ///     support recording handlers.
     ///   - `traits`: Behavioral [`FfiHandlerTraits`] advertised during registration. Registration fails if the plugin
-    ///     cannot honor nonempty traits.
+    ///     cannot honor non-empty traits.
     pub fn new(
         instantiate: Option<FfiHandler>,
         prepare: Option<FfiHandler>,

@@ -1472,7 +1472,7 @@ mod tests {
     #[test]
     fn test_dynamic_reshape_operation_lower_possibly_empty_extent_pullbacks() -> Result<(), Error> {
         // Expanding and flattening an input whose row extent may be empty reshape it to output extents read from that
-        // input. Each graph replays at empty and nonempty extents through both the primal and its pullback.
+        // input. Each graph replays at empty and non-empty extents through both the primal and its pullback.
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(0, Some(6))?));
         let input_types = vec![
             Type::from(ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)]))),

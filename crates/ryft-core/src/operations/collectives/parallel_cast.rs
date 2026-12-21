@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn test_parallel_cast_type_inference_preserves_unrelated_state() {
-        // The selected axis changes state while nontrivial placement, storage metadata, and all other states survive.
+        // The selected axis changes state while non-trivial placement, storage metadata, and all other states survive.
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
             MeshAxis::new("varying", 2, MeshAxisType::Manual).unwrap(),
@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_cast_parallel_cast_array_ir_rejects_nonarrays() {
+    fn test_parallel_cast_parallel_cast_array_ir_rejects_non_arrays() {
         let dimension = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(2).unwrap());
         assert_eq!(
             dimension.parallel_cast("m", ParallelCastTarget::Reduced),

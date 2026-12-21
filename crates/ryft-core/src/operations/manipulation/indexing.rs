@@ -592,7 +592,7 @@ impl<
             .any(|&axis| input_type.dimension(axis).value() == Some(0));
 
         let gathered = if empty_indexed_axis {
-            // The input and indices are aligned like the inputs of the gather that a nonempty selection binds,
+            // The input and indices are aligned like the inputs of the gather that a non-empty selection binds,
             // so that the result type takes their combined manual variation.
             let inputs = ManualVariationAlignment::align_manual_variation(&[self.input.clone(), plan.indices.clone()])?;
             let mut validation_shape = input_type.shape().dimensions().to_vec();
@@ -612,7 +612,7 @@ impl<
             if plan.output_shape.iter().all(|&extent| extent != 0) && !matches!(options.mode(), GatherMode::Fill { .. })
             {
                 return Err(TypeError::invalid(
-                    "cannot index a nonempty selection from an empty axis without fill mode",
+                    "cannot index a non-empty selection from an empty axis without fill mode",
                 )
                 .into());
             }
@@ -2380,7 +2380,7 @@ mod tests {
         assert!(matches!(
             empty.at(&index![0]).get(&clip),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "cannot index a nonempty selection from an empty axis without fill mode",
+                if message == "cannot index a non-empty selection from an empty axis without fill mode",
         ));
     }
 
@@ -2396,7 +2396,7 @@ mod tests {
         ));
 
         // Selector lists are validated as a whole: one ellipsis at most, no more consumed axes than the rank, and a
-        // nonzero slice step.
+        // non-zero slice step.
         assert!(matches!(
             input.at(&index![..., ...]).get(&GatherOptions::new()),
             Err(ProgramError::Type(TypeError::Invalid { message }))

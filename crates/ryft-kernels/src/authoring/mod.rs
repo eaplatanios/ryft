@@ -664,7 +664,7 @@ impl KernelCallOperation {
                 .enumerate()
                 .map(|(index, axis)| {
                     // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's own
-                    // upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
+                    // upper bound is exclusive too. Even an empty axis needs a non-empty type to trace the body.
                     let maximum =
                         match axis.extent() {
                             Dimension::Static(extent) => *extent,

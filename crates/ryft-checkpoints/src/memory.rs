@@ -58,20 +58,17 @@ impl MemoryLimits {
     }
 
     /// Limits temporary buffers used for reading arrays, including conversion and uploads to a device.
-    #[inline]
     pub fn with_read_bytes(self, bytes: usize) -> Self {
         Self { limits: [bytes, self.write_bytes(), self.transfer_bytes()], pool: Arc::default(), ..self }
     }
 
     /// Limits temporary buffers used for writing arrays, including downloads and multipart uploads to storage.
     /// A finite limit admits one writer at a time so it has space for both its output and the next input chunk.
-    #[inline]
     pub fn with_write_bytes(self, bytes: usize) -> Self {
         Self { limits: [self.read_bytes(), bytes, self.transfer_bytes()], pool: Arc::default(), ..self }
     }
 
     /// Limits temporary host buffers for both directions of device transfer together.
-    #[inline]
     pub fn with_transfer_bytes(self, bytes: usize) -> Self {
         Self { limits: [self.read_bytes(), self.write_bytes(), bytes], pool: Arc::default(), ..self }
     }
@@ -83,7 +80,6 @@ impl MemoryLimits {
     ///
     /// The pool tracks reservations even without a statistics reporter. Whole buffers that cannot be split still
     /// use the fixed limits. Leave this disabled for reproducible chunk sizing.
-    #[inline]
     pub fn with_adaptive_transfers(self, adaptive_transfers: bool) -> Self {
         Self { adaptive_transfers, pool: Arc::default(), ..self }
     }

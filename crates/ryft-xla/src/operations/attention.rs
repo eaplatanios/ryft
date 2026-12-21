@@ -1108,7 +1108,7 @@ impl CudnnFmhaEligibility {
     ) -> Result<Self, Error> {
         // The right radius of a configuration with causal masking is always zero.
         if configuration.local_window().is_some_and(|(_, right)| right != 0) {
-            return Ok(Self::Ineligible("a nonzero right local-window radius requires causal masking"));
+            return Ok(Self::Ineligible("a non-zero right local-window radius requires causal masking"));
         }
 
         if target_platform != Some("cuda") {
@@ -1577,7 +1577,7 @@ mod tests {
         assert!(matches!(
             lower(&program, Some("cuda")),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                if reason == "the fused attention implementation is unavailable because a nonzero right local-window \
+                if reason == "the fused attention implementation is unavailable because a non-zero right local-window \
                               radius requires causal masking",
         ));
     }

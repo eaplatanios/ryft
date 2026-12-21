@@ -213,7 +213,6 @@ impl ZarrFormat {
     /// [preferred split axes](Self::with_preferred_split_axes), the target is a hard limit. Empty arrays have no
     /// chunks. [`None`] removes the target and restores the [default chunk layout](self#chunks) for arrays without
     /// an explicit shape.
-    #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: Option<u64>) -> Self {
         self.chunk_byte_size = chunk_byte_size;
         self
@@ -223,7 +222,6 @@ impl ZarrFormat {
     /// example `"$.weights"`. Supply one positive extent per dimension or `[]` for a scalar. The writer pads partial
     /// chunks at the array edges and checks the [byte target](Self::with_chunk_byte_size) before writing any data. An
     /// explicit shape takes precedence over [preferred split axes](Self::with_preferred_split_axes).
-    #[inline]
     pub fn with_chunk_shape(mut self, name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
         self.arrays.entry(name.into()).or_default().chunk_shape = Some(shape.into());
         self
@@ -232,7 +230,6 @@ impl ZarrFormat {
     /// Packs chunks of `name` into indexed Zarr shards of `shape` elements. Each extent must be a positive multiple of
     /// the corresponding [chunk extent](Self::with_chunk_shape). For example, chunks of `[2, 4]` and shards of `[8, 8]`
     /// put up to eight chunks in each object. Storage shards are independent of how devices partition the array.
-    #[inline]
     pub fn with_shard_shape(mut self, name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
         self.arrays.entry(name.into()).or_default().shard_shape = Some(shape.into());
         self
@@ -244,7 +241,6 @@ impl ZarrFormat {
     ///
     /// Each axis must be in range and appear only once. Without a target the writer keeps the default grid. An
     /// [explicit chunk shape](Self::with_chunk_shape) overrides this setting.
-    #[inline]
     pub fn with_preferred_split_axes(mut self, name: impl Into<String>, axes: impl Into<Vec<usize>>) -> Self {
         self.arrays.entry(name.into()).or_default().preferred_split_axes = Some(axes.into());
         self
@@ -254,7 +250,6 @@ impl ZarrFormat {
     /// through `22`, with `0` selecting the library default. A reader must decode the entire chunk even for a short
     /// range, so use the [chunk shape](Self::with_chunk_shape) to bound the size of each decode.
     #[cfg(feature = "zstd")]
-    #[inline]
     pub fn with_zstd(mut self, level: i32) -> Self {
         self.zstd_level = Some(level);
         self
@@ -263,7 +258,6 @@ impl ZarrFormat {
     /// Limits the number of threads that [`ArrayFormat::write`] can use, including the caller. Set this to one to write
     /// every file on the calling thread. Zero also selects one. A single array, a finite write budget, compression,
     /// indexed shards, splits along inner axes or a chunk larger than its array all select the calling thread.
-    #[inline]
     pub fn with_write_concurrency(mut self, write_concurrency: usize) -> Self {
         self.write_concurrency = write_concurrency.max(1);
         self

@@ -922,7 +922,7 @@ impl<T: Type> ReplayTypeIdentities<T> {
         for (source, target) in output_renaming.replacements() {
             if source != target && definitions.contains(source) {
                 // An unchanged definition adds no type-identity replacement. A later read of that same source
-                // dimension may refine its bounds and establish the first nontrivial replacement.
+                // dimension may refine its bounds and establish the first non-trivial replacement.
                 renaming.insert(source.clone(), target.clone())?;
             }
         }

@@ -164,7 +164,7 @@ pub enum BlockScaleRule {
     /// scale of a block for the target element `t` is `max_abs(block) · (e · (1 / t))` clamped to `448` and rounded to
     /// `f8e4m3fn`, and its values are multiplied by `1 / (scale · d)`. Every quotient is a division at the input
     /// precision that saturates at its largest finite value. A group of zeros thus has a zero global scale and finite
-    /// factors, and a block whose scale rounds to zero dequantizes to zero, because its nonzero values saturate to the
+    /// factors, and a block whose scale rounds to zero dequantizes to zero, because its non-zero values saturate to the
     /// largest finite element. The reconstruction error of a value `x` with the element `q` is `|(q · scale) · g - x|`,
     /// and the errors of a block are summed in adjacent pairs (i.e., as a balanced binary tree in row-major order).
     /// Inputs must be finite. A group with an infinite or NaN value gets a non-finite global scale, NaN block scales,
@@ -1093,7 +1093,7 @@ where
 /// # Parameters
 ///
 ///   - `numerator`: Positive numerator, which is exact at the computation type.
-///   - `value`: Nonnegative value whose element type is the computation type.
+///   - `value`: Non-negative value whose element type is the computation type.
 ///   - `fill`: Function that fills scalars and values with the shape of `value`.
 fn divide<V, F>(numerator: f64, value: &V, fill: &F) -> Result<V, ProgramError>
 where

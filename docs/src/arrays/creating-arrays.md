@@ -162,10 +162,10 @@ The 4-bit, 6-bit and 8-bit floating-point types have no place in the promotion t
 the `F32` values fails with a typed error, and the program prints its message, which ends with
 ``cannot promote types `f32` and `f8e4m3fn` to a common type``.
 
-XLA reports the same failure as `` `add` input types are not broadcast-compatible ``. Here both shapes are `[5]`. If the
-shapes already agree, check the element data types. The last step converts the 8-bit values explicitly to `F32` and then
-adds them to the original values. Both backends give `[5.0, -5.45, 0.2015625, 513.0, NaN]`. Conversion cannot recover
-the 70000 that overflowed to NaN.
+On XLA the message starts with `` `add` input types are not broadcast-compatible `` and names the same two types in the
+other order. Here both shapes are `[5]`, so the element data types are what does not match. The last step converts the
+8-bit values explicitly to `F32` and then adds them to the original values. Both backends give
+`[5.0, -5.45, 0.2015625, 513.0, NaN]`. Conversion cannot recover the 70000 that overflowed to NaN.
 
 ## Further Examples
 

@@ -29,6 +29,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
+use std::mem::swap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -901,14 +902,14 @@ pub const DOT_OPERATION_NAME: &str = "dot";
 /// representation.
 ///
 /// Each forward mode tangent term is staged as an ordinary dot that preserves the primal dimension numbers,
-/// accumulation type, and requested output sharding without introducing captures. The adjoint contraction emits the
-/// linear input's axes in dot order, so transposition requests the cotangent dual of the linear input's sharding in
-/// that order and then restores the original axis order and placement with the inverse permutation. A structural zero
-/// output cotangent remains structural zero. Tangent terms and adjoint contractions keep the primal [`DotPrecision`]
-/// whenever it supports their input element types, and they otherwise use the default precision. An algorithm stops
-/// applying only when a derivative contraction computes with other types than the primal (e.g., an `Any_F8` preset
-/// whose adjoint contracts an `f32` cotangent), whereas JAX passes the algorithm on unchanged and fails to compile
-/// such derivatives.
+/// accumulation type, and requested output sharding without introducing captures. For matrix products with default
+/// precision, transposition exchanges the adjoint inputs when doing so produces the linear input's axes in order.
+/// It requests the cotangent dual of the linear input's sharding in the adjoint's axis order and restores the original
+/// axis order and placement with the inverse permutation if needed. A structural zero output cotangent remains
+/// structural zero. Tangent terms and adjoint contractions keep the primal [`DotPrecision`] whenever it supports
+/// their input element types, and they otherwise use the default precision. An algorithm stops applying only when
+/// a derivative contraction computes with other types than the primal (e.g., an `Any_F8` preset whose adjoint
+/// contracts an `f32` cotangent), whereas JAX passes the algorithm on unchanged and fails to compile such derivatives.
 ///
 /// Batching lifts the dimension numbers past the mapped axes and stages one contraction over the inputs as they are.
 /// The mapped axes of two mapped inputs become a new leading batching pair. When only one input is mapped, its mapped
@@ -1244,16 +1245,13 @@ impl_differentiable_operation! {
                 known_value.convert_element_type(output_cotangent.r#type().data_type())?
             };
 
-            // The adjoint contraction emits its axes in dot order, which may differ from the linear input's order.
-            // Request placement in that intermediate order, then restore both the shape and the placement with the
-            // inverse permutation.
             let left_rank = inputs[0].r#type().rank();
             let right_rank = inputs[1].r#type().rank();
             let primal_dimensions = operation.dimensions();
-            let (dimensions, output_axes) = if linear_index == 0 {
+            let batching_count = primal_dimensions.lhs_batching_dimensions.len();
+            let (mut dimensions, mut output_axes, mut adjoint_inputs) = if linear_index == 0 {
                 // Contract the output cotangent with the known right-hand side. The adjoint emits batching axes,
                 // left-hand side result axes, and contracting axes sorted by their paired right-hand side axes.
-                let batching_count = primal_dimensions.rhs_batching_dimensions.len();
                 let lhs_result_dimensions = primal_dimensions.lhs_result_dimensions(left_rank);
                 let rhs_result_dimensions = primal_dimensions.rhs_result_dimensions(right_rank);
                 let cotangent_rhs_result_start = batching_count + lhs_result_dimensions.len();
@@ -1277,11 +1275,10 @@ impl_differentiable_operation! {
                     .chain(lhs_result_dimensions)
                     .chain(contracting_pairs.into_iter().map(|(lhs_axis, _)| lhs_axis))
                     .collect::<Vec<_>>();
-                (dimensions, output_axes)
+                (dimensions, output_axes, [output_cotangent.clone(), known_value])
             } else {
                 // Contract the known left-hand side with the output cotangent. The adjoint emits batching axes,
                 // contracting axes sorted by their paired left-hand side axes, and right-hand side result axes.
-                let batching_count = primal_dimensions.lhs_batching_dimensions.len();
                 let lhs_result_dimensions = primal_dimensions.lhs_result_dimensions(left_rank);
                 let cotangent_lhs_result_count = lhs_result_dimensions.len();
                 let dimensions = DotDimensionNumbers::new(
@@ -1304,23 +1301,33 @@ impl_differentiable_operation! {
                     .chain(contracting_pairs.into_iter().map(|(rhs_axis, _)| rhs_axis))
                     .chain(primal_dimensions.rhs_result_dimensions(right_rank))
                     .collect::<Vec<_>>();
-                (dimensions, output_axes)
+                (dimensions, output_axes, [known_value, output_cotangent.clone()])
             };
 
+            // Exchanging the inputs of a matrix product swaps its two result axes. Do so when it eliminates the
+            // transpose entirely. An explicit precision can assign different roles to the two inputs.
+            if operation.precision().is_default()
+                && left_rank == batching_count + 2
+                && right_rank == batching_count + 2
+                && primal_dimensions.lhs_contracting_dimensions.len() == 1
+                && output_axes.iter().copied().eq((0..batching_count).chain([batching_count + 1, batching_count]))
+            {
+                adjoint_inputs.swap(0, 1);
+                swap(&mut dimensions.lhs_contracting_dimensions, &mut dimensions.rhs_contracting_dimensions);
+                swap(&mut dimensions.lhs_batching_dimensions, &mut dimensions.rhs_batching_dimensions);
+                output_axes.swap(batching_count, batching_count + 1);
+            }
+
+            // Request placement in the adjoint's axis order so the inverse permutation restores both the shape
+            // and the placement of the linear input.
             let linear_cotangent_type = inputs[linear_index].r#type().cotangent()?;
             let adjoint_output_sharding = linear_cotangent_type
                 .sharding()
                 .map(|sharding| sharding.transpose(output_axes.clone()))
                 .transpose()?;
-            let adjoint_inputs = if linear_index == 0 {
-                [output_cotangent.clone(), known_value]
-            } else {
-                [known_value, output_cotangent.clone()]
-            };
 
-            // The output cotangent takes the place of the linear input, so the known input keeps its side and its
-            // requested precision. Both adjoint inputs have the cotangent element type of the output, which an
-            // algorithm for the primal input types need not support.
+            // Both adjoint inputs have the cotangent element type of the output, which an algorithm for the primal
+            // input types need not support.
             let adjoint_precision = operation.derivative_precision(
                 adjoint_inputs[0].r#type().data_type(),
                 adjoint_inputs[1].r#type().data_type(),
@@ -1887,7 +1894,7 @@ pub const RAGGED_DOT_OPERATION_NAME: &str = "ragged_dot";
 /// Grouped expansion modes require an element type that can represent zero. In particular, they reject `f8e8m0fnu`.
 /// Refer to [`RaggedDotDimensionNumbers`] for the dimension number contract.
 ///
-/// The operation is linear in either data input separately, while the group sizes are nondifferentiable metadata.
+/// The operation is linear in either data input separately, while the group sizes are non-differentiable metadata.
 /// For `y = ragged_dot(a, b, g)` with group sizes `g`, forward mode differentiation therefore computes
 /// `ẏ = ragged_dot(ȧ, b, g) + ragged_dot(a, ḃ, g)`. Transposition is defined only in non-contracting mode, and it
 /// computes `ā` or `b̄` from the output cotangent `ȳ` with another ragged dot followed by the inverse permutation of
@@ -3057,7 +3064,16 @@ pub(crate) fn infer_dot_output_type(
         let reduced_axes = merged_axes(Sharding::reduced_axes);
         let varying_manual_axes = merged_axes(Sharding::varying_manual_axes);
         let sharding = Sharding::new(mesh.clone(), placement)
-            .and_then(|output| output.with_reduced_axes(reduced_axes))
+            .and_then(|output| {
+                // A reduced input is the same on every device along its reduced axes, and so is the output, unless the
+                // other input splits an output dimension along such an axis (e.g., samples split along the axis over
+                // which the weights are reduced). The output then differs along that axis and is not reduced over it.
+                // The adjoint of the reduced input still produces its unreduced cotangent, because the transposition
+                // rule requests that output sharding explicitly and contracts over the dimension that the axis splits.
+                let reduced_axes =
+                    reduced_axes.into_iter().filter(|axis_name| !output.splits_along(axis_name)).collect::<Vec<_>>();
+                output.with_reduced_axes(reduced_axes)
+            })
             .and_then(|output| output.with_varying_manual_axes(varying_manual_axes))
             .map_err(|error| {
                 TypeError::invalid(format!("`{operation_name}` output sharding construction failed: {error}"))
@@ -4900,6 +4916,39 @@ mod tests {
                             )
                             .unwrap(),
                     ],
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_dot_type_inference_reduced_input_and_split_output() {
+        let mesh = test_mesh();
+        let samples =
+            sharded_array(&mesh, &[4, 8], vec![ShardingDimension::sharded(["m"]), ShardingDimension::Replicated]);
+        let weights = plain_array(&[8, 16])
+            .with_sharding(
+                Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::Replicated])
+                    .unwrap()
+                    .with_reduced_axes(["m", "k"])
+                    .unwrap(),
+            )
+            .unwrap();
+        check_operation_type_inference!(
+            operation = DotOperation::matmul(),
+            cases = [
+                // The samples split the output along `m`, so the output is reduced only over `k`, the reduced axis
+                // that splits none of its dimensions.
+                {
+                    input_types = [samples, weights],
+                    output_types = [plain_array(&[4, 16])
+                        .with_sharding(
+                            Sharding::new(mesh, vec![ShardingDimension::sharded(["m"]), ShardingDimension::Replicated])
+                                .unwrap()
+                                .with_reduced_axes(["k"])
+                                .unwrap(),
+                        )
+                        .unwrap()],
                 },
             ],
         );
@@ -6851,26 +6900,28 @@ mod tests {
 
     #[test]
     fn test_dot_transposition_precision() {
-        // The output cotangent takes the place of the linear input, so the adjoint keeps the per-input precisions with
-        // the known left-hand side on its original side.
+        // Keep the known input on the left to preserve its precision even when exchanging the inputs would avoid
+        // transposing the result.
         let left = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         check_operation_transposition!(
             @exact,
-            operation = DotOperation::matmul().with_precision((DotInputPrecision::High, DotInputPrecision::Default)),
+            operation = DotOperation::new(DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]))
+                .with_precision((DotInputPrecision::High, DotInputPrecision::Default)),
             cases = [{
                 inputs = [
                     (@known, left),
-                    (@linear(type = ArrayType::new_static(DataType::F64, [3, 2]))),
+                    (@linear(type = ArrayType::new_static(DataType::F64, [2, 3]))),
                 ],
                 output_cotangents = [Array::matrix(2, 2, vec![1.0, -2.0, 0.5, 3.0]).unwrap()],
-                input_cotangents = [Array::matrix(3, 2, vec![3.0, 10.0, 4.5, 11.0, 6.0, 12.0]).unwrap()],
+                input_cotangents = [Array::matrix(2, 3, vec![3.0, 4.5, 6.0, 10.0, 11.0, 12.0]).unwrap()],
                 pullback = indoc! {"
                     lambda %0:f64[2, 2], %1:f64[2, 3] .
                     let %2:f64[3, 2] = dot [
                         dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                         precision=(lhs=high, rhs=default),
                     ] %1 %0
-                    in (%2)
+                        %3:f64[2, 3] = transpose [permutation=[1, 0]] %2
+                    in (%3)
                 "},
             }],
         );
@@ -7097,9 +7148,9 @@ mod tests {
 
     #[test]
     fn test_dot_transposition_restores_input_axis_order() {
+        // Equal extents conceal the wrong permutation in type checks, so pin the element order too.
         let right = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         let seed = Array::matrix(2, 3, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
-        // Equal extents conceal the wrong permutation in type checks, so pin the element order too.
         check_operation_transposition!(
             @exact,
             operation = DotOperation::new(DotDimensionNumbers::new(vec![0], vec![0], vec![], vec![])),
@@ -7107,21 +7158,38 @@ mod tests {
                 inputs = [(@linear(type = ArrayType::new_static(DataType::F64, [2, 2]))), (@known, right)],
                 output_cotangents = [seed],
                 input_cotangents = [Array::matrix(2, 2, vec![1.0, 2.0, 4.0, 5.0]).unwrap()],
+                pullback = indoc! {"
+                    lambda %0:f64[2, 3], %1:f64[2, 3] .
+                    let %2:f64[2, 2] = dot [
+                        dimensions=(lhs_contracting=[1], rhs_contracting=[1], lhs_batching=[], rhs_batching=[]),
+                    ] %1 %0
+                    in (%2)
+                "},
             }],
         );
 
+        // The known input has a different batch axis, so both the batching and contracting axes must change sides.
+        let left = Array::from_elements::<f32>(plain_array(&[3, 2, 1]), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let seed = Array::from_elements::<f32>(
+            plain_array(&[2, 3, 2]),
+            &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let expected = Array::from_elements::<f32>(plain_array(&[2, 2, 1]), &[1.0, 3.0, 6.0, 2.0]).unwrap();
         check_operation_transposition!(
             @exact,
-            operation = DotOperation::new(DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![])),
+            operation = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![2], vec![1], vec![0])),
             cases = [{
-                inputs = [
-                    (@known, Array::matrix(3, 2, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap()),
-                    (@linear(type = ArrayType::new_static(DataType::F64, [4, 2]))),
-                ],
-                output_cotangents = [Array::matrix(
-                    3, 4, vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                ).unwrap()],
-                input_cotangents = [Array::matrix(4, 2, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0]).unwrap()],
+                inputs = [(@known, left), (@linear(type = plain_array(&[2, 2, 1])))],
+                output_cotangents = [seed],
+                input_cotangents = [expected],
+                pullback = indoc! {"
+                    lambda %0:f32[2, 3, 2], %1:f32[3, 2, 1] .
+                    let %2:f32[2, 2, 1] = dot [
+                        dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[0], rhs_batching=[1]),
+                    ] %0 %1
+                    in (%2)
+                "},
             }],
         );
     }

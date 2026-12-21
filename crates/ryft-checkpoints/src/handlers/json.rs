@@ -71,7 +71,6 @@ impl CheckpointableHandler for JsonHandler {
 }
 
 impl<T: ?Sized + Serialize> CheckpointableSaver<T> for JsonHandler {
-    #[inline]
     fn save(
         &self,
         directory: &CheckpointPath,
@@ -89,7 +88,6 @@ impl<T: ?Sized + Serialize> CheckpointableSaver<T> for JsonHandler {
 impl CheckpointableLoader<()> for JsonHandler {
     type Output = serde_json::Value;
 
-    #[inline]
     fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
         let () = input;
         self.load(directory, PhantomData)
@@ -99,7 +97,6 @@ impl CheckpointableLoader<()> for JsonHandler {
 impl<T: DeserializeOwned> CheckpointableLoader<PhantomData<T>> for JsonHandler {
     type Output = T;
 
-    #[inline]
     fn load(&self, directory: &CheckpointPath, input: PhantomData<T>) -> Result<T, CheckpointError> {
         let _ = input;
         let path = directory.join(&self.filename);

@@ -2436,7 +2436,7 @@ where
             let scan_input_count = body.input_ids().len() - 1;
 
             // Known loop-invariant residuals may be interleaved with the linear carries of a partitioned scan.
-            // Unknown inputs are linear. Promote a changing known, non-reference carry with a nonzero cotangent space
+            // Unknown inputs are linear. Promote a changing known, non-reference carry with a non-zero cotangent space
             // to internal linear state; its known initializer must still receive no cotangent. A changing known
             // zero-space carry cannot be promoted: its per-iteration values must arrive as stacked residuals. A known
             // reference carry is loop state that passes through by the validated contract (the body returns it as its
@@ -3145,7 +3145,7 @@ impl<V: Value> Default for ScanOptions<V> {
 /// The body is traced, not called once per runtime iteration. It may be retraced while carry manual variation reaches
 /// a fixed point, so it must describe the same computation on every call. Entry variation is applied before the loop,
 /// including when the iteration count is zero, and its transpose preserves the corresponding reductions.
-/// Nonconstant values used by the body must be passed through its inputs; constants may be closed over.
+/// Non-constant values used by the body must be passed through its inputs; constants may be closed over.
 pub trait Scan: Context {
     /// Traces `body` and binds one [`ScanOperation`] in this context, returning its final carry
     /// and structured stacked outputs.
@@ -3160,7 +3160,7 @@ pub trait Scan: Context {
     /// # Errors
     ///
     /// Returns errors for invalid counts, signatures, carry structure/static-field changes, reference identities,
-    /// incompatible metadata, or nonconvergent manual variation, and errors from tracing, alignment, or binding.
+    /// incompatible metadata, or non-convergent manual variation, and errors from tracing, alignment, or binding.
     fn scan<
         Carry: Parameterized<Self::Value, Family: ParameterizedFamily<Tracer<NestedTracingContext<Self>>>>,
         Input: Parameterized<Self::Value, Family: ParameterizedFamily<Tracer<NestedTracingContext<Self>>>>,
@@ -4829,7 +4829,7 @@ fn reconstruct_partitioned_scan<
                 })
                 .collect::<Vec<_>>();
 
-            // Build the unknown body in boundary order: index, nonconstant invariants, unknown original inputs, then
+            // Build the unknown body in boundary order: index, non-constant invariants, unknown original inputs, then
             // residual slices. Constant invariants are embedded; other invariants pass through as additional carries.
             let (unknown_body, unknown_carry_count) = {
                 let mut builder = ProgramBuilder::<V, O>::new();
@@ -17568,7 +17568,7 @@ mod tests {
             )),
         );
 
-        // Finite differences independently check the derivatives through every slice of the nonlinear recurrence.
+        // Finite differences independently check the derivatives through every slice of the non-linear recurrence.
         check_gradient!(
             |values| {
                 let initial = values.domain().lift(Array::scalar(1f64).unwrap())?;
@@ -21900,8 +21900,8 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_transposition_of_nonlinear_reference_bodies() {
-        // Reverse mode transposes scans whose bodies read or update a stacked reference nonlinearly, both when the
+    fn test_scan_transposition_of_non_linear_reference_bodies() {
+        // Reverse mode transposes scans whose bodies read or update a stacked reference non-linearly, both when the
         // reference is a differentiated input and when the function captures it without differentiating it. Each body
         // reads `stack[index]` and multiplies the carry by it, optionally after accumulating the carry into that row.
         /// Builds a scan body that multiplies its carry by a reference row, optionally updating that row first.

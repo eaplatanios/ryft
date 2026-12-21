@@ -5609,7 +5609,7 @@ mod tests {
         let target_sharding = Sharding::replicated(target_mesh.logical_mesh().clone(), 1);
 
         // This process only receives. Every target is local, so there is no remote target to blame for the
-        // missing extension. Preserve that error instead of searching for a nonexistent remote target and
+        // missing extension. Preserve that error instead of searching for a non-existent remote target and
         // panicking.
         assert!(matches!(
             source.to_placement(&session, Placement::new(target_mesh, target_sharding).unwrap()),
@@ -11863,7 +11863,7 @@ mod tests {
             let r#type = ArrayType::new_static(DataType::U8, [2]);
             let host = || CoreArray::new(r#type.clone(), vec![rank as u8; 2]).unwrap();
 
-            // CPU rejects the unsupported layout on the owner and nonowner before either can submit a cross-host leaf.
+            // CPU rejects the unsupported layout on the owner and non-owner before either can submit a cross-host leaf.
             let committed = unchecked.place(host(), PlacementOptions::to(devices[0])).unwrap();
             assert_eq!(committed.addressable_shards().count(), usize::from(rank == 0));
             let layouts = [

@@ -95,7 +95,7 @@ impl<P: Parameter, S: Parameterized<P>> ScaleByLbfgsState<P, S> {
 ///
 /// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and `δuₖ
 /// = uₖ − uₖ₋₁`. A usable pair replaces the oldest one in [`ScaleByLbfgsState`] and receives weight `ρₖ = 1 / ⟨δuₖ,
-/// δwₖ⟩`. Unusable pairs, including those with nonpositive curvature, leave the history intact. The first step stores
+/// δwₖ⟩`. Unusable pairs, including those with non-positive curvature, leave the history intact. The first step stores
 /// no pair because it has no previous inputs. Both samples round to history precision before subtraction, even when the
 /// incoming gradient has higher precision.
 ///

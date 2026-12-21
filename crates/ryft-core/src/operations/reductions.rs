@@ -30,7 +30,7 @@
 //! Floating-point and complex sums and means are linear: their transposes broadcast the cotangent over the reduced
 //! axes, dividing it by the number of reduced elements for means. Extrema route the tangent through selected elements,
 //! splitting it evenly between ties. Products use the product rule without dividing by input elements, including at
-//! zeros. Products, extrema, and logarithmic sums are differentiable but nonlinear. Products and logarithmic sums
+//! zeros. Products, extrema, and logarithmic sums are differentiable but non-linear. Products and logarithmic sums
 //! currently require statically shaped inputs for differentiation. Boolean reductions are not differentiable, and
 //! index reductions produce integers whose tangents are structural zeros.
 //!
@@ -3955,7 +3955,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_transposition_nonlinear_kinds() {
+    fn test_reduce_transposition_non_linear_kinds() {
         // Only the additive reductions are linear. Every other kind is differentiated through the linear operations
         // staged by its JVP instead, and so direct transposition rejects it.
         for kind in [
@@ -5061,7 +5061,7 @@ mod tests {
 
     #[test]
     fn test_argmax_differentiation() {
-        // The integer indices have a structural-zero tangent even when the input tangent is nonzero.
+        // The integer indices have a structural-zero tangent even when the input tangent is non-zero.
         let outputs = ArgMaxOperation::new(0, DataType::I32)
             .jvp(
                 &DifferentiationContext::fused(EagerContext::<Array, ArrayOperation<Array>>::new()),
@@ -5266,7 +5266,7 @@ mod tests {
 
     #[test]
     fn test_argmin_differentiation() {
-        // The integer indices have a structural-zero tangent even when the input tangent is nonzero.
+        // The integer indices have a structural-zero tangent even when the input tangent is non-zero.
         let outputs = ArgMinOperation::new(0, DataType::I32)
             .jvp(
                 &DifferentiationContext::fused(EagerContext::<Array, ArrayOperation<Array>>::new()),

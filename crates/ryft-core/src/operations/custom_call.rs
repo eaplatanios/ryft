@@ -1477,7 +1477,7 @@ impl_differentiable_operation! {
                 .collect()
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 impl MemberOperation<ArrayIrType> for CustomCallOperation {
@@ -5554,7 +5554,7 @@ mod tests {
 
     #[test]
     fn test_custom_call_transposition_array_ir() {
-        // Transposition of the mixed carrier routes through the array IR dispatch to the projected nonlinear rule.
+        // Transposition of the mixed carrier routes through the array IR dispatch to the projected non-linear rule.
         check_operation_transposition!(
             @rejected,
             backend = (ArrayIrValue<Array>, ArrayIrOperation<Array>),

@@ -962,7 +962,7 @@ where
     ///
     /// Higher-order differentiation differentiates the backward program's ordinary operations, because the pullback
     /// replays that program inline. Both forward and reverse mode apply to a pullback, with respect to the primal
-    /// inputs (through the saved residuals) and to the cotangent seeds, even when the backward program is nonlinear in
+    /// inputs (through the saved residuals) and to the cotangent seeds, even when the backward program is non-linear in
     /// its seeds. This includes reverse over reverse and forward over reverse differentiation, but it does not supply a
     /// forward rule for a nested reverse-only call encountered along either path. Transposing a pullback again requires
     /// the backward program to be linear in its seeds and is rejected otherwise.
@@ -4313,7 +4313,7 @@ mod tests {
 
     #[test]
     fn test_composite_with_vjp_effectful_backward_destinations() {
-        // This is one custom backward closure with an observable reference effect and an intentionally nonlinear
+        // This is one custom backward closure with an observable reference effect and an intentionally non-linear
         // seed formula. Destination specialization must preserve the closure's execution and additive semantics.
         let stash = ArrayReference::new(Array::scalar(-1.0f32).unwrap());
         let function = composite(|(_, value): (ArrayIrTracer, ArrayIrTracer)| Ok(value))
@@ -5627,7 +5627,7 @@ mod tests {
 
     #[test]
     fn test_composite_with_batching_differentiate_then_batch_output_axes() {
-        // The derived batching rule keeps the batch axes that the rule declares, including nonzero ones, and moves a
+        // The derived batching rule keeps the batch axes that the rule declares, including non-zero ones, and moves a
         // tangent that is mapped along another axis than its primal to its primal's axis.
         let function = doubled_sine_when_batched();
         let (_, program) =

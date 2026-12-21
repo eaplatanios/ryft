@@ -12,10 +12,23 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-mlir"><img
+    src="https://img.shields.io/crates/v/ryft-mlir.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-mlir"><img
+    src="https://docs.rs/ryft-mlir/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/), a
 compiler intermediate representation. In one program you can combine typed operations from several _dialects_. Each
 dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. All dialects share a
 representation of operations and the values that flow between them, so compiler passes can work across dialects.
+
+For a step-by-step introduction, read [Low-Level Bindings][guide-low-level-bindings] in the [Ryft guide][guide].
 
 ## Example
 
@@ -159,6 +172,8 @@ operations again after a pass that can replace or remove them.
 [dialect-registry]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/registry.rs
 [dialects]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/mod.rs
 [func]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/func/
+[guide]: https://platanios.ai/ryft/
+[guide-low-level-bindings]: https://platanios.ai/ryft/reference/low-level-bindings.html
 [modules]: https://docs.rs/crate/ryft-mlir/latest/source/src/modules.rs
 [operations]: https://docs.rs/crate/ryft-mlir/latest/source/src/operations/operation.rs
 [pass-manager]: https://docs.rs/crate/ryft-mlir/latest/source/src/passes/pass_manager.rs

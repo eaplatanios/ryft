@@ -291,8 +291,8 @@ impl LowerableOperation for RaggedDotOperation {
             // broadcasting across static or bounded dynamic metadata prefixes.
             let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
             let zero = zero.result(0)?.as_ref();
-            let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
-            nonnegative.result(0)?.as_ref()
+            let non_negative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
+            non_negative.result(0)?.as_ref()
         } else {
             group_sizes
         };
@@ -1087,7 +1087,7 @@ mod tests {
         );
 
         // The `BF16_BF16_F32` preset computes with inputs that are stored as `f32`, so it emits no conversions for
-        // them. A CPU target converts them nonetheless, because XLA's CPU compiler would otherwise contract the stored
+        // them. A CPU target converts them non-etheless, because XLA's CPU compiler would otherwise contract the stored
         // inputs of larger matrix products.
         assert_eq!(
             lowered_dot_module(

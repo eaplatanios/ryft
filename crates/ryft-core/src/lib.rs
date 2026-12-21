@@ -10,6 +10,9 @@
 //! batching rule of that operation. Compiler backends such as [`ryft-xla`][ryft-xla] build on the [`compilation`]
 //! module to run the same programs on devices.
 //!
+//! For a step-by-step introduction, read [Transforms and Programs][guide-transforms-and-programs] in the
+//! [Ryft guide][guide].
+//!
 //! Most applications depend on the [`ryft`][ryft] facade, which re-exports the root APIs of this crate. The
 //! [README][readme] explains the architecture and follows one function through tracing, differentiation and batching.
 //!
@@ -93,6 +96,8 @@
 //! [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 //! [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 //! [readme]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-transforms-and-programs]: https://platanios.ai/ryft/concepts/transforms-and-programs.html
 
 // Derive macros emitted by `ryft-macros` use the public `ryft::...` facade path by default. This `self`-alias
 // lets those same generated paths resolve when those macros are used inside `ryft-core` itself.
@@ -1183,7 +1188,6 @@ pub(crate) mod tests {
 
     impl<V: Typed + Parameter, O> WeakRegionTransformCache<V, O> {
         /// Returns whether the source cache state is still retained.
-        #[inline]
         pub(crate) fn is_alive(&self) -> bool {
             self.state.upgrade().is_some()
         }
@@ -1191,13 +1195,11 @@ pub(crate) mod tests {
 
     impl<V: Typed + Parameter, O> RegionTransformCache<V, O> {
         /// Returns a weak handle to this cache state for ownership tests.
-        #[inline]
         pub(crate) fn downgrade(&self) -> WeakRegionTransformCache<V, O> {
             WeakRegionTransformCache { state: Arc::downgrade(&self.state) }
         }
 
         /// Returns whether any transform namespace has been created on this cache.
-        #[inline]
         pub(crate) fn has_namespaces(&self) -> bool {
             !self.state.lock().expect("region transform registry mutex is poisoned").is_empty()
         }
@@ -1214,7 +1216,6 @@ pub(crate) mod tests {
 
     impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
         /// Returns statistics for transform `T` when its namespace has been initialized.
-        #[inline]
         pub(crate) fn transform_statistics<T: 'static>(self) -> Option<SpecializationCacheStatistics> {
             self.transform_cache().statistics::<T>()
         }

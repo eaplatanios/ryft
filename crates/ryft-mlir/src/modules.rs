@@ -400,7 +400,7 @@ mod tests {
         std::fs::remove_file(module_path).unwrap();
 
         // Try parsing from a bad path.
-        let module = context.parse_module_from_file(Path::new("/nonexistent/path/to/file.mlir"));
+        let module = context.parse_module_from_file(Path::new("/non-existent/path/to/file.mlir"));
         assert!(matches!(
             module,
             Err(Error::ParsingError { message, .. }) if message == "failed to parse MLIR module from file",

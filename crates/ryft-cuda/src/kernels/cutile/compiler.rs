@@ -183,7 +183,7 @@ impl Compiler {
     /// including the store policy for staged copies and outputs.
     ///
     /// The [persistent worker count](KernelSchedule::with_persistent_workers) caps the number of blocks in each
-    /// launch of a nonempty explicit grid without staged exchanges. Each block visits its tiles in cyclic order.
+    /// launch of a non-empty explicit grid without staged exchanges. Each block visits its tiles in cyclic order.
     /// Use [per-shard launches](Options::with_per_shard_launches) for independently mapped gathers.
     ///
     /// # Errors
@@ -656,7 +656,7 @@ impl<E: CuTileExtension> KernelCompiler<E> for Compiler {
                 "persistent_workers",
                 KernelSetting::Rejected {
                     requested: workers.to_string(),
-                    reason: "persistent workers require a nonempty unstaged grid".into(),
+                    reason: "persistent workers require a non-empty unstaged grid".into(),
                 },
             );
         }

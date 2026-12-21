@@ -10,5 +10,5 @@ i32: [2, -2, 0, 257, 70000]
 f16: [2.5, -2.6992188, 0.099975586, 257, inf]
 bf16: [2.5, -2.703125, 0.100097656, 256, 70144]
 f8e4m3fn: [2.5, -2.75, 0.1015625, 256, NaN]
-`add` input types are not broadcast-compatible
+`add` input types are not broadcast-compatible; failed to broadcast due to incompatible data types; cannot promote types `f8e4m3fn` and `f32` to a common type
 f8e4m3fn + f32: [5.0, -5.45, 0.2015625, 513.0, NaN]

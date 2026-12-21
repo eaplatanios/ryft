@@ -184,7 +184,7 @@ exactly in `F32` and preserve both input sets. Four warmups precede 32 synchroni
 variant runs first.
 
 Before timing, both builds check seven-product series in `F16` and `BF16` under a 16 KiB shared memory budget. The test
-uses a two-by-three grid to exercise nonzero row and column offsets. It changes the inputs across repeated calls and
+uses a two-by-three grid to exercise non-zero row and column offsets. It changes the inputs across repeated calls and
 checks all three producer warp counts. The separate [Pallas control](pallas/USAGE.md) uses the timed shapes and the same
 exact samples.
 

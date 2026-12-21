@@ -2230,7 +2230,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_client_validate_kernel_participants_nonaddressable_device() {
+    fn test_client_validate_kernel_participants_non_addressable_device() {
         let client = execution_client();
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![]).unwrap(),

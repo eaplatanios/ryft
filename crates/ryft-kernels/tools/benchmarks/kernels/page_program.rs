@@ -81,7 +81,7 @@ fn kernels(mask: usize) -> (Vec<KernelDefinition>, append_and_attend::Binder) {
     let (first, binder) = match mask {
         1 | 3 => page_kernel::define::<0>(),
         2 => page_kernel::define::<1>(),
-        _ => panic!("expected a nonempty two-row mask"),
+        _ => panic!("expected a non-empty two-row mask"),
     };
     let mut definitions = vec![first];
     if mask == 3 {

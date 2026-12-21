@@ -65,7 +65,6 @@ impl ExportOptions {
     /// position of the executing platform in `platforms` as its last input, and it loads only on these platforms.
     /// An empty list selects the platform of the exporting session. Export rejects a list that names a platform
     /// more than once.
-    #[inline]
     pub fn with_platforms<P: Into<String>>(mut self, platforms: impl IntoIterator<Item = P>) -> Self {
         self.platforms = platforms.into_iter().map(Into::into).collect();
         self
@@ -76,7 +75,6 @@ impl ExportOptions {
     /// function from its public inputs and its output cotangents (i.e., its Vector-Jacobian Product, or VJP) is
     /// exported with an order one lower and the same platforms, and the result holds it. Calls of the result
     /// (i.e., using [`ExportedFunction::call`]) then support reverse mode differentiation to that order.
-    #[inline]
     pub fn with_vjp_order(mut self, vjp_order: usize) -> Self {
         self.vjp_order = vjp_order;
         self

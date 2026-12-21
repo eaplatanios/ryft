@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -59,28 +59,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      # Without a published archive the native build script falls back to a source build with Bazel, which takes hours.
-      # Stop here with a clear message instead. The build script of `ryft-xla-sys` always downloads from
-      # `eaplatanios/ryft`, whichever fork runs this workflow. `build_ryft_xla_sys.yaml` reads the XLA commit in the
-      # same way, so change both together.
       - name: Verify Published Native Archive
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ARCHIVE_NAME: ryft-xla-sys-linux-amd64-cpu.tar.gz
-        run: |
-          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
-          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
-          RELEASE_TAG="ryft-xla-sys-$XLA_COMMIT_ID"
-          if ! gh release view "$RELEASE_TAG" --repo eaplatanios/ryft --json assets --jq '.assets[].name' \
-            | grep -Fxq "$ARCHIVE_NAME"; then
-            echo "::error::$RELEASE_TAG has no $ARCHIVE_NAME. Publish the native archives for this XLA pin first."
-            exit 1
-          fi
+        run: bash .github/scripts/check_xla_cpu.sh
 
       - name: Install Rust Toolchain
         shell: bash
@@ -91,14 +77,14 @@ jobs:
         run: cargo run --locked -p ryft-docs -- check xla-cpu --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
   check-guide-and-api:
-    name: Check the API Reference and Build the Site
+    name: Check Packages, API Reference and Site
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
       reference-name: ${{ steps.reference.outputs.name }}
       reference-sha256: ${{ steps.reference.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -110,7 +96,7 @@ jobs:
       # them together with the pins in `crates/ryft-docs/src/book.rs` and `crates/ryft-docs/README.md`.
       - name: Cache Pinned mdBook Tools
         id: tools
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: docs/target/tools
           key: mdbook-tools-${{ runner.os }}-${{ runner.arch }}-mdbook-0.5.4-mdbook-katex-0.10.0
@@ -142,7 +128,7 @@ jobs:
       # make every preview several hundred megabytes large. The build above already resolved the guide's links to
       # them.
       - name: Upload the Guide Preview
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guide-preview
           path: |
@@ -169,14 +155,14 @@ jobs:
       # how long the deploy job of this run can be run again to roll the site back to this commit.
       - name: Upload the Site for Pages
         if: ${{ steps.reference.outcome == 'success' }}
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: ${{ runner.temp }}/ryft-docs/site/ryft
           retention-days: 30
 
       - name: Upload the Complete Reference Archive
         if: ${{ steps.reference.outcome == 'success' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-reference
           path: |
@@ -185,6 +171,20 @@ jobs:
           retention-days: 30
           compression-level: 0
           if-no-files-found: error
+
+  # This check only depends on jobs that run for every pull request. Deployment has its own prerequisites below.
+  passed:
+    name: Docs passed
+    if: ${{ always() }}
+    needs: [check-host, check-xla-cpu, check-guide-and-api]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify Documentation Results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 3 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   # Builds and runs the guide's recipes as a reader would after pasting the displayed dependency entries, which name
   # this commit in the public repository. Only a commit that is pushed to `main` can be fetched that way, so this job
@@ -200,9 +200,15 @@ jobs:
       matrix:
         group: [host, xla-cpu]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      - name: Verify Published Native Archive
+        if: ${{ matrix.group == 'xla-cpu' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check_xla_cpu.sh
 
       - name: Install Rust Toolchain
         shell: bash
@@ -234,7 +240,7 @@ jobs:
       SHA256: ${{ needs.check-guide-and-api.outputs.reference-sha256 }}
     steps:
       - name: Download the Complete Reference Archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: api-reference
           path: reference
@@ -310,7 +316,7 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       # The public site must deliver what was checked. Each address below is read from the site itself.
       - name: Check the Public Site
@@ -324,7 +330,7 @@ jobs:
 
           # The content delivery network may serve the previous site for a short while.
           for ATTEMPT in $(seq 1 30); do
-            if fetch "$BASE/revision.json?attempt=$GITHUB_RUN_ID-$ATTEMPT" | grep -Fq "\"$GITHUB_SHA\""; then
+            if fetch "$BASE/revision.json?attempt=$GITHUB_RUN_ID-$ATTEMPT" | grep -F "\"$GITHUB_SHA\"" > /dev/null; then
               break
             fi
             [[ "$ATTEMPT" != 30 ]] || { echo "::error::$BASE does not serve commit $GITHUB_SHA"; exit 1; }
@@ -372,4 +378,5 @@ jobs:
             || { echo "::error::the API index offers '$DOWNLOAD' as the complete reference"; exit 1; }
           fetch "$DOWNLOAD" --output reference.tar.gz
           echo "$SHA256  reference.tar.gz" | sha256sum --check
-          fetch "$DOWNLOAD.sha256" | grep -Fq "$SHA256" || { echo "::error::the published checksum differs"; exit 1; }
+          fetch "$DOWNLOAD.sha256" | grep -F "$SHA256" > /dev/null \
+            || { echo "::error::the published checksum differs"; exit 1; }

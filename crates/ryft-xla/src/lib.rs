@@ -5,6 +5,9 @@
 
 //! Ryft's [XLA] backend for eager execution and compilation of array programs.
 //!
+//! For a step-by-step introduction, read [Sessions and Platforms][guide-sessions-and-platforms] in the
+//! [Ryft guide][guide].
+//!
 //! [`ryft-core`](ryft_core) defines the [`Program`](ryft_core::Program) representation, the transformations that act
 //! on programs, and the [compilation lifecycle](ryft_core::compilation) shared by backends. This crate supplies the
 //! XLA [`Operation`] family and implements [`ryft_core::Domain`] for [`Session`]. It lowers programs to [MLIR] using
@@ -65,6 +68,8 @@
 //! [StableHLO]: https://openxla.org/stablehlo/spec
 //! [Shardy]: https://openxla.org/shardy/sdy_dialect
 //! [PJRT]: https://openxla.org/xla/pjrt
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-sessions-and-platforms]: https://platanios.ai/ryft/xla/sessions-and-platforms.html
 
 pub mod arrays;
 pub mod compilation;

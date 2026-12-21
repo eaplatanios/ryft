@@ -74,7 +74,6 @@ impl SaveOptions {
     /// Sets whether to replace an existing checkpoint. With `true`, the writer removes the previous checkpoint before
     /// writing its replacement. A failed save can therefore lose the previous checkpoint. With `false`, an existing
     /// destination yields [`CheckpointError::ExistingCheckpoint`].
-    #[inline]
     pub fn with_overwrite(mut self, overwrite: bool) -> Self {
         self.overwrite = overwrite;
         self
@@ -82,7 +81,6 @@ impl SaveOptions {
 
     /// Sets whether a [`Checkpointer`](crate::Checkpointer) skips its save decision policy. Even a forced save requires
     /// a step newer than the latest checkpoint. Saving directly through a [`Context`] ignores this flag.
-    #[inline]
     pub fn with_force(mut self, force: bool) -> Self {
         self.force = force;
         self
@@ -90,14 +88,12 @@ impl SaveOptions {
 
     /// Records named measurements for this checkpoint. For example, [`BestN`](crate::BestN) can use a loss metric to
     /// decide which checkpoints to keep.
-    #[inline]
     pub fn with_metrics(mut self, metrics: BTreeMap<String, f64>) -> Self {
         self.metrics = Some(metrics);
         self
     }
 
     /// Stores a JSON value for the checkpoint. See [`PersistedCheckpointMetadata::custom_metadata`].
-    #[inline]
     pub fn with_custom_metadata(mut self, custom_metadata: serde_json::Value) -> Self {
         self.custom_metadata = custom_metadata;
         self
@@ -187,7 +183,6 @@ impl<'o> Checkpointables<'o> {
 
     /// Adds a borrowed value like [`Self::with`], moving `handler` into the collection. This lets a function construct
     /// a handler locally and return the collection to the caller for saving.
-    #[inline]
     pub fn with_handler<N: Into<String>, H: 'o + CheckpointableSaver<T>, T: ?Sized>(
         mut self,
         name: N,
@@ -1341,8 +1336,8 @@ mod tests {
 
     #[test]
     fn test_context_save_checkpointables_multiprocessing_failure() {
-        // The nonzero primary fails at directory creation, data write or publication. A peer must receive the primary's
-        // diagnostic before returning, and the previous step must remain usable in both publication modes.
+        // The non-zero primary fails at directory creation, data write or publication. A peer must receive the
+        // primary's diagnostic before returning, and the previous step must remain usable in both publication modes.
         for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let previous = root.path().join("1");

@@ -26,7 +26,7 @@
 //! normalized jointly as one flattened class axis in increasing axis order, which also orders integer labels. Logits
 //! of negative infinity represent excluded classes, and a row that contains NaN or positive infinity, or only excluded
 //! classes, produces NaNs. Inputs may vary over manual mesh axes, and inputs whose sharding records unreduced or
-//! reduced mesh axes are rejected, because a nonlinear normalization preserves neither partial sums nor zero-filled
+//! reduced mesh axes are rejected, because a non-linear normalization preserves neither partial sums nor zero-filled
 //! replicas. Batching follows the staged operations: every batch item is normalized independently and the mapped axis
 //! keeps its position.
 //!
@@ -113,7 +113,7 @@ use crate::tracing::{DomainTracer, DomainTracingContext};
 /// `log(softmax(logits))` or subtracting a logit from a separately rounded log-sum-exp loses that information.
 ///
 /// Inputs may vary over manual mesh axes, and the outputs vary the same way. Inputs whose sharding records unreduced
-/// or reduced mesh axes are rejected, because a nonlinear normalization preserves neither partial sums nor zero-filled
+/// or reduced mesh axes are rejected, because a non-linear normalization preserves neither partial sums nor zero-filled
 /// replicas.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
@@ -1001,7 +1001,7 @@ fn validate_normalization(
     Ok((axes, r#type))
 }
 
-/// Rejects inputs with partial sums or zero-filled replicas across mesh axes, which nonlinear normalization cannot
+/// Rejects inputs with partial sums or zero-filled replicas across mesh axes, which non-linear normalization cannot
 /// preserve. Diagnostics name `function`, the public entry point being validated.
 fn validate_normalization_placement(function: &str, input_type: &ArrayType) -> Result<(), ProgramError> {
     if !input_type.unreduced_axes().is_empty() || !input_type.reduced_axes().is_empty() {
@@ -1896,7 +1896,7 @@ mod tests {
     #[test]
     fn test_masked_softmax_multiple_axes() {
         // Different remaining rows select three classes, two classes, and no classes. The unselected maximum in
-        // the first row and the noncontiguous class axes expose a misplaced mask during flattening or restoration.
+        // the first row and the non-contiguous class axes expose a misplaced mask during flattening or restoration.
         let input_type = ArrayType::new_static(DataType::F64, [2, 3, 2]);
         let logits = Array::from_elements(
             input_type.clone(),
@@ -2917,7 +2917,7 @@ mod tests {
 
     #[test]
     fn test_masked_softmax_cross_entropy_multiple_axes() {
-        // The noncontiguous class axes must flatten the same way for logits, targets, and the asymmetric mask.
+        // The non-contiguous class axes must flatten the same way for logits, targets, and the asymmetric mask.
         let r#type = ArrayType::new_static(DataType::F64, [2, 2, 2]);
         let logits =
             Array::from_elements(r#type.clone(), &[1.0f64, 100.0, 2.0, -200.0, 3.0, 4.0, 1000.0, 0.0]).unwrap();
@@ -4155,7 +4155,8 @@ mod tests {
 
     #[test]
     fn test_softmax_cross_entropy_with_target_logits_multiple_axes() {
-        // The noncontiguous class axes require a permutation, and each remaining row has a different, nonzero gradient.
+        // The non-contiguous class axes require a permutation, and each remaining row has a different, non-zero
+        // gradient.
         let function = softmax_cross_entropy_with_target_logits::<ArrayContext>([0, 2]);
         let logits_values = [1.0f64, -1.0, 0.5, 1.5, -0.5, 2.0, 0.0, 1.0, 2.5, -1.0, 1.0, 0.0];
         let target_values = [0.0f64, 0.5, 1.0, -0.5, 0.0, 0.0, 1.0, -1.0, 0.5, 1.0, -0.5, 1.5];

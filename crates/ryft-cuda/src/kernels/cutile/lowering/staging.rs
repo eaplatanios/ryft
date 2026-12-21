@@ -31,7 +31,7 @@ pub(super) fn prepare(
     // Both the producer dispatch and the consumer coordinates use only the first physical block index. Extra axes would
     // duplicate writers of the same data and publication flags.
     if !layouts.is_empty() && (grid[0] == 0 || grid[1..] != [1, 1]) {
-        return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "peer staging requires a nonempty linear launch grid"));
+        return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "peer staging requires a non-empty linear launch grid"));
     }
 
     let mut available = MAXIMUM_STAGING_TILE_BYTES / size_of::<u32>();
@@ -237,7 +237,7 @@ mod tests {
         for mut grid in [[0, 1, 1], [1, 2, 1], [1, 1, 2]] {
             let result = prepare(peer.staged_inputs(), &[DataType::F32; 3], &mut grid, &mut vec![]);
             assert!(matches!(result, Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason })
-                if reason == "peer staging requires a nonempty linear launch grid"));
+                if reason == "peer staging requires a non-empty linear launch grid"));
         }
 
         let mut grid = [i32::MAX as u32 - 5, 1, 1];

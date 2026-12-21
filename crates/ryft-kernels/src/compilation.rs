@@ -1518,7 +1518,7 @@ mod tests {
         let copy = copy_definition();
         assert_eq!(copy.verify_with_limit(0).unwrap().effects(), copy.effects());
 
-        // The nonlinear mapping requires checking both grid points.
+        // The non-linear mapping requires checking both grid points.
         let definition = checked_definition();
         assert_eq!(
             definition.verify_with_limit(1).unwrap_err(),

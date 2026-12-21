@@ -1205,7 +1205,7 @@ fn build_artifact(
         .flat_map(|package| package.gated_checks().map(|(page, text)| (package.name.as_str(), page, text)))
         .collect::<Vec<_>>();
     problems.extend(validate_output(&documentation, &crates, &gated)?);
-    let broken_links = find_broken_links(&documentation)?;
+    let broken_links = resolve_links(&documentation)?;
     problems.extend(compare_broken_links(&profile.known_broken_links, artifact, &broken_links));
     let (bytes, _) = directory_bytes(&documentation)?;
     let manifest = Manifest {
@@ -1398,17 +1398,20 @@ fn decode_crate_names(text: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Returns every link of the rustdoc output in `documentation` whose target is an item path, as `(page, href)` pairs
-/// with the page relative to `documentation`.
+/// Resolves links between methods of the same `Itertools` implementation and returns every remaining link whose
+/// target is an item path, as `(page, href)` pairs with the page relative to `documentation`.
 ///
 /// When rustdoc resolves an item but cannot locate the documentation of its crate, it writes the item's path as the
 /// link target, which no browser can follow. No valid link of rustdoc's output contains `::` before its fragment.
-fn find_broken_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Error> {
+fn resolve_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Error> {
     // The scan splits on `href="`, the only attribute quoting that rustdoc writes, instead of parsing each page with
     // `html::Page`, which found the same 15 broken links in the 756 MB Pages artifact but took nine times as long.
     let mut links = BTreeSet::new();
     for page in files_under(documentation, "html")? {
-        let text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
+        let mut text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
+        if resolve_itertools_links(&mut text) {
+            std::fs::write(&page, &text).map_err(Error::io(&page))?;
+        }
         let relative = page.strip_prefix(documentation).unwrap().display().to_string();
         for link in text.split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()) {
             // A fragment names an implementation by its signature, which may contain `::`.
@@ -1418,6 +1421,36 @@ fn find_broken_links(documentation: &Path) -> Result<BTreeSet<(String, String)>,
         }
     }
     Ok(links)
+}
+
+/// Rustdoc includes the blanket `Itertools` implementation on the facade's iterators. With `--no-deps` it omits
+/// the trait page and leaves item paths in the method descriptions. Use a local fragment only when the method
+/// appears in that implementation. A missing method or a change to rustdoc's markup leaves the link for the check.
+fn resolve_itertools_links(text: &mut String) -> bool {
+    let Some((_, rest)) = text.split_once(r#"<section id="impl-Itertools-for-T""#) else { return false };
+    let start = text.len() - rest.len();
+    let implementation = rest.split(r#"<section id="impl-"#).next().unwrap();
+
+    let mut resolved = String::new();
+    let mut copied = 0;
+    for (offset, prefix) in implementation.match_indices("href=\"") {
+        let position = offset + prefix.len();
+        let Some((target, _)) = implementation[position..].split_once('"') else { continue };
+        let Some(method) = target.strip_prefix("crate::").unwrap_or(target).strip_prefix("Itertools::") else {
+            continue;
+        };
+        if implementation.contains(&format!(r#"<section id="method.{method}""#)) {
+            resolved.push_str(&implementation[copied..position]);
+            write!(resolved, "#method.{method}").unwrap();
+            copied = position + target.len();
+        }
+    }
+    if copied == 0 {
+        return false;
+    }
+    resolved.push_str(&implementation[copied..]);
+    text.replace_range(start..start + implementation.len(), &resolved);
+    true
 }
 
 /// Compares the broken links of `artifact`, as `(page, href)` pairs, with the known broken links that the profile lists
@@ -2652,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_broken_links() {
+    fn test_resolve_links() {
         let directory = tempfile::tempdir().unwrap();
         let documentation = directory.path();
         std::fs::create_dir_all(documentation.join("alpha/nested")).unwrap();
@@ -2667,12 +2700,33 @@ mod tests {
 
         // A fragment may contain `::`, a link that repeats is found once and only HTML pages are read.
         assert_eq!(
-            find_broken_links(documentation).unwrap(),
+            resolve_links(documentation).unwrap(),
             BTreeSet::from([
                 ("alpha/index.html".to_string(), "beta::Item".to_string()),
                 ("alpha/nested/index.html".to_string(), "Self::insert".to_string()),
             ]),
         );
+    }
+
+    #[test]
+    fn test_resolve_itertools_links() {
+        let mut page = String::from(concat!(
+            r#"<section id="impl-Itertools-for-T"><a href="Itertools::merge">a</a>"#,
+            r#"<a href="crate::Itertools::merge">b</a><section id="method.merge"></section>"#,
+            r#"<a href="Itertools::missing">c</a></section><section id="impl-Other-for-T">"#,
+            r#"<section id="method.missing"></section><a href="Itertools::merge">d</a></section>"#,
+        ));
+        assert!(resolve_itertools_links(&mut page));
+        assert_eq!(
+            page,
+            concat!(
+                r##"<section id="impl-Itertools-for-T"><a href="#method.merge">a</a>"##,
+                r##"<a href="#method.merge">b</a><section id="method.merge"></section>"##,
+                r#"<a href="Itertools::missing">c</a></section><section id="impl-Other-for-T">"#,
+                r#"<section id="method.missing"></section><a href="Itertools::merge">d</a></section>"#,
+            ),
+        );
+        assert!(!resolve_itertools_links(&mut page));
     }
 
     #[test]
@@ -2792,7 +2846,7 @@ mod tests {
             Manifest { source_changes: Some("00000000000000aa".to_string()), ..manifest(Artifact::Complete, 5) };
         let complete = index_page(&repository, &profile, &workspace, &complete, None);
         assert!(complete.contains("<td><code>beta</code> 0.1.0</td><td>none</td>"));
-        assert!(complete.contains("href=\"https://eaplatanios.github.io/ryft/\""));
+        assert!(complete.contains("href=\"https://platanios.ai/ryft/\""));
         assert!(complete.contains("built with Rust 1.90.0. The sources had uncommitted changes, so its pages can"));
         assert!(!complete.contains("Crates Without Pages Here"));
     }

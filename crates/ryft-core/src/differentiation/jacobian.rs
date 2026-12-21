@@ -251,7 +251,7 @@ where
     // Evaluate and linearize the differentiated output once. `linearize` returns only the differentiated output,
     // so capture the auxiliary primals while its closure runs and move them back out after constructing the Jacobian.
     // Output types are validated inside the closure, before the forward Jacobian materializes a structural zero output
-    // tangent in a nonzero dynamic array differential space, so a non-finite coordinate space retains the precise
+    // tangent in a non-zero dynamic array differential space, so a non-finite coordinate space retains the precise
     // Jacobian diagnostic. Validate here because a nullary constructor, which sees only the type, still cannot
     // materialize a dynamic structural zero. A future input-relative zero operation may make this early validation
     // redundant.
@@ -476,7 +476,7 @@ where
         StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
 {
     // Preserve the input tree while deriving and validating its isomorphic type tree. Reverse mode permits complex
-    // inputs in the ordinary case, but still requires each input parameter to have a nonzero cotangent space.
+    // inputs in the ordinary case, but still requires each input parameter to have a non-zero cotangent space.
     let input_structure = primal.parameter_structure();
     let input_values = primal.into_parameters().collect::<Vec<_>>();
     let input_types = I::To::<C::Type>::from_parameters(
@@ -1367,7 +1367,7 @@ mod tests {
     fn test_staged_jacobian_scopes_its_coordinate_basis() {
         // Tracing a Jacobian stages its internal jvp/batching pipeline into the enclosing program, so the coordinate
         // basis primitives must still be recognizable there. The rank-two input makes each basis rank greater than one
-        // and the second input carries a nonzero coordinate offset, which is the case that adds the offsetting
+        // and the second input carries a non-zero coordinate offset, which is the case that adds the offsetting
         // `constant`/`broadcast`/`add` primitives to the basis construction.
         let matrix_type = ArrayType::new(F32, Shape::new(vec![Dimension::Static(2), Dimension::Static(3)]));
 
@@ -1392,7 +1392,7 @@ mod tests {
             (names(basis), names(other))
         };
 
-        // Forward mode builds one basis per input, so the second input's basis carries the nonzero coordinate offset
+        // Forward mode builds one basis per input, so the second input's basis carries the non-zero coordinate offset
         // that adds the `constant`/`broadcast`/`add` primitives.
         let (_, forward) = TracingContext::<Array, ArrayOperation<Array>>::trace(
             |inputs: Vec<_>| {

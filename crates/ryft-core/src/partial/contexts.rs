@@ -4891,11 +4891,11 @@ mod tests {
             evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&conforming)),
             program.interpret(vec![known.clone(), conforming]),
         );
-        let nonconforming = Array::vector(vec![1.0f64; 4]).unwrap();
-        assert!(program.interpret(vec![known.clone(), nonconforming.clone()]).is_err());
+        let non_conforming = Array::vector(vec![1.0f64; 4]).unwrap();
+        assert!(program.interpret(vec![known.clone(), non_conforming.clone()]).is_err());
         assert_eq!(
-            evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&nonconforming)),
-            program.interpret(vec![known, nonconforming]),
+            evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&non_conforming)),
+            program.interpret(vec![known, non_conforming]),
         );
     }
 

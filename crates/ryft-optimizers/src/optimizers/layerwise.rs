@@ -532,7 +532,7 @@ impl<P: OptimizerValue, LearningRate: Schedule> Optimizer<P> for Lars<LearningRa
 ///
 /// [`Scale`] multiplies the rescaled gradient by `−η / √(1 + η²)`. [`AddDecayedWeights`] then adds the parameter term
 /// with rate `1 / √(1 + η²) − 1`. Adding `uₜ` to the parameters gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`. Even
-/// with a zero gradient, a nonzero learning rate can shrink the parameter.
+/// with a zero gradient, a non-zero learning rate can shrink the parameter.
 ///
 /// Fromage keeps no state and accepts only a constant learning rate. A schedule would need to change both the factor
 /// `1 / √(1 + η²)` and the weight decay at each step.

@@ -1193,7 +1193,9 @@ macro_rules! define_elementwise_operation {
     (@infer_data_types [] @binary $input_types:expr, $name:ident $(,)?) => {
         $crate::arrays::Broadcastable::broadcast(&$input_types[0], &$input_types[1])
             .map(|output| vec![output])
-            .map_err(|_| $crate::TypeError::invalid(format!("`{}` input types are not broadcast-compatible", $name)))
+            .map_err(|error| {
+                $crate::TypeError::invalid(format!("`{}` input types are not broadcast-compatible; {}", $name, error))
+            })
     };
 
     // This internal branch invokes caller-provided array type inference instead of structural lifting.
@@ -1815,7 +1817,7 @@ macro_rules! impl_reference_dischargeable_operation {
 /// }
 /// ```
 ///
-/// A nonlinear primitive can provide its JVP and request the standard rejecting primitive-transposition rule.
+/// A non-linear primitive can provide its JVP and request the standard rejecting primitive-transposition rule.
 /// Reverse mode differentiation remains available when the JVP stages transposable linear primitives:
 ///
 /// ```rust,ignore
@@ -1826,13 +1828,13 @@ macro_rules! impl_reference_dischargeable_operation {
 ///             atan2_jvp(operation, context, driver, inputs)
 ///         }
 ///     },
-///     transpose = @nonlinear,
+///     transpose = @non_linear,
 /// }
 /// ```
 ///
 /// # Parameters
 ///
-///   - `@nonlinear`: Selects the standard unsupported primitive transposition rule.
+///   - `@non_linear`: Selects the standard unsupported primitive transposition rule.
 ///   - `$generic`: Optional operation-specific type parameters used by `$operation` and shared by the generated
 ///     Jacobian-Vector Product (JVP) and transposition implementations.
 ///   - `$operation`: Operation type for which the rules are generated.
@@ -1969,7 +1971,7 @@ macro_rules! impl_differentiable_operation {
         @jvp_ready [$generic:ident $(, $remaining_generic:ident)*]
         [$context:ident] [$operation:ty] [$($bounds:tt)*]
         { |$self:ident, $jvp_context:ident, $jvp_driver:ident, $inputs:ident| $jvp_body:block }
-        transpose = @nonlinear $(,)?
+        transpose = @non_linear $(,)?
     ) => {
         $crate::impl_differentiable_operation! {
             @impl_jvp
@@ -1991,7 +1993,7 @@ macro_rules! impl_differentiable_operation {
     (
         @jvp_ready [] [$context:ident] [$operation:ty] [$($bounds:tt)*]
         { |$self:ident, $jvp_context:ident, $jvp_driver:ident, $inputs:ident| $jvp_body:block }
-        transpose = @nonlinear $(,)?
+        transpose = @non_linear $(,)?
     ) => {
         $crate::impl_differentiable_operation! {
             @impl_jvp
@@ -2254,7 +2256,7 @@ macro_rules! impl_differentiable_operation {
 /// rules provide only the supported ordering. Unsupported patterns and missing cotangent spaces receive diagnostics
 /// derived from the operation and input names.
 ///
-/// `@nonlinear` implements the standard erroring primitive transpose rule. Reverse mode differentiation remains
+/// `@non_linear` implements the standard erroring primitive transpose rule. Reverse mode differentiation remains
 /// available by transposing the linear operations produced by the JVP. Operations whose rules cannot be expressed as
 /// elementwise tangent contributions should use [`impl_differentiable_operation!`] instead.
 ///
@@ -2271,7 +2273,7 @@ macro_rules! impl_differentiable_operation {
 /// }
 /// ```
 ///
-/// A nonlinear unary rule expresses its one tangent contribution directly. This example uses `-> output` to bind
+/// A non-linear unary rule expresses its one tangent contribution directly. This example uses `-> output` to bind
 /// the primal output at the tangent type, reusing the original output when its type already matches and otherwise
 /// re-evaluating it only when the input tangent is live:
 ///
@@ -2282,7 +2284,7 @@ macro_rules! impl_differentiable_operation {
 ///     jvp<C> where C::Value: Mul {
 ///         |(_, input_tangent) -> output| output.mul(&input_tangent)?
 ///     },
-///     transpose = @nonlinear,
+///     transpose = @non_linear,
 /// }
 /// ```
 ///
@@ -2333,7 +2335,7 @@ macro_rules! impl_differentiable_operation {
 ///   - `@linear`: Selects a fully linear unary or binary rule with the provided signed coefficients.
 ///   - `@unary`: Selects a unary JVP with one lazily evaluated tangent term.
 ///   - `@binary`: Selects a binary JVP with one lazily evaluated term per input tangent.
-///   - `@nonlinear`: Selects the standard unsupported primitive transposition rule.
+///   - `@non_linear`: Selects the standard unsupported primitive transposition rule.
 ///   - `$context`: Context parameter declared by `jvp<$context>` and used by the generated differentiation
 ///     implementation and its bounds.
 ///   - `$operation`: Elementwise operation type for which the rules are generated.
@@ -2730,7 +2732,7 @@ macro_rules! impl_differentiable_elementwise_operation {
     (
         @jvp_ready [unary] [$($generic:ident),*] [$context:ident] [$operation:ty] [$($bounds:tt)*]
         { $($rule:tt)* }
-        transpose = @nonlinear $(,)?
+        transpose = @non_linear $(,)?
     ) => {
         $crate::impl_differentiable_operation! {
             @impl_jvp
@@ -2770,13 +2772,13 @@ macro_rules! impl_differentiable_elementwise_operation {
         $crate::impl_non_transposable_operation!(<$($generic),*> $operation where $($generic: $crate::Type),*);
     };
 
-    // This internal helper branch emits a binary JVP whose operation is explicitly nonlinear under transposition, then
-    // adds the standard rejecting transposition implementation. Separating this terminal form avoids forcing nonlinear
+    // This internal helper branch emits a binary JVP whose operation is explicitly non-linear under transposition, then
+    // adds the standard rejecting transposition implementation. Separating this terminal form avoids forcing non-linear
     // operations through the transposition-bound parser.
     (
         @jvp_ready [binary] [$($generic:ident),*] [$context:ident] [$operation:ty] [$($bounds:tt)*]
         { $($jvp:tt)* }
-        transpose = @nonlinear $(,)?
+        transpose = @non_linear $(,)?
     ) => {
         $crate::impl_differentiable_elementwise_operation! {
             @binary_jvp
@@ -3940,8 +3942,12 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
-                <Self as $capability>::$capability_method(&self).unwrap_or_else(|error| panic!("{error}"))
+                match <Self as $capability>::$capability_method(&self) {
+                    Ok(output) => output,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
 
@@ -3952,6 +3958,7 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
                 let input_type = $crate::Typed::r#type(&self);
                 match <Self as $capability>::$capability_method(&self) {
@@ -3975,8 +3982,12 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
-                <Self as $capability>::$capability_method(&self).unwrap_or_else(|error| panic!("{error}"))
+                match <Self as $capability>::$capability_method(&self) {
+                    Ok(output) => output,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
 
@@ -3987,8 +3998,12 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
-                <Self as $capability>::$capability_method(&self).unwrap_or_else(|error| panic!("{error}"))
+                match <Self as $capability>::$capability_method(&self) {
+                    Ok(output) => output,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
 
@@ -4000,8 +4015,12 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
-                <Self as $capability>::$capability_method(&self).unwrap_or_else(|error| panic!("{error}"))
+                match <Self as $capability>::$capability_method(&self) {
+                    Ok(output) => output,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
 
@@ -4012,8 +4031,12 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self) -> Self {
-                <Self as $capability>::$capability_method(&self).unwrap_or_else(|error| panic!("{error}"))
+                match <Self as $capability>::$capability_method(&self) {
+                    Ok(output) => output,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
     };
@@ -4070,6 +4093,7 @@ macro_rules! impl_tracer_operator {
             type Output = $value;
 
             #[inline]
+            #[track_caller]
             fn $method(self, right: R) -> Self::Output {
                 let result = $crate::ArithmeticOperand::operand(self, right)
                     .and_then(|right| $crate::$op::$method(self, std::borrow::Borrow::borrow(&right)));
@@ -4084,6 +4108,7 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self, right: R) -> Self {
                 std::ops::$op::$method(&self, right)
             }
@@ -4103,6 +4128,7 @@ macro_rules! impl_tracer_operator {
             type Output = $value;
 
             #[inline]
+            #[track_caller]
             fn $method(self, right: &$value) -> Self::Output {
                 let result = $crate::ArithmeticOperand::operand(right, self)
                     .and_then(|left| $crate::$op::$method(std::borrow::Borrow::borrow(&left), right));
@@ -4117,6 +4143,7 @@ macro_rules! impl_tracer_operator {
             type Output = $value;
 
             #[inline]
+            #[track_caller]
             fn $method(self, right: $value) -> Self::Output {
                 <Self as std::ops::$op<&$value>>::$method(self, &right)
             }
@@ -4139,6 +4166,7 @@ macro_rules! impl_tracer_operator {
             type Output = Self;
 
             #[inline]
+            #[track_caller]
             fn $method(self, right: Self) -> Self {
                 let result = <Self as $capability>::$capability_method(&self, &right);
                 $crate::impl_tracer_operator!(@result $mode &self, result)
@@ -4147,7 +4175,10 @@ macro_rules! impl_tracer_operator {
     };
 
     (@result panic $left:expr, $result:expr) => {
-        $result.unwrap_or_else(|error| panic!("{error}"))
+        match $result {
+            Ok(output) => output,
+            Err(error) => panic!("{error}"),
+        }
     };
 
     (@result stage $left:expr, $result:expr) => {
@@ -5214,7 +5245,7 @@ macro_rules! check_gradient {
         )
     }};
 
-    // This public branch evaluates an array function with nondifferentiated runtime captures through reverse mode
+    // This public branch evaluates an array function with non-differentiated runtime captures through reverse mode
     // differentiation and concrete finite differences.
     (
         $function:expr,

@@ -509,7 +509,7 @@ pub(super) fn lower_float_splat_like<'b, 'c: 'b, 't: 'c>(
     broadcast_scalar_like(scalar, exemplar, exemplar_type, block, location)
 }
 
-/// Classifies the nonzero subnormal elements of a real floating-point `input` and decodes them as exact ratios to the
+/// Classifies the non-zero subnormal elements of a real floating-point `input` and decodes them as exact ratios to the
 /// smallest normal magnitude. A backend can flush subnormal inputs to zero (e.g., XLA's CPU backend), so the predicate
 /// uses only integer operations on the encoding of the input, and the ratios come from arithmetic on normal values
 /// that are built from that encoding. Returns the predicate and the ratios, which are meaningful only where the
@@ -543,7 +543,7 @@ pub(super) fn lower_subnormal_ratio<'b, 'c: 'b, 't: 'c>(
     let input_bits = bits(input)?;
     let one_bits = bits(one)?;
 
-    // Subtracting one wraps a zero magnitude past the encodings of the nonzero subnormal magnitudes, which count
+    // Subtracting one wraps a zero magnitude past the encodings of the non-zero subnormal magnitudes, which count
     // from one up to the fraction mask.
     let magnitude_mask = lower_integer_splat_like(magnitude_mask, input_bits, &bits_type, block, location)?;
     let unit = lower_integer_splat_like(1, input_bits, &bits_type, block, location)?;
@@ -619,7 +619,7 @@ fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         return Ok(narrowed[0]);
     }
 
-    // A direct conversion from an integer to a predicate tests nonzero, which would incorrectly turn an even sum
+    // A direct conversion from an integer to a predicate tests non-zero, which would incorrectly turn an even sum
     // into one.
     let carrier_type = output_type.clone().with_data_type(carrier);
     let one = lower_integer_splat_like(1, output, &carrier_type, &mut context.block(), context.location())?;

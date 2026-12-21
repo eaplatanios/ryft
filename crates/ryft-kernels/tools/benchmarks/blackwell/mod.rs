@@ -129,7 +129,7 @@ fn compare(
     }
 }
 
-/// Fills every dimension with nonconstant exactly representable values.
+/// Fills every dimension with non-constant exactly representable values.
 fn data(shape: &[usize], seed: usize) -> Array {
     let count = shape.iter().product();
     let values = (0..count)

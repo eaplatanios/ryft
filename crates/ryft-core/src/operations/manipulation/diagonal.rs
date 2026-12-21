@@ -530,7 +530,7 @@ mod tests {
         );
 
         // Reverse mode scatters each output cotangent to the input element that it was read from. The weighted sum
-        // `10 · x[0, 1] + 100 · x[1, 2]` of the diagonal above has those two weights as its only nonzero partials.
+        // `10 · x[0, 1] + 100 · x[1, 2]` of the diagonal above has those two weights as its only non-zero partials.
         check_gradient!(
             |input| {
                 let weights = input.domain().lift(Array::vector(vec![10.0, 100.0])?)?;

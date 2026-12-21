@@ -485,7 +485,7 @@ impl BlockMapping {
             })
     }
 
-    /// Proves that the nonempty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
+    /// Proves that the non-empty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
     /// combining two or more coordinates into at least one block index. For example, with four workers,
     /// `worker + 4 * step` assigns consecutive blocks to successive workers and then starts the next group.
     ///
@@ -3849,7 +3849,7 @@ mod tests {
             }
         }
 
-        // The multistep nonmonotone start `2 - ((i + 1) % 3)` is proved exactly when the array fits its largest start,
+        // The multistep non-monotone start `2 - ((i + 1) % 3)` is proved exactly when the array fits its largest start,
         // which is `1` for grids of at most two programs and `2` otherwise, and every proof is sound for each
         // concrete coordinate.
         for upper in 1..=7 {

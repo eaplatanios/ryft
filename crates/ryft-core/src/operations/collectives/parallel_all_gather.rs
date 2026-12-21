@@ -3500,7 +3500,7 @@ mod tests {
             Ok(vec![ArrayIrValue::Array(Array::vector(vec![4.0f32, 5.0, 6.0]).unwrap())]),
         );
 
-        // The linearized pullback of a nondegenerate untiled invariant gather selects the current participant's
+        // The linearized pullback of a non-degenerate untiled invariant gather selects the current participant's
         // size-one slice and reshapes away the participant axis.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let array = builder.add_input(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3)])).into());

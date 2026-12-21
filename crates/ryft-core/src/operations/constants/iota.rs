@@ -715,13 +715,13 @@ mod tests {
             ]),
         );
 
-        // Empty arrays do not compute coordinates or unused strides, even if the nonzero sizes would overflow.
+        // Empty arrays do not compute coordinates or unused strides, even if the non-zero sizes would overflow.
         let empty_type = ArrayType::new_static(DataType::I32, [0, usize::MAX, usize::MAX]);
         assert_eq!(context.iota(&empty_type, 0), Array::from_elements::<i32>(empty_type, &[]));
         let empty_type = ArrayType::new_static(DataType::I32, [usize::MAX, usize::MAX, 0]);
         assert_eq!(context.iota(&empty_type, 0), Array::from_elements::<i32>(empty_type, &[]));
 
-        // Nonempty oversized shapes are rejected before allocating storage, in both debug and release builds.
+        // Non-empty oversized shapes are rejected before allocating storage, in both debug and release builds.
         let oversized_type = ArrayType::new_static(DataType::I32, [1, usize::MAX, 2]);
         assert_eq!(
             context.iota(&oversized_type, 0),

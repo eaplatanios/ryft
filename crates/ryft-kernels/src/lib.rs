@@ -6,6 +6,8 @@
 //! Portable kernels independent of any backend, which express a computation over blocks of arrays as an ordinary Ryft
 //! program that runs once per point of a logical grid.
 //!
+//! For a step-by-step introduction, read [The Kernel Language][guide-kernel-language] in the [Ryft guide][guide].
+//!
 //! This crate defines what a kernel means, checks that a kernel is well formed, and interprets kernels on the host. It
 //! compiles nothing itself. Compilers (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`) implement
 //! [`KernelCompiler`], and execution integrations (e.g., the `kernels` module of `ryft-xla`) embed the outputs of those
@@ -513,6 +515,9 @@
 //! A successful interpretation proves only the interpreted case, and it implies neither target support nor native
 //! performance. A kernel call that the `kernels` module of `ryft-xla` stages keeps its complete call through batching,
 //! control flow, and rematerialization.
+//!
+//! [guide]: https://platanios.ai/ryft/
+//! [guide-kernel-language]: https://platanios.ai/ryft/kernels/kernel-language.html
 
 pub mod authoring;
 pub mod calls;

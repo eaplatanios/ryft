@@ -19,7 +19,7 @@
 //!     value. It is the direct forward mode transform and is usually best when there are few input directions or when
 //!     both primal and tangent outputs are needed immediately.
 //!   - [`DifferentiationBuilder::linearize`] runs the primal computation once and returns its value together with a
-//!     reusable [`Pushforward`] that can be applied to many tangent inputs without repeating nonlinear primal work.
+//!     reusable [`Pushforward`] that can be applied to many tangent inputs without repeating non-linear primal work.
 //!   - [`DifferentiationBuilder::vjp`] runs the primal computation and returns a reusable [`Pullback`] mapping output
 //!     cotangents to input cotangents. It constructs a derivative program using
 //!     [`DifferentiableOperation::jvp_for_transpose`], then transposes that program to compute the Vector-Jacobian
@@ -83,7 +83,7 @@
 //! produces tangent outputs. Symbolic zero tangents avoid materializing unnecessary zero arrays.
 //!
 //! [`DifferentiationBuilder::linearize`] composes differentiation with [`PartialEvaluationContext`]. The primal is
-//! known and the tangent is unknown. Nonlinear primal work is evaluated once, values needed by the tangent computation
+//! known and the tangent is unknown. Non-linear primal work is evaluated once, values needed by the tangent computation
 //! become residuals, and the residual program becomes a reusable [`Pushforward`]. Host control flow may branch on
 //! a concrete primal value during this process, so only the taken path is linearized.
 //!
@@ -114,7 +114,7 @@
 //! consumes an input reference. Duplicate references, views, and aliases at the differentiation boundary remain subject
 //! to the usual boundary validation. Auxiliary gradient outputs must be ordinary values.
 //!
-//! Use [`Pullback::apply_with_destinations`] for explicit cotangent storage or nonzero final-state cotangent seeds.
+//! Use [`Pullback::apply_with_destinations`] for explicit cotangent storage or non-zero final-state cotangent seeds.
 //! For reference inputs, those destinations hold final-state cotangents before replay and initial-state cotangents
 //! afterward; replay may replace their contents. For ordinary inputs, reference destinations accumulate by addition.
 //!
@@ -872,7 +872,7 @@ impl<Input, ContextState>
     /// Linearizes `function` at the builder's active primal, returning its value and a reusable [`Pushforward`]. For
     /// `y = f(x)`, this returns `y` together with the linear map `ẋ ↦ ẏ = J_f(x) · ẋ` at the fixed linearization point
     /// `x`, analogous to [JAX's `linearize`](https://docs.jax.dev/en/latest/_autosummary/jax.linearize.html). Unlike
-    /// [`jvp`](Self::jvp), which evaluates one `(primal, tangent)` pair, linearization performs the nonlinear primal
+    /// [`jvp`](Self::jvp), which evaluates one `(primal, tangent)` pair, linearization performs the non-linear primal
     /// work once. The returned [`Pushforward`] can then apply the same Jacobian to any number of tangent trees without
     /// retracing or redifferentiating `function`.
     ///
@@ -2271,7 +2271,7 @@ pub trait Differentiate: Context<Type: DifferentiableType> {
 impl<C: Context<Type: DifferentiableType>> Differentiate for C {}
 
 /// Creates a new [`DifferentiationBuilder`] that can be used to differentiate a closure at the `primal` point, with
-/// respect to the active [`Parameterized`] input value. The builder's modifier functions select nondifferentiated
+/// respect to the active [`Parameterized`] input value. The builder's modifier functions select non-differentiated
 /// runtime captures, auxiliary outputs, holomorphic validation, and an explicit execution context, and each of its
 /// terminal functions takes the differentiated closure as its last argument.
 ///
@@ -2836,7 +2836,7 @@ mod tests {
         assert_eq!(jacobian_with_auxiliary.values()[0].to_f64s(), vec![3.0]);
         assert_eq!(auxiliary.to_f64s(), vec![6.0]);
 
-        // Hessian auxiliary output follows the same nondifferentiated contract.
+        // Hessian auxiliary output follows the same non-differentiated contract.
         let (hessian_with_auxiliary, auxiliary) = differentiate_at(Array::scalar(2.0).unwrap())
             .with_captures(Array::scalar(3.0).unwrap())
             .with_auxiliary_output()

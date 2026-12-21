@@ -12,9 +12,22 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-pjrt"><img
+    src="https://img.shields.io/crates/v/ryft-pjrt.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-pjrt"><img
+    src="https://docs.rs/ryft-pjrt/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-pjrt` lets you compile a program for a device, supply its inputs, and run it from Rust.
 [PJRT](https://openxla.org/xla/pjrt) gives each platform a common interface through a _plugin_. The plugin provides a
 client that manages devices, buffers, and compiled programs. You decide when to submit work and when to wait for it.
+
+For a step-by-step introduction, read [Low-Level Bindings][guide-low-level-bindings] in the [Ryft guide][guide].
 
 ## Example
 
@@ -167,6 +180,8 @@ accept the call and report `Error::Unimplemented`.
 [errors]: https://docs.rs/crate/ryft-pjrt/latest/source/src/errors.rs
 [events]: https://docs.rs/crate/ryft-pjrt/latest/source/src/events.rs
 [extensions]: https://docs.rs/crate/ryft-pjrt/latest/source/src/extensions/
+[guide]: https://platanios.ai/ryft/
+[guide-low-level-bindings]: https://platanios.ai/ryft/reference/low-level-bindings.html
 [memories]: https://docs.rs/crate/ryft-pjrt/latest/source/src/memories.rs
 [mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [plugins]: https://docs.rs/crate/ryft-pjrt/latest/source/src/plugins.rs

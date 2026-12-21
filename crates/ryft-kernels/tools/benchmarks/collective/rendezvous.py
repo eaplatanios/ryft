@@ -52,12 +52,12 @@ def exchange(channel, group, rank, phase, generation=0, descriptor=None, cancel=
                 raise ConnectionError("peer disconnected during rendezvous")
             data += part
 
-        *identity, cancelled = FRAME.unpack(data)
+        *identity, canceled = FRAME.unpack(data)
         if identity != [group, generation, 1 - rank, phase]:
             raise ValueError("mismatched group, generation, rank or phase")
-        if cancelled > 1 or (cancelled and phase != Phase.DRAINED):
+        if canceled > 1 or (canceled and phase != Phase.DRAINED):
             raise ValueError("unexpected cancellation flag")
-        return handles.pop() if handles else None, bool(cancelled)
+        return handles.pop() if handles else None, bool(canceled)
     finally:
         for handle in handles:
             os.close(handle)
@@ -110,7 +110,7 @@ def worker(directory, channel, rank, devices, session, lost):
             exchange(channel, group, rank, Phase.ISSUED, generation)
             driver.drain()
 
-            # Lose an acknowledgement after both launches. The survivor has no proof of remote completion.
+            # Lose an acknowledgment after both launches. The survivor has no proof of remote completion.
             if lost and rank == 1:
                 os._exit(LOST)
             cancel = rank == 1 and generation == 2

@@ -466,7 +466,7 @@ fn lower_exemplar_shape<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 /// StableHLO's [`iota`](https://openxla.org/stablehlo/spec#iota) has no one-bit result type, so [`DataType::I1`] and
 /// [`DataType::U1`] coordinates count in `ui8` and keep only their low bit. That bit is the two's complement narrowing
 /// of each coordinate, and converting the masked carrier to the `i1` representation of both data types is exact,
-/// because it maps a nonzero value to one. Wrapping of the carrier for long axes preserves the low bit.
+/// because it maps a non-zero value to one. Wrapping of the carrier for long axes preserves the low bit.
 fn lower_iota<'b, 'c: 'b, 't: 'c>(
     array_type: &ArrayType,
     dimension: usize,

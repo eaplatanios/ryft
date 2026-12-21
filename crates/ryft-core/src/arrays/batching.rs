@@ -5944,7 +5944,7 @@ mod tests {
         assert_eq!(constant.batch().batch_axis(), BatchAxis::replicated());
         assert!(matches!(constant.batch().value(), ArrayIrValue::Dimension(value) if value.extent() == 5));
 
-        // Checked division by a divisor that may be zero succeeds for a nonzero divisor and preserves the underlying
+        // Checked division by a divisor that may be zero succeeds for a non-zero divisor and preserves the underlying
         // failure for a zero divisor.
         let dividend = DimensionValue::constant(7)?;
         let maybe_zero = DimensionType::new("maybe_zero", DimensionBounds::new(0, Some(5))?);

@@ -225,7 +225,7 @@ impl<Key: Clone + Eq + Hash, Artifact: Clone> Debug for SpecializationCache<Key,
 /// enforces at compile time. The in-flight marker is keyed by the thread that requested the entry, so production must
 /// complete on that thread. If a producer was moved elsewhere, the originating thread would remain barred from the key
 /// it is no longer producing, while the receiving thread could register the same key a second time and recursively
-/// produce it (i.e., the nonterminating recursion that [`ReentrantSpecializationError`] exists to reject).
+/// produce it (i.e., the non-terminating recursion that [`ReentrantSpecializationError`] exists to reject).
 #[derive(Debug)]
 pub struct SpecializationCacheProducer<'c, Key: Clone + Eq + Hash, Artifact: Clone> {
     /// [`SpecializationCache`] that this producer publishes to.

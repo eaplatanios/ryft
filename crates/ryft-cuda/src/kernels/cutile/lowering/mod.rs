@@ -382,7 +382,10 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
     let mut loops = Vec::new();
     if let Some(workers) = schedule.persistent_workers() {
         if !staging.is_empty() || extents.is_empty() || guard.is_some() {
-            return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "persistent workers require a nonempty unstaged grid"));
+            return Err(unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                "persistent workers require a non-empty unstaged grid",
+            ));
         }
 
         let programs = grid[0];
@@ -698,7 +701,7 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
         Some((operation, producer.inputs()))
     }
 
-    /// Extracts an integer scalar constant without interpreting any nonconstant instruction.
+    /// Extracts an integer scalar constant without interpreting any non-constant instruction.
     fn integer(&self, value: AtomId) -> Option<i128> {
         let array = match &self.region.atoms()[value.index()] {
             Atom::Constant(ArrayIrValue::Array(array)) => array,
@@ -2286,8 +2289,8 @@ impl Lowering {
             let positive_or_zero = self.function.select(positive, one, zero)?;
             self.function.select(negative, minus_one, positive_or_zero)
         } else {
-            let nonzero = self.function.compare(ComparisonDirection::NotEqual, value, zero, Signedness::Unsigned)?;
-            self.function.select(nonzero, one, zero)
+            let non_zero = self.function.compare(ComparisonDirection::NotEqual, value, zero, Signedness::Unsigned)?;
+            self.function.select(non_zero, one, zero)
         }
     }
 

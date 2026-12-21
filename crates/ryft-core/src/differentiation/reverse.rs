@@ -202,7 +202,7 @@ impl<V> CotangentDestinations<V> {
     ///     requested. `true` selects [`CotangentDestinationKind::Return`], so the nested transpose returns that
     ///     input's cotangent. `false` selects [`CotangentDestinationKind::Ignore`], so it returns no cotangent for
     ///     that input. For example, `[true, false, true]` requests gradients for the first and third inputs. This
-    ///     describes which gradients are needed, and not whether their values are nonzero; a requested gradient
+    ///     describes which gradients are needed, and not whether their values are non-zero; a requested gradient
     ///     may still be zero.
     pub fn without_references<R: IntoIterator<Item = bool>>(cotangent_mask: R) -> Self {
         let kinds = cotangent_mask
@@ -257,7 +257,7 @@ impl<V> CotangentDestinations<V> {
     /// Returns whether any reference-state input has a [`Reference`](CotangentDestinationKind::Reference) destination.
     /// Such a destination passes a state cotangent through the nested transposed program, so that program may still
     /// need to run even when every non-reference output cotangent is zero. This checks the destination kind, not
-    /// whether the buffer's contents are nonzero. Gradient buffers for non-reference inputs and reference-state inputs
+    /// whether the buffer's contents are non-zero. Gradient buffers for non-reference inputs and reference-state inputs
     /// with an [`Ignore`](CotangentDestinationKind::Ignore) destination do not satisfy this check.
     #[inline]
     pub fn has_reference_state_destinations(&self) -> bool {
@@ -724,7 +724,7 @@ where
     ///     Concrete reference-typed contributions are rejected by the value accumulation API.
     ///   - `needed`: Whether this accumulator should retain contributions. With `false`, contributions are discarded
     ///     after validation and extraction returns a structural zero. With `true`, contributions are summed as they
-    ///     arrive; this requests a cotangent but does not imply that its value is nonzero.
+    ///     arrive; this requests a cotangent but does not imply that its value is non-zero.
     pub fn cotangent_accumulator(&mut self, cotangent_type: V::Type, needed: bool) -> CotangentAccumulator {
         let storage_index = self.cotangent_storage.len();
         self.cotangent_storage.push(CotangentStorage::Value { cotangent_type, value: None });
@@ -746,7 +746,7 @@ where
     ///     unknown non-reference values. Known inputs and reference-state inputs never receive value contributions,
     ///     even with a `true` flag. Their handles report [`CotangentAccumulator::is_needed`] as `false`, as do handles
     ///     selected by a `false` flag, and discard contributions after validating them. These flags describe which
-    ///     cotangents are needed, not whether they are nonzero: a requested cotangent can still be zero.
+    ///     cotangents are needed, not whether they are non-zero: a requested cotangent can still be zero.
     pub fn cotangent_accumulators(
         &mut self,
         inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
@@ -856,7 +856,7 @@ where
     /// For example, when transposing `reference_write(r, x)`, the current cotangent of `r` determines the contribution
     /// to `x`'s cotangent. If `r` has no allocated cotangent buffer, that contribution is zero. The rule can return
     /// without creating a buffer or staging operations to read and clear it. The `reference_add_update` operation uses
-    /// the same check. The `reference_swap` operation does so when its output cotangent is also zero; a nonzero output
+    /// the same check. The `reference_swap` operation does so when its output cotangent is also zero; a non-zero output
     /// cotangent requires a buffer and uses [`Self::cotangent_reference`] instead.
     ///
     /// # Parameters
@@ -3922,7 +3922,7 @@ where
     /// through each requested observation, so every read observes its original state without pulling later checks ahead
     /// of earlier assertions. It removes replayed lifecycles whose values no rule or retained assertion ends up using.
     /// A linear instruction that accesses such a known reference is rejected, because its transpose would observe the
-    /// reference's state out of program order. A reference with a known nonzero initial value that later receives a
+    /// reference's state out of program order. A reference with a known non-zero initial value that later receives a
     /// linear store is affine rather than linear state, so it is transposed as linear state only when its initial value
     /// is zero.
     ///
@@ -3941,7 +3941,7 @@ where
     ///     [`Reference`](CotangentDestinationKind::Reference) inputs produce outputs.
     ///   - `destination_kinds`: One kind per selected input, aligned with `input_indices`, or empty to select
     ///     every input's default kind ([`Return`](CotangentDestinationKind::Return) for non-reference inputs and
-    ///     [`Reference`](CotangentDestinationKind::Reference) for reference inputs). A nonempty slice of the wrong
+    ///     [`Reference`](CotangentDestinationKind::Reference) for reference inputs). A non-empty slice of the wrong
     ///     length or a kind that is inadmissible for its input's type returns [`ProgramError::InvalidArgument`].
     #[inline]
     pub fn transpose_with_respect_to(
@@ -3960,7 +3960,7 @@ where
     /// trailing `residual_count` inputs are known primal residuals; its leading inputs are tangents whose cotangent
     /// destinations are selected by `destination_kinds` as in [`Self::transpose_with_respect_to`]. Each output that
     /// `zero_output_cotangents` flags has a structural zero cotangent and no input in the transposed program (refer to
-    /// [`TranspositionDriver::transpose_program_with_zero_seeds`]). A nonempty slice has one flag per program output,
+    /// [`TranspositionDriver::transpose_program_with_zero_seeds`]). A non-empty slice has one flag per program output,
     /// otherwise this returns [`ProgramError::InvalidArgument`]; an empty slice flags none, and flags of reference
     /// outputs are ignored because those outputs own no seed input. Repeated calls with the same arguments share the
     /// resulting program.
@@ -4316,7 +4316,7 @@ impl TranspositionTransformArguments {
         zero_output_cotangents: &[bool],
         destination_kinds: &[CotangentDestinationKind],
     ) -> Result<Self, DifferentiationError> {
-        // A nonempty mask follows selected-input order; empty means that no zero is materialized.
+        // A non-empty mask follows selected-input order; empty means that no zero is materialized.
         if !materialize_zeros.is_empty() && materialize_zeros.len() != input_indices.len() {
             return Err(ProgramError::InvalidArgument {
                 message: format!(
@@ -4328,7 +4328,7 @@ impl TranspositionTransformArguments {
             .into());
         }
 
-        // A nonempty mask follows output order; empty means that every output cotangent is a pullback input.
+        // A non-empty mask follows output order; empty means that every output cotangent is a pullback input.
         let output_count = region.output_ids().len();
         if !zero_output_cotangents.is_empty() && zero_output_cotangents.len() != output_count {
             return Err(ProgramError::InvalidArgument {
@@ -4577,7 +4577,6 @@ pub(crate) mod tests {
     impl Operation for TestLinearOperation {
         type Type = ArrayType;
 
-        #[inline]
         fn name(&self) -> &'static str {
             match self {
                 Self::Identity => "identity",
@@ -4686,14 +4685,12 @@ pub(crate) mod tests {
     impl ResidualZeroProvider<ArrayType> for TestLinearOperation {}
 
     impl From<AddOperation<ArrayType>> for TestLinearOperation {
-        #[inline]
         fn from(_operation: AddOperation<ArrayType>) -> Self {
             Self::Add
         }
     }
 
     impl From<ZeroOperation<ArrayType>> for TestLinearOperation {
-        #[inline]
         fn from(operation: ZeroOperation<ArrayType>) -> Self {
             Self::Zero(operation)
         }
@@ -4704,7 +4701,6 @@ pub(crate) mod tests {
     impl<'o> TryFrom<&'o TestLinearOperation> for &'o ZeroOperation<ArrayType> {
         type Error = TypeError;
 
-        #[inline]
         fn try_from(value: &'o TestLinearOperation) -> Result<Self, TypeError> {
             match value {
                 TestLinearOperation::Zero(zero) => Ok(zero),
@@ -6926,7 +6922,7 @@ pub(crate) mod tests {
     #[test]
     fn test_pullback_apply_with_destinations_non_reference_input_reference_higher_order() {
         // The inner pullback adds 2x to an independently allocated buffer initialized to 5. Differentiating its
-        // contents checks that accumulation preserves the derivative while the nonzero initial contents stay constant.
+        // contents checks that accumulation preserves the derivative while the non-zero initial contents stay constant.
         let result = differentiate_at(reference_test_scalar(3.0)).value_and_gradient(|value: ReferenceTestTracer| {
             let initial = value.context().constant(reference_test_scalar(5.0))?;
             let destination = initial.reference_new()?;
@@ -7005,7 +7001,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_pullback_apply_with_destinations_reference_destination() {
-        // `f(r, x) = { write(r, x); read(r) }` under a `Reference` destination whose initial contents are a nonzero
+        // `f(r, x) = { write(r, x); read(r) }` under a `Reference` destination whose initial contents are a non-zero
         // post-state cotangent: the read accumulates `ȳ` into the destination, and the write hands the accumulated
         // `5 + ȳ` to `x̄` and leaves the destination holding the zero pre-state cotangent.
         fn write_then_read<V: ReferenceWrite<ArrayReferenceTransform> + ReferenceRead<ArrayReferenceTransform>>(
@@ -7661,7 +7657,7 @@ pub(crate) mod tests {
         assert_eq!(returned.output_ids(), &[AtomId::new(2)]);
 
         // Demand is chosen only after importing the same source rule. Ignoring its linear input emits no rule work
-        // and does not manufacture a scratch reference. This fixture does not model nonlinear VJP registration.
+        // and does not manufacture a scratch reference. This fixture does not model non-linear VJP registration.
         let ignored = region.transpose(&[1], &[true], &[CotangentDestinationKind::Ignore]).unwrap().into_program();
         assert!(ignored.instructions().is_empty());
         assert!(ignored.output_ids().is_empty());
@@ -7738,7 +7734,7 @@ pub(crate) mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| region.transpose_shared(&[0, 1], &[], &[])))
                 .unwrap_err();
         let message = panicked.downcast_ref::<String>().unwrap();
-        assert!(message.starts_with("nondeterministic transform rule detected for `"), "{message}");
+        assert!(message.starts_with("non-deterministic transform rule detected for `"), "{message}");
         assert!(message.contains("cached metadata: [Absent, Output]"), "{message}");
         assert!(message.contains("derived metadata: [Zero, Output]"), "{message}");
     }
@@ -7780,7 +7776,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // Publish an artifact that disagrees with what transposing this region produces, which is exactly the state a
-        // nondeterministic `transpose` rule would leave behind: a retained pullback of a linear map the region does
+        // non-deterministic `transpose` rule would leave behind: a retained pullback of a linear map the region does
         // not stage.
         let mut builder = ProgramBuilder::<Array, TestLinearOperation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
@@ -7804,7 +7800,7 @@ pub(crate) mod tests {
         }))
         .unwrap_err();
         let message = panicked.downcast_ref::<String>().unwrap();
-        assert!(message.starts_with("nondeterministic transform rule detected for `"), "{message}",);
+        assert!(message.starts_with("non-deterministic transform rule detected for `"), "{message}",);
         assert!(message.contains("TranspositionTransform"), "{message}");
     }
 
@@ -8983,7 +8979,7 @@ pub(crate) mod tests {
         );
         assert_eq!(ignored.interpret(vec![reference_test_scalar(2.0)]), Ok(vec![reference_test_scalar(2.0)]));
 
-        // Under a `Reference` destination whose initial contents are a nonzero post-state cotangent, that cotangent
+        // Under a `Reference` destination whose initial contents are a non-zero post-state cotangent, that cotangent
         // joins `ȳ` in `x̄` and the destination is left holding the zero pre-state cotangent.
         let referenced = program.transpose_with_respect_to(&[0, 1], &[]).unwrap();
         assert_eq!(

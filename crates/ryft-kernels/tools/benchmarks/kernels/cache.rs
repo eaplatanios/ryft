@@ -245,7 +245,7 @@ pub(super) fn check_bytes(actual: &[u8], expected: &Array) {
     assert_eq!(actual.iter().zip(expected.iter()).position(|(a, b)| a != b), None);
 }
 
-/// Return the device address for comparison before and after a rejected or cancelled update.
+/// Return the device address for comparison before and after a rejected or canceled update.
 pub(super) fn address(array: &DeviceArray) -> usize {
     array.block_until_ready().unwrap();
     let [shard] = array.shards() else { panic!("expected a single cache shard") };

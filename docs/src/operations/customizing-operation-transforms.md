@@ -127,7 +127,7 @@ $$ \dot{h} = \frac{a \dot{a} + b \dot{b}}{h}. $$
 At $(0,0)$ there is no derivative. For example, varying $a$ alone gives $|a|$, whose left and right slopes at zero
 differ. With ordinary tangent values the rule below divides zero by zero there and produces NaN.
 
-[`DifferentiableOperation`](../api/ryft/trait.DifferentiableOperation.html) implements the formula for nonzero lengths.
+[`DifferentiableOperation`](../api/ryft/trait.DifferentiableOperation.html) implements the formula for non-zero lengths.
 
 ```rust
 {{#include ../../examples/custom_operations/rules.rs:jvp}}

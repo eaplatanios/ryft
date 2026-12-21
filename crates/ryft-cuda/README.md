@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-cuda"><img
+    src="https://img.shields.io/crates/v/ryft-cuda.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-cuda"><img
+    src="https://docs.rs/ryft-cuda/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-cuda` lets you run a CUDA kernel on a stream your application already owns. The kernel can come from any compiler
 that supplies the code, signature and launch dimensions. You can package these together as a `CudaKernelArtifact` on a
 host without CUDA. To launch it, supply the CUDA context, stream and device allocations. Execution requires a CUDA 12.0
@@ -22,6 +33,8 @@ or newer driver on 64-bit Linux or Windows.
 - [Gather and multiply](#two-gpu-collectives) `BF16` shards on two local devices with `collectives`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
+
+For a step-by-step introduction, read [CUDA][guide-cuda] in the [Ryft guide][guide].
 
 ## Introduction
 
@@ -514,7 +527,7 @@ argument list stays the same. Use `Options::with_cluster_size(Some(2))` to reque
 logical tile block on compute capability 9.0 or newer. Check the assembler's choice before relying on a particular
 resource allocation.
 
-For an explicit nonempty grid without staged transfers, `KernelSchedule::with_persistent_workers` caps the number of
+For an explicit non-empty grid without staged transfers, `KernelSchedule::with_persistent_workers` caps the number of
 blocks in each launch. Each block visits its original logical programs in cyclic order. For example, four workers
 processing six programs visit `[0, 4]`, `[1, 5]`, `[2]` and `[3]`. Per-shard launches add a final signed `i32` argument
 that gives the first logical program index in the shard. Check `compiled.artifact().launch_dimensions().grid()` for the
@@ -711,6 +724,8 @@ RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidi
   cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
 ```
 
+[guide]: https://platanios.ai/ryft/
+[guide-cuda]: https://platanios.ai/ryft/kernels/cuda.html
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [compatibility]: https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html

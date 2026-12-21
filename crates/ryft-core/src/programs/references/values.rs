@@ -2861,7 +2861,7 @@ mod tests {
         impl Drop for InspectOnDrop {
             fn drop(&mut self) {
                 let holder = self.holder.get().and_then(Weak::upgrade).unwrap();
-                // Use a nonblocking lock so the regression fails immediately if reentering would deadlock.
+                // Use a non-blocking lock so the regression fails immediately if reentering would deadlock.
                 let terminal = holder
                     .state
                     .try_lock()

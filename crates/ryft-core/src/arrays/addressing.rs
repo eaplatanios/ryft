@@ -464,16 +464,16 @@ impl ArrayAddressing {
             return Ok(());
         }
 
-        let mut logical_nonzero_byte_count = 0usize;
+        let mut logical_non_zero_byte_count = 0usize;
         for element in 0..self.element_count() {
             let element_bytes = &bytes[self.byte_range_for_flat_index(element)];
             validate_element_bytes(self.r#type.data_type(), element, element_bytes)?;
-            logical_nonzero_byte_count += element_bytes.iter().filter(|byte| **byte != 0).count();
+            logical_non_zero_byte_count += element_bytes.iter().filter(|byte| **byte != 0).count();
         }
 
-        // Validated layouts have disjoint element ranges. Any nonzero byte not counted inside those ranges must
+        // Validated layouts have disjoint element ranges. Any non-zero byte not counted inside those ranges must
         // therefore belong to a layout hole or tile padding.
-        if bytes.iter().filter(|byte| **byte != 0).count() != logical_nonzero_byte_count {
+        if bytes.iter().filter(|byte| **byte != 0).count() != logical_non_zero_byte_count {
             return Err(TypeError::invalid("array layout holes and tile padding must contain zero bytes").into());
         }
 

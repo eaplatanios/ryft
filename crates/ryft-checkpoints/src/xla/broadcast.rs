@@ -422,7 +422,7 @@ impl CollectiveRestore {
     }
 }
 
-/// The devices holding one nonempty slice of a restored array, with the source first.
+/// The devices holding one non-empty slice of a restored array, with the source first.
 struct ReplicaGroup {
     /// The reader uploads to the first device. The others receive its value.
     devices: Vec<Device>,

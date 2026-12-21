@@ -30,7 +30,7 @@
 //! form with a dedicated `one_minus_square` primitive whose factored `(1 + t) · (1 - t)` value is not uniformly more
 //! accurate once `tanh(x)` has rounded). The derivative of `atan2(y, x)` is `(x · dy - y · dx) / (x² + y²)`. For real
 //! inputs, it is evaluated after dividing both coordinates by `max(|x|, |y|)`, so that, unlike JAX's direct formula,
-//! its squared denominator neither overflows nor underflows. Every operation is nonlinear, so reverse mode
+//! its squared denominator neither overflows nor underflows. Every operation is non-linear, so reverse mode
 //! differentiation transposes its linearization instead.
 //!
 //! # Example
@@ -90,7 +90,7 @@ impl_differentiable_elementwise_operation! {
         // The cosine coefficient requests the same result accuracy as the sine.
         |operation, (input, input_tangent)| input.cos_with_accuracy(operation.accuracy())?.mul(&input_tangent)?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -158,7 +158,7 @@ impl_differentiable_elementwise_operation! {
         // The sine coefficient requests the same result accuracy as the cosine.
         |operation, (input, input_tangent)| input.sin_with_accuracy(operation.accuracy())?.mul(&input_tangent)?.neg()?
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -229,7 +229,7 @@ impl_differentiable_elementwise_operation! {
             output.one_like()?.add(&output.mul(&output)?)?.mul(&inputs.input_tangent()?)?
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -346,7 +346,7 @@ impl_differentiable_operation! {
                 (x_primal, y_primal, denominator, None)
             } else {
                 // The scale cancels algebraically, so stopping its gradient preserves higher derivatives without
-                // differentiating the nonsmooth maximum. Keep the original zero/infinity/NaN behavior by using
+                // differentiating the non-smooth maximum. Keep the original zero/infinity/NaN behavior by using
                 // a unit scale when normalization would itself be undefined.
                 let scale = x_primal.abs()?.maximum(&y_primal.abs()?)?.stop_gradient()?;
                 let zero = scale.zero_like()?;
@@ -386,7 +386,7 @@ impl_differentiable_operation! {
             Ok(vec![DifferentiationDual::new(output_primal, tangent)?])
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(
@@ -474,7 +474,7 @@ impl_differentiable_elementwise_operation! {
             }
         }
     },
-    transpose = @nonlinear,
+    transpose = @non_linear,
 }
 
 define_elementwise_capability!(

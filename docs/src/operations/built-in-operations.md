@@ -151,10 +151,10 @@ An operation that cannot accept the types of its inputs returns a typed error in
 two such errors.
 
 The vector `[1, 2]` has shape `[2]`, and its only extent does not match the last extent of the matrix, which is 3.
-Adding it to the matrix fails. On the reference backend the error names both shapes, as the line after `matrix + 1` in
-the output shows. On XLA the same call fails with ``"`add` input types are not broadcast-compatible"``, which names the
-operation but not the shapes. The remedy is the same on both backends. If each element of the pair belongs to one row,
-reshape the pair into the column `[2, 1]`, which broadcasts across the three columns.
+Adding it to the matrix fails. The error names both shapes, as the line after `matrix + 1` in the output shows. On XLA
+the message also names the operation, starting with `` `add` input types are not broadcast-compatible ``. The remedy is
+the same on both backends. If each element of the pair belongs to one row, reshape the pair into the column `[2, 1]`,
+which broadcasts across the three columns.
 
 Many operations accept only some data types. `sqrt` is defined for floating-point and complex arrays, so the square root
 of `I32` counts fails with ``"`sqrt` does not support input data type `i32`"``. Convert the counts to `F32` first, as

@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn test_impl_array_elementwise_operation_unary() -> Result<(), ProgramError> {
-        // Logical traversal preserves nondefault layout metadata and element ordering.
+        // Logical traversal preserves non-default layout metadata and element ordering.
         let input_type =
             ArrayType::new_static(DataType::I32, [2, 2]).with_layout(Layout::Strided(StridedLayout::new(vec![4, 8])));
         let input = Array::from_elements(input_type.clone(), &[1i32, 2, 3, 4])?;

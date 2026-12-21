@@ -295,7 +295,7 @@ fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         };
 
         if let Some(arithmetic) = arithmetic {
-            // Comparing a nonnegative operand with zero leaves checked arithmetic to the host.
+            // Comparing a non-negative operand with zero leaves checked arithmetic to the host.
             let zero = lower_index_constant(0, block, location)?;
             let predicate = ComparisonDirection::LessThan.lower_comparison(*left, zero, block, location)?;
             let left_name = left_type.dimension().to_string();

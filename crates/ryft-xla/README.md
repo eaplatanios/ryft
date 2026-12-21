@@ -12,6 +12,17 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-xla"><img
+    src="https://img.shields.io/crates/v/ryft-xla.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-xla"><img
+    src="https://docs.rs/ryft-xla/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla). A
 session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA a whole
 function to optimize and reuse.
@@ -21,6 +32,8 @@ This document covers the following topics:
 - Run the [signal example](#example) and see [when the dispatcher reuses compiled code](#what-gets-reused).
 - [Use an accelerator](#running-on-an-accelerator) or [cache executables](#reusing-compilations-across-processes).
 - [Define a derivative for a kernel](#kernel-rules) or browse [more examples](#further-examples).
+
+For a step-by-step introduction, read [Sessions and Platforms][guide-sessions-and-platforms] in the [Ryft guide][guide].
 
 ## Example
 
@@ -280,8 +293,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Only the host interpreter runs `square` here. The XLA CPU device evaluates both rules using ordinary array operations.
 Computing `&x * &x` in the forward rule keeps the primal value available to reverse mode without a kernel compiler. If
-you call `square(&x)` inside the forward rule, partial evaluation defers the kernel call even when it knows `x`. Reverse
-mode then fails because it needs the primal result at that point.
+you call `square(&x)` inside the forward rule, reverse mode runs the kernel call as soon as it knows `x`. On this CPU
+device that fails because no kernel compiler is selected for the session. Inside a traced function the call is recorded
+in the program instead.
 
 To see why the backward rule needs `x`, change the input to `-3.0f32` and the expected gradient to `-6.0f32`. The square
 stays at 9 even though the gradient changes sign.
@@ -479,6 +493,8 @@ check when the contract describes unplaced host inputs.
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
 [example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
+[guide]: https://platanios.ai/ryft/
+[guide-sessions-and-platforms]: https://platanios.ai/ryft/xla/sessions-and-platforms.html
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
 [kernel-definition]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#choosing-what-to-specialize

@@ -62,7 +62,7 @@ impl<P: Parameter> Linear<P> {
     }
 }
 
-/// A sequence of linear layers with a nonlinear activation between consecutive layers.
+/// A sequence of linear layers with a non-linear activation between consecutive layers.
 #[derive(Clone, Parameterized)]
 struct Mlp<P: Parameter> {
     layers: Vec<Linear<P>>,

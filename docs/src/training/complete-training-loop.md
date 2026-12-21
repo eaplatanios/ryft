@@ -97,7 +97,7 @@ Transfers](../arrays/buffers-and-data-transfers.md) explains when a buffer is re
 
 Every mini-batch here has shape `[8, 2]` for the inputs and `[8, 1]` for the targets. A final mini-batch with fewer
 examples would give the dispatcher new input types. You can pad it to eight rows, but the ordinary mean in `loss` would
-then divide by eight. Even a row of zero inputs can produce a nonzero prediction because the model has biases.
+then divide by eight. Even a row of zero inputs can produce a non-zero prediction because the model has biases.
 
 Pass an `F32` mask of shape `[8, 1]` with a 1 for each valid row and a 0 for each padding row. Multiply the errors by
 this mask before squaring them. Sum the squares over axes `[0, 1]` and divide by the sum of the mask over the same axes.

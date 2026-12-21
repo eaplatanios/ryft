@@ -20,9 +20,9 @@ use ryft_macros::kernel;
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] if `matrix` is not a nonempty rank-2 array in default memory without explicit layout or
-/// sharding, if `tile` does not partition it exactly into nonempty tiles, or if the packed extent exceeds the dimension
-/// limit.
+/// Returns a [`ProgramError`] if `matrix` is not a non-empty rank-2 array in default memory without explicit layout or
+/// sharding, if `tile` does not partition it exactly into non-empty tiles, or if the packed extent exceeds the
+/// dimension limit.
 pub(super) fn pack_matrix_tiles(matrix: &Array, tile: [usize; 2]) -> Result<Array, ProgramError> {
     let input = matrix.r#type();
     let [rows, columns] = matrix_dimensions(&input, tile)?;
@@ -185,7 +185,7 @@ fn matrix_dimensions(input: &ArrayType, tile: [usize; 2]) -> Result<[usize; 2], 
         || !rows.is_multiple_of(height)
         || !columns.is_multiple_of(width)
     {
-        return Err(TypeError::invalid("matrix packing requires a nonempty matrix of complete tiles").into());
+        return Err(TypeError::invalid("matrix packing requires a non-empty matrix of complete tiles").into());
     }
     Ok([rows, columns])
 }
@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(pack_matrix_tiles(&zero, [2, 2]), Array::new(ArrayType::new_static(DataType::Zero, [4, 2]), vec![]));
 
         let error =
-            ProgramError::from(TypeError::invalid("matrix packing requires a nonempty matrix of complete tiles"));
+            ProgramError::from(TypeError::invalid("matrix packing requires a non-empty matrix of complete tiles"));
         for tile in [[0, 3], [2, 0], [3, 2], [2, 4]] {
             assert_eq!(pack_matrix_tiles(&matrix, tile).unwrap_err(), error);
         }
@@ -233,7 +233,7 @@ mod tests {
         for (transpose, shape) in [(false, [2, 3, 16384]), (true, [3, 2, 16384])] {
             let packed = pack_matrix_panels(&matrix, transpose).unwrap();
             assert_eq!(*packed.r#type(), ArrayType::new_static(DataType::BF16, shape));
-            // The last worker can start at a nonzero panel in either orientation.
+            // The last worker can start at a non-zero panel in either orientation.
             let mut last = vec![[[0u8; 2]; 8]; shape[1] * 16384 / 8];
             let (input, _) = matrix.storage_bytes().as_chunks::<2>();
             fill_panels(input, &mut last, shape[0] - 1, 384, shape[1] * 128, transpose);
@@ -250,7 +250,7 @@ mod tests {
         let incomplete = Array::uninitialized(ArrayType::new_static(DataType::BF16, [128, 127])).unwrap();
         assert_eq!(
             pack_matrix_panels(&incomplete, true),
-            Err(TypeError::invalid("matrix packing requires a nonempty matrix of complete tiles").into()),
+            Err(TypeError::invalid("matrix packing requires a non-empty matrix of complete tiles").into()),
         );
         let integers = Array::uninitialized(ArrayType::new_static(DataType::U16, [128, 128])).unwrap();
         assert_eq!(

@@ -2065,7 +2065,7 @@ fn static_padded_extent(
 ///     caller's responsibility, including arranging runtime validation when it cannot be proved statically.
 ///   - `edge_padding_low`: Signed padding amounts at the beginning of each axis, used to detect possible padding.
 ///   - `edge_padding_high`: Signed padding amounts at the end of each axis, used to detect possible padding.
-///   - `interior_padding`: Nonnegative padding counts between adjacent input elements, used together with input
+///   - `interior_padding`: Non-negative padding counts between adjacent input elements, used together with input
 ///     dimension bounds to detect possible padding.
 fn infer_pad_output_type(
     input: &ArrayType,
@@ -6397,7 +6397,7 @@ mod tests {
             program.linearize_with_respect_to(&[0, 1]).unwrap().pullback(),
             Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
                 if message == format!(
-                    "`{SCATTER_OPERATION_NAME}` differentiation requires inserted window axis 0 to have a nonzero \
+                    "`{SCATTER_OPERATION_NAME}` differentiation requires inserted window axis 0 to have a non-zero \
                      minimum extent, because its dual gather collapses that axis through a one-element window",
                 ),
         ));
